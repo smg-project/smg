@@ -3,7 +3,7 @@ use std::{
     convert::Infallible,
     error::Error as _,
     future::Future,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -82,10 +82,12 @@ use crate::{
             body_policy::{
                 decide_body_path, BodyPath, BodyPathInputs, BODY_PATH_BUFFERED, BODY_PATH_STREAMED,
                 REASON_CONTENT_ENCODING, REASON_MODEL_AMBIGUOUS, REASON_MODEL_SELECTION,
-                REASON_NO_AVAILABLE_WORKER, REASON_WORKER_MUTATES_BODY,
+                REASON_NO_AVAILABLE_WORKER, REASON_POLICY_NEEDS_TEXT, REASON_WORKER_MUTATES_BODY,
             },
             decisions::{SglangDecisionAdapter, UPSTREAM_ROUTE},
-            header_utils, overload, placement,
+            header_utils, overload,
+            place_request::Callers,
+            placement,
             placement::{PlacementFailure, PlacementInputs, RefusalSite},
             realtime::{
                 rest::forward_realtime_rest, webrtc, webrtc::handle_realtime_webrtc,
@@ -177,6 +179,24 @@ struct TypedAttempt<'a, T> {
     /// Per-tenant usage metric target when `--tenant-token-metrics-enabled`
     /// is set for an authenticated tenant on a covered route.
     usage_target: Option<&'a TenantUsageTarget>,
+    /// The cell of the body's own size in tokens, where the route hands the
+    /// tenant rate limiter a tenant to charge. Under a limit of tokens the
+    /// request's first placement fills it, and each later one reads it, a
+    /// retry's and the placing of a controller's answer too
+    /// ([`Self::stated_of`]). None on a route that charges no tenant: such
+    /// a request states no size.
+    body_tokens: Option<OnceLock<u32>>,
+}
+
+impl<T: TenantCharge> TypedAttempt<'_, T> {
+    /// What the route states of `request`'s body for Grand Central alone
+    /// ([`stated_of_body`]), off this attempt's headers and caller. Under
+    /// a limit of tokens the body is sized at most once a request,
+    /// whichever placement asks first.
+    fn stated_of(&self, callers: &Callers, request: &T) -> placement::Stated {
+        let sized = self.body_tokens.as_ref();
+        stated_of_body(callers, request, sized, self.headers, self.caller)
+    }
 }
 
 /// One transcription across its attempts: the inputs every attempt of
@@ -638,7 +658,7 @@ impl Router {
     /// `caller` is the request's caller, named apart from the tenant the
     /// route charges: a route that takes no reservation still holds one.
     /// It is stated to Grand Central under a spec that matches by a
-    /// caller ([`placement::stating`]).
+    /// caller ([`Self::select_worker_for_attempt`]).
     pub(crate) fn route_typed_request_of<'a, T>(
         &'a self,
         headers: Option<&'a HeaderMap>,
@@ -707,6 +727,7 @@ impl Router {
                 ledger: &ledger,
                 tried: &tried,
                 usage_target: usage_target.as_ref(),
+                body_tokens: tenant_meta.map(|_| OnceLock::new()),
             };
 
             let mut response = if let Some(denied) = denial {
@@ -802,7 +823,7 @@ impl Router {
     /// the parsed request the moment the upstream bytes are serialized, and a
     /// retryable answer that gets no retry is counted as an exhaustion, as
     /// the retry executor would count it.
-    async fn dispatch_once<T: GenerationRequest + serde::Serialize>(
+    async fn dispatch_once<T: TenantCharge + serde::Serialize>(
         &self,
         attempt: &TypedAttempt<'_, T>,
         endpoint: &'static str,
@@ -825,7 +846,7 @@ impl Router {
     /// the request alive for replay until the retry window closes (the first
     /// non-retryable answer); every attempt's upstream response, every
     /// back-off and the exhaustion are counted.
-    async fn dispatch_with_retries<T: GenerationRequest + serde::Serialize>(
+    async fn dispatch_with_retries<T: TenantCharge + serde::Serialize>(
         &self,
         attempt: &TypedAttempt<'_, T>,
         retry_config: &RetryConfig,
@@ -912,7 +933,7 @@ impl Router {
     /// dispatch, the adapter's verdict, the accounting. Every stage reads the
     /// same `TypedAttempt`; its lease, ledger and tried list carry what the
     /// next attempt must know.
-    async fn route_typed_request_once<T: GenerationRequest + serde::Serialize>(
+    async fn route_typed_request_once<T: TenantCharge + serde::Serialize>(
         &self,
         attempt: &TypedAttempt<'_, T>,
     ) -> Response {
@@ -1002,16 +1023,21 @@ impl Router {
     /// under: the attempt's own id, or under an engine the one model the
     /// fleet serves where the request names none
     /// ([`Self::worker_of_the_served_model`]).
-    fn select_worker_for_attempt<T: GenerationRequest>(
+    ///
+    /// The call the placement is handed states the body's limit with the
+    /// caller's facts, and under a limit of tokens the body's own size,
+    /// estimated once a request ([`TypedAttempt::stated_of`]). The engine's
+    /// arm alone makes it. A classic placement pays the three references
+    /// that ride with it: the attempt, the registry and the request.
+    fn select_worker_for_attempt<T: TenantCharge>(
         &self,
         attempt: &TypedAttempt<'_, T>,
         own: placement::OwnPlacer,
         asked_under: &str,
     ) -> Result<placement::Placed, placement::SingleMiss> {
         Self::with_attempt_inputs(attempt, |inputs, request| {
-            let stated = move || placement::Stated::of_limit(request.max_output_tokens());
-            let (headers, caller) = (attempt.headers, attempt.caller);
-            let stated = placement::stating(&self.policy_registry, headers, caller, stated);
+            let policies = &self.policy_registry;
+            let stated = move || attempt.stated_of(policies.callers(), request);
             self.select_worker_for_model(own, asked_under, inputs, stated)
         })
     }
@@ -1029,7 +1055,7 @@ impl Router {
     /// again where the answer is placed. The ask and the placing of its
     /// answer go under `model_id`, the model the placement is asked under
     /// ([`Self::select_worker_for_attempt`]).
-    async fn ask_worker_for_attempt<T: GenerationRequest>(
+    async fn ask_worker_for_attempt<T: TenantCharge>(
         &self,
         attempt: &TypedAttempt<'_, T>,
         own: placement::OwnPlacer,
@@ -1037,20 +1063,19 @@ impl Router {
         model_id: &str,
     ) -> Result<placement::Placed, placement::SingleMiss> {
         let ask = Self::with_attempt_inputs(attempt, |inputs, request| {
-            let stated = placement::Stated::of_limit(request.max_output_tokens());
-            // The ask states the caller as the gateway's own placer does:
-            // the controller and the engine behind it match by one request.
-            let callers = self.policy_registry.callers();
-            let stated = callers.states(stated, attempt.headers, attempt.caller);
+            // The ask states what the gateway's own placer is stated: the
+            // controller and the engine behind it match by one request.
+            let stated = attempt.stated_of(self.policy_registry.callers(), request);
             self.ask_worker(asking, model_id, &inputs, stated)
         });
         let asked = ask.await;
         Self::with_attempt_inputs(attempt, |inputs, request| {
             // Stated again as the gateway's own placer states it, the
-            // caller with it: the engine places the answer by one request.
-            let stated = move || placement::Stated::of_limit(request.max_output_tokens());
-            let (headers, caller) = (attempt.headers, attempt.caller);
-            let stated = placement::stating(&self.policy_registry, headers, caller, stated);
+            // caller with it and under a limit of tokens the body's own
+            // size, which the ask estimated: the engine places the answer
+            // by one request.
+            let policies = &self.policy_registry;
+            let stated = move || attempt.stated_of(policies.callers(), request);
             self.select_asked_worker_for_model(own, asked, model_id, inputs, stated)
         })
     }
@@ -2415,6 +2440,44 @@ impl Router {
     }
 }
 
+/// What a route that holds `request`'s body states of it for Grand Central
+/// alone, where the placement makes the route's call: the body's output
+/// limit, the facts of its caller the spec in force matches by, read off
+/// `headers` and `caller`, and under a limit of tokens the body's own size
+/// ([`Callers::states_sized`]). Both HTTP routers make this one call.
+///
+/// The size is the tenant rate limiter's own estimate of the body
+/// ([`TenantCharge::estimated_input_tokens`]): every token id it states,
+/// else 1.3 tokens a word of its text. The gateway walks a body one way,
+/// so a spec's limit and the limiter count one number. No routing text is
+/// handed on: the estimate reads the body, which a caller's tokens header
+/// does not stand for. Under a spec with no such limit the body is not
+/// walked. A request under the limiter and under such a limit is walked
+/// once for each.
+///
+/// `sized` is the request's own cell, which its attempts share: the first
+/// call under the limit fills it, and each later call of that request
+/// reads it, so a request is estimated once however often it is placed.
+/// A route that hands the limiter no tenant holds no cell and states no
+/// size: the limiter charges such a route nothing, and its requests take
+/// the estimate's defaults, which nothing asks for.
+#[inline]
+pub(super) fn stated_of_body<T: TenantCharge>(
+    callers: &Callers,
+    request: &T,
+    sized: Option<&OnceLock<u32>>,
+    headers: Option<&HeaderMap>,
+    caller: Option<&TenantRequestMeta>,
+) -> placement::Stated {
+    let limit = placement::Stated::of_limit(request.max_output_tokens());
+    let Some(sized) = sized else {
+        return callers.states(limit, headers, caller);
+    };
+    callers.states_sized(limit, headers, caller, || {
+        *sized.get_or_init(|| request.estimated_input_tokens(None))
+    })
+}
+
 /// Why a capped read of a worker body ended before the body was whole.
 pub(super) enum BodyReadError {
     /// The body passed the limit.
@@ -3108,12 +3171,14 @@ impl Router {
     /// What a streamed request states where the engine decides or a
     /// controller is asked: its caller alone, off the meta its tenant
     /// resolution left on it. The meta is looked up under a spec that
-    /// matches by a caller, and nowhere else.
+    /// matches by a caller, and nowhere else. `None` under a spec with a
+    /// limit of tokens, whose requests are not streamed: such a limit
+    /// charges the size of a body this road does not read.
     #[inline]
-    fn streamed_caller(&self, req: &Request<Body>) -> placement::Stated {
+    fn streamed_caller(&self, req: &Request<Body>) -> Option<placement::Stated> {
         let caller = || req.extensions().get::<TenantRequestMeta>();
         let callers = self.policy_registry.callers();
-        callers.states_by(placement::Stated::nothing(), Some(req.headers()), caller)
+        callers.states_unread(placement::Stated::nothing(), Some(req.headers()), caller)
     }
 
     /// Streamed pass-through: select a worker from headers alone and
@@ -3177,6 +3242,15 @@ impl Router {
         let selected = if own.0.is_none() {
             self.select_worker_for_model(own, model_id, inputs, stated)
         } else {
+            // Under an engine the request states its caller alone, read
+            // here as a value. Under a limit of tokens it cannot stream:
+            // the limit charges the body's own size, whatever a tokens hint
+            // says, so the request goes back to be read. The spec needs
+            // the body, and the path's reason says so.
+            let Some(stated) = self.streamed_caller(&req) else {
+                Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_POLICY_NEEDS_TEXT);
+                return Err(req);
+            };
             // The engine finds a request's binding by its model. The route
             // states the one this fleet serves, as a typed request names it.
             let named_by = self.worker_of_the_served_model();
@@ -3184,22 +3258,21 @@ impl Router {
                 .as_deref()
                 .map_or(model_id, |worker| worker.model_id());
             match own.decider(&self.policy_registry) {
-                // Under an engine the request states its caller alone.
                 placement::Decider::Here(own) => {
-                    let stated = || self.streamed_caller(&req);
-                    self.select_worker_for_model(own, served, inputs, stated)
+                    self.select_worker_for_model(own, served, inputs, move || stated)
                 }
                 // A gateway under a controller asks it, and waits for its
                 // answer here and nowhere else. The ask states the caller
                 // as a value: no borrow of the request's body stands across
                 // the wait.
                 placement::Decider::Controller(asking) => {
-                    let stated = self.streamed_caller(&req);
                     let ask = self.ask_worker(&asking, served, &inputs, stated);
                     let asked = ask.await;
                     // The selection states the caller again where it places
-                    // the answer, under the spec in force behind the wait.
-                    let stated = || self.streamed_caller(&req);
+                    // the answer, under the spec in force behind the wait. A
+                    // limit of tokens that came in force during the wait is
+                    // not read here: the request states what its ask stated.
+                    let stated = || self.streamed_caller(&req).unwrap_or(stated);
                     self.select_asked_worker_for_model(own, asked, served, inputs, stated)
                 }
             }
@@ -3867,6 +3940,10 @@ impl RouterTrait for Router {
         "regular"
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/router/body_sizes.rs"]
+pub(super) mod body_sizes;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/router/callers.rs"]
@@ -5244,6 +5321,7 @@ mod tests {
             ledger: &ledger,
             tried: &tried,
             usage_target: None,
+            body_tokens: None,
         };
         let site = "Router::route_typed_request";
         let select = || {

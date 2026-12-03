@@ -35,8 +35,8 @@ use crate::{document::routing_key::ISSUED_BYTES, engine::IssuedSession};
 ///
 /// Further facts add their fields: a host makes the record by
 /// [`Self::of_limit`] or [`Self::nothing`], and adds the request's caller
-/// by [`Self::of_caller`], since no literal of it builds outside this
-/// crate.
+/// by [`Self::of_caller`] and its body's own size by [`Self::sized`],
+/// since no literal of it builds outside this crate.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Stated {
@@ -50,6 +50,9 @@ pub struct Stated {
     /// the caller resolved it: [`fingerprint`](crate::engine::fingerprint)
     /// of the tenant's id. Zero states none.
     pub tenant: u64,
+    /// The size in tokens of the request's body, every prompt of it, as
+    /// its host counts it ([`Self::sized`]). Zero states none.
+    pub body_tokens: u32,
 }
 
 impl Stated {
@@ -94,6 +97,23 @@ impl Stated {
         if let Some(limit) = limit {
             self.max_output_tokens = limit;
         }
+        self
+    }
+
+    /// The same record for a request whose body its host sizes at `tokens`
+    /// tokens, over every prompt of it. The count is the host's own: the
+    /// ids its body states, or the host's estimate of its text. Zero
+    /// states none.
+    ///
+    /// A host states the size apart from the prompt it hands on, where
+    /// that prompt is less than the body: the first sequence of a batch,
+    /// the token ids of a header. The prompt stays what the stages place
+    /// by, and the host hands this size on with its request
+    /// ([`PlaceRequest::body_tokens`](crate::engine::PlaceRequest::body_tokens)).
+    #[inline]
+    #[must_use]
+    pub fn sized(mut self, tokens: u32) -> Self {
+        self.body_tokens = tokens;
         self
     }
 }

@@ -178,9 +178,25 @@ fn reading(matcher: &str, highest: Class) -> Callers {
     let document: PolicySpec = serde_json::from_str(&text).expect("a policy spec");
     let spec = AppliedSpec::validate_in(&document, &catalog(), &[]).expect("a valid spec");
     let callers = Callers::default();
-    callers.read_spec(spec.engine());
+    callers.read_spec(&spec);
     callers.set_classes(StaticTenantPolicyResolver::with_default(highest));
     callers
+}
+
+/// Sets by hand the word [`Callers::read_spec`] stores under a spec whose
+/// admission states a limit of tokens, beside what `callers` read already.
+/// No spec that validates states such a limit in an admission that is on
+/// yet ([`AppliedSpec::limits_tokens`]), so the cases of what a route
+/// states under one set it here.
+fn limiting(callers: &Callers) {
+    callers.asked.fetch_or(Callers::SIZES, Ordering::Release);
+}
+
+/// [`limiting`] on the registry's own callers, for a route's case: every
+/// later request of `policies` is decided as under a limit of tokens,
+/// until its spec is read again.
+pub(crate) fn limiting_tokens_on(policies: &PolicyRegistry) {
+    limiting(policies.callers());
 }
 
 const BY_TENANT: &str = r#","tenant":"auth:acme""#;
@@ -189,7 +205,9 @@ const BY_BAND: &str = r#","priority":{"min":1}"#;
 /// Under a spec that matches by no caller a request states none: the
 /// record comes back as it went, whatever the request's headers and its
 /// meta hold, and a route that looks its meta up is not asked for it. A
-/// spec that matches by a prompt size is such a spec.
+/// spec that matches by a prompt size is such a spec. No spec limits
+/// tokens yet, so no body is walked for its size, and a route that sends
+/// a body on unread still states its request.
 #[test]
 fn a_spec_that_matches_by_no_caller_reads_none() {
     let meta = RouteRequestMeta::new(TenantKey::new(OWN_TENANT));
@@ -202,7 +220,69 @@ fn a_spec_that_matches_by_no_caller_reads_none() {
         let unasked = || panic!("no caller is looked up");
         let answer = callers.states_by(stated, Some(&headers), unasked);
         assert_eq!(answer, stated, "{matcher}");
+        let unwalked = || panic!("no body is walked");
+        let answer = callers.states_sized(stated, Some(&headers), Some(&meta), unwalked);
+        assert_eq!(answer, stated, "{matcher}");
+        let unasked = || panic!("no caller is looked up");
+        let answer = callers.states_unread(stated, Some(&headers), unasked);
+        assert_eq!(answer, Some(stated), "{matcher}");
     }
+}
+
+/// Under a limit of tokens a route that holds its request's body states
+/// the body's own size, beside the caller's facts the spec matches by, and
+/// a route that would send the body on unread states nothing: its request
+/// is handed back. A route that holds no body states its caller as
+/// before. Under a spec that matches by a caller and limits no tokens, no
+/// body is walked.
+#[test]
+fn under_a_limit_of_tokens_a_route_states_its_bodys_size() {
+    let meta = RouteRequestMeta::new(TenantKey::new(OWN_TENANT));
+    let headers = asking("interactive");
+    let stated = Stated::of_limit(Some(64));
+    let own = fingerprint(OWN_TENANT.as_bytes());
+    let size = || 48;
+    let unasked = || panic!("no caller is looked up");
+
+    let limited = reading("", Class::System);
+    limiting(&limited);
+    let answer = limited.states_sized(stated, Some(&headers), Some(&meta), size);
+    assert_eq!(answer, stated.sized(48));
+    assert_eq!(limited.states_unread(stated, Some(&headers), unasked), None);
+    assert_eq!(limited.states(stated, Some(&headers), Some(&meta)), stated);
+
+    let by_tenant = reading(BY_TENANT, Class::System);
+    let unwalked = || panic!("no body is walked");
+    let answer = by_tenant.states_sized(stated, Some(&headers), Some(&meta), unwalked);
+    assert_eq!(answer, stated.of_caller(own, 0));
+    let caller = || Some(&meta);
+    let answer = by_tenant.states_unread(stated, Some(&headers), caller);
+    assert_eq!(answer, Some(stated.of_caller(own, 0)));
+
+    limiting(&by_tenant);
+    let answer = by_tenant.states_sized(stated, Some(&headers), Some(&meta), size);
+    assert_eq!(answer, stated.sized(48).of_caller(own, 0));
+    assert_eq!(
+        by_tenant.states_unread(stated, Some(&headers), unasked),
+        None
+    );
+}
+
+/// The word of a limit of tokens is the spec's own: a spec read again
+/// stores its three answers together, so the word set by hand goes with
+/// the next read of a spec that limits none.
+#[test]
+fn a_spec_read_again_stores_its_limits_word_with_its_callers() {
+    let callers = reading(BY_TENANT, Class::System);
+    limiting(&callers);
+    let stated = Stated::nothing();
+    let unasked = || panic!("no caller is looked up");
+    assert_eq!(callers.states_unread(stated, None, unasked), None);
+    callers.read_spec(&callers_spec(&Said::default(), false));
+    let unwalked = || panic!("no body is walked");
+    let meta = RouteRequestMeta::new(TenantKey::new(OWN_TENANT));
+    let answer = callers.states_sized(stated, None, Some(&meta), unwalked);
+    assert_eq!(answer.tenant, fingerprint(OWN_TENANT.as_bytes()));
 }
 
 /// A request states the facts of its caller the spec matches by, and no
@@ -250,7 +330,7 @@ fn a_band_is_the_headers_class_under_the_tenants_highest() {
     }
 
     let unset = Callers::default();
-    unset.read_spec(callers_spec(&Said::default(), false).engine());
+    unset.read_spec(&callers_spec(&Said::default(), false));
     let stated = unset.states(Stated::nothing(), Some(&asking("system")), Some(&meta));
     assert_eq!(stated.priority, 0);
 }

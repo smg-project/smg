@@ -43,7 +43,7 @@ Each row is the maintainer's to grant. No flag is new.
 | What frees it | Work that ends, once a report says so. | Time alone: the whole budget in a minute. |
 | Counted over | One model's pool. | Every model that the admission's bindings take. |
 
-**One count serves both.** The engine counts each send once: one request, and its prompt's tokens. Those are `sent.requests` and `sent.tokens`, the part that a held request books on a line. A limit takes the same part from its budget. So a request has one size, hosts split one `share`, and a controller owns both counts.
+**One count of requests serves both.** The engine counts each send once: one request, and its prompt's tokens. Those are `sent.requests` and `sent.tokens`, the part that a held request books on a line. A limit takes one request from its budget as well, and of tokens the body's own size, which a gateway states beside the prompt's. Both are counted where the engine decides, so hosts split one `share`, and a controller owns both counts.
 
 ## The spec
 
@@ -144,7 +144,7 @@ On main a route reads no shed's reason but `PolicyDeclined`, and no retry hint. 
 |---|---|---|
 | Where it counts | In each gateway's memory. N gateways give a tenant about N times its limit. | In the host's engine. Under a controller, once for every gateway, for each request that it is asked. |
 | Its keys | A tenant, and one model rule of that tenant. | A tenant or an admission, over the bindings that name it. |
-| A request's tokens | On HTTP a pre-tokenized input's ids, else 1.3 tokens a word; on gRPC the exact count. Trued up to input and output, but never for a streamed HTTP answer. | The prompt's tokens as the engine counts a send. The output's tokens come with the lease's end. |
+| A request's tokens | On HTTP a pre-tokenized input's ids, else 1.3 tokens a word; on gRPC the exact count. Trued up to input and output, but never for a streamed HTTP answer. | The body's own size, by that same estimate where a gateway states it. The output's tokens come with the lease's end. |
 | Its numbers | A file of its own: a default, and a limit for each tenant it names. | The policy spec. |
 | Its answer | 429, `tenant_rate_limit_exceeded`. | 429, `policy_rate_limit_exceeded`. |
 
@@ -164,7 +164,7 @@ On main a route reads no shed's reason but `PolicyDeclined`, and no retry hint. 
 
 Why the fingerprint: the engine needs who a caller is, and never the caller's text. A fingerprint is eight bytes and no copy. It keeps an address or a key's hash out of the engine's records and a controller's memory, and it is the form that main's gateway states. The cost: no series and no log line can name a tenant.
 
-**The size.** A gateway that can send a request on unread states a prompt's size where a stage of the spec asks, as a `sent.tokens` term does. A limit of tokens asks. The size is the count of the token ids that a request states, else its text's bytes over four. On main the gateway then states this:
+**The size.** A gateway that can send a request on unread states a prompt's size where a stage of the spec asks, as a `sent.tokens` term does. That size is the count of the token ids that a request states, else its text's bytes over four. A limit of tokens asks for a second size and leaves the first: the body's own, as the gateway's limiter counts it, an estimate on HTTP and exact on gRPC. Where a stage asks, the gateway states this of a prompt on main:
 
 | Road | What it states of a prompt |
 |---|---|
@@ -174,7 +174,7 @@ Why the fingerprint: the engine needs who a caller is, and never the caller's te
 | HTTP to one worker, with an `x-smg-routing-tokens` header | That header's ids in place of the prompt's, 512 at most. Such a request can pass with its body unread. |
 | The realtime selection | Nothing. |
 
-A batch, ids as decimal text, the header's road and the realtime selection state no true size. On the header's road a caller's own number would set its charge. So under a limit of tokens the gateway states a batch's whole size, ids by their count, and the body's where a header states ids. The realtime selection has no prompt to state: its tokens come at its lease's end.
+A batch, ids as decimal text, the header's road and the realtime selection state no true size. On the header's road a caller's own number would set its charge. So under a limit of tokens the gateway states the body's own size beside the prompt's, where its own limiter charges the route, and the limit alone reads it. It is a batch's whole size, ids by their count, and the body's where a header states ids. The realtime selection has no prompt to state: its tokens come at its lease's end.
 
 ## Log-only, and what an operator sees
 
@@ -198,7 +198,7 @@ A batch, ids as decimal text, the header's road and the realtime selection state
 | One caller arrives from many addresses. | Each address is a tenant where the caller shows no key. A limit `by: admission` bounds them together. |
 | More tenants than a limit counts. | Past 65,536 tenants a new one passes that limit uncounted, so no tenant pays for strangers. A limit `by: admission` still bounds them all. The bound's WARN says so. |
 | Many limits fill a host's memory. | Each limit's bound is its own. Under one bound for all, a road that decision 3 names, one admission's flood would take another's counters. [Cost](#cost) states the worst sum. |
-| A prompt's size is an estimate. | A limit charges what the host states: a token count, or the text's bytes over four. The lease's end corrects it. |
+| A prompt's size is an estimate. | A limit charges what the host states. A gateway states its own limiter's count: an estimate on HTTP, exact on gRPC. The lease's end corrects it. |
 | A new leader starts every counter full. | A tenant can spend two budgets in the minute of a change. Not answered: no counter is replicated. |
 | A controller gives no answer. | Each gateway limits alone, by `share`. With `share` at 1, each hands out a whole budget until an answer comes. |
 | A gateway under a controller runs an older spec. | It states no tenant, and maybe no size. Its requests pass a limit by tenant uncounted, with no tokens counted. A limit `by: admission` of requests still bounds them. |
@@ -221,7 +221,7 @@ Decisions 1 to 9 are the rows of [What is new](#what-is-new). The others:
 13. One charge a request, at its first decision, kept whatever follows. Recommended: yes. The cost: a tenant pays for a request that no worker served.
 14. The order in a decision: the limits, the hold, the profile. Recommended: yes. A request that waits is charged when it takes its ticket.
 15. The gateway's own limiter stays and reads first, and a request is charged in both. Recommended: yes, with no give-back between them.
-16. What a token is. Recommended: at the decision the prompt's tokens, as the engine counts a send. The output's tokens come when the routes report a lease's tokens.
+16. What a token is. Recommended: at the decision the prompt's tokens, in the size that decision 17 names. The output's tokens come when the routes report a lease's tokens.
 17. A request's size under a limit of tokens. Recommended: the body's own, whole, the scope that the gateway's own limiter reads. A header's token ids, a batch's first prompt and ids read as text do not stand for it: a caller's header must not set its own charge.
 18. `share` for a budget. Recommended: the admission's one word, for lines and limits alike. Under a controller a limit reads it at each gateway, where the hold reads it nowhere.
 19. Under a controller. Recommended: one count for each asked request; a new leader starts full. A gateway counts what it decides alone, by `share`: refusing in a controller's silence is an outage. A request with no tenant stated passes a limit by tenant uncounted. The other road: one shared counter.
@@ -234,7 +234,7 @@ Decisions 1 to 9 are the rows of [What is new](#what-is-new). The others:
 Each piece lands alone, and an item that is built says so. The first four are what main lacked when this page landed, and they can start at once, beside each other. Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway states, and a refusal has its answer.
 
 1. **The gateway states the tenant under a limit.** Built, but for the limit's own ask: main states it where a spec reads one, for a realtime session's set-up and a token count as well. A limit by tenant asks it too, from piece 6 on.
-2. **The gateway states each prompt's own size** under a limit of tokens: a batch's whole size, ids by their count, and the body's where a header states ids.
+2. **The gateway states each prompt's own size** under a limit of tokens. Built: on HTTP a batch's whole size, ids by their count, and the body's where a header states ids, and on gRPC the exact count. Nothing reads it before piece 6.
 3. **The gateway answers a limit's refusal.** Its routes read a shed's name and its retry hint, and send the 429. That read is one with the admission step's: a limit adds a name to it.
 4. **The routes report use.** A lease's end states its tokens in and out. On main the end of a gRPC generation states them. The HTTP roads, embeddings and classify, and a generation that its reader's own stop ended still state none.
 5. **The list's shape.** Built: the fields, their checks and the schema, with the admission page's rows turned. An admission that is on and states a limit is still refused.

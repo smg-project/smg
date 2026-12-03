@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::Instant,
 };
@@ -104,8 +104,8 @@ use crate::{
             route_to_endpoint,
         },
         http::router::{
-            convert_reqwest_error, read_body_capped, send_with_stale_conn_retry, worker_answered,
-            worker_body_too_large, BodyReadError, RerankResponseSpec, Router,
+            convert_reqwest_error, read_body_capped, send_with_stale_conn_retry, stated_of_body,
+            worker_answered, worker_body_too_large, BodyReadError, RerankResponseSpec, Router,
         },
         prefill_queue_full, prefill_queue_timeout, RouterTrait, PD_PREFILL_QUEUE_FULL,
         PD_PREFILL_QUEUE_TIMEOUT,
@@ -947,6 +947,12 @@ impl PDRouter {
         // The engines of the pairs the request's failed attempts were sent
         // to: a retry steps off them (`PlacementInputs::tried`).
         let tried = parking_lot::Mutex::new(Vec::new());
+        // The cell of the body's own size in tokens, where the route hands
+        // the tenant rate limiter a tenant to charge: under a limit of
+        // tokens the first attempt's placement fills it, and a retry's reads
+        // it (`stated_of_body`). A route that charges no tenant holds none.
+        let sized = tenant_meta.map(|_| OnceLock::new());
+        let sized = sized.as_ref();
 
         let response = if let Some(denied) = denial {
             denied
@@ -954,7 +960,7 @@ impl PDRouter {
             // Retries disabled: one dispatch; the lease frees the parsed
             // request as soon as its serialized sides exist.
             let res = self
-                .execute_dual_dispatch_attempt(0, headers, &lease, context, &ledger, &tried)
+                .execute_dual_dispatch_attempt(0, headers, &lease, context, &ledger, &tried, sized)
                 .await;
             // Mirror the retry executor's exhaustion accounting for a
             // retryable response that gets no retry.
@@ -974,7 +980,7 @@ impl PDRouter {
                         let context = context.clone();
                         async move {
                             self.execute_dual_dispatch_attempt(
-                                attempt, headers, lease, context, ledger, tried,
+                                attempt, headers, lease, context, ledger, tried, sized,
                             )
                             .await
                         }
@@ -1048,8 +1054,13 @@ impl PDRouter {
     /// per-side bodies, dispatch, and record per-attempt worker outcomes.
     /// A retry selects around the workers the request's `ledger` closed the
     /// retry window on, and the attempt's answer is settled on that ledger
-    /// ([`Self::settle_attempt`]).
-    async fn execute_dual_dispatch_attempt<T: Serialize + GenerationRequest>(
+    /// ([`Self::settle_attempt`]). `sized` is the request's cell of its
+    /// body's own size, which its attempts share ([`stated_of_body`]).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "an attempt carries the state its request's attempts share"
+    )]
+    async fn execute_dual_dispatch_attempt<T: Serialize + TenantCharge>(
         &self,
         attempt: u32,
         headers: Option<&HeaderMap>,
@@ -1057,6 +1068,7 @@ impl PDRouter {
         context: PDRequestContext<'_>,
         ledger: &AttemptLedger,
         tried: &parking_lot::Mutex<Vec<String>>,
+        sized: Option<&OnceLock<u32>>,
     ) -> Response {
         // Admission may queue the request, so the selection inputs are copied
         // out of the lease's synchronous view first.
@@ -1103,16 +1115,17 @@ impl PDRouter {
                 },
                 sticky_key,
                 // The body's output limit and the request's caller, for
-                // Grand Central alone. The selection may wait for admission,
-                // so what rides with it is references: the body is read
-                // where the engine decides and nowhere else, and the caller
-                // there under a spec that asks it. This is the pair route's
-                // one statement of its caller.
+                // Grand Central alone, and under a limit of tokens the
+                // body's own size. The selection may wait for admission, so
+                // what rides with it is references: the body is read where
+                // the engine decides and nowhere else, and the caller there
+                // under a spec that asks it. This is the pair route's one
+                // statement of its caller. The size is estimated once a
+                // request: a retry's placement reads the first attempt's.
                 move || {
-                    let stated = lease.with_view(|view| {
-                        placement::Stated::of_limit(view.request.max_output_tokens())
-                    });
-                    policies.callers().states(stated, headers, caller)
+                    lease.with_view(|view| {
+                        stated_of_body(policies.callers(), view.request, sized, headers, caller)
+                    })
                 },
                 // The body's own id, read where an engine stands and
                 // nowhere else: one request has one id, on the link to a
@@ -4314,7 +4327,9 @@ mod tests {
         observability::logging::test_support::{test_subscriber, RefusalLineCounter},
         routers::{
             common::{
-                place_request::callers::{asking, callers_engine_on, OWN_TENANT},
+                place_request::callers::{
+                    asking, callers_engine_on, limiting_tokens_on, OWN_TENANT,
+                },
                 placement::tests::{
                     engine_on, hearing_engine_on, hearing_pair_sides_on, hearing_pairs_on, Heard,
                     Refusing,
@@ -10746,6 +10761,93 @@ mod tests {
             .unwrap();
         let heard = heard.lock().expect("the stage heard");
         heard.clone()
+    }
+
+    /// The walks of a body the pair route places, and its answer's status.
+    /// The route states `caller` and hands the tenant rate limiter `tenant`:
+    /// the caller on most routes, nobody on a rerank's. The engine reads the
+    /// stated size nowhere yet, so the request counts its own walks.
+    async fn walks_of_one_pair(
+        router: &PDRouter,
+        tenant: Option<&TenantRequestMeta>,
+        caller: &TenantRequestMeta,
+    ) -> (usize, StatusCode) {
+        use crate::routers::http::router::body_sizes::WalkedRequest;
+
+        let context = PDRequestContext {
+            route: "/generate",
+            batch_size: None,
+            is_stream: false,
+            return_logprob: false,
+            model_id: UNKNOWN_MODEL_ID,
+            headers: None,
+            caller: Some(caller),
+        };
+        let (request, walks) = WalkedRequest::of("one two three");
+        let routing = RoutingDerivatives::default();
+        let answer = router.execute_dual_dispatch(None, tenant, request, routing, context);
+        let status = answer.await.status();
+        (walks.load(Ordering::SeqCst), status)
+    }
+
+    /// The pair route sizes a request's body where Grand Central decides
+    /// under a limit of tokens, and under no other spec. A classic pair
+    /// never makes the route's call: it walks no body, whatever the
+    /// callers' word says. No spec that validates states such a limit in
+    /// an admission that is on yet, so the word is set by hand.
+    #[tokio::test]
+    async fn the_pair_route_sizes_a_body_under_a_limit_of_tokens_alone() {
+        let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let charged = Some(&caller);
+        let classic = single_attempt_router();
+        register_pd_pair(
+            &classic,
+            healthy_stub(Shape::Parallel, PdSide::Prefill).await,
+            healthy_stub(Shape::Parallel, PdSide::Decode).await,
+        );
+        limiting_tokens_on(&classic.policy_registry);
+        let walked = walks_of_one_pair(&classic, charged, &caller).await;
+        assert_eq!(walked, (0, StatusCode::OK), "classic");
+
+        let (router, _heard) = heard_pair_router(Sends::BothAtOnce).await;
+        let walked = walks_of_one_pair(&router, charged, &caller).await;
+        assert_eq!(walked, (0, StatusCode::OK), "no limit of tokens");
+        limiting_tokens_on(&router.policy_registry);
+        let walked = walks_of_one_pair(&router, charged, &caller).await;
+        assert_eq!(walked, (1, StatusCode::OK), "a limit of tokens");
+    }
+
+    /// A pair whose route hands the tenant rate limiter no tenant states no
+    /// size under a limit of tokens: it is placed with its caller stated and
+    /// its body unwalked, as a rerank's is.
+    #[tokio::test]
+    async fn a_pair_that_charges_no_tenant_walks_no_body_under_a_limit_of_tokens() {
+        let (router, _heard) = heard_pair_router(Sends::BothAtOnce).await;
+        limiting_tokens_on(&router.policy_registry);
+        let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let walked = walks_of_one_pair(&router, None, &caller).await;
+        assert_eq!(walked, (0, StatusCode::OK));
+    }
+
+    /// A pair the route tries again is placed again and sized once under a
+    /// limit of tokens: each retry's placement reads the size that the
+    /// first attempt's left in the request's cell.
+    #[tokio::test]
+    async fn a_retried_pair_is_sized_once_under_a_limit_of_tokens() {
+        let refusing = StatusCode::SERVICE_UNAVAILABLE;
+        let prefill_url = healthy_stub(Shape::Parallel, PdSide::Prefill).await;
+        let (decode_url, arrivals) = refusing_stub(refusing).await;
+        let router = quick_retry_router();
+        let _heard = hearing_pairs_on(&router.policy_registry, false);
+        register_pd_pair(&router, prefill_url, decode_url);
+        limiting_tokens_on(&router.policy_registry);
+        let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+        let walked = walks_of_one_pair(&router, Some(&caller), &caller).await;
+
+        let attempts = arrivals.lock().unwrap().len();
+        assert_eq!(attempts, router.retry_config.max_retries as usize);
+        assert_eq!(walked, (1, refusing), "tried again, and sized once");
     }
 
     /// Both sides at once: the engine hears the prefill's dispatch and the

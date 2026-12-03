@@ -1330,6 +1330,49 @@ fn the_applied_document_says_whether_a_binding_names_a_target() {
     assert!(!AppliedSpec::unbound().names_target());
 }
 
+/// A generation limits tokens where an admission that is on writes a limit
+/// of `tokens_per_minute`. A limit of requests alone is none, and neither
+/// is a limit of an admission that is off. No document that validates
+/// holds a limit of an admission that is on yet, so a preset's generation
+/// says no, as the generation no document was applied to does.
+#[test]
+fn a_generation_limits_tokens_where_an_admission_that_is_on_writes_such_a_limit() {
+    let limits = |admissions: &[&str]| {
+        let read = |text: &&str| serde_json::from_str::<Admission>(text).expect("an admission");
+        let admissions: Vec<Admission> = admissions.iter().map(read).collect();
+        limits_tokens(admissions.iter())
+    };
+    let of_tokens =
+        r#"{"enabled":true,"limits":[{"requests_per_minute":5},{"tokens_per_minute":9000}]}"#;
+    let of_requests = r#"{"enabled":true,"limits":[{"requests_per_minute":5}]}"#;
+    let off = r#"{"limits":[{"tokens_per_minute":9000}]}"#;
+    assert!(limits(&[of_tokens]));
+    assert!(limits(&[of_requests, off, of_tokens]));
+    assert!(!limits(&[of_requests, off, r#"{"enabled":true}"#]));
+    assert!(!limits(&[]));
+
+    let mut preset = PolicySpec::preset("random").expect("a preset of this build");
+    preset.generation = 1;
+    let applied = AppliedSpec::validate(&preset).expect("the document validates");
+    assert!(!applied.limits_tokens());
+    assert!(!AppliedSpec::unbound().limits_tokens());
+}
+
+/// The word is stored where a generation is made. No document whose
+/// admission is on and writes a limit validates yet, so this generation is
+/// made of a preset's engine, with the limit written behind the validation.
+#[test]
+fn a_generation_stores_its_limits_word_where_it_is_made() {
+    let mut limited = PolicySpec::preset("random").expect("a preset of this build");
+    limited.generation = 1;
+    let built = limited.built(&STOCK, &[]).expect("the document validates");
+    let digest = limited.digest().expect("the document has a digest");
+    let of_tokens = r#"{"enabled":true,"limits":[{"tokens_per_minute":9000}]}"#;
+    let budget = serde_json::from_str(of_tokens).expect("an admission");
+    limited.admissions.insert("budget".to_owned(), budget);
+    assert!(AppliedSpec::of(&limited, digest, built).limits_tokens());
+}
+
 /// What the bindings say of the overload switch, taken together, is
 /// decided when the document is applied. A binding with no block, or a
 /// block that names no switch, says on. Every binding off says off, and
