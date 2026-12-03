@@ -120,6 +120,20 @@ fn take_out_gone_script_takes_an_id_out_only_while_its_record_is_gone() {
     );
 }
 
+#[test]
+fn the_scripts_built_once_carry_the_hash_of_their_texts() {
+    for (built, text) in [
+        (&*STORE_IF_OPEN, store_if_open_script()),
+        (&*CREATE_ITEM, CREATE_ITEM_SCRIPT.to_string()),
+    ] {
+        assert_eq!(
+            built.get_hash(),
+            redis::Script::new(&text).get_hash(),
+            "the script built once is the script of its text: {text}"
+        );
+    }
+}
+
 /// Both sides of the take-out's check on a live server: an id whose record
 /// stands (a response stored again under it since the read that found it
 /// gone) stays in the index, an id whose record is gone leaves it. The plain
