@@ -29,7 +29,7 @@ pub fn ripple() -> Format {
         .transition("calls", "call_open", "calls")
         .calls(CallSyntax::Json)
         .opens_turn("<|im_start|>assistant")
-        .with_layout(super::calls_layout("\n"))
+        .with_layout(super::thought_layout("</think>", "\n\n", "\n"))
 }
 
 #[cfg(test)]
@@ -146,5 +146,16 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn the_layout_is_the_one_qwen3_gives_the_checkpoint() {
+        // The table moves how a marker out of its place reads, not how the structural tags write
+        // a turn: a forced call after the thought, and a prompt that closed it, are read with the
+        // layout `qwen3` gives the checkpoint under the JSON syntax.
+        assert_eq!(
+            ripple().layout(),
+            crate::formats::qwen3(CallSyntax::Json).layout()
+        );
     }
 }

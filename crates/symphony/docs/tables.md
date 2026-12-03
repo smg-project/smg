@@ -74,6 +74,8 @@ What sets the table apart from `qwen3` is how the family reads a marker out of i
 
 Everything else reads as under `qwen3`: a `</think>` in the content stays content, a call with no
 `arguments` member takes an empty object, and a turn with no thought is content.
+The structural tags write a turn as under `qwen3` too: the table carries the layout `qwen3` gives
+the checkpoint.
 
 ## DeepSeek V4.1 (`deepseek_v4_1`)
 
