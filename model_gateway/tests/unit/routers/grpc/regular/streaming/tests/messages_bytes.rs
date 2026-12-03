@@ -119,6 +119,7 @@ async fn stream_bytes(scenario: &MessagesScenario) -> Vec<u8> {
         model: scenario.model.to_string(),
         created: 1,
         weight_version: None,
+        selection: None,
     };
     let spec = MessagesResponseSpec {
         prompt_tokens: 0,
@@ -211,6 +212,7 @@ async fn ready_engine_messages_share_a_frame_after_the_first_token_on_the_messag
         model: "fixture-model".to_string(),
         created: 1,
         weight_version: None,
+        selection: None,
     };
     let processor = processor(false);
     let reading = async {

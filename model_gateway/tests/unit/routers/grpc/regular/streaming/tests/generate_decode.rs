@@ -212,6 +212,7 @@ async fn stream_with_failing_decode(
             model: MODEL.to_string(),
             created: 1,
             weight_version: None,
+            selection: None,
         };
         let source = StreamSource::new(None, &dispatch, metrics_labels::ENDPOINT_GENERATE);
         utils::send_stream_failure(&tx, failure, &source).await;

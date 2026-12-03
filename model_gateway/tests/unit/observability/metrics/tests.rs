@@ -690,7 +690,7 @@ fn a_streamed_answer_files_its_first_token_under_its_picks_class() {
     }
     let recorder = builder.build_recorder();
     let handle = recorder.handle();
-    let class = crate::policies::selection_tag::PickClass {
+    let class = PickClass {
         selection: "cache-aware-default",
         outcome: "deepest_holder",
     };
@@ -1756,6 +1756,7 @@ fn the_stream_timing_set_renders_the_same_through_kept_handles() {
                 input_tokens,
                 cached_tokens: input_tokens.map(|input| input / 10),
                 output_tokens,
+                selection: None,
             });
         }
         Metrics::record_streaming_metrics(StreamingMetricsParams {
