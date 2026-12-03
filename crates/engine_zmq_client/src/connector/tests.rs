@@ -3116,9 +3116,12 @@ async fn a_blocked_input_refuses_add_requests_past_the_byte_bound() {
 /// a whole window although no single write did.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slow_input_that_keeps_accepting_still_refuses_past_the_byte_bound() {
-    const PADDING: usize = 8;
+    const PADDING: usize = 6;
+    // A window of its own, wide enough that no 64 MiB write nears it on a
+    // loaded host.
+    const WINDOW: Duration = Duration::from_millis(600);
     let (client, mut engine, _ns) = connect().await;
-    client.set_send_timeout(SEND_WINDOW);
+    client.set_send_timeout(WINDOW);
     client.set_input_queue_limit(usize::MAX, 1 << 20);
     for _ in 0..PADDING {
         let (request, aux) = large_request("slow-padding");
@@ -3134,13 +3137,13 @@ async fn a_slow_input_that_keeps_accepting_still_refuses_past_the_byte_bound() {
             )
             .unwrap();
     }
-    // Each frame is read within half a window of the last: no write stalls
+    // Each frame is read within a third of a window of the last: no write stalls
     // a whole window.
     #[expect(clippy::disallowed_methods, reason = "the reader is awaited below")]
     let reader = tokio::spawn(async move {
         for _ in 0..=PADDING {
             engine.recv().await.unwrap();
-            tokio::time::sleep(SEND_WINDOW / 2).await;
+            tokio::time::sleep(WINDOW / 3).await;
         }
         engine
     });
@@ -3152,10 +3155,10 @@ async fn a_slow_input_that_keeps_accepting_still_refuses_past_the_byte_bound() {
     let (behind, big) = tokio::join!(behind, async {
         // Until the add behind has waited a whole window in the queue, while
         // the write in progress has not: only the new check is tripped.
-        let deadline = std::time::Instant::now() + 10 * SEND_WINDOW;
+        let deadline = std::time::Instant::now() + 10 * WINDOW;
         loop {
             let oldest = client.inner.waiting_since.lock().front().copied();
-            if oldest.is_some_and(|since| since.elapsed() >= SEND_WINDOW) {
+            if oldest.is_some_and(|since| since.elapsed() >= WINDOW) {
                 break;
             }
             assert!(
@@ -3166,7 +3169,7 @@ async fn a_slow_input_that_keeps_accepting_still_refuses_past_the_byte_bound() {
         }
         let writing = *client.inner.writing_since.lock();
         assert!(
-            writing.is_none_or(|since| since.elapsed() < SEND_WINDOW),
+            writing.is_none_or(|since| since.elapsed() < WINDOW),
             "a single write stalled a window, which the old check already refuses on"
         );
         let started = std::time::Instant::now();
@@ -3187,7 +3190,7 @@ async fn a_slow_input_that_keeps_accepting_still_refuses_past_the_byte_bound() {
     let error = big.err().expect("the waiting payload would pass the bound");
     assert!(matches!(error, Error::EngineInputFull { .. }), "{error:?}");
     assert!(
-        waited < SEND_WINDOW / 2,
+        waited < WINDOW / 2,
         "refused at once, not after a window: {waited:?}"
     );
     assert!(client.is_alive());

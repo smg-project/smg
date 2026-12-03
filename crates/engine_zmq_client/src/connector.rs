@@ -985,8 +985,8 @@ impl<P: EngineProtocol> ClientInner<P> {
                 bytes = waiting,
                 limit_frames = limit.frames,
                 limit_bytes = limit.bytes,
-                "engine input blocked and its queue at the bound; refusing new requests \
-                 until the engine reads again"
+                "engine input blocked (a write or the oldest waiting add pending a send \
+                 window) and its queue at the bound; refusing new requests until it drains"
             );
         }
         Err(Error::EngineInputFull {
@@ -1928,9 +1928,11 @@ impl<P: EngineProtocol> Client<P> {
     /// wire carries). Nothing answers it, no stream is opened, no registration
     /// or in-flight slot is taken; the frame is admitted against the input
     /// queue bound and counted while it waits, as an add frame is (see
-    /// `ClientInner::admit_add`): once the engine has stopped reading for
-    /// a whole send window, a frame that would take the waiting payload past
-    /// the bound is refused at once rather than parked and delivered later.
+    /// `ClientInner::admit_add`): once a write has been pending a whole send
+    /// window, or the oldest waiting frame has waited one (an engine that
+    /// stopped reading, or reads slower than the frames come), a frame that
+    /// would take the waiting payload past the bound is refused at once
+    /// rather than parked and delivered later.
     /// The unconditional [`Self::set_input_byte_limit`] also applies, returning
     /// [`Error::EngineInputBytesFull`] even if input is not blocked.
     pub async fn send_typed(
@@ -2447,8 +2449,16 @@ async fn run_input_writer<P: EngineProtocol>(
                 return;
             }
         };
-        if result.is_ok() {
-            // Local queue admission resumed: an episode of refusals is over.
+        // Local queue admission resumed: an episode of refusals is over, once
+        // no add waits behind the writes for a whole window either (an
+        // input that accepts, but slower than the adds come, stays blocked).
+        let send_timeout = *inner.send_timeout.lock();
+        let still_behind = inner
+            .waiting_since
+            .lock()
+            .front()
+            .is_some_and(|since| since.elapsed() >= send_timeout);
+        if result.is_ok() && !still_behind {
             let refused = inner.refused.swap(0, Ordering::AcqRel);
             if refused > 0 {
                 warn!(
