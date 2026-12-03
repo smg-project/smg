@@ -362,10 +362,12 @@ pub(crate) trait CallAssembler: std::fmt::Debug + Send + Sync {
     /// call was not left open, and its end says `Closed`. `cut` says the output's end is a cut
     /// and not the model's own stop: a value that more bytes could have continued (a number)
     /// is whole at the stop alone. The XML syntax's call ends at the model's own stop too where
-    /// a parameter was written and every element the model opened is closed, since its closing
-    /// tag carries nothing of the arguments. Every other syntax closes a call with bytes of its
-    /// own, and one the output's end reaches before them is open.
-    fn ends_with_the_output(&self, _cut: bool) -> bool {
+    /// a parameter was written, every element the model opened is closed and every parameter
+    /// the function's schema lists as `required` is written, since its closing tag carries
+    /// nothing of the arguments. Every other syntax closes a call with bytes of its
+    /// own, and one the output's end reaches before them is open. `declared` is the request's
+    /// record, for a syntax whose answer reads the function's schema.
+    fn ends_with_the_output(&self, _cut: bool, _declared: &Declared) -> bool {
         false
     }
 
@@ -1795,7 +1797,8 @@ impl Engine {
         let mut finished: Events<'static> = std::mem::take(&mut self.scratch);
         let mut as_marker = closed == Closed::Marker;
         // Asked before the ending takes the call: whether the output's end is the call's own.
-        let own_end = closed != Closed::Marker && call.ends_with_the_output(closed == Closed::Cut);
+        let own_end = closed != Closed::Marker
+            && call.ends_with_the_output(closed == Closed::Cut, &self.declared);
         let taken = match closed {
             Closed::Marker => call.close(terminal, &mut finished),
             Closed::Stop => {
