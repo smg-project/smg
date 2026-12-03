@@ -262,8 +262,9 @@ pub struct LeaseRecord {
     ///
     /// No replication entry of a lease's record exists yet, so none is
     /// written for the word: the entry that carries a record will carry
-    /// it. No wire carries the word either, and a stock controller
-    /// restores no lease: the store's restore door
+    /// it. No wire carries the word either: a lease a stock controller
+    /// restores from a gateway's `Hello` pages reads as one its profile
+    /// was told of. The store's restore door
     /// ([`MemoryStore::restore`](crate::store::MemoryStore::restore))
     /// files a record as its caller wrote it, with no decode side.
     ///
@@ -290,6 +291,17 @@ impl LeaseRecord {
     /// place. No caller asks then, since a lease moves once.
     pub fn target_at(&self, index: u8) -> Option<(WorkerId, u16)> {
         self.picked.at(self.target, self.lease.target_index, index)
+    }
+
+    /// The index at which the pick holds the target `page` books, as a
+    /// `Dispatched` names it ([`Self::target_at`]): `page` is what a
+    /// gateway's page states of the lease. `None` where this pick holds
+    /// no such target.
+    #[cfg(feature = "controller")]
+    pub(crate) fn place_of(&self, page: &Self) -> Option<u8> {
+        let named = page.target_at(page.lease.target_index)?;
+        let mut places = (0..).map_while(|at| Some((at, self.target_at(at)?)));
+        places.find_map(|(at, held)| (held == named).then_some(at))
     }
 
     /// The record's own lease, a single's or a pair's prefill side, as the

@@ -69,6 +69,7 @@ use super::{
     generations::{
         Format, Generations, SpecRejected, Unanswered, DRY_RUNS_WAITING, WRITES_WAITING,
     },
+    hello_pages::{self, Asserted, Pages},
     lifecycle::{self, OwnFailed},
     membership::MembershipCalls,
     principal::{self, Layer, Principal},
@@ -776,6 +777,19 @@ impl LeaseHand {
     /// The frame reads wrong: it is refused by its field's name.
     pub(crate) fn released(&self, frame: &proto::Released) -> Result<(), Status> {
         lifecycle::released(&self.store, &self.hand, frame)
+    }
+
+    /// The inverse rule of the pages the hand's gateway said behind its
+    /// `Hello` ([`hello_pages::release_unlisted`]).
+    pub(crate) fn release_unlisted(&self, pages: &Pages) {
+        hello_pages::release_unlisted(&self.store, &self.hand, pages);
+    }
+
+    /// One step of the restore of those pages' leases at `now`
+    /// ([`hello_pages::restore`]): how many of the step's leases stand.
+    pub(crate) fn restored(&self, step: &[Asserted], now: Instant) -> u32 {
+        let listed = |id, rank| self.objects.lists_rank(id, rank);
+        hello_pages::restore(&self.store, &self.hand, listed, step, now)
     }
 
     /// Gives `leased` up under `reason`, for an answer that does not leave

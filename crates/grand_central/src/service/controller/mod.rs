@@ -52,6 +52,7 @@ mod frame_request;
 mod gateway_places;
 mod gateways;
 mod generations;
+mod hello_pages;
 #[cfg(test)]
 #[path = "../../../tests/unit/service/controller/kv_feed/mod.rs"]
 mod kv_feed;

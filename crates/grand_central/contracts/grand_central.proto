@@ -13,11 +13,13 @@
 // FAILED_PRECONDITION, and the status message names the range and the
 // controller's own. Version 2 is the first whose frames state a request's
 // hard demands (DecideRequest.demands). Version 3 is the first whose
-// sessions take four words, each stated or told under it alone: a
-// request's named profile and its ticket (DecideRequest.named_profile,
-// DecideRequest.ticket), a ticket's turn (ControllerFrame.turns) and the
-// pages of a Hello (GatewayFrame.hello_page). The comment on each says
-// whether a build states, tells or reads it.
+// sessions take four words. Three are stated or told under a Welcome that
+// chose it: a request's named profile and its ticket
+// (DecideRequest.named_profile, DecideRequest.ticket) and a ticket's turn
+// (ControllerFrame.turns). The fourth, the pages of a Hello
+// (GatewayFrame.hello_page), is sent ahead of the Welcome, to a controller
+// whose Leader answer offers version 3. The comment on each says whether a
+// build states, tells or reads it.
 //
 // Scopes and principals: design 5.2. Three credentialed scopes, each
 // mountable on its own listener; the verified principal is transport
@@ -77,7 +79,7 @@
 // google.rpc.Status that holds it as an Any, its address the leader's
 // gateway listener as Leader tells it; on Session, the NotLeader frame
 // ahead of the status), a first frame that is not Hello or a second
-// Hello, no
+// Hello, a frame of another kind where a Hello's page is owed, no
 // protocol version in common, a floor above the term, a revision or
 // digest guard, a Decide stream of a gateway that is not present where the
 // controller leads (at its open, at its first request under a term, and an
@@ -90,7 +92,10 @@
 // reads wrong, a Released that names neither a lease nor a ticket (the
 // field's name in the message), a term floor that is not believed (the
 // same), a veto of no kind, a Hello whose veto_count is not its list's
-// length, or a DecideRequest field out of its range in this protocol version
+// length, a HelloPage that lists past its Hello's counts, lists nothing and
+// is not the last, or holds an assertion that reads wrong (the status
+// message names its field), or a DecideRequest field out of its range in
+// this protocol version
 // (the status message names the field, and the stream closes);
 // RESOURCE_EXHAUSTED a WatchWorkers
 // past its principal's ceiling of 4 open watches or past the replica's
@@ -98,13 +103,15 @@
 // Decide stream past its gateway's Welcome.max_decide_streams, a Session
 // frame over the transport's limit of 4 MiB a message, a Decide frame over
 // 64 KiB as encoded, or a ceiling of the controller's: a Hello past 4,096
-// present gateways, a Hello that lists more than 4,096 vetoes or more than
+// present gateways, a Hello that counts more than 65,536 leases or more
+// than 65,536 pins, a Hello that lists more than 4,096 vetoes or more than
 // eight kinds for one worker, a ninth kind of veto on one worker, a veto
 // past the 4,096 one gateway holds; ALREADY_EXISTS a Hello whose id collides
 // with another present gateway's, refused while that one stands, or an add
 // of a registered URL; NOT_FOUND a replace of an absent URL, or no worker
 // under the id; DEADLINE_EXCEEDED a Session stream that said no Hello within
-// 5 s of its open, or a Replicate stream whose standby took no part of its
+// 5 s of its open, one that owed a page of its Hello for as long or all its
+// pages for 30 s, or a Replicate stream whose standby took no part of its
 // snapshot for 60 s; UNAVAILABLE a standby not yet synced, a read a standby
 // cannot serve yet (WatchWorkers until its replica follows the leader's log,
 // a NotLeader in the status details), a leader whose store does not lead its
@@ -120,8 +127,9 @@
 // under a term the election left before its seat was taken, or a session
 // a newer one of its gateway replaced, or a worker row that moved under a
 // membership call (a second writer: read the row again); UNIMPLEMENTED a
-// call, a frame kind or a mode this build does not serve, or a spec call
-// of a controller given no spec source, by its name;
+// call, a frame kind or a mode this build does not serve, a HelloPage
+// behind a Welcome, or a spec call of a controller given no spec source,
+// by its name;
 // OUT_OF_RANGE and
 // DATA_LOSS raised by no handler. The
 // transport answers OUT_OF_RANGE itself to a request over its limit of
@@ -196,9 +204,14 @@ message GatewayFrame {
   }
 }
 
-// What the gateway holds. Its standing vetoes ride this frame. No HelloPage
-// is sent (design 5.2): the page's case stays unsent in the oneof, and the
-// lease and pin counts size no restore.
+// What the gateway holds. Its standing vetoes ride this frame, and its
+// leases the pages behind it (HelloPage): a Hello that counts a lease or a
+// pin, on a session of protocol 3, is followed by them, and its Welcome by
+// the last. On a session of protocol 2 the two counts size nothing, and
+// the Welcome follows the Hello. On protocol 3 a Hello counts 65,536
+// leases at most, and as many pins: one past either is refused
+// RESOURCE_EXHAUSTED before a page is read. No build sends a page yet: a
+// gateway of this build counts neither.
 message Hello {
   // Must equal the principal's subject.
   string gateway_id = 1;
@@ -213,9 +226,13 @@ message Hello {
   uint32 pin_count = 9;
   // The length of `vetoes`: a Hello that counts otherwise is refused.
   uint32 veto_count = 10;
-  // A reconnect inside the grace period: restore exactly what the pages list
-  // and release at once what they omit (the inverse rule, design 4.3). The
-  // vetoes are no page's: `vetoes` below lists them whole.
+  // No build reads it. A Hello with pages is restored whole whatever it
+  // says: what the pages list is restored, and of the gateway's single
+  // leases the controller holds that they omit, each that was dispatched
+  // is released (the inverse rule, design 4.3). One that waits for its
+  // dispatch is left to its deadline, and a pair's lease stays. A Hello
+  // with no page restores and releases nothing. The vetoes are no page's:
+  // `vetoes` below lists them whole.
   bool resume = 11;
   // The gateway's release string, for the audit log.
   string version = 16;
@@ -238,11 +255,28 @@ message Locality {
 }
 
 // At most 64 KB a page (about 900 leases); the lease and pin counts in Hello
-// size the whole. Vetoes ride Hello.vetoes and never a page: no build reads
-// `vetoes` here. A gateway sends a page only on a session whose Welcome
-// chose protocol 3 or later: a controller of an older protocol ends the
-// session of a gateway that sends one. No build sends or reads a page yet:
-// a controller of this build ends that session too, on any protocol.
+// size the whole, and no page lists past either. Each page but the last
+// lists a lease or a pin. Vetoes ride Hello.vetoes and never a page: no
+// build reads `vetoes` here.
+//
+// A gateway sends its pages behind its Hello and ahead of the Welcome, and
+// only to a controller whose Leader answer offers protocol 3 or later
+// (LeaderInfo.protocol_max). That answer is the replica's that takes the
+// session where the gateway asked it on the connection it says Hello on.
+// Behind one address that stands ahead of replicas of two builds the two
+// can differ. A controller that reads no page welcomes at the Hello and
+// ends the session at the first page, UNIMPLEMENTED: the gateway then says
+// Hello again with no page.
+//
+// A controller of this build reads the pages, each within the Hello's
+// deadline of the frame before it and all within six such deadlines of the
+// Hello, and restores the leases they list
+// (LeaseAssertion). It reads past `pins` and restores none: a session's
+// pin, idle or of a request in flight, is lost at a change of leader. The
+// Welcome follows the last page. A frame of another kind in a page's place
+// ends the session with FAILED_PRECONDITION, and a page behind a Welcome
+// with UNIMPLEMENTED. A replica that does not lead reads no page: it
+// answers NotLeader where a page is owed. No build sends a page yet.
 message HelloPage {
   repeated LeaseAssertion leases = 1;
   repeated Pin pins = 2;
@@ -251,12 +285,51 @@ message HelloPage {
 }
 
 // A lease the gateway still holds, controller-minted or local (LeaseOrigin).
+//
+// A controller of this build restores a single's lease under a controller's
+// id, on a worker it lists at `dp_rank`. A side of a pair, an encode's
+// lease, a chosen side and a lease under a local id are read and not
+// restored. The restored lease keeps `lease.id`, `lease.kind`,
+// `lease.session_key`, `lease.tokens` and `request_id`. Its pick is the one
+// target `worker_id` and `dp_rank` name, held as the pick's first:
+// `lease.target_index` is not read. It stands under the spec in force at
+// the restore: `lease.generation` and `lease.dispatch_ttl_ms` are not read.
+//
+// A lease the controller holds already under `lease.id` stays as it is
+// held. It counts as restored, whatever worker of those it lists at that
+// rank this message names. One whose message names a worker it does not
+// list stays as held and is not counted. One exception: a lease it holds
+// as waiting, where `dispatched` is true, is dispatched on the target of
+// its pick that `worker_id` and `dp_rank` name. Where its pick holds no
+// such target it stays as held.
+//
+// A lease the controller remembers behind its dispatch deadline, as the
+// leader that issued it can, stands on the target of its remembered pick
+// that `worker_id` and `dp_rank` name. A remembered pick that holds no such
+// target restores nothing.
+//
+// An assertion that reads wrong ends the session with INVALID_ARGUMENT by
+// its field's path, and nothing is restored: no lease, a side or a kind
+// this version does not know, a `lease.id` or a `worker_id` of 0, a
+// `dp_rank` past sixteen bits, a `request_id` over 256 bytes, and a
+// `lease.term` that is not the term the id was minted under.
 message LeaseAssertion {
   Lease lease = 1;
   bytes request_id = 2;
   fixed64 worker_id = 3;
   uint32 dp_rank = 4;
+  // The gateway sent the request. The lease is restored as dispatched at
+  // the restore: it books its worker from there. One not yet sent is
+  // restored by its own Dispatched frame, while its controller remembers
+  // it: 120 seconds, and the last 4,096 such leases of one of its files.
+  // A controller that did not issue the lease holds the one target this
+  // message names as the first of its pick: a Dispatched whose
+  // `target_index` is 0 files the lease, and one at another index files
+  // nothing. A gateway lists a lease that waits on the first target of its
+  // pick, the one a Dispatched names by index 0.
   bool dispatched = 5;
+  // No build reads it: a restored lease is dated at its restore, as an
+  // issue is dated where its controller files it.
   uint32 age_ms = 6;
   // The side stands chosen: a pair's decode side that its first decision
   // named and no dispatch booked (DecideRequest.decode_later). It books
@@ -365,7 +438,11 @@ message Welcome {
   uint32 dispatch_ttl_ms = 10;
   // How often the gateway polls Leader for its term floor.
   uint32 leader_poll_ms = 11;
+  // How many of the leases the Hello's pages listed stand restored: held
+  // already, filed again, or remembered for their Dispatched. 0 where the
+  // Hello sent no page.
   uint32 leases_restored = 12;
+  // No build restores a pin: 0.
   uint32 pins_restored = 13;
   // How many of the Hello's vetoes the controller holds: fewer than listed
   // when an entry had nothing remaining, repeated another, or named a worker

@@ -383,7 +383,9 @@ A gateway you host can call the standalone service. Use the generated client or 
 - A new session replaces the earlier one for that gateway. Hello can restore vetoes.
 - The controller pushes its policy spec behind every `Welcome` where it holds one, and again at each generation that enters. A session welcomed ahead of the spec's bytes is pushed them when they arrive. It waits for no `SpecAck`.
 - A `SpecAck` ends nothing. The session keeps the last one, and `GetPolicySpec` lists it for each gateway whose session stands.
-- Lease and pin restoration via `HelloPage` is unserved.
+- A `Hello` on protocol 3 that counts a lease or a pin is followed by its `HelloPage` frames, ahead of the `Welcome`. The controller restores the single leases they list, and `Welcome.leases_restored` counts them.
+- No pin is restored, and no pair's lease. [When a gateway meets a new leader](guarantees.md#when-a-gateway-meets-a-new-leader) has the rules.
+- The reference client sends no page yet: a gateway that follows a controller through this crate restores nothing.
 
 **`Decide`.**
 
@@ -596,7 +598,7 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 
 **A pair's later decode.**
 
-- A request that states a later decode (`Constraints::decode_later`) states it on its frame, over a session of protocol 2 or later.
+- A request that states a later decode (`Constraints::decode_later`) states it on its frame, over a session of protocol 2 or 3: the two this build's hello offers.
 - The controller then issues the prefill's lease alone. `decode_chosen` answers `true`, and `dispatched_decode` books the decode at its send. A decode never sent leaves with its prefill.
 - Over a session welcomed outside the range its hello offered, the frame states none, and a controller that predates the word reads none. Either issues both sides. `decode_chosen` answers `false` for both, and the handle does not tell them apart.
 - The word is the host's own to state. A single request that states it is held as a single.
@@ -677,7 +679,7 @@ let placement = asked.place(&request)?;
 - One call asks the controller once. The route's own rule crosses in no frame.
 - The call asks for a single request, for a pair and for an encode request. The host's engine decides an encode request that names its worker.
 - A request with items beside facts or classes of another length than their list is not asked. The host's engine declines it. Where they turn so across the wait, the answer is given up, whatever it says.
-- A pair states the later decode where its request asks its decode again and the host's policy spec picks the decode behind the prefill. The session must be of protocol 2 or later. Its decode then stands chosen, and the controller books it at its send.
+- A pair states the later decode where its request asks its decode again and the host's policy spec picks the decode behind the prefill. The session must be of protocol 2 or 3. Its decode then stands chosen, and the controller books it at its send.
 - A handle its host asks by itself states its request's own word over such a session: [Holding a decision](#holding-a-decision) has its rule.
 - Its decode call stands in two halves too. The next section has it.
 - An `Asked` that is dropped unplaced releases the answer's lease.
