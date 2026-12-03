@@ -7,7 +7,7 @@ const EVENT_WORKFLOW = '.github/workflows/api-review-events.yml';
 // Conservative surface detection, not a claim of semantic API compatibility.
 function apiPath(path) {
   if (!path) return false;
-  if (path.endsWith('.proto')) return true;
+  if (/\.(proto|wit|wit\.in)$/.test(path)) return true;
   if (/(^|\/)(tests?|benches|examples)(\/|$)/.test(path) || /(_test\.go|\.md|\.rst)$/.test(path)) return false;
   return /^(crates\/protocols\/src\/|model_gateway\/src\/(endpoints\/|routers\/|admin\/|config\/|cli\/|middleware\/|server(?:\/|\.rs$))|grpc_servicer\/smg_grpc_servicer\/|clients\/(python\/smg_client\/|rust\/src\/|java\/src\/main\/|openapi-gen\/src\/)|bindings\/(python\/src\/|golang\/))/.test(path)
     || ['scripts/api_review.cjs', '.github/workflows/api-review-events.yml', '.github/workflows/api-review-approval.yml'].includes(path);
@@ -47,9 +47,13 @@ async function pullNumbers({github, context}) {
   }
   let pulls = run.pull_requests || [];
   if (!pulls.length) {
-    pulls = await github.paginate(github.rest.repos.listPullRequestsAssociatedWithCommit, {
+    const associated = await github.paginate(github.rest.repos.listPullRequestsAssociatedWithCommit, {
       ...context.repo, commit_sha: run.head_sha, per_page: 100,
     });
+    // An association may instead be the merged PR that introduced this commit.
+    pulls = associated.filter(pr => pr.state === 'open' && pr.head.sha === run.head_sha
+      && pr.head.ref === run.head_branch
+      && pr.head.repo?.owner?.login === run.head_repository?.owner?.login);
   }
   // Fork runs can omit pull_requests and report a commit not yet indexed by the API.
   if (!pulls.length && run.head_repository?.owner?.login && run.head_branch) {
@@ -90,14 +94,15 @@ async function evaluate({github, context, core}, number, expectedHead) {
     // Checks belong to commits, not PRs. Evaluate every open PR sharing this
     // head so a passing unrelated diff cannot overwrite a missing approval.
     const targets = pr.state === 'open' ? [pr] : [];
-    const associated = await github.paginate(github.rest.repos.listPullRequestsAssociatedWithCommit,
-      {...repo, commit_sha: sha, per_page: 100});
-    for (const other of associated) {
+    const openPulls = await github.paginate(github.rest.pulls.list,
+      {...repo, state: 'open', per_page: 100});
+    for (const other of openPulls) {
       if (other.number === number || other.state !== 'open' || other.head.sha !== sha) continue;
       const {data: peer} = await github.rest.pulls.get({...repo, pull_number: other.number});
       if (peer.state === 'open' && peer.head.sha === sha) targets.push(peer);
     }
-    let passed = true;
+    // A close event must not leave a passing check for an unreviewed commit.
+    let passed = targets.length > 0;
     const summaries = [];
     for (const target of targets) {
       const pull_number = target.number;

@@ -9,7 +9,7 @@ counts. Existing repository review requirements still apply independently.
 
 Detection is deliberately conservative: it monitors HTTP protocol types,
 routes, handlers, gateway configuration and CLI, gRPC schemas and servicers,
-client SDKs, language bindings, and the approval workflow itself. Renames check
+WIT plugin interfaces, client SDKs, language bindings, and the approval workflow itself. Renames check
 both paths, and deletions count. Tests and documentation alone do not normally
 trigger it. This is path-based detection, not a semantic compatibility check:
 use the `api-change` label for API behavior changes outside the monitored paths.
@@ -36,7 +36,8 @@ artifacts or caches are consumed by the privileged workflow.
 
 Both workflows must first be merged into the default branch. Then add
 **API review approval** (GitHub Actions) to the repository ruleset's required
-status checks. This PR does not change repository settings. As with other
+status checks, and create the `api-change` label for manual API review requests.
+This PR does not change repository settings. As with other
 Actions checks, workflow changes require trusted review; a check name alone
 is not an independent authorization boundary against writable workflows.
 

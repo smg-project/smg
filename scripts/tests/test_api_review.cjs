@@ -34,6 +34,8 @@ test('monitors interfaces and policy, without treating test and documentation ed
   assert.ok(apiPath('bindings/python/src/smg/router_args.py'));
   assert.ok(apiPath('clients/python/smg_client/types/chat.py'));
   assert.ok(apiPath('scripts/api_review.cjs'));
+  assert.ok(apiPath('crates/grand_central/contracts/smg-policy.wit.in'));
+  assert.ok(apiPath('crates/wasm/src/interface/spec.wit'));
   assert.equal(apiPath('bindings/golang/client_test.go'), false);
   assert.equal(apiPath('model_gateway/tests/api/chat.rs'), false);
   assert.equal(apiPath('bindings/python/README.md'), false);
@@ -99,9 +101,10 @@ test('fork events resolve through GitHub metadata without reading artifacts or P
   f.context.payload = {workflow_run: {path: '.github/workflows/api-review-events.yml',
     event: 'pull_request_review', head_sha: sha, pull_requests: [],
     head_branch: 'change', head_repository: {owner: {login: 'contributor'}}}};
-  f.state.associated = [{number: 7}];
+  const head = {sha, ref: 'change', repo: {owner: {login: 'contributor'}}};
+  f.state.associated = [{number: 7, state: 'open', head}];
   assert.deepEqual(await pullNumbers(f), [7]);
-  f.state.associated = [];
+  f.state.associated = [{number: 3, state: 'closed', head: {...head, sha: 'old'}}];
   f.state.pulls = [{number: 7}];
   assert.deepEqual(await pullNumbers(f), [7]);
   f.context.payload.workflow_run.path = '.github/workflows/untrusted.yml';
@@ -112,7 +115,9 @@ test('fork events resolve through GitHub metadata without reading artifacts or P
 test('PRs sharing a head cannot overwrite each other with an unrelated passing diff', async () => {
   const f = fixture([{filename: 'README.md'}]);
   const peer = {...f.state.pr, number: 2};
-  f.state.associated = [peer];
+  // A commit on the default branch only associates with its merged introducing PR.
+  f.state.associated = [{...peer, number: 3, state: 'closed'}];
+  f.state.pulls = [f.state.pr, peer];
   f.github.rest.pulls.get = async params => ({data: params.pull_number === 2 ? peer : f.state.pr});
   f.github.paginate = async (method, params) => {
     if (method === 'files' && params.pull_number === 2) return [{filename: 'crates/protocols/src/chat.rs'}];
@@ -127,4 +132,12 @@ test('PRs sharing a head cannot overwrite each other with an unrelated passing d
   const count = f.state.checks.length;
   await evaluate(f, 1, 'old');
   assert.equal(f.state.checks.length, count);
+});
+
+test('closing an unapproved PR without open peers cannot publish success', async () => {
+  const f = fixture();
+  f.state.pr.state = 'closed';
+  await evaluate(f, 1, sha);
+  assert.equal(f.state.checks.at(-1).conclusion, 'failure');
+  assert.equal(f.state.comments.length, 0);
 });
