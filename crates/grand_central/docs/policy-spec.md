@@ -254,7 +254,7 @@ A host that loaded `team-scorer` runs the spec. See [Name a plugin in a spec](ex
 
 An *admission* is a hold, a list of rate limits, or both, and bindings name it. `admissions` lists up to 16 of them, each under a name written as a signal's name is. The validator checks each one's shape. No build counts a limit yet: an admission that is on and states one is refused.
 
-One that is on under `log-only` runs in a host that links the library. The engine judges each request of a held band against the lines and counts it as `passed` or `would-hold`. It places the request at once. An SMG gateway and the standalone service still refuse one that is on.
+One that is on under `log-only` runs in an SMG gateway and in a host that links the library. The engine judges each request of a held band against the lines and counts it as `passed` or `would-hold`. It places the request at once. The standalone service still refuses one that is on.
 
 Under `log-only` a judged request books no part of a line: its part reaches the line at its send. So requests that arrive together are judged against the same room, and `would-hold` reads low under a burst. [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) lists what holds in a host that links the library.
 
@@ -311,7 +311,7 @@ A limit is a budget for a minute:
 An admission that is on is refused as not in this build in these cases:
 
 - Under a host that states no priority band. The example below shows that refusal.
-- Under a host whose catalog says `keying_by_binding`. An SMG gateway and the standalone service both say it, and each keeps the refusal until a gateway shows an admission's counts.
+- Under the standalone service. Its load reports restate no line yet, so it keeps the refusal.
 - In a build without the `in-process` feature, which holds no engine over worker lists.
 - `mode: enforce`, under a host that does not hold requests.
 - A `share` under 1, under `mode: log-only`.
@@ -378,6 +378,8 @@ bindings:
 admissions.batch.enabled: an admission that is on, under a host that states no priority band is not in this build
 ```
 
+An SMG gateway states each request's band, so it runs such a spec. Its metrics endpoint shows what each admission counts: [Admissions](metrics.md#admissions) lists the six families.
+
 An admission may state limits alone. Here each tenant has 600 requests and two million tokens a minute, and all tenants together have thirty million tokens. The admission is off, so nothing is counted:
 
 ```yaml
@@ -400,7 +402,7 @@ bindings:
     admission: shared
 ```
 
-[The admission step](admission.md) is the hold's design. This section is three of its pieces: the section's shape, the lines under `log-only`, and the hold under `enforce` in a host that holds requests. [The rate limit](rate-limit.md) is the limit's design, and this section is the shape of its list.
+[The admission step](admission.md) is the hold's design. This section is four of its pieces: the section's shape, the lines under `log-only`, what a gateway reads, and the hold under `enforce` in a host that holds requests. [The rate limit](rate-limit.md) is the limit's design, and this section is the shape of its list.
 
 ## Bindings
 
@@ -513,7 +515,7 @@ A binding can take requests by their tenant or by their priority band. Both fiel
 - So a spec that matches by a tenant loads there under clients that state none, and takes none of their requests. Each goes to the next binding that takes it.
 - A host that embeds the engine says what it states on its stage catalog. [The extending page](extending.md#what-a-host-says-on-its-catalog) names the two calls.
 
-An SMG gateway states the tenant, and the band where its priority scheduler is on. A pair's request states both as a single request does, on the HTTP pair routes and on the gRPC pair route. A tenant id is the gateway's own key for the caller, in one of four forms.
+An SMG gateway states the tenant and the band, with its priority scheduler on or off. A pair's request states both as a single request does, on the HTTP pair routes and on the gRPC pair route. A tenant id is the gateway's own key for the caller, in one of four forms.
 
 | Form | The caller |
 |---|---|
@@ -522,7 +524,7 @@ An SMG gateway states the tenant, and the band where its priority scheduler is o
 | `ip:<address>` | A caller known by its address alone. |
 | `anonymous` | A caller the gateway knows nothing of. |
 
-A priority band is the class the priority scheduler admits the request under, by the numbers the plugin contract names. The class is the one the `x-smg-priority` header names, held under the tenant's `max_class`. So `priority: { min: 100 }` takes the interactive and the system class.
+A priority band is the request's class, by the numbers the plugin contract names. The class is the one the `x-smg-priority` header names, held under the tenant's `max_class` in the priority scheduler's settings. Both are read with that scheduler off too. So `priority: { min: 100 }` takes the interactive and the system class.
 
 | Class | Band |
 |---|---|
@@ -531,19 +533,22 @@ A priority band is the class the priority scheduler admits the request under, by
 | `interactive` | 100 |
 | `system` | 200 |
 
-The gateway refuses four spec values, at its start and in a spec its controller pushes. Each refusal names the field's path, its value and the reason.
+The gateway refuses three spec values, at its start and in a spec its controller pushes. Each refusal names the field's path, its value and the reason.
 
 - A `match.tenant` in none of the four forms.
 - A `header:` key while `tenant_resolution.trust_tenant_header` is off. No request has that form then.
-- A `match.priority` while `priority_scheduler_enabled` is off. No request has a class then.
 - A `match.priority` range that holds none of the four bands.
 
 Each id of a canary's `tenants` is held to the first two rules, under the path `canary.tenants`.
 
+The gateway reads a band's class by the priority scheduler's settings. Where it cannot read them, its start refuses a spec that reads a band. Such a spec has an admission that is on and states a line, under `log-only` too, or a binding with a `match.priority`. The refusal names that field, the setting, its file and the reason.
+
+Under any other spec the gateway starts and says one warning. A spec its controller pushes later is not held to the refusal: every request is in band 0 under it.
+
 Five limits stand.
 
 - A tenant is compared by a 64-bit fingerprint of its key. The gateway hands the engine no text of it, and a plugin sees the fingerprint alone. Where the gateway asks its controller, the ask states that fingerprint and the band, and no text of the key.
-- The gateway reads a caller only where the spec reads it. A plugin sees a tenant's fingerprint under a spec with a `match.tenant` or a canary by `tenants`. It sees a band under one with a `match.priority`. Under any other spec it sees neither.
+- The gateway reads a caller only where the spec reads it. A plugin sees a tenant's fingerprint under a spec with a `match.tenant` or a canary by `tenants`. It sees a band under one with a `match.priority` or an admission that is on. Under any other spec it sees neither.
 - A request of a route that resolves no tenant states no caller, as a deep health probe does. It is of no tenant and in band 0.
 - An encode request states no caller yet. It is of no tenant and in band 0. So a binding under `epd` takes neither field yet: [the refusals](#a-pair-beside-a-match-on-the-request).
 - If the scheduler fails to start, the gateway admits by its plain limit. A request's band is still its header's class under its tenant's `max_class`.
@@ -1283,7 +1288,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | `canary.tenants` | Any value, under a host that states no tenant. | Tenant ids, each once. |
 | `override` | `allowed` in a host that hands the engine no name. | See [A request that names its profile](#a-request-that-names-its-profile). |
 | A binding's `admission.enabled` | `true`. Name an admission of `admissions` instead. | The block v1 reserved: `{ enabled: false }` names no admission. |
-| `admissions.NAME.enabled` | `true`, under a host that states no band or says `keying_by_binding`. | See [Admissions](#admissions). |
+| `admissions.NAME.enabled` | `true`, under a host that states no band, or under the standalone service. | See [Admissions](#admissions). |
 | `admissions.NAME.mode` | `enforce`, under a host that does not hold requests. | `log-only`. |
 | `admissions.NAME.share` | A value under 1, on an admission that is on under `log-only`. | Above 0, at most 1. |
 | `admissions.NAME.limits` | A limit of an admission that is on. No build counts a limit yet. | See [Admissions](#admissions). |

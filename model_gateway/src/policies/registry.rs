@@ -580,11 +580,13 @@ impl PolicyRegistry {
         registry.supplied_document = decides && supplied;
         // A request's priority band is read under its tenant's highest
         // class, by the scheduler's settings: handed where the engine
-        // decides and the scheduler is on, and to no other registry. The
-        // start's own check read the settings ahead of this read, so a
-        // failure here is a file that changed in between: no class is
-        // handed, every request is in band 0, and one line says so.
-        if decides && config.priority_scheduler_enabled {
+        // decides, with the scheduler on or off, and to no other registry.
+        // With the scheduler on, or under a spec that reads a band, the
+        // start read the settings ahead of this read, so a failure here is
+        // a file that changed in between. At any other start this is their
+        // first read. Either way no class is handed, every request is in
+        // band 0, and one line says so.
+        if decides {
             match settings_from_config(config) {
                 Ok(settings) => {
                     let classes = StaticTenantPolicyResolver::from_settings(&settings);
@@ -1067,7 +1069,7 @@ impl PolicyRegistry {
 
     /// What a route states of a request's caller where Grand Central
     /// decides: the caller's tenant and its priority band, each where the
-    /// spec in force matches by it ([`Callers::states`]).
+    /// spec in force reads it ([`Callers::states`]).
     #[inline]
     pub(crate) fn callers(&self) -> &Callers {
         &self.callers

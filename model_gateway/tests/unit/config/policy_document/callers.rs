@@ -82,43 +82,39 @@ fn a_tenant_no_request_resolves_to_is_refused_by_its_path() {
     assert!(said.starts_with(begins), "{said}");
 }
 
-/// A `match.priority` is taken where the priority scheduler is on and the
-/// range holds a class's band, by the numbers the plugin contract names:
-/// bulk is -100, default 0, interactive 100 and system 200. A range that
-/// holds none of the four is refused: one under the lowest band, one over
-/// the highest and one between two. With the scheduler off every range
-/// is, each by the field's path, its value and the reason.
+/// A `match.priority` is taken where the range holds a class's band, by
+/// the numbers the plugin contract names: bulk is -100, default 0,
+/// interactive 100 and system 200. A range that holds none of the four is
+/// refused, by the field's path, its value and the reason: one under the
+/// lowest band, one over the highest and one between two. Each answer is
+/// the same with the priority scheduler on and off: the gateway states a
+/// request's band either way.
 #[test]
-fn a_priority_match_is_taken_under_the_scheduler_over_a_class_band() {
-    let on = gateway(true, false);
-    for range in [
-        r#"{"min":1}"#,
-        r#"{"max":-1}"#,
-        r#"{"min":200,"max":900}"#,
-        r#"{"min":-700,"max":-100}"#,
-        r#"{"min":100,"max":100}"#,
-    ] {
-        let spec = matching(&format!(r#""priority":{range}"#));
-        assert_eq!(hosted(&on, &spec), Ok(()), "{range}");
+fn a_priority_match_is_taken_over_a_class_band_with_the_scheduler_on_or_off() {
+    for scheduler in [true, false] {
+        let config = gateway(scheduler, false);
+        for range in [
+            r#"{"min":1}"#,
+            r#"{"max":-1}"#,
+            r#"{"min":200,"max":900}"#,
+            r#"{"min":-700,"max":-100}"#,
+            r#"{"min":100,"max":100}"#,
+        ] {
+            let spec = matching(&format!(r#""priority":{range}"#));
+            assert_eq!(hosted(&config, &spec), Ok(()), "{range}, {scheduler}");
+        }
+        for range in [
+            r#"{"min":201}"#,
+            r#"{"max":-101}"#,
+            r#"{"min":1,"max":99}"#,
+            r#"{"min":-99,"max":-1}"#,
+        ] {
+            let spec = matching(&format!(r#""priority":{range}"#));
+            let answer = hosted(&config, &spec);
+            let refusal = refused("priority", range, NO_BAND_IN_RANGE);
+            assert_eq!(answer, refusal, "{range}, {scheduler}");
+        }
     }
-    for range in [
-        r#"{"min":201}"#,
-        r#"{"max":-101}"#,
-        r#"{"min":1,"max":99}"#,
-        r#"{"min":-99,"max":-1}"#,
-    ] {
-        let spec = matching(&format!(r#""priority":{range}"#));
-        let answer = hosted(&on, &spec);
-        let refusal = refused("priority", range, NO_BAND_IN_RANGE);
-        assert_eq!(answer, refusal, "{range}");
-    }
-    let range = r#"{"min":1}"#;
-    let spec = matching(&format!(r#""priority":{range}"#));
-    let answer = hosted(&gateway(false, false), &spec);
-    assert_eq!(
-        answer,
-        refused("priority", range, PRIORITY_WITH_NO_SCHEDULER)
-    );
 }
 
 /// A spec whose one binding names a canary by `tenants`, the ids of a JSON
@@ -282,9 +278,9 @@ fn an_epd_canary_is_taken_by_a_share_or_a_header_and_refused_by_tenants() {
 
 /// A spec that matches by no caller is checked as it was: over the stock
 /// table and over this gateway's catalog alike, with the scheduler on or
-/// off. The catalog says the gateway states a tenant always, and a band
-/// under its scheduler alone: over it the crate's own check takes a
-/// priority match only there.
+/// off. The catalog says the gateway states a tenant and a band either
+/// way: over it the crate's own check takes a tenant match and a priority
+/// match.
 #[test]
 fn the_catalog_says_what_this_gateway_states_of_a_caller() {
     let by_size = matching(r#""prompt_tokens":{"min":8}"#);
@@ -302,7 +298,7 @@ fn the_catalog_says_what_this_gateway_states_of_a_caller() {
 
         let catalog = config.stage_table(None);
         assert!(checked(&by_tenant, &catalog));
-        assert_eq!(checked(&by_band, &catalog), scheduler);
+        assert!(checked(&by_band, &catalog), "{scheduler}");
     }
 }
 

@@ -169,12 +169,12 @@ Why the fingerprint: the engine needs who a caller is, and never the caller's te
 | Road | What it states of a prompt |
 |---|---|
 | HTTP, a typed route | A pre-tokenized body's token ids on `/generate`, and on a pair's `/v1/completions`. Else the text: for ids to one worker's `/v1/completions`, their decimal text. |
-| HTTP, a batch on those two routes | The first prompt alone. |
+| HTTP, a batch | The first prompt alone on `/generate` and on a pair's `/v1/completions`. To one worker's `/v1/completions`, every prompt: texts joined, ids as decimal text. |
 | gRPC | The prompt's token ids, exact. |
 | HTTP to one worker, with an `x-smg-routing-tokens` header | That header's ids in place of the prompt's, 512 at most. Such a request can pass with its body unread. |
 | The realtime selection | Nothing. |
 
-A batch, ids as decimal text, the header's road and the realtime selection state no true size. On the header's road a caller's own number would set its charge. So under a limit of tokens the gateway states the body's own size beside the prompt's, where its own limiter charges the route, and the limit alone reads it. It is a batch's whole size, ids by their count, and the body's where a header states ids. The realtime selection has no prompt to state: its tokens come at its lease's end.
+A batch on `/generate` and on a pair's `/v1/completions`, ids as decimal text, the header's road and the realtime selection state no true size. On the header's road a caller's own number would set its charge. So under a limit of tokens the gateway states the body's own size beside the prompt's, where its own limiter charges the route, and the limit alone reads it. It is a batch's whole size, ids by their count, and the body's where a header states ids. The realtime selection has no prompt to state: its tokens come at its lease's end.
 
 ## Log-only, and what an operator sees
 

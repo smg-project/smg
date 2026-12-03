@@ -68,6 +68,7 @@ pub(super) mod pair;
 pub(super) mod place;
 pub(super) mod policy_labels;
 mod sample;
+mod series;
 mod signals;
 mod single;
 mod stands_alone;

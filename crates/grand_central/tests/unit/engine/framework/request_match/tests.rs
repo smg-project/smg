@@ -292,6 +292,31 @@ fn the_engine_says_which_facts_of_a_caller_a_binding_asks() {
     }
 }
 
+/// An admission that is on judges a request by its band, so its document
+/// reads the band though no binding matches by one. The same admission
+/// turned off reads nothing of a caller.
+#[cfg(feature = "in-process")]
+#[test]
+fn the_engine_says_an_admission_that_is_on_reads_a_band() {
+    let asks = |enabled: bool| {
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1",
+                "profiles":{{"first":{{"filter":["healthy"],"pick":"random"}}}},
+                "admissions":{{"batch":{{"enabled":{enabled},
+                    "lines":[{{"used":{{"sent.requests":1}},"capacity":2}}],
+                    "queue_timeout_ms":1000,"queue_size":8,
+                    "retry_after_s":{{"min":1,"max":2}}}}}},
+                "bindings":[{{"match":{{"model":"*"}},"profile":"first",
+                    "admission":"batch"}}]}}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
+        let engine = document.validate_in(&stating(), &[]);
+        engine.expect("the document validates").asks_of_callers()
+    };
+    assert_eq!(asks(true), (false, true));
+    assert_eq!(asks(false), (false, false));
+}
+
 /// The headers `x-other` and `x-tier`, in that order, in the view of a
 /// document under `bindings`, validated over `catalog`.
 fn with_headers(bindings: &str, catalog: &StageRegistry) -> Engine {

@@ -157,7 +157,7 @@ struct StreamRelayMode {
 struct TypedAttempt<'a, T> {
     headers: Option<&'a HeaderMap>,
     /// The request's caller, where its route holds one: stated to Grand
-    /// Central under a spec that matches by a caller
+    /// Central under a spec that reads a caller
     /// ([`placement::stating`]), and read by no classic selection.
     caller: Option<&'a TenantRequestMeta>,
     /// The parsed request and its routing derivatives, held until the
@@ -657,7 +657,7 @@ impl Router {
     ///
     /// `caller` is the request's caller, named apart from the tenant the
     /// route charges: a route that takes no reservation still holds one.
-    /// It is stated to Grand Central under a spec that matches by a
+    /// It is stated to Grand Central under a spec that reads a
     /// caller ([`Self::select_worker_for_attempt`]).
     pub(crate) fn route_typed_request_of<'a, T>(
         &'a self,
@@ -2444,7 +2444,7 @@ impl Router {
 
 /// What a route that holds `request`'s body states of it for Grand Central
 /// alone, where the placement makes the route's call: the body's output
-/// limit, the facts of its caller the spec in force matches by, read off
+/// limit, the facts of its caller the spec in force reads, read off
 /// `headers` and `caller`, and under a limit of tokens the body's own size
 /// ([`Callers::states_sized`]). Both HTTP routers make this one call.
 ///
@@ -3173,7 +3173,7 @@ impl Router {
     /// What a streamed request states where the engine decides or a
     /// controller is asked: its caller alone, off the meta its tenant
     /// resolution left on it. The meta is looked up under a spec that
-    /// matches by a caller, and nowhere else. `None` under a spec with a
+    /// reads a caller, and nowhere else. `None` under a spec with a
     /// limit of tokens, whose requests are not streamed: such a limit
     /// charges the size of a body this road does not read.
     #[inline]

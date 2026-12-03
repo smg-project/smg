@@ -466,6 +466,12 @@ pub struct StageRegistry {
     /// rows (`Self::reading_holders_by_profile`, in a build with the
     /// `in-process` feature).
     reads_holders_by_profile: bool,
+    /// Whether the host's load reports restate an admission's lines. The
+    /// standalone controller's do not yet: its store runs the engine's
+    /// upkeep and no task of the engine, and that task alone tells the
+    /// lines a report. So an admission that is on is in no build of that
+    /// host.
+    restates_lines: bool,
     /// The host's own judge of a document, where it handed one
     /// ([`Self::judged_by`]).
     judge: Option<Judge>,
@@ -530,6 +536,7 @@ impl StageRegistry {
             pairs_by_request: true,
             follows_first_decisions: false,
             reads_holders_by_profile: false,
+            restates_lines: true,
             judge: None,
             own: 0,
         }
@@ -981,6 +988,21 @@ impl StageRegistry {
         self.follows_first_decisions
     }
 
+    /// The catalog of a host whose load reports restate no admission's
+    /// lines, as the standalone controller's do not yet: the validator
+    /// refuses through it an admission that is on, by the admission's
+    /// path.
+    #[cfg(any(test, feature = "controller"))]
+    pub(crate) fn without_restated_lines(mut self) -> Self {
+        self.restates_lines = false;
+        self
+    }
+
+    /// Whether the host's load reports restate an admission's lines.
+    pub(crate) fn restates_lines(&self) -> bool {
+        self.restates_lines
+    }
+
     /// Adds a filter under `name`: a document names it as it names a
     /// built-in. It takes no parameter: a map written under its name is
     /// refused. Refused when the name is held or is not the filter's own.
@@ -1273,9 +1295,9 @@ fn find<'a, T: ?Sized, B, F>(
 /// and its priority band, whether it lends its ring, whether it keys a
 /// request by its own binding, whether it hands the engine a profile's
 /// name, whether it issues session ids, whether it holds a binding's
-/// labels, whether it finds a pair's binding by its request and whether it
-/// hands a later decode its pair's first decision. A factory has nothing to
-/// print.
+/// labels, whether it finds a pair's binding by its request, whether it
+/// hands a later decode its pair's first decision and whether its load
+/// reports restate an admission's lines. A factory has nothing to print.
 impl fmt::Debug for StageRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StageRegistry")
@@ -1294,6 +1316,7 @@ impl fmt::Debug for StageRegistry {
             .field("pairs_by_request", &self.pairs_by_request)
             .field("follows_first_decisions", &self.follows_first_decisions)
             .field("reads_holders_by_profile", &self.reads_holders_by_profile)
+            .field("restates_lines", &self.restates_lines)
             .field("judged", &self.judge.is_some())
             .field("own", &self.own)
             .finish()
