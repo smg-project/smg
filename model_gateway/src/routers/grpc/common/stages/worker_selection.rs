@@ -3625,6 +3625,10 @@ impl WorkerSelectionStage {
         // hold a pair to, in the request's filter's place.
         let serving = snapshot.pool(RoutingPool::GrpcEncode);
         let partition = demand.partition;
+        // Its word is kept a generation and a partition demand
+        // (`encode_rule` below): every clause reads a worker's
+        // construction, this generation and `partition` alone. A clause
+        // that reads anything else needs a cell of its own, or none.
         let ruled = |worker: &dyn Worker| {
             states_runtime(worker)
                 && prepared_decode_is_served(serving, worker)
@@ -3639,13 +3643,16 @@ impl WorkerSelectionStage {
         let refused = answer.as_ref().is_some_and(placement::AskedPair::refused);
         let answer = std::cell::Cell::new(answer);
         // One ask of the engine for the pair and the items' encoders, with
-        // `rule` in the request's filter's place. It stays a call at its
-        // first use as at the one lent to the classic lines: laid into the
-        // arm, the request's maker and the assignments' list become calls
-        // of their own, and a request the engine places reads more.
-        let ask = {
+        // `rule` in the request's filter's place and what `encode` adds. It
+        // stays a call at its first use as at the one lent to the classic
+        // lines: laid into the arm, the request's maker and the assignments'
+        // list become calls of their own, and a request the engine places
+        // reads more.
+        let ask_with = {
             #[inline(never)]
-            |rule: CandidateFilter<'_>| -> Result<PlacedEpdSelection, Box<PairFailure>> {
+            |rule: CandidateFilter<'_>,
+             encode: placement::EncodeAsk<'_>|
+             -> Result<PlacedEpdSelection, Box<PairFailure>> {
                 let mut encoders = Vec::new();
                 let asked = PlacementInputs {
                     candidate_filter: Some(rule),
@@ -3679,7 +3686,20 @@ impl WorkerSelectionStage {
                 Ok((assignments, pair.prefill, pair.decode, pair.runtime))
             }
         };
-        match ask(&ruled) {
+        // The classic lines' own filter is another rule: their ask lends
+        // no cell.
+        let ask = |rule: CandidateFilter<'_>| ask_with(rule, encode);
+        // The three rules read what a worker holds from its construction,
+        // the generation's encoders and the request's partition demand: the
+        // generation keeps their word of its two lists a demand.
+        let cell = snapshot.encode_rule(partition.number());
+        match ask_with(
+            &ruled,
+            placement::EncodeAsk {
+                kept: cell,
+                ..encode
+            },
+        ) {
             Ok(placed) => Ok(placed),
             // The placement's own four answers are the request's, and so is
             // its controller's refusal.
@@ -3747,6 +3767,8 @@ impl WorkerSelectionStage {
                 PipelinePin::Only => References::Caller,
                 PipelinePin::Never => References::Worker,
             },
+            // No cell: the ask that lends one states it (`encode_by_engine`).
+            kept: None,
         }
     }
 
@@ -9211,6 +9233,15 @@ mod tests {
             ("grpc://127.0.0.1:8931", "grpc://127.0.0.1:8932")
         );
         assert_eq!(stage.policy_registry.classic_made_or_asked(), 0);
+        // The generation keeps the three rules' word of its two lists under
+        // the request's partition demand, and under no other.
+        let generation = stage.worker_registry.get_routing_snapshot(model);
+        let kept = |demand: usize| format!("{:?}", generation.encode_rule(demand));
+        let asked = "Some(RuleCell { prefills: Some(None), decodes: Some(None) })";
+        assert_eq!(kept(CachePartitionDemand::default().number()), asked);
+        assert_eq!(kept(3), "Some(RuleCell { prefills: None, decodes: None })");
+        // A number past the four has no cell, and lends none.
+        assert_eq!(kept(4), "None");
 
         // The engine places: no item is the engine's pair and no encoder.
         let (encoders, prefill, decode, _) = stage

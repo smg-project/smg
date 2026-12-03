@@ -426,6 +426,9 @@ struct Decodes {
     /// Whether the run's rule takes the prefills behind the first alone
     /// ([`ruled::ALONE`]): each request is then shed behind the rule.
     alone: bool,
+    /// The cell a request by the one call lends beside its rule, where
+    /// the run's entry lends one ([`ruled::kept`]).
+    kept: ruled::Kept,
 }
 
 /// One turn's pair request as its host states it: the request of
@@ -501,6 +504,7 @@ impl Decodes {
         request.prompt.tokens = Some(&place::PROMPT);
         request.prompt.entry = Some(&place::Whole);
         request.admits = ruled::admits(rule);
+        request.admits_kept = self.kept;
         request.demands = self.demands;
         if named {
             request.headers = &NUMBER;
@@ -929,6 +933,7 @@ pub(super) fn runs(run: &Run) -> bool {
             Duration::from_secs(ends + 1)
         }),
         alone,
+        kept: ruled::kept(run),
     };
     let mut receiver = None;
     let feed = TestFeed::attached_to(|loads| receiver = loads);

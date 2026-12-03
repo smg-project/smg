@@ -784,11 +784,23 @@ fn answered_under(
     decodes: &str,
     ruled: bool,
 ) -> (Result<(usize, usize), Unplaced>, usize) {
-    answered_by(engine, prefills, decodes, ruled, None, &Open)
+    answered_lending(engine, prefills, decodes, ruled, None)
 }
 
-/// [`answered_under`] for a host that admits by `admission` and holds the
-/// list of the side `no_place` to no place: it states an empty list of
+/// [`answered_under`] for a request that lends `cell` beside its rule,
+/// where it has one.
+fn answered_lending(
+    engine: &'static InProcess,
+    prefills: &str,
+    decodes: &str,
+    ruled: bool,
+    cell: Option<&RuleCell>,
+) -> (Result<(usize, usize), Unplaced>, usize) {
+    answered_by(engine, prefills, decodes, ruled, None, &Open, cell)
+}
+
+/// [`answered_lending`] for a host that admits by `admission` and holds
+/// the list of the side `no_place` to no place: it states an empty list of
 /// places beside that list ([`PairLists::prefill_places`],
 /// [`PairLists::decode_places`]).
 fn answered_by(
@@ -798,6 +810,7 @@ fn answered_by(
     ruled: bool,
     no_place: Option<PairSide>,
     admission: &dyn PairAdmission,
+    cell: Option<&RuleCell>,
 ) -> (Result<(usize, usize), Unplaced>, usize) {
     let (prefills, decodes) = (stated(prefills), stated(decodes));
     let lists = Lists::of(prefills.len(), decodes.len());
@@ -834,6 +847,7 @@ fn answered_by(
     };
     let request = PlaceRequest {
         admits: if ruled { Some(&admits) } else { None },
+        admits_kept: cell,
         ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
     };
     let placed = engine.place(&request);
@@ -901,6 +915,27 @@ fn every_row_is_answered_alike_where_the_rule_is_asked_ahead() {
     }
 }
 
+/// With a cell lent beside its rule every ruled row keeps its whole
+/// answer, at the request that fills the cell and at the one that reads
+/// it: what the hold tests of the places a rule takes, it tests of the
+/// kept ones. Each request lays the row's lists anew, at the same places.
+#[test]
+fn every_row_is_answered_alike_with_a_cell_lent() {
+    for sheds in [true, false] {
+        let turns = round_robin(sheds);
+        for row in ROWS.iter().filter(|row| row.kind != Kind::Unruled) {
+            let (said, _) = answered_under(turns, row.prefills, row.decodes, true);
+            let cell = RuleCell::new();
+            for request in ["fills", "reads"] {
+                let (answered, _) =
+                    answered_lending(turns, row.prefills, row.decodes, true, Some(&cell));
+                let row = format!("{}; sheds: {sheds}; the request that {request}", row.name);
+                assert_eq!(answered.err(), said.err(), "{row}");
+            }
+        }
+    }
+}
+
 /// What the hold costs a request in calls of its rule, under a picker
 /// that takes turns. Ahead of the first decision the rule is asked of
 /// each prefill once, and of each decode once where a prefill it takes
@@ -927,6 +962,30 @@ fn the_hold_asks_each_list_ahead_and_a_held_calls_shed_asks_no_more() {
     // One of each taken beside a prefill refused: the three ahead, and
     // the shed of the decision held to the kept prefill stands so too.
     assert_eq!(ahead("v+ v-", "o+"), (SATURATED, 3));
+}
+
+/// A request that lends a cell beside its rule is marked held to the
+/// rule's workers by the cell's word of the two lists, as one that lends
+/// none is by the rule's own: its first decision's shed answers the call,
+/// and the rule is asked no more. The two held rows of the case above,
+/// each by the request that fills its cell and by one that reads it. The
+/// first asks the rule of both lists ahead, as with no cell. The second
+/// asks it of no worker, but in a build with debug assertions, whose own
+/// check of the cell asks both lists again.
+#[test]
+fn a_held_call_that_lends_a_cell_keeps_its_first_shed() {
+    let engine = round_robin(true);
+    for (prefills, decodes, ahead) in [("v+", "v+", 2), ("v+ v-", "o+", 3)] {
+        let cell = RuleCell::new();
+        let lending = || {
+            let (answer, asked) = answered_lending(engine, prefills, decodes, true, Some(&cell));
+            (shed_of(Err(answer.expect_err("no placement"))), asked)
+        };
+        let looks = if cfg!(debug_assertions) { ahead } else { 0 };
+        let row = format!("{prefills} | {decodes}");
+        assert_eq!(lending(), (SATURATED, ahead), "{row}: fills");
+        assert_eq!(lending(), (SATURATED, looks), "{row}: reads");
+    }
 }
 
 /// A first decision's shed as saturated stands where the rule takes no
@@ -1870,7 +1929,7 @@ fn a_list_held_to_no_place_is_one_the_rule_takes_no_worker_of() {
         for (picker, engine, said) in [("turns", turns, turning), ("no order", keeps, keeping)] {
             let gates = Gates(room, |_| true);
             let (answered, asked) =
-                answered_by(engine, prefills, decodes, true, Some(side), &gates);
+                answered_by(engine, prefills, decodes, true, Some(side), &gates, None);
             // The call's shed names no side.
             let shed = match answered {
                 Err(Unplaced::Shed {

@@ -336,6 +336,52 @@ fn a_pairs_hold_ahead_spends_the_requests_budget() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
+/// The request that fills a cell spends its budget on the rule's asks, as
+/// the hold of one that lends none does, and one that reads the cell
+/// spends none of it ahead of its first decision. Both pickers of the
+/// pair take turns. The rule takes two milliseconds a worker and refuses
+/// the first prefill. Under a budget of one millisecond the first request
+/// that lends the cell asks the rule of the two lists, and the count of
+/// its budget starts ahead of them: it is shed under `budget`, on no
+/// side, with no decision made, and the cell keeps the rule's word. A
+/// second request of the same budget reads the cell and spends none of
+/// it ahead: its first decision is given the whole budget, and it is
+/// placed on the prefill the rule takes.
+#[test]
+fn a_request_that_fills_its_cell_spends_its_budget_on_the_rules_asks() {
+    let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    document.generation = 1;
+    let engine = hosted(engine_of(&document));
+    let lists = Lists::of(2, 2);
+    let classes = lists.every();
+    let refused = lists.prefill_id(0);
+    let slow = |worker: &dyn Worker| {
+        thread::sleep(Duration::from_millis(2));
+        worker_id(worker) != refused
+    };
+    let counted = Counted(Cell::new(0));
+    let cell = RuleCell::new();
+    let request = PlaceRequest {
+        budget_micros: 1_000,
+        admits: Some(&slow),
+        admits_kept: Some(&cell),
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &counted)))
+    };
+    assert_eq!(engine.place(&request).err(), Some(SPENT));
+    assert_eq!(counted.0.get(), 0, "no decision was made");
+    assert_eq!(
+        format!("{cell:?}"),
+        "RuleCell { prefills: Some(Some(1)), decodes: Some(None) }",
+        "the cell keeps the rule's word of both lists"
+    );
+
+    let placement = engine.place(&request).expect("the rule's pair");
+    assert_eq!(lists.places(&placement).0, 1, "the prefill the rule takes");
+    drop(placement);
+    assert_ne!(counted.0.get(), 0, "a decision was made");
+    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+}
+
 /// A call held ahead to its rule's workers counts its budget from the
 /// hold on, and answers its first decision's wait as it is. Both pickers
 /// of the pair take turns. The rule refuses the first prefill and takes a

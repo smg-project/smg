@@ -206,6 +206,21 @@ async fn the_refusal_names_the_fields() {
     );
 }
 
+/// Each of the four demands takes a number of its own: what the gateway's
+/// value of a generation keeps a demand is kept apart from the others'.
+#[test]
+fn the_four_demands_take_four_numbers() {
+    let number = |(cache_salt, extra_key)| {
+        let demand = CachePartitionDemand {
+            cache_salt,
+            extra_key,
+        };
+        demand.number()
+    };
+    let demands = [(false, false), (true, false), (false, true), (true, true)];
+    assert_eq!(demands.map(number), [0, 1, 2, 3]);
+}
+
 fn vllm_request() -> ProtoGenerateRequest {
     ProtoGenerateRequest::Vllm(Box::default())
 }
