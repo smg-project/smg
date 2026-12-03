@@ -36,6 +36,15 @@
           "type": ["string", "null"],
           "description": "The address of a Grand Central controller's gateway listener, as host:port (--grand-central-address, passed with --grand-central on). Empty leaves the router on its own. The gateway refuses it beside worker URLs, a discovery provider or the mesh."
         },
+        "grandCentralCaCert": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "description": "The root that proves the controller's certificate, from an existing Secret: its key is mounted as a file and passed as --grand-central-ca-cert-path. With no Secret the router dials its controller in clear. A root with no grandCentralAddress is refused, and so is a key of this block that the chart does not know: a misspelled one would leave the dial in clear.",
+          "properties": {
+            "existingSecret": { "type": ["string", "null"] },
+            "secretKey": { "type": ["string", "null"] }
+          }
+        },
         "parser": { "type": "string", "enum": ["", "legacy", "symphony"] },
         "mmTurbojpeg": {
           "type": "string",
