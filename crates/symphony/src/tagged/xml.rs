@@ -185,7 +185,7 @@ enum Mode {
 /// The characters a tag's name is made of: anything but whitespace and the angle brackets, since
 /// the template writes any key (BFCL's hold `ñ`, OData's `$filter`, MongoDB's `$gt`); `/` is
 /// allowed anywhere here and judged when the tag is whole.
-fn is_tag_byte(c: char) -> bool {
+pub(crate) fn is_tag_byte(c: char) -> bool {
     !c.is_whitespace() && !matches!(c, '<' | '>')
 }
 
@@ -1098,14 +1098,16 @@ impl Assembler {
         self.report(why, out);
     }
 
-    /// A closing tag that names nothing open, between elements: refused and counted like any
-    /// tag out of its place ([`Self::refuse_between`]), but the one refusal that costs the call
-    /// nothing, since such a tag carries no member the client could lose; the call is as whole
-    /// after it as before. (One that names an open element further out is no such tag: the
-    /// members after it would land in the wrong container, [`Self::close_tag`].)
+    /// A closing tag that names nothing open, between elements: ignored. Its bytes are refused
+    /// as any bytes the syntax has no place for ([`Self::refuse_between`]), under the one
+    /// reason that says the tag carried nothing (`StrayClosingTag`), and it is the one refusal
+    /// that costs the call nothing, since such a tag carries no member the client could lose;
+    /// the call is as whole after it as before. (One that names an open element further out is
+    /// no such tag: the members after it would land in the wrong container,
+    /// [`Self::close_tag`].)
     fn refuse_stray_close(&mut self, bytes: &str, out: &mut Events) {
         let whole = !self.refused;
-        self.refuse_between(bytes, MalformedReason::TagOutOfPlace, out);
+        self.refuse_between(bytes, MalformedReason::StrayClosingTag, out);
         self.refused = !whole;
     }
 

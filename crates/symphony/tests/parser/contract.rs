@@ -1345,6 +1345,14 @@ const M3_OUTPUTS: &[&str] = &[
      </tool_call>",
     "<tool_call>\n<invoke name=\"\"><a>1</a></invoke>\n<invoke name=\"g\"></invoke>\n</tool_call>",
     "<tool_call>\n<invoke name=\"f\" x=\"y\"><a>1</a></invoke>\n</tool_call>",
+    // A closing tag between a block's invokes: one after an invoke's close, one between two
+    // invokes, and one in prose there, which stays the prose's.
+    "</mm:think>]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"get_weather\">]<]minimax[>[\
+     <city>Paris]<]minimax[>[</city>]<]minimax[>[</invoke>\n]<]minimax[>[</invoke>\n]<]minimax[>[\
+     <invoke name=\"get_weather\">]<]minimax[>[<days>3]<]minimax[>[</days>]<]minimax[>[</invoke>\n\
+     ]<]minimax[>[</city>]<]minimax[>[</tool_call>",
+    "<tool_call>\n<invoke name=\"get_weather\"><city>Paris</city></invoke>\nsee</invoke> there\n\
+     </tool_call>",
     "<tool_call>\nprose where an invoke should be\n</tool_call>",
     "</mm:think>Hello, no call.]<]minimax[>[ And a stray separator.",
     "Plain prose with no marker at all.",
