@@ -67,6 +67,20 @@ impl EngineBuilder {
         counts.find(|count| count.settings == settings).cloned()
     }
 
+    /// The count of sends under `settings` for a reader that is no stage of
+    /// a profile, an admission's pressure line: the count an earlier
+    /// reader asked for under the same two ([`Self::sent_under`]), or a new
+    /// one, which the engine then tells each send as it tells every count.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn count_sent(&mut self, settings: SentSettings) -> Arc<DispatchCredit> {
+        let count = self.sent_under(settings);
+        count.unwrap_or_else(|| {
+            let count = Arc::new(DispatchCredit::new(settings));
+            self.sent_credits.push(Arc::clone(&count));
+            count
+        })
+    }
+
     /// How many profiles the build holds: the place the next one takes.
     pub(crate) fn len(&self) -> usize {
         self.profiles.len()

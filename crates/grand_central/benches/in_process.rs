@@ -53,6 +53,11 @@
 //! cell's profile as its binding's canary, for `N` in a hundred of the
 //! cell's requests: no request of the cell is then answered by one pick.
 //! Under a pair's cell the canary names a copy of each side's profile.
+//! `--admission held` has the cell's binding name an admission that is on
+//! under `log-only` and holds the band of the cell's requests, with its
+//! gate open: each request is judged and counted, and placed at once.
+//! `--admission unheld` names one that holds no band of theirs (the
+//! bench's `admitted` file).
 //! `--labels N` has the cell's binding list one label, which the first
 //! worker of each `N` of the list carries: each request is then held to
 //! those workers. Under the cells `round_robin`, `random` and
@@ -155,6 +160,8 @@
     reason = "a bench binary: it stops on a broken setup and prints its result"
 )]
 
+#[path = "in_process/admitted.rs"]
+mod admitted;
 #[path = "in_process/by_answer.rs"]
 mod by_answer;
 #[path = "in_process/conversations.rs"]
@@ -1495,6 +1502,10 @@ enum Shadowed {
 
 /// One run, as the switches state it.
 struct Run {
+    /// Whether the cell's binding names an admission that is on, and
+    /// whether that admission holds the band of the cell's requests: the
+    /// bench's `admitted` file reads it.
+    admission: Option<bool>,
     callers: usize,
     /// How many in a hundred of the cell's requests a copy of the cell's
     /// profile decides, as its binding's canary; `0` names none.
@@ -1554,6 +1565,7 @@ const COLD_KB_MOST: u64 = 1 << 20;
 
 fn run() -> Run {
     let mut run = Run {
+        admission: None,
         callers: 1,
         canary: 0,
         cell: Cell::named("round_robin"),
@@ -1586,6 +1598,13 @@ fn run() -> Run {
         let value = switches.next().expect("a value behind each switch");
         let number = || value.parse::<u64>().expect("a number");
         match switch.as_str() {
+            "--admission" => {
+                run.admission = match value.as_str() {
+                    "held" => Some(true),
+                    "unheld" => Some(false),
+                    other => panic!("no admission {other}"),
+                };
+            }
             "--callers" => run.callers = number() as usize,
             "--canary" => run.canary = number(),
             "--cell" => run.cell = Cell::named(&value),
@@ -1959,7 +1978,8 @@ fn main() {
         let own = run.other_models + usize::from(run.shadow == Shadowed::Other);
         labelled::held(&mut document, run.labels_at.unwrap_or(own));
     }
-    let spec = validated(&document);
+    admitted::named(&run, &mut document);
+    let spec = admitted::applied(&run, validated, &document);
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
     behind(engine);
     stores(&run, engine);
@@ -1971,7 +1991,7 @@ fn main() {
         "--engines 2 on a cell whose callers make turns of their own"
     );
     let beside = (run.engines == 2).then(|| -> &'static InProcess {
-        let spec = validated(&document);
+        let spec = admitted::applied(&run, validated, &document);
         Box::leak(Box::new(InProcess::new(spec)))
     });
     let mut receiver = None;
@@ -2220,6 +2240,6 @@ fn measure(
         print!(" unready={}", run.unready);
     }
     // The words a file of its own adds, then the cell's, and the line's end.
-    print!("{}", place::word());
+    print!("{}{}", admitted::word(run), place::word());
     println!("{}", (run.cell.words)());
 }

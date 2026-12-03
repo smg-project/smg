@@ -49,7 +49,7 @@ use crate::{
             shadow::{ShadowCount, ShadowCounts, ShadowSide, Shadowed, ShadowsRead, SHADOW_ROWS},
             DecisionRecord, Samples,
         },
-        framework::{ShadowRows, Stood, CANARIES, SHADOWS},
+        framework::{ShadowRows, Stood, ADMISSIONS, CANARIES, SHADOWS},
         sticky_sessions::SessionVerdict,
         view::{fingerprint, FixedFacts, WorkerId},
     },
@@ -130,12 +130,21 @@ pub(in crate::engine) struct InForce {
     /// ([`Self::asks_ahead`]), and the labels' road tests this one for the
     /// request it holds.
     pub(super) signals: bool,
-    /// Whether a binding of the document holds its workers to labels
-    /// (`match.labels`,
-    /// [`Engine::hold_to_labels`](crate::engine::Engine::hold_to_labels)),
-    /// read once, here. Under such a document a made single request is
-    /// held to the workers that carry its binding's labels ahead of its
-    /// decision ([`super::binding_labels::decide`]).
+    /// Whether a made single request that is asked a word ahead is
+    /// decided by the labels' road ([`super::binding_labels::decide`]),
+    /// read once, here. A binding of the document holds its workers to
+    /// labels (`match.labels`,
+    /// [`Engine::hold_to_labels`](crate::engine::Engine::hold_to_labels)):
+    /// the request is held to the workers that carry its binding's labels
+    /// ahead of its decision. Or a binding names an admission that is on
+    /// ([`Self::admits`]): the request is judged first, and that road
+    /// decides one whose binding lists no label as it stands.
+    pub(super) labels_road: bool,
+    /// Whether a binding of the document holds its workers to labels, by
+    /// itself: [`Self::labels_road`] less the admission's word. A pair's
+    /// decision and an encode request's read it behind
+    /// [`Self::asks_ahead`], where a labelled document's pair may take the
+    /// labels' road ([`super::pair`]).
     pub(super) holds_labels: bool,
     /// Whether one pick decides a labelled place of the document for a
     /// request the engine's own call states
@@ -150,11 +159,12 @@ pub(in crate::engine) struct InForce {
     pub(super) picks_labelled: bool,
     /// Whether a made single request is asked a word ahead of its
     /// decision: a stage of the document reads a named signal
-    /// ([`Self::signals`]), or a binding of it holds its workers to labels
-    /// ([`Self::holds_labels`]). Read once, here: such a request's
-    /// decision tests this one word, then its list's
+    /// ([`Self::signals`]), a binding of it holds its workers to labels
+    /// or names an admission that is on ([`Self::labels_road`]). Read
+    /// once, here: such a request's decision
+    /// tests this one word, then its list's
     /// ([`PoolMembers::asks_ahead`](super::PoolMembers::asks_ahead)), and
-    /// a document of neither pays no other for the two.
+    /// a document of none of them pays no other for the three.
     pub(super) asks_ahead: bool,
     /// Whether a stage of the document that keeps load reports keeps a
     /// signal's column too ([`Engine::keepers_read_signals`]), read once,
@@ -185,6 +195,16 @@ pub(in crate::engine) struct InForce {
     /// by the request
     /// ([`Engine::list_word_at`](crate::engine::Engine::list_word_at)).
     pub(super) any_second: bool,
+    /// Whether a binding of the document names an admission that is on
+    /// ([`ADMISSIONS`]), read once, here. It is read behind a test a
+    /// decision makes already: a single request's of [`Self::asks_ahead`],
+    /// which such a document sets, and a pair's of [`Self::pair_asks`].
+    pub(super) admits: bool,
+    /// What a pair's first decision asks ahead of its two sides, at the
+    /// one load where it tested its draws alone: [`PAIRS_DRAW`] where some
+    /// binding's pair draws, and the bit above it where a binding names an
+    /// admission that is on ([`Self::admits`]). Read once, here.
+    pub(super) pair_asks: u8,
     /// Whether the first ask of the engine's own call may be answered the
     /// rows a rank left in front, however few ([`super::single::decide`]):
     /// a profile of the document decides by rank and may put rows in
@@ -328,6 +348,9 @@ pub(super) const fn samples_of(words: u8) -> bool {
     words & SAMPLES != 0
 }
 
+/// The bit of [`InForce::pair_asks`] that says some binding's pair draws.
+pub(super) const PAIRS_DRAW: u8 = 1;
+
 impl InForce {
     /// What the engine holds of `spec`, under the next number of the
     /// process.
@@ -352,6 +375,7 @@ impl InForce {
         let needs = spec.needs();
         let seat_flags = spec.engine().seat_flags();
         let any_shadow = seat_flags & SHADOWS != 0;
+        let admits = seat_flags & ADMISSIONS != 0;
         let any_second = seat_flags & (SHADOWS | CANARIES) != 0
             || (spec.engine().matches_requests() && needs.affinity);
         let engine = spec.engine();
@@ -379,13 +403,16 @@ impl InForce {
             single_first,
             labels: labels::of(&spec),
             signals: needs.signal_cells,
+            labels_road: holds_labels || admits,
             holds_labels,
             picks_labelled: !leases_or_samples && engine.picks_labelled(),
-            asks_ahead: needs.signal_cells || holds_labels,
+            asks_ahead: needs.signal_cells || holds_labels || admits,
             keepers_read_signals: engine.keepers_read_signals(),
             reads_loads: needs.loads || needs.signal_cells,
             any_shadow,
             any_second,
+            admits,
+            pair_asks: u8::from(engine.pairs_drawn()) | (u8::from(admits) << 1),
             fronts_first_asks,
             samples,
             kept: Mutex::default(),

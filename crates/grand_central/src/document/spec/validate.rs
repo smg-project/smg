@@ -44,6 +44,8 @@ use crate::{
 };
 
 mod admission;
+#[cfg(feature = "in-process")]
+mod lines;
 mod profile;
 
 /// A field path under construction, for the messages.
@@ -282,11 +284,6 @@ fn check_index(index: &BTreeMap<String, IndexSpec>, view: &ViewSpec) -> Result<(
     }
 }
 
-/// The `signals` section's checks, each refused by its path: at most
-/// [`MAX_SIGNALS`] names, each a lower-case identifier of at most 63
-/// bytes, a unit of 1 to 31 ASCII characters with no space, and a maximum
-/// age of 1 to 3,599,999 where one is written. A signal no stage reads is allowed: a host's own
-/// stage may read it.
 /// The form of a signal's name, which an admission's name takes too.
 const SIGNAL_NAME_FORM: &str =
     "a lower-case name of letters, digits and underscores, at most 63 bytes";
@@ -299,6 +296,11 @@ fn named_as_a_signal(name: &str) -> bool {
         && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
+/// The `signals` section's checks, each refused by its path: at most
+/// [`MAX_SIGNALS`] names, each a lower-case identifier of at most 63
+/// bytes, a unit of 1 to 31 ASCII characters with no space, and a maximum
+/// age of 1 to 3,599,999 where one is written. A signal no stage reads is allowed: a host's own
+/// stage may read it.
 fn check_signals(signals: &BTreeMap<String, SignalSpec>) -> Result<(), SpecError> {
     if signals.len() > MAX_SIGNALS {
         return Err(SpecError::TooManyListed {
@@ -1959,10 +1961,11 @@ impl PolicySpec {
             build.push(built, asked);
         }
         // The admissions, behind the profiles and ahead of the bindings
-        // that name them. One that is on asks three words of the host.
+        // that name them. One that is on asks four words of the host.
         let host = Host {
             states_bands: stated.priorities,
             holds_requests: catalog.holds_requests(),
+            keys_by_binding: catalog.keys_by_binding(),
             states_tenants: stated.tenants,
         };
         check_admissions(self, &signal_columns, host, &mut deferred)?;
@@ -1976,6 +1979,19 @@ impl PolicySpec {
                 max: u16::MAX,
             })?;
             positions.insert(name.as_str(), position);
+        }
+        // The pressure lines of the admissions that are on, each with the
+        // count of sends its side's profiles keep: built while the build
+        // still lists its counts, and handed to the engine behind it.
+        #[cfg(feature = "in-process")]
+        let admitted = {
+            let sent = |settings| build.count_sent(settings);
+            lines::admitted_of(self, &signal_columns, sent, &mut deferred)?
+        };
+        #[cfg(feature = "in-process")]
+        if let Some((loads, sizes)) = admitted.as_ref().map(|admitted| admitted.needs()) {
+            needs.loads |= loads;
+            needs.prompt_size |= sizes;
         }
         let mut bindings = Vec::with_capacity(self.bindings.len());
         let mut live_profiles = BTreeSet::new();
@@ -2066,6 +2082,7 @@ impl PolicySpec {
             &self.bindings,
             &bindings,
             &asked,
+            &held,
             &self.profiles,
             &self.admissions,
         )?;
@@ -2084,6 +2101,10 @@ impl PolicySpec {
         }
         needs.headers |= !self.view.headers.is_empty();
         let mut engine = Engine::built(build, bindings, self.generation, needs);
+        #[cfg(feature = "in-process")]
+        if let Some(admitted) = admitted {
+            engine.admit(admitted);
+        }
         // Under a host that lends its ring `check_profile` held no prefix
         // depth to the view's blocks. The lent ring reads no block, and the
         // engine says which profiles it places. Every other profile keys by

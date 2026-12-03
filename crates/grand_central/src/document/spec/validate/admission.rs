@@ -3,9 +3,14 @@
 //! limits, the name a binding writes, a line's side against the plan of each
 //! binding that names its admission, and the words the bindings of one model
 //! state alike. An admission that is off, and one that no binding names, is
-//! checked for its shape as any other is. No build runs an admission yet,
-//! and none counts a limit: one that is on is refused by name, behind every
-//! check of shape.
+//! checked for its shape as any other is. The engine over worker lists
+//! runs one that is on, and says what of it this build lacks where it
+//! builds the lines ([`admitted_of`](super::lines::admitted_of)). A build
+//! without that engine runs none: one that is on is refused there by
+//! name, behind every check of shape. So is one under a host that says
+//! `keying_by_binding`, until a gateway reads an admission
+//! ([`Host::keys_by_binding`]). No build counts a limit yet: one that is
+//! on and states a limit is refused at its `limits`.
 
 use std::{collections::BTreeMap, fmt};
 
@@ -25,8 +30,9 @@ use crate::{
     stages::cost_terms::signal_named,
 };
 
-/// What this build lacks under an admission that is on: no engine holds a
-/// request yet.
+/// What a build lacks under an admission that is on. Without the engine
+/// over worker lists no engine keeps its lines. With it, a host that says
+/// `keying_by_binding` keeps the refusal ([`Host::keys_by_binding`]).
 const ADMISSION_ON: &str = "an admission that is on";
 
 /// What this build lacks under a host that states no priority band: every
@@ -90,14 +96,23 @@ pub(super) struct Host {
     pub(super) states_bands: bool,
     /// Whether the host holds a request on a ticket until its turn.
     pub(super) holds_requests: bool,
+    /// Whether the host says `keying_by_binding`. The word stands in for
+    /// the two hosts this crate ships with, a gateway and the standalone
+    /// service: both say it, and a host on the engine's own entries need
+    /// not. Such a host keeps the refusal of an admission that is on
+    /// until a gateway reads one, the design's next piece: no answer of
+    /// either moves before the counts are shown through it. A host of
+    /// its own that says the word waits with them.
+    pub(super) keys_by_binding: bool,
     /// Whether the host states each request's tenant.
     pub(super) states_tenants: bool,
 }
 
 /// Checks the admissions `spec` lists: their count, each name, which is
 /// written as a signal's, and each field by its path. `signals` are the
-/// document's, resolved. An admission that is on is noted in `deferred`,
-/// by what `host` says first and by this build's own lack last.
+/// document's, resolved. An admission that is on is noted in `deferred`
+/// by what `host` says, then by a limit that no build counts, and last by
+/// the lack of a build without the engine over worker lists.
 pub(super) fn check_admissions(
     spec: &PolicySpec,
     signals: &[SignalColumn],
@@ -139,7 +154,9 @@ pub(super) fn check_admissions(
         if !admission.limits.is_empty() {
             deferred.note(at.field("limits"), LIMIT_ON);
         }
-        deferred.note(at.field("enabled"), ADMISSION_ON);
+        if cfg!(not(feature = "in-process")) || host.keys_by_binding {
+            deferred.note(at.field("enabled"), ADMISSION_ON);
+        }
     }
     Ok(())
 }
@@ -446,7 +463,7 @@ pub(super) fn check_binding_admission(
 
 /// The profile a binding names for `side`: its one profile, or the side's
 /// own under `profiles`.
-fn profile_of<'a>(binding: &'a BindingSpec, side: &str) -> Option<&'a str> {
+pub(super) fn profile_of<'a>(binding: &'a BindingSpec, side: &str) -> Option<&'a str> {
     let one = binding.profile.as_deref().filter(|_| side == "single");
     one.or_else(|| binding.profiles.get(side).map(String::as_str))
 }
@@ -454,7 +471,7 @@ fn profile_of<'a>(binding: &'a BindingSpec, side: &str) -> Option<&'a str> {
 /// Whether the profiles `earlier` and `later` name for one side keep one
 /// tally of sends, on each side both name: the same `sent_ttl_ms` and the
 /// same `sent_report_delay_ms`.
-fn keep_one_tally(
+pub(super) fn keep_one_tally(
     earlier: &BindingSpec,
     later: &BindingSpec,
     profiles: &BTreeMap<String, ProfileSpec>,
@@ -479,7 +496,11 @@ fn keep_one_tally(
 /// A word that differs is refused at the later binding's `admission`, with
 /// the place of the earlier one. `specs` and `bindings` are the document's
 /// bindings and the built ones, place for place, `asked` what each asks of
-/// a request, and `profiles` the document's.
+/// a request, `held` the mask of labels each holds its workers to, and
+/// `profiles` the document's.
+///
+/// The labels are read by that mask, as the engine keeps them: two
+/// bindings that list the same labels in another order state the same.
 ///
 /// Two bindings that name an admission are read against each other, and
 /// whether they take requests of one model is asked of the two that state
@@ -488,6 +509,7 @@ pub(super) fn check_admissions_alike(
     specs: &[BindingSpec],
     bindings: &[Binding],
     asked: &[RequestMatch],
+    held: &[u64],
     profiles: &BTreeMap<String, ProfileSpec>,
     admissions: &BTreeMap<String, Admission>,
 ) -> Result<(), SpecError> {
@@ -517,7 +539,7 @@ pub(super) fn check_admissions_alike(
             let one_plan = earlier.plan.unwrap_or_default() == later.plan.unwrap_or_default();
             let what = if name != other {
                 one_plan.then_some(SECOND_ADMISSION)
-            } else if earlier.matcher.labels != later.matcher.labels {
+            } else if held[first] != held[second] {
                 Some(OTHER_LABELS)
             } else if keep_one_tally(earlier, later, profiles) {
                 None

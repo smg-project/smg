@@ -76,7 +76,7 @@ use std::{sync::Arc, time::Instant};
 
 use smg_worker::load::state::LoadSnapshot;
 
-use super::{binding_labels, place::Made, Loaded, PoolMembers};
+use super::{admitted, binding_labels, place::Made, Loaded, PoolMembers};
 use crate::{
     document::spec::AppliedSpec,
     engine::{
@@ -105,9 +105,10 @@ impl PoolMembers {
 
     /// Whether a made single request of `phase` for `model` is asked a
     /// word ahead of its decision ([`decide`]): its profile reads a named
-    /// signal ([`Self::reads_signal`]), or a binding the model's requests
+    /// signal ([`Self::reads_signal`]), a binding the model's requests
     /// can take holds its workers to labels
-    /// ([`Engine::holds_labels_for`]). Where a fact of the request chooses
+    /// ([`Engine::holds_labels_for`]), or one names an admission that is
+    /// on ([`Engine::admission_for`]). Where a fact of the request chooses
     /// among the model's bindings, every request of the model is asked:
     /// which binding is the request's own is the labels' road's to find
     /// ([`binding_labels::decide`]). A model no labelled binding can take
@@ -115,6 +116,7 @@ impl PoolMembers {
     /// beside the signal's word, and read as that word is.
     ///
     /// [`Engine::holds_labels_for`]: crate::engine::Engine::holds_labels_for
+    /// [`Engine::admission_for`]: crate::engine::Engine::admission_for
     pub(super) fn asks_ahead(&self, spec: &AppliedSpec, model: &str, phase: Phase) -> bool {
         self.ahead_of(spec, model, phase).1
     }
@@ -127,7 +129,9 @@ impl PoolMembers {
         let find = || {
             let engine = spec.engine();
             let reads = engine.needs_for(model, phase).signal_cells;
-            (reads, reads || engine.holds_labels_for(model, phase))
+            let asked = engine.holds_labels_for(model, phase)
+                || engine.admission_for(model, phase).is_some();
+            (reads, reads || asked)
         };
         let (named, asked, words) = self.ahead.get_or_init(|| (model.into(), phase, find()));
         if **named == *model && *asked == phase {
@@ -156,6 +160,15 @@ impl<M: RequestMaker> Maker for M {}
 /// reads a named signal, and it is decided with its list's signal cells in
 /// its facts ([`lend`]).
 ///
+/// Under a document that turns an admission on, the request is judged
+/// here first ([`admitted::judge`]), and then decided by the labels' road,
+/// which decides a request whose binding lists no label as it stands, with
+/// its cells where its profile reads a signal. So the decision every other
+/// request takes holds no instruction of an admission. A document of
+/// signals alone pays the one test it paid, of the word that says either
+/// ([`InForce::labels_road`](super::document::InForce)), and a document
+/// of labels one more behind it.
+///
 /// Out of line: a document that reads no signal and holds no binding to
 /// labels pays one test for the two, in the function that decides a made
 /// single request. Under a document that holds no binding to labels, a
@@ -182,7 +195,12 @@ pub(super) fn decide(
     now: Instant,
     said: &mut Option<Shadowed>,
 ) -> Decision {
-    if own.document.holds_labels {
+    if own.document.labels_road {
+        // A call that decides again decides the same request: it is
+        // judged at the call's first ask, as a pair is.
+        if own.document.admits && super::place::first_ask(late) {
+            let _judged = admitted::judge(own, &request.facts, &[members], loads, now);
+        }
         return binding_labels::decide(own, request, members, maker, late, loads, now, said);
     }
     lend(own, request, members, maker, late, loads, now, said)

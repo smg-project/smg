@@ -1,0 +1,186 @@
+//! The admission step of the engine over worker lists: where a request is
+//! judged against its admission's pressure lines, and where the lines are
+//! told what they are restated by.
+//!
+//! **The judge.** A request whose binding names an admission that is on
+//! comes to its whole decision, and is judged ahead of it ([`judge`]): a
+//! single request on the road of a request that is asked a word ahead
+//! ([`signals::decide`](super::signals::decide)), a pair at its first
+//! decision. Every decision of the engine over worker lists passes
+//! there. A host that decides over rows of its own, by `Engine::decide`
+//! or `Engine::decide_pair`, has no request judged. This build runs an
+//! admission in a host that links the library, and an SMG gateway and
+//! the standalone service refuse one that is on. The judge counts the
+//! answer and places the request at once. A document that turns no
+//! admission on runs none of it: a single request's whole decision holds
+//! no instruction of an admission.
+//!
+//! **A list's word.** The lines of an admission and a model are one value
+//! of the document's engine, which outlives every list. A list keeps a
+//! pointer to it, found once a list for the model of its first ask
+//! ([`PoolMembers::lines`]), so a request reaches its model's latch with no
+//! lookup. That first ask enters the list's workers in the pool of its
+//! side ([`Admitted::staffed`]). A request of another model over the same
+//! list is not judged: a gateway's list is one model's.
+//!
+//! **What restates the lines.** Each load snapshot the engine's task takes
+//! of its host's channel ([`InProcess::admitted_loads`]), each send, by
+//! its dispatch's word ([`Engine::admit`]), and the upkeep, once a second
+//! ([`InProcess::admitted_swept`]). A host that runs no task of the engine
+//! has no entry to the first in this build: a line that reads a report
+//! takes none behind its list's first ask there, and its gate soon reads
+//! closed for the bands it holds.
+//!
+//! [`Admitted::staffed`]: crate::engine::framework::admission::Admitted::staffed
+//! [`Engine::admit`]: crate::engine::Engine::admit
+
+use std::{sync::Arc, time::Instant};
+
+use smg_worker::load::state::LoadSnapshot;
+
+use super::{InProcess, Loaded, PoolMembers};
+use crate::engine::{
+    framework::admission::{AdmissionCount, AdmissionLineUse, Judged, Lines},
+    view::{Phase, RequestFacts},
+};
+
+/// A list's word of its model's admission ([`PoolMembers::lines`]): the
+/// model's lines, and whether every binding a request of the model can
+/// take names the admission. `None` where no binding of the model names
+/// one that is on.
+pub(super) type LinesWord = Option<(Arc<Lines>, bool)>;
+
+impl PoolMembers {
+    /// The lines of the admission that the bindings of `model` at `phase`
+    /// name, where it is on, and whether each of those bindings names it
+    /// ([`Engine::admission_for`](crate::engine::Engine::admission_for)).
+    /// Found once a list and a pool, for the model of its first ask, as
+    /// [`Self::alone`] is. That ask enters the list's workers in the
+    /// lines' pool `pool`, each read its report of `loads`, so the request
+    /// that asks first is judged over the pool it reads.
+    fn lines(
+        &self,
+        own: Loaded<'_, '_>,
+        (model, phase): (&str, Phase),
+        pool: usize,
+        loads: Option<&LoadSnapshot>,
+        now: Instant,
+    ) -> Option<(&Lines, bool)> {
+        let find = || {
+            let spec = &own.document.spec;
+            let engine = spec.engine();
+            let admitted = engine.admitted()?;
+            let (admission, every) = engine.admission_for(model, phase)?;
+            let lines = admitted.lines(admission, model)?;
+            let ids = self.records(spec, &own.clock).ids();
+            let list = (&self.workers, ids);
+            admitted.staffed(&lines, pool, list, loads, &own.clock, now);
+            Some((lines, every))
+        };
+        let (named, word) = self.lines.get(pool)?.get_or_init(|| (model.into(), find()));
+        let (lines, every) = word.as_ref().filter(|_| **named == *model)?;
+        Some((lines, *every))
+    }
+}
+
+/// Judges the request `facts` state against its admission's lines, ahead
+/// of its decision: `pools` are the lists of its plan's pools, a single
+/// request's one or a pair's prefills and decodes. `None` for a request no
+/// admission holds: its model's bindings name none that is on, its band
+/// is outside the admission's, its own binding names none, or it is not
+/// its call's first decision.
+///
+/// A request of a band that is not held pays its lists' words and one
+/// compare of its band. Out of line and cold: a document that turns no
+/// admission on runs none of it, and the decision it stands in keeps its
+/// own registers on the road that does not call it.
+#[cold]
+#[inline(never)]
+pub(super) fn judge(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    pools: &[&PoolMembers],
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+) -> Option<Judged> {
+    let loads = loads.map(|loads| &**loads);
+    let place = (facts.model, facts.phase);
+    // Every list is asked: a list's first ask enters its workers.
+    let asked = pools.iter().enumerate();
+    let words = asked.map(|(pool, members)| members.lines(own, place, pool, loads, now));
+    let (lines, every) = words.fold(None, Option::or)?;
+    if !lines.holds(facts.priority) {
+        return None;
+    }
+    if !every {
+        // The request's own binding says whether the admission holds it.
+        let engine = own.document.spec.engine();
+        let at = engine.binding_position_of(facts, facts.phase)?;
+        engine.admitted()?.of_binding(at)?;
+    }
+    lines.judge(facts)
+}
+
+impl InProcess {
+    /// Tells `each` every count of the requests the document's admissions
+    /// judged: for each admission that is on, each band its range can
+    /// hold (the contract's four by number, every other as one) by each
+    /// answer, a count of zero too.
+    ///
+    /// A count is its admission's, by the admission's name. It never goes
+    /// down while that name stands in the document in force, whatever
+    /// document is applied: a later document that keeps the name goes on
+    /// from the count. A name that leaves a document and comes back in a
+    /// later one starts at zero. So a host that adds up what a count grew
+    /// by between two reads takes a count that reads under its last read
+    /// whole, as a counter that started again. A request judged under the
+    /// standing document while a later one is applied is counted too: the
+    /// two documents' engines count into the same cells.
+    ///
+    /// The call takes no lock and allocates nothing. Under a document
+    /// that turns no admission on it tells nothing.
+    pub fn admission_counts(&self, each: impl FnMut(AdmissionCount<'_>)) {
+        if let Some(admitted) = self.in_force().spec.engine().admitted() {
+            admitted.counts(each);
+        }
+    }
+
+    /// Tells `each` every pressure line of the document's admissions as
+    /// it stands, for each model whose requests were asked so far: what
+    /// its workers hold, what they can hold and how many of them the line
+    /// counts. A line of a document that is no longer in force is told no
+    /// more.
+    ///
+    /// It takes the lock the lines are restated under, for one read of
+    /// each line: `each` must not ask the engine a decision.
+    pub fn admission_lines(&self, each: impl FnMut(AdmissionLineUse<'_>)) {
+        if let Some(admitted) = self.in_force().spec.engine().admitted() {
+            admitted.uses(each);
+        }
+    }
+
+    /// A load snapshot was published: each worker whose report is new in
+    /// `loads` has its part restated in the lines that count it, and no
+    /// other worker has. The engine's own task calls it at each snapshot
+    /// it takes of its host's channel, and nothing else does in this
+    /// build: a host that runs no such task feeds its lines no report. A
+    /// snapshot told twice restates nothing the second time.
+    pub(crate) fn admitted_loads(&self, loads: &LoadSnapshot, now: Instant) {
+        if let Some(admitted) = self.in_force().spec.engine().admitted() {
+            admitted.reported(loads, &self.clock, now);
+        }
+    }
+
+    /// The lines' part of the upkeep at `now`: every worker's part is
+    /// restated, so a report that grew stale and a worker that turned not
+    /// ready leave the sums, and so does a worker no standing list names.
+    pub(super) fn admitted_swept(&self, now: Instant) {
+        if let Some(admitted) = self.in_force().spec.engine().admitted() {
+            admitted.swept(&self.clock, now);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/engine/in_process/admitted/tests.rs"]
+mod tests;
