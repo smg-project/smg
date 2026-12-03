@@ -789,10 +789,9 @@ The lists below take the rows in that order.
 
 - Under the kind `tree` this record names none for a single request, unless its profile is handed a whole column or reads an accounting time.
 
-- Under the kind `tree` the stock controller keeps a token tree for each model.
-  Its engine can decide a single request of token blocks in it while the model's KV tables hold no block.
+- Under the kind `tree` the stock controller's engine can decide a single request of token blocks in the controller's own token tree, while the model's KV tables hold no block.
 
-- A frame names its entry in that tree by its block hashes.
+- A frame names its entry in that tree by its block hashes, behind one page of its cache partition.
   One hashed by its text names none, and neither does one whose block is a single token, nor one that holds no whole block.
 
 - The controller holds the tree to the index's `max_size` every `sweep_s` seconds, and takes a worker that left out of it.

@@ -86,13 +86,28 @@ use crate::{
     tracking::lease::{Lease, LeaseId, ReleaseReason, Said, Side},
 };
 
-/// The most ids a frame's entry in its controller's tree of sent prefixes
-/// holds ([`Checked::entry_ids`]): the longest list of block hashes a
-/// frame carries, at sixteen ids a block, fits under it. A frame states
-/// its block's size and no range bounds it, so the entry's length is
-/// bounded here: 512 KiB of ids at most, made anew for the decision that
-/// walks them.
+/// The most ids of blocks a frame's entry in its controller's tree of sent
+/// prefixes holds, behind its partition's page ([`Checked::entry_ids`]):
+/// the longest list of block hashes a frame carries, at sixteen ids a
+/// block, fits under it. A frame states its block's size and no range
+/// bounds it, so the entry's length is bounded here: 512 KiB of ids at
+/// most, made anew for the decision that walks them.
 pub(crate) const MAX_ENTRY_IDS: usize = 1 << 17;
+
+/// The ids that lead a frame's entry and are no part of its prompt: the
+/// one page of its cache partition ([`Checked::entry_ids`]).
+pub(crate) const ENTRY_MARKER_IDS: usize = crate::worker_host::SentTrees::PAGE;
+
+/// A hash as one page of a controller's tree of sent prefixes
+/// ([`SentTrees::PAGE`](crate::worker_host::SentTrees::PAGE)): its low
+/// half, then its high half.
+fn halves(hash: u64) -> [u32; crate::worker_host::SentTrees::PAGE] {
+    let [a, b, c, d, e, f, g, h] = hash.to_le_bytes();
+    [
+        u32::from_le_bytes([a, b, c, d]),
+        u32::from_le_bytes([e, f, g, h]),
+    ]
+}
 
 /// The bit of a [`Checked`] frame's rare words for one that carried its
 /// prompt as text.
@@ -389,6 +404,16 @@ impl Checked {
     /// A block's size is the one the frame states, and `block`, the
     /// document's, where the frame states none.
     ///
+    /// One page leads the entry: the frame's cache partition, the two
+    /// halves of its seed ([`RequestFacts::namespace_seed`]). A frame's
+    /// block hashes are made under the seed its workers hash their events
+    /// by, which leaves a partition's extra key out, so two partitions can
+    /// carry the same hashes. The leading page parts them, as a gateway's
+    /// tree is keyed behind its partition's marker, and as the engine's
+    /// record folds that seed into its keys. The engine takes the page off
+    /// a match's length: the request that names the entry states it as the
+    /// key's marker.
+    ///
     /// A frame of which no block is read names no entry: it carries no
     /// hash, or `depth` is zero. Four frames more name none, and each is
     /// decided as a request no tree holds. One hashed by windows of text:
@@ -419,19 +444,17 @@ impl Checked {
         if blocks == 0 {
             return None;
         }
-        // The ids through a count of blocks: the pages that begin in them.
-        let through = |blocks: usize| (blocks * size).div_ceil(page) * page;
+        // The ids through a count of blocks, behind the partition's page:
+        // the pages that begin in them.
+        let through = |blocks: usize| page + (blocks * size).div_ceil(page) * page;
         let mut entry = vec![0; through(blocks)];
-        let mut laid = 0;
+        entry[..page].copy_from_slice(&halves(self.facts.namespace_seed));
+        let mut laid = page;
         for (number, hash) in (1..=blocks).zip(hashes) {
-            let [a, b, c, d, e, f, g, h] = hash.to_le_bytes();
-            let halves: [u32; crate::worker_host::SentTrees::PAGE] = [
-                u32::from_le_bytes([a, b, c, d]),
-                u32::from_le_bytes([e, f, g, h]),
-            ];
             let end = through(number);
+            let ids = halves(*hash);
             for held in entry[laid..end].chunks_exact_mut(page) {
-                held.copy_from_slice(&halves);
+                held.copy_from_slice(&ids);
             }
             laid = end;
         }

@@ -45,11 +45,17 @@ fn hashed_as(
     frame
 }
 
+/// The ids one worker holds of the case's frame in the replica's tree: the
+/// one page of the frame's partition, and its eight blocks as sixteen ids
+/// each.
+const ENTRY: usize = SentTrees::PAGE + 8 * 16;
+
 /// Under a tree index, on workers that publish no cache events, a served
 /// request lands where its prefix was sent: the replica's tree names the
 /// worker, and the engine's record takes no entry. The frame states no
 /// block size, so its eight blocks stand in the tree as sixteen ids each,
-/// the document's size, once for the one worker.
+/// the document's size, behind the one page of its partition, once for the
+/// one worker.
 #[tokio::test]
 async fn a_served_request_under_a_tree_index_lands_where_its_prefix_was_sent() {
     let (mut bed, trees) = tree_bed();
@@ -61,7 +67,29 @@ async fn a_served_request_under_a_tree_index_lands_where_its_prefix_was_sent() {
         assert_eq!(returned, sent, "request {id}");
     }
     assert_eq!(sent_prefixes(&bed).unwrap_or_default(), Vec::new());
-    assert_eq!(trees.token_tree(MODEL).total_token_size(), 8 * 16);
+    assert_eq!(trees.token_tree(MODEL).total_token_size(), ENTRY);
+}
+
+/// Two cache partitions share no entry. A frame's block hashes are made
+/// under the seed its workers hash their events by, which leaves a
+/// partition's extra key out, so two partitions can carry the same hashes.
+/// The frame's partition seed leads its entry as one page. So a request of
+/// another partition is named no holder by the first's entry: it goes by
+/// load, to another worker than the one a lease books. A request of the
+/// first partition again lands where its prefix was sent. The tree holds
+/// the two entries, one a partition.
+#[tokio::test]
+async fn a_served_request_of_another_partition_follows_no_entry_of_the_first() {
+    let (mut bed, trees) = tree_bed();
+    let under = |partition: u64| {
+        move |id, seed| hashed_as(id, seed, |facts| facts.namespace_seed = partition)
+    };
+    let (one, other) = (under(7), under(8));
+    let sent = picked(&bed.ask(one(1, 100)).await);
+    let apart = picked(&bed.ask(other(2, 101)).await);
+    assert_ne!(apart, sent, "the lease on file books the first worker");
+    assert_eq!(picked(&bed.ask(one(3, 102)).await), sent);
+    assert_eq!(trees.token_tree(MODEL).total_token_size(), 2 * ENTRY);
 }
 
 /// A frame hashed by windows of text names no entry in the replica's tree:
@@ -104,12 +132,12 @@ async fn a_worker_that_left_is_named_by_the_tree_no_more() {
     let (mut bed, trees) = tree_bed();
     let sent = picked(&bed.ask(hashed(1, 100)).await);
     let tree = trees.token_tree(MODEL);
-    assert_eq!(tree.total_token_size(), 8 * 16);
+    assert_eq!(tree.total_token_size(), ENTRY);
     let (store, objects) = (&bed.store, &bed.reads.objects);
     let row = objects.read_row(sent).expect("the row");
     let removed = objects.remove(store, sent, row.revision);
     assert!(removed.is_some(), "the holder took the row out");
-    assert_eq!(tree.total_token_size(), 8 * 16, "the turn walks no tree");
+    assert_eq!(tree.total_token_size(), ENTRY, "the turn walks no tree");
     // The pass, as the presence sweep's tick asks it.
     let due = store.deciding(|world| trees.due(world.spec(), Instant::now()));
     due.expect("a worker left").run();
@@ -155,7 +183,8 @@ async fn a_frame_that_states_a_large_block_names_what_fits_under_the_bound() {
     let long = sized(100_000);
     let sent = picked(&bed.ask(long(1, 100)).await);
     assert_eq!(picked(&bed.ask(long(2, 101)).await), sent);
-    assert_eq!(trees.token_tree(MODEL).total_token_size(), 100_000);
+    let held = trees.token_tree(MODEL).total_token_size();
+    assert_eq!(held, SentTrees::PAGE + 100_000);
 }
 
 /// A tree's entry is a prediction made at the decision, as the record's is

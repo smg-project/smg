@@ -1216,6 +1216,8 @@ The engine reads the match as a count of tokens, as it reads a gateway's tree, a
 So under a tree index a served single request of token blocks can be decided inside the tree, where the model's index holds no block and its profile reads sent prefixes and names the holders' rows, as the preset does.
 A pair's side is lent no tree: the controller's engine can read its hash table there, and the index of cache events that its worker host keeps (section 10.1).
 Under a hash index no tree is asked for, and the hash table can name a single request's holders.
+One page leads an entry: the request's cache partition, as the two halves of its seed.
+A frame's block hashes leave a partition's extra key out, so that page parts two partitions that carry the same hashes, and the engine takes it off a match's length.
 
 The controller keeps the tree as a host must.
 It holds each model's tree to that model's `index` entry: `max_size`, in ids summed over the workers, met every `sweep_s` seconds.
@@ -1227,7 +1229,7 @@ A replica that stops leading keeps its trees, and one that leads again reads wha
 
 What it does not do.
 A prompt is matched by its hashed head alone, 256 blocks by default: two prompts alike that far tie.
-An entry holds 131,072 ids at most: a frame whose blocks are longer than that together names its leading blocks, and one whose block alone is longer names none.
+An entry holds 131,072 ids of blocks at most: a frame whose blocks are longer than that together names its leading blocks, and one whose block alone is longer names none.
 A frame hashed by windows of text names no entry, with or without an index, and is named no holder: the engine reads a text request's match in characters, and a gateway decides such a request in its string tree.
 A block of one token names no entry.
 A frame that names its worker writes no entry.

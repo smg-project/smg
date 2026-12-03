@@ -91,6 +91,14 @@ impl<G: Generation> EventIndexes<G> {
                 .is_some_and(|held| Arc::ptr_eq(&held, &tables)),
             "the tables lent are the holder's own"
         );
+        // Other trees would be walked by the engine alone: the holder tells
+        // its own a row that leaves, and the pass sizes those.
+        debug_assert!(
+            objects
+                .sent_trees()
+                .is_some_and(|held| Arc::ptr_eq(&held, &trees)),
+            "the trees lent are the holder's own"
+        );
         Self {
             tables,
             trees,

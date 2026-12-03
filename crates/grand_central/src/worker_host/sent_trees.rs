@@ -11,7 +11,8 @@
 //! **A tree's page is two ids** ([`SentTrees::PAGE`]). Such a host holds no
 //! token id of a prompt. Its requests name their entries by the hashes of
 //! their blocks, each hash as two ids, so a page is one hash and a match is
-//! whole hashes.
+//! whole hashes. One page leads an entry, the request's cache partition as
+//! a seed, so two partitions share no entry.
 //!
 //! **A worker that left** is told by the holder of the worker objects, in
 //! the turn that takes its row out ([`SentTrees::left`]). The turn queues
@@ -62,8 +63,10 @@ struct Kept {
 /// What stands between two passes.
 #[derive(Default)]
 struct Standing {
-    /// A model's tree, by the id its workers registered the model under:
-    /// the name the engine asks by.
+    /// A model's tree, by the id the engine asks it by: the first worker's
+    /// card that answers the request's model name, else the id that worker
+    /// registered. The size's pass reads the model's `index` entry by the
+    /// same id.
     models: HashMap<Box<str>, Kept>,
     /// The addresses of the workers that left since the last pass.
     left: Vec<TenantId>,

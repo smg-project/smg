@@ -30,7 +30,7 @@ use crate::{
     service::{
         controller::wire::{
             tests::{full, kept, made},
-            Checked, Lists, Refusal, MAX_ENTRY_IDS,
+            Checked, Lists, Refusal, ENTRY_MARKER_IDS, MAX_ENTRY_IDS,
         },
         proto::{self, identity::Form},
     },
@@ -1115,8 +1115,8 @@ fn a_frame_and_the_equal_request_stated_ahead_decide_alike() {
 
 /// A frame of `hashes` in blocks of `block_size` and in `kind`, and what a
 /// request that names its entry answers for the first `depth` of them
-/// under a document whose blocks are `block` tokens: the entry's ids, with
-/// no marker.
+/// under a document whose blocks are `block` tokens: the entry's ids behind
+/// its marker, the one page of the frame's partition.
 fn entry_of(
     (hashes, block_size, kind): (&[u64], u32, proto::HashKind),
     depth: usize,
@@ -1138,10 +1138,10 @@ fn entry_of(
     let named = maker.naming_entry(depth, block);
     let key = named.token_key(2)?;
     assert_eq!(
-        key.marker, 0,
-        "a frame's hashes are its partition's already"
+        key.marker, ENTRY_MARKER_IDS,
+        "the frame's partition leads as one page"
     );
-    Some(key.tokens.into_owned())
+    Some(key.tokens[key.marker..].to_vec())
 }
 
 const HASHES: [u64; 2] = [0xAAAA_AAAA_1111_1111, 0xBBBB_BBBB_2222_2222];
@@ -1229,7 +1229,7 @@ fn a_frame_under_one_block_names_no_entry() {
         let maker = FrameRequest::new(&frame, &lists, LEFT, WorkerLists::None);
         let named = maker.naming_entry(4, 16);
         let key = named.token_key(2);
-        key.map(|key| key.tokens.len())
+        key.map(|key| key.tokens.len() - key.marker)
     };
     assert_eq!(entry(&HASHES[..1], 7, 8), None, "under one of its own");
     assert_eq!(entry(&HASHES[..1], 8, 8), Some(8));
@@ -1239,10 +1239,52 @@ fn a_frame_under_one_block_names_no_entry() {
     assert_eq!(entry(&HASHES, 7, 8), Some(16), "a second hash");
 }
 
-/// An entry holds [`MAX_ENTRY_IDS`] ids at most, whatever block size its
-/// frame states: a frame whose blocks are longer than that together names
-/// its leading whole blocks under it, and one whose block alone is longer
-/// names no entry.
+/// One page leads a frame's entry: its cache partition's seed, the low
+/// half and then the high half, stated as the key's marker
+/// ([`ENTRY_MARKER_IDS`]). A frame's block hashes are made under the seed
+/// its workers hash their events by, which leaves a partition's extra key
+/// out, so two partitions can carry the same hashes. Their entries part at
+/// the first page: a tree that holds the one's entry matches nothing of the
+/// other's. A frame of no partition is led by the page of the plain seed.
+#[test]
+fn a_frames_entry_is_led_by_its_partitions_page() {
+    let key_of = |partition: u64| {
+        let frame = frame_of(7, |frame| {
+            let facts = frame.facts.as_mut().expect("the frame has facts");
+            facts.block_hashes = HASHES.to_vec();
+            facts.block_size = 4;
+            facts.hash_kind = TOKENS.into();
+            facts.namespace_seed = partition;
+        });
+        let mut buffers = Lists::default();
+        let lists = buffers.of(&frame);
+        let maker = FrameRequest::new(&frame, &lists, LEFT, WorkerLists::None);
+        let named = maker.naming_entry(2, 16);
+        let key = named.token_key(2).expect("two blocks of four tokens");
+        assert_eq!(key.marker, ENTRY_MARKER_IDS);
+        key.tokens.into_owned()
+    };
+    let one = key_of(0x5555_5555_3333_3333);
+    let other = key_of(0x6666_6666_3333_3333);
+    let plain = key_of(0);
+    assert_eq!(one[..2], [0x3333_3333, 0x5555_5555]);
+    assert_eq!(other[..2], [0x3333_3333, 0x6666_6666]);
+    assert_eq!(plain[..2], [0, 0]);
+    assert_eq!(one[2..], other[2..], "the blocks' ids are the same");
+    assert_eq!(one.len(), ENTRY_MARKER_IDS + 2 * 4);
+    // A tree that holds the first partition's entry.
+    let tree = SentTrees::default().token_tree(MODEL);
+    tree.insert_tokens(&one, "http://worker-0:8000");
+    let matched = |entry: &[u32]| tree.match_prefix_with_counts(entry).matched_token_count;
+    assert_eq!(matched(&one), one.len());
+    assert_eq!(matched(&other), 0, "another partition");
+    assert_eq!(matched(&plain), 0, "no partition");
+}
+
+/// An entry holds [`MAX_ENTRY_IDS`] ids of blocks at most, whatever block
+/// size its frame states: a frame whose blocks are longer than that
+/// together names its leading whole blocks under it, and one whose block
+/// alone is longer names no entry.
 #[test]
 fn an_entry_holds_the_leading_whole_blocks_under_its_ceiling_of_ids() {
     let hashes = [1, 2, 3, 4];

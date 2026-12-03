@@ -513,7 +513,8 @@ pub struct TokenKey<'a> {
     /// match of these ids as that many tokens, so the host lays them a
     /// block at a time: a match then holds the whole blocks two prompts
     /// share from their start, and no block more. The crate's controller
-    /// writes each block's hash over the block's ids.
+    /// writes each block's hash over the block's ids, behind one page of
+    /// the partition's seed that it states as the marker.
     pub tokens: Cow<'a, [u32]>,
     /// How many of the leading ids are the marker and no part of the
     /// prompt: a match's length has them taken off. Zero with no partition.
