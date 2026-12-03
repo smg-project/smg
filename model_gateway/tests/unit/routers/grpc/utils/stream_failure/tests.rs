@@ -289,10 +289,20 @@ fn a_constraint_refusal_on_the_stream_carries_the_refusals_code() {
         StreamFailure::prefill(refusal.clone()),
     ] {
         assert_eq!(failure.code(), Some("unsupported_constraint"));
+        // In the worker's words alone, as the collected 400 is.
+        assert_eq!(failure.to_string(), why);
     }
-    // An INVALID_ARGUMENT without the trailer is no refusal.
+    // An INVALID_ARGUMENT without the trailer is no refusal, and keeps its side's words.
     let plain = tonic::Status::invalid_argument(why);
-    assert_eq!(StreamFailure::upstream(plain, 0).code(), None);
+    assert_eq!(StreamFailure::upstream(plain.clone(), 0).code(), None);
+    assert_eq!(
+        StreamFailure::upstream(plain.clone(), 0).to_string(),
+        format!("Stream error: {why}")
+    );
+    assert_eq!(
+        StreamFailure::prefill(plain).to_string(),
+        format!("Prefill stream error: {why}")
+    );
 }
 
 /// The gateway's own request timeout names itself in the event as its

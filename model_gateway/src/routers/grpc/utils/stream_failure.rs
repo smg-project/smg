@@ -328,9 +328,13 @@ impl From<&str> for StreamFailure {
 impl fmt::Display for StreamFailure {
     /// The `message` of the SSE error event; an upstream failure keeps the
     /// wording clients have been reading, with the dead rendezvous port the
-    /// gateway found behind it, when it did, after the engine's report.
+    /// gateway found behind it, when it did, after the engine's report. A
+    /// refused constraint is the worker's words alone, as its collected 400 is.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Upstream { status, .. } if is_constraint_refusal(status) => {
+                f.write_str(status.message())
+            }
             Self::Upstream {
                 status,
                 stream: UpstreamStream::Answer,
