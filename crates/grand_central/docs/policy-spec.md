@@ -628,7 +628,6 @@ In this build such a spec is refused where it holds one of these:
 | An `epd` binding that states `match.tenant` or `match.priority`. | `bindings[N].match.tenant` or `bindings[N].match.priority` |
 | A side of either plan whose profile holds `prefix-affinity` or `warmup-slice`. | `bindings[N].profiles.prefill`, `bindings[N].profiles.decode` or `bindings[N].profiles.encode` |
 | A `pd-pair` or `epd` binding that says `override: allowed`. | `bindings[N].override` |
-| An `epd` binding with `sessions`, in any host. | `bindings[N].sessions` |
 | A `pd-pair` binding with a `canary`, in any host. An `epd` binding takes no canary in any spec. | `bindings[N].canary` |
 | Two bindings that can take one model's requests, under two plans. | `bindings[N].plan`, the later binding's |
 | Two such bindings with two decode profiles. | `bindings[N].profiles.decode`, the later binding's |
@@ -812,7 +811,7 @@ A binding with no block says the defaults.
 - A request whose binding states no rule carries no key and moves no pin.
 - A host that derives keys itself asks `AppliedSpec::key_sources_of` with the request's facts. `AppliedSpec::key_sources_for` answers none for a model whose first binding matches on such a fact.
 - Over any other catalog the validator refuses the rule by its path, `bindings[N].sessions`. A host that keys by the model would pin no request of a model whose first binding matches on such a fact.
-- A binding under `pd-pair` states the rule there too, under such a host. Each of the pair's decisions reads the rule of the binding its request takes: the first one, and a decode picked after its prefill.
+- A binding under `pd-pair` or `epd` states the rule there too, under such a host. Each of the pair's decisions reads the rule of the binding its request takes: the first one, and a decode picked after its prefill. So does an encode request's pass.
 - The SMG gateway says the word. Its catalog says the sum of the placing calls (`StageRegistry::asking_by_placing_calls`). The standalone controller says it too, by its clients' word: a decision takes the key a client's frame states. [The service page](service.md) says what a client owes for it.
 
 ### The request's key

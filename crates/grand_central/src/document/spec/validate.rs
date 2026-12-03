@@ -789,14 +789,13 @@ const CANARY_UNDER_A_PAIR: &str =
 /// behind the field's path ([`note_beside_request_match`]), with the words
 /// of an overload block and of labels that differ ([`check_pairs_alike`]).
 /// Each names the plan the binding states. A match by a tenant or by a
-/// priority band and a sessions rule have a word under the `epd` plan
-/// alone: a binding of the `pd-pair` plan takes the three.
+/// priority band has a word under the `epd` plan alone: a binding of the
+/// `pd-pair` plan takes both.
 struct UnderAPlan {
     tenant: Option<&'static str>,
     priority: Option<&'static str>,
     holders: &'static str,
     named_profile: &'static str,
-    sessions: Option<&'static str>,
     overload: &'static str,
     labels: &'static str,
 }
@@ -807,7 +806,6 @@ impl UnderAPlan {
         priority: None,
         holders: "a pair's side whose profile reads who holds a prompt in a document that matches by a fact of the request",
         named_profile: "a profile a request names on a binding of the pd-pair plan in a document that matches by a fact of the request",
-        sessions: None,
         overload: "an overload block chosen by a fact of the request under the pd-pair plan",
         labels: "labels chosen by a fact of the request under the pd-pair plan",
     };
@@ -816,7 +814,6 @@ impl UnderAPlan {
         priority: Some("a priority match on a binding of the epd plan"),
         holders: "a side of the epd plan whose profile reads who holds a prompt in a document that matches by a fact of the request",
         named_profile: "a profile a request names on a binding of the epd plan in a document that matches by a fact of the request",
-        sessions: Some("a sessions rule on a binding of the epd plan in a document that matches by a fact of the request"),
         overload: "an overload block chosen by a fact of the request under the epd plan",
         labels: "labels chosen by a fact of the request under the epd plan",
     };
@@ -880,7 +877,9 @@ fn plan_lacks_beside_request_match(plan: PlanName, by_request: bool) -> Option<&
 /// its own path. Under a host that says the word the rule stands on a
 /// binding of the `pd-pair` plan too: a pair's first decision and a decode
 /// decided after its prefill each find the request's own binding, and read
-/// that binding's rule.
+/// that binding's rule. It stands on a binding of the `epd` plan alike: an
+/// encode request's pass decides its pair by the pair's own decision,
+/// under the binding its request takes, with an item and with none.
 ///
 /// A binding of a plan of several sides is decided there, by the request's
 /// own binding: a pair's at each of its decisions, and an encode request's
@@ -898,10 +897,7 @@ fn plan_lacks_beside_request_match(plan: PlanName, by_request: bool) -> Option<&
 /// the host's word is said of each request, a pair's too. A binding of
 /// the `epd` plan stands refused with either, by the field's path: no
 /// shipped host both states that fact of an encode request and finds the
-/// request's binding by its request. Its sessions rule stands refused
-/// too, under a host that keys by the request's binding: an encode
-/// request's pass is not yet proven to read the rule of its request's own
-/// binding there.
+/// request's binding by its request.
 ///
 /// A canary stands refused on a `pd-pair` binding too, by the canary's
 /// path. A pair's canary decides both of the pair's decisions, and a
@@ -963,13 +959,6 @@ fn note_beside_request_match(
     }
     if b.profile_override == Override::Allowed {
         deferred.note(at.field("override"), under.named_profile);
-    }
-    // The `epd` plan's alone: a pair's binding takes the rule under a host
-    // that keys by the request's binding. Under any other host the rule is
-    // noted above, in the words of every plan.
-    let ruled = b.sessions.is_some() && cx.keys_by_binding;
-    if let Some(lacks) = under.sessions.filter(|_| ruled) {
-        deferred.note(at.field("sessions"), lacks);
     }
     if plan == PlanName::PdPair && b.canary.is_some() {
         deferred.note(at.field("canary"), CANARY_UNDER_A_PAIR);

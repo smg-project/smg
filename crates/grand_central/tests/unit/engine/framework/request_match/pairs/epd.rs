@@ -258,15 +258,16 @@ fn what_is_not_built_on_an_epd_binding_beside_a_match_is_refused_by_its_path() {
     }
 }
 
-/// A sessions rule on an `epd` binding stays refused beside a match on the
-/// request, by its path, under a host that keys a request by the request's
-/// own binding. A pair's binding takes the rule there, and an encode
-/// request's pass is not yet proven to read its own binding's. The stock
-/// catalog refuses the rule in the words of every plan. An `epd` binding's
-/// canary is refused by the canary's path, in the words of every document.
+/// A sessions rule on an `epd` binding stands beside a match on the
+/// request under a host that keys a request by the request's own binding,
+/// as a pair's does: an encode request's pass decides its pair under the
+/// binding its request takes. A host that says the sum of the placing
+/// calls says that word, and takes the rule alike. The stock catalog
+/// refuses the rule in the words of every plan, by its path. An `epd`
+/// binding's canary is refused by the canary's path, in the words of every
+/// document.
 #[test]
-fn an_epd_bindings_sessions_rule_and_its_canary_stay_refused_beside_a_match() {
-    const RULED: &str = "a sessions rule on a binding of the epd plan in a document that matches by a fact of the request";
+fn an_epd_bindings_sessions_rule_stands_beside_a_match_and_its_canary_stays_refused() {
     const EVERY_PLAN: &str = "a sessions rule in a document that matches by a fact of the request";
     const SESSIONS: &str = r#","sessions":{"sticky_header":"x-tier"}"#;
     let stock = StageRegistry::builtin();
@@ -285,16 +286,26 @@ fn an_epd_bindings_sessions_rule_and_its_canary_stay_refused_beside_a_match() {
             "bindings[1].sessions",
         ),
     ] {
-        assert_eq!(
-            lacks(refusal(&bindings, &by_binding)),
-            (path.to_owned(), RULED),
-            "{bindings}"
-        );
+        let headed = || {
+            let mut document = document(&bindings);
+            document.view.headers = vec!["x-tier".to_owned()];
+            document
+        };
+        let validated = headed().validate_in(&by_binding, &[]);
+        assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
         assert_eq!(
             lacks(refusal(&bindings, &stock)),
             (path.to_owned(), EVERY_PLAN),
             "{bindings}"
         );
+        // A host that asks by the placing calls alone says that word in
+        // their sum.
+        #[cfg(feature = "in-process")]
+        {
+            let placing = StageRegistry::builtin().asking_by_placing_calls();
+            let validated = headed().validate_in(&placing, &[]);
+            assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
+        }
     }
 
     // The canary, under a host that hands a later decode its first
