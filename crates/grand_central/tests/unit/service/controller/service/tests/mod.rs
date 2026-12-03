@@ -1034,26 +1034,32 @@ impl Follows {
         Arc::new(Self { lead, lag })
     }
 
-    /// The leader's address that `refused` names; empty where it names
-    /// nobody. `refused` reads as the refusal of a watch by a replica that
-    /// does not lead and is not synced: `UNAVAILABLE` and that refusal's
-    /// words. Its details say both again beside one `NotLeader`.
+    /// The leader's address that `refused` names ([`holder`]). `refused`
+    /// reads as the refusal of a watch by a replica that does not lead and
+    /// is not synced: `UNAVAILABLE` and that refusal's words.
     pub(in crate::service::controller) fn named_by(refused: &tonic::Status) -> String {
         assert_eq!(
             (refused.code(), refused.message()),
             (Code::Unavailable, super::NOT_SYNCED)
         );
-        let details = RpcStatus::decode(refused.details()).expect("a google.rpc.Status");
-        assert_eq!(
-            (details.code, details.message.as_str()),
-            (Code::Unavailable as i32, super::NOT_SYNCED)
-        );
-        let [detail] = details.details.as_slice() else {
-            panic!("one detail: {details:?}");
-        };
-        let named = proto::NotLeader::decode(detail.value.as_slice()).expect("a NotLeader");
-        named.leader_address
+        holder(refused)
     }
+}
+
+/// The leader's address that the one `NotLeader` of `refused` names; empty
+/// where it names nobody. The details say the refusal's code and words
+/// again beside it.
+fn holder(refused: &tonic::Status) -> String {
+    let details = RpcStatus::decode(refused.details()).expect("a google.rpc.Status");
+    assert_eq!(
+        (details.code, details.message.as_str()),
+        (refused.code() as i32, refused.message())
+    );
+    let [detail] = details.details.as_slice() else {
+        panic!("one detail: {details:?}");
+    };
+    let named = proto::NotLeader::decode(detail.value.as_slice()).expect("a NotLeader");
+    named.leader_address
 }
 
 /// A standby serves the watch while it is synced with its leader's log:
