@@ -191,6 +191,13 @@ impl DecisionClock {
         u64::try_from(at.saturating_duration_since(self.origin).as_micros()).unwrap_or(u64::MAX)
     }
 
+    /// The instant that reads `micros` on this clock: [`Self::micros`]
+    /// reads the same number of it.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn instant(&self, micros: u64) -> Instant {
+        self.origin + Duration::from_micros(micros)
+    }
+
     /// The membership epoch as it stands: the count of the pools made.
     #[inline]
     fn membership_epoch(&self) -> u64 {
@@ -414,6 +421,13 @@ impl<'a> Live<'a> {
     #[must_use]
     pub fn now_micros(&self) -> u64 {
         self.now_micros
+    }
+
+    /// The host's load snapshot the decision reads, as [`Self::at`] was
+    /// handed it.
+    #[cfg(feature = "in-process")]
+    pub(crate) const fn loads(&self) -> Option<&'a Arc<LoadSnapshot>> {
+        self.loads
     }
 
     /// Writes the live half of `worker`'s record into `row`, whose fixed

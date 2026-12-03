@@ -23,10 +23,10 @@
 //! the function a lease's dispatch counts it by. What it keeps for that
 //! rides the pointer of its encoders, as a controller's tell does
 //! ([`Encoders`]). So does the placement of a single request that call
-//! made, where no count credits a send's remainder: such a count reads
-//! what the decision says the worker holds, and under it a request made
-//! keeps its lease. An owed send states that share all the same: the
-//! count in force at the send may be a later document's.
+//! made. A count that credits a send's remainder reads one thing more of
+//! a dispatch: what the decision says the worker holds. An owed send
+//! states that share too, so such a count takes it as it takes a lease's
+//! dispatch. The count in force at the send may be a later document's.
 //!
 //! **Who makes one.** The host contract has one call for a request, which
 //! answers a placement ([`InProcess::place`], the design's section 8.2).
@@ -1164,9 +1164,10 @@ impl Placement<'_> {
     /// the controller's time and no item. The future holds the frame and
     /// the link, and nothing of `request`: it is [`Send`], and no lock of a
     /// pair crosses its wait. A wait of zero, a link no session stands on
-    /// and a session of protocol 1, which may predate the call's word, send
-    /// nothing. The link reads the protocol of the session that takes the
-    /// frame, under the lock it queues the frame under.
+    /// and a session welcomed on a version the hello did not offer, whose
+    /// controller may predate the call's word, send nothing. The link reads
+    /// the protocol of the session that takes the frame, under the lock it
+    /// queues the frame under.
     ///
     /// From this half to the second the decode stands chosen for nobody:
     /// [`Self::decode_chosen`] answers `false`, a second first half is

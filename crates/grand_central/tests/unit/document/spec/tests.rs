@@ -153,7 +153,7 @@ pub(in crate::document) fn doc(text: &str) -> PolicySpec {
 /// longest wait, the cap and the retry range.
 pub(in crate::document) fn least_admission() -> Admission {
     let written = r#"{"lines":[{"used":{"sent.requests":1},"capacity":4}],
-        "max_wait_ms":1000,"max_held":8,"retry_after_s":{"min":1,"max":2}}"#;
+        "queue_timeout_ms":1000,"queue_size":8,"retry_after_s":{"min":1,"max":2}}"#;
     serde_json::from_str(written).expect("a well-formed admission")
 }
 
@@ -2293,6 +2293,73 @@ fn the_manual_picker_on_the_encode_side_of_epd_is_not_in_this_build() {
         r#"{"apiVersion":"smg.policy/v1","profiles":{"sticky":{"pick":"manual"}},"bindings":[{"profile":"sticky"}]}"#,
     );
     assert!(single.validate().is_ok());
+}
+
+/// A sessions rule that says `issue_session_id` validates in the build of a
+/// host that issues session ids, as its catalog says
+/// (`StageRegistry::issuing_session_ids`). There a header of the
+/// binding's key takes an id's 32 bytes, or the rule is refused by name.
+/// The target's header takes none, where it is a source of the key too.
+/// A build without the engine over worker lists has no value that
+/// issues an id, and no catalog that says so.
+///
+/// A host that issues none refuses the word at its path, in the words it
+/// was refused in before, whatever the binding's key reads. The stock
+/// catalog is such a host's.
+#[test]
+fn issue_session_id_runs_in_the_build_of_a_host_that_issues_ids() {
+    let ruled = |rules: &str| spec_with_binding(&format!(r#"{{"profile":"p",{rules}}}"#));
+    let own = r#""sessions":{"sticky_header":"x-session-id","issue_session_id":true}"#;
+    let block = |sources: &str| {
+        format!(r#""routing_key":{{"sources":[{sources}]}},"sessions":{{"issue_session_id":true}}"#)
+    };
+    let behind = block(r#"{"header":"x-conversation"},{"rid":true}"#);
+    let headless = [
+        r#"{"rid":true}"#,
+        r#"{"header":"x-conversation","max_bytes":31}"#,
+        r#"{"rid":true},{"header":"x-forwarded-for","client":true}"#,
+        r#"{"rid":true},{"header":"x-target","target":true}"#,
+        r#"{"header":"x-target"},{"header":"x-target","target":true}"#,
+    ];
+    let silent = r#""sessions":{"sticky_header":"x-session-id","issue_session_id":false}"#;
+    #[cfg(feature = "in-process")]
+    {
+        let issuing = StageRegistry::builtin().issuing_session_ids();
+        assert!(ruled(own).validate_in(&issuing, &[]).is_ok());
+        assert!(ruled(&behind).validate_in(&issuing, &[]).is_ok());
+        let wide = block(
+            r#"{"header":"x-short","max_bytes":16},{"header":"x-conversation","max_bytes":32}"#,
+        );
+        assert!(ruled(&wide).validate_in(&issuing, &[]).is_ok());
+        let beside = block(
+            r#"{"header":"x-target"},{"header":"x-target","target":true},{"header":"x-conversation"}"#,
+        );
+        assert!(ruled(&beside).validate_in(&issuing, &[]).is_ok());
+        for sources in headless {
+            assert_eq!(
+                ruled(&block(sources)).validate_in(&issuing, &[]).err(),
+                Some(SpecError::BadSessions {
+                    index: 0,
+                    name: "issue_session_id",
+                    reason: "left out while no header of the key takes an id's 32 bytes",
+                }),
+                "{sources}"
+            );
+        }
+        assert!(ruled(silent).validate_in(&issuing, &[]).is_ok());
+    }
+    // A host that issues none: the words of the build before.
+    let stock = StageRegistry::builtin();
+    let rules = [own.to_owned(), behind, block(headless[0])];
+    for rules in &rules {
+        let refused = match ruled(rules).validate_in(&stock, &[]) {
+            Err(SpecError::NotInBuild { path, what }) => (path, what),
+            other => panic!("{rules}: validated as {other:?}"),
+        };
+        let at = "bindings[0].sessions.issue_session_id".to_owned();
+        assert_eq!(refused, (at, "issuing a session id"), "{rules}");
+    }
+    assert!(ruled(silent).validate_in(&stock, &[]).is_ok());
 }
 
 /// A binding that says `override: allowed` validates under every plan in

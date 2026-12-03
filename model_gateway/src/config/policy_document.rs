@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use smg_grand_central::{
     document::{
         AppliedSpec, Assignment, ConnectionModeSetting, IndexKind, LeftOut, LoadMetricSetting,
-        ModeSettings, OverloadWord, Pairing, PlanName, PolicySettings, PolicySpec,
+        ModeSettings, OverloadWord, Pairing, PolicySettings, PolicySpec,
         RoutingKeyOverrideSettings, RoutingSettings, RoutingSettingsError, SpecError,
     },
     stages::StageRegistry,
@@ -55,8 +55,6 @@ const PRIORITY_WITH_NO_SCHEDULER: &str = "a band any request is in while priorit
 /// the four bands, by the numbers the plugin contract names.
 const NO_BAND_IN_RANGE: &str =
     "a range that holds a class's band: bulk is -100, default 0, interactive 100 and system 200";
-/// Why a pair's canary by `tenants` is refused.
-const PAIR_WITH_NO_CALLER: &str = "a tenant this gateway states of a pair's request: its pair routes state no request's caller yet, so the canary would take no pair";
 
 /// The overload veto's two words a gateway reads once for its process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -420,11 +418,9 @@ impl RouterConfig {
     ///
     /// Each tenant a binding's canary lists (`canary.tenants`) is held to
     /// the two rules of a `match.tenant`, by its own path: the canary
-    /// would take no request of a tenant no request resolves to.
-    ///
-    /// A pair binding's canary by tenants is refused whole, by the same
-    /// path and its first tenant: this gateway's pair routes state no
-    /// request's caller yet, so the canary would take no pair.
+    /// would take no request of a tenant no request resolves to. A pair
+    /// binding's canary is held to them as a single's is: the pair routes
+    /// state their request's caller too.
     fn callers_matched(
         document: &PolicySpec,
         trusted: bool,
@@ -448,12 +444,6 @@ impl RouterConfig {
                     continue;
                 };
                 return Err(refused(index, field, tenant.clone(), reason));
-            }
-            let pair = binding.plan == Some(PlanName::PdPair);
-            let canary = binding.canary.as_ref().filter(|_| pair);
-            if let Some(tenant) = canary.and_then(|canary| canary.tenants.first()) {
-                let reason = PAIR_WITH_NO_CALLER;
-                return Err(refused(index, "canary.tenants", tenant.clone(), reason));
             }
             let Some(bounds) = &matcher.priority else {
                 continue;

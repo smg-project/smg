@@ -757,6 +757,16 @@ struct RoutingArgs {
     #[arg(long, value_name = "HOST:PORT", help_heading = "Routing Policy")]
     grand_central_address: Option<String>,
 
+    /// Dial that controller under TLS: the PEM file of the root that proves
+    /// the controller's certificate. The gateway trusts that root alone for
+    /// the dial, holds the certificate to the address's host, and presents
+    /// no certificate of its own. With no file the dial is plain. A file
+    /// that cannot be read, that holds a block that does not decode, or
+    /// that holds no certificate, refuses the start.
+    /// Needs --grand-central-address
+    #[arg(long, value_name = "PATH", help_heading = "Routing Policy")]
+    grand_central_ca_cert_path: Option<String>,
+
     /// Run this policy document in place of the one the routing flags mean.
     /// The document replaces those flags. A policy name, a policy's own
     /// setting, the overload switch and shed flag, the warm-up and pairing
@@ -2373,9 +2383,10 @@ mod tests {
 
     /// The flags under the routing policy heading a document does not
     /// replace: the controller's own, and what the gateway reads itself.
-    const BESIDE_A_DOCUMENT: [&str; 9] = [
+    const BESIDE_A_DOCUMENT: [&str; 10] = [
         "grand_central",
         "grand_central_address",
+        "grand_central_ca_cert_path",
         "policy_spec",
         "print_policy_spec",
         "dp_aware",

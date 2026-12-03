@@ -27,12 +27,14 @@
 //! - **Of a pair's model alone** ([`Engine::first_taker`]): the first
 //!   binding that names the model and the phase, whether it asks or not. A
 //!   document's check holds the bindings one model's requests can take to
-//!   one plan, and under the `pd-pair` plan to one decode profile and one
-//!   overload block ([`BesideAPair`]). So the first of them answers
-//!   what a pair is asked ahead of its request's facts: whether a phase is
-//!   a side of a pair, and which profile decides a decode again. Each of a
-//!   pair's decisions is found by its request, as a single request's is:
-//!   the first one, and a decode decided again.
+//!   one plan, and under a plan of several sides to one decode profile,
+//!   one encode profile and one overload block ([`BesideAPair`]). So the
+//!   first of them answers what a pair is asked ahead of its request's
+//!   facts: whether a phase is a side of a pair, which profile decides a
+//!   decode again, and what a host feeds the encoders. Each of a pair's
+//!   decisions is found by its request, as a single request's is: the
+//!   first one, and a decode decided again. So is the pass of an encode
+//!   request.
 
 use std::cell::Cell;
 
@@ -654,10 +656,10 @@ impl Engine {
     /// phase, which asks a fact of the request. It answers a question of a
     /// model alone where every binding the model's requests can take
     /// answers it alike. A document's check holds a model's pair bindings
-    /// to that: one plan, one decode profile and one word for a pool the
-    /// overload veto empties. Their prefill profiles differ, and their
-    /// sessions rules may: no question of either is answered here ahead of
-    /// a request.
+    /// to that: one plan, one decode profile, one encode profile and one
+    /// word for a pool the overload veto empties. Their prefill profiles
+    /// differ, and their sessions rules may: no question of either is
+    /// answered here ahead of a request.
     ///
     /// Under a document that states no request field it is the lookup of
     /// a model alone, instruction for instruction, as [`Self::entry_of`]

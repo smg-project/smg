@@ -2015,11 +2015,20 @@ impl ConfigValidator {
     /// controller supplies the workers, so the address stands beside no
     /// worker URL and no discovery provider. The crate's client builds on
     /// Linux and macOS, so the address is refused on any other target. The
-    /// validator holds a configuration to them, and so can a start that is
-    /// handed a configuration it never validated.
+    /// root of the dial (`--grand-central-ca-cert-path`) proves that
+    /// controller's certificate, so it is refused where no address is
+    /// given. The validator holds a configuration to them, and so can a
+    /// start that is handed a configuration it never validated.
     pub(crate) fn validate_grand_central_address(config: &RouterConfig) -> ConfigResult<()> {
         let Some(address) = &config.grand_central_address else {
-            return Ok(());
+            return match &config.grand_central_ca_cert_path {
+                Some(path) => Err(ConfigError::invalid_value(
+                    "grand_central_ca_cert_path",
+                    path,
+                    "the file proves a controller's certificate: set --grand-central-address",
+                )),
+                None => Ok(()),
+            };
         };
         let refuse = |reason: &str| {
             Err(ConfigError::invalid_value(

@@ -216,7 +216,8 @@ malformed_reasons! {
     /// Text where the call's syntax has only tags: between a tag and the next, outside a value.
     TextBetweenTags => "text between a call's tags",
     /// A tag of the syntax where it has no place: a value's close with no value open, a
-    /// parameter tag before the function's.
+    /// parameter tag before the function's. The XML syntax alone names a closing tag that
+    /// names nothing open by a reason of its own, [`Self::StrayClosingTag`].
     TagOutOfPlace => "a tag where the call's syntax has none",
     /// A tag another tag, or the call's end, cut short before it closed.
     TagCutShort => "a tag that another tag or the call's end cut short",
@@ -250,7 +251,10 @@ malformed_reasons! {
     /// A name with no call after it: a message that names a tool and writes none, a Python
     /// name without its parenthesis.
     NameWithoutACall => "a name without a call",
-    /// A parameter whose key the call already wrote.
+    /// A parameter whose key the call already wrote. Where the syntax keeps the first value
+    /// (the shaped syntax under a reader that says so, the XML syntax for every object of the
+    /// arguments written as tags), the second is never written; dropping it does not by itself
+    /// make the call less whole.
     KeyWrittenTwice => "a parameter whose key the call already wrote",
     /// A key with no value after it.
     KeyWithoutAValue => "a key without a value",
@@ -284,6 +288,26 @@ malformed_reasons! {
     /// JSON. The marker is the model's own end of the call, so the value's bytes are complete, as
     /// at the stop. The event carries no bytes and stands before the closing quote.
     OpenAtTheMarker => "a string value left open at the call's closing marker",
+    /// A string value of the XML syntax that the model left open at the opening tag of a
+    /// parameter the tool declares beside it, behind the template's separator: the value's
+    /// closing tag never came, the next parameter's did. The template writes the separator
+    /// before every tag of its own and never inside a value, so the tag is structure: the
+    /// string is closed there with no bytes of its own, and the tag opens that parameter, its
+    /// bytes carried with it as any tag's. Every byte the model wrote is in the call. The event
+    /// carries no bytes and stands before the fragment that ends the value: a string's closing
+    /// quote, or a nullable string's whole value where it was held for its close. The reason is
+    /// its own so that the rate of the reading can be counted: had the model meant the tag as
+    /// the string's text, the string ends early.
+    OpenAtASiblingsTag => "a string value left open at the tag of a parameter declared beside it",
+    /// A closing tag of the XML syntax that names nothing open, where the syntax has the next
+    /// member's tag, the next call or a close: between a call's members, or between a block's
+    /// calls with no text before it since the last call. The tag is ignored: it carries no
+    /// member, the call it stands in or beside is as whole after it as before, and what
+    /// follows is read where it stands. The event carries no bytes and stands before the
+    /// tag's own, which leave as `Dropped { MalformedCall }`, never content. Only the XML
+    /// syntax gives the reason: the other syntaxes of tags count a closing tag between a
+    /// call's members as a tag out of its place ([`Self::TagOutOfPlace`]).
+    StrayClosingTag => "a closing tag that names nothing open",
     /// An element of the XML syntax that the close of an element around it (its closing tag) or
     /// of the call (its closing marker, the block's close or the next invoke's opening) found
     /// open: the model left the element's own close out, and
@@ -316,7 +340,9 @@ pub enum CallEnd {
     /// object), or the stream's stop where the table's stop row stands for the closing marker
     /// the stop decoder hides. Or the output ended where a call with no delimiter of its own
     /// was whole: the forced arguments, which are the whole output, when their value is a
-    /// literal the bytes end on, or a number the model's own stop found.
+    /// literal the bytes end on, or a number the model's own stop found. Or the model's own
+    /// stop found an XML call whole but for its closing tag: a parameter written, and every
+    /// element the model opened closed.
     #[default]
     Closed,
     /// The model's own end of output found the call open, in a state the table has no stop row

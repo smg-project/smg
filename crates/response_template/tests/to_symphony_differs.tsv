@@ -67,6 +67,15 @@ hf	hf-tests/qwen3_template#tail-0	X2
 hf	hf-tests/qwen3_template#tail-0-no-tools	X2
 hf	hf-tests/qwen3_template#tail-2	X2
 hf	hf-tests/qwen3_template#tail-2-no-tools	X2
+hf	hf-tests/smollm_template#45	X2
+hf	hf-tests/smollm_template#tail-0	X2
+hf	hf-tests/smollm_template#tail-0-no-tools	X2
+hf	hf-tests/smollm_template#tail-1	X2
+hf	hf-tests/smollm_template#tail-1-no-tools	X2
+hf	hf-tests/smollm_template#tail-2	X2
+hf	hf-tests/smollm_template#tail-2-no-tools	X2
+hf	hf-tests/smollm_template#tail-3	X9
+hf	hf-tests/smollm_template#tail-3-no-tools	X9
 hf	hf-tests/test_join_requires_string_matches/1#54	X5
 hf	hf-tests/test_optional_false_raises_when_missing/1#65	X5
 hf	hf-tests/test_transform_dotted_path_errors/1#67	X5
@@ -93,8 +102,15 @@ hf	random/043#4	X9 X1
 hf	random/043#5	X1
 hf	random/043#7	X1
 hf	random/043#8	X9 X1
+hf	random/059#0	X2
+hf	random/059#2	X2
+hf	random/059#5	X9
 hf	random/062#1	X1
 hf	random/062#5	X1
+hf	serve/qwen2#tail-0	X2
+hf	serve/qwen2#tail-0-no-tools	X2
+hf	serve/qwen2#tail-2	X2
+hf	serve/qwen2#tail-2-no-tools	X2
 hf	serve/qwen3_5#tail-0	X2
 hf	serve/qwen3_5#tail-0-no-tools	X2
 hf	serve/qwen3_5#tail-2	X2

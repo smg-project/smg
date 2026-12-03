@@ -592,6 +592,7 @@ struct Router {
     eviction_interval_secs: u64,
     grand_central: String,
     grand_central_address: Option<String>,
+    grand_central_ca_cert_path: Option<String>,
     grouped_dp_sticky: String,
     grpc_request_timeout_secs: u64,
     header_read_timeout_secs: u64,
@@ -1559,6 +1560,7 @@ impl Router {
             .maybe_mcp_config_path(self.mcp_config_path.as_ref())
             .grand_central(grand_central)
             .maybe_grand_central_address(self.grand_central_address.as_ref())
+            .maybe_grand_central_ca_cert_path(self.grand_central_ca_cert_path.as_ref())
             .maybe_policy_spec_path(self.policy_spec.as_ref())
             .maybe_storage_hook_wasm_path(self.storage_hook_wasm_path.as_deref())
             .enable_wasm(self.enable_wasm)
@@ -1694,6 +1696,7 @@ impl Router {
         eviction_interval_secs = 120,
         grand_central = String::from("off"),
         grand_central_address = None,
+        grand_central_ca_cert_path = None,
         grouped_dp_sticky = String::from("off"),
         grpc_request_timeout_secs = 0,
         header_read_timeout_secs = 30,
@@ -1929,6 +1932,7 @@ impl Router {
         eviction_interval_secs: u64,
         grand_central: String,
         grand_central_address: Option<String>,
+        grand_central_ca_cert_path: Option<String>,
         grouped_dp_sticky: String,
         grpc_request_timeout_secs: u64,
         header_read_timeout_secs: u64,
@@ -2220,6 +2224,7 @@ impl Router {
             eviction_interval_secs,
             grand_central,
             grand_central_address,
+            grand_central_ca_cert_path,
             grouped_dp_sticky,
             grpc_request_timeout_secs,
             header_read_timeout_secs,

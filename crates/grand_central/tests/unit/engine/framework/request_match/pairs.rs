@@ -12,6 +12,8 @@ use crate::{
     tracking::lease::{Lease, Side},
 };
 
+mod epd;
+
 /// Long prompts of the `chat-` models pair under the prefill profile
 /// `first`, and their other requests under `second`. Both name the decode
 /// profile `third`.
@@ -418,11 +420,14 @@ fn many_bindings_that_ask_are_held_to_the_rule_in_little_time() {
 }
 
 /// What this build lacks beside a pair's plan in a document that matches
-/// by a fact of the request, each refused by its path: the `epd` plan, a
-/// match by a tenant or a priority band on a pair's binding, a pair's side
-/// whose profile reads who holds a prompt, and a pair's binding that lets
-/// a request name its profile. A host that finds a pair's binding by its
+/// by a fact of the request, each refused by its path: a pair's side whose
+/// profile reads who holds a prompt, and a pair's binding that lets a
+/// request name its profile. A host that finds a pair's binding by its
 /// model alone refuses the pair's plan itself, in the words it always did.
+/// A pair's binding matches by a tenant or a priority band as a binding of
+/// one profile does: taken under a host that states the fact, and refused
+/// by the field's own name under one that does not. The `epd` plan stands
+/// beside a pair's where the pair's does.
 #[test]
 fn what_is_not_built_beside_a_pairs_plan_is_refused_by_its_path() {
     let lacks = |refused: SpecError| match refused {
@@ -432,19 +437,13 @@ fn what_is_not_built_beside_a_pairs_plan_is_refused_by_its_path() {
     let stock = StageRegistry::builtin();
     let sized = format!("{{{SIZED},{PAIR}}}");
 
-    // The `epd` plan, on whichever binding states it.
+    // The `epd` plan of another model, beside the pair that asks.
     let epd = concat!(
         r#"{"match":{"model":"other"},"plan":"epd","#,
         r#""profiles":{"encode":"first","prefill":"second","decode":"third"}}"#
     );
-    assert_eq!(
-        lacks(refusal(&format!("{sized},{epd}"), &stock)),
-        (
-            "bindings[1].plan".to_owned(),
-            "the epd plan in a document that matches by a fact of the request"
-        )
-    );
-    assert!(document(epd).validate().is_ok());
+    let beside = document(&format!("{sized},{epd}")).validate_in(&stock, &[]);
+    assert!(beside.is_ok(), "{:?}", beside.err());
 
     // A host that finds a pair's binding by its model alone.
     let served = StageRegistry::builtin().without_pairs_by_request();
@@ -459,29 +458,33 @@ fn what_is_not_built_beside_a_pairs_plan_is_refused_by_its_path() {
     let plain = format!(r#"{{"match":{{"model":"m"}},{PAIR}}}"#);
     assert!(document(&plain).validate_in(&served, &[]).is_ok());
 
-    // A tenant and a band on a pair's binding, under a host that states
-    // them. On a binding of one profile each is taken as before.
+    // A tenant and a band are the request's own on a pair's binding too,
+    // under a host that states them, as on a binding of one profile. A
+    // host that states neither refuses each by the field's own name, on
+    // either plan.
     for (matcher, path, what) in [
         (
             r#""tenant":"acme""#,
             "bindings[0].match.tenant",
-            "a tenant match on a binding of the pd-pair plan",
+            "the tenant matcher",
         ),
         (
             r#""priority":{"max":-1}"#,
             "bindings[0].match.priority",
-            "a priority match on a binding of the pd-pair plan",
+            "the priority matcher",
         ),
     ] {
         let paired = format!(r#"{{"match":{{"model":"m",{matcher}}},{PAIR}}}"#);
-        assert_eq!(
-            lacks(refusal(&paired, &stating())),
-            (path.to_owned(), what),
-            "{matcher}"
-        );
         let single = format!(r#"{{"match":{{"model":"m",{matcher}}},"profile":"first"}}"#);
-        let validated = document(&single).validate_in(&stating(), &[]);
-        assert!(validated.is_ok(), "{matcher}");
+        for bindings in [&paired, &single] {
+            let validated = document(bindings).validate_in(&stating(), &[]);
+            assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
+            assert_eq!(
+                lacks(refusal(bindings, &stock)),
+                (path.to_owned(), what),
+                "{bindings}"
+            );
+        }
     }
     // A header is the request's own on a pair's binding too.
     let tiered = format!(

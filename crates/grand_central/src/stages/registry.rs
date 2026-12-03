@@ -442,6 +442,9 @@ pub struct StageRegistry {
     /// Whether the host hands the engine the profile a request names
     /// (`Self::naming_profiles`, in a build with the `in-process` feature).
     names_profiles: bool,
+    /// Whether the host issues session ids (`Self::issuing_session_ids`,
+    /// in a build with the `in-process` feature).
+    issues_session_ids: bool,
     /// Whether the host holds a labelled binding's requests to the workers
     /// that carry its labels (`Self::holding_labels`, in a build with the
     /// `in-process` feature).
@@ -517,6 +520,7 @@ impl StageRegistry {
             lends_rings: false,
             keys_by_binding: false,
             names_profiles: false,
+            issues_session_ids: false,
             holds_labels: false,
             holds_requests: false,
             pairs_by_request: true,
@@ -537,6 +541,11 @@ impl StageRegistry {
     /// catalog, and a binding's canary by `tenants`. Over any other it
     /// refuses each field as not in this build: under a host that states
     /// no tenant such a binding, or such a canary, would take no request.
+    /// Over any other it also refuses a limit by tenant of an admission
+    /// that is on, at the limit's `by`: such a limit would count nobody.
+    /// The word is said of every plan the host places: a pair's request
+    /// states its tenant as a single request does, and a `pd-pair` binding
+    /// matches by it.
     ///
     /// The standalone controller says the word of itself, over every
     /// catalog it is bound over: a decision there takes the tenant its
@@ -563,7 +572,8 @@ impl StageRegistry {
     /// The validator takes a binding that states `match.priority` over
     /// this catalog. Over any other it refuses the field as not in this
     /// build: under a host that states no band every request is in band
-    /// zero.
+    /// zero. The word is said of every plan the host places, a pair's
+    /// request too: a `pd-pair` binding matches by the band.
     ///
     /// The standalone controller says the word of itself, over every
     /// catalog it is bound over: a decision there takes the band its
@@ -761,6 +771,39 @@ impl StageRegistry {
         self.names_profiles
     }
 
+    /// The catalog of a host that issues session ids. The host owes two
+    /// things for the word. It lends each request an
+    /// `engine::IssuedSession` (`PlaceRequest::issued_session`), with the
+    /// name of the header that holds its own id of the request: the id is
+    /// derived of that id. And it hands the id to its client, which sends
+    /// it back under the header the binding names for it
+    /// (`KeySources::issues`).
+    ///
+    /// The validator takes a sessions rule that says `issue_session_id`
+    /// over this catalog. Over any other it refuses the word as not in
+    /// this build, so no host takes a word it does not keep. A build
+    /// without the `in-process` feature has no `IssuedSession`, and no
+    /// catalog that says so.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn issuing_session_ids(mut self) -> Self {
+        self.issues_session_ids = true;
+        self
+    }
+
+    /// The catalog less that word, whatever it was handed: the standalone
+    /// controller's ([`Self::issuing_session_ids`]).
+    #[cfg(feature = "controller")]
+    pub(crate) fn issuing_no_session_id(mut self) -> Self {
+        self.issues_session_ids = false;
+        self
+    }
+
+    /// Whether the host issues session ids.
+    pub(crate) fn issues_session_ids(&self) -> bool {
+        self.issues_session_ids
+    }
+
     /// The catalog of a host that holds a labelled binding's requests to
     /// the workers that carry its labels. The host owes one thing for the
     /// word: it decides every request through the engine over worker
@@ -799,8 +842,9 @@ impl StageRegistry {
     /// hold, a held request would be refused where the document says that
     /// it waits. So the validator refuses an admission that is on in
     /// `enforce` by its `mode` under a catalog that does not say this. No
-    /// build takes an admission that is on yet: under this catalog too one
-    /// is refused, as not in this build, and the word changes no decision.
+    /// build holds a request yet: under this catalog too an admission in
+    /// `enforce` is refused, as not in this build, and the word changes no
+    /// decision.
     #[cfg(feature = "in-process")]
     #[must_use]
     pub fn holding_requests(mut self) -> Self {
@@ -1198,9 +1242,10 @@ fn find<'a, T: ?Sized, B, F>(
 /// the table's number. The host says whether it states a request's tenant
 /// and its priority band, whether it lends its ring, whether it keys a
 /// request by its own binding, whether it hands the engine a profile's
-/// name, whether it holds a binding's labels, whether it finds a pair's
-/// binding by its request and whether it hands a later decode its pair's
-/// first decision. A factory has nothing to print.
+/// name, whether it issues session ids, whether it holds a binding's
+/// labels, whether it finds a pair's binding by its request and whether it
+/// hands a later decode its pair's first decision. A factory has nothing to
+/// print.
 impl fmt::Debug for StageRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StageRegistry")
@@ -1213,6 +1258,7 @@ impl fmt::Debug for StageRegistry {
             .field("lends_rings", &self.lends_rings)
             .field("keys_by_binding", &self.keys_by_binding)
             .field("names_profiles", &self.names_profiles)
+            .field("issues_session_ids", &self.issues_session_ids)
             .field("holds_labels", &self.holds_labels)
             .field("holds_requests", &self.holds_requests)
             .field("pairs_by_request", &self.pairs_by_request)

@@ -148,16 +148,19 @@ is a later step).
   row in `format`).
 - Each `ToolCallEnd` says which of the three endings closed its call (`CallEnd`, the event's
   `ended`): `closed` for the model's own end of the call (its closing terminal, what the syntax
-  reads as its end, or the stop where the table's stop row stands for the marker), `stop` for a
-  call the model's stop found open in a state with no stop row, `cut` for one a cut found open.
+  reads as its end, the stop where the table's stop row stands for the marker, or the stop where
+  the syntax says the call is whole without its close), `stop` for a call the model's stop found
+  open in a state with no stop row, `cut` for one a cut found open.
   The engine writes it where the region ends (`Engine::close_call`); an assembler ends every call
-  as closed, since only the engine knows how the region ended. One syntax has no delimiter to
-  close its call, the forced arguments, which are the whole output: the output's end is that
-  call's own end where its value is whole there (a number or a literal the bytes end on), which
-  the assembler says when asked (`CallAssembler::ends_with_the_output`), and the end is then
-  `closed`, as it is for the object that closed at its brace: at the model's stop for either,
-  and at a cut for a literal alone, since a cut may have taken a number's next digit (`12` of
-  `123`), so a number the cut found is a call the cut found open, its bytes delivered. The
+  as closed, since only the engine knows how the region ended. An assembler says when asked
+  whether the output's end is its call's own end (`CallAssembler::ends_with_the_output`), and
+  the end is then `closed`. Two syntaxes answer yes. The forced arguments, which are the whole
+  output and have no delimiter, end where their value is whole (a number or a literal the bytes
+  end on), as the object that closed at its brace does: at the model's stop for either, and at
+  a cut for a literal alone, since a cut may have taken a number's next digit (`12` of `123`),
+  so a number the cut found is a call the cut found open, its bytes delivered. The XML syntax
+  (MiniMax M3) ends at the model's stop where a parameter was written and every element the
+  model opened is closed, since the invoke's closing tag carries nothing of the arguments. The
   events and their order are what they were, so a driver that does not read the field sees no
   change. One that must not hand on a call the model did not finish reads it there. A block
   that named no call has no end to carry the word: the output's end that found it open refuses
@@ -176,6 +179,16 @@ is a later step).
   separate reasoning, the calls of one without tools), where the table counted none: a thought
   reads the same whether the request separates reasoning or not, and a call's header is the
   call syntax's to judge; text in a wrapper state is malformed as text between calls, as before.
+  A table may name closers that its ignored terminal marks as its own
+  (`Format::drops_closers_behind`, MiniMax M3's `</invoke>` and `</tool_call>` behind its
+  separator): such a closer right behind that terminal, in the table's own content, is dropped
+  in its place with it as `Dropped { Wrapper }`, nothing counted, and the text around it is
+  kept. For that the engine holds the ignored terminal in the stay's run until the next piece,
+  which places it as it places any held terminal, one at a time where several come in a row
+  with nothing else held before them;
+  without the terminal right before it the closer is text, as above, and so it is where the
+  request shows the closer (`Format::without_calls`). Such a table has no start row, which
+  would enter its first state afresh past a terminal held.
 - A table can trim a state's text stay by stay (`Format::trims`), as Hugging Face's `text` parser
   strips a field's value: whitespace before a stay's first other character is
   `Dropped { Whitespace }` as it arrives, and a run of it after the last one is held, with any
@@ -192,7 +205,14 @@ is a later step).
   after the last is held, a terminal the table ignores inside it in its place, and dropped as
   the template's spacing when a row ends the stay or the stream does. So a client reads prose
   between two calls, or after a call's object, as the model wrote it, byte for byte, whole and
-  streamed alike.
+  streamed alike. One syntax reads tags there: between a block's calls of the XML syntax, whose
+  calls are tags, a closing tag with no text before it since the last call names nothing open,
+  since no call is, and is ignored as the syntax ignores one between a call's members
+  (`Engine::wrapping_tags`; after text of the stay it is the prose's, and stays in it): one
+  `Malformed { StrayClosingTag }` event of no bytes, the tag's bytes `Dropped { MalformedCall }`
+  and never content. The tag is read across deltas, its bytes held from `</` while they can
+  still spell one, up to 128 after the `<`; bytes that spell none after all are the stay's text, as
+  before.
 - A call given as data (`CallSyntax::Shaped`) opens only when the header after its terminal
   matches: the engine holds the terminal and every byte after it, and takes no row, until the
   header decides. A header that cannot match gives the terminal back: its first character is the
