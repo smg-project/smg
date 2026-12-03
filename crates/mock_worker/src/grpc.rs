@@ -1899,8 +1899,12 @@ impl Drop for ChoiceRelay {
 }
 
 /// The choices of one request, streamed one after another in index order;
-/// every poll relays every choice's engine events first, so a later choice's
+/// every poll relays the engine events of the choice being read and of each
+/// choice whose prompt still counts as pending prefill, so a later choice's
 /// prefill settles as the engine produces it while an earlier one streams.
+/// Once settled, a later choice is relayed again at its turn: its events wait
+/// in its channel and wake the stream at most once more meanwhile, by the
+/// waker its last relay left.
 struct FanOut {
     relays: Vec<ChoiceRelay>,
     /// The frame streams still to be read, in index order.
@@ -1914,12 +1918,22 @@ impl Stream for FanOut {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
+        // A choice whose prompt still counts as pending prefill is relayed
+        // first, so it settles as the engine produces its first token.
         for relay in &mut this.relays {
-            relay.pump(cx);
+            if relay.share.is_some() {
+                relay.pump(cx);
+            }
         }
         loop {
             if this.current.is_none() {
                 this.current = this.streams.pop_front();
+            }
+            // The streams taken so far are done but the current one: its
+            // relay is the last of them.
+            let reading = this.relays.len().saturating_sub(this.streams.len() + 1);
+            if let Some(relay) = this.relays.get_mut(reading) {
+                relay.pump(cx);
             }
             let Some(current) = this.current.as_mut() else {
                 return Poll::Ready(None);
@@ -2119,7 +2133,8 @@ fn submit_choice(
     let relay = ChoiceRelay {
         from_engine: Some(from_engine),
         to_frames: Some(to_frames),
-        share: Some((Arc::clone(&rank.prefill_pending), prompt_tokens)),
+        // A prompt of no tokens leaves nothing to settle.
+        share: (prompt_tokens > 0).then(|| (Arc::clone(&rank.prefill_pending), prompt_tokens)),
     };
     (relay, frames)
 }
@@ -3473,6 +3488,87 @@ mod tests {
             service.ranks[0].prefill_pending.load(Ordering::Relaxed),
             0,
             "nothing left pending"
+        );
+    }
+
+    /// A later choice whose prompt has settled stops waking the stream while
+    /// an earlier choice is read: its events wait in its channel for its turn.
+    /// Each engine pass gives every choice one token and the stream is read
+    /// dry between passes: a pass wakes it twice for the choice being read
+    /// (its engine event and its frame), and a later choice only in the first
+    /// two passes (its first token, then once by the waker that the poll which
+    /// settled it left).
+    #[test]
+    fn a_settled_later_choice_stops_waking_the_stream_until_its_turn() {
+        struct Wakes(AtomicUsize);
+        impl std::task::Wake for Wakes {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        const TOKENS: usize = 32;
+        let mut counts = Vec::new();
+        for choices in [1usize, 4, 16] {
+            let pending = Arc::new(AtomicU64::new(choices as u64));
+            let mut engines = Vec::new();
+            let mut relays = Vec::new();
+            let mut streams = VecDeque::new();
+            for index in 0..choices {
+                let (to_relay, from_engine) = mpsc::unbounded_channel();
+                let (to_frames, frames) = mpsc::unbounded_channel();
+                relays.push(ChoiceRelay {
+                    from_engine: Some(from_engine),
+                    to_frames: Some(to_frames),
+                    share: Some((Arc::clone(&pending), 1)),
+                });
+                streams.push_back(generate_stream(frames, true, None, index as u32));
+                engines.push(to_relay);
+            }
+            let mut fan_out = FanOut {
+                relays,
+                streams,
+                current: None,
+            };
+            let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+            let waker = std::task::Waker::from(Arc::clone(&wakes));
+            let mut cx = Context::from_waker(&waker);
+            let mut read = 0;
+            assert!(fan_out.poll_next_unpin(&mut cx).is_pending());
+            for token_id in 0..TOKENS as u32 {
+                for engine in &engines {
+                    engine
+                        .send(engine::GenEvent::Token {
+                            token_id,
+                            prompt_tokens: 1,
+                            cached_tokens: 0,
+                        })
+                        .expect("the relay reads");
+                }
+                while let Poll::Ready(Some(frame)) = fan_out.poll_next_unpin(&mut cx) {
+                    frame.expect("a chunk");
+                    read += 1;
+                }
+            }
+            assert_eq!(
+                read, TOKENS,
+                "the first choice streams each token as it comes"
+            );
+            assert_eq!(pending.load(Ordering::Relaxed), 0, "every prompt settled");
+            counts.push((choices, wakes.0.load(Ordering::Relaxed)));
+            drop(engines);
+            while let Poll::Ready(Some(_)) = fan_out.poll_next_unpin(&mut cx) {}
+            assert!(
+                fan_out.current.is_none() && fan_out.streams.is_empty(),
+                "every choice read"
+            );
+        }
+        let expected: Vec<_> = [1usize, 4, 16]
+            .into_iter()
+            .map(|choices| (choices, 2 * TOKENS + 2 * (choices - 1)))
+            .collect();
+        assert_eq!(
+            counts, expected,
+            "the wakes of the stream by its count of choices"
         );
     }
 
