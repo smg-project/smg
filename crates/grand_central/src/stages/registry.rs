@@ -922,9 +922,10 @@ impl StageRegistry {
     /// `Engine::decide_decode` alone is handed no first decision: a host
     /// that decides a later decode by it does not say the word.
     ///
-    /// The validator takes a `canary` on a `pd-pair` binding over this
-    /// catalog: a pair's canary is asked once, at the pair's first
-    /// decision, and decides both of the pair's decisions, so a decode
+    /// The validator takes a `canary` on a `pd-pair` binding and on an
+    /// `epd` binding over this catalog: a pair's canary is asked once, at
+    /// the pair's first decision, and decides both of the pair's
+    /// decisions, an encode request's pair among them, so a decode
     /// decided again follows its first decision. Over any other it
     /// refuses the canary as not in this build, by its path, so no host
     /// takes a word it does not keep. The standalone controller takes the

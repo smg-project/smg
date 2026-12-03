@@ -196,9 +196,10 @@ A host can add stages of its own in three ways:
 - An admission's `enforce` mode. It is refused, with a `share` under 1, a line that reads a signal, the `epd` plan and a binding's labels. So is an admission beside a `rule_placed: untold` sessions rule. A judged request books no part of a line ahead of its send.
 - An admission's rate limits. A spec lists them under `limits`, and each is checked for its shape. No build counts one yet, so an admission that is on and states a limit is refused. [The rate limit](docs/rate-limit.md) is the design.
 - `override: allowed` in an SMG gateway and in the standalone service. Neither hands the engine a profile's name yet, and each refuses a spec that writes the word. A host that links the library can run it.
-- A `canary` under `epd`.
-- A pair's `canary` in the standalone service. A host takes it where its catalog says that a later decode is handed its pair's first decision (`StageRegistry::following_first_decisions`). An SMG gateway says so. The standalone service takes that word off every catalog, and refuses a spec that writes one.
-- A pair's `canary` in a spec that matches on a prompt size, a header, a tenant or a priority. Every host refuses it.
+- A `canary` profile for the encode side of `epd`. A canary under `epd` decides its pair, and each item's encoder runs the binding's own encode profile.
+- A `canary` under `pd-pair` or `epd` in the standalone service. A host takes it where its catalog says that a later decode is handed its pair's first decision (`StageRegistry::following_first_decisions`). An SMG gateway says so. The standalone service takes that word off every catalog, and refuses a spec that writes one.
+- A `canary` under `epd` by `tenants`. An encode request states no caller yet, so every host refuses a spec that writes one.
+- A `canary` under `pd-pair` or `epd` in a spec that matches on a prompt size, a header, a tenant or a priority. Every host refuses it.
 - A plugin loaded with no host code. A policy spec names a plugin that host code loaded.
 - A prefill-decode pair with `manual` on one side and sticky sessions (`--routing-key-override`) on the other. A binding holds one sessions rule, so the gateway refuses to start. Run `manual` on both sides, run `consistent_hashing` in its place, or switch the override off.
 

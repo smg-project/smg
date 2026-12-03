@@ -78,30 +78,35 @@ use crate::{
 /// them answers: they name one decode profile
 /// ([`Engine::decode_profile_of`](crate::engine::framework::Engine::decode_profile_of)).
 /// The empty label where no binding matches.
-pub(super) fn decode_label(engine: Loaded<'_, '_>, model: &str) -> &'static str {
+fn decode_label(engine: Loaded<'_, '_>, model: &str) -> &'static str {
     let position = engine.document.spec.engine().decode_profile_of(model);
     position.map_or("", |position| engine.label_at(position))
 }
 
 /// [`decode_label`] of a pair that says whether the binding's canary decided
 /// it (`canary`: [`under_canary`]): for a pair it decided, the canary's
-/// profile of the decode side.
-fn decode_label_under(engine: Loaded<'_, '_>, model: &str, canary: bool) -> &'static str {
+/// profile of the decode side. An encode request's pair is labelled by it
+/// too.
+pub(super) fn decode_label_under(
+    engine: Loaded<'_, '_>,
+    model: &str,
+    canary: bool,
+) -> &'static str {
     let spec = engine.document.spec.engine();
     let canary = canary.then(|| spec.canary_decode(model)).flatten();
     canary.map_or_else(|| decode_label(engine, model), |at| engine.label_at(at))
 }
 
-/// Whether the binding's canary decided the pairs of the decision in
-/// `whole`: one decision makes a pick's pairs, and each says so by its own
-/// word
+/// Whether the binding's canary decided the pairs of the decision `first`:
+/// one decision makes a pick's pairs, and each says so by its own word
 /// ([`DecodePlacing::under_canary`](crate::engine::DecodePlacing::under_canary)).
 /// Asked under a spec a pair binding of which names a canary, out of line,
 /// of the decision where its call left it: a read of it once it is moved,
-/// ahead of its issue, costs every pair a copy of it.
+/// ahead of its issue, costs every pair a copy of it. An encode request's
+/// decision is asked the same of its pair.
 #[inline(never)]
-fn under_canary(whole: Option<&(DecideOutcome, bool)>) -> bool {
-    let pair = whole.and_then(|(first, _)| first.decision.pick()?.targets.first()?.pair);
+pub(super) fn under_canary(first: Option<&DecideOutcome>) -> bool {
+    let pair = first.and_then(|first| first.decision.pick()?.targets.first()?.pair);
     pair.is_some_and(|pair| pair.decode_placing.under_canary())
 }
 
@@ -216,7 +221,7 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
     // One test under a spec no pair binding of which names a canary. Under
     // any other the decision is asked where the call left it.
     let named = engine.document.spec.engine().seat_flags() & PAIR_CANARIES != 0;
-    let canary = named && under_canary(whole.as_ref());
+    let canary = named && under_canary(whole.as_ref().map(|(first, _)| first));
     // A pair's decision is whole: no one pick decides a place of two lists.
     let (None, Some((decided, later))) = (alone, whole) else {
         return Err(Unplaced::Refused(DecisionRefused::Faulted));

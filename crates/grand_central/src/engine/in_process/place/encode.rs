@@ -64,12 +64,12 @@ use std::{
 };
 
 use super::{
-    pair::{self, decode_label, sides},
+    pair::{self, decode_label_under, sides, under_canary},
     raise, ready, walk, Call, Made, PlaceRequest, Unplaced,
 };
 use crate::{
     engine::{
-        framework::{EncodeItems, EncodePlaced},
+        framework::{EncodeItems, EncodePlaced, PAIR_CANARIES},
         in_process::Loaded,
         prefills_full, EncodeLists, WorkerLists,
     },
@@ -93,7 +93,9 @@ thread_local! {
 /// the same worker in both.
 ///
 /// The placement names the request's routing value, the profile of its
-/// decode side by its label, and each item's encoder.
+/// decode side by its label, and each item's encoder. For a pair its
+/// binding's canary took, the label is the canary's profile of the decode
+/// side, as a pair's is ([`decode_label_under`]).
 ///
 /// `None` where an item's encoder cannot be sent to, or no target of the
 /// pair holds. The decision is then given up by name, and each worker that
@@ -177,6 +179,10 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
     }
     let (decided, later) = decided.map_err(Unplaced::Refused)?;
     let (key, kept) = (made.key(), [made.sent.get(), made.decodes.get()]);
+    // One test under a spec no pair binding of which names a canary. Under
+    // any other the decision says whether the canary took its pair.
+    let named = engine.document.spec.engine().seat_flags() & PAIR_CANARIES != 0;
+    let canary = named && under_canary(Some(&decided));
     // What the decision was answered on the encoders it asked of.
     let answered = made.encoders.take();
     if prefills_full(&decided.decision) {
@@ -234,7 +240,7 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
     // placement is a copy.
     if let Some(placement) = walked {
         placement.routing_key = key;
-        placement.decode_profile = Some(decode_label(engine, request.model));
+        placement.decode_profile = Some(decode_label_under(engine, request.model, canary));
         // A decision that placed no item names no encoder, and allocates
         // nothing for one.
         if !workers.is_empty() {

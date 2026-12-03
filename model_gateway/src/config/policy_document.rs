@@ -304,9 +304,10 @@ impl RouterConfig {
     /// themselves, so this table gains no call for such a word. The sum
     /// opens a sessions rule in a document that matches on a fact of the
     /// request: the call reads a request's key off its own binding. It
-    /// opens a canary on a pair's binding too: a pair's decode decided
-    /// again is asked of the placement its first call answered, which
-    /// holds the pair's first decision.
+    /// opens a canary on a `pd-pair` or an `epd` binding too: the decode
+    /// of a pair decided again, an encode request's pair among them, is
+    /// asked of the placement its first call answered, which holds the
+    /// pair's first decision.
     ///
     /// The third word is a host's own to say, and no sum says it. The
     /// gateway asks the engine over worker lists, which holds a labelled

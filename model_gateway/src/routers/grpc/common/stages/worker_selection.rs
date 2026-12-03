@@ -12039,6 +12039,113 @@ mod tests {
         }
     }
 
+    /// The encode mode places an encode request under its binding's canary.
+    /// The gateway's own check takes a spec whose `epd` binding names a
+    /// canary by a header: the mode states a request's headers. Through
+    /// the stage's entry point, a request that carries `x-canary: on` is
+    /// traced under the labels of the canary's two profiles: `next` for
+    /// its prefill, then `after` for a decode booked with it. Every other
+    /// request is traced under the binding's own, `live` and `later`. That
+    /// holds for a request that carries an image and for one that carries
+    /// none: each is traced by both rows, the prefill's and then the
+    /// decode's. The mode states no caller, so the check refuses the
+    /// canary by `tenants`, by its path.
+    #[tokio::test]
+    async fn an_encode_request_is_placed_by_its_bindings_canary_by_a_header() {
+        use smg_grand_central::document::PolicySpec;
+
+        use crate::{
+            config::{
+                types::{RoutingKeyOverrideConfig, RoutingMode},
+                RouterConfig,
+            },
+            observability::cache_trace,
+            routers::common::placement::tests::engine_on,
+        };
+
+        let turns = r#"{"filter":["healthy"],"pick":"round-robin"}"#;
+        let document = |by: &str| -> PolicySpec {
+            let canary = format!(r#"{{"profiles":{{"prefill":"next","decode":"after"}},{by}}}"#);
+            let text = format!(
+                r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-canary"]}},
+                    "profiles":{{"after":{turns},"items":{turns},"later":{turns},
+                                 "live":{turns},"next":{turns}}},
+                    "bindings":[{{"plan":"epd","canary":{canary},
+                      "profiles":{{"encode":"items","prefill":"live","decode":"later"}}}}]}}"#
+            );
+            serde_json::from_str(&text).expect("the spec parses")
+        };
+        let config = RouterConfig {
+            mode: RoutingMode::EncodePrefillDecode {
+                encode_urls: vec![],
+                prefill_urls: vec![],
+                decode_urls: vec![],
+                encode_policy: None,
+                prefill_policy: None,
+                decode_policy: None,
+            },
+            policy: PolicyConfig::RoundRobin,
+            connection_mode: ConnectionMode::Grpc,
+            ..RouterConfig::default()
+        };
+        let stages = config.stage_table(None);
+        let by_tenants = document(r#""tenants":["auth:acme"]"#);
+        let refused = config.hosted_policy(&by_tenants, &stages);
+        let said = refused.err().map(|refused| refused.to_string());
+        let said = said.unwrap_or_default();
+        let begins = "bindings[0].canary.tenants: a canary by tenants on a binding of the epd plan";
+        assert!(said.starts_with(begins), "{said}");
+        let by_header = document(r#""header":{"name":"x-canary","values":["on"]}"#);
+        let spec = config.hosted_policy(&by_header, &stages);
+        let spec = spec.expect("the gateway's check takes a canary under the epd plan");
+        let policies = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        engine_on(&policies, spec);
+        let registry = ec_registry(
+            "test-model",
+            &[
+                (9070, WorkerType::Encode, "ECCPUConnector"),
+                (9071, WorkerType::Prefill, "ECCPUConnector"),
+                (9072, WorkerType::Decode, "ECCPUConnector"),
+            ],
+        );
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            Arc::new(policies),
+            WorkerSelectionMode::EncodePrefillDecode,
+            None,
+        );
+        for (carried, labels) in [
+            (Some("on"), ["next", "after"]),
+            (Some("off"), ["live", "later"]),
+            (None, ["live", "later"]),
+        ] {
+            for pictured in [true, false] {
+                let mut ctx = prepared_ctx(Arc::clone(&registry), None);
+                if let Some(carried) = carried {
+                    let mut headers = HeaderMap::new();
+                    headers.insert("x-canary", carried.parse().expect("a header value"));
+                    ctx.input.headers = Some(headers);
+                }
+                if pictured {
+                    ctx.state.multimodal_intermediate = Some(image_intermediate(None));
+                }
+                let rows = cache_trace::scope(true, async {
+                    let placed = stage.execute(&mut ctx).await;
+                    assert!(placed.is_ok(), "the engine places the request");
+                    cache_trace::captured_selections()
+                })
+                .await;
+                let shape = format!("{carried:?}, an image {pictured}");
+                let traced = rows.iter().filter_map(|row| row["policy"].as_str());
+                let traced: Vec<&str> = traced.collect();
+                assert_eq!(traced, labels, "{shape}");
+            }
+        }
+    }
+
     /// A retry of the encode mode states the request's budget again. The
     /// body dropped at the build and this mode's snapshot keeps no budget,
     /// so the retry states what the attempt before stated, off that

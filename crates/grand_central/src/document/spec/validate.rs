@@ -785,8 +785,6 @@ const RING_BESIDE_A_REQUEST_MATCH: &str =
     "a hash ring in a document that matches by a fact of the request";
 const SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
     "a second profile that reads who holds a prompt by rows of its own for one model's requests in a document that matches by a fact of the request";
-const CANARY_UNDER_A_PAIR: &str =
-    "a canary on a binding of the pd-pair plan in a document that matches by a fact of the request";
 
 /// What this build lacks on a binding of a plan of several sides in a
 /// document that matches by a fact of the request, as a refusal prints it
@@ -800,6 +798,7 @@ struct UnderAPlan {
     priority: Option<&'static str>,
     holders: &'static str,
     named_profile: &'static str,
+    canary: &'static str,
     overload: &'static str,
     labels: &'static str,
 }
@@ -810,6 +809,7 @@ impl UnderAPlan {
         priority: None,
         holders: "a pair's side whose profile reads who holds a prompt in a document that matches by a fact of the request",
         named_profile: "a profile a request names on a binding of the pd-pair plan in a document that matches by a fact of the request",
+        canary: "a canary on a binding of the pd-pair plan in a document that matches by a fact of the request",
         overload: "an overload block chosen by a fact of the request under the pd-pair plan",
         labels: "labels chosen by a fact of the request under the pd-pair plan",
     };
@@ -818,6 +818,7 @@ impl UnderAPlan {
         priority: Some("a priority match on a binding of the epd plan"),
         holders: "a side of the epd plan whose profile reads who holds a prompt in a document that matches by a fact of the request",
         named_profile: "a profile a request names on a binding of the epd plan in a document that matches by a fact of the request",
+        canary: "a canary on a binding of the epd plan in a document that matches by a fact of the request",
         overload: "an overload block chosen by a fact of the request under the epd plan",
         labels: "labels chosen by a fact of the request under the epd plan",
     };
@@ -903,12 +904,13 @@ fn plan_lacks_beside_request_match(plan: PlanName, by_request: bool) -> Option<&
 /// shipped host both states that fact of an encode request and finds the
 /// request's binding by its request.
 ///
-/// A canary stands refused on a `pd-pair` binding too, by the canary's
-/// path. A pair's canary decides both of the pair's decisions, and a
-/// later decode whose request no binding takes asks the canary of the
-/// first binding its model's requests can take, which may be another
-/// binding's, or none. An `epd` binding's canary is refused in every
-/// document, by the canary's own check ([`canary_lacks`]).
+/// A canary stands refused on such a binding too, by the canary's path and
+/// in words that name its plan. A pair's canary decides both of the pair's
+/// decisions, and a later decode whose request no binding takes asks the
+/// canary of the first binding its model's requests can take, which may be
+/// another binding's, or none. An encode request's pair is decided as a
+/// pair is. Under a host that takes no pair's canary the canary's own
+/// check refuses it first ([`canary_lacks`]).
 fn note_beside_request_match(
     b: &BindingSpec,
     cx: &BindingContext<'_>,
@@ -964,8 +966,8 @@ fn note_beside_request_match(
     if b.profile_override == Override::Allowed {
         deferred.note(at.field("override"), under.named_profile);
     }
-    if plan == PlanName::PdPair && b.canary.is_some() {
-        deferred.note(at.field("canary"), CANARY_UNDER_A_PAIR);
+    if b.canary.is_some() {
+        deferred.note(at.field("canary"), under.canary);
     }
 }
 
@@ -1387,10 +1389,19 @@ fn canary_by(canary: &CanarySpec, view: &ViewSpec) -> Option<CanaryBy> {
 const EVERY_REQUEST_BESIDE_A_SHADOW: &str =
     "under 100 beside a shadow: the canary would decide every request and the shadow none";
 
+/// What a canary under the `epd` plan may not name, as its refusal prints
+/// it behind the key's path ([`canary_lacks`]).
+const ENCODE_SIDE_OF_A_CANARY: &str = "a canary profile of the encode side";
+
+/// What a canary under the `epd` plan may not list, as its refusal prints
+/// it behind the list's path ([`canary_lacks`]).
+const TENANTS_OF_AN_EPD_CANARY: &str = "a canary by tenants on a binding of the epd plan";
+
 /// What this build lacks for the canary of the binding `b`, by the path
 /// that asks it: `None` for the canary of a binding of one profile, in
-/// any host, and for a `pd-pair` binding's in a host that hands a decode
-/// decided again its pair's first decision. A canary by tenants is taken
+/// any host, and for the canary of a binding of a plan of several sides
+/// in a host that hands a decode decided again its pair's first decision.
+/// A canary by tenants is taken
 /// under a host that states each request's tenant
 /// ([`StageRegistry::stating_tenants`]), as a binding's `match.tenant` is.
 /// The engine takes a canary where its profiles decide over what the
@@ -1403,6 +1414,16 @@ const EVERY_REQUEST_BESIDE_A_SHADOW: &str =
 /// pair. A host says that it hands that decode the first decision
 /// ([`StageRegistry::following_first_decisions`]). Under any other, the
 /// stock table's among them, a pair's canary is not in the build.
+///
+/// An `epd` binding's canary is its pair's, under the same word of the
+/// host: it decides the pair of an encode request at both decisions, and
+/// each item's encoder runs the binding's own encode profile whichever
+/// profile decides the pair. So such a canary names a profile for the
+/// prefill side, for the decode side or for both, and `profiles.encode`
+/// is refused by its own path. An encode request states no caller yet,
+/// in any host: its binding's match reads none ([`UnderAPlan::EPD`]). So
+/// such a canary by tenants would take no encode request, and its list
+/// is refused by its own path.
 ///
 /// A canary of one `profile` under a plan of several sides is in no build.
 /// A document wrote it so before a canary named its sides, and it is
@@ -1419,9 +1440,20 @@ fn canary_lacks(
     let lacks = match b.plan.unwrap_or_default() {
         PlanName::Single => return None,
         _ if canary.profiles.is_empty() => "a canary of one profile under a pair plan",
-        PlanName::Epd => "a canary under the epd plan",
-        PlanName::PdPair if cx.follows_first_decisions => return None,
+        PlanName::PdPair | PlanName::Epd if cx.follows_first_decisions => {
+            // The `pd-pair` plan holds no encode side: the key is refused
+            // there with the canary's profiles ([`canary_sides`]).
+            if canary.profiles.contains_key("encode") {
+                let path = at.sub("profiles").field("encode");
+                return Some((path, ENCODE_SIDE_OF_A_CANARY));
+            }
+            // An encode request states no caller yet: its canary takes none
+            // by one, and the list is refused by its own path.
+            let listed = b.plan == Some(PlanName::Epd) && !canary.tenants.is_empty();
+            return listed.then(|| (at.field("tenants"), TENANTS_OF_AN_EPD_CANARY));
+        }
         PlanName::PdPair => "a canary under the pd-pair plan",
+        PlanName::Epd => "a canary under the epd plan",
     };
     Some((at.0.clone(), lacks))
 }
@@ -2176,7 +2208,8 @@ impl PolicySpec {
             }
         }
         // A canary this build takes is one of a binding of one profile or
-        // of a `pd-pair` binding: the deferred check above passed every
+        // of a binding of a plan of several sides, which names its pair's
+        // two sides: the deferred check above passed every
         // other. The engine takes it where its profiles decide over what
         // the binding's own are handed, and says what it lacks where they
         // do not, by the side that lacks it.

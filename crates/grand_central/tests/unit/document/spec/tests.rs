@@ -2860,10 +2860,12 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
 
 /// A canary names its profiles as its binding names its own: one `profile`
 /// or `profiles.single` under the `single` plan, and `profiles` by side
-/// under `pd-pair`, where a side left out keeps the binding's profile. A
+/// under `pd-pair` and `epd`, where a side left out keeps the binding's
+/// profile. A
 /// form the plan does not take is refused in the sentence the binding's own
 /// profiles get for it, behind the canary's path. What is not in a build
-/// keeps "is not in this build": the `epd` plan, a catalog that does not
+/// keeps "is not in this build": a canary profile of the `epd` plan's
+/// encode side, a catalog that does not
 /// say a later decode is handed its pair's first decision (the stock table
 /// among them), and a side's profile the engine cannot run in its live
 /// profile's place, by that side's path.
@@ -2950,16 +2952,52 @@ fn a_canary_names_its_profiles_as_its_binding_does() {
             name: "nope".into(),
         })
     );
-    // Not in this build under any catalog: the `epd` plan, and one profile
-    // under a pair's plan, also where the catalog says the word.
-    let decode = r#"{"profiles":{"decode":"q"},"percent":5}"#;
+    // Under `epd` the canary is its pair's: by side, either side or both,
+    // over the same catalog. The stock table refuses each by the canary's
+    // path.
     let sides = r#""plan":"epd","profiles":{"encode":"p","prefill":"p","decode":"p"}"#;
     let epd = |canary: &str| spec_with_binding(&format!(r#"{{{sides},"canary":{canary}}}"#));
     let lacks = "a canary under the epd plan";
-    assert_eq!(not_in_build(&epd(decode)), (at(""), lacks));
-    let (path, what) = (at(""), lacks);
-    let refused = epd(decode).validate_in(&says, &[]).err();
+    for sides in [
+        r#"{"prefill":"q"}"#,
+        r#"{"decode":"q"}"#,
+        r#"{"prefill":"q","decode":"q"}"#,
+    ] {
+        let taken = epd(&format!(r#"{{"profiles":{sides},"percent":5}}"#));
+        assert_eq!(taken.validate_in(&says, &[]).err(), None, "{sides}");
+        assert_eq!(not_in_build(&taken), (at(""), lacks), "{sides}");
+    }
+    // It names no profile for the encode side: the key is refused by its
+    // own path where the canary is taken, and with the canary elsewhere.
+    let third = epd(r#"{"profiles":{"encode":"q","decode":"q"},"percent":5}"#);
+    let (path, what) = (
+        at(".profiles.encode"),
+        "a canary profile of the encode side",
+    );
+    let refused = third.validate_in(&says, &[]).err();
     assert_eq!(refused, Some(SpecError::NotInBuild { path, what }));
+    assert_eq!(not_in_build(&third), (at(""), lacks));
+    // An encode request states no caller yet. So under `epd` a canary by
+    // tenants is refused by the list's own path, also over a catalog that
+    // states a request's tenant. A pair's is taken there.
+    let stated = StageRegistry::builtin().following_first_decisions();
+    let stated = stated.stating_tenants();
+    let listed = r#"{"profiles":{"decode":"q"},"tenants":["acme"]}"#;
+    let (path, what) = (
+        at(".tenants"),
+        "a canary by tenants on a binding of the epd plan",
+    );
+    let refused = epd(listed).validate_in(&stated, &[]).err();
+    assert_eq!(refused, Some(SpecError::NotInBuild { path, what }));
+    assert_eq!(pair(listed).validate_in(&stated, &[]).err(), None);
+    // The list is a lack the check notes: a fault of the document's shape
+    // answers ahead of it, as ahead of every `epd` canary before.
+    let stray = r#"{"profiles":{"decode":"nope"},"tenants":["acme"]}"#;
+    let (path, name) = (at(".profiles.decode"), "nope".to_owned());
+    let refused = epd(stray).validate_in(&stated, &[]).err();
+    assert_eq!(refused, Some(SpecError::UnknownProfileAt { path, name }));
+    // Not in this build under any catalog: one profile under a pair's
+    // plan, also where the catalog says the word.
     assert_eq!(
         not_in_build(&epd(alone)),
         (at(""), "a canary of one profile under a pair plan")
