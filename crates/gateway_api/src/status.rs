@@ -8,7 +8,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 
 use crate::crds::{
     GatewayClassStatus, GatewayStatus, HTTPRouteStatus, InferencePoolParentStatus,
-    InferencePoolStatus, ListenerStatus, RouteParentStatus,
+    InferencePoolStatus, ListenerStatus, PolicyAncestorStatus, PolicyStatus, RouteParentStatus,
 };
 
 /// The desired conditions, each keeping the transition time of the
@@ -213,6 +213,29 @@ pub fn inference_pool_status(
     .map(|parents| InferencePoolStatus {
         parents: Some(parents),
     })
+}
+
+/// The status to write to a `BackendTLSPolicy`: its ancestor entries from
+/// other controllers kept in place, with this controller's `desired` entries
+/// updated in place or appended. `None` when nothing changed.
+pub fn backend_tls_policy_status(
+    current: Option<&PolicyStatus>,
+    controller: &str,
+    desired: &[PolicyAncestorStatus],
+) -> Option<PolicyStatus> {
+    let old = current.map_or(&[][..], |c| c.ancestors.as_slice());
+    merge_parent_statuses(
+        old,
+        desired,
+        |a| a.controller_name == controller,
+        |a| &a.ancestor_ref,
+        |a| a.conditions.as_slice(),
+        |prev, d| PolicyAncestorStatus {
+            conditions: merge_conditions(prev, &d.conditions),
+            ..d.clone()
+        },
+    )
+    .map(|ancestors| PolicyStatus { ancestors })
 }
 
 #[cfg(test)]
@@ -523,5 +546,49 @@ mod tests {
             ),
             None
         );
+
+        // BackendTLSPolicy with `[ours, theirs]` order: unchanged -> None, changed -> updated in place.
+        let policy_entry =
+            |controller: &str, gateway: &str, status: &str, ts: i64| PolicyAncestorStatus {
+                ancestor_ref: ParentReference {
+                    name: gateway.to_owned(),
+                    ..Default::default()
+                },
+                controller_name: controller.to_owned(),
+                conditions: vec![cond("Accepted", status, "Accepted", ts)],
+            };
+        let policy_current = PolicyStatus {
+            ancestors: vec![
+                policy_entry(ours, "gw", "True", 5),
+                policy_entry(theirs, "other-gw", "True", 5),
+            ],
+        };
+        assert_eq!(
+            backend_tls_policy_status(
+                Some(&policy_current),
+                ours,
+                &[policy_entry(ours, "gw", "True", 80)],
+            ),
+            None
+        );
+        let policy_updated = backend_tls_policy_status(
+            Some(&policy_current),
+            ours,
+            &[policy_entry(ours, "gw", "False", 80)],
+        )
+        .unwrap();
+        assert_eq!(policy_updated.ancestors[0].controller_name, ours);
+        assert_eq!(policy_updated.ancestors[1].controller_name, theirs);
+        assert_eq!(
+            backend_tls_policy_status(
+                Some(&policy_updated),
+                ours,
+                &[policy_entry(ours, "gw", "False", 90)],
+            ),
+            None
+        );
+        let policy_cleared = backend_tls_policy_status(Some(&policy_updated), ours, &[]).unwrap();
+        assert_eq!(policy_cleared.ancestors.len(), 1);
+        assert_eq!(backend_tls_policy_status(None, ours, &[]), None);
     }
 }

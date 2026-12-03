@@ -38,6 +38,7 @@ mod pools;
 mod reference_grants;
 mod routes;
 pub mod rule;
+pub mod tls;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -46,14 +47,22 @@ use std::{
 
 pub use conditions::{reasons, types};
 use http::{HeaderMap, Method};
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
+use k8s_openapi::{
+    api::core::v1::{ConfigMap, Secret},
+    apimachinery::pkg::apis::meta::v1::Time,
+};
 use kube::ResourceExt;
 pub use pools::CompiledInferencePool;
+pub use tls::{
+    BackendTlsResolution, BackendTlsTargetKey, CompiledBackendTls, CompiledSubjectAltName,
+    CompiledTlsCertificate,
+};
 
 use crate::{
     crds::{
-        Gateway, GatewayClass, GatewayClassStatus, GatewayStatus, GatewayStatusAddress, HTTPRoute,
-        InferencePool, InferencePoolParentStatus, ReferenceGrant, RouteParentStatus,
+        BackendTLSPolicy, Gateway, GatewayClass, GatewayClassStatus, GatewayStatus,
+        GatewayStatusAddress, HTTPRoute, InferencePool, InferencePoolParentStatus,
+        PolicyAncestorStatus, ReferenceGrant, RouteParentStatus,
     },
     matcher::{CompiledListener, RouteMatch, RouteTable},
     ObjectKey,
@@ -85,6 +94,19 @@ pub struct CompilerConfig {
     pub self_endpoint_picker: Option<SelfEndpointPicker>,
     /// The addresses reported in each Gateway's status.
     pub gateway_addresses: Vec<GatewayStatusAddress>,
+    /// When true, `Gateway` listener `certificateRefs` and
+    /// `tls.backend.clientCertificateRef` must resolve to an existing `Secret`
+    /// in `GatewayInputs::secrets` with non-empty `tls.crt` and `tls.key`, or
+    /// fail closed (`ResolvedRefs: False`). Enabled automatically by
+    /// `GatewayController` when `watch_tls_secrets` is enabled.
+    pub require_secret_objects: bool,
+    /// Whether `GatewayInputs::config_maps` reflects the cluster's
+    /// ConfigMaps. When false, a `BackendTLSPolicy` CA ref to a ConfigMap
+    /// that is not in the inputs reports the disabled watch rather than a
+    /// missing object (traffic fails closed either way). Enabled
+    /// automatically by `GatewayController` when `watch_config_maps` is
+    /// enabled.
+    pub config_maps_watched: bool,
 }
 
 impl Default for CompilerConfig {
@@ -93,6 +115,8 @@ impl Default for CompilerConfig {
             controller_name: SMG_CONTROLLER_NAME.to_owned(),
             self_endpoint_picker: None,
             gateway_addresses: Vec::new(),
+            require_secret_objects: false,
+            config_maps_watched: false,
         }
     }
 }
@@ -110,6 +134,13 @@ pub struct GatewayInputs {
     pub inference_pools: Vec<Arc<InferencePool>>,
     /// Every ReferenceGrant in view, authorizing cross-namespace references.
     pub reference_grants: Vec<Arc<ReferenceGrant>>,
+    /// Every BackendTLSPolicy in view.
+    pub backend_tls_policies: Vec<Arc<BackendTLSPolicy>>,
+    /// Every Secret in view, for listener TLS certs, Gateway client certs, and
+    /// `BackendTLSPolicy` CA refs.
+    pub secrets: Vec<Arc<Secret>>,
+    /// Every ConfigMap in view, for `BackendTLSPolicy` CA refs.
+    pub config_maps: Vec<Arc<ConfigMap>>,
     /// The labels of each namespace, for listeners that admit routes by
     /// namespace selector. A namespace missing here matches no selector.
     pub namespace_labels: BTreeMap<String, BTreeMap<String, String>>,
@@ -144,6 +175,9 @@ pub struct StatusUpdates {
     /// This controller's parent entries of each InferencePool its Gateways
     /// route to.
     pub inference_pools: BTreeMap<ObjectKey, Vec<InferencePoolParentStatus>>,
+    /// This controller's ancestor entries of each BackendTLSPolicy targeting a
+    /// backend routed to by one of its Gateways.
+    pub backend_tls_policies: BTreeMap<ObjectKey, Vec<PolicyAncestorStatus>>,
 }
 
 /// An immutable snapshot of everything the gateway serves in Gateway API
@@ -158,6 +192,20 @@ pub struct CompiledGatewayState {
     /// an external endpoint picker that an accepted route of this
     /// controller sends traffic to.
     pub inference_pools: BTreeMap<ObjectKey, CompiledInferencePool>,
+    /// Resolved TLS certificate + key PEM materials (listener certs and
+    /// Gateway-level GEP-3155 backend client certs), keyed by Secret key.
+    pub tls_certificates: BTreeMap<ObjectKey, CompiledTlsCertificate>,
+    /// Per-backend TLS validation policies (GEP-713), keyed by target: `Ok`
+    /// for a valid policy, `Err(reason)` when a policy targeting this backend
+    /// failed validation (preserved fail-closed so callers never downgrade to
+    /// plaintext).
+    pub backend_tls: BTreeMap<BackendTlsTargetKey, Result<Arc<CompiledBackendTls>, String>>,
+    /// The `backend_tls` policies merged with each Gateway's resolved
+    /// GEP-3155 client certificate, for the backends the Gateway routes to:
+    /// built once per (Gateway, policy) per snapshot so lookups copy and hash
+    /// nothing. `backend_tls_for` merges any other pair on demand.
+    pub backend_tls_with_client:
+        BTreeMap<ObjectKey, BTreeMap<BackendTlsTargetKey, Arc<CompiledBackendTls>>>,
     /// The status to report.
     pub status: StatusUpdates,
 }
@@ -181,6 +229,72 @@ impl CompiledGatewayState {
     pub fn listener_ports(&self) -> Vec<u16> {
         let ports: BTreeSet<u16> = self.routes.listeners().iter().map(|l| l.port).collect();
         ports.into_iter().collect()
+    }
+
+    /// Look up the resolved certificate + private key PEM material for a
+    /// listener or Gateway client certificate `Secret`.
+    pub fn listener_certificate(&self, secret: &ObjectKey) -> Option<&CompiledTlsCertificate> {
+        self.tls_certificates.get(secret)
+    }
+
+    /// Resolve the effective backend TLS state for `target` when reached
+    /// through `gateway`:
+    /// - Checks exact `section_name` first, falling back to a target-wide
+    ///   (`section_name: None`) policy only when no section-specific policy
+    ///   exists.
+    /// - Fails closed with [`BackendTlsResolution::Invalid`] if the matching
+    ///   `BackendTLSPolicy` is invalid, or if `gateway` configured
+    ///   `spec.tls.backend.clientCertificateRef` and its Secret failed to
+    ///   resolve or is absent from `tls_certificates`.
+    /// - Returns [`BackendTlsResolution::Plaintext`] only when no
+    ///   `BackendTLSPolicy` targets the backend.
+    pub fn backend_tls_for(
+        &self,
+        gateway: &ObjectKey,
+        target: &BackendTlsTargetKey,
+    ) -> BackendTlsResolution {
+        let whole;
+        let found = match self.backend_tls.get_key_value(target) {
+            Some(found) => Some(found),
+            None if target.section_name.is_some() => {
+                whole = BackendTlsTargetKey {
+                    section_name: None,
+                    ..target.clone()
+                };
+                self.backend_tls.get_key_value(&whole)
+            }
+            None => None,
+        };
+        let (key, base) = match found {
+            None => return BackendTlsResolution::Plaintext,
+            Some((_, Err(reason))) => return BackendTlsResolution::Invalid(reason.clone()),
+            Some((key, Ok(base))) => (key, base),
+        };
+        if let Some(gw) = self.gateways.iter().find(|g| &g.key == gateway) {
+            if let Some(err) = &gw.backend_client_certificate_error {
+                return BackendTlsResolution::Invalid(format!(
+                    "Gateway {gateway} backend clientCertificateRef invalid: {err}"
+                ));
+            }
+            if let Some(secret_key) = &gw.backend_client_certificate {
+                if let Some(merged) = self
+                    .backend_tls_with_client
+                    .get(gateway)
+                    .and_then(|policies| policies.get(key))
+                {
+                    return BackendTlsResolution::Configured(merged.clone());
+                }
+                return match self.tls_certificates.get(secret_key) {
+                    Some(cert) => BackendTlsResolution::Configured(Arc::new(
+                        base.with_client_certificate(cert.clone()),
+                    )),
+                    None => BackendTlsResolution::Invalid(format!(
+                        "Gateway {gateway} backend clientCertificateRef Secret {secret_key} is not loaded"
+                    )),
+                };
+            }
+        }
+        BackendTlsResolution::Configured(base.clone())
     }
 }
 
@@ -252,6 +366,9 @@ pub fn compile(
     }
 
     let grants = reference_grants::ReferenceGrantIndex::new(&inputs.reference_grants);
+    let secrets = tls::index_secrets(&inputs.secrets);
+    let config_maps = tls::index_config_maps(&inputs.config_maps);
+    let mut tls_certificates = BTreeMap::new();
 
     // Oldest Gateway first, so that across Gateways the older listener keeps
     // a contested port or hostname.
@@ -268,15 +385,21 @@ pub fn compile(
             (None, None) => std::cmp::Ordering::Equal,
         }
     });
+    let mut secret_ctx = listeners::SecretContext {
+        grants: &grants,
+        secrets: &secrets,
+        require_secret_objects: config.require_secret_objects,
+        resolved_certs: &mut tls_certificates,
+    };
     let alone: Vec<listeners::GatewayPlan> = owned
         .iter()
-        .map(|g| listeners::plan_gateway(g, &grants, now, &[]))
+        .map(|g| listeners::plan_gateway(g, &mut secret_ctx, now, &[]))
         .collect();
     let external = listeners::cross_gateway_conflicts(&alone.iter().collect::<Vec<_>>());
     let mut gateways = BTreeMap::new();
     for (gateway, plan) in owned.into_iter().zip(alone) {
         let plan = match external.get(&plan.key) {
-            Some(conflicts) => listeners::plan_gateway(gateway, &grants, now, conflicts),
+            Some(conflicts) => listeners::plan_gateway(gateway, &mut secret_ctx, now, conflicts),
             None => plan,
         };
         gateways.insert(plan.key.clone(), plan);
@@ -287,6 +410,7 @@ pub fn compile(
         config.self_endpoint_picker.as_ref(),
     );
     let mut pool_parents = BTreeMap::new();
+    let mut backend_gateways = BTreeMap::new();
     let mut ctx = routes::RouteContext {
         controller_name: &config.controller_name,
         gateways: &mut gateways,
@@ -294,6 +418,7 @@ pub fn compile(
         grants: &grants,
         namespace_labels: &inputs.namespace_labels,
         pool_parents: &mut pool_parents,
+        backend_gateways: &mut backend_gateways,
         now,
     };
     for route in sorted(&inputs.http_routes) {
@@ -302,6 +427,20 @@ pub fn compile(
             status.http_routes.insert(key, parents);
         }
     }
+
+    let backend_tls_result = tls::compile_backend_tls_policies(
+        &inputs.backend_tls_policies,
+        &config_maps,
+        &secrets,
+        tls::CaRefSources {
+            secrets_watched: config.require_secret_objects,
+            config_maps_watched: config.config_maps_watched,
+        },
+        &backend_gateways,
+        &config.controller_name,
+        now,
+    );
+    status.backend_tls_policies = backend_tls_result.statuses;
 
     let mut inference_pools = BTreeMap::new();
     for (key, (plan, generation)) in &pools {
@@ -349,10 +488,52 @@ pub fn compile(
         }
     }
 
+    // Merge each policy with the client certificate of each Gateway that
+    // routes to one of its targets: once per (Gateway, policy), shared by the
+    // policy's targets. Pairs no route uses are merged on demand instead.
+    let mut backend_tls_with_client: BTreeMap<_, BTreeMap<_, _>> = BTreeMap::new();
+    {
+        let client_certs: BTreeMap<&ObjectKey, &CompiledTlsCertificate> = compiled_gateways
+            .iter()
+            .filter(|g| g.backend_client_certificate_error.is_none())
+            .filter_map(|g| {
+                let secret = g.backend_client_certificate.as_ref()?;
+                Some((&g.key, tls_certificates.get(secret)?))
+            })
+            .collect();
+        let mut merged_by_policy = BTreeMap::new();
+        for (target, policy) in &backend_tls_result.policies {
+            let Ok(policy) = policy else {
+                continue;
+            };
+            let identity = (
+                target.group.clone(),
+                target.kind.clone(),
+                target.namespace.clone(),
+                target.name.clone(),
+            );
+            for gateway in backend_gateways.get(&identity).into_iter().flatten() {
+                let Some(cert) = client_certs.get(gateway) else {
+                    continue;
+                };
+                let merged: &Arc<CompiledBackendTls> = merged_by_policy
+                    .entry((gateway, Arc::as_ptr(policy)))
+                    .or_insert_with(|| Arc::new(policy.with_client_certificate((*cert).clone())));
+                backend_tls_with_client
+                    .entry(gateway.clone())
+                    .or_default()
+                    .insert(target.clone(), merged.clone());
+            }
+        }
+    }
+
     CompiledGatewayState {
         routes: RouteTable::new(listeners),
         gateways: compiled_gateways,
         inference_pools,
+        tls_certificates,
+        backend_tls: backend_tls_result.policies,
+        backend_tls_with_client,
         status,
     }
 }
