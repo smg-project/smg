@@ -174,16 +174,26 @@ impl Params {
         } else {
             (source_h, source_w)
         };
+        // The resize target meets both checks by construction; the source
+        // itself is the request's geometry, which the reference's unresized
+        // count refuses alike.
+        let refuse = |message| {
+            if do_resize {
+                shape(message)
+            } else {
+                TransformError::UnsupportedGeometry(message)
+            }
+        };
         let side = self.side_mult();
         if height == 0 || width == 0 || !height.is_multiple_of(side) || !width.is_multiple_of(side)
         {
-            return Err(shape(format!(
+            return Err(refuse(format!(
                 "Gemma 4 input {width}x{height} is not a multiple of {side} pixels"
             )));
         }
         let num_patches = (height / self.patch) * (width / self.patch);
         if num_patches > self.max_patches() {
-            return Err(shape(format!(
+            return Err(refuse(format!(
                 "Gemma 4 input {width}x{height} has {num_patches} patches, above the budget of {}",
                 self.max_patches()
             )));
@@ -1087,20 +1097,36 @@ mod tests {
         assert!(processor.supports_per_image_preprocessing());
         assert_eq!(processor.get_processed_size(), None);
         assert!(processor.preprocess(&[]).is_err());
-        // No resize: the input must already be block-aligned and within budget.
+        // No resize: the input must already be block-aligned and within budget,
+        // and one that is not is the request's geometry.
         let no_resize: PreProcessorConfig =
             serde_json::from_value(serde_json::json!({"do_resize": false})).unwrap();
         let no_resize = Gemma4Processor::from_config_for(&no_resize, Modality::Image).unwrap();
-        assert!(no_resize.preprocess(&[&solid(100, 100, [0; 3])]).is_err());
+        let is_geometry = |error: Option<TransformError>| {
+            matches!(error, Some(TransformError::UnsupportedGeometry(_)))
+        };
+        assert!(is_geometry(
+            no_resize.preprocess(&[&solid(100, 100, [0; 3])]).err()
+        ));
         let aligned = no_resize.preprocess(&[&solid(96, 48, [0; 3])]).unwrap();
         assert_eq!(aligned.feature_token_counts, vec![2]);
         // The size-only count takes the same source size as the encode.
         assert_eq!(no_resize.calculate_num_tokens(96, 48).unwrap(), 2);
-        assert!(no_resize.calculate_num_tokens(100, 100).is_err());
+        assert!(is_geometry(no_resize.calculate_num_tokens(100, 100).err()));
         // Aligned but over the budget of 2520 patches (180 x 60 = 10,800).
-        assert!(no_resize
-            .preprocess(&[&solid(48 * 60, 48 * 20, [0; 3])])
-            .is_err());
+        assert!(is_geometry(
+            no_resize
+                .preprocess(&[&solid(48 * 60, 48 * 20, [0; 3])])
+                .err()
+        ));
+        // A budget the config cannot set stays a config error.
+        let bad_budget: PreProcessorConfig =
+            serde_json::from_value(serde_json::json!({"do_resize": false, "max_soft_tokens": 100}))
+                .unwrap();
+        assert!(matches!(
+            Gemma4Processor::from_config_for(&bad_budget, Modality::Image),
+            Err(TransformError::ShapeError(_))
+        ));
     }
 
     #[test]

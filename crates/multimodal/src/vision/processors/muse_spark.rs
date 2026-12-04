@@ -305,7 +305,7 @@ fn resized_frame<'a>(
         return Ok(Frame { data });
     }
     if !do_resize {
-        return Err(TransformError::ShapeError(format!(
+        return Err(TransformError::UnsupportedGeometry(format!(
             "Muse Spark needs {}x{} pixels for its patch grid, got {width}x{height} with resizing off",
             plan.width, plan.height
         )));
@@ -1313,6 +1313,32 @@ mod tests {
             assert!(
                 matches!(&result, Err(TransformError::ReserveRefused(message))
                     if message.starts_with("cannot reserve Muse Spark patch output: ")),
+                "{result:?}"
+            );
+        }
+    }
+
+    /// With resizing off, an image or a clip whose size is off the patch grid
+    /// it plans is the request's geometry, not a fault of this process.
+    #[test]
+    fn an_unresized_item_off_the_patch_grid_is_the_requests_geometry() {
+        let config = PreProcessorConfig::from_json(r#"{"do_resize":false}"#).unwrap();
+        let processor = MuseSparkVisionProcessor::from_preprocessor_config(&config);
+        let clip = VideoClipOptions::sampled_at(2.0);
+        let aligned = solid(56, 112, Rgb([1, 2, 3]));
+        assert!(processor.preprocess(&[&aligned]).is_ok());
+        assert!(processor
+            .preprocess_video(std::slice::from_ref(&aligned), &clip)
+            .is_ok());
+
+        let unaligned = solid(60, 112, Rgb([1, 2, 3]));
+        for result in [
+            processor.preprocess(&[&unaligned]),
+            processor.preprocess_video(std::slice::from_ref(&unaligned), &clip),
+        ] {
+            assert!(
+                matches!(&result, Err(TransformError::UnsupportedGeometry(message))
+                    if message.contains("got 60x112 with resizing off")),
                 "{result:?}"
             );
         }
