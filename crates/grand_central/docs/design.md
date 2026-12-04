@@ -1956,6 +1956,13 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    Under any other document the call reads a named target, asks a draw of two (step 3) or asks a decision first, and that decision asks the pick, as every other entry's does.
    A request that names its profile (`InProcess::place_overriding`) is asked what the document that decides it asks.
 
+   A document a binding of which asks a fact of the request in its `match` is asked that pick too, where one pick decides every single place but for its match.
+   The document's `view` lists no header, and no binding names a source of a routing value: the placement of a request that is built names the request's key, and a pick's names none.
+   The call asks the list's word first, as under any document that asks a pick: a model one binding takes whole is picked by it.
+   Behind a word that names no pick, the call states what a match reads of a plain request with no request built (step 3), and the binding those facts find names the profile that picks.
+   Each request is placed by its picker's own rule, as its decision placed it: the rotation's turn of the list's own word, the first worker of the list that passes, or a uniform draw among those that pass.
+   A request no binding takes, and one whose pick keeps nobody, is asked a decision behind the pick.
+
    Under a document that keeps a sample (decision 7) the engine asks the maker the request's id behind the pick, and reads the clock for a place it keeps.
    A maker that answers the id itself builds no request for it, as the maker inside `InProcess::place` and a request stated ahead do.
    Under any other maker the request is made for its id.
@@ -2859,21 +2866,26 @@ pub struct PlaceRequest<'a> {
     pub request_id: Option<&'a str>,
     pub explain_id: Option<&'a str>,  // its host's name for it: what a kept decision is found by where it states no id
     pub explain_id_header: Option<&'a str>,  // the header that holds that name: read under a document that keeps a sample
+    pub issued_session: Option<&'a IssuedSession<'a>>, // what a host that issues session ids lends: asked for an id where the binding issues one
     pub tenant: Option<&'a str>,
+    pub tenant_hash: u64,             // the tenant's fingerprint, from a host that hands no text of it: zero states none
     pub priority: i32,
     pub streaming: bool,
     pub max_output_tokens: u32,
+    pub body_tokens: u32,             // the size of the request's whole body: an admission's limit of tokens charges it
     pub media: MediaCounts,
     pub demands: Demands,             // what the request needs of its worker
     pub encode: Option<EncodeItems<'a>>, // the items of an encode request
     pub attempt: u8,
     pub tried: &'a [WorkerId],        // workers earlier attempts used
     pub budget_micros: u32,           // time left for the decision
+    pub asked_again: bool,            // the host asks the request again at one attempt: no limit is charged and no admission judges it
     pub decode_again: bool,           // the caller asks a pair's decode again behind its prefill
     pub counted_on_decode: bool,      // the caller counts the request on its first decode at that ask
     pub ring: Option<&'a dyn LentRing>, // the hash ring the caller keeps of the model's workers
     pub admits: Option<WorkerRule<'a>>, // the route's own rule, asked of the pick
     pub admits_kept: Option<&'a RuleCell>, // a cell lent beside that rule: the places it takes of a pair's two lists
+    pub ticket: Option<Ticket>,       // the ticket the request waited on, where an admission held it and its turn came
 }
 
 pub type WorkerRule<'a> = &'a dyn Fn(&dyn Worker) -> bool;

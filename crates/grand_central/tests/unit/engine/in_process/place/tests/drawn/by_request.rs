@@ -6,7 +6,7 @@
 //! seed, over every kind of list, and which requests are asked their
 //! decision as under any document.
 
-use super::*;
+use super::{super::bare::of_tokens, *};
 use crate::engine::{framework::InTheWay, in_process::hold::NoAsker};
 
 /// A scorer that says it reads of a request its seed and the decision's
@@ -111,14 +111,6 @@ fn asked_first(engine: &InProcess) -> (SingleFirst, bool) {
 /// [`asked_first`] of the engine of `document`.
 fn asked_under(document: &PolicySpec) -> (SingleFirst, bool) {
     asked_first(&engine_with(document).0)
-}
-
-/// A prompt of `tokens`.
-fn of_tokens(tokens: &[u32]) -> Prompt<'_> {
-    Prompt {
-        tokens: Some(tokens),
-        ..Prompt::NONE
-    }
 }
 
 /// A document a binding of which matches by a fact of the request asks a

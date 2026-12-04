@@ -543,7 +543,9 @@ impl PoolMembers {
     /// here: its requests have no one profile. Under a document that draws
     /// each single place but for its match, the placing call finds a plain
     /// request's profile by the request's own facts, behind this word's
-    /// `None` (`place::drawn_ahead`).
+    /// `None` (`place::drawn_ahead`). So it does under a document that
+    /// picks each single place but for its match
+    /// (`place::picked_by_request`).
     fn alone(&self, spec: &AppliedSpec, model: &str) -> Option<AloneWord> {
         self.alone_at(spec, model).0
     }

@@ -475,7 +475,10 @@ impl Engine {
     /// document that names no single place answers yes. The engine of a
     /// gateway's own process asks it once, where a document is put in
     /// force: under such a document it asks a plain single request's place
-    /// ahead of the request's maker.
+    /// ahead of the request's maker. A single place whose binding states
+    /// a fact of the request in its `match` is not picked so: a document
+    /// that names one answers no here, and is asked its own word
+    /// ([`Self::singles_alone_by_request`]).
     ///
     /// A place that one pick decides but for the charge of its binding's
     /// admission counts as one ([`OnePick::Charged`]): that call picks it
@@ -485,6 +488,58 @@ impl Engine {
         self.places()
             .filter(|place| place.phase == Phase::Single)
             .all(|place| matches!(self.one_pick(place), OnePick::Every | OnePick::Charged(_)))
+    }
+
+    /// Whether one pick of its profile's picker decides every single place
+    /// a binding of the document names, each for the requests its binding
+    /// takes, under a document a single place of which is found by a fact
+    /// of the request its binding states in its `match`. Each single
+    /// place is one pick's for every request ([`OnePick::Every`]), or one
+    /// where nothing but its binding's `match` stands between the place
+    /// and that, and one place at least is of the second kind. The match
+    /// is the last thing [`Self::one_pick`] asks of a place, behind its
+    /// profile's stages and everything else its binding asks, so a place
+    /// it names by the match alone asks nothing more. A request of such a
+    /// document is found its binding by what a match reads of it, with no
+    /// request made, and one pick of that binding's profile is its
+    /// place's whole answer.
+    ///
+    /// A document every single place of which is one pick's for every
+    /// request answers no, whatever a pair's binding states of a request:
+    /// its word is [`Self::singles_alone`], and no request of it is found
+    /// a binding by its facts ahead of a decision. So the two words never
+    /// both hold.
+    ///
+    /// A place that one pick decides but for the charge of its binding's
+    /// admission ([`OnePick::Charged`]) answers no here: the pick under a
+    /// request's binding charges nothing. A document that holds such a
+    /// place beside a matched one is asked a decision first, which charges
+    /// the request.
+    ///
+    /// The engine of a gateway's own process asks it once, where a
+    /// document is put in force, beside [`Self::singles_alone`]: under
+    /// this word a plain single request's place is asked ahead of the
+    /// request's maker of the profile of the binding its own facts find
+    /// ([`Self::drawn_profile_of`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn singles_alone_by_request(&self) -> bool {
+        let mut by_match = false;
+        let mut singles = self.places().filter(|place| place.phase == Phase::Single);
+        let picked = singles.all(|place| match self.one_pick(place) {
+            OnePick::Every => true,
+            OnePick::No(InTheWay::RequestMatch) => {
+                by_match = true;
+                true
+            }
+            OnePick::NoKey(_)
+            | OnePick::NoKeyByPicker(_)
+            | OnePick::NoRingKey(_)
+            | OnePick::Unread(_)
+            | OnePick::Labelled(_)
+            | OnePick::Charged(_)
+            | OnePick::No(_) => false,
+        });
+        picked && by_match
     }
 
     /// Whether one pick decides a single place the document names among
@@ -592,9 +647,12 @@ impl Engine {
     /// match ([`Self::singles_drawn_by_request`]): the profile of the
     /// binding the facts find, by the one lookup a decision of those facts
     /// runs (`Engine::resolve_of`). `None` for a request no binding takes.
+    /// Under a document every single place of which one pick decides but
+    /// for its match ([`Self::singles_alone_by_request`]) it is the
+    /// profile whose pick decides the place.
     ///
     /// Out of line: the draw ahead of a model's one profile holds none of
-    /// this lookup.
+    /// this lookup, and neither does the pick.
     #[cfg(feature = "in-process")]
     #[inline(never)]
     pub(crate) fn drawn_profile_of(

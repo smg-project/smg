@@ -789,6 +789,56 @@ fn a_pick_charges_the_binding_that_names_the_limit_alone() {
     assert_eq!(limits_of(engine), [([2, 0, 0, 0, 0], 1)]);
 }
 
+/// A limit beside a place that a fact of the request finds: under a spec
+/// of two bindings that one pick decides, where the first asks a prompt's
+/// size in its `match` and the other names the limit, neither word of a
+/// pick holds. A pick under the binding a request finds charges nothing,
+/// so the call asks a decision first. A request of the binding that names
+/// the limit is charged by its decision, once, and a request of the other
+/// is charged nothing.
+#[test]
+fn a_limit_beside_a_matched_place_is_charged_by_its_decision() {
+    const LONG: [u32; 8] = [7; 8];
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{"turns":{"filter":["healthy","not-overloaded","not-tried"],
+          "pick":"round-robin"}},
+        "admissions":{"batch":{"enabled":true,
+          "limits":[{"by":"admission","requests_per_minute":600}]}},
+        "bindings":[
+          {"match":{"model":"*"},"profile":"turns"},
+          {"match":{"model":"*"},"profile":"turns","admission":"batch"}]}"#;
+    let mut document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    let sized = serde_json::from_str(r#"{"min":8}"#).ok();
+    assert!(sized.is_some(), "the size parses");
+    document.bindings[0].matcher.prompt_tokens = sized;
+    let engine = hosted(&document);
+    let in_force = engine.in_force();
+    let words = in_force.spec.engine();
+    assert!(words.picks_charged(), "the second binding's place");
+    assert!(!words.singles_alone() && !words.singles_alone_by_request());
+    assert!(!in_force.picked_by_request, "no pick by a request's facts");
+    assert_eq!(in_force.single_first, SingleFirst::Decision);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let lists = WorkerLists::Single(members.lent());
+    let short = asked(Some("a"), 0, lists);
+    for _ in 0..3 {
+        drop(engine.place(&short).expect("a placement"));
+    }
+    assert_eq!(limits_of(engine), [([3, 0, 0, 0, 0], 1)], "one charge each");
+    let long = PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&LONG),
+            ..Prompt::NONE
+        },
+        ..asked(Some("a"), 0, lists)
+    };
+    for _ in 0..2 {
+        drop(engine.place(&long).expect("a placement"));
+    }
+    assert_eq!(limits_of(engine), [([3, 0, 0, 0, 0], 1)], "none more");
+}
+
 /// The upkeep's pass drops the counters that have filled again: behind a
 /// minute with no request, a limit by tenant holds no counter.
 #[test]

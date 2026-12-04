@@ -840,6 +840,15 @@ Four fields read a fact of the request: `match.prompt_tokens`, `match.tenant`, `
   Its `view` lists no header and it keeps no sample.
   Where a binding says `override: allowed`, no profile of the spec reads who holds a prompt.
 
+- A second kind of spec keeps a plain request's one pick ahead of that decision.
+  The placing call finds the request's binding the same way, and that binding's profile picks the worker.
+
+- Each `single` binding of the second kind names a profile that one pick decides, like the `round_robin`, `random` and `passthrough` presets'.
+  None of them states a `shadow`, a `canary` or a label, or names an admission that is on.
+
+- No binding of the second kind states `sessions` or a `routing_key`, and no stage of the spec counts sends or takes a lease's events.
+  Its `view` lists no header and it keeps no sample.
+
 In this build a spec that states one of the four is refused where it also holds one of these:
 
 | Beside the field | The refusal names |
