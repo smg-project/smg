@@ -262,9 +262,9 @@ fn the_pool_queue_stage_is_recorded_under_the_models_label() {
     );
 }
 
-/// A processor whose RGB path is refused its output; its frame path
-/// must not run.
-struct RefusedRgb;
+/// A processor whose RGB path refuses the clip with the error it holds; its
+/// frame path must not run.
+struct RefusedRgb(fn() -> TransformError);
 
 impl VisionPreProcessor for RefusedRgb {
     fn default_mean(&self) -> [f64; 3] {
@@ -297,7 +297,7 @@ impl VisionPreProcessor for RefusedRgb {
         _: &[llm_multimodal::RgbFrameRef<'_>],
         _: &VideoClipOptions,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        Err(TransformError::ReserveRefused("no room".to_string()))
+        Err((self.0)())
     }
 }
 
@@ -316,12 +316,25 @@ fn a_refused_rgb_clip_is_answered_without_the_frame_path() {
         "video-hash".to_string(),
     );
 
-    let error = preprocess_clip(&RefusedRgb, &video).expect_err("refused");
+    // Its output refused, and a shape its plan refuses: both are answered
+    // from the RGB path, with no copy of the frames and no second pass.
+    for (processor, text) in [
+        (
+            RefusedRgb(|| TransformError::ReserveRefused("no room".to_string())),
+            "no room",
+        ),
+        (
+            RefusedRgb(|| TransformError::ShapeError("no plan".to_string())),
+            "no plan",
+        ),
+    ] {
+        let error = preprocess_clip(&processor, &video).expect_err("refused");
 
-    assert_eq!(
-        error.to_string(),
-        "Video preprocessing failed: Shape error: no room"
-    );
+        assert_eq!(
+            error.to_string(),
+            format!("Video preprocessing failed: Shape error: {text}")
+        );
+    }
 }
 
 #[test]

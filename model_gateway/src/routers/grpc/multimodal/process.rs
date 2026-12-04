@@ -1129,9 +1129,12 @@ fn preprocess_clip(
         match rgb_video.frame_refs() {
             Ok(frame_refs) => match processor.preprocess_video_rgb(&frame_refs, &clip) {
                 Ok(preprocessed) => return Ok(preprocessed),
-                // The frame path would ask for the same output again.
+                // The frame path reads the same sizes through the same plan:
+                // it would refuse the same shape or ask for the same output
+                // again.
                 Err(
-                    error @ (TransformError::ReserveRefused(_)
+                    error @ (TransformError::ShapeError(_)
+                    | TransformError::ReserveRefused(_)
                     | TransformError::CpuBudgetExhausted(_)),
                 ) => {
                     return Err(video_preprocessing_error(error));
