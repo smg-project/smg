@@ -655,7 +655,7 @@ impl Engine {
     /// The profile, by position, that runs the decode side of a pair a
     /// canary of the pair bindings of `model` decides: the canary's decode
     /// profile of the first binding the model's requests can take
-    /// ([`Self::pair_first_taker`]), and that binding's own where it names
+    /// ([`Self::first_decoder`]), and that binding's own where it names
     /// no canary, as a decode decided again runs. A label names a model
     /// and no request, so it finds no binding of its own. A host labels
     /// the decode side of such a pair by it
@@ -670,17 +670,18 @@ impl Engine {
     /// pair's request says which canary took it
     /// ([`Self::canary_decode_by`]). `None` where no pair binding names
     /// the model.
+    ///
+    /// The lookup finds a binding as every question of a model does, and
+    /// only its miss reads the document's word. A binding that names a
+    /// canary then answers by one load, and one that names none out of
+    /// line ([`own_decode`]).
     #[cfg(feature = "in-process")]
     pub(crate) fn canary_decode(&self, model: &str) -> Option<u16> {
-        let by_model = self.by_model.as_deref();
-        let entry = if by_model.is_some_and(|by_model| by_model.canary_decode_by_request) {
-            self.pair_entry(model)
-        } else {
-            self.pair_first_taker(model)
-        };
-        let entry = entry?;
-        let canary = entry.canary.as_ref();
-        Some(canary.map_or_else(|| live_sides(&entry.binding), Canary::sides)[1])
+        let entry = super::paired(self.first_decoder::<true>(model)?)?;
+        match entry.canary.as_ref() {
+            Some(canary) => Some(canary.sides()[1]),
+            None => Some(own_decode(&entry.binding)),
+        }
     }
 
     /// [`Self::canary_decode`] by a pair's request, where no one binding
@@ -861,4 +862,18 @@ impl Engine {
         scratch.found = None;
         self.decide_as::<true, ASKED>(facts, pool, candidates, cx, scratch)
     }
+}
+
+/// The decode profile of `binding`, a pair's that names no canary, by
+/// position ([`live_sides`]): what labels a pair another binding's canary
+/// took, where `binding` answers for the model
+/// ([`Engine::canary_decode`]).
+///
+/// Cold and out of line: under every other document the binding that
+/// answers for a model names the canary, and the label is one load.
+#[cold]
+#[inline(never)]
+#[cfg(feature = "in-process")]
+fn own_decode(binding: &super::Binding) -> u16 {
+    live_sides(binding)[1]
 }

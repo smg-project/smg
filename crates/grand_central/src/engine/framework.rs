@@ -9818,7 +9818,7 @@ impl Engine {
     /// a model does, and only its miss reads the document's word.
     #[cfg(feature = "in-process")]
     pub(crate) fn decode_profile_of(&self, model: &str) -> Option<u16> {
-        let binding = &self.first_decoder(model)?.binding;
+        let binding = &self.first_decoder::<false>(model)?.binding;
         Some(binding.decode_profile.unwrap_or(binding.profile))
     }
 

@@ -1026,7 +1026,6 @@ In this build such a spec is refused where it holds one of these:
 | Two such `pd-pair` bindings with two decode profiles, one of which names a `canary`. | `bindings[N].profiles.decode`, the later binding's |
 | Two such bindings with two `overload` blocks. | `bindings[N].overload`, the later binding's |
 | Two such `epd` bindings with two sets of `match.labels`. | `bindings[N].match.labels`, the later binding's |
-| Two such `pd-pair` bindings that name two decode profiles for a canary's pairs. | `bindings[N].canary.profiles.decode`, the later binding's |
 
 Each refusal of two bindings also names the earlier binding, the one the field differs from.
 A `pd-pair` binding names a `canary` there under a host that takes a pair's canary: [a canary profile](#a-canary-profile) has the rule of its decode profile.
@@ -2220,7 +2219,6 @@ The validator refuses each of these by its own path:
 | `canary` | A canary of one `profile` under a pair's plan. |
 | `canary.profiles.encode` | A picker that places by the `sessions` rule on the canary's encode side. |
 | `canary` | A canary on an `epd` binding in a spec that matches on a fact of the request. |
-| `canary.profiles.decode` | A pair's canary whose decode profile differs from that of another `pd-pair` binding the model's requests can take, in a spec that matches on a fact of the request. |
 | `canary` | A canary under `pd-pair` or `epd` over a catalog that does not say `following_first_decisions`. An SMG gateway and the standalone service say it. |
 | `canary.profile`, `canary.profiles.<side>` | A profile that would read cached-block rows of its own. |
 | `canary.profiles.<side>` | A profile with a hash ring place of its own, on a side of `pd-pair` or `epd`. |
