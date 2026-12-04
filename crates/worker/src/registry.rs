@@ -155,11 +155,18 @@ type ModelIndex<G> = Arc<DashMap<String, Arc<G>, FxBuildHasher>>;
 
 /// Shards of the maps that hold one entry a model: the model index, which
 /// [`WorkerRegistry::get_models`] iterates on request paths, on any host,
-/// and the per-model retry overrides. Iterating a map costs one lock and one
-/// allocation a shard, whether the shard holds an entry or not: the count
-/// must not follow the CPUs the process sees, as the library's default does
-/// (four shards a CPU).
+/// the per-model retry overrides, overload counts and imports. Iterating a
+/// map costs one lock and one allocation a shard, whether the shard holds an
+/// entry or not: the count must not follow the CPUs the process sees, as the
+/// library's default does (four shards a CPU).
 const MODEL_MAP_SHARDS: usize = 16;
+
+/// Shards of the maps that change with the membership alone and that no
+/// request reads: the index by connection mode and the per-worker mutation
+/// locks, origins and import records. The library's default allocates and
+/// writes four padded shards a CPU up front, whether the map holds an entry
+/// or not.
+const MEMBERSHIP_MAP_SHARDS: usize = 16;
 
 /// Model alias to canonical model ID.
 type ModelAliasIndex = Arc<DashMap<String, Arc<str>, FxBuildHasher>>;
@@ -389,22 +396,28 @@ impl<G: Generation> WorkerRegistry<G> {
             #[cfg(any(test, feature = "test-util"))]
             transition_test_hooks: parking_lot::Mutex::new(TransitionTestHooks::default()),
             type_workers: Arc::new(DashMap::new()),
-            connection_workers: Arc::new(DashMap::new()),
+            connection_workers: Arc::new(DashMap::with_shard_amount(MEMBERSHIP_MAP_SHARDS)),
             url_to_id: Arc::new(DashMap::with_hasher(FxBuildHasher)),
-            worker_mutation_locks: Arc::new(DashMap::new()),
-            model_overloaded: Arc::new(DashMap::with_hasher(FxBuildHasher)),
+            worker_mutation_locks: Arc::new(DashMap::with_shard_amount(MEMBERSHIP_MAP_SHARDS)),
+            model_overloaded: Arc::new(DashMap::with_hasher_and_shard_amount(
+                FxBuildHasher,
+                MODEL_MAP_SHARDS,
+            )),
             pool_sizes: pool::PoolSizes::default(),
             overload_shed: Arc::new(AtomicBool::new(false)),
             overload_transitions: Arc::new(parking_lot::Mutex::new(())),
             overload_edges: Arc::new(AtomicU64::new(0)),
-            model_imports: Arc::new(DashMap::default()),
+            model_imports: Arc::new(DashMap::with_hasher_and_shard_amount(
+                FxBuildHasher,
+                MODEL_MAP_SHARDS,
+            )),
             model_retry_configs: Arc::new(DashMap::with_hasher_and_shard_amount(
                 FxBuildHasher,
                 MODEL_MAP_SHARDS,
             )),
             retry_overrides_allowing: AtomicUsize::new(0),
-            worker_origins: Arc::new(DashMap::new()),
-            import_records: Arc::new(DashMap::new()),
+            worker_origins: Arc::new(DashMap::with_shard_amount(MEMBERSHIP_MAP_SHARDS)),
+            import_records: Arc::new(DashMap::with_shard_amount(MEMBERSHIP_MAP_SHARDS)),
             // Sized for fleet-scale bursts (startup registration, probe
             // storms): a lagged subscriber forces a full state resync, so
             // the capacity should comfortably exceed realistic worker

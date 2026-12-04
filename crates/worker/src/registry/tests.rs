@@ -1579,6 +1579,52 @@ fn the_retry_override_map_keeps_a_fixed_shard_count() {
     );
 }
 
+/// The overload counts and the imports hold one entry a model too, so they
+/// keep the fixed shard count of the model index.
+#[test]
+fn the_other_model_maps_keep_a_fixed_shard_count() {
+    use dashmap::Map as _;
+
+    let registry = WorkerRegistry::new();
+    for (map, shards) in [
+        ("model_overloaded", registry.model_overloaded._shard_count()),
+        ("model_imports", registry.model_imports._shard_count()),
+    ] {
+        assert_eq!(
+            shards, 16,
+            "the shard count of {map} is the library default"
+        );
+    }
+}
+
+/// The index by connection mode and the per-worker mutation locks, origins
+/// and import records change with the membership alone, so their maps keep
+/// a fixed shard count: the library default sizes them by the parallelism
+/// of the host.
+#[test]
+fn the_membership_maps_keep_a_fixed_shard_count() {
+    use dashmap::Map as _;
+
+    let registry = WorkerRegistry::new();
+    for (map, shards) in [
+        (
+            "connection_workers",
+            registry.connection_workers._shard_count(),
+        ),
+        (
+            "worker_mutation_locks",
+            registry.worker_mutation_locks._shard_count(),
+        ),
+        ("worker_origins", registry.worker_origins._shard_count()),
+        ("import_records", registry.import_records._shard_count()),
+    ] {
+        assert_eq!(
+            shards, 16,
+            "the shard count of {map} is the library default"
+        );
+    }
+}
+
 // Health-checker integration tests moved to health/manager.rs along with
 // the loop itself. The registry is now a pure collection — see
 // `health::manager::WorkerManager` tests.
