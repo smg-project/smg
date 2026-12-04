@@ -681,7 +681,7 @@ fn a_heard_end_under_no_limit_of_tokens_states_none() {
     let (heard, guard, end) = heard_request();
     assert!(!end.is_empty());
     assert!(!end_reads(CHAT_COMPLETIONS_ROUTE, &end, callers));
-    assert!(!end_reads_whole(GENERATE_ROUTE, &end, callers));
+    assert!(!end_reads(GENERATE_ROUTE, &end, callers));
     read_whole(CHAT_COMPLETIONS_ROUTE, answer, None, &end, callers, Some(1));
     assert!(
         StreamUsageObserver::for_readers(None, CHAT_COMPLETIONS_ROUTE, &end, callers).is_none()
@@ -726,8 +726,9 @@ fn a_count_past_the_room_of_a_requests_end_saturates() {
 /// an answer's tokens where a stage hears it and the spec in force limits
 /// tokens, whatever the route. An empty handle takes none under such a
 /// spec, and a heard end takes none under a spec that limits no tokens: a
-/// route builds no reader's arguments for either. The readers' own tests
-/// stand on it, each with its route's.
+/// route builds no reader's arguments for either. The readers' one test
+/// stands on it, with the routes they read: `/generate` among them, for a
+/// whole answer and for a stream.
 #[test]
 fn a_route_asks_its_end_before_it_builds_a_reading() {
     let limited = limiting_tokens();
@@ -741,10 +742,8 @@ fn a_route_asks_its_end_before_it_builds_a_reading() {
     assert!(!end_takes(&empty, unlimited.callers()));
 
     assert!(end_reads(CHAT_COMPLETIONS_ROUTE, &end, limited.callers()));
+    assert!(end_reads(GENERATE_ROUTE, &end, limited.callers()));
     assert!(!end_reads("/v1/embeddings", &end, limited.callers()));
-    assert!(!end_reads(GENERATE_ROUTE, &end, limited.callers()));
-    assert!(end_reads_whole(GENERATE_ROUTE, &end, limited.callers()));
-    assert!(!end_reads_whole("/v1/embeddings", &end, limited.callers()));
     drop((end, guard));
 }
 
@@ -760,7 +759,7 @@ fn a_whole_answer_under_an_empty_handle_is_read_for_its_tenant_alone() {
         let empty = RequestEnd::default();
         let answer = br#"{"usage":{"prompt_tokens":10,"completion_tokens":5}}"#;
         assert!(!end_reads(CHAT_COMPLETIONS_ROUTE, &empty, callers));
-        assert!(!end_reads_whole(GENERATE_ROUTE, &empty, callers));
+        assert!(!end_reads(GENERATE_ROUTE, &empty, callers));
         read_whole(
             CHAT_COMPLETIONS_ROUTE,
             answer,
@@ -864,7 +863,7 @@ fn a_streams_observer_for_its_end_stands_under_a_heard_end_on_a_read_route() {
     );
 
     let (heard, guard, end) = heard_request();
-    assert!(StreamUsageObserver::for_readers(None, "/generate", &end, callers).is_none());
+    assert!(StreamUsageObserver::for_readers(None, "/v1/embeddings", &end, callers).is_none());
     let mut observer = StreamUsageObserver::for_readers(None, COMPLETIONS_ROUTE, &end, callers)
         .expect("a heard end under a limit of tokens, on a route the reader reads");
     observer.feed(b"data: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n");
@@ -873,4 +872,146 @@ fn a_streams_observer_for_its_end_stands_under_a_heard_end_on_a_read_route() {
     observer.finish_clean();
     drop((end, guard));
     assert_eq!(last_heard(&heard), "completed Ok 200 in 3 out 2");
+}
+
+/// A frame of a `/generate` stream while its sample runs: the counts so far,
+/// and no finish reason yet.
+const GENERATE_RUNNING: &str = r#"{"text":"a","meta_info":{"id":"x","finish_reason":null,"prompt_tokens":7,"completion_tokens":1}}"#;
+/// The last frame of that sample: its finish reason, and its two counts.
+const GENERATE_LAST: &str = r#"{"text":"a b","meta_info":{"id":"x","finish_reason":{"type":"stop","matched":null},"prompt_tokens":7,"completion_tokens":9}}"#;
+/// The last frame of the first sample of a batch: it names its place.
+const GENERATE_FIRST: &str = r#"{"text":"a b","index":0,"meta_info":{"id":"x","finish_reason":{"type":"stop","matched":null},"prompt_tokens":7,"completion_tokens":9}}"#;
+/// The last frame of the second sample of that batch, by its `index`.
+const GENERATE_SECOND: &str = r#"{"text":"c","index":1,"meta_info":{"id":"y","finish_reason":{"type":"length","length":4},"prompt_tokens":5,"completion_tokens":4}}"#;
+
+/// A `/generate` stream of `frames`, each on its `data:` line, and its end.
+fn generate_stream(frames: &[&str]) -> String {
+    let frames = frames.iter().map(|frame| format!("data: {frame}\n\n"));
+    frames.chain(["data: [DONE]\n\n".to_owned()]).collect()
+}
+
+/// Every frame of a `/generate` stream carries its sample's counts so far
+/// in `meta_info`, and a sample's last frame a finish reason. The tracker
+/// reads the two counts of a frame that ends its sample, and no other
+/// frame's. One prompt with one sample names no place in its frames, and
+/// reports its prompt and its output. A frame of a batch or of several
+/// samples names its place: such a stream reports its outputs' sum and no
+/// prompt, whichever of its samples end, since nobody here knows how many
+/// of them share a prompt. So does a stream whose second sample ends with
+/// no place named. A sample that never ended reports nothing, and neither
+/// does one whose last frame lacks a count. However a chunk end cuts the
+/// stream, it reads the same.
+#[test]
+fn a_generate_stream_reports_the_counts_of_each_samples_last_frame() {
+    // The null written with a space: the frame is parsed, and ends nothing.
+    let spaced = r#"{"text": "a", "meta_info": {"finish_reason": null, "prompt_tokens": 7, "completion_tokens": 1}}"#;
+    let no_output =
+        r#"{"text":"a","meta_info":{"finish_reason":{"type":"stop"},"prompt_tokens":7}}"#;
+    let no_counts = r#"{"text":"a","finish_reason":{"type":"stop"}}"#;
+    let usage = |input_tokens, output_tokens| ReportedUsage {
+        input_tokens,
+        output_tokens,
+        cached_tokens: None,
+        cache_write_tokens: None,
+    };
+    let cases: [(&[&str], Option<ReportedUsage>); 11] = [
+        (&[GENERATE_RUNNING, GENERATE_LAST], Some(usage(7, 9))),
+        (&[GENERATE_FIRST, GENERATE_SECOND], Some(usage(0, 13))),
+        // The batch's second sample never ends: the first states no prompt.
+        (&[GENERATE_FIRST], Some(usage(0, 9))),
+        // No place is named, and a second sample ends: the first's prompt
+        // is taken back.
+        (&[GENERATE_LAST, GENERATE_LAST], Some(usage(0, 18))),
+        (
+            &[GENERATE_RUNNING, GENERATE_SECOND, GENERATE_LAST],
+            Some(usage(0, 13)),
+        ),
+        (&[GENERATE_RUNNING, GENERATE_RUNNING], None),
+        (&[spaced, GENERATE_LAST], Some(usage(7, 9))),
+        (&[spaced], None),
+        (&[GENERATE_RUNNING, no_output], None),
+        (&[no_counts], None),
+        (&[], None),
+    ];
+    for (frames, reported) in cases {
+        let stream = generate_stream(frames);
+        let mut tracker = SseUsageTracker::new(GENERATE_ROUTE);
+        tracker.feed(stream.as_bytes());
+        assert_eq!(tracker.reported(), reported, "{frames:?}");
+
+        for cut in 1..stream.len() {
+            let (head, tail) = stream.as_bytes().split_at(cut);
+            let mut tracker = SseUsageTracker::new(GENERATE_ROUTE);
+            tracker.feed(head);
+            tracker.feed(tail);
+            assert_eq!(tracker.reported(), reported, "cut at {cut}: {frames:?}");
+        }
+    }
+}
+
+/// A sample's last frame past the tracker's bound is skipped, as an event
+/// of that size is on every route: its sample reports nothing. Beside it, a
+/// sample of the same batch that ended under the bound reports its output
+/// and no prompt: its frame names its place.
+#[test]
+fn a_generate_sample_whose_last_frame_is_over_the_bound_reports_nothing() {
+    let text = "x".repeat(MAX_SSE_USAGE_EVENT_BYTES + 64);
+    let over = |index: &str| {
+        format!(
+            r#"{{"text":"{text}"{index},"meta_info":{{"finish_reason":{{"type":"length"}},"prompt_tokens":7,"completion_tokens":9}}}}"#
+        )
+    };
+    let mut alone = SseUsageTracker::new(GENERATE_ROUTE);
+    alone.feed(generate_stream(&[GENERATE_RUNNING, over("").as_str()]).as_bytes());
+    assert_eq!(alone.reported(), None);
+
+    let mut batch = SseUsageTracker::new(GENERATE_ROUTE);
+    batch.feed(generate_stream(&[GENERATE_FIRST, over(r#","index":1"#).as_str()]).as_bytes());
+    let output_alone = ReportedUsage {
+        input_tokens: 0,
+        output_tokens: 9,
+        cached_tokens: None,
+        cache_write_tokens: None,
+    };
+    assert_eq!(batch.reported(), Some(output_alone));
+}
+
+/// Under a spec that limits tokens a `/generate` stream states its tokens
+/// on its request's end, ahead of the end's report: an observer stands for
+/// it where a stage hears that end, and under no other spec. A stream of
+/// one prompt with one sample states its prompt and its output. A stream
+/// of a batch states its output alone. A stream none of whose samples
+/// ended states none: zero stays the word for a count nobody stated.
+#[test]
+fn a_generate_stream_states_its_tokens_on_a_heard_end() {
+    let limited = limiting_tokens();
+    let unlimited = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let empty = RequestEnd::default();
+    let observer = |end: &RequestEnd, policies: &PolicyRegistry| {
+        StreamUsageObserver::for_readers(None, GENERATE_ROUTE, end, policies.callers())
+    };
+    assert!(observer(&empty, &limited).is_none());
+
+    let cases: [(&[&str], &str); 3] = [
+        (
+            &[GENERATE_RUNNING, GENERATE_LAST],
+            "completed Ok 200 in 7 out 9",
+        ),
+        (
+            &[GENERATE_FIRST, GENERATE_SECOND],
+            "completed Ok 200 in 0 out 13",
+        ),
+        (&[GENERATE_RUNNING], "completed Ok 200"),
+    ];
+    for (frames, word) in cases {
+        let (heard, guard, end) = heard_request();
+        assert!(observer(&end, &unlimited).is_none());
+        let mut scan = observer(&end, &limited).expect("a heard end under a limit of tokens");
+        scan.feed(generate_stream(frames).as_bytes());
+        scan.state(&end);
+        end.report(200, || true);
+        scan.finish_clean();
+        drop((end, guard));
+        assert_eq!(last_heard(&heard), word, "{frames:?}");
+    }
 }

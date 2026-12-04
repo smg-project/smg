@@ -32,12 +32,17 @@ use std::{
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 
-use super::{Admitted, Engine, LineRule, Lines, Part, Sums, CROSSED, UNLISTED, WAITS};
+use super::{Admitted, Engine, LineRule, Lines, Part, Sums, CROSSED, POOLS, UNLISTED, WAITS};
 pub(crate) use crate::engine::lease_events::{DECODE_POOL as DECODES, FIRST_POOL as FIRST};
 use crate::{
     engine::{decision_engine::HeldDecision, lease_events, view::Phase},
     stages::cost_terms::Coefficients,
 };
+
+/// The encoders' pool among the pools of a request's road
+/// ([`Lines::ENCODERS`]): the road of a request with an item holds it
+/// beside its pair's two. No part is booked on it.
+pub(crate) const ENCODERS: u8 = 1 << Lines::ENCODERS;
 
 /// What an admission's document says of the requests it holds.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -97,10 +102,22 @@ impl Lines {
     /// a pool between two lists of its host, by the count its last list
     /// left ([`Self::unlisted`]).
     pub(crate) fn unstaffed(&self) -> bool {
+        self.unstaffed_on(u8::MAX)
+    }
+
+    /// [`Self::unstaffed`] of the pools of `road` alone, a request's own.
+    /// A request passes at a pool with no worker since its decision sheds
+    /// it there, and a pool off its road sheds it nowhere. A request with
+    /// no item needs no encoder: the encoders' pool is of the road of a
+    /// request with an item alone ([`ENCODERS`]). So under a model with no
+    /// encoder a line of the encoders stands crossed for a request with no
+    /// item, and passes one with an item to the decision that sheds it.
+    pub(crate) fn unstaffed_on(&self, road: u8) -> bool {
         let pools = self.rules.iter().map(|rule| rule.pool);
         pools.into_iter().any(|pool| {
             let members = self.members.get(pool);
-            members.is_some_and(|members| members.load(Relaxed) & !UNLISTED == 1)
+            road & (1 << pool) != 0
+                && members.is_some_and(|members| members.load(Relaxed) & !UNLISTED == 1)
         })
     }
 
@@ -278,10 +295,25 @@ impl Lines {
     }
 }
 
-/// The sums of `sums` that the pools of `pools` name.
-fn of_pools(sums: &[Sums; 2], pools: u8) -> impl Iterator<Item = &Sums> {
+/// The pools a part books on: a single request's one, and a pair's two.
+/// They are the pools ahead of the encoders' ([`Lines::ENCODERS`]), which
+/// is the last: no part books on it ([`ENCODERS`]).
+const BOOKED_POOLS: usize = Lines::ENCODERS;
+// A pool behind the encoders' would be one that no booking walks.
+const _: () = assert!(BOOKED_POOLS + 1 == POOLS);
+
+/// The sums of `sums` that the pools of `pools` name, among the pools a
+/// part books on. A walk of every pool cost a pair that books its part 16
+/// instructions, counted with Callgrind: the encoders' sums were passed
+/// three times a booking, and no part is ever theirs.
+fn of_pools(sums: &[Sums; POOLS], pools: u8) -> impl Iterator<Item = &Sums> {
     let named = move |(pool, _): &(usize, &Sums)| pools & (1 << pool) != 0;
-    sums.iter().enumerate().filter(named).map(|(_, sums)| sums)
+    let booked = &sums[..BOOKED_POOLS];
+    booked
+        .iter()
+        .enumerate()
+        .filter(named)
+        .map(|(_, sums)| sums)
 }
 
 /// How many locks the bookings stand under: a request takes the one of

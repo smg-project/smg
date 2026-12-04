@@ -111,6 +111,10 @@ Input tokens are the first two together: a prompt's whole size.
 - **A pair's cached count is its prefill's.**
   A decode worker's own cached count is the transfer of the whole prompt, and is not the request's.
 
+- **An HTTP pair states no cached count.**
+  Its answer is its decode's, and the gRPC routes alone read the prefill's count.
+  So an HTTP pair's input counts as uncached, the dearer kind.
+
 ## The spec
 
 A limit is one entry of an admission's `limits` list.
@@ -255,7 +259,8 @@ Its answers may hold 400,000 tokens.
   It tests one thing: that the output budget is above zero.
 
 - **A request that another amount refuses takes no estimate.**
-  The amounts that need none are tested first, so a flood that the count of requests refuses pays for no estimate.
+  The amounts that need none are tested first in every limit, so a flood that the count of requests refuses pays for no estimate.
+  A log-only limit then judges its input kinds as with no estimate: the whole body as uncached.
 
 - **Tokens that the routes report.**
   On main the gRPC routes report a lease's tokens, and under a limit of tokens so do the HTTP routes that piece 4 names.
@@ -446,7 +451,7 @@ On main it states the first and the last, and drops the cached part that most ro
 |---|---|
 | gRPC, a generation | The three counts, on every frame. A pair's cached part is its prefill's. |
 | gRPC, embeddings and classify | The input alone. |
-| HTTP, an answer with usage | The input and the output, and the cached part where the worker writes it. |
+| HTTP, an answer with usage | The input and the output, and the cached part where the worker writes it. A pair's answer is its decode's, whose cached part is the transfer: none is read. |
 | HTTP, a `/generate` answer | The input and the output. Its cached part is not read yet. |
 
 A cached part that an answer does not state is zero, and the input then counts as uncached.
@@ -454,7 +459,8 @@ A cached part that an answer does not state is zero, and the input then counts a
 **Proposed: the usage frame.**
 A chat or completions stream over HTTP states its counts by its usage frame alone.
 Under a limit that counts tokens the gateway asks the worker for that frame, and keeps it from a client that did not ask.
-No other road needs the ask: gRPC states the counts on every frame, and the other HTTP streams state them unasked.
+No other road needs the ask: gRPC states the counts on every frame, and the responses, messages and `/generate` streams state theirs unasked.
+An HTTP stream whose client leaves states nothing, so an output budget charges nothing for it.
 
 ## Log-only, and what an operator sees
 
@@ -496,13 +502,15 @@ The request still charges every other limit that has room, so a limit under tria
 | Many limits fill a host's memory. | Each limit's bound is its own. Under one bound for all, a road that decision 3 names, one admission's flood would take another's counters. [Cost](#cost) states the worst sum. |
 | A prompt's size is an estimate. | A limit charges what the host states. A gateway states its own limiter's count: an estimate on HTTP, exact on gRPC. The lease's end corrects it. |
 | A host states no body size. | Its requests are charged no token, so a limit of tokens bounds nothing for them. A host that links the library states the size with each request. |
+| A stream ends with no usage frame. | A chat or completions stream states its counts by its usage frame alone. Where it ends with none, the limit counts that request's prompt alone. |
 | A worker states no cached count. | The whole input counts as uncached. The dearer budget is charged, and no budget reads low. |
 | The estimate of the cached part is wrong. | The request passes or is refused by it, as by any estimate of a prompt. Its end corrects both input budgets to the worker's counts. |
 | A cached prefix runs deeper than the engine reads. | The estimate reads `view.max_block_hashes` blocks deep. What lies deeper is charged as uncached until the end corrects it. |
 | No estimate is to be had. | The whole body is charged as uncached, so that budget carries the cached part of each request in flight. The end gives it back. |
 | An answer runs long on a spent output budget. | The end takes that budget under zero. The refill pays the debt first, and the caller's next requests are refused until it has. |
 | Many answers end on one output budget at once. | Output is charged at the end alone, so the debt is bounded by the requests in flight, not by the budget. Decision 31 counts an example. |
-| A stream ends with no usage frame. | Under a limit that counts tokens the gateway asks the worker for that frame. A worker that sends none leaves the decision's charge standing. |
+| A worker sends no usage frame when asked. | Proposed: under a limit that counts tokens the gateway asks a chat or completions stream for that frame. A worker that sends none leaves the decision's charge standing. |
+| A client leaves its stream before the end. | The end states no count, so an output budget charges nothing for that answer. The request's other amounts still bound its caller. |
 | A limit of tokens ends the unread road. | A gateway then reads, parses and holds each body that main passes unread, up to the payload limit. One it cannot parse gets the gateway's 400. |
 | A new leader starts every counter full. | A tenant can spend two budgets in the minute of a change. Not answered: no counter is replicated. |
 | A controller gives no answer. | Each gateway limits alone, by `share`. With `share` at 1, each hands out a whole budget until an answer comes. |
@@ -534,7 +542,7 @@ The request still charges every other limit that has room, so a limit under tria
 - **Proposed: a limit that states a kind** takes a slot of 56 bytes, three numbers more, and a limit that states none keeps the slot of 32.
   A full limit of that kind takes 7,471,360 bytes, 114 bytes a tenant, and 64 of them about 478 MB.
 
-- **Its request** pays a compare and a subtraction for each amount that the limit states, five at the most.
+- **Its request** pays a compare for each amount that the limit states, five at the most, and a subtraction for each but output.
   At its end it pays one lookup of its counter for each limit that charged it, and an addition for each budget of tokens.
 
 - **The estimate** is the naming that a profile's stages already read, taken ahead of the charge.
@@ -542,7 +550,7 @@ The request still charges every other limit that has room, so a limit under tria
   Under any other profile no estimate is taken, and nothing is paid.
 
 - **A request that an uncached or a cached budget refuses** has paid the estimate, and takes no pick.
-  A flood that the count of requests refuses pays none: that amount is tested first.
+  A flood that the count of requests refuses pays none: every limit tests that amount first.
 
 - **Inside a tree that the host lends**, the estimate is one read-only descent more.
   No run has counted it.
@@ -640,7 +648,9 @@ The decisions of [Three kinds of tokens](#three-kinds-of-tokens):
     Recommended: uncached, whole, and so is input that an answer wrote to a cache.
 
 34. A pair's cached count.
-    Recommended: its prefill's.
+    Recommended: its prefill's, where a route reads the prefill's answer, as the gRPC routes do.
+    An HTTP pair's answer is its decode's: no cached part is read there, and its input counts as uncached.
+    The other road: a piece that reads the prefill's answer on HTTP.
 
 35. A client that did not ask for the usage frame.
     Recommended: the gateway keeps the frame from it, so the client reads what it read before.
@@ -678,7 +688,10 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
    Built over HTTP under a limit of tokens: an answer with usage on chat completions, completions, responses and messages.
 
    A whole `/generate` answer states them too, each prompt counted once however many samples it gets.
-   A `/generate` stream states none, and no other HTTP route states any.
+   A `/generate` stream states its output's tokens, and its prompt's too where one sample alone ends and its last frame names no `index`.
+   A stream whose frames name an `index`, as a list's or several samples' frames do, keeps its prompt's charge: a count that nobody stated corrects nothing.
+   A sample that is cut before its last frame states nothing, and neither does one whose last frame is over a megabyte.
+   No other HTTP route states any.
 
 5. **The list's shape.**
    Built: the fields, their checks and the schema, with the admission page's rows turned.
@@ -700,7 +713,7 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
 10. **The end's third count.**
     The crate's field and call, the wire's field, and the roads that state a cached count unasked.
 
-11. **Three budgets**, in a host's own process.
+11. **Three budgets**, in a host's own process, on pieces 9 and 10.
     The three words, the counter's slot, the charge and its correction, the answer's amount and the series.
 
 12. **Three budgets under a controller**, on piece 8.

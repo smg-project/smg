@@ -34,6 +34,7 @@ use super::{
 use crate::{
     app_context::worker_follower_tests::{controller_config, gateway_no_controller_answers},
     config::{RouterConfig, RoutingMode},
+    middleware::request_id::OWN_REQUEST_ID,
     routers::{common::placement::hold::holding_spec_by, grpc::backend_client::BasicWorkerBuilder},
     tenant::TenantKey,
 };
@@ -148,11 +149,18 @@ async fn controller_holding(
 }
 
 /// The name the controller's store files the leases of its one gateway
-/// under: the fingerprint of the gateway's subject. The controller's spec
-/// read call lists that subject on `control`, its control listener, with
-/// the gateway's answer to the pushed spec: the call is asked until one
-/// gateway has answered.
+/// under: the fingerprint of the gateway's subject, as its answer to the
+/// pushed spec names it ([`answer_at`]).
 async fn gateway_at(control: SocketAddr) -> GatewayId {
+    let (subject, ..) = answer_at(control).await;
+    GatewayId(fingerprint(subject.as_bytes()))
+}
+
+/// The answer of the controller's one gateway to the pushed spec: its
+/// subject, whether it took the spec, and the words it refused it in. The
+/// controller's spec read call lists the answer on `control`, its control
+/// listener: the call is asked until one gateway has answered.
+async fn answer_at(control: SocketAddr) -> (String, bool, String) {
     use smg_grand_central::service::proto::{
         grand_central_client::GrandCentralClient, GetPolicySpecRequest,
     };
@@ -169,7 +177,7 @@ async fn gateway_at(control: SocketAddr) -> GatewayId {
             let answer = client.get_policy_spec(read).await;
             let acks = answer.expect("the spec read call").into_inner().acks;
             match acks.as_slice() {
-                [gateway] => break GatewayId(fingerprint(gateway.gateway_id.as_bytes())),
+                [said] => break (said.gateway_id.clone(), said.accepted, said.error.clone()),
                 _ => tokio::time::sleep(Duration::from_millis(20)).await,
             }
         }
@@ -1241,4 +1249,182 @@ async fn a_pair_no_controller_answers_waits_its_whole_wait() {
     let waited = asked.elapsed();
     assert_eq!(answered, StatusCode::TOO_MANY_REQUESTS);
     assert!(waited >= Duration::from_millis(300), "{waited:?}");
+}
+
+/// A spec that issues session ids, held by a controller and pushed to its
+/// gateway. A chat that brings no key is issued one id at both halves of
+/// the placement its controller is asked for. The ask's frame states the id
+/// as the request's key, so the controller pins it: each chat that brings
+/// the id back is sent to the first one's decode, where the controller's
+/// turns move a chat of another session to the other. The answer the
+/// controller placed says the same id, and the route writes it on the
+/// response. A chat that brings its id back is issued none.
+#[tokio::test]
+async fn a_chat_asked_of_a_controller_is_issued_one_session_id_at_both_halves() {
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin");
+    let mut document = presets.expect("the pair presets");
+    document.view.headers = vec!["x-talk".to_owned()];
+    let rule = json!({"sticky_header": "x-talk", "issue_session_id": true});
+    document.bindings[0].sessions = serde_json::from_value(rule).expect("a rule");
+    let (controller, [address, _], _file) = controller_holding(&document).await;
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (prefill, _) = spawn_recording_stub("{}").await;
+        tell_worker(&holder, &store, &prefill, Role::Prefill);
+        let mut decodes = Vec::new();
+        for _ in 0..2 {
+            let (decode, sent) = spawn_recording_stub("{}").await;
+            tell_worker(&holder, &store, &decode, Role::Decode);
+            decodes.push(sent);
+        }
+        let (app, router) = gateway_following(address).await;
+        let engine = app.policy_registry.engine().expect("the engine runs");
+        until("the pushed spec that issues ids", || {
+            engine.issues_session_ids()
+        })
+        .await;
+
+        // The chats each decode was sent so far.
+        let sent = || {
+            let chats = |sent: &Arc<std::sync::Mutex<Vec<(String, Value)>>>| {
+                let sent = sent.lock().expect("the stub's record");
+                let chat = |(path, _): &&(String, Value)| path == ChatCompletionRequest::ROUTE;
+                sent.iter().filter(chat).count()
+            };
+            [chats(&decodes[0]), chats(&decodes[1])]
+        };
+        // One chat under the gateway's own id `own`, with the session id
+        // `talk` where it brings one: whether its controller placed it, the
+        // decode it was sent to, and the id its response bears.
+        let chat = |own: String, talk: Option<String>| {
+            let (router, sent) = (&router, &sent);
+            async move {
+                let mut headers = HeaderMap::new();
+                let own = own.parse().expect("an id");
+                headers.insert(&OWN_REQUEST_ID, own);
+                if let Some(talk) = talk {
+                    headers.insert("x-talk", talk.parse().expect("an id"));
+                }
+                let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+                let asked: ChatCompletionRequest = serde_json::from_value(json!({
+                    "model": MODEL,
+                    "max_tokens": 50,
+                    "messages": [{"role": "user", "content": "hi"}],
+                }))
+                .expect("a chat request");
+                let before = sent();
+                let recorder =
+                    metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+                let routed = router.route_chat(Some(&headers), &tenant, Arc::new(asked), MODEL);
+                let response = counted_under(&recorder, routed).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let issued = response.headers().get("x-talk");
+                let issued = issued.map(|id| id.to_str().expect("an id's text").to_owned());
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+                drop(body.expect("the decode's answer"));
+                let after = sent();
+                let decode = (0..2).find(|&at| after[at] > before[at]);
+                (by_controller(&recorder), decode.expect("a decode"), issued)
+            }
+        };
+
+        // A chat whose answer came late is the gateway's own: the next is
+        // asked under another id, until the controller places one.
+        let session = tokio::time::timeout(WITHIN, async {
+            let mut turn = 0;
+            loop {
+                turn += 1;
+                let (controllers, decode, issued) = chat(format!("first-{turn}"), None).await;
+                let id = issued.expect("a chat that brings no key is issued an id");
+                assert_eq!(id.len(), 32, "{id}");
+                if controllers {
+                    break (id, decode);
+                }
+            }
+        });
+        let (id, pinned) = session.await.expect("the controller places a chat");
+
+        // The id brought back: four chats the controller places follow its
+        // pin, and none is issued an id.
+        let followed = tokio::time::timeout(WITHIN, async {
+            let (mut placed, mut turn) = (0, 0);
+            while placed < 4 {
+                turn += 1;
+                let brought = Some(id.clone());
+                let (controllers, decode, issued) = chat(format!("back-{turn}"), brought).await;
+                assert_eq!(issued, None, "a chat that brings its id is issued none");
+                if controllers {
+                    assert_eq!(decode, pinned, "the session's decode");
+                    placed += 1;
+                }
+            }
+        });
+        followed
+            .await
+            .expect("the controller places the session's chats");
+
+        // A chat of another session takes the controller's turns: one of
+        // them is sent to the other decode.
+        let moved = tokio::time::timeout(WITHIN, async {
+            let mut turn = 0;
+            loop {
+                turn += 1;
+                let (controllers, decode, _) = chat(format!("other-{turn}"), None).await;
+                if controllers && decode != pinned {
+                    break;
+                }
+            }
+        });
+        moved
+            .await
+            .expect("the controller's turns reach the other decode");
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+/// A spec whose rule issues session ids under `x-request-id`, held by a
+/// controller and pushed to its gateway. The gateway refuses the push at
+/// the word's path, as its start refuses such a spec: its request-id layer
+/// states its own id of the request under that header on every response,
+/// over the issued one. The refusal is a thing this build does not do, the
+/// kind a host that issues no id refuses the word by. The controller's
+/// spec read call lists the gateway's answer in those words, and the
+/// gateway's engine keeps the spec it started with, which issues no id.
+#[tokio::test]
+async fn a_pushed_rule_whose_issued_id_comes_back_under_x_request_id_is_refused() {
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin");
+    let mut document = presets.expect("the pair presets");
+    document.view.headers = vec!["x-request-id".to_owned()];
+    let rule = json!({"sticky_header": "x-request-id", "issue_session_id": true});
+    document.bindings[0].sessions = serde_json::from_value(rule).expect("a rule");
+    let (controller, [address, control], _file) = controller_holding(&document).await;
+    let mut readiness = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (app, _router) = pair_gateway(Some(address)).await;
+        until("the session with the controller", || stands(&app)).await;
+        let (_, accepted, words) = answer_at(control).await;
+        assert!(!accepted, "the gateway takes no such spec");
+        let refusal = "bindings[0].sessions.issue_session_id: issuing a session id under `x-request-id` (this gateway states its own id of each request there, over the issued one: name another header ahead of it) is not in this build";
+        assert_eq!(words, refusal);
+        let engine = app.policy_registry.engine().expect("the engine runs");
+        assert!(!engine.issues_session_ids(), "the spec it started with");
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
 }

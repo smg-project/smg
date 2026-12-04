@@ -1037,5 +1037,8 @@ These calls belong to a host's own code, not to a spec.
 - One own id is one session id.
   A host may lend a request a new value at each call: each answers the same id.
 
+- A host that asks a controller lends the request a value the same way where it asks.
+  Its frame then states the issued id as the request's key.
+
 - A request that was not placed may hold an id with no pin under it.
   [The policy spec](policy-spec.md#a-session-id-the-engine-issues) has the rules.

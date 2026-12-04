@@ -2646,8 +2646,11 @@ impl PolicySpec {
         // is lent, and where what makes the host's requests states the
         // canary profile's places for the requests the canary takes: the
         // placing calls do, and their sum says so. A lender with a maker
-        // of its own states one list of places for both profiles.
-        let places_apart = !catalog.lends_rings() || catalog.states_canary_places();
+        // of its own states one list of places for both profiles. So does
+        // a host whose requests are made of frames, which lends its ring
+        // to the requests whose frames state a place.
+        let places_apart = !catalog.states_places_by_frames()
+            && (!catalog.lends_rings() || catalog.states_canary_places());
         for (at, binding) in self.bindings.iter().enumerate() {
             let Some(canary) = &binding.canary else {
                 continue;

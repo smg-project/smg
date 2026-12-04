@@ -124,6 +124,7 @@ The [stages page](docs/stages.md) has each stage's rules, defaults and limits.
 
 Start the SMG gateway with `--grand-central on` to route by Grand Central, in the gateway's own process.
 Add `--policy-spec FILE` to run a policy spec of your own.
+[Try it in five minutes](docs/try-it.md) starts such a gateway over two mock workers and reads a decision back.
 A gateway whose every router is a third-party provider's starts no engine: see [the options](docs/design.md#93-the-options).
 
 A request can name the profile that decides it in the header `x-smg-policy-profile`, where its binding says `override: allowed`.
@@ -263,7 +264,7 @@ It still calls the policy spec "the policy document".
 
 - An admission's hold in an SMG gateway under a controller.
 
-- Under the `epd` plan, an admission that holds requests and a line that reads the encoders' pool.
+- Under the `epd` plan, an admission that holds requests, and a `sent.` term on a line of the encoders' pool.
 
 - An admission's rate limit in the standalone service, and a limit that counts a response's tokens: [the rate limit](docs/rate-limit.md) is the design.
 

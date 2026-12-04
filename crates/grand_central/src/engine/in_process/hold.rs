@@ -274,8 +274,12 @@ impl Booking<'_> {
 
 /// The admission step of the request `facts` state under `lines`, the
 /// lines of an admission that holds its band, in either mode, ahead of
-/// its decision: `booked_on` are the pools its part books, a single
-/// request's one or a pair's prefills and decodes. `late` is the request
+/// its decision: `road` are the pools of its road, a single
+/// request's one or a pair's prefills and decodes, with the encoders'
+/// beside those for a request with an item
+/// ([`ENCODERS`](crate::engine::framework::admission::ENCODERS)). Its part
+/// books on the first two alone: no request books on a line of the
+/// encoders. `late` is the request
 /// as the engine's own call made it, which names the ticket its host
 /// hands back with it ([`Made::ticket`]). `asker` is what a controller
 /// says beside the request: the ticket it hands back, the word a new
@@ -301,8 +305,11 @@ impl Booking<'_> {
 /// Under `log-only` the same judgment counts and holds nothing. A request
 /// that does not pass is counted `would-hold` and decided at once, with
 /// no part booked: no ticket is issued, and none is taken back. At a pool
-/// that holds no worker it passes with nothing booked, as the file of
-/// tickets answers it under `enforce` ([`Lines::unstaffed`]). An
+/// of its road that holds no worker it passes with nothing booked, as the
+/// file of tickets answers it under `enforce`
+/// ([`Lines::unstaffed_on`]): its decision sheds it there. A pool off its
+/// road sheds it nowhere, so a request with no item does not pass by the
+/// encoders' pool. An
 /// admission that keeps no booking judges the part by the booking's own
 /// rule and books nothing ([`Lines::fits`]).
 ///
@@ -324,7 +331,7 @@ pub(super) fn step<'m>(
     own: Loaded<'_, '_>,
     lines: &'m Arc<Lines>,
     facts: &RequestFacts<'_>,
-    booked_on: u8,
+    road: u8,
     late: Option<&Made<'_, '_>>,
     asker: Option<&Asker>,
     now: Instant,
@@ -349,6 +356,9 @@ pub(super) fn step<'m>(
     }
     .filter(|_| enforce);
     let part = Part::of(facts);
+    // The pools its part books, of those of its road: no request books on
+    // a line of the encoders.
+    let booked_on = road & (FIRST | DECODES);
     // No line is crossed and no ticket waits: the request books its part
     // where it fits, and takes no lock. An admission that keeps no booking
     // is judged by the booking's own rule, and writes no sum.
@@ -362,8 +372,8 @@ pub(super) fn step<'m>(
         // No ticket under `log-only`: the count says what the file of
         // tickets would answer, and the request is decided at once. That
         // file passes a request at a pool that holds no worker, with
-        // nothing booked.
-        if lines.unstaffed() {
+        // nothing booked. The pool is one of the request's own road.
+        if lines.unstaffed_on(road) {
             return passed(lines, facts, true, None);
         }
         lines.count(facts.priority, Judged::WouldHold);

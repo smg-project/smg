@@ -484,6 +484,22 @@ A limit is a budget for a minute:
 
 - Each line reads a side of that binding's plan, and a pair's line names its side.
 
+- A line of the `encode` side reads what the encoders of an `epd` binding report, and names no `sent.` term.
+
+- Such a line only gates: no request adds a part to it.
+
+- Every request of the bands the admission holds reads it, with an item or with none.
+
+- It counts the encoders that a request's host lends with its pair's lists.
+  Until a request lends them it counts no worker, and stands crossed.
+
+- An SMG gateway and the standalone service lend the encoders only with a request that states an item.
+  Behind each new list of the encoders the line stands crossed again, until the next such request.
+
+- A model with no encoder keeps such a line crossed.
+  Its requests with no item then count `would-hold`.
+  One with an item passes, and its decision finds it no encoder.
+
 - Where the bindings that name it list `match.labels`, a line counts the workers of its side that carry the labels.
   No report or send of another worker moves it.
 
@@ -519,8 +535,8 @@ An admission that is on is refused as not in this build in these cases:
 - A binding of the `epd` plan that names it, where it has a line under `mode: enforce`.
   No admission holds an encode request yet.
 
-- A line that reads the `encode` pool.
-  Under `epd` a line reads the `prefill` pool or the `decode` pool.
+- A line of the `encode` pool whose `used` names a `sent.` term.
+  No count takes an encoder's send.
 
 - Two bindings that name it whose profiles of one side state another `sent_ttl_ms` or `sent_report_delay_ms`, where it has a line.
 
@@ -1424,6 +1440,10 @@ A rule's `issue_session_id` says whether a request that brings no key is issued 
 - A request that brings a client's value alone is issued an id.
   The binding's `client` entries are not read for it: the id is its key.
 
+- In an SMG gateway each request whose route hands its headers on bears an own id.
+  So under the word a binding's `client` entries key a realtime session's set-up alone, which is issued none.
+  A spec that wants a client's value to key its requests leaves the word out.
+
 - The id is a routing key and no credential.
   A client that sends another session's id is placed with that session, as with any key.
 
@@ -1435,8 +1455,24 @@ A rule's `issue_session_id` says whether a request that brings no key is issued 
   The validator refuses the word there, at `bindings[N].sessions.issue_session_id`.
 
 The word runs in a host that issues ids.
-No shipped host does yet.
-An SMG gateway and the standalone controller refuse a spec that writes it, in these words:
+An SMG gateway does, in its own process and where it asks its controller: it writes the id on its response, under the header named above.
+A gateway with no controller issues ids under the spec it starts with.
+No path of the gateway puts a later spec in force there today.
+
+A realtime session's set-up is issued none: no response of the gateway bears its answer.
+A background Responses request that does not stream, on the gRPC route, is issued an id its client never sees.
+Its queued answer goes back before the request is placed, and its pin leaves at the rule's `ttl_s`.
+
+A gateway refuses the word as not in this build where the id would come back under `x-request-id`, at `bindings[N].sessions.issue_session_id`.
+It states its own id of the request under that header on every response, so the issued id would not reach the client.
+It refuses the spec at its start and where its controller pushes it.
+A spec that holds another fault too is refused for this rule first, behind an `enforce` admission that the gateway cannot hold.
+A rule that names another header ahead of that one is taken.
+
+The standalone controller takes the word by its clients' word: a frame states the issued id as its request's key, and the controller pins it.
+[The service page](service.md) says what a client owes for it.
+
+A host that issues none refuses a spec that writes the word, in these words:
 
 <!-- refused -->
 ```yaml
@@ -2074,7 +2110,8 @@ It decides over what the binding's own profile is handed:
   That is another ring form than the binding's profile, another `prefix_tokens`, or a ring behind a profile that reads none.
 
 - A request such a canary takes is placed by the canary profile's place, and every other request by the binding's profile.
-  An SMG gateway and the standalone service take such a canary.
+  An SMG gateway that decides alone takes such a canary.
+  The standalone service refuses it: a frame states one list of ring places, by the binding's profile.
 
 - A spec that names such a canary pays one cost: each request's prompt blocks are hashed when the request is made, also where the gateway's ring places it.
 
@@ -2227,6 +2264,7 @@ The validator refuses each of these by its own path:
 | `canary.profiles.<side>` | A profile with a hash ring place of its own, on a side of `pd-pair` or `epd`. |
 | `canary.profile` | A profile with a hash ring place of its own, in a spec that matches on a fact of the request. |
 | `canary.profile` | A profile with a hash ring place of its own, under a host that lends its ring and makes its own requests. An SMG gateway is no such host. |
+| `canary.profile` | A profile with a hash ring place of its own, under the standalone service: a frame states one list of ring places. A second list would lift this. |
 
 **Limits.**
 

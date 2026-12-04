@@ -6,11 +6,15 @@
 //! own, and the bands over `default` another. Under the other, the one
 //! reader of a tenant is the canary of the spec's one `epd` binding.
 //!
+//! One case more reads the profile an encode request names by its header,
+//! under a pair's binding that encoders register beside.
+//!
 //! The last cases hold the shapes an `epd` binding takes beside a match: a
 //! decode profile for each binding with a profile a request names, and an
 //! encode profile for each binding. Each spec is checked as the first two
 //! are, and one request is placed under it.
 
+use axum::http::StatusCode;
 use smg_grand_central::{document::PolicySpec, engine::Scorer, stages::StageRegistry};
 
 use super::{
@@ -289,6 +293,47 @@ async fn an_encode_request_is_placed_by_its_bindings_canary_by_tenants() {
             assert_eq!(said_since(&said), [next_profile], "{row}, as {next}");
         }
     }
+}
+
+/// What `stage` answers a request with an image that names the profile
+/// `name` by its header, and one that names none: the refusal's status and
+/// its code. No such refusal bears a retry hint.
+async fn refused_naming(
+    stage: &WorkerSelectionStage,
+    registry: &Arc<WorkerRegistry>,
+    name: Option<&'static str>,
+) -> (StatusCode, String) {
+    let mut ctx = encode_ctx(registry, None, None, true);
+    ctx.input.headers = name.map(|name| {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-smg-policy-profile", HeaderValue::from_static(name));
+        headers
+    });
+    let answer = stage.execute(&mut ctx).await.expect_err("a refusal");
+    assert!(!answer.headers().contains_key(RETRY_AFTER), "{name:?}");
+    let code = error::extract_error_code_from_response(&answer);
+    (answer.status(), code.to_owned())
+}
+
+/// An encode request that names a profile its binding cannot take is
+/// answered the 400 of a declined name, with no retry hint. A spec written
+/// by hand may bind a model a pair's plan that says `override: allowed`
+/// while encoders register for it. The engine reads the name ahead of the
+/// plan: a request that names a profile of the binding, or none, is refused
+/// for the plan it lacks.
+#[tokio::test]
+async fn an_encode_request_that_names_no_profile_of_its_binding_is_answered_400() {
+    let binding = r#"{"match":{"model":"*"},"plan":"pd-pair",
+        "profiles":{"prefill":"own","decode":"own"},"override":"allowed"}"#;
+    let (stage, registry, _) = stage_under(&[], &["own", "other"], binding);
+    let lacks = "no_policy_plan_for_model".to_owned();
+    let unbound = (StatusCode::NOT_IMPLEMENTED, lacks);
+    assert_eq!(refused_naming(&stage, &registry, None).await, unbound);
+    let named = refused_naming(&stage, &registry, Some("other")).await;
+    assert_eq!(named, unbound, "a profile the binding can take");
+    let declined = refused_naming(&stage, &registry, Some("nobody")).await;
+    let unknown = "unknown_policy_profile".to_owned();
+    assert_eq!(declined, (StatusCode::BAD_REQUEST, unknown));
 }
 
 /// [`stage_under`] a spec whose two `epd` bindings name a decode profile

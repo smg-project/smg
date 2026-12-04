@@ -18,7 +18,7 @@ use crate::{
         decision_engine::{DecisionRefused, DecodeRefused, TokenKey},
         in_process::lists::WALKED,
         view::WireModes,
-        EncoderFacts,
+        EncoderFacts, IssuedSession,
     },
     service::{
         client::{
@@ -2068,6 +2068,85 @@ async fn the_frame_states_the_key_of_the_binding_that_takes_its_request() {
     // The other binding's header is no key of a request.
     assert_eq!(key_of(300, &[("x-chat", "c-1")]), None);
     assert_eq!(key_of(4, &[("x-talk", "t-1")]), None);
+}
+
+/// A host that issues session ids issues one where it asks its controller
+/// too: the asking call makes the request as the engine's own placing call
+/// does. The frame states the issued id as its request's key, which a
+/// controller pins by its clients' word
+/// ([`StageRegistry::issuing_session_ids`]). The second half lends the
+/// request a value of its own and is answered the same id: the
+/// controller's placement names it as the request's routing value. The
+/// request that brings the id back under the rule's header states the
+/// same key, and one that is lent no value is asked no id and states
+/// none.
+#[tokio::test(start_paused = true)]
+async fn an_asked_request_is_issued_one_session_id_at_both_halves() {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"headers":["x-talk"]},
+        "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"model":"*"},"profile":"turns",
+           "sessions":{"sticky_header":"x-talk","issue_session_id":true}}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    let catalog = StageRegistry::builtin().issuing_session_ids();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+    // A window of three: the first ask is answered, and each of the two
+    // behind it is given no answer and holds its credit while it waits.
+    let mut peer = Peer::new(3);
+    peer.read_hello().await;
+    let host = Host::of(
+        InProcess::new(spec.expect("the document validates")),
+        3,
+        &peer,
+    );
+
+    // The first half: the frame's key is the id its value was issued.
+    let own = [("x-request-id", "request-7")];
+    let first = IssuedSession::over(&own, "x-request-id");
+    let stated = PlaceRequest {
+        headers: &own,
+        issued_session: Some(&first),
+        ..host.request()
+    };
+    let told = pick_of(&[host.rows[1]]);
+    let (facts, asked) = host.asked(&mut peer, &stated, told).await;
+    let key = facts.session_key.and_then(|key| key.form);
+    assert!(key.is_some(), "the issued id is the frame's key");
+    let id = first.id().expect("an issued id").to_owned();
+
+    // The second half: a new value over the same own id, the same id.
+    let second = IssuedSession::over(&own, "x-request-id");
+    let stated = PlaceRequest {
+        headers: &own,
+        issued_session: Some(&second),
+        ..host.request()
+    };
+    let placement = asked.place(&stated).expect("a placement");
+    assert_eq!(
+        (placement.profile, placement.routing_key),
+        ("controller", Some(id.as_str()))
+    );
+    assert_eq!(second.id(), Some(id.as_str()));
+
+    // The key the frame of a request with `headers` states, under an id of
+    // its own.
+    let mut asks = 1_u8;
+    let mut key_of = |headers: &dyn HeaderRead| {
+        asks += 1;
+        let own_id = char::from(asks).to_string();
+        let request = PlaceRequest {
+            headers,
+            request_id: Some(own_id.as_str()),
+            ..host.request()
+        };
+        let facts = host.frame(&mut peer, &request).facts;
+        let key = facts.expect("the request's facts").session_key;
+        key.and_then(|key| key.form)
+    };
+    let back = [("x-talk", id.as_str())];
+    assert_eq!(key_of(&back), key, "the id brought back");
+    assert_eq!(key_of(&own), None, "a request lent no value is asked no id");
 }
 
 /// A pair's host: [`Host`] with its rows in two lists, the first half of
