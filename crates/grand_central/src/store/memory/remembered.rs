@@ -169,14 +169,21 @@ impl Remembered {
     /// bound of the places lets it go for no later end, and the dispatch
     /// its restore hands in the same step finds it ([`Self::take`]). Its
     /// age counts from `held` all the same. One the file remembers under
-    /// the key leaves its place behind, empty. A page lists single leases
-    /// alone, so a held lease says no canary.
+    /// the key leaves its place behind, empty, and its pair's word of the
+    /// canary stays with the lease (`canary`): a page states none.
     #[cfg(feature = "controller")]
-    pub(super) fn hold(&mut self, key: Key, sides: Sides, keyed: bool, held: Instant) {
+    pub(super) fn hold(
+        &mut self,
+        key: Key,
+        sides: Sides,
+        keyed: bool,
+        canary: bool,
+        held: Instant,
+    ) {
         let kept = Kept {
             sides,
             keyed,
-            canary: false,
+            canary,
             ended: held,
         };
         let tables = self.0.get_or_insert_with(Box::default);
@@ -213,6 +220,10 @@ impl Remembered {
     /// lease that left the file, at its own age: the side its deadline
     /// ended reads issued, and `side` as it ended. A file that remembers
     /// no lease under the key writes nothing: the lease passed a bound.
+    ///
+    /// A served controller's restore writes one more end so: a prefill
+    /// that still waits in a pair the file remembers, where its gateway's
+    /// pages list the decode alone (`MemoryStore::remember`).
     pub(super) fn settle(&mut self, key: &Key, side: Side, ended: LeaseState) {
         let Some(tables) = &mut self.0 else {
             return;

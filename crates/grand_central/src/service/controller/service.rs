@@ -797,7 +797,7 @@ impl LeaseHand {
     }
 
     /// One step of the restore of those pages' leases at `now`
-    /// ([`hello_pages::restore`]): how many of the step's leases stand.
+    /// ([`hello_pages::restore`]): how many of the step's sides stand.
     pub(crate) fn restored(&self, step: &[Asserted], now: Instant) -> u32 {
         let listed = |id, rank| self.objects.lists_rank(id, rank);
         hello_pages::restore(&self.store, &self.hand, listed, step, now)

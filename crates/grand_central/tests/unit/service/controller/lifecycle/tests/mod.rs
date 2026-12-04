@@ -8,6 +8,8 @@ mod lease_on_file;
 mod pair_on_file;
 // What a restore of a gateway's pages files and tells.
 mod restored;
+// The same of a pair's lease, a side at a time.
+mod restored_pairs;
 
 use std::{
     cell::RefCell,
@@ -445,7 +447,14 @@ fn issued_pair(
     let mut record = lease(A, id, now);
     (record.lease.side, record.lease.generation) = (Side::Prefill, generation);
     record.target = prefill;
-    let side = DecodeSide {
+    MemoryStore::issue_pair(store, record, decode_on(decode, stands)).expect("the key is free");
+}
+
+/// A decode side on `decode` that stands as `stands`, under a pick of
+/// that one target: what [`issued_pair`] files, and what a decode call
+/// issues.
+fn decode_on(decode: WorkerId, stands: LeaseState) -> DecodeSide {
+    DecodeSide {
         target: decode,
         picked: PickRecord::default(),
         session: Session::NONE,
@@ -454,8 +463,7 @@ fn issued_pair(
         tokens: 0,
         target_index: 0,
         untold: false,
-    };
-    MemoryStore::issue_pair(store, record, side).expect("the key is free");
+    }
 }
 
 /// A pair's words reach the stages of the generation that issued its

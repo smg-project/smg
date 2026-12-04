@@ -38,11 +38,11 @@ use crate::{
 };
 
 /// The worker every lease here stands on, at its rank 0.
-const SERVED: WorkerId = WorkerId(7);
+pub(super) const SERVED: WorkerId = WorkerId(7);
 
 /// A single's lease under `id` that its gateway dispatched, keyed and
 /// sized: what a page says of a request in flight.
-fn sent(id: u64) -> proto::LeaseAssertion {
+pub(super) fn sent(id: u64) -> proto::LeaseAssertion {
     let mut said = single(id);
     said.dispatched = true;
     let lease = said.lease.as_mut().expect("a lease");
@@ -51,7 +51,7 @@ fn sent(id: u64) -> proto::LeaseAssertion {
 }
 
 /// The pages of a gateway that lists `leases`, read whole.
-fn listed(leases: Vec<proto::LeaseAssertion>) -> Pages {
+pub(super) fn listed(leases: Vec<proto::LeaseAssertion>) -> Pages {
     let count = u32::try_from(leases.len()).expect("a count");
     let mut pages = counted(count.max(1), 0);
     pages.page(&page(leases, true)).expect("the page reads");
@@ -60,7 +60,7 @@ fn listed(leases: Vec<proto::LeaseAssertion>) -> Pages {
 
 /// Restores `pages` whole for [`GATEWAY`] at `now`, as its session does:
 /// the inverse rule, then each step. How many leases stand.
-fn restored(store: &MemoryStore, pages: &Pages, now: Instant) -> u32 {
+pub(super) fn restored(store: &MemoryStore, pages: &Pages, now: Instant) -> u32 {
     let hand = open(store, GATEWAY);
     release_unlisted(store, &hand, pages);
     let steps = pages.steps();
@@ -104,7 +104,7 @@ fn one_target() -> Decision {
     })
 }
 
-fn sides(store: &MemoryStore, id: u64) -> Option<Sides> {
+pub(super) fn sides(store: &MemoryStore, id: u64) -> Option<Sides> {
     MemoryStore::sides(store, GATEWAY, LeaseId(id))
 }
 
@@ -260,10 +260,14 @@ fn a_waiting_lease_on_file_past_its_deadline_waits_on_for_the_dispatch_its_page_
     let page = |id: u64| {
         let mut record = lease(GATEWAY, id, bed.now);
         record.lease.generation = GENERATION;
-        record
+        Sides {
+            record,
+            decode: None,
+        }
     };
     for id in [1, 2] {
-        assert_eq!(bed.store.remember(page(id), true, due), Listed::Sent(0));
+        let owed = bed.store.remember(page(id), [true, false], due);
+        assert_eq!(owed, Listed::Sent([Some(0), None]));
     }
     assert_eq!(bed.told(), []);
     // A decider's issue ends the due leases of its file: neither is one.
@@ -276,7 +280,8 @@ fn a_waiting_lease_on_file_past_its_deadline_waits_on_for_the_dispatch_its_page_
     // As many waiting leases as a file remembers are laid behind them.
     let lays = 10..10 + u64::try_from(REMEMBERED).expect("a count");
     for id in lays {
-        assert_eq!(bed.store.remember(page(id), false, due), Listed::Laid);
+        let laid = bed.store.remember(page(id), [false; 2], due);
+        assert_eq!(laid, Listed::Laid);
     }
     let hand = open(&bed.store, GATEWAY);
     dispatched(&bed.store, &hand, &a_dispatched(1), due).expect("the frame reads");
