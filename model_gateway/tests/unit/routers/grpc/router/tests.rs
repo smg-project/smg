@@ -2522,3 +2522,42 @@ async fn a_router_built_inside_a_storage_context_scope_stores_no_request_context
         context.request_context
     );
 }
+
+/// The gRPC routers of one context fetch media under the one resolved
+/// setting, so they hold one media connector between them, not one each.
+#[tokio::test]
+async fn the_grpc_routers_of_one_context_hold_one_media_connector() {
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let connector = |mode| {
+        let router = GrpcRouter::new(&ctx, mode).expect("router");
+        let multimodal = router
+            .shared_components
+            .multimodal
+            .as_ref()
+            .expect("multimodal components");
+        Arc::clone(&multimodal.media_connector)
+    };
+    let regular = connector(Mode::Regular);
+    for mode in [Mode::PrefillDecode, Mode::EncodePrefillDecode] {
+        assert!(Arc::ptr_eq(&regular, &connector(mode)), "{mode:?}");
+    }
+}
+
+/// Where the multimodal components of a router fail, the context holds no
+/// media connector: each router builds its own and fails as the first did.
+#[tokio::test]
+async fn a_failed_components_build_leaves_no_media_connector_behind() {
+    let mut config = grpc_config(regular_routing_mode()).build_unchecked();
+    config.multimodal_max_inflight_bytes = Some(0);
+    let ctx = grpc_ctx_from(&config, mcp_orchestrator().await);
+    let error = |mode| match GrpcRouter::new(&ctx, mode) {
+        Ok(_) => panic!("the {mode:?} router came up"),
+        Err(error) => error,
+    };
+    let first = error(Mode::Regular);
+    assert!(first.starts_with("multimodal components: "), "{first}");
+    for mode in [Mode::PrefillDecode, Mode::EncodePrefillDecode] {
+        assert_eq!(error(mode), first, "{mode:?}");
+    }
+    assert!(ctx.media_connector.get().is_none());
+}
