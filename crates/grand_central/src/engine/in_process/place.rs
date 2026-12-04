@@ -138,8 +138,8 @@ use crate::{
     },
     engine::{
         decision::{
-            Decision, PairSide, Pick, ShedReason, Target, ADMISSION_LIMIT, ADMITS, BUDGET,
-            ENCODE_ITEMS, MAX_TARGETS,
+            Decision, PairSide, Pick, ShedReason, Target, ADMISSION, ADMISSION_CLOSED,
+            ADMISSION_LIMIT, ADMITS, BUDGET, ENCODE_ITEMS, MAX_TARGETS,
         },
         decision_engine::{
             AlonePick, DecideOutcome, DecisionRefused, Plain, Request, RequestMaker, TextKey,
@@ -468,9 +468,11 @@ pub struct PlaceRequest<'a> {
     /// The size in tokens of the request's body, every prompt of it, as
     /// its host states it apart from the prompt
     /// ([`Stated::sized`](crate::tracking::Stated::sized)). Zero states
-    /// none. No build reads it yet: the stages, a binding's match and a
-    /// send's count read the size of the prompt itself
-    /// ([`RequestFacts::prompt_size`]), which this word does not change.
+    /// none. An admission's limit of tokens charges it, and charges a
+    /// request that states none no token. Nothing else reads it: the
+    /// stages, a binding's match and a send's count read the size of the
+    /// prompt itself ([`RequestFacts::prompt_size`]), which this word does
+    /// not change.
     pub body_tokens: u32,
     /// The media the request carries, by count.
     pub media: MediaCounts,
@@ -726,7 +728,9 @@ pub struct PlaceRequest<'a> {
     /// The ticket the request waited on, where an admission held it
     /// ([`Unplaced::Held`]) and its turn came ([`InProcess::turn`]): the
     /// request is placed again by the same call, with its ticket. `None`
-    /// for a request no admission held.
+    /// for a request no admission held. A host states the wait left to
+    /// the ticket, not the wait it was issued
+    /// ([`RequestHold::stated`](super::request_hold::RequestHold::stated)).
     pub ticket: Option<Ticket>,
 }
 
@@ -1387,7 +1391,11 @@ impl<'r, 'a> Made<'r, 'a> {
     /// ([`RequestFacts::session_key_from_rid`]). A lender
     /// that places no head lends no ring, a request that has no head is
     /// lent none, and a request under any other profile lends none: its
-    /// stage places by its own. The lender is asked at the first making
+    /// stage places by its own. For a model whose first binding asks a
+    /// fact of the request the word is the model's one profile that reads
+    /// a ring ([`Engine::ring_profiles`](crate::engine::Engine::ring_profiles)):
+    /// a request another profile decides is stated the same places, and
+    /// reads none of them. The lender is asked at the first making
     /// of one ask of the call, and a later making of that ask borrows
     /// what it answered. A call that asks again makes its request anew,
     /// and asks the lender again.
@@ -2301,9 +2309,10 @@ pub enum Unplaced {
         /// A caller answers by two of these names, each a constant of
         /// the crate: [`BINDING`](crate::engine::decision::BINDING), and
         /// [`TARGET_WORKER`](crate::engine::decision::TARGET_WORKER),
-        /// under which a shed is a decline whatever its reason. The name
-        /// of a limit's refusal is read as a type instead
-        /// ([`Unplaced::refusal`]). A caller's refusal line can name it.
+        /// under which a shed is a decline whatever its reason. Three
+        /// names are read as a type instead ([`Unplaced::refusal`]): a
+        /// limit's refusal, a full hold's and a closed step's. A caller's
+        /// refusal line can name it.
         emptied_by: &'static str,
         /// The seconds after which a retry may find room: a caller's
         /// retry hint.
@@ -2417,23 +2426,45 @@ pub enum Refusal {
         /// as a hint of zero under this name.
         retry_after: Option<NonZeroU16>,
     },
+    /// An admission of the spec in force holds its `queue_size` tickets,
+    /// and the request would have taken one: the engine shed it under
+    /// [`ADMISSION`]. A caller answers that the hold is full.
+    Full {
+        /// The seconds after which a retry may find a ticket: a caller's
+        /// retry hint, and `None` where the engine stated none.
+        retry_after: Option<NonZeroU16>,
+    },
+    /// The admission step is closed, at its host's shutdown
+    /// ([`InProcess::close_admission`]): the engine shed the request under
+    /// [`ADMISSION_CLOSED`]. A caller answers that it is shutting down.
+    Closed {
+        /// The seconds after which a retry may find the step open again:
+        /// a caller's retry hint, and `None` where the engine stated none.
+        retry_after: Option<NonZeroU16>,
+    },
 }
 
 impl Unplaced {
     /// The engine's typed word of this refusal, where the name the request
-    /// was shed under has one. The name alone decides: a shed for the same
-    /// reason under another name answers `None`, as every other answer
-    /// does, and its caller answers by the reason.
+    /// was shed under has one: a limit's, a full hold's or a closed step's.
+    /// The name alone decides: a shed for the same reason under another
+    /// name answers `None`, as every other answer does, and its caller
+    /// answers by the reason.
     #[must_use]
     pub fn refusal(&self) -> Option<Refusal> {
-        match *self {
-            Self::Shed {
-                emptied_by: ADMISSION_LIMIT,
-                retry_after_secs,
-                ..
-            } => Some(Refusal::Limit {
-                retry_after: NonZeroU16::new(retry_after_secs),
-            }),
+        let Self::Shed {
+            emptied_by,
+            retry_after_secs,
+            ..
+        } = *self
+        else {
+            return None;
+        };
+        let retry_after = NonZeroU16::new(retry_after_secs);
+        match emptied_by {
+            ADMISSION_LIMIT => Some(Refusal::Limit { retry_after }),
+            ADMISSION => Some(Refusal::Full { retry_after }),
+            ADMISSION_CLOSED => Some(Refusal::Closed { retry_after }),
             _ => None,
         }
     }
@@ -3221,6 +3252,15 @@ pub(super) struct Call {
 pub(super) fn first_ask(late: Option<&Made<'_, '_>>) -> bool {
     let again = |call: &Call| call.spent & ASKED_AGAIN != 0;
     !late.is_some_and(|made| made.of_call.is_some_and(again))
+}
+
+/// The size of its body that the request of `late` states
+/// ([`PlaceRequest::body_tokens`]): what a limit of tokens charges it
+/// ([`admitted::charge`](super::admitted::charge)), and no other reader's.
+/// Zero where the request states none, and where a host asks a decision
+/// by itself: its maker states no such word.
+pub(super) fn body_tokens(late: Option<&Made<'_, '_>>) -> u32 {
+    late.map_or(0, |made| made.request.body_tokens)
 }
 
 impl Call {
@@ -4146,11 +4186,15 @@ impl InProcess {
 
     /// Ends every ticket and holds no new one: the first step of a host's
     /// shutdown. Behind it [`Self::place`] sheds a request that would take
-    /// a ticket, under [`ADMISSION_CLOSED`](crate::engine::decision::ADMISSION_CLOSED).
+    /// a ticket, under [`ADMISSION_CLOSED`].
     /// A ticket whose turn came stands: its host places its request, or
     /// gives it up. A second close ends nothing, and any thread may call
     /// it. The tickets are this engine's own: one a controller issued is
-    /// its controller's to end.
+    /// its controller's to end. The close that closes the step writes one
+    /// line of information to the log, with the tickets it ended: the
+    /// requests their host refuses. It is written under a document that
+    /// turns an admission on, and wherever the close ended a ticket: a
+    /// host under a document with no admission closes in silence.
     pub fn close_admission(&self) {
         self.close_tickets();
     }

@@ -56,10 +56,11 @@ use crate::{
 /// | `http_version` | the version its host dials it by: HTTP/2 where the row states it and the host's own clients are built for HTTP/2 upstreams | what the worker answered where its host dials another way, and HTTP/1.1 apart from none found |
 ///
 /// Ten are not carried to the object: the incarnation, and the facts a
-/// decision or a collector reads of the row alone. Four of them have a
+/// decision or a collector reads of the row alone. Five of them have a
 /// place of the object's own that no row fills: its priority is unsigned,
 /// it derives its pairing facts at its build, it reads its admission
-/// window off a label, and its cards state context windows of their own.
+/// window off a label, its cards state context windows of their own, and
+/// a label says whether it takes images.
 /// The row's id and revision, who made it and when stand here too.
 ///
 /// It stays inside the crate: its readers are the crate's own, and a fact

@@ -20,6 +20,7 @@ use std::{borrow::Cow, fmt::Write as _};
 
 use super::{
     admission::{AdmissionCount, AdmissionResult},
+    limits::RESULTS,
     Engine,
 };
 
@@ -61,6 +62,19 @@ const LINE_WORKERS: Family = Family {
     kind: "gauge",
     help: "The workers a line counts. Zero says its reports are stale.",
 };
+/// Requests at their first decision by a limit's answer, by `admission`,
+/// `limit` and `result`.
+const LIMIT_REQUESTS: Family = Family {
+    name: "smg_policy_admission_limit_requests_total",
+    kind: "counter",
+    help: "Requests at their first decision, by a limit's answer.",
+};
+/// The counters a limit holds now, by `admission` and `limit`.
+const LIMIT_COUNTERS: Family = Family {
+    name: "smg_policy_admission_limit_counters",
+    kind: "gauge",
+    help: "The counters a limit holds now.",
+};
 
 /// The ends of a ticket, as [`TICKETS`] labels them.
 const ENDS: [&str; 5] = ["turn", "waited", "closed", "client", "abandoned"];
@@ -97,6 +111,9 @@ impl Engine {
         for ((admission, model), line, ratio, workers) in &lines {
             text.line((admission, model, *line), *ratio, *workers);
         }
+        admitted.limit_counts(|admission, limit, counts, counters| {
+            text.limit((admission, limit), counts, counters);
+        });
         text.write(out);
     }
 }
@@ -111,8 +128,8 @@ fn ratio(used: f64, limit: f64) -> f64 {
     }
 }
 
-/// The rows of the admission's six families as they are told, a family a
-/// text.
+/// The rows of the admission's eight families as they are told, a family
+/// a text.
 #[derive(Default)]
 struct Text {
     requests: String,
@@ -121,6 +138,8 @@ struct Text {
     wait: String,
     line_use: String,
     line_workers: String,
+    limit_requests: String,
+    limit_counters: String,
     /// The admissions whose own rows are written: a document's sixteen at
     /// most.
     told: Vec<String>,
@@ -188,6 +207,29 @@ impl Text {
         let _ = writeln!(self.line_workers, "{line_workers}{labels} {workers}");
     }
 
+    /// One limit as it stands, by its admission and its place in that
+    /// one's list: a row of the requests for each result a limit counts,
+    /// a count of zero too, and the counters it holds.
+    fn limit(
+        &mut self,
+        (admission, limit): (&str, usize),
+        counts: [u64; RESULTS.len()],
+        counters: usize,
+    ) {
+        let admission = escaped(admission);
+        let (requests, held) = (LIMIT_REQUESTS.name, LIMIT_COUNTERS.name);
+        for (result, count) in RESULTS.into_iter().zip(counts) {
+            let _ = writeln!(
+                self.limit_requests,
+                "{requests}{{admission=\"{admission}\",limit=\"{limit}\",result=\"{result}\"}} {count}"
+            );
+        }
+        let _ = writeln!(
+            self.limit_counters,
+            "{held}{{admission=\"{admission}\",limit=\"{limit}\"}} {counters}"
+        );
+    }
+
     /// The page: each family that has a row, under its two head lines.
     fn write(self, out: &mut String) {
         for (family, rows) in [
@@ -197,6 +239,8 @@ impl Text {
             (WAIT, self.wait),
             (LINE_USE, self.line_use),
             (LINE_WORKERS, self.line_workers),
+            (LIMIT_REQUESTS, self.limit_requests),
+            (LIMIT_COUNTERS, self.limit_counters),
         ] {
             if rows.is_empty() {
                 continue;

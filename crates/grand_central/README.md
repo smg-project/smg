@@ -126,6 +126,9 @@ Start the SMG gateway with `--grand-central on` to route by Grand Central, in th
 Add `--policy-spec FILE` to run a policy spec of your own.
 A gateway whose every router is a third-party provider's starts no engine: see [the options](docs/design.md#93-the-options).
 
+A request can name the profile that decides it in the header `x-smg-policy-profile`, where its binding says `override: allowed`.
+[The policy spec](docs/policy-spec.md#a-request-that-names-its-profile) has the rules.
+
 ### In a host process
 
 A host program links the library and decides in its own process.
@@ -237,33 +240,29 @@ It still calls the policy spec "the policy document".
 
 - An SMG gateway that presents a certificate of its own to a standalone service.
 
-- A match on a prompt size, a header, a tenant or a priority beside a `consistent-hash` scorer or a target source in a routing key.
+- A match on a prompt size, a header, a tenant or a priority beside a target source in a routing key, a second `consistent-hash` profile, or one without `prefix_tokens`.
 
 - Such a match beside a shadow profile with `prefix-affinity` or `warmup-slice`.
 
-- A pair plan beside such a match in the standalone service, and `override: allowed` on such a binding.
+- A pair plan beside such a match in the standalone service, and `override: allowed` on such an `epd` binding or beside a pair's canary.
 
-- A decode profile or an encode profile chosen by the request.
+- An encode profile, an `overload` block or labels chosen by the request, and a decode profile chosen by it under `epd` or beside a canary.
 
 - A canary's decode profile chosen by the request.
 
 - In the standalone service, two profiles with `prefix-affinity` or `warmup-slice` for one model beside such a match, where both read rows of their own.
 
-- A routing key or a shadow on a `pd-pair` or an `epd` binding beside such a match.
+- A routing key, a shadow or the `consistent-hash` profile on a `pd-pair` or an `epd` binding beside such a match.
 
 - An admission that is on in the standalone service: [the admission step](docs/admission.md) is the design.
 
-- An admission's `mode: enforce` in an SMG gateway.
+- An admission's hold in an SMG gateway under a controller.
 
-- An admission's `share` under 1 beside `log-only`, a line that reads a signal, the `epd` plan and a binding's labels.
+- The `epd` plan under an admission.
 
-- An admission beside a `rule_placed: untold` sessions rule.
+- A `share` under 1 with `log-only` and a `rule_placed: untold` sessions rule, each beside an admission's line.
 
-- An admission's rate limits: [the rate limit](docs/rate-limit.md) is the design.
-
-- `override: allowed` in an SMG gateway and in the standalone service.
-
-- A `canary` profile for the encode side of `epd`.
+- A refusal by an admission's rate limit: [the rate limit](docs/rate-limit.md) is the design.
 
 - A `canary` under `epd` in a spec that matches on a prompt size, a header, a tenant or a priority.
 

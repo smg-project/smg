@@ -888,6 +888,10 @@ pub(super) fn runs(run: &Run) -> bool {
             binding.overload = Some(overload);
         }
     }
+    assert!(
+        !super::admitted::states_tenants(run),
+        "--limit tenant takes a single request's cell: a pair's request states no tenant here"
+    );
     super::admitted::named(run, &mut document);
     let spec = super::admitted::applied(run, validated, &document);
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));

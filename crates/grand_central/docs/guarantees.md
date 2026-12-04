@@ -428,8 +428,9 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - Each page comes within the `Hello`'s 5 seconds of the frame before it, and all of them within 30 seconds of the `Hello`.
   A stream that still owes a page at either end is closed with `DEADLINE_EXCEEDED`.
 
-- The controller restores each single lease a page lists: one under an id a controller minted, on a worker it lists at the rank the page names.
-  `Welcome.leases_restored` counts them.
+- The controller restores each single lease a page lists, and a pair's two sides.
+  Each is under an id a controller minted, on a worker the controller lists at the rank the page names.
+  `Welcome.leases_restored` counts them, a pair's side as one.
 
 - A replica that does not lead reads no page.
   It answers `NotLeader` where a page is owed.
@@ -462,14 +463,53 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   A page that names a worker the remembered pick does not hold restores nothing.
 
 - Of the gateway's single leases that its pages do not list, each that was dispatched is released as expired.
-  One that waits for its dispatch is left to its five seconds, and a pair's lease stays.
+  One that waits for its dispatch is left to its five seconds.
+
+- Where a page lists a side of a pair, each dispatched side of the gateway's pairs that no page lists is released so too, the side alone.
+  Where no page lists one, a pair's lease stays.
 
 - That read takes each deciding thread's file in holds of 4,096 leases, and lets the file go between two.
   A file that changes between two holds can keep a lease the pages omit: it stays until its end, or until its gateway leaves.
 
+**How a pair's lease returns.**
+
+- Its sides are two entries under one id, joined whatever their pages and their order.
+  The lease returns a side at a time, and whole or not at all: a side on a worker the controller does not list restores neither.
+
+- A prefill the page says was dispatched files the pair, and the decode's dispatch follows where its entry states one.
+  A pair both sides of which wait is filed by its prefill's own `Dispatched` frame.
+
+- A decode side stated chosen is restored chosen.
+  It books nothing until its own `Dispatched` frame.
+
+- A decode side listed with no prefill is of a pair whose prefill ended at its gateway.
+  The pair is filed with that side ended, by the decode's dispatch.
+
+- A plugin hears no issue of such a decode side where the controller neither holds nor remembers the pair: that issue's pick names no prefill worker.
+  It hears the side's dispatch and its end.
+  Each stage of the controller's own hears the issue.
+
+- A prefill listed with no decode is read and not restored.
+  Neither is a pair whose decode is stated dispatched beside a prefill that waits.
+
+- A pair the controller holds takes the dispatch its page states for a side that waits and for a decode that stands chosen.
+  So does a side the dispatch deadline ended while the pair's other side was in flight, while its file remembers the lease.
+
+- A pair the controller remembers with a prefill that still waits reads that prefill as ended where the pages list its decode alone.
+  The decode's dispatch then files the pair under the pick its file remembers.
+  Where the controller remembers that decode as ended, the page restores nothing.
+
+- An id listed as a single's lease and as a pair's side ends the stream with `INVALID_ARGUMENT` at the last page.
+  So does a pair whose two sides state two kinds.
+
+- A page states no canary.
+  A decode decided again on a restored pair runs under its binding's own profiles.
+
 **What a restored lease carries.**
 
 - Its id, its worker and rank, its request's id, its session key and the tokens its request stated.
+
+- Each side of a pair carries its own worker and rank, session key and tokens, and the stages hear each side's words.
 
 - Its pick is that one worker.
   The pick's other targets are not on a page.
@@ -547,9 +587,17 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - The link keeps at least the 32,768 keys it sent last, and 65,536 at the most.
   It applies no idle time: it lists a key however long the session idled, and the controller restores none past its rules' idle time.
 
+- A pin idle for over 49.7 days is stated at 49.7 days, the most its page's field can say.
+  Where a rule states an idle time the controller restores no pin stated so: its age is not known.
+  Where no rule states one it is restored.
+
 - Pages that list a pin and no lease have the controller release every dispatched single of the gateway it has on file: the link holds none.
 
 **What is not restored yet.**
+
+- Anything behind the restart of a controller that runs alone.
+  It numbers its workers anew, so no lease or pin of the earlier run names a worker it lists, and its `Welcome` counts none restored.
+  A standby that takes the lead keeps its leader's ids.
 
 - A session's pin where its gateway lists none: a key its link no longer keeps.
   Behind a change of leader such a session is placed anew at its next request.
@@ -560,8 +608,11 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - A pair's pin.
   The pages list a single request's alone.
 
-- A pair's two sides, a chosen decode side, an encode request's lease and a lease the gateway's own engine minted.
-  The link lists none of them.
+- An encode request's lease and a lease the gateway's own engine minted.
+  The link lists neither.
+
+- A pair's lease of a gateway that follows a controller through this crate.
+  Its link lists no side of a pair yet, so the controller restores none of its pairs.
 
 ## Updating a spec
 
@@ -712,8 +763,16 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - Not built: a dry run of an audit.
   `DRY_RUN` checks a spec as an enforce's.
 
-- A pair's audit counts nothing through a served controller, which asks no pair side's shadow.
-  Zeros there are no agreement.
+- A pair's audit counts each side beside the pair's first decision through a served controller.
+  A decode call's decode decided again and an encode request's first decision ask no shadow there yet.
+  Their zeros are no agreement.
+
+- A pair that a controller answers ahead of the pair's decision counts no side.
+  That is a pair with a list that holds no worker, or none that its gateway dials.
+  It is also one whose wire modes or subset hint leave it none of those workers.
+
+- A served pair whose workers its gateway vetoes is decided by its profiles.
+  Where they shed it, each side is counted as `skipped`.
 
 ### An audit under a file
 

@@ -20,7 +20,7 @@ use crate::{
         decision::{ShedReason, Targets, ADMISSION, ADMISSION_CLOSED},
         decision_engine::{DecisionRefused, HeldDecision, HeldDecode},
         framework::{
-            admission::{booked::tests::booked, AdmissionResult},
+            admission::{booked::tests::booked, edges::tests::logged, AdmissionResult},
             Picker, TieBand,
         },
         in_process::{
@@ -36,6 +36,9 @@ use crate::{
     stages::{pickers::push_drawn, registry::StageRegistry, Lifecycle},
     tracking::lease::{Dispatch, EventSet, Lease, Outcome, ReleaseReason, Said, Side},
 };
+
+mod limits;
+mod signals;
 
 /// `document` under the generation `number`, whose first binding names
 /// the admission `batch`: on, under `enforce`, holding every band under
@@ -1001,4 +1004,20 @@ fn a_stage_that_panics_at_a_leases_end_leaves_no_part_booked() {
         (vec![1.0, 0.0], 0),
         "the prefill's end took the chosen decode's part"
     );
+}
+
+/// The close's log line is the admission step's. An engine whose document
+/// turns an admission on says its close, a close that refuses nobody too.
+/// One whose document turns none on closes in silence.
+#[test]
+fn a_close_is_said_under_an_admission_and_is_silent_with_none() {
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let engine = hosted(&holding(stock("round_robin"), 1, lines, 8));
+    let said = logged(|| engine.close_admission());
+    assert_eq!(said.lines().count(), 1, "{said}");
+    for word in ["INFO", "the admission step closed", "refused=0"] {
+        assert!(said.contains(word), "{word}: {said}");
+    }
+    let engine = hosted(&stock("round_robin"));
+    assert_eq!(logged(|| engine.close_admission()), "");
 }

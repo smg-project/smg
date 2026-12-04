@@ -1,6 +1,6 @@
 //! A host's own policy stages through the context built at startup.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::http::{HeaderMap, HeaderValue};
 use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
@@ -334,6 +334,93 @@ async fn the_start_takes_a_routing_key_and_a_shadow_beside_a_match() {
     }
 }
 
+/// The gateway lends the engine its hash ring, and the start takes a spec
+/// that holds one profile that reads the ring by a prompt's heads beside a
+/// match on the request, over the stock table and over a host's own. A
+/// long prompt is the ring's binding's: on the model's filled ring it
+/// keeps one worker, placed again and again. A short prompt is the other
+/// binding's, whose random pick
+/// spreads it over the workers. A second profile that reads a ring ends
+/// the start by that profile's path, in the validator's words.
+#[tokio::test]
+async fn the_start_takes_one_ring_profile_beside_a_match() {
+    let ringed = |rings: &[&str]| {
+        let mut profiles = serde_json::json!({ "default": { "pick": "random" } });
+        for name in rings {
+            profiles[*name] = serde_json::json!({
+                "score": [{ "consistent-hash": { "prefix_tokens": 256 } }],
+                "pick": "best",
+            });
+        }
+        let document: PolicySpec = serde_json::from_value(serde_json::json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": profiles,
+            "bindings": [
+                { "match": { "model": "*", "prompt_tokens": { "min": 256 } }, "profile": "ring" },
+                { "match": { "model": "*" }, "profile": "default" },
+            ],
+        }))
+        .expect("a policy spec");
+        RouterConfig {
+            grand_central: true,
+            policy_spec: Some(document),
+            ..RouterConfig::default()
+        }
+    };
+    for host in tables() {
+        let app = build_app_context(&ServerConfig::minimal(ringed(&["ring"])), host)
+            .await
+            .expect("the gateway lends its ring");
+        register_workers(&app);
+        // A model's ring follows a registration by one fill of the task
+        // that keeps the rings: until then a head reaches no worker.
+        let filled = async {
+            while !app
+                .policy_registry
+                .hash_rings_are_current(&app.worker_registry)
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let filled = tokio::time::timeout(Duration::from_secs(10), filled).await;
+        assert!(filled.is_ok(), "the rings follow the registration");
+        let placed = |prompt: &[u32]| {
+            let inputs = PlacementInputs {
+                tokens: Some(prompt),
+                ..PlacementInputs::default()
+            };
+            let placed = select_single(
+                &app.worker_registry,
+                &app.policy_registry,
+                MODEL,
+                RoutingPool::HttpRegular,
+                None,
+                inputs,
+                Stated::nothing,
+            )
+            .expect("a worker takes the request");
+            placed.worker().url().to_owned()
+        };
+        let long = [7_u32; 256];
+        let kept = placed(&long);
+        assert!((0..32).all(|_| placed(&long) == kept), "a long prompt");
+        let short = &long[..255];
+        assert!(
+            (0..64).any(|_| placed(short) != placed(short)),
+            "a short one"
+        );
+    }
+    for host in tables() {
+        let ended = refusal(ringed(&["ring", "spare"]), host).await;
+        assert_eq!(
+            ended,
+            "Grand Central: profiles.spare: a second profile that reads a hash ring in a \
+             document that matches by a fact of the request is not in this build"
+        );
+    }
+}
+
 /// The catalog says the gateway states a band with its priority scheduler
 /// on or off. The start takes a spec that matches by a band either way,
 /// over either table, and the engine is told a request's band under the
@@ -491,8 +578,9 @@ async fn the_start_runs_under_a_spec_that_reads_no_band_where_it_reads_none() {
 
 /// An admission of limits alone holds no request, so it reads no band:
 /// one that is on ends no start for the band where the scheduler's
-/// settings are not read. The spec's own check speaks instead, at the
-/// admission's `limits`: no build counts a limit yet.
+/// settings are not read. The spec's own check ends none either: a
+/// gateway counts the admission's limits. So the gateway runs, and every
+/// request is in band 0.
 #[tokio::test]
 async fn the_start_asks_no_band_of_an_admission_of_limits_alone() {
     let folder = tempdir().expect("a folder");
@@ -504,8 +592,8 @@ async fn the_start_asks_no_band_of_an_admission_of_limits_alone() {
     let limits: Admission = serde_json::from_value(limits).expect("an admission");
     let document = config.policy_spec.as_mut().expect("a supplied spec");
     document.admissions.insert(ADMISSION.to_owned(), limits);
-    let ended = refusal(config, Extensions::new()).await;
-    let lacks = "a limit of an admission that is on is not in this build";
-    let named = format!("Grand Central: admissions.{ADMISSION}.limits: {lacks}");
-    assert_eq!(ended, named);
+    let app = build_app_context(&ServerConfig::minimal(config), Extensions::new())
+        .await
+        .expect("a gateway counts a limit of an admission that is on");
+    assert_eq!(stated_by(&app).priority, 0);
 }

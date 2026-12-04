@@ -34,6 +34,8 @@ use crate::{
     worker_host::{Members, Objects},
 };
 
+mod profiles;
+
 /// The id each case's request states: one byte, as the peer answers it.
 const ID: &str = "\u{1}";
 /// The wait each case states for its controller's answer.

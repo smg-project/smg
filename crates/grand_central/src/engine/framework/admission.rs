@@ -11,11 +11,18 @@
 //!   two adds a pool. It ends at its worker's next restate, where the
 //!   side's count of sends lets it go.
 //! - **A worker joins or leaves** ([`Admitted::staffed`]). A pool is the
-//!   workers of the lists that stand for its model and side. A worker that
-//!   leaves takes its part and its capacity out of the sums ahead of its
-//!   sends.
+//!   workers of the lists that stand for its model and side: under
+//!   bindings that hold their workers to labels, those of them that carry
+//!   the labels. A worker that leaves takes its part and its capacity out
+//!   of the sums ahead of its sends.
 //! - **A report grows stale** ([`Admitted::swept`]), at the engine's
 //!   upkeep, once a second. That pass reads each worker's health too.
+//!
+//! A line can name a signal, in its sum or as its capacity. A worker's
+//! named values come with its report, made by the crate's one conversion
+//! of a report ([`Held::read`]). So a value lands at its report's
+//! restate, and ends at the upkeep's pass by its signal's own age
+//! ([`LineRule::by_signals`]): no event of its own.
 //!
 //! A request of a band the admission holds is judged against the lines
 //! ([`Lines::judge`]): one read of the latch, then each line's use and
@@ -106,6 +113,13 @@
 //!   worker is counted from the next snapshot.
 //! - *A list that falls between a pass's two reads of it* keeps its
 //!   members for that pass. The next whole pass lets them go.
+//!
+//! **An admission's limits.** An admission that states limits has them
+//! kept here too, apart from its lines ([`Limited`]): one that states no
+//! line holds no request and keeps no line. A request is charged in the
+//! limits of its own binding's admission ([`Admitted::limits_of`]). The
+//! upkeep's pass drops the counters that have filled again and says what
+//! a limit has to say ([`Admitted::swept`]).
 
 use std::{
     sync::{
@@ -123,20 +137,26 @@ use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
 
-use super::{Engine, ADMISSIONS};
+use super::{
+    limits::{self, Limit},
+    Engine, ADMISSIONS,
+};
 use crate::{
+    document::spec::LimitBy,
     engine::{
         records::{
-            object_stated, stated_rank, stated_ranks, stated_report, stated_role, DecisionClock,
+            object_stated, stated_rank, stated_ranks, stated_report, stated_role, stated_signals,
+            DecisionClock,
         },
         view::{Candidate, LoadRow, Phase, RequestFacts, Role, WorkerId},
     },
+    load::signals::{SignalCell, SignalCells, SignalColumn, SignalTerm},
     stages::cost_terms::Coefficients,
     tracking::dispatch_credit::DispatchCredit,
 };
 
 pub(crate) mod booked;
-mod edges;
+pub(crate) mod edges;
 
 pub(crate) use booked::{Hold, DECODES, FIRST};
 
@@ -236,6 +256,13 @@ pub(crate) struct LineRule {
     pub(crate) reopen: f64,
     /// The side's count of sends, where a term reads it.
     pub(crate) sent: Option<Arc<DispatchCredit>>,
+    /// The signals the sum names, each with its coefficient, as the rule
+    /// of `has-room` holds them. Such a line counts a worker under a
+    /// fresh value of each alone.
+    pub(crate) signals: Box<[SignalTerm]>,
+    /// The capacity's signal, where the line names one. `bound` is then
+    /// one less the headroom, and a worker's value scales it.
+    pub(crate) capacity: Option<SignalColumn>,
 }
 
 impl LineRule {
@@ -244,11 +271,14 @@ impl LineRule {
     /// lacks a named value or is older than `max_age_micros` at
     /// `now_micros`. `ranks` are the worker's, each a row of the count of
     /// sends: every send to the worker is counted, whichever rank took it.
+    /// `cells` are the worker's named values, as its report states them:
+    /// a line that names a signal reads them ([`Self::by_signals`]).
     fn part(
         &self,
         id: WorkerId,
         ranks: (u16, u16),
         report: Option<&(LoadRow, u64)>,
+        cells: &[SignalCell],
         now_micros: u64,
         max_age_micros: u64,
     ) -> Option<(f64, f64)> {
@@ -278,7 +308,41 @@ impl LineRule {
                 self.terms.add_sent(&mut used, pass.counts(&row));
             }
         }
+        if !self.signals.is_empty() || self.capacity.is_some() {
+            return self.by_signals(used, cells, now_micros);
+        }
         Some((used, self.bound))
+    }
+
+    /// [`Self::part`] of a line that names a signal, in its sum or as its
+    /// capacity: `used` closed by the signals' terms, and the worker's
+    /// bound. `None` where a signal the line names holds no fresh value
+    /// among `cells`. Fresh is the signal's own maximum age, counted from
+    /// the value's own sample: the view's age reaches a report's fields
+    /// alone, as in `has-room`. Under a signal's capacity the bound is
+    /// worked a worker: one less the headroom, times the worker's
+    /// capacity. A capacity that reads zero or less states none, so that
+    /// worker is not counted either: `has-room` says of such a row that
+    /// it has no room, and its work is not what the pool's other workers
+    /// wait for.
+    fn by_signals(
+        &self,
+        mut used: f64,
+        cells: &[SignalCell],
+        now_micros: u64,
+    ) -> Option<(f64, f64)> {
+        let facts = RequestFacts {
+            now_micros,
+            ..RequestFacts::default()
+        };
+        for (signal, coefficient) in &*self.signals {
+            used += signal.among(cells, signal.oldest(&facts))? * coefficient;
+        }
+        let Some(signal) = &self.capacity else {
+            return Some((used, self.bound));
+        };
+        let capacity = signal.among(cells, signal.oldest(&facts))?;
+        (capacity > 0.0).then_some((used, self.bound * capacity))
     }
 
     /// What `part` adds to the line's use.
@@ -702,6 +766,9 @@ struct Held {
     report: Option<(LoadRow, u64)>,
     /// The instant of that report's sample, which tells a new report.
     sampled_at: Option<Instant>,
+    /// That report's named values, one row of them, where a line of the
+    /// document names a signal: empty until a report is read.
+    cells: SignalCells,
     of: Vec<Member>,
 }
 
@@ -716,12 +783,22 @@ impl Held {
             ranks: u16::try_from(stated_ranks(spec)).unwrap_or(u16::MAX),
             report: None,
             sampled_at: None,
+            cells: SignalCells::default(),
             of: Vec::new(),
         }
     }
 
-    /// Takes the worker's report of `loads` where its sample is new.
-    fn read(&mut self, loads: &LoadSnapshot, clock: &DecisionClock) -> bool {
+    /// Takes the worker's report of `loads` where its sample is new, and
+    /// its named values under `columns`: the document's, where a line
+    /// names a signal, and none where no line does. The values are made
+    /// by the crate's one conversion of a report, so a line reads what a
+    /// decision reads of the same report.
+    fn read(
+        &mut self,
+        loads: &LoadSnapshot,
+        clock: &DecisionClock,
+        columns: &[SignalColumn],
+    ) -> bool {
         let Some((report, sampled_at)) = loads.report_or_kept(self.worker.url()) else {
             return false;
         };
@@ -730,6 +807,10 @@ impl Held {
         }
         self.sampled_at = Some(sampled_at);
         self.report = Some(stated_report(report, sampled_at, self.role, clock));
+        if !columns.is_empty() {
+            let (ranks, cells) = (usize::from(self.ranks), &mut self.cells);
+            stated_signals(report, sampled_at, ranks, columns, clock, cells);
+        }
         true
     }
 
@@ -738,6 +819,7 @@ impl Held {
     fn restate(&mut self, (id, first): Key, now_micros: u64, max_age_micros: u64) {
         let ready = object_stated(&*self.worker).0.routable_ignoring_overload();
         let (ranks, report) = ((first, self.ranks), self.report);
+        let cells = self.cells.row(0).unwrap_or_default();
         for member in &mut self.of {
             // The member's sends so far are read by its new part. They
             // leave its pool's sum behind that part, so a request judged
@@ -746,7 +828,16 @@ impl Held {
             let (lines, pool) = (&member.lines, member.pool);
             let rules = lines.rules.iter().zip(&lines.sums).zip(&mut member.parts);
             for ((rule, sums), part) in rules.filter(|((rule, _), _)| rule.pool == pool) {
-                let part_now = || rule.part(id, ranks, report.as_ref(), now_micros, max_age_micros);
+                let part_now = || {
+                    rule.part(
+                        id,
+                        ranks,
+                        report.as_ref(),
+                        cells,
+                        now_micros,
+                        max_age_micros,
+                    )
+                };
                 sums.restated(part, ready.then(part_now).flatten());
             }
             lines.since[pool].less(taken);
@@ -757,8 +848,10 @@ impl Held {
 /// A list's workers, as the list holds them.
 type Workers = Arc<[Arc<dyn Worker>]>;
 
-/// A list that stands for a pool: named, not held, with its workers' keys.
-type Listed = (Weak<[Arc<dyn Worker>]>, Box<[Key]>);
+/// A list that stands for a pool: named, not held, with the key of each
+/// worker of it that stands in the pool, beside the worker's place in the
+/// list.
+type Listed = (Weak<[Arc<dyn Worker>]>, Box<[(u32, Key)]>);
 
 /// The lines of one admission and one model, with the lists that stand
 /// for each of its pools.
@@ -786,7 +879,7 @@ struct Kept {
 /// that left is written under it still, and settled when it falls.
 type Senders = FxHashMap<Key, Arc<[Arc<Since>]>>;
 
-/// One admission that is on, as its document writes it.
+/// One admission that is on and states a line, as its document writes it.
 #[derive(Debug)]
 struct Admission {
     name: Box<str>,
@@ -796,14 +889,31 @@ struct Admission {
     counts: ArcSwap<Counts>,
 }
 
+/// The limits of one admission that is on, in its list's order. A limit's
+/// place there names it, in its series and across a pushed document.
+#[derive(Debug)]
+struct Limited {
+    name: Box<str>,
+    limits: Box<[Limit]>,
+}
+
 /// The admissions of a document that are on, and what the engine keeps of
-/// their lines. An engine whose document turns none on holds none of it.
+/// their lines and of their limits. An engine whose document turns none on
+/// holds none of it.
 #[derive(Debug)]
 pub(crate) struct Admitted {
+    /// The admissions that state a line.
     admissions: Vec<Admission>,
     /// For each binding, in the document's order, the admission it names
-    /// where that one is on.
+    /// where that one is on and states a line: its place in
+    /// [`Self::admissions`].
     of_binding: Vec<Option<usize>>,
+    /// The admissions that state a limit.
+    limited: Vec<Limited>,
+    /// For each binding, in the document's order, the admission it names
+    /// where that one is on and states a limit: its place in
+    /// [`Self::limited`].
+    limited_of_binding: Vec<Option<usize>>,
     /// The age past which a report is stale (`view.max_report_age_ms`).
     max_age_micros: u64,
     senders: ArcSwap<Senders>,
@@ -811,6 +921,9 @@ pub(crate) struct Admitted {
     /// The parts that stand booked, by the key of each one's request
     /// ([`Admitted::record`]).
     bookings: booked::Bookings,
+    /// The document's signals, where a line names one
+    /// ([`Self::name_signals`]): none where no line does.
+    columns: Box<[SignalColumn]>,
 }
 
 impl Admitted {
@@ -820,11 +933,65 @@ impl Admitted {
         Self {
             admissions: Vec::new(),
             of_binding: vec![None; bindings],
+            limited: Vec::new(),
+            limited_of_binding: vec![None; bindings],
             max_age_micros,
             senders: ArcSwap::default(),
             kept: Mutex::default(),
             bookings: booked::Bookings::default(),
+            columns: Box::default(),
         }
+    }
+
+    /// Turns on the limits of the admission `name`, in its list's order,
+    /// for the bindings at `bindings`.
+    pub(crate) fn limit(
+        &mut self,
+        name: &str,
+        limits: Vec<Limit>,
+        bindings: impl IntoIterator<Item = usize>,
+    ) {
+        for binding in bindings {
+            if let Some(of) = self.limited_of_binding.get_mut(binding) {
+                *of = Some(self.limited.len());
+            }
+        }
+        self.limited.push(Limited {
+            name: name.into(),
+            limits: limits.into(),
+        });
+    }
+
+    /// The limits of the admission the binding at `at` names, where that
+    /// one is on: none where it states none.
+    pub(crate) fn limits_of(&self, at: u32) -> &[Limit] {
+        let limited = self.limited_of_binding.get(at as usize).copied();
+        let limited = limited.flatten().and_then(|at| self.limited.get(at));
+        limited.map_or(&[], |limited| &limited.limits)
+    }
+
+    /// Whether the binding at `at` names an admission that is on: one that
+    /// states a line, or one that states a limit.
+    pub(crate) fn named_at(&self, at: u32) -> bool {
+        self.of_binding(at).is_some() || !self.limits_of(at).is_empty()
+    }
+
+    /// Whether an admission states a line: the lines read each send.
+    pub(crate) fn has_lines(&self) -> bool {
+        !self.admissions.is_empty()
+    }
+
+    /// Whether an admission states a limit: a request is then charged
+    /// ahead of its judge and of its hold.
+    pub(crate) fn has_limits(&self) -> bool {
+        !self.limited.is_empty()
+    }
+
+    /// Whether a limit counts by tenant: the document then reads each
+    /// request's tenant.
+    pub(crate) fn limits_by_tenant(&self) -> bool {
+        let mut limits = self.limited.iter().flat_map(|limited| &*limited.limits);
+        limits.any(|limit| limit.by() == LimitBy::Tenant)
     }
 
     /// Turns on the admission `name`, which holds the bands `bands` under
@@ -852,6 +1019,22 @@ impl Admitted {
         });
     }
 
+    /// Keeps `columns`, the document's signals, for the lines that name
+    /// one: each worker's named values are made under them, at its report
+    /// ([`Held::read`]). They are the document's whole list. A column's
+    /// number is its place in that list, and a row made under a shorter
+    /// one holds no cell for a later signal. A document none of whose
+    /// lines names a signal keeps none, and no cell is made.
+    ///
+    /// The values come with the load reports, and no word here asks for
+    /// them ([`Self::needs`]). The validator holds every admission with
+    /// lines to one line that counts the engine's own sends, and that
+    /// line asks the reports: a line that names signals alone is fed
+    /// beside it.
+    pub(crate) fn name_signals(&mut self, columns: &[SignalColumn]) {
+        self.columns = columns.into();
+    }
+
     /// The admission the binding at `at` names, where it is on.
     pub(crate) fn of_binding(&self, at: u32) -> Option<usize> {
         *self.of_binding.get(at as usize)?
@@ -861,7 +1044,8 @@ impl Admitted {
     /// needs: the load reports, and each request's size. A report ends the
     /// sends before it, so a line that counts sends needs the reports
     /// though it may read none. A line that prices the sends by their
-    /// tokens needs each request's size counted.
+    /// tokens needs each request's size counted, and so does a limit of
+    /// tokens, which charges that size.
     pub(crate) fn needs(&self) -> (bool, bool) {
         let rules = || {
             self.admissions
@@ -869,7 +1053,9 @@ impl Admitted {
                 .flat_map(|admission| admission.rules.iter())
         };
         let loads = rules().any(|rule| rule.loads || rule.sent.is_some());
-        (loads, rules().any(|rule| rule.terms.sizes_sends()))
+        let mut limits = self.limited.iter().flat_map(|limited| &*limited.limits);
+        let sizes = rules().any(|rule| rule.terms.sizes_sends());
+        (loads, sizes || limits.any(Limit::counts_tokens))
     }
 
     /// The lines of `admission` for `model`, made at the model's first
@@ -899,11 +1085,17 @@ impl Admitted {
     /// on, beside those of every other list of the pool that still stands.
     /// Each is read its report of `loads` and restated, so the request
     /// that asked first is judged over the pool it reads.
+    ///
+    /// `cut` are the places of the list that stand in the pool, ascending,
+    /// where the admission's bindings hold their workers to labels: the
+    /// workers a decision of theirs can take. No other worker of the list
+    /// is a member, so no report and no send of one moves a line. `None`
+    /// is the whole list.
     pub(crate) fn staffed(
         &self,
         lines: &Arc<Lines>,
         pool: usize,
-        (workers, ids): (&Workers, &[WorkerId]),
+        (workers, ids, cut): (&Workers, &[WorkerId], Option<&[u32]>),
         loads: Option<&LoadSnapshot>,
         clock: &DecisionClock,
         now: Instant,
@@ -922,9 +1114,13 @@ impl Admitted {
         let ranks = workers
             .iter()
             .map(|worker| stated_rank(&worker.metadata().spec));
-        let keys: Box<[Key]> = ids.iter().copied().zip(ranks).collect();
-        for (key, worker) in keys.iter().zip(workers.iter()) {
-            let held = held.entry(*key).or_insert_with(|| Held::of(worker));
+        let of_the_cut = |place: &u32| cut.is_none_or(|cut| cut.binary_search(place).is_ok());
+        let keys = (0..).zip(ids.iter().copied().zip(ranks));
+        let listed = keys.zip(workers.iter());
+        let members: Vec<_> = listed.filter(|((place, _), _)| of_the_cut(place)).collect();
+        let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
+        for ((_, key), worker) in members {
+            let held = held.entry(key).or_insert_with(|| Held::of(worker));
             if !Arc::ptr_eq(&held.worker, worker) {
                 // The address registered again: the list asked last holds
                 // the object that stands, and its report is read anew. A
@@ -967,8 +1163,34 @@ impl Admitted {
     /// The upkeep's pass, once a second: every worker is restated, so a
     /// stale report and a worker that turned not ready leave the sums. A
     /// worker no standing list names leaves its pool here.
+    ///
+    /// The limits' pass follows, outside the restates' lock: each limit
+    /// drops the counters that have filled again, and says once why it
+    /// passed a request uncounted ([`Limit::sweep`], [`Limit::say`]).
     pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) {
         self.restated(&mut self.kept.lock(), None, clock, now, true);
+        let now_micros = clock.micros(now);
+        for limited in &self.limited {
+            for (place, limit) in limited.limits.iter().enumerate() {
+                limit.sweep(now_micros);
+                limit.say(&limited.name, place);
+            }
+        }
+    }
+
+    /// Settles the counters of every limit at `now`, each by its limit's
+    /// own amounts ([`Limit::settle`]). The engine calls it on the
+    /// standing document's admissions where it applies the next document,
+    /// as its last step ahead of the swap: the next document's limits
+    /// take these counters over ([`Self::succeed`]), and their amounts
+    /// pay the time behind `now` alone.
+    pub(crate) fn settle(&self, clock: &DecisionClock, now: Instant) {
+        let now_micros = clock.micros(now);
+        for limited in &self.limited {
+            for limit in &limited.limits {
+                limit.settle(now_micros);
+            }
+        }
     }
 
     /// Restates the workers: each whose report is new in `loads`, and
@@ -1000,7 +1222,7 @@ impl Admitted {
                     lists.retain(|(list, _)| list.strong_count() != 0);
                     let keys = lists.iter().flat_map(|(_, keys)| keys.iter());
                     let before = standing.len();
-                    standing.extend(keys.map(|key| (at, pool, *key)));
+                    standing.extend(keys.map(|(_, key)| (at, pool, *key)));
                     // A pool none of whose lists stands keeps its count:
                     // one never asked its zero, and one between two lists
                     // of its host the last list's, under the word that has
@@ -1025,13 +1247,19 @@ impl Admitted {
                 let mut known = known.iter();
                 known.position(|known| Arc::ptr_eq(&known.lines, lines))
             };
-            // The lists that stand, and every object one of them names.
+            // The lists that stand, and every object one of them names: the
+            // workers that stand in its pool, each at its place. An object
+            // that a list holds outside its cut is none of them, so such a
+            // list keeps no entry on it.
             let lists = known.iter().flat_map(|known| known.lists.iter().flatten());
             let alive: Vec<_> = lists
                 .filter_map(|(list, keys)| Some((list.upgrade()?, keys)))
                 .collect();
             let object = |worker: &Arc<dyn Worker>| Arc::as_ptr(worker).cast::<()>();
-            let objects = alive.iter().flat_map(|(list, _)| list.iter().map(object));
+            let objects = alive.iter().flat_map(|(list, keys)| {
+                let places = keys.iter().map(|(place, _)| *place as usize);
+                places.filter_map(move |place| list.get(place)).map(object)
+            });
             let named: FxHashSet<_> = objects.collect();
             for (key, held) in workers.iter_mut() {
                 let stands = |member: &Member| {
@@ -1045,8 +1273,8 @@ impl Admitted {
                     // object held here fell: the entry takes the object a
                     // list that stands names, and reads its report anew.
                     let stands = alive.iter().find_map(|(list, keys)| {
-                        let at = keys.iter().position(|named| named == key)?;
-                        list.get(at)
+                        let (at, _) = keys.iter().find(|(_, named)| named == key)?;
+                        list.get(*at as usize)
                     });
                     if let Some(stands) = stands {
                         let of = std::mem::take(&mut held.of);
@@ -1089,7 +1317,7 @@ impl Admitted {
             self.senders.store(Arc::new(senders));
         }
         for (key, held) in workers.iter_mut() {
-            let new = loads.is_some_and(|loads| held.read(loads, clock));
+            let new = loads.is_some_and(|loads| held.read(loads, clock, &self.columns));
             if new || whole {
                 held.restate(*key, now_micros, self.max_age_micros);
             }
@@ -1129,6 +1357,12 @@ impl Admitted {
     /// one's cells. So a request judged under either engine is in the one
     /// count, and no read of it goes down. Called ahead of this engine's
     /// first decision: its lines take the cells at their making.
+    ///
+    /// A limit goes on from the limit at its place in the list of the
+    /// admission of its name, where that one counts by the same key
+    /// ([`Limit::succeed`]): what a tenant spent under the standing
+    /// document is spent under this one, as the standing limits settled
+    /// it at the push ([`Self::settle`]).
     pub(crate) fn succeed(&self, standing: &Self) {
         for own in &self.admissions {
             let mut stood = standing.admissions.iter();
@@ -1136,6 +1370,31 @@ impl Admitted {
                 continue;
             };
             own.counts.store(stood.counts.load_full());
+        }
+        for own in &self.limited {
+            let mut stood = standing.limited.iter();
+            let Some(stood) = stood.find(|stood| stood.name == own.name) else {
+                continue;
+            };
+            for (own, stood) in own.limits.iter().zip(stood.limits.iter()) {
+                own.succeed(stood);
+            }
+        }
+    }
+
+    /// Tells `each` every limit of each admission that states one: the
+    /// admission's name, the limit's place in its list, its counts in the
+    /// order of [`limits::RESULTS`], a count of zero too, and the counters
+    /// it holds now.
+    pub(crate) fn limit_counts(
+        &self,
+        mut each: impl FnMut(&str, usize, [u64; limits::RESULTS.len()], usize),
+    ) {
+        for limited in &self.limited {
+            for (place, limit) in limited.limits.iter().enumerate() {
+                let (counts, counters) = limit.read();
+                each(&limited.name, place, counts, counters);
+            }
         }
     }
 
@@ -1205,9 +1464,17 @@ impl Engine {
     /// lines. A send that no lease states is counted the same
     /// ([`Self::sent`]): a placement made under the document before may
     /// state its send under this one.
+    ///
+    /// The lease and the count out of line are the lines': a document
+    /// whose admissions state limits alone asks neither, and no band of a
+    /// host. Its bindings that name one still take their requests to
+    /// their whole decision, where each is charged
+    /// ([`Admitted::named_at`]).
     pub(crate) fn admit(&mut self, admitted: Admitted) {
+        if admitted.has_lines() {
+            self.seat_flags |= ADMISSIONS;
+        }
         self.admitted = Some(Arc::new(admitted));
-        self.seat_flags |= ADMISSIONS;
         self.count_sends();
     }
 
@@ -1232,13 +1499,50 @@ impl Engine {
         }
     }
 
+    /// Whether a binding a request of `model` can take at `phase` names
+    /// an admission that is on, one that states a line or one that states
+    /// a limit ([`Admitted::named_at`]). Such a request is asked a word
+    /// ahead of its decision: it is charged there, and judged. Where no
+    /// binding of the model asks a fact of a request, its first binding
+    /// takes every request of it.
+    pub(crate) fn admits_for(&self, model: &str, phase: Phase) -> bool {
+        let Some(admitted) = self.admitted.as_ref() else {
+            return false;
+        };
+        let named = |at: usize| u32::try_from(at).is_ok_and(|at| admitted.named_at(at));
+        let at_of = |taker: &super::Entry| {
+            let mut bindings = self.bindings.iter();
+            bindings.position(|entry| std::ptr::eq(entry, taker))
+        };
+        let mut takers = self.takers(model, phase).peekable();
+        if takers.peek().is_none() {
+            let first = self.binding_position(model, phase);
+            return first.is_some_and(|at| named(at as usize));
+        }
+        takers.any(|(taker, _)| at_of(taker).is_some_and(named))
+    }
+
+    /// Whether an admission that is on states a limit by tenant: the
+    /// limit counts a request by its tenant, so the document reads one
+    /// ([`Self::asks_of_callers`]).
+    pub(crate) fn limits_by_tenant(&self) -> bool {
+        let admitted = self.admitted.as_ref();
+        admitted.is_some_and(|admitted| admitted.limits_by_tenant())
+    }
+
     /// The admission that the bindings of `model` at `phase` name, where
-    /// it is on, and whether every binding a request of the model can
-    /// take there names it. A document's check holds those bindings to
-    /// one admission among them: each names it, or names none. Where one
-    /// names none, a request is held by its own binding's word
-    /// ([`Self::binding_position_of`]).
-    pub(crate) fn admission_for(&self, model: &str, phase: Phase) -> Option<(usize, bool)> {
+    /// it is on and states a line, and whether every binding a request
+    /// of the model can take there names it. A document's check holds
+    /// those bindings to one such admission among them: each names it, or
+    /// names none. One that names an admission with no line names none
+    /// here. Where one names none, a request is held by its own binding's
+    /// word ([`Self::binding_position_of`]).
+    ///
+    /// The third word is the mask of labels the bindings that name it hold
+    /// their workers to ([`Self::hold_to_labels`]), zero where they list
+    /// none. The same check holds those bindings to the same labels, so
+    /// the first of them answers for all.
+    pub(crate) fn admission_for(&self, model: &str, phase: Phase) -> Option<(usize, bool, u64)> {
         let admitted = self.admitted.as_ref()?;
         let named = |at: usize| admitted.of_binding(u32::try_from(at).ok()?);
         let at_of = |taker: &super::Entry| {
@@ -1247,15 +1551,19 @@ impl Engine {
         };
         let takers = self.takers(model, phase);
         let (mut admission, mut every, mut any) = (None, true, false);
-        for name in takers.map(|(taker, _)| at_of(taker).and_then(named)) {
-            (admission, every, any) = (admission.or(name), every && name.is_some(), true);
+        for (taker, _) in takers {
+            let name = at_of(taker).and_then(named);
+            let held = name.map(|name| (name, taker.labels));
+            (admission, every, any) = (admission.or(held), every && name.is_some(), true);
         }
         if !any {
             // No binding of the model asks a fact of a request: its first
             // binding takes every request of it.
-            admission = named(self.binding_position(model, phase)? as usize);
+            let at = self.binding_position(model, phase)?;
+            admission = named(at as usize).map(|name| (name, self.labels_at(at)));
         }
-        Some((admission?, every))
+        let (admission, labels) = admission?;
+        Some((admission, every, labels))
     }
 }
 

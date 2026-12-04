@@ -129,7 +129,11 @@ pub(crate) struct Relay {
     pub(crate) headers: HeaderMap,
     /// How each chunk is read before it is sent.
     pub(crate) mode: ChunkMode,
-    /// Optional per-tenant usage observer for successful SSE responses.
+    /// Optional usage observer for successful SSE responses, for whoever
+    /// reads the stream's usage: the tenant's metrics, the request's end,
+    /// or both ([`StreamUsageObserver::for_readers`]). One scan reads the
+    /// stream, and a good end states the tokens it reported ahead of its
+    /// report.
     pub(crate) usage: Option<StreamUsageObserver>,
 }
 
@@ -285,6 +289,11 @@ where
                                 // the upstream cancels the engine's work.
                                 if last || mode.stopped() {
                                     if last {
+                                        // The answer's tokens, ahead of
+                                        // its good end's report.
+                                        if let Some(observer) = &usage {
+                                            observer.state(&end);
+                                        }
                                         end.report(status.as_u16(), || true);
                                     }
                                     ended_cleanly = last && !mode.stopped();
@@ -336,6 +345,9 @@ where
                                 let tail = mode.finish();
                                 let tail_sent =
                                     tail.is_empty() || tx.send(Ok(tail)).await.is_ok();
+                                if let Some(observer) = &usage {
+                                    observer.state(&end);
+                                }
                                 end.report(status.as_u16(), || true);
                                 ended_cleanly = tail_sent && !mode.stopped();
                                 break;

@@ -224,6 +224,32 @@ async fn a_word_given_before_the_replicas_stops_a_debug_build() {
     );
 }
 
+/// The pass of the replica's trees of sent prefixes rides the service's
+/// sweep. The shared state hands that sweep the trees its holder of
+/// worker objects was handed: the ones a row that leaves is told to, and
+/// the ones the engine is lent. A sweep that kept none, or others, would
+/// leave a worker that left in the trees its decisions read.
+#[tokio::test]
+async fn the_services_sweep_keeps_the_trees_its_holder_tells() {
+    let elector = Elector::alone(IDENTITY, PATIENT).expect("the settings are in order");
+    let (_standing, stood) = watch::channel(ElectionObservation::default());
+    let journaled = journaled_from(&LeasePlace::Process, 0);
+    let (store, feed, objects, loads) = bed::followed(journaled);
+    let shared = Shared::new(
+        ID.to_owned(),
+        ADDRESS.to_owned(),
+        &elector,
+        bed::unserved(stood),
+        (store, feed, Arc::clone(&objects), loads),
+        (Arc::new(StageRegistry::builtin()), &LeasePlace::Process),
+        1,
+    )
+    .expect("the decider starts");
+    let told = objects.sent_trees().expect("the holder keeps trees");
+    let kept = shared.gateways.kept_trees().expect("the sweep keeps trees");
+    assert!(Arc::ptr_eq(kept, &told));
+}
+
 /// The service's own calls object writes the worker objects its
 /// decisions read: the one holder the service is built with. Workers
 /// registered through that object are named by a decision over the

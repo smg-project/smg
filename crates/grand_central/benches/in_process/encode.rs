@@ -417,7 +417,8 @@ pub(super) fn runs(run: &Run) -> bool {
     let other = run.shadow == Shadowed::Other;
     assert!(!other, "an encode cell names no shadow at another model");
     assert!(run.labels == 0, "an encode cell lists no label");
-    assert!(run.admission.is_none(), "an encode cell names no admission");
+    let admits = run.admission.is_some() || run.limit.is_some();
+    assert!(!admits, "an encode cell names no admission");
     assert!(
         run.other_models == 0,
         "an encode cell states no other model"

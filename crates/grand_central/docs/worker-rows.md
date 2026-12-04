@@ -62,6 +62,13 @@ A host's registration and removal steps write rows at a membership door, `worker
 
 - `worker_host::facts` reads a worker object back to a row's facts.
 
+- It reads whether the worker takes images of the object's `supports_vision` label: none where the label says `false`, images under any other value and under no such label.
+
+- A registration by the `RegisterWorker` call states that bit itself (`WorkerSpec.vision`), and a new row that states none takes no images.
+
+- A patch of a row's labels moves no word of it.
+  The row keeps its bit under a label that says another, until the worker's next registration states the label's word.
+
 - The steps of [Running worker jobs over a local store](#running-worker-jobs-over-a-local-store) call the door.
   A controller built with the `discovery` feature runs them for the workers its discovery finds.
 
@@ -226,6 +233,9 @@ A job's earlier steps have refusals of their own.
   A standing rank fails the later attempt where its worker's cards state a window and its row states another, or none.
   An `Upsert` job whose rows fit their bound lays the ranks then, and the standing rank is changed in place.
 
+- So is whether a found worker takes images.
+  A standing rank fails the later attempt where its row's word is not its label's, and an `Upsert` job lays the ranks then.
+
 - An `Upsert` write takes away the engine's standing rows that the job's workers do not state.
   Another maker's row among them refuses the write, and nothing is written.
 
@@ -239,6 +249,8 @@ A job's earlier steps have refusals of their own.
 
 - So is one that moves the context window the row states: the widest a gRPC worker's cards state.
   The widest can move by a card's own change, or by a label that a card reads its window from.
+
+- So is one whose `supports_vision` label moves whether the worker takes images: to `false`, or away from it.
 
 - One that changes the role, the wire or the models is the URL's next life, and the worker takes a new id.
 

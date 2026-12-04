@@ -545,6 +545,32 @@ fn a_frame_keeps_the_number_its_request_names_its_worker_by() {
     assert_eq!(said(widest, single), (false, widest));
 }
 
+/// The profile a frame's request names is kept whole, as its bytes came,
+/// and is one of the words few frames say: a frame that names none reads
+/// as none. The longest name is 256 bytes, and a longer one is refused by
+/// the field's name.
+#[test]
+fn a_frame_keeps_the_profile_its_request_names_inside_its_range() {
+    let naming = |name: &[u8]| {
+        let mut frame = full();
+        frame.named_profile = name.to_vec();
+        Checked::new(frame)
+    };
+    let said = |name: &[u8]| {
+        let frame = naming(name).expect("a name inside its range");
+        let kept = frame.named_profile().to_vec();
+        (frame.says_more(), frame.names_profile(), kept)
+    };
+    assert_eq!(said(b""), (false, false, Vec::new()));
+    assert_eq!(said(b"turns"), (true, true, b"turns".to_vec()));
+    assert_eq!(said(&[0xff, 0]), (true, true, vec![0xff, 0]));
+    let longest = vec![b'n'; 256];
+    assert_eq!(said(&longest), (true, true, longest.clone()));
+    let longer = [longest, vec![b'n']].concat();
+    let refused = naming(&longer).err();
+    assert_eq!(refused, Some(Refusal::OutOfRange("named_profile")));
+}
+
 /// A demand as a case's frame states it, each part a value of its own,
 /// and the engine's demand it reads as.
 fn demanded() -> (proto::Demands, Demands) {

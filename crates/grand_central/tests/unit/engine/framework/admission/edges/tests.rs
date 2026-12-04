@@ -40,6 +40,8 @@ fn admitted() -> (Admitted, Arc<Lines>) {
         bound: 4.0,
         reopen: 0.5,
         sent: None,
+        signals: Box::default(),
+        capacity: None,
     };
     let mut admitted = Admitted::new(1, 15_000_000);
     admitted.admit("batch", (i32::MIN, -1), vec![rule], LOG_ONLY, [0]);
@@ -217,8 +219,8 @@ impl io::Write for Logged {
 }
 
 /// What `run` writes to the log, read through a subscriber of the case's
-/// own.
-fn logged(run: impl FnOnce()) -> String {
+/// own. The cases of the step's close read their line by it too.
+pub(crate) fn logged(run: impl FnOnce()) -> String {
     let lines = Logged::default();
     let writer = lines.clone();
     let subscriber = tracing_subscriber::fmt()

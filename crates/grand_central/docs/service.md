@@ -432,6 +432,12 @@ The stock image holds neither command, so the provider cannot start there: run i
   The worker keeps its id, and with it the work that runs on it, its health and each gateway's veto.
   The first decision behind the registration's answer reads the new window.
 
+- A found worker's row states whether the worker takes images, by its `supports_vision` label.
+  A label of `false` states that it takes none.
+  Any other value, or no such label, states that it takes them, as a gateway's own selection reads that label.
+
+- A registration whose label moves that word writes the row in place, as one that moves the window does.
+
 ### What a pass does not register
 
 - A worker that requires mTLS is not registered by a controller that was started with no [client identity](#the-client-identity): every probe of it fails.
@@ -784,13 +790,13 @@ The call takes no principal.
   The session keeps the last one, and `GetPolicySpec` lists it for each gateway whose session stands.
 
 - A `Hello` on protocol 3 that counts a lease or a pin is followed by its `HelloPage` frames, ahead of the `Welcome`.
-  The controller restores the single leases they list, and `Welcome.leases_restored` counts them.
+  The controller restores the single leases and the pairs' sides they list, and `Welcome.leases_restored` counts them.
 
 - It restores the session pins they list behind the leases, and `Welcome.pins_restored` counts them.
-  Nothing of a pair is restored.
+  No pair's pin is restored.
   [When a gateway meets a new leader](guarantees.md#when-a-gateway-meets-a-new-leader) has the rules.
 
-- A gateway that follows a controller through this crate lists its single leases on those pages, to a replica whose `Leader` answer offers protocol 3.
+- A gateway that follows a controller through this crate lists its single leases on those pages, to a replica whose `Leader` answer offers protocol 3, and no pair's yet.
   It lists its sessions' pins behind them: where each keyed single request was last sent.
 
 **`Decide`.**
@@ -812,6 +818,9 @@ The call takes no principal.
 
 - A `pd-pair` or an `epd` binding's canary decides a pair there too, at the pair's first frame: under `epd`, the encode request's.
   The lease keeps whether the canary took the pair, and the decode call that names the lease follows it, whatever that call's frame states.
+
+- An `epd` canary's profile for the encode side (`canary.profiles.encode`) places each item of a request the canary takes there too.
+  One frame's answer names the pair and each item's encoder, and the canary takes both or neither.
 
 - A decode call its lease refuses gives `Busy` under a reason of its own.
 
@@ -861,6 +870,18 @@ The call takes no principal.
 - That host still asks the controller.
   Its frames state the key its kept spec reads, or none where that spec names no key source.
   The controller pins a frame by the key it states, under its own spec's rule, and pins none that states no key.
+
+- The profile a request names is the one its frame states (`DecideRequest.named_profile`), over a session of protocol 3.
+  Under a binding that says [`override: allowed`](policy-spec.md#a-request-that-names-its-profile), that profile decides the frame.
+
+- A locked binding ignores the name.
+  A name the binding cannot take is shed as declined, under `profile-override`.
+  A frame's name is 256 bytes at most.
+
+- A client of an older protocol states no name, and its requests go to their bindings' own profiles.
+
+- The controller pushes such a spec too.
+  A host whose catalog does not say `naming_profiles` refuses the push by `bindings[N].override`, and its own engine keeps the spec it ran before.
 
 **A request's end.**
 A `Completed` frame on `Session` ends the side of the lease it names.
@@ -1372,11 +1393,13 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 - Candidate positions stay with the controller.
 
 - A shed keeps its stage where that is one a demand sheds under: `wires`, `vision`, `references`, `pipeline`, `context-window` or `decoding`.
-  Any other stage reads `controller`, but for three names of the engine's own.
+  Any other stage reads `controller`, but for four names of the engine's own.
 
-- A shed keeps those three names too.
+- A shed keeps those four names too.
   `binding` is for a request that no binding takes, and `target-worker` for a request whose named worker cannot take it.
-  `decode-later` is for an encode request whose later decode is declined.
+
+- `decode-later` is for an encode request whose later decode is declined.
+  `profile-override` is for a request that names a profile its binding cannot take.
 
 - An answer the handle cannot read returns `DecisionUnavailable::Unsent` and the link releases its leases as late.
 
@@ -1540,6 +1563,15 @@ let placement = asked.place(&request)?;
 - Its decode call stands in two halves too.
   The next section has it.
 
+- A request that names its profile is asked with `InProcess::place_asked_overriding`, which takes the name.
+  `place_asked` is that call with an empty name.
+
+- The answer keeps the name.
+  Where the host's engine decides the request, it decides by the name, as `InProcess::place_overriding` does.
+
+- A name over 256 bytes crosses in no frame.
+  The host's engine decides that request.
+
 - An `Asked` that is dropped unplaced releases the answer's lease.
 
 ## Asking a pair's decode again under a controller
@@ -1571,6 +1603,9 @@ placement.decode_placed(asked, &request)?;
 
 - A session welcomed outside the range its hello offered is sent no decode call.
   The link reads the protocol of the session that takes the frame, as it queues it.
+
+- The frame states the profile the pair's request named, as the host's spec in force writes that name.
+  A lease keeps no name.
 
 **The second half.**
 
@@ -1621,6 +1656,11 @@ With the `follower` feature, a host can keep a copy of the controller's worker r
 
 - `Watcher::new(store, objects)` takes the store and the host's `Objects`, and the watcher writes each row through them.
   So a change's worker object stands when the event that told it returns, and a snapshot's rows stand when its last page does.
+
+- A snapshot that names a worker's address under another id hands the address over at that row's write: the old object leaves as the new one is put.
+  So a model of two workers or more keeps one in the host's registry through the snapshot of a controller started anew.
+
+- A model of one worker stands with none between that worker's two writes of the registry.
 
 - Use `Watcher::open_on(&link)` to take the snapshot and the changes that follow it over the link's channel.
 

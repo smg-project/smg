@@ -360,6 +360,68 @@ fn an_epd_bindings_sessions_rule_stands_beside_a_match_and_its_canary_stays_refu
     }
 }
 
+/// A routing key and a shadow on an `epd` binding stay refused beside a
+/// match on the request, each by its path and in words that name the `epd`
+/// plan, as a pair's are in the pair's: an encode request's pass decides
+/// its pair by the pair's own decision. The key is refused in the plan's
+/// words under a host that keys a request by the request's own binding,
+/// and in the words of every plan over the stock catalog. The shadow is
+/// refused in the plan's words over both. An `epd` binding states each
+/// under no match, as before.
+#[test]
+fn an_epd_bindings_routing_key_and_its_shadow_beside_a_match_are_refused_by_their_paths() {
+    const KEYED: &str = "a routing key on a binding of the epd plan in a document that matches by a fact of the request";
+    const EVERY_PLAN: &str = "a routing key in a document that matches by a fact of the request";
+    const SHADOWED: &str =
+        "a shadow on a binding of the epd plan in a document that matches by a fact of the request";
+    const KEY: &str = r#","routing_key":{"sources":[{"rid":true}]}"#;
+    const SHADOW: &str = r#","shadow":{"prefill":"third"}"#;
+    let stock = StageRegistry::builtin();
+    let by_binding = StageRegistry::builtin().keying_by_binding();
+    // No side of the bindings names `third`: a shadow's profile decides
+    // for no live request.
+    let profiles = r#"{"encode":"first","prefill":"second","decode":"second"}"#;
+    let asks = |stated: &str| format!(r#"{{{SIZED},"plan":"epd","profiles":{profiles}{stated}}}"#);
+    // On the `epd` binding that asks, and on one that asks nothing.
+    let on_each = |stated: &str| {
+        [
+            format!("{},{}", asks(stated), rest(profiles, "")),
+            format!("{},{}", asks(""), rest(profiles, stated)),
+        ]
+    };
+    for (at, bindings) in on_each(KEY).iter().enumerate() {
+        let path = format!("bindings[{at}].routing_key");
+        assert_eq!(
+            lacks(refusal(bindings, &by_binding)),
+            (path.clone(), KEYED),
+            "{bindings}"
+        );
+        assert_eq!(
+            lacks(refusal(bindings, &stock)),
+            (path, EVERY_PLAN),
+            "{bindings}"
+        );
+    }
+    for (at, bindings) in on_each(SHADOW).iter().enumerate() {
+        let path = format!("bindings[{at}].shadow");
+        for catalog in [&stock, &by_binding] {
+            assert_eq!(
+                lacks(refusal(bindings, catalog)),
+                (path.clone(), SHADOWED),
+                "{bindings}"
+            );
+        }
+    }
+    // Under no match an `epd` binding states each, as before.
+    for stated in [KEY, SHADOW] {
+        let plain = rest(profiles, stated);
+        for catalog in [&stock, &by_binding] {
+            let validated = document(&plain).validate_in(catalog, &[]);
+            assert!(validated.is_ok(), "{plain}: {:?}", validated.err());
+        }
+    }
+}
+
 /// A question of an `epd` model alone is answered by the first binding the
 /// model's requests can take, where those bindings answer it alike: whether
 /// a phase is a side of the plan, the decode profile, and what the model's

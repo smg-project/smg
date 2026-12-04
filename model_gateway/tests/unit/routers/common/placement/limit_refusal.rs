@@ -5,7 +5,7 @@
 //! reads what the judge makes of it.
 
 use axum::http::StatusCode;
-use smg_grand_central::engine::{ADMISSION, ADMISSION_LIMIT};
+use smg_grand_central::engine::ADMISSION_LIMIT;
 
 use super::{
     tests::{one_pair, pairs_of, pd_registry, MODEL},
@@ -94,15 +94,15 @@ fn a_pool_nobody_is_in_keeps_its_answer_under_a_limits_refusal() {
     );
 }
 
-/// The name decides. The same reason under another name is no limit's
+/// The name decides. The same reason under a stage's name is no limit's
 /// refusal: it is answered as a shed under that name was before.
 #[test]
 fn the_same_reason_under_another_name_is_answered_as_before() {
-    let held = shed(ShedReason::FlowLimit, ADMISSION, 7);
-    assert_eq!(SingleMiss::of(&held), SingleMiss::Shed(ADMISSION));
-    let verdict = single(&held);
+    let other = shed(ShedReason::FlowLimit, "has-room", 7);
+    assert_eq!(SingleMiss::of(&other), SingleMiss::Shed("has-room"));
+    let verdict = single(&other);
     assert!(
-        matches!(verdict, PlacementFailure::ShedUnder(ADMISSION)),
+        matches!(verdict, PlacementFailure::ShedUnder("has-room")),
         "{verdict:?}"
     );
 }

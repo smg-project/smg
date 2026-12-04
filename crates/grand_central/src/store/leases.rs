@@ -293,17 +293,6 @@ impl LeaseRecord {
         self.picked.at(self.target, self.lease.target_index, index)
     }
 
-    /// The index at which the pick holds the target `page` books, as a
-    /// `Dispatched` names it ([`Self::target_at`]): `page` is what a
-    /// gateway's page states of the lease. `None` where this pick holds
-    /// no such target.
-    #[cfg(feature = "controller")]
-    pub(crate) fn place_of(&self, page: &Self) -> Option<u8> {
-        let named = page.target_at(page.lease.target_index)?;
-        let mut places = (0..).map_while(|at| Some((at, self.target_at(at)?)));
-        places.find_map(|(at, held)| (held == named).then_some(at))
-    }
-
     /// The record's own lease, a single's or a pair's prefill side, as the
     /// store tells of it at a dispatch and at an end: it names the worker
     /// the record books ([`Lease::booked`]), whatever the lease on file
@@ -344,6 +333,21 @@ impl Sides {
             Some(decode) if side == Side::Decode => decode.target_at(index),
             _ => self.record.target_at(index),
         }
+    }
+
+    /// The index at which this lease's pick holds the target `page` books
+    /// on `side`, as a `Dispatched` on that side names it
+    /// ([`Self::target_of`]): `page` is what a gateway's pages state of the
+    /// lease. `None` where the pick holds no such target on that side.
+    #[cfg(feature = "controller")]
+    pub(crate) fn place_of(&self, page: &Self, side: Side) -> Option<u8> {
+        let own = match page.decode {
+            Some(decode) if side == Side::Decode => decode.target_index,
+            _ => page.record.lease.target_index,
+        };
+        let named = page.target_of(side, own)?;
+        let mut places = (0..).map_while(|at| Some((at, self.target_of(side, at)?)));
+        places.find_map(|(at, held)| (held == named).then_some(at))
     }
 
     /// The lease `side` names and where that side stands. A pair holds a

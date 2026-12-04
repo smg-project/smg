@@ -63,6 +63,14 @@
 //! books its part and is placed at once (the bench's `admitted` file).
 //! `--admission enforced-unheld` names one under `enforce` that holds no
 //! band of theirs.
+//! `--limit admission` has the cell's binding name an admission that is on
+//! and states one limit by admission, of amounts no run reaches: each
+//! request is charged in its one counter and placed. `--limit tenant`
+//! states the limit by tenant, and each request of the placing call
+//! states one of 1,024 tenants by its turn's seed (`--entry place` alone).
+//! `--limit no-tenant` states the same limit over requests that state no
+//! tenant: each passes it uncounted. With no `--admission` the admission
+//! states the limit and no line.
 //! `--labels N` has the cell's binding list one label, which the first
 //! worker of each `N` of the list carries: each request is then held to
 //! those workers. Under the cells `round_robin`, `random` and
@@ -963,6 +971,17 @@ const CELLS: &[Cell] = &[
         document: drawn_by_size,
         ..Cell::PLAIN
     },
+    // The `power_of_two_by_size` cell beside the document's one profile
+    // that reads a hash ring, bound to prompts no turn is as long as. By
+    // the one call each turn lends its ring and is stated its heads'
+    // places by its model's word, and the profile that decides it reads
+    // none of them. Counted against `power_of_two_by_size`, the same turn
+    // under a document that reads no ring.
+    Cell {
+        name: "power_of_two_by_size_beside_a_ring",
+        document: drawn_beside_a_ring,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "power_of_two_requests",
         document: two_by_requests,
@@ -1164,6 +1183,23 @@ fn drawn_by_size() -> PolicySpec {
     let sized = &mut document.bindings[0];
     sized.matcher.prompt_tokens = serde_json::from_str(r#"{"max":1000000}"#).ok();
     document.bindings.push(rest);
+    document
+}
+
+/// The `power_of_two_by_size_beside_a_ring` cell's document: that of
+/// `power_of_two_by_size` behind a binding that takes the model's prompts
+/// of a million tokens and more for the profile of the `prefix_hash`
+/// preset, which places by a prompt's heads on a hash ring. No turn of the
+/// cell is that long: the binding of `power_of_two_by_size` takes each.
+fn drawn_beside_a_ring() -> PolicySpec {
+    let mut document = drawn_by_size();
+    let ring = preset("prefix_hash").profiles.into_values().next();
+    let ring = ring.expect("the preset's profile");
+    document.profiles.insert("ring".to_owned(), ring);
+    let mut long = document.bindings[0].clone();
+    long.profile = Some("ring".to_owned());
+    long.matcher.prompt_tokens = serde_json::from_str(r#"{"min":1000000}"#).ok();
+    document.bindings.insert(0, long);
     document
 }
 
@@ -1619,6 +1655,10 @@ struct Run {
     /// The place of the binding that lists that label, where it is not the
     /// cell's own.
     labels_at: Option<usize>,
+    /// The key of the one limit the cell's admission states, and whether
+    /// the cell's requests state a tenant: the bench's `admitted` file
+    /// reads it.
+    limit: Option<admitted::Limit>,
     /// How many lists of the cell's workers a caller asks by turns: one, or
     /// two.
     lists: u64,
@@ -1665,6 +1705,7 @@ fn run() -> Run {
         holders: 0,
         labels: 0,
         labels_at: None,
+        limit: None,
         lists: 1,
         live_gates: false,
         no_room: 0,
@@ -1711,6 +1752,7 @@ fn run() -> Run {
             "--holders" => run.holders = number() as usize,
             "--labels" => run.labels = number() as usize,
             "--labels-at" => run.labels_at = Some(number() as usize),
+            "--limit" => run.limit = Some(admitted::Limit::named(&value)),
             "--lists" => run.lists = number(),
             "--live-gates" => run.live_gates = number() != 0,
             "--no-room" => run.no_room = number() as usize,
@@ -2138,12 +2180,24 @@ fn main() {
             });
             return;
         }
+        if admitted::states_tenants(&run) {
+            assert!(run.entry == "place", "--limit tenant at the entry `place`");
+            measure(&run, &host, upkeep, publish, converted, |seed| {
+                ask(beside);
+                place::of_tenant(&host, seed)
+            });
+            return;
+        }
         measure(&run, &host, upkeep, publish, converted, |_| {
             ask(beside);
             place::one::<false, false>(&host, rule, ring)
         });
         return;
     }
+    assert!(
+        !admitted::states_tenants(&run),
+        "--limit tenant takes the entry `place`: the engine's own entry states no tenant here"
+    );
     // The cell's workers published a second time: a list of its own, asked
     // ahead of each turn's own decision (`--lists 2`).
     assert!(matches!(run.lists, 1 | 2), "one list or two");

@@ -2915,11 +2915,10 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
 /// A canary names its profiles as its binding names its own: one `profile`
 /// or `profiles.single` under the `single` plan, and `profiles` by side
 /// under `pd-pair` and `epd`, where a side left out keeps the binding's
-/// profile. A
+/// profile. Under `epd` the encode side is one of them. A
 /// form the plan does not take is refused in the sentence the binding's own
 /// profiles get for it, behind the canary's path. What is not in a build
-/// keeps "is not in this build": a canary profile of the `epd` plan's
-/// encode side, a catalog that does not
+/// keeps "is not in this build": a catalog that does not
 /// say a later decode is handed its pair's first decision (the stock table
 /// among them), and a side's profile the engine cannot run in its live
 /// profile's place, by that side's path.
@@ -3006,9 +3005,9 @@ fn a_canary_names_its_profiles_as_its_binding_does() {
             name: "nope".into(),
         })
     );
-    // Under `epd` the canary is its pair's: by side, either side or both,
-    // over the same catalog. The stock table refuses each by the canary's
-    // path.
+    // Under `epd` the canary names its pair's two sides and its encode
+    // side: any one of the three or several, over the same catalog. The
+    // stock table refuses each by the canary's path.
     let sides = r#""plan":"epd","profiles":{"encode":"p","prefill":"p","decode":"p"}"#;
     let epd = |canary: &str| spec_with_binding(&format!(r#"{{{sides},"canary":{canary}}}"#));
     let lacks = "a canary under the epd plan";
@@ -3016,21 +3015,36 @@ fn a_canary_names_its_profiles_as_its_binding_does() {
         r#"{"prefill":"q"}"#,
         r#"{"decode":"q"}"#,
         r#"{"prefill":"q","decode":"q"}"#,
+        r#"{"encode":"q"}"#,
+        r#"{"encode":"q","decode":"q"}"#,
     ] {
         let taken = epd(&format!(r#"{{"profiles":{sides},"percent":5}}"#));
         assert_eq!(taken.validate_in(&says, &[]).err(), None, "{sides}");
         assert_eq!(not_in_build(&taken), (at(""), lacks), "{sides}");
     }
-    // It names no profile for the encode side: the key is refused by its
-    // own path where the canary is taken, and with the canary elsewhere.
-    let third = epd(r#"{"profiles":{"encode":"q","decode":"q"},"percent":5}"#);
+    // The encode side's profile is found by its own path, as each side's
+    // is. A name is looked up ahead of what a build lacks, so the stock
+    // table answers the same.
+    let lost = epd(r#"{"profiles":{"encode":"nope"},"percent":5}"#);
+    let unknown = || SpecError::UnknownProfileAt {
+        path: at(".profiles.encode"),
+        name: "nope".into(),
+    };
+    assert_eq!(lost.validate_in(&says, &[]).err(), Some(unknown()));
+    assert_eq!(lost.validate().err(), Some(unknown()));
+    // No rule places an item. So a picker that leaves the placement to the
+    // sessions rule is refused on the canary's encode side, by that side's
+    // path, as on the binding's own.
+    let mut ruled = epd(r#"{"profiles":{"encode":"sticky"},"percent":5}"#);
+    let mut sticky = ruled.profiles["q"].clone();
+    sticky.pick = "manual".into();
+    ruled.profiles.insert("sticky".into(), sticky);
     let (path, what) = (
         at(".profiles.encode"),
-        "a canary profile of the encode side",
+        "a picker that places by the sessions rule on the encode side",
     );
-    let refused = third.validate_in(&says, &[]).err();
+    let refused = ruled.validate_in(&says, &[]).err();
     assert_eq!(refused, Some(SpecError::NotInBuild { path, what }));
-    assert_eq!(not_in_build(&third), (at(""), lacks));
     // A canary by tenants under `epd` is taken as a pair's is, over a
     // catalog that states a request's tenant: an encode request states its
     // caller as a pair does. Over a catalog that states none, the list is
@@ -3714,13 +3728,13 @@ fn a_document_with_every_section_round_trips_and_writes_the_stage_forms() {
     assert!(written.contains(r#""pick":{"best-with-temperature":{"temperature":0.05}}"#));
     assert!(written.contains(r#""override":"allowed""#));
     // The shape is whole; this build lacks the stages, in document order.
-    // The uncached credit beside the hash index is none of them.
+    // The uncached credit beside the hash index is none of them, and
+    // neither is the document's one profile that reads a hash ring by a
+    // prompt's heads: the first is the tenant its pair's binding matches
+    // by, under a host that states none.
     assert_eq!(
         not_in_build(&spec),
-        (
-            "profiles.cache_aware".to_string(),
-            "a hash ring in a document that matches by a fact of the request"
-        )
+        ("bindings[0].match.tenant".to_string(), "the tenant matcher")
     );
     let yaml = serde_yaml::to_string(&spec).expect("yaml");
     let from_yaml: PolicySpec = serde_yaml::from_str(&yaml).expect("yaml round trip");

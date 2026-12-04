@@ -50,6 +50,8 @@ use super::members::{EncodeColumns, Members, Stated};
 use super::object::runtime;
 #[cfg(feature = "in-process")]
 use super::reach::{ListReach, Reach};
+#[cfg(feature = "controller")]
+use super::sent_trees::SentTrees;
 use super::{
     found::{as_built, engine_of, untold_engine_id},
     kv_tables::KvTables,
@@ -168,6 +170,12 @@ struct Held {
     /// order is this entry's, then the tables' own. Nothing of the tables
     /// calls the holder.
     tables: Option<Arc<KvTables>>,
+    /// The host's trees of the prompts it sent, where it handed any. A
+    /// row that leaves is told to them by its object's address, inside
+    /// this entry's lock: the trees queue the address under a lock of
+    /// their own, the last in that order, and walk no tree in this turn.
+    #[cfg(feature = "controller")]
+    sent: Option<Arc<SentTrees>>,
 }
 
 impl Held {
@@ -214,7 +222,12 @@ impl Held {
     /// it wrote. A row that leaves goes through here, at its object's end
     /// and where its next life takes its object's place.
     fn leave(&mut self, id: WorkerId) {
-        // The rank first: it is found by the row's object.
+        // The trees first: the address is the standing object's.
+        #[cfg(feature = "controller")]
+        if let (Some(sent), Some((_, laid))) = (&self.sent, self.objects.get(&id)) {
+            sent.left(laid.object.url());
+        }
+        // The rank next: it is found by the row's object.
         self.unrank(id);
         self.replace(id, None);
         if let Some(tables) = &self.tables {
@@ -718,6 +731,25 @@ impl<G: Generation> Objects<G> {
         self.held.read().tables.clone()
     }
 
+    /// Hand the holder the host's trees of the prompts it sent. The holder
+    /// tells them each row that leaves, by its object's address, so a
+    /// tree names no worker that left past its next pass. A holder handed
+    /// none tells nobody, which suits a host that lends its engine no
+    /// tree.
+    #[cfg(feature = "controller")]
+    #[must_use]
+    pub(crate) fn with_sent_trees(mut self, trees: Arc<SentTrees>) -> Self {
+        self.held.get_mut().sent = Some(trees);
+        self
+    }
+
+    /// The trees the host handed the holder ([`Self::with_sent_trees`]),
+    /// where it handed any.
+    #[cfg(feature = "controller")]
+    pub(crate) fn sent_trees(&self) -> Option<Arc<SentTrees>> {
+        self.held.read().sent.clone()
+    }
+
     /// State the overload switch of the host's document in force: whether
     /// the defaults of [`Self::with_overload_thresholds`] are stated at
     /// all. Off, the object of an engine's row states its row's own
@@ -1063,7 +1095,25 @@ impl<G: Generation> Objects<G> {
     /// facts. The facts are compared beside it, read back off the object. A row that
     /// stands so may still be another life, made by another or admitted at
     /// another time: its object stays, and its entry is stated again.
+    ///
+    /// A row that went whose URL a row of the cut takes is not dropped
+    /// first. It leaves at that row's put, behind the build of the object
+    /// laid in its place ([`Self::put_beside`]). So a cut that names every
+    /// address under another id leaves a model of two workers or more one
+    /// of them at every write of the registry. One that no put ended is
+    /// dropped behind the lays: no object outlives the cut that dropped
+    /// its row.
     fn reconcile(&self, rows: &[WorkerRow], gone: Vec<WorkerId>) {
+        let taken: HashSet<&str> = if gone.is_empty() {
+            HashSet::new()
+        } else {
+            rows.iter().map(|row| row.facts.key.as_str()).collect()
+        };
+        let replaced = |id: &WorkerId| {
+            let object = self.object_of(*id);
+            object.is_some_and(|object| taken.contains(object.url()))
+        };
+        let (replaced, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(replaced);
         for id in gone {
             self.end(id);
         }
@@ -1075,6 +1125,9 @@ impl<G: Generation> Objects<G> {
             } else {
                 self.lay(row);
             }
+        }
+        for id in replaced {
+            self.end(id);
         }
     }
 

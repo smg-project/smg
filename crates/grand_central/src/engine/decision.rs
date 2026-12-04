@@ -1306,15 +1306,17 @@ pub const ADMISSION: &str = "admission";
 pub const ADMISSION_CLOSED: &str = "admission-closed";
 
 /// The name kept for a request that a limit of its admission refuses: an
-/// admission states its limits in the list `limits`. No build counts a
-/// limit yet, and none sheds under the name.
+/// admission states its limits in the list `limits`. A limit is counted
+/// and refuses no request yet, so no build sheds under the name.
 pub const ADMISSION_LIMIT: &str = "admission-limit";
 
 /// The name a request that names its profile is declined under
 /// ([`ShedReason::PolicyDeclined`]): its binding says `override: allowed`,
-/// and the name is of no profile that binding could name. The call that
-/// takes a name says it (`InProcess::place_overriding`). A caller that
-/// reads the name may answer that no retry changes it.
+/// and the name is of no profile that binding could name. Each call that
+/// takes a name says it (`InProcess::place_overriding`,
+/// `InProcess::place_asked_overriding`), and so does a controller of a
+/// frame that states one. A caller that reads the name may answer that no
+/// retry changes it.
 pub const PROFILE_OVERRIDE: &str = "profile-override";
 
 /// Whether `name` is one of the engine's own refusal words: a name the

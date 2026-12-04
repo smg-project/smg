@@ -46,7 +46,7 @@ fn a_shadow_of_another_ring_form_is_lent_no_ring() {
 
 /// [`Lent`], with a count of its walks.
 #[derive(Debug)]
-struct Walked(Lent, AtomicU32);
+pub(super) struct Walked(pub(super) Lent, pub(super) AtomicU32);
 
 impl LentRing for Walked {
     fn position(&self, key: &str) -> u64 {

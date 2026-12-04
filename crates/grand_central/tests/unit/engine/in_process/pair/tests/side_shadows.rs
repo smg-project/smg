@@ -652,6 +652,33 @@ fn an_entry_that_lends_no_room_asks_no_sides_shadow() {
     assert_eq!(again_kinds(&host), [0, 1, 0, 0]);
 }
 
+/// The entry that issues no lease asks a pair's sides where it is lent
+/// room for their words, and counts none itself: its caller counts the two
+/// behind its own filing of the pick's leases. A caller that holds no word
+/// counts none.
+#[test]
+fn the_entry_that_issues_no_lease_asks_its_sides_shadows_where_it_is_lent_room() {
+    let (host, seen) = bed([Rule::Place(0); 2], [Some(Rule::Place(1)); 2]);
+    let classes = every(2, 2);
+    let (asks, now) = (host.asks(&classes, true), Instant::now());
+    let mut said = [None; 2];
+    let room = Some(&mut said);
+    let lent = host.engine.decide_without_lease_beside(&asks, now, room);
+    let (decision, single) = lent.expect("a decision");
+    assert!(decision.pick().is_some());
+    assert_eq!(single, None);
+    assert_eq!(seen.asks(), [1, 1]);
+    let kinds = said.map(|said| said.map(|said| said.kind));
+    assert_eq!(kinds, [Some(ShadowKind::OtherTarget); 2]);
+    assert_eq!(side_kinds(&host), [[0; 4]; 2], "none counted yet");
+
+    host.engine.count_sides(said);
+    assert_eq!(side_kinds(&host), [[0, 1, 0, 0]; 2]);
+    host.engine.count_sides([None; 2]);
+    assert_eq!(side_kinds(&host), [[0, 1, 0, 0]; 2]);
+    assert_eq!(again_kinds(&host), [0; 4]);
+}
+
 /// A side's shadow profile that would be handed another column than its
 /// live side's pool carries is not asked: a shadow that reads cached
 /// blocks, beside a side that reads none, is counted as skipped. The other

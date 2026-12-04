@@ -1,7 +1,7 @@
 # A rate limit in a policy spec: a design
 
 **Status: proposed.
-[Build order](#build-order) says which pieces are built, and no build counts a limit yet.**
+[Build order](#build-order) says which pieces are built, and no build refuses a request by a limit yet.**
 A named admission of [the admission step](admission.md) states its `limits`, and this page proposes what a limit there does.
 The SMG gateway's own tenant rate limiter stays as it is, and [Beside the gateway's own limiter](#beside-the-gateways-own-limiter) says how the two run together.
 [Decisions for the maintainer](#decisions-for-the-maintainer) lists every open choice.
@@ -22,7 +22,7 @@ Now an admission may state limits alone, and [The spec](#the-spec) names each ro
 
 2. A limit counts for each tenant, or for the admission as a whole.
 
-3. The engine charges a request once, at its first decision: one request, and its prompt's tokens.
+3. The engine charges a request once, at its first decision: one request, and the tokens of its body as its host states them.
 
 4. A request that its budgets cover goes on to the hold, where its admission has one, and then to its profile.
 
@@ -155,8 +155,9 @@ All tenants together may send thirty million tokens a minute: that limit is only
   The gateway's limiter keeps its own in the same way.
 
 - **Tokens at the decision.**
-  A limit charges the prompt's tokens.
-  On main the gRPC routes alone report a lease's tokens.
+  A limit charges the body's own size, as its host states it.
+  A request that states none is charged one request and no token.
+  On main the gRPC routes report a lease's tokens, and under a limit of tokens so do four HTTP routes.
   Until a limit trues up by them, a budget of tokens is a budget of prompt tokens.
 
 - **Tokens at the end.**
@@ -262,9 +263,8 @@ A tenant then gets two budgets at most: the controller's, and the gateways' toge
   A door without it reads `controller`, and its gateway answers 503, as today.
 
 - The wire has a field for a request's tenant, size, attempt and phase, and for a lease's token counts.
-  On main a gateway fills the size, the attempt and the phase.
-  It fills a tenant only under a spec that reads one: piece 6.
-  It fills the token counts over gRPC alone: piece 4.
+  A gateway fills the size, attempt and phase.
+  It fills a tenant under a spec that reads one (piece 6), and the token counts on the routes that piece 4 names.
 
 - A new leader starts every counter full.
   No counter is replicated.
@@ -336,6 +336,8 @@ The request still charges every other limit that has room, so a limit under tria
 | More tenants than a limit counts. | Past 65,536 tenants a new one passes that limit uncounted, so no tenant pays for strangers. A limit `by: admission` still bounds them all. The bound's WARN says so. |
 | Many limits fill a host's memory. | Each limit's bound is its own. Under one bound for all, a road that decision 3 names, one admission's flood would take another's counters. [Cost](#cost) states the worst sum. |
 | A prompt's size is an estimate. | A limit charges what the host states. A gateway states its own limiter's count: an estimate on HTTP, exact on gRPC. The lease's end corrects it. |
+| A host states no body size. | Its requests are charged no token, so a limit of tokens bounds nothing for them. A host that links the library states the size with each request. |
+| A limit of tokens ends the unread road. | A gateway then reads, parses and holds each body that main passes unread, up to the payload limit. One it cannot parse gets the gateway's 400. |
 | A new leader starts every counter full. | A tenant can spend two budgets in the minute of a change. Not answered: no counter is replicated. |
 | A controller gives no answer. | Each gateway limits alone, by `share`. With `share` at 1, each hands out a whole budget until an answer comes. |
 | A gateway under a controller runs an older spec. | It states no tenant, and maybe no size. Its requests pass a limit by tenant uncounted, with no tokens counted. A limit `by: admission` of requests still bounds them. |
@@ -347,13 +349,17 @@ The request still charges every other limit that has room, so a limit under tria
   A host that asks for one pick of a picker gets none for that model.
 
 - **A request under a limit** pays at its first decision alone: one lookup of its counter for each limit, then the refill, two compares and two subtractions.
-  A counter is an 8-byte fingerprint, and two 8-byte numbers and a 16-byte time at the gateway bucket's widths: 40 bytes.
+  A built counter takes a slot of 32 bytes: an 8-byte fingerprint, two 8-byte numbers and an 8-byte time on the engine's clock.
 
 - **A host's counters.**
-  A limit holds 65,536 at most, and an admission four limits.
-  [The admission step](admission.md) bounds a spec at 16 admissions: 4,194,304 counters.
-  At 40 bytes that is 167,772,160 bytes, about 168 MB, before the table's overhead.
-  Build piece 6 states the built counter's bytes and its table's.
+  A limit holds 65,536 at most, an admission four limits and a spec 16 admissions: 4,194,304 counters.
+  A limit by tenant keeps a counter while its tenant's budget is not full again, a minute behind its last charge at the most.
+  A limit by admission keeps one.
+
+- **Their bytes.**
+  A full limit takes 4,325,632 bytes with its tables where its tenants fall evenly on its 16 tables: 66 bytes a tenant.
+  So 64 full limits take about 277 MB.
+  That sum is arithmetic over the table's layout: no run has measured it.
 
 - **What a limit makes a gateway state.**
   By tenant, each request's tenant: one fingerprint of a key that the gateway already holds.
@@ -428,8 +434,8 @@ The first four are what main lacked when this page landed, and they can start at
 Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway states, and a refusal has its answer.
 
 1. **The gateway states the tenant under a limit.**
-   Built, but for the limit's own ask: main states it where a spec reads one, for a realtime session's set-up and a token count as well.
-   A limit by tenant asks it too, from piece 6 on.
+   Built: main states it where a spec reads one, for a realtime session's set-up and a token count as well.
+   A limit by tenant asks it too, since piece 6.
 
 2. **The gateway states each prompt's own size** under a limit of tokens.
    Built: on HTTP a batch's whole size, ids by their count, and the body's where a header states ids, and on gRPC the exact count.
@@ -437,21 +443,21 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
 
 3. **The gateway answers a limit's refusal.**
    Built: its routes read the refusal and its retry hint through one typed read of the crate, and send the 429.
-   That read is one with the admission step's: the hold adds its names to it.
+   That read is one with the admission step's: it names a full hold and a closed step too.
 
 4. **The routes report use.**
    A lease's end states its tokens in and out.
-   On main the gRPC routes state them: a generation, one that its reader's own stop ended, embeddings and classify.
-   The HTTP roads still state none.
+   Built over gRPC: a generation, one its reader stopped, embeddings and classify.
+   Built over HTTP under a limit of tokens: an answer with usage on chat completions, completions, responses and messages.
+   No other HTTP route states any.
 
 5. **The list's shape.**
    Built: the fields, their checks and the schema, with the admission page's rows turned.
-   An admission that is on and states a limit is still refused.
 
-6. **The counter, log-only**, in a host's own process: both keys and the series.
-   From this piece on, a limit by tenant asks a host for each request's tenant.
-   The piece states the built counter's bytes and its table's.
-   `enforce` is still refused.
+6. **The counter, log-only**, in a host's own process.
+   Built: both keys and the series, in an SMG gateway and a host that links the library.
+   A limit by tenant asks a host for each request's tenant.
+   The standalone service refuses a limit until piece 8, and `enforce` is still refused.
 
 7. **Enforce in a host's own process.**
    The shed and its hint, the one charge a request, and the reason's docs and the contract's comment widened to a budget.

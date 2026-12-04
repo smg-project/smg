@@ -27,14 +27,17 @@
 //! - **Of a pair's model alone** ([`Engine::first_taker`]): the first
 //!   binding that names the model and the phase, whether it asks or not. A
 //!   document's check holds the bindings one model's requests can take to
-//!   one plan, and under a plan of several sides to one decode profile,
-//!   one encode profile and one overload block ([`BesideAPair`]). So the
+//!   one plan, and under a plan of several sides to one encode profile,
+//!   one overload block and one set of labels ([`BesideAPair`]). So the
 //!   first of them answers what a pair is asked ahead of its request's
-//!   facts: whether a phase is a side of a pair, which profile decides a
-//!   decode again, and what a host feeds the encoders. Each of a pair's
-//!   decisions is found by its request, as a single request's is: the
-//!   first one, and a decode decided again. So is the pass of an encode
-//!   request.
+//!   facts, where they state it alike: whether a phase is a side of a
+//!   pair, the labels a pair is held to, and what a host feeds the
+//!   encoders. Under the `epd` plan they state one decode profile too.
+//!   Under the `pd-pair` plan their decode profiles may differ: what a
+//!   host asks of a model's decode side is answered for each of them
+//!   ([`Engine::asked_pair_side`]). Each of a pair's decisions is found by
+//!   its request, as a single request's is: the first one, and a decode
+//!   decided again. So is the pass of an encode request.
 
 use std::cell::Cell;
 
@@ -183,6 +186,8 @@ impl ByModel {
     fn asking(asked: Box<[RequestMatch]>) -> Self {
         Self {
             asked,
+            #[cfg(feature = "in-process")]
+            decode_by_first: true,
             ..Self::over(&[])
         }
     }
@@ -287,6 +292,45 @@ impl ByModel {
         let at = self.find_or(bindings, model, phase, miss)?;
         bindings.get(at)
     }
+
+    /// A miss's answer to the question of a model's decode profile
+    /// ([`Engine::decode_profile_of`]): the place of the first binding
+    /// that names `model` at a pair's prefill, whatever it asks of a
+    /// request, as [`Self::first_named`] answers. Where the engine was
+    /// told that two `pd-pair` bindings name a decode profile each for one
+    /// request, that binding answers only where it asks nothing of a
+    /// request or its plan is `epd`: the bindings its requests can take
+    /// then name one decode profile. `None` for any other, and under a
+    /// document that states no request field: its table held every
+    /// binding.
+    ///
+    /// Cold and out of line, as [`Self::unasked`] is. It tests one word
+    /// ahead of the walk, as [`Self::first_named`] tests the list.
+    #[cold]
+    #[inline(never)]
+    #[cfg(feature = "in-process")]
+    fn first_decoding(&self, bindings: &[Entry], model: &str) -> Option<usize> {
+        if self.decode_by_first {
+            return first(bindings, model, Phase::Prefill);
+        }
+        let at = self.first_named(bindings, model, Phase::Prefill)?;
+        let alike =
+            self.asks(at).is_none() || matches!(bindings[at].binding.plan, Plan::Epd { .. });
+        alike.then_some(at)
+    }
+
+    /// The first binding a request of `model` can take at a pair's
+    /// prefill, for the question of the model's decode profile
+    /// ([`Engine::first_decoder`]), by this table. Out of line, as
+    /// [`Self::first_taker`] is, and that lookup but for its miss
+    /// ([`Self::first_decoding`]).
+    #[inline(never)]
+    #[cfg(feature = "in-process")]
+    fn first_decoder<'a>(&self, bindings: &'a [Entry], model: &str) -> Option<&'a Entry> {
+        let miss = || self.first_decoding(bindings, model);
+        let at = self.find_or(bindings, model, Phase::Prefill, miss)?;
+        bindings.get(at)
+    }
 }
 
 /// The place of the first of `bindings` that names `model` and `phase`,
@@ -371,6 +415,31 @@ impl<'a> BesideAPair<'a> {
             && [Phase::Prefill, Phase::Decode]
                 .into_iter()
                 .any(|phase| self.share_at(first, second, phase))
+    }
+
+    /// Whether two bindings of the `pd-pair` plan that one request can be
+    /// taken by ([`Self::share`]) name a decode profile each. Under a
+    /// document where none do, the first binding a model's requests can
+    /// take names the decode profile of each of them, and the engine
+    /// answers for a model by it ([`Engine::decode_profile_of`]). The
+    /// engine is told behind its build ([`Engine::decode_by_request`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn decodes_apart(&self) -> bool {
+        let decode = |at: usize| {
+            let binding = &self.bindings[at];
+            let pairs = matches!(binding.plan, Plan::PdPair);
+            pairs.then(|| binding.decode_profile.unwrap_or(binding.profile))
+        };
+        (0..self.bindings.len()).any(|first| {
+            let Some(own) = decode(first).filter(|_| self.asks(first)) else {
+                return false;
+            };
+            // No binding behind `last` shares a request with this one.
+            let last = self.reach(first).min(self.bindings.len() - 1);
+            (first + 1..=last).any(|second| {
+                decode(second).is_some_and(|other| other != own) && self.share(first, second)
+            })
+        })
     }
 
     /// Whether one request of `phase` can be taken by the binding at
@@ -685,6 +754,25 @@ impl Engine {
         self.by_model = Some(Box::new(ByModel::asking(asked.into())));
     }
 
+    /// Says that two bindings of the `pd-pair` plan that one request can
+    /// be taken by name a decode profile each
+    /// ([`BesideAPair::decodes_apart`]). The validator calls it behind
+    /// [`Self::match_requests`], which made the table this word is kept
+    /// in. A binding of another plan than `epd` that asks a fact of a
+    /// request then answers no decode profile for its model
+    /// ([`ByModel::first_decoding`]): the profile that picked a pair's
+    /// decode side is asked of the pair's request
+    /// ([`Self::decode_profile_by`]). An engine it is not called on
+    /// answers for a model by the first binding the model's requests can
+    /// take ([`Self::decode_profile_of`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn decode_by_request(&mut self) {
+        debug_assert!(self.matches_requests(), "told what its bindings ask");
+        if let Some(by_model) = self.by_model.as_deref_mut() {
+            by_model.decode_by_first = false;
+        }
+    }
+
     /// What a decision of `phase` under `entry` reads, whose profile for
     /// the phase stands at `index`: the needs of its live and shadow
     /// stages and of its sessions rule, and the profile's marks.
@@ -716,16 +804,102 @@ impl Engine {
         }
     }
 
+    /// The binding the request of `facts` resolves to at its own phase
+    /// ([`Self::entry_of`]), and its place where the engine holds a table
+    /// of its bindings ([`ByModel`]), as it does under every document that
+    /// states a request field.
+    ///
+    /// The labels' road states that place for the decision it makes next
+    /// ([`Self::lend_binding`]): the decision is spared the table's
+    /// lookup, and the bindings' walk behind a miss. Under a document the
+    /// engine walks there is no place to state: the walk of a few bindings
+    /// is the whole lookup, and nothing reads a word there.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(super) fn lend_of(&self, facts: &RequestFacts<'_>) -> (Option<&Entry>, Option<usize>) {
+        let phase = facts.phase;
+        // The lookup's own branch says whether there is a place to state:
+        // no test stands behind it.
+        match &self.by_model {
+            Some(by_model) => {
+                let at = by_model.find_of(&self.bindings, facts, phase);
+                (at.and_then(|at| self.bindings.get(at)), at)
+            }
+            None => {
+                let mut bindings = self.bindings.iter();
+                let named =
+                    |entry: &&Entry| entry.binding.matches_as(&entry.glob, facts.model, phase);
+                (bindings.find(named), None)
+            }
+        }
+    }
+
+    /// [`Self::resolve_of`] at the request's own phase, for a decision the
+    /// labels' road may have lent its binding (`Engine::lend_binding`):
+    /// the binding is taken by the place the calling thread's word states,
+    /// and no lookup runs. Every other request's binding is found as
+    /// [`Self::resolve_of`] finds it.
+    ///
+    /// The word is read under the engine's table of its bindings
+    /// ([`ByModel`]), where the lookup branches already, and nowhere else:
+    /// no place is stated under a document the engine walks, and its
+    /// lookup there is the walk, instruction for instruction. A build that
+    /// holds no engine over worker lists states no word, and its lookup
+    /// reads none.
+    ///
+    /// The word stands for the very facts it was stated for, under the
+    /// engine that stated it (`Engine::lent_place`). A debug build holds
+    /// the place it states to the one the lookup finds for those facts.
+    #[inline(always)]
+    pub(super) fn resolve_lent(&self, facts: &RequestFacts<'_>) -> Option<(&Entry, u16, &Profile)> {
+        let phase = facts.phase;
+        // The lookup of `entry_of`, arm for arm, with the word's read in
+        // the table's arm alone.
+        let entry = match &self.by_model {
+            Some(by_model) => {
+                #[cfg(feature = "in-process")]
+                let lent = self.lent_place(facts);
+                #[cfg(not(feature = "in-process"))]
+                let lent = None::<usize>;
+                match lent {
+                    Some(at) => {
+                        debug_assert_eq!(
+                            by_model.find_of(&self.bindings, facts, phase),
+                            Some(at),
+                            "a request is lent the binding its own lookup finds"
+                        );
+                        #[cfg(all(test, feature = "in-process"))]
+                        super::binding_labels::resolved(true);
+                        self.bindings.get(at)?
+                    }
+                    None => {
+                        #[cfg(all(test, feature = "in-process"))]
+                        super::binding_labels::resolved(false);
+                        by_model.entry_of(&self.bindings, facts, phase)?
+                    }
+                }
+            }
+            None => {
+                let mut bindings = self.bindings.iter();
+                bindings.find(|entry| entry.binding.matches_as(&entry.glob, facts.model, phase))?
+            }
+        };
+        let index = profile_index(&entry.binding, phase)?;
+        let profile = self.profiles.get(usize::from(index))?;
+        Some((entry, index, profile))
+    }
+
     /// The first binding a request of `model` can take at `phase`: the
     /// model's own binding where one takes its every request
     /// ([`Self::entry`]), and else the first that names the model and the
     /// phase, which asks a fact of the request. It answers a question of a
     /// model alone where every binding the model's requests can take
     /// answers it alike. A document's check holds a model's pair bindings
-    /// to that: one plan, one decode profile, one encode profile and one
-    /// word for a pool the overload veto empties. Their prefill profiles
-    /// differ, and their sessions rules may: no question of either is
-    /// answered here ahead of a request.
+    /// to that: one plan, one encode profile, one set of labels and one
+    /// word for a pool the overload veto empties, and under the `epd` plan
+    /// one decode profile. Their prefill profiles differ, a pair's decode
+    /// profiles may, and their sessions rules may: no question of any of
+    /// the three is answered here ahead of a request.
     ///
     /// Under a document that states no request field it is the lookup of
     /// a model alone, instruction for instruction, as [`Self::entry_of`]
@@ -736,6 +910,30 @@ impl Engine {
             None => {
                 let mut bindings = self.bindings.iter();
                 bindings.find(|entry| entry.binding.matches_as(&entry.glob, model, phase))
+            }
+        }
+    }
+
+    /// [`Self::first_taker`] at a pair's prefill, for the question of the
+    /// model's decode profile alone ([`Self::decode_profile_of`]). It
+    /// answers as that lookup does under every document but one the engine
+    /// was told of ([`Self::decode_by_request`]): there a table's miss
+    /// answers for no `pd-pair` binding that asks a fact of a request
+    /// ([`ByModel::first_decoding`]). A lookup that finds its binding runs
+    /// what [`Self::first_taker`] runs, and so does a miss under any other
+    /// document.
+    ///
+    /// Out of line: its one caller is a pair's label, whose code a pair's
+    /// call holds. A walk drawn into that call would put the label's code
+    /// out of it.
+    #[inline(never)]
+    #[cfg(feature = "in-process")]
+    pub(super) fn first_decoder(&self, model: &str) -> Option<&Entry> {
+        match &self.by_model {
+            Some(by_model) => by_model.first_decoder(&self.bindings, model),
+            None => {
+                let mut bindings = self.bindings.iter();
+                bindings.find(|entry| entry.binding.matches_as(&entry.glob, model, Phase::Prefill))
             }
         }
     }
@@ -913,6 +1111,46 @@ impl Engine {
         }
     }
 
+    /// What a model's pair bindings hold for `side` where no one binding
+    /// answers for the model ([`Self::pair_side`]'s miss): the union over
+    /// the pair bindings a request of the model can take at its prefill
+    /// ([`Self::takers`]), each one's answer as one binding gives it
+    /// ([`Self::pair_side_of`]). The marks are their union too, as a
+    /// phase's own are ([`Self::asked_reads`]). A request's facts choose
+    /// among those bindings, and each may name a decode profile of its
+    /// own. Nothing under a document that states no request field, and
+    /// for a model no binding names.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn asked_pair_side<const SHADOWED: bool>(
+        &self,
+        model: &str,
+        side: Phase,
+    ) -> (Needs, Marks) {
+        let mut reads = (Needs::default(), Marks::default());
+        for (entry, _) in self.takers(model, Phase::Prefill) {
+            if let Some((needs, marks)) = self.pair_side_of::<SHADOWED>(entry, side) {
+                reads = (reads.0.or(needs), Marks(reads.1 .0 | marks.0));
+            }
+        }
+        reads
+    }
+
+    /// The binding whose decode profile labels a pair's decode side where
+    /// no one binding answers for the model
+    /// ([`Self::decode_profile_by`]): the binding the request of `facts`
+    /// takes at its prefill ([`Self::entry_of`]), which decided the pair.
+    /// Where none takes it, the first binding the model's requests can
+    /// take ([`Self::first_taker`]), as a decode decided again runs
+    /// under.
+    #[cold]
+    #[inline(never)]
+    #[cfg(feature = "in-process")]
+    pub(super) fn asked_decode_binding(&self, facts: &RequestFacts<'_>) -> Option<&Entry> {
+        self.entry_of(facts, Phase::Prefill)
+            .or_else(|| self.first_taker(facts.model, Phase::Prefill))
+    }
+
     /// The place the holders' questions asked of a model alone answer for,
     /// where no one binding takes the model's every request
     /// ([`Self::holders`]'s miss): the first of the bindings a request of
@@ -938,6 +1176,39 @@ impl Engine {
             }
         }
         None
+    }
+
+    /// The profiles a request of `phase` for `model` is placed by on a
+    /// lent ring where no one binding takes the model's every request
+    /// ([`Self::ring_profiles`]'s miss): the first profile that reads a
+    /// ring among the bindings a request of the model can take
+    /// ([`Self::takers`]). The validator leaves a document that matches by
+    /// a request one profile that reads a ring, and refuses it on a
+    /// pair's side: no decode profile stands beside the answer. It is the
+    /// model's answer and no request's own: a request another of those
+    /// bindings takes is stated the same places, and its profile reads
+    /// none. Neither profile where none of those bindings reads a ring,
+    /// under a document that states no request field, and for a model no
+    /// binding names.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn asked_ring(&self, model: &str, phase: Phase) -> super::RingProfiles {
+        // Under a document that states no request field the miss is a
+        // model no binding names: it pays this one test, and no binding
+        // is walked for it.
+        if !self.matches_requests() {
+            return (None, None);
+        }
+        let reads = |index: &u16| {
+            let needs = self.profile_needs.get(usize::from(*index));
+            needs.is_some_and(|needs| needs.ring)
+        };
+        let mut takers = self.takers(model, phase);
+        let found = takers.find_map(|(entry, _)| {
+            let own = profile_index(&entry.binding, phase);
+            own.filter(reads)
+        });
+        (found.map(usize::from), None)
     }
 
     /// Whether the request of `facts` is named who holds its prompt, under
@@ -1088,7 +1359,9 @@ impl Engine {
     /// a request's priority band. A binding reads each by its match
     /// (`match.tenant`, `match.priority`), and a canary reads the tenant
     /// where it names its requests by their tenants (`canary.tenants`). An
-    /// admission that is on reads the band: it judges a request by it. A
+    /// admission that is on reads the band where it states a line: it
+    /// judges a request by it. One that states a limit by tenant reads
+    /// the tenant: the limit counts a request by it. A
     /// host whose catalog says it states the two facts may read each at a
     /// cost of its own only where this says the document reads it, and
     /// state none of it elsewhere: nothing of the document reads what such
@@ -1101,6 +1374,8 @@ impl Engine {
         let asked = asked.map_or(&[][..], |table| &table.asked);
         let canary = |entry: &Entry| entry.canary.as_ref().is_some_and(super::Canary::by_tenants);
         let tenant = asked.iter().any(|asks| asks.tenant.is_some());
+        #[cfg(feature = "in-process")]
+        let tenant = tenant || self.limits_by_tenant();
         let priority = asked.iter().any(|asks| asks.priority.is_some());
         let priority = priority || self.seat_flags & super::ADMISSIONS != 0;
         (tenant || self.bindings.iter().any(canary), priority)

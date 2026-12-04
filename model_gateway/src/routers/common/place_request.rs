@@ -17,18 +17,22 @@
 //! Beside its wire a worker is stated what an encode request's decision
 //! reads of it: whether it takes images, and whether it processes media by
 //! reference and by whose pipeline ([`stated_facts`]).
+//!
+//! A request names the profile that decides it by a header
+//! ([`named_profile`]). The placement hands the engine that name beside the
+//! request, under a spec in force that lets a request name one.
 
 use std::sync::{
     atomic::{AtomicU8, Ordering},
     Arc, OnceLock,
 };
 
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderName};
 use smg_grand_central::{
     document::AppliedSpec,
     engine::{
-        fingerprint, worker_id, FixedFacts, HashSeeds, HeaderRead, PlaceRequest, PromptEntry,
-        TextKey, TokenKey, WorkerId, WorkerLists, WorkerRule,
+        fingerprint, worker_id, FixedFacts, HashSeeds, HeaderRead, InProcess, PlaceRequest,
+        PromptEntry, TextKey, TokenKey, WorkerId, WorkerLists, WorkerRule,
     },
 };
 use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType};
@@ -177,6 +181,14 @@ impl Callers {
         }
     }
 
+    /// Whether an admission of the spec in force states a limit of tokens:
+    /// the bit [`Self::read_spec`] stores. A route reads an HTTP answer's
+    /// usage for its request's end under such a spec and under no other.
+    #[inline]
+    pub(crate) fn limits_tokens(&self) -> bool {
+        self.asked.load(Ordering::Relaxed) & Self::SIZES != 0
+    }
+
     /// [`Self::states`] under a spec that reads a tenant or a
     /// band, `asked` saying which. A request whose route hands no meta
     /// states no caller: it is of no tenant and in band zero. A class is
@@ -228,6 +240,48 @@ pub(crate) fn stating<'a>(
     stated: impl FnOnce() -> Stated + 'a,
 ) -> impl FnOnce() -> Stated + 'a {
     move || policies.callers().states(stated(), headers, caller)
+}
+
+/// The header by which a request names the profile that decides it
+/// ([`named_profile`]). No worker is sent it: the routers' list of the
+/// request headers a worker is sent does not name it
+/// ([`should_forward_request_header`](super::header_utils::should_forward_request_header)).
+pub(crate) static PROFILE_HEADER: HeaderName = HeaderName::from_static("x-smg-policy-profile");
+
+/// The most bytes of a profile's name this gateway hands the engine: what
+/// the engine's contract takes of a name its controller is asked with.
+const LONGEST_PROFILE_NAME: usize = 256;
+
+/// What a longer name is handed as: one byte that no profile's name holds.
+const NO_PROFILES_NAME: &[u8] = &[0xFF];
+
+/// The profile a request names: the bytes of its [`PROFILE_HEADER`], whole,
+/// as its client wrote them, and no bytes where it states none. The engine
+/// places the request under that profile where its binding says
+/// `override: allowed`: in this process ([`InProcess::place_overriding`]),
+/// and where the gateway asks its controller
+/// ([`InProcess::place_asked_overriding`]).
+///
+/// The header is read under a spec in force that lets a request name its
+/// profile, and under no other ([`InProcess::takes_profile_names`]): a
+/// request pays one test of the engine's word there, and names nothing. A
+/// classic placement never makes the call.
+///
+/// A value over [`LONGEST_PROFILE_NAME`] bytes is the name of no profile:
+/// it is handed as [`NO_PROFILES_NAME`], which is none either. So such a
+/// request is answered alike by this gateway's own engine and by its
+/// controller, whose frame takes no longer name: declined under a binding
+/// that says the word, and placed by its binding's own profile under one
+/// that does not.
+#[inline]
+#[must_use]
+pub(crate) fn named_profile<'a>(engine: &InProcess, headers: Option<&'a HeaderMap>) -> &'a [u8] {
+    let read = headers.filter(|_| engine.takes_profile_names());
+    match read.and_then(|headers| headers.get(&PROFILE_HEADER)) {
+        None => &[],
+        Some(name) if name.len() > LONGEST_PROFILE_NAME => NO_PROFILES_NAME,
+        Some(name) => name.as_bytes(),
+    }
 }
 
 /// The workers at the engines a request's failed attempts were sent to,
@@ -528,6 +582,7 @@ mod tests {
             cache_namespace: Some(namespace),
             candidate_filter: Some(&filter),
             tried: &engines,
+            hold: None,
         };
         let stated = Stated::of_limit(Some(256)).sized(48);
         let request = place_request(
@@ -973,5 +1028,51 @@ mod tests {
 
         tried_ids(&fleet, &[], &mut ids);
         assert!(ids.is_empty());
+    }
+
+    /// The profile a request names is the bytes of its header, whole, under
+    /// a spec that lets a request name its profile: no letter is turned,
+    /// nothing is cut off it, and a byte that is no text stays. The longest
+    /// name the engine's contract takes is handed as it is, and a longer
+    /// one as the one byte no name holds. A request that states no such
+    /// header, or hands no headers, names nothing. Under a spec that says
+    /// no such word the header is not read. No worker is sent the header.
+    #[test]
+    fn a_requests_profile_is_its_headers_bytes_under_a_spec_that_takes_names() {
+        use smg_grand_central::document::PolicySpec;
+
+        use crate::{config::RouterConfig, routers::common::header_utils};
+
+        let engine = |word: &str| {
+            let text = format!(
+                r#"{{"apiVersion":"smg.policy/v1",
+                    "profiles":{{"first":{{"filter":["healthy"],"pick":"passthrough"}}}},
+                    "bindings":[{{"match":{{"model":"*"}},"profile":"first"{word}}}]}}"#
+            );
+            let document: PolicySpec = serde_json::from_str(&text).expect("a policy spec");
+            let settings = RouterConfig::default();
+            let spec = settings.hosted_policy(&document, &settings.stage_table(None));
+            InProcess::new(spec.expect("the gateway's check takes the spec"))
+        };
+        let (naming, locked) = (engine(r#","override":"allowed""#), engine(""));
+        assert!(naming.takes_profile_names() && !locked.takes_profile_names());
+        let stating = |value: &[u8]| {
+            let mut headers = HeaderMap::new();
+            let value = HeaderValue::from_bytes(value).expect("a header's value");
+            headers.insert(&PROFILE_HEADER, value);
+            headers
+        };
+        let read =
+            |engine: &InProcess, headers: &HeaderMap| named_profile(engine, Some(headers)).to_vec();
+        assert_eq!(read(&naming, &stating(b"turns")), b"turns");
+        assert_eq!(read(&naming, &stating(b"Turns \xfe.")), b"Turns \xfe.");
+        assert_eq!(read(&naming, &stating(&[b'n'; 256])), [b'n'; 256]);
+        assert_eq!(read(&naming, &stating(&[b'n'; 257])), [0xff]);
+        assert!(read(&naming, &HeaderMap::new()).is_empty());
+        assert!(named_profile(&naming, None).is_empty());
+        assert!(read(&locked, &stating(b"turns")).is_empty(), "not read");
+        let name = PROFILE_HEADER.as_str();
+        assert_eq!(name, "x-smg-policy-profile");
+        assert!(!header_utils::should_forward_request_header(name));
     }
 }

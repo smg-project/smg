@@ -472,6 +472,12 @@ pub struct StageRegistry {
     /// lines a report. So an admission that is on is in no build of that
     /// host.
     restates_lines: bool,
+    /// Whether the host counts an admission's limits. The standalone
+    /// controller does not yet: its count is one counter for every
+    /// gateway, charged at the ask it decides, and it stands with the
+    /// change that builds it. So a limit of an admission that is on is in
+    /// no build of that host.
+    counts_limits: bool,
     /// The host's own judge of a document, where it handed one
     /// ([`Self::judged_by`]).
     judge: Option<Judge>,
@@ -537,6 +543,7 @@ impl StageRegistry {
             follows_first_decisions: false,
             reads_holders_by_profile: false,
             restates_lines: true,
+            counts_limits: true,
             judge: None,
             own: 0,
         }
@@ -770,9 +777,11 @@ impl StageRegistry {
     }
 
     /// The catalog of a host that hands the engine the profile a request
-    /// names. The host owes one thing for the word: it places a request
-    /// that names a profile with `InProcess::place_overriding`, and hands
-    /// that call the name.
+    /// names. The host owes one thing for the word: it hands the name to
+    /// the call that places the request. In its own process that call is
+    /// `InProcess::place_overriding`. Where it asks a controller, it is
+    /// `InProcess::place_asked_overriding`. A controller that serves keeps
+    /// the word by the name each frame states.
     ///
     /// The validator takes a binding that says `override: allowed` over
     /// this catalog. Over any other it refuses the word as not in this
@@ -879,10 +888,11 @@ impl StageRegistry {
 
     /// The catalog of a host that asks the engine by its placing calls
     /// alone: `InProcess::place`, `InProcess::place_by`,
-    /// `InProcess::place_overriding` and `InProcess::place_asked`, with
-    /// what their answers hand on. The host owes one thing for the word:
-    /// it asks the engine by no other road, and no maker of its own makes
-    /// a request (`RequestMaker`).
+    /// `InProcess::place_overriding`, `InProcess::place_asked` and
+    /// `InProcess::place_asked_overriding`, with what their answers hand
+    /// on. The host owes one thing for the word: it asks the engine by no
+    /// other road, and no maker of its own makes a request
+    /// (`RequestMaker`).
     ///
     /// The word is a sum. It says each word those calls keep with nothing
     /// more asked of their host, and today that is three:
@@ -974,7 +984,11 @@ impl StageRegistry {
     /// `epd` binding over this catalog: a pair's canary is asked once, at
     /// the pair's first decision, and decides both of the pair's
     /// decisions, an encode request's pair among them, so a decode
-    /// decided again follows its first decision. Over any other it
+    /// decided again follows its first decision. An `epd` canary that
+    /// names a profile for the encode side is asked by the encode pass
+    /// too, ahead of that first decision and by the same facts: the
+    /// request's items and its pair fall on one side. Over any other
+    /// catalog the validator
     /// refuses the canary as not in this build, by its path, so no host
     /// takes a word it does not keep. The standalone controller says the
     /// word of itself, over whatever catalog it is handed: it decides a
@@ -1006,6 +1020,20 @@ impl StageRegistry {
     /// Whether the host's load reports restate an admission's lines.
     pub(crate) fn restates_lines(&self) -> bool {
         self.restates_lines
+    }
+
+    /// The catalog of a host that counts no admission's limits, as the
+    /// standalone controller does not yet: the validator refuses through
+    /// it a limit of an admission that is on, by the limits' path.
+    #[cfg(any(test, feature = "controller"))]
+    pub(crate) fn without_counted_limits(mut self) -> Self {
+        self.counts_limits = false;
+        self
+    }
+
+    /// Whether the host counts an admission's limits.
+    pub(crate) fn counts_limits(&self) -> bool {
+        self.counts_limits
     }
 
     /// Adds a filter under `name`: a document names it as it names a
@@ -1322,6 +1350,7 @@ impl fmt::Debug for StageRegistry {
             .field("follows_first_decisions", &self.follows_first_decisions)
             .field("reads_holders_by_profile", &self.reads_holders_by_profile)
             .field("restates_lines", &self.restates_lines)
+            .field("counts_limits", &self.counts_limits)
             .field("judged", &self.judge.is_some())
             .field("own", &self.own)
             .finish()

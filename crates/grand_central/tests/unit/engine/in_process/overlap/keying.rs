@@ -1,6 +1,6 @@
 //! How a record of sent prefixes is keyed: the depths it keys a request at
-//! under a hash index, the request it keys nothing of under a tree index,
-//! and what a record keyed another way keeps of the one it replaces.
+//! under a hash index, the request it keys nothing of under either kind of
+//! index, and what a record keyed another way keeps of the one it replaces.
 
 use super::*;
 
@@ -81,8 +81,7 @@ fn sized(size: u32, count: u32) -> PromptHashes {
 /// blocks of twice that size holds none past one of the view's. A request
 /// whose host states no count of its ids keeps its key. So does one that
 /// carries a second hash, whatever count its host states, and one hashed
-/// by its text. Under a hash index the keys are as they were: at a
-/// boundary of one block such a prompt keeps the one key of what it has.
+/// by its text.
 #[test]
 fn under_a_tree_index_a_prompt_under_one_block_has_no_key() {
     let (affinity, _, _) = hosted(false);
@@ -117,10 +116,48 @@ fn under_a_tree_index_a_prompt_under_one_block_has_no_key() {
     let mut stated = request(&window, 7, NOW);
     stated.prompt_tokens = BLOCK / 2;
     assert_eq!(keys_of(&tree, &stated), 1);
+}
 
+/// Under a hash index too a request of token ids that holds no whole block
+/// has no key of the record of sent prefixes ([`Table::under_one_block`]).
+/// It shows where the view's first boundary is one block: such a prompt
+/// carries one hash of what it has, and that hash is no block's. The
+/// classic policy's placement map keys no prompt shorter than its first
+/// boundary and sends it by expected wait (`CacheAwarePolicy`,
+/// `model_gateway/src/policies/cache_aware.rs`, its `short_request`
+/// branch).
+///
+/// A prompt of one whole block keeps its key at that boundary, and so does
+/// a request whose host states no count of its ids. Under a first boundary
+/// of two blocks a prompt of one block has no key, as before.
+#[test]
+fn under_a_hash_index_a_prompt_under_one_block_has_no_key() {
     let (affinity, _, _) = hosted(false);
     let hash = Bed::new(affinity, hashed_at(&[BLOCK], 60), 2);
-    assert_eq!(keys_of(&hash, &request(&short, 7, NOW)), 1);
+    // The prompt's ids, its keys.
+    let rows = [
+        (BLOCK / 2, 0),
+        (BLOCK - 1, 0),
+        (BLOCK, 1),
+        (BLOCK + BLOCK / 2, 1),
+        (3 * BLOCK, 1),
+    ];
+    for (count, keys) in rows {
+        let asked = sized(BLOCK, count);
+        let facts = request(&asked, 7, NOW);
+        assert_eq!(keys_of(&hash, &facts), keys, "{count} ids");
+    }
+    // No count stated: the request is read as holding a block.
+    let short = sized(BLOCK, BLOCK / 2);
+    let mut uncounted = request(&short, 7, NOW);
+    uncounted.prompt_tokens = 0;
+    assert_eq!(keys_of(&hash, &uncounted), 1);
+
+    let (affinity, _, _) = hosted(false);
+    let deeper = Bed::new(affinity, hashed_at(&[2 * BLOCK], 60), 2);
+    let whole = sized(BLOCK, BLOCK);
+    assert_eq!(keys_of(&deeper, &request(&whole, 7, NOW)), 0);
+    assert_eq!(keys_of(&deeper, &request(&short, 7, NOW)), 0);
 }
 
 /// Under a tree index a pair's side records nothing of a prompt under one

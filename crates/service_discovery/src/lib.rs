@@ -67,6 +67,8 @@ pub mod fs_watch;
 mod host;
 #[cfg(feature = "kubernetes")]
 mod kubernetes;
+#[cfg(feature = "kubernetes")]
+pub mod label_selector;
 mod provider;
 mod reconciler;
 mod runtime;
@@ -96,6 +98,8 @@ pub use kubernetes::{
     build_watcher_config, matches_selector, pod_ip, pod_is_ready, selector_string, watch_client,
     ModelIdSource, PodInfo, PodType, ServiceDiscoveryConfig, POD_NAME_LABEL, POD_UID_LABEL,
 };
+#[cfg(feature = "kubernetes")]
+pub use label_selector::{LabelSelectorError, LabelSelectorMatcher};
 pub use provider::Roles;
 pub use reconciler::{
     DISCOVERY_ID_LABEL, DISCOVERY_LABEL_PREFIX, DISCOVERY_PROVIDER_LABEL, DISCOVERY_SPEC_HASH_LABEL,

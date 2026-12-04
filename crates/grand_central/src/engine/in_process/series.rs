@@ -33,6 +33,22 @@ impl InProcess {
     ///   bucket `+Inf`. An admission that holds requests has no row of
     ///   the three yet: the engine counts no ticket's end.
     ///
+    /// A limit's two, under a document whose admission that is on states
+    /// a limit:
+    ///
+    /// - `smg_policy_admission_limit_requests_total{admission,limit,result}`,
+    ///   a counter: the requests at their first decision by the limit's
+    ///   answer, a count of zero too. `limit` is the limit's place in its
+    ///   admission's list, from zero. `result` is `passed`, `refused`,
+    ///   `would-refuse`, `no-tenant` or `past-bound`. No limit refuses a
+    ///   request under `log-only`, so `refused` reads zero. A count goes
+    ///   on across an applied document where the limit at that place of
+    ///   the admission's list counts by the same key.
+    /// - `smg_policy_admission_limit_counters{admission,limit}`, a gauge:
+    ///   the counters the limit holds now. A limit by admission holds
+    ///   one, and a limit by tenant one for each tenant whose budget is
+    ///   not full again, 65,536 at the most.
+    ///
     /// Each family is written once, with its `# HELP` and its `# TYPE`
     /// line ahead of its rows, and a family with no row is not written.
     /// A label's value is escaped as the format asks: a backslash, a

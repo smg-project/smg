@@ -40,6 +40,7 @@ use std::{
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use tokio::sync::Notify;
+use tracing::info;
 
 use super::{document::InForce, place::Turn, InProcess};
 use crate::{
@@ -678,11 +679,13 @@ impl Tickets {
     }
 
     /// Closes the step: every waiting ticket ends, with its retry hint,
-    /// and no ticket is issued from here. The answer is how many ended. A
-    /// second close finds none.
-    pub(crate) fn close(&self, rooms: &impl Rooms) -> usize {
+    /// and no ticket is issued from here. The answer is how many ended, at
+    /// the close that closes the step. A later close finds it closed and
+    /// answers `None`.
+    pub(crate) fn close(&self, rooms: &impl Rooms) -> Option<usize> {
         let mut file = self.file.lock();
         let file = &mut *file;
+        let first = !file.closed;
         file.closed = true;
         let mut ended = 0;
         for ticket in file.tickets.values_mut() {
@@ -704,7 +707,7 @@ impl Tickets {
             held.waiting = 0;
             held.orders.values_mut().for_each(BTreeSet::clear);
         }
-        ended
+        first.then_some(ended)
     }
 
     /// A later document is in force. A ticket keeps its place where that
@@ -881,9 +884,20 @@ impl InProcess {
         self.tickets.give_up(id, &*self.in_force(), Instant::now());
     }
 
-    /// [`InProcess::close_admission`].
+    /// [`InProcess::close_admission`]. The close that closes the step
+    /// writes one line to the log, with the requests it refuses: the
+    /// tickets it ended. It is written where the document in force turns
+    /// an admission on, a close that refuses nobody too, and wherever
+    /// the close ended a ticket. Under a document with no admission the
+    /// close is silent, and so is every later close.
     pub(super) fn close_tickets(&self) {
-        self.tickets.close(&*self.in_force());
+        let in_force = self.in_force();
+        let Some(refused) = self.tickets.close(&*in_force) else {
+            return;
+        };
+        if refused > 0 || in_force.spec.engine().admitted().is_some() {
+            info!(refused, "the admission step closed");
+        }
     }
 }
 

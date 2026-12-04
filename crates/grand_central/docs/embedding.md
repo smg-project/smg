@@ -510,6 +510,12 @@ A line that reads a `load.` name is fed by the engine's own task: a host that ho
 4. The host gives up a ticket whose client left, with `InProcess::give_up`.
    It calls `InProcess::close_admission` as the first step of its shutdown.
 
+`RequestHold` keeps these steps for one request, between two asks.
+The host lends it to each ask: `RequestHold::stated` is the ticket the next ask states, `RequestHold::keep` takes the ticket of an answer, and `RequestHold::turn` is the wait.
+It states the wait left to the first ticket.
+A request that is held again with its ticket as issued would wait the admission's whole wait again.
+A hold that is dropped while it keeps a ticket gives the ticket up, the one whose turn came too.
+
 `Unplaced::Held` names a ticket that this engine's own admission issued.
 A queue that a controller answers still reads `Unplaced::Queued`.
 A ticket that is on file no more has its turn at once, and giving it up twice is safe.
@@ -642,9 +648,12 @@ The lists below take the rows in that order.
 
 - With regular standalone ingestion, worker age is available.
 
-- The stock controller can record the prefixes it sends on a side of a pair, and for a single request whose profile is handed a whole column.
-  Under a `hash` index it can for a single request named its rows too.
+- The stock controller can record the prefixes it sends on a pair's side, and for a single request whose profile is handed a whole column.
+  Under a `hash` index it can record them for a single request named its rows too.
   [The record of sent prefixes](#the-record-of-sent-prefixes) has the rules.
+
+- Under a `tree` index the stock controller keeps a token tree of the prompts it sent, one a model, and lends it to its engine for a single request.
+  [The record of sent prefixes](#the-record-of-sent-prefixes) has its rules too.
 
 - The stock controller asks its gRPC engines for cache events, by the rows [Cargo features](#cargo-features) names.
   A controller of your own built with the `controller` feature does too.
@@ -786,6 +795,14 @@ The lists below take the rows in that order.
 
 - Under the kind `tree` this record names none for a single request, unless its profile is handed a whole column or reads an accounting time.
 
+- Under the kind `tree` the stock controller's engine can decide a single request of token blocks in the controller's own token tree, while the model's KV tables hold no block.
+
+- A frame names its entry in that tree by its block hashes, behind one page of its cache partition.
+  One hashed by its text names none, and neither does one whose block is a single token, nor one that holds no whole block.
+
+- The controller holds the tree to the index's `max_size` every `sweep_s` seconds, and takes a worker that left out of it.
+  [The cache records](design.md#45-the-cache-records) has the rules and what the tree does not do.
+
 - Under an accounting time a placement names its worker for that many milliseconds after its last send.
   Behind the time it is passed over, not forgotten: it stays until the record's bound takes it.
 
@@ -811,7 +828,7 @@ The lists below take the rows in that order.
 - Under a `tree` index a text request can be recorded too, by the hashes of its windows.
   Under `hash` it is not recorded.
 
-- Under a `tree` index a request of token ids that holds no whole block is not recorded and is named none.
+- Under either kind of index a request of token ids that holds no whole block is not recorded and is named none.
   A block is counted by the size the request was hashed by: on a controller, the size its frame states.
 
 - On a pair's side a controller keys a prompt by the blocks its gateway hashed, where the classic policy reads the configured page.
@@ -823,6 +840,9 @@ The lists below take the rows in that order.
 
 - A host with a store of its own keeps a `tree` index's record with the crate's `PrefixPredictor`.
   It folds a request's keys once (`PrefixPredictor::fold_into`), reads by a shared reference, and writes with a tick of the host's clock.
+
+- `PrefixPredictor::fold_into` folds every hash it is handed.
+  Such a host leaves out a request of token ids that holds no whole block itself, to key as the engine does.
 
 ### Hashing a request
 
@@ -925,6 +945,15 @@ These calls belong to a host's own code, not to a spec.
 
 - A name the binding cannot take declines the request under `profile-override` (`engine::PROFILE_OVERRIDE`).
   [The policy spec](policy-spec.md#a-request-that-names-its-profile) has the rules.
+
+- A host that asks a controller hands the name to `InProcess::place_asked_overriding`.
+  The frame states it over a session of protocol 3, and the answer keeps it: where the host's own engine decides the request, it decides by the name.
+
+- `InProcess::place_asked` is that call with an empty name.
+  A request that names none copies and allocates nothing for it.
+
+- `InProcess::takes_profile_names` says whether a binding of the spec in force says `override: allowed`: one load.
+  A host reads its client's name only where it answers true.
 
 **A pair's canary.**
 

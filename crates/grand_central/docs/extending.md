@@ -71,21 +71,21 @@ Over any other it refuses the field as not in this build.
 
 | Call | What the host owes | The field it opens |
 |---|---|---|
-| `naming_profiles` | It places a request that names a profile with `InProcess::place_overriding`, and hands that call the name. | `override: allowed` on a binding. |
+| `naming_profiles` | It places a request that names a profile with `InProcess::place_overriding`, or asks its controller with `InProcess::place_asked_overriding`, and hands that call the name. | `override: allowed` on a binding. |
 | `issuing_session_ids` | It lends each request an `engine::IssuedSession` in `PlaceRequest::issued_session`, which names the header that holds its own id of the request. It hands the issued id to its client. | `issue_session_id` in a sessions rule. |
 | `stating_tenants` | It states each request's tenant in `PlaceRequest::tenant`, as its own check of the caller resolved it, or the tenant's fingerprint in `PlaceRequest::tenant_hash`. | `match.tenant` on a binding, and a canary by `tenants`. |
 | `stating_priorities` | It states each request's priority band in `PlaceRequest::priority`. A request of no class is in band 0. | `match.priority` on a binding. |
 | `lending_rings` | It hands every request a ring places its ring and the request's place on it, in `PlaceRequest::ring`. | No field. It lifts a bound: in a profile the lent ring places, `prefix_tokens` and the view's `boundaries` are held to no block. |
 | `holding_labels` | It decides every request through the engine over worker lists (`InProcess`). That engine holds a binding's requests to the workers that carry its labels. | `match.labels` on a binding. |
 | `keying_by_binding` | It reads a request's key by the binding that takes the request: through `InProcess::place` or `InProcess::place_overriding`, or by `AppliedSpec::key_sources_of` in its own maker. | A `routing_key`, and `sessions` rules of two keys on the bindings one request can be taken by, in a spec that matches on a fact of the request. |
-| `asking_by_placing_calls` | It asks the engine by the placing calls alone: `InProcess::place`, `InProcess::place_by`, `InProcess::place_overriding`, `InProcess::place_asked` and what their answers hand on. No maker of its own makes a request. | What its sum opens: what `keying_by_binding` and `following_first_decisions` open, and two profiles of one model that read who holds a prompt by rows of their own. |
+| `asking_by_placing_calls` | It asks the engine by the placing calls alone: `InProcess::place`, `InProcess::place_by`, `InProcess::place_overriding`, `InProcess::place_asked`, `InProcess::place_asked_overriding` and what their answers hand on. No maker of its own makes a request. | What its sum opens: what `keying_by_binding` and `following_first_decisions` open, and two profiles of one model that read who holds a prompt by rows of their own. |
 | `following_first_decisions` | It asks a pair's later decode with what its first decision held. The placing calls do so, and `PairLists::decide` with the pair's target. Over worker ids, `Engine::decide_decode_held` takes its seed. | `canary` on a `pd-pair` or an `epd` binding. |
 | `holding_requests` | It keeps a request that an admission holds, with its connection, until the request's turn. Then it asks the engine again with the ticket. | `mode: enforce` on an admission. The engine over worker lists then holds a request of a held band and answers its ticket (`Unplaced::Held`). |
 
 Each call takes the catalog by value, and a catalog can say more than one: `StageRegistry::builtin().stating_tenants().stating_priorities()`.
 `naming_profiles`, `issuing_session_ids`, `holding_labels`, `holding_requests` and `asking_by_placing_calls` are in a build with the `in-process` feature, as the engine over worker lists is.
-The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels` and the two `stating` calls.
-The standalone service says the two `stating` calls, `holding_labels` and `keying_by_binding` of itself, over every catalog it is bound over.
+The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels`, `naming_profiles` and the two `stating` calls, and `holding_requests` where it follows no controller.
+The standalone service says the two `stating` calls, `holding_labels`, `keying_by_binding` and `naming_profiles` of itself, over every catalog it is bound over.
 Its clients' frames state both facts and each request's key, and it decides every frame through that engine.
 
 The two `stating` calls are said of every request the host places, under any plan.
@@ -107,9 +107,17 @@ This holds there in this build:
   A stage may place a request, or ask a decision, from inside a decision of its thread.
   Such a request is judged at the first ask of its own call.
 
-- `InProcess::decide_at` and `PairLists::decide` judge at each decision: a host that asks one again for the same request states a later attempt, or the request is judged again.
+- A limit charges a request ahead of its admission's judge and hold, in the same call and once.
+  `InProcess::render_series` writes a limit's two families beside the others.
+  The engine's sweep drops the counters that have filled again, and says a limit's warnings.
 
-- A host that decides over rows of its own, by `Engine::decide` or `Engine::decide_pair`, has no request judged.
+- A limit of tokens charges the size that the host states of a request's body, `PlaceRequest::body_tokens`.
+  A request that states none is charged one request and no token.
+
+- `InProcess::decide_at` and `PairLists::decide` judge and charge at each decision.
+  A host that asks one again for the same request states a later attempt, or the request is judged and charged again.
+
+- A host that decides over rows of its own, by `Engine::decide` or `Engine::decide_pair`, has no request judged or charged.
 
 - The engine's own task feeds the lines each load snapshot.
   Where a host does not spawn it, a line that reads a `load.` name takes no report behind its list's first ask.

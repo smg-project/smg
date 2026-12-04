@@ -30,8 +30,8 @@ use tonic::{transport::Endpoint, Code, Status};
 use tracing::warn;
 
 use super::{
-    dial_leader, fit, hello, kept_alive, numbered, reads_demands, Answer, Decide, Error, Session,
-    Stub, VetoRefused, Watch, ANSWER_WAIT,
+    dial_leader, fit, hello, kept_alive, numbered, reads_demands, reads_names, Answer, Decide,
+    Error, Session, Stub, VetoRefused, Watch, ANSWER_WAIT,
 };
 use crate::{
     engine::{
@@ -464,6 +464,13 @@ impl Link {
     /// (`DecideRequest.decode_of`) is sent over such a session alone too,
     /// and refused over any other by `decode_of`. A controller of protocol
     /// 1 may predate the word, and would decide the frame as a new pair's.
+    ///
+    /// A request that names its profile (`DecideRequest.named_profile`) is
+    /// sent with the name over a session whose welcome chose protocol 3 or
+    /// later. Over any other the name leaves the frame: such a controller
+    /// reads none, and decides the request by its binding's profile. A
+    /// name of more than 256 bytes is refused here by `named_profile`,
+    /// over a session of any protocol, and nothing is sent.
     pub async fn ask(
         &self,
         request: DecideRequest,
@@ -665,7 +672,8 @@ impl Link {
     /// kind ends at the link with its session. The next session is seated
     /// with none and its hello lists none. That lifts each at the
     /// controller for the gateway the next welcome names: under another
-    /// name the controller keeps the old name's until they end. A window
+    /// name the controller keeps the old name's until they end, or until
+    /// that name's grace period ends with no new hello. A window
     /// still open says its veto again at its next target passed over,
     /// counted by the welcome that stands then.
     ///
@@ -782,9 +790,9 @@ impl Link {
 
 /// The ranges the controller's check reads in a request, by that check's
 /// own functions: the lease a decode call names, then the facts, then the
-/// items of an encode request, then the hard demands it states. A request
-/// with no facts reads as one that leaves every field of them unset, a
-/// single's.
+/// items of an encode request, then the hard demands it states, then the
+/// profile it names. A request with no facts reads as one that leaves
+/// every field of them unset, a single's.
 fn in_range(request: &DecideRequest) -> Result<(), Error> {
     let checked = frame_ranges::asked_decode(request.decode_of).and_then(|decode_of| {
         let phase = match &request.facts {
@@ -792,10 +800,10 @@ fn in_range(request: &DecideRequest) -> Result<(), Error> {
             None => Phase::Single,
         };
         frame_ranges::stated_items(request.encode.as_ref(), phase, decode_of)?;
-        match &request.demands {
-            None => Ok(()),
-            Some(stated) => frame_ranges::stated_demands(stated).map(|_| ()),
+        if let Some(stated) = &request.demands {
+            frame_ranges::stated_demands(stated)?;
         }
+        frame_ranges::named_profile(&request.named_profile)
     });
     match checked {
         Ok(()) => Ok(()),
@@ -932,7 +940,9 @@ impl Pins {
     }
 
     /// What a hello's pages say of the pins at `now`: each key once, by
-    /// its newest dispatch, with the time since it. The model is stated
+    /// its newest dispatch, with the time since it. A time longer than the
+    /// page's field can say, 49.7 days, is stated at the field's most: a
+    /// controller reads that as this long or longer. The model is stated
     /// empty: a session's key holds its model already.
     fn listed(&self, now: Instant) -> Vec<Pin> {
         let older = self.old.iter();
@@ -1762,6 +1772,13 @@ impl Shared {
         // decide the frame that names a lease as a new pair's.
         if !reads_demands(protocol) && request.decode_of.is_some() {
             return Err(DecisionUnavailable::Unsent(Error::OutOfRange("decode_of")));
+        }
+        // A controller on a protocol that reads no named profile holds no
+        // document that lets a request name one: it decides the request by
+        // its binding's profile, as it would with the field unread. The
+        // name leaves the frame, which only shrinks under its fitted size.
+        if !reads_names(protocol) {
+            request.named_profile.clear();
         }
         if open.pending.contains_key(request.request_id.as_slice()) {
             return Err(DecisionUnavailable::InFlight);
