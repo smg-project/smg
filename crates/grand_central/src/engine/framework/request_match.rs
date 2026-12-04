@@ -732,7 +732,10 @@ impl Engine {
             self.keyed[slot(phase)] = keyed;
         }
         // A pair's other sides are decided under the binding its prefill
-        // lookup resolves to: each side's slot holds them too.
+        // lookup resolves to: each side's slot holds them too. Whether a
+        // pair's decode profile itself reads a ring is kept for the
+        // question of a lent ring ([`Self::asked_ring`]).
+        let mut decode_rings = false;
         for (entry, asks) in self.bindings.iter().zip(&asked) {
             let binding = &entry.binding;
             let pairs = matches!(binding.plan, Plan::PdPair | Plan::Epd { .. });
@@ -742,6 +745,9 @@ impl Engine {
             for side in PAIR_SIDES {
                 if let Some(index) = profile_index(binding, side) {
                     let (own, _) = self.place_reads(entry, index, side);
+                    let profile = self.profile_needs.get(usize::from(index));
+                    decode_rings |=
+                        side == Phase::Decode && profile.is_some_and(|needs| needs.ring);
                     let needs = &mut self.phase_needs[slot(side)];
                     *needs = needs.or(own).or(asks.needs());
                 }
@@ -750,7 +756,9 @@ impl Engine {
         self.needs = PHASES.iter().fold(self.needs, |all, &phase| {
             all.or(self.phase_needs[slot(phase)])
         });
-        self.by_model = Some(Box::new(ByModel::asking(asked.into())));
+        let mut by_model = ByModel::asking(asked.into());
+        by_model.decode_rings = decode_rings;
+        self.by_model = Some(Box::new(by_model));
     }
 
     /// Says that two bindings of a plan of several sides that one request
@@ -1191,6 +1199,11 @@ impl Engine {
     /// none. Neither profile where none of those bindings reads a ring,
     /// under a document that states no request field, and for a model no
     /// binding names.
+    ///
+    /// A pair's decode profile is read only under a document where one
+    /// reads a ring, by a word of the document's build
+    /// ([`Self::match_requests`]): a request under any other document
+    /// pays one test for it, ahead of the walk.
     #[cold]
     #[inline(never)]
     pub(super) fn asked_ring(&self, model: &str, phase: Phase) -> super::RingProfiles {
@@ -1204,16 +1217,24 @@ impl Engine {
             let needs = self.profile_needs.get(usize::from(*index));
             needs.is_some_and(|needs| needs.ring)
         };
+        let own = |entry: &Entry| profile_index(&entry.binding, phase).filter(reads);
+        // A pair asked at its prefill is placed by its decode profile too,
+        // where the document's build found one that reads a ring. Under
+        // any other document this one test stands ahead of the walk of
+        // the bindings' own profiles.
+        let table = self.by_model.as_deref();
+        let decodes = phase == Phase::Prefill && table.is_some_and(|table| table.decode_rings);
         let mut takers = self.takers(model, phase);
-        let found = takers.find_map(|(entry, _)| {
-            let own = profile_index(&entry.binding, phase).filter(reads);
-            // A pair asked at its prefill is placed by its decode profile
-            // too.
-            own.or_else(|| {
-                let pair = (phase == Phase::Prefill).then(|| paired(entry)).flatten()?;
-                profile_index(&pair.binding, Phase::Decode).filter(reads)
+        let found = if decodes {
+            takers.find_map(|(entry, _)| {
+                own(entry).or_else(|| {
+                    let pair = paired(entry)?;
+                    profile_index(&pair.binding, Phase::Decode).filter(reads)
+                })
             })
-        });
+        } else {
+            takers.find_map(|(entry, _)| own(entry))
+        };
         (found.map(usize::from), None)
     }
 

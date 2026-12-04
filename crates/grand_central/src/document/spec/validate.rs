@@ -2261,7 +2261,8 @@ impl PolicySpec {
             // A host states a request's place on a lent ring by what it
             // asks of the request's model alone. For a model whose first
             // binding asks a fact, the answer is the first of its bindings
-            // whose profile reads a ring ([`Engine::ring_profiles`]). So
+            // whose profile reads a ring, on a pair's side too
+            // ([`Engine::ring_profiles`]). So
             // beside a binding that matches by a fact of the request the
             // document holds one profile that reads a ring: a second in
             // the names' order is refused, bound or not. The one places

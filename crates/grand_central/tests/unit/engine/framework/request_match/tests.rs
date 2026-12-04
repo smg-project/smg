@@ -849,7 +849,11 @@ fn one_profile_that_reads_a_ring_stands_beside_a_request_match() {
 /// side too. Beside a canary the side stands refused, by the side's own
 /// path: the binding's own side, and its canary's. The catalog is one that
 /// takes a pair's canary beside such a match, so the canary's side is
-/// refused where the canary itself stands.
+/// refused where the canary itself stands. The rule is the binding's own:
+/// beside another binding's canary a binding that names none reads the
+/// ring on its prefill side. Its decode side cannot: beside a canary the
+/// bindings one model's requests can take name one decode profile, and
+/// the canary's binding names no ring.
 #[test]
 fn a_pairs_side_reads_the_ring_beside_a_request_match_where_no_canary_is_named() {
     const SIDE: &str = "a pair's side whose profile reads a hash ring on a binding that names a canary in a document that matches by a fact of the request";
@@ -885,6 +889,26 @@ fn a_pairs_side_reads_the_ring_beside_a_request_match_where_no_canary_is_named()
         let canary = r#","canary":{"profiles":{"decode":"ring"},"percent":5}"#;
         let refused = Some(("bindings[0].canary.profiles.decode".to_owned(), SIDE));
         assert_eq!(lacks(&sized(plain, canary)), refused, "{ring}");
+        // Beside another binding's canary: the prefill side of a binding
+        // that names none.
+        let apart = |sides: &str| {
+            format!(
+                r#"{{"match":{{"model":"m","prompt_tokens":{{"min":1}}}},"plan":"pd-pair",
+                    "profiles":{{{sides}}}}},
+                   {{"plan":"pd-pair","profiles":{{{plain}}},
+                    "canary":{{"profiles":{{"prefill":"second"}},"percent":5}}}}"#
+            )
+        };
+        let prefill = r#""prefill":"ring","decode":"third""#;
+        assert_eq!(lacks(&apart(prefill)), None, "{ring}: {prefill}");
+        // Its decode side differs from the decode profile of the canary's
+        // binding, which is refused as not alike.
+        let document = with_presets(&apart(own), &[("ring", ring)]);
+        let differs = document.validate_in(&says, &[]);
+        assert!(
+            matches!(differs, Err(SpecError::NotAlikeInBuild { other: 0, .. })),
+            "{ring}: {differs:?}"
+        );
     }
 }
 
