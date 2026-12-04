@@ -1039,7 +1039,7 @@ async fn tool_loop_router() -> Box<dyn RouterTrait> {
         .regular_mode(vec![])
         .random_policy()
         .build_unchecked();
-    config.tool_call_parser = Some("qwen".into());
+    config.tool_call_parser = Some("qwen3".into());
     let app_context = grpc_test_context_with_tokenizer(config, MODEL, Arc::new(tokenizer)).await;
     grpc_router(
         &app_context,

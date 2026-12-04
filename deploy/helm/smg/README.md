@@ -178,27 +178,11 @@ setting is ignored there.
 
 #### Parser
 
-`router.parser` picks the parser that reads a chat completion's reasoning and
-tool calls: `symphony` (one table per model family, the gateway's default from
-the release after 1.13.0 on) or `legacy` (the older per-model parsers; a model
-whose cards mark a table is read by that table under either choice). Empty,
-the default, renders no `--parser`, so the image's own default applies and the
-value is safe on every image. A set value needs a gateway image of 1.13.0 or
-later: the flag arrived in 1.13.0 (with `legacy` as its default there), and an
-earlier image rejects it and exits at startup. The choice applies to gRPC and
-ZMQ workers; an HTTP worker's engine parses its own output, so the value changes
-nothing there. A deployment that set `--parser` through `router.extraArgs` removes
-it there when it sets this value: the gateway refuses the flag twice and exits at
-startup. A request's `X-SMG-Parser` header overrides the flag for that
-request. `router.toolCallParser` and `router.reasoningParser` are read
-differently by each parser: under Symphony, the flags read every model ahead of
-the registry's table, a worker's own labels still deciding first, except a
-`reasoningParser` set alone that names a table, which leaves a model the
-registry knows to its own table; under
-`legacy`, each flag takes only a legacy parser's name of its own kind: `hf`
-and a Symphony-only name (`muse`, for one) are refused at startup, while a
-name a legacy parser of that kind also has (`qwen` as `toolCallParser`, for
-one) keeps that parser.
+Symphony reads reasoning and tool calls with one table for gRPC and ZMQ workers. Set
+`router.toolCallParser` to a registered Symphony table such as `qwen3_tagged` to
+select it explicitly. A fleet-wide `router.reasoningParser` supplies a default for
+unregistered checkpoints. Worker parser labels take precedence over these settings.
+Use `hf` alone or on both settings for a tokenizer that provides a `response_template`. HTTP workers parse their output in the engine. When upgrading a deployment that explicitly selected a parser engine, remove `router.parser` and any `--parser` entry in `router.extraArgs`.
 
 #### Worker Discovery
 

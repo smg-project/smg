@@ -61,13 +61,6 @@ impl ChatPreparationStage {
         ctx: &mut RequestContext,
         request: &Arc<ChatCompletionRequest>,
     ) -> Result<(), Response> {
-        // Which parser reads this response: the request's X-SMG-Parser header
-        // when it carries one, else the gateway's --parser flag (see
-        // `regular::symphony`). Decided once here; the constraint below and
-        // request building read the same choice.
-        let parser = symphony::choice(ctx.components.parser, ctx.input.headers.as_ref())
-            .map_err(|why| error::bad_request("invalid_parser_header", why))?;
-        ctx.state.parser = Some(parser);
         let (token_ids, processed_messages, tool_constraints) =
             prepare_chat_like(ctx, request, self.wire_pools).await?;
         ctx.state.preparation = Some(PreparationOutput::Chat {
@@ -194,39 +187,24 @@ pub(crate) async fn prepare_chat_like(
                 // thought beside calls or a turn of several calls: the table
                 // that reads the model is decided for it as
                 // `reading::prepare` decides it below.
-                &|| {
-                    reading::call_turns(
-                        &ctx.components,
-                        ctx.state.parser,
-                        &ctx.input.model_id,
-                        &request.model,
-                    )
-                },
+                &|| reading::call_turns(&ctx.components, &ctx.input.model_id, &request.model),
                 // Asked only for a request that declares a tool with no
                 // description: the same table, by the same rule.
                 &|| {
                     reading::needs_tool_descriptions(
                         &ctx.components,
-                        ctx.state.parser,
                         &ctx.input.model_id,
                         &request.model,
                     )
                 },
                 // Asked only for a reasoning effort outside `low`, `medium`
                 // and `high`: the same table, by the same rule.
-                &|| {
-                    reading::clamps_effort(
-                        &ctx.components,
-                        ctx.state.parser,
-                        &ctx.input.model_id,
-                        &request.model,
-                    )
-                },
+                &|| reading::clamps_effort(&ctx.components, &ctx.input.model_id, &request.model),
                 // The same three for a render that takes the blocking pool,
                 // which borrows nothing of this task: made from the bound on
                 // alone, over handles of their own.
                 || {
-                    let (components, parser) = (Arc::clone(&ctx.components), ctx.state.parser);
+                    let components = Arc::clone(&ctx.components);
                     let (model_id, asked) = (ctx.input.model_id.clone(), Arc::clone(request));
                     let call_turns = {
                         let (components, model_id, asked) = (
@@ -234,7 +212,7 @@ pub(crate) async fn prepare_chat_like(
                             model_id.clone(),
                             Arc::clone(&asked),
                         );
-                        move || reading::call_turns(&components, parser, &model_id, &asked.model)
+                        move || reading::call_turns(&components, &model_id, &asked.model)
                     };
                     let needs_tool_descriptions = {
                         let (components, model_id, asked) = (
@@ -243,17 +221,11 @@ pub(crate) async fn prepare_chat_like(
                             Arc::clone(&asked),
                         );
                         move || {
-                            reading::needs_tool_descriptions(
-                                &components,
-                                parser,
-                                &model_id,
-                                &asked.model,
-                            )
+                            reading::needs_tool_descriptions(&components, &model_id, &asked.model)
                         }
                     };
-                    let clamps_effort = move || {
-                        reading::clamps_effort(&components, parser, &model_id, &asked.model)
-                    };
+                    let clamps_effort =
+                        move || reading::clamps_effort(&components, &model_id, &asked.model);
                     (call_turns, needs_tool_descriptions, clamps_effort)
                 },
             )
@@ -302,20 +274,10 @@ pub(crate) async fn prepare_chat_like(
         )
         .await?;
 
-        // Step 4: Build tool constraints if needed
-        // The tool parser registry handles both structural tag (for native format
-        // parsers like Mistral, KimiK2) and generic JSON schema fallback. When
-        // the prompt ends inside the model's thinking block, a parser with a
-        // reasoning prefix gets its tag wrapped so a forced call follows the
-        // reasoning instead of preempting it. The constraint covers every tool
-        // the choice lets the model call, dynamic tools declared on messages
-        // included (see `ChatCompletionRequest::callable_tools`).
+        // Constrain the tools this choice admits, including dynamic tools from
+        // the history. Preparation chooses both their grammar and the format
+        // that will read it on the response.
         let constraint_tools = request.callable_tools_for(provider);
-        // All of it, and whether the decoder keeps the special tokens the
-        // reader needs, is decided as for a Messages request
-        // (`reading::prepare`). Only the chat stage chooses a parser:
-        // transcription, which shares this preparation, takes the legacy
-        // choice (the legacy parsers, or the table a model's cards mark).
         let reading::Prepared {
             constraint: tool_call_constraint,
             json_schema: json_schema_constraint,

@@ -7,6 +7,7 @@ use crate::routers::{
     grpc::{
         common::stages::PipelineStage,
         context::{PreparationOutput, RequestContext, RequestType},
+        regular::symphony,
         utils,
     },
 };
@@ -25,16 +26,13 @@ impl PipelineStage for DecisionsPreparationStage {
         let request = request.clone();
         let tokenizer = utils::resolve_tokenizer(ctx, "DecisionsPreparationStage::execute")
             .map_err(|error| *error)?;
-        let configured = ctx
+        let names = ctx
             .components
             .parser_resolver
-            .reasoning_parser(&ctx.input.model_id);
-        let answers_open_reasoning = utils::create_reasoning_parser(
-            &ctx.components.reasoning_parser_factory,
-            configured.as_deref(),
-            &ctx.input.model_id,
-        )
-        .is_some_and(|parser| parser.is_in_reasoning());
+            .names_for(None, &ctx.input.model_id);
+        let reading = symphony::reading(&names, &ctx.input.model_id, &ctx.components.templates)
+            .map_err(|error| error::bad_request("invalid_parser_configuration", error))?;
+        let answers_open_reasoning = reading.0.reasoning_open("");
         let (items, scoring) = prepare_decisions(&request, tokenizer, answers_open_reasoning)
             .await
             .map_err(|message| error::bad_request("unsupported_decisions_request", message))?;

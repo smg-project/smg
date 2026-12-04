@@ -51,8 +51,6 @@ fn admission_state(bucket: Arc<crate::middleware::TokenBucket>) -> Arc<crate::se
             .client(http_client())
             .rate_limiter(Some(bucket))
             .tokenizer_registry(Arc::new(TokenizerRegistry::new()))
-            .reasoning_parser_factory(None)
-            .tool_parser_factory(None)
             .worker_registry(Arc::new(WorkerRegistry::new()))
             .policy_registry(Arc::new(PolicyRegistry::new(config.policy.clone())))
             .router_config(config)

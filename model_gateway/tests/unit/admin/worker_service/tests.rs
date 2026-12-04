@@ -381,7 +381,7 @@ async fn a_leftover_reservation_with_no_job_in_flight_is_admitted_under_its_id()
     let registry = Arc::new(WorkerRegistry::new());
     let url = "grpc://10.0.0.5:8000";
     let reserved = registry.reserve_id_for_url(url);
-    let context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry), None);
+    let context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry));
     // A queue that accepts a job and never runs it: no slot to run one in.
     let queue = JobQueue::new(
         JobQueueConfig {
@@ -412,7 +412,7 @@ async fn a_leftover_reservation_with_no_job_in_flight_is_admitted_under_its_id()
 async fn a_patch_of_a_registration_in_flight_is_told_to_poll_it_and_leaves_its_claim() {
     let registry = Arc::new(WorkerRegistry::new());
     let url = "grpc://10.0.0.5:8000";
-    let context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry), None);
+    let context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry));
     // A queue that accepts jobs and never runs one: no slot to run one in.
     let queue = JobQueue::new(
         JobQueueConfig {
@@ -461,7 +461,7 @@ async fn a_patch_of_a_completed_data_parallel_group_by_its_post_id_reaches_every
     let registry = Arc::new(WorkerRegistry::new());
     let url = "http://10.0.0.6:8000";
     let router_config = RouterConfig::default();
-    let context = app_context_for_tests(router_config.clone(), Arc::clone(&registry), None);
+    let context = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
     assert!(
         context
             .workflow_engines
@@ -537,7 +537,7 @@ async fn a_patch_of_a_completed_data_parallel_group_by_its_post_id_reaches_every
 async fn a_delete_behind_a_removal_in_flight_keeps_its_removal() {
     let registry = Arc::new(WorkerRegistry::new());
     let url = "http://10.0.0.7:8000";
-    let context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry), None);
+    let context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry));
     // A queue that accepts jobs and never runs one: no slot to run one in.
     let queue = JobQueue::new(
         JobQueueConfig {
@@ -744,7 +744,7 @@ async fn a_put_does_not_bring_a_draining_worker_back() {
                 worker_id: id.as_str().to_string(),
                 expected_revision: worker.revision(),
             },
-            app_context_for_tests(RouterConfig::default(), Arc::clone(&registry), None),
+            app_context_for_tests(RouterConfig::default(), Arc::clone(&registry)),
             WorkerJobAsker::Api,
         );
         data.actual_workers = Some(vec![Arc::clone(replacement)]);

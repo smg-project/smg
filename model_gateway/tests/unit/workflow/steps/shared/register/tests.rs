@@ -37,7 +37,7 @@ fn the_registry_names_what_a_registration_left_in_it() {
     let mut data = create_worker_workflow_data(
         WorkerSpec::new(url),
         WorkerRegistrationMode::CreateOnly,
-        app_context_for_tests(RouterConfig::default(), Arc::clone(&registry), None),
+        app_context_for_tests(RouterConfig::default(), Arc::clone(&registry)),
         WorkerJobAsker::Api,
     );
     data.actual_workers = Some(vec![Arc::clone(&worker)]);
@@ -76,11 +76,7 @@ fn a_terminal_state_says_whether_its_registry_step_landed() {
     let data = create_worker_workflow_data(
         WorkerSpec::new("http://worker:8080"),
         WorkerRegistrationMode::CreateOnly,
-        app_context_for_tests(
-            RouterConfig::default(),
-            Arc::new(WorkerRegistry::new()),
-            None,
-        ),
+        app_context_for_tests(RouterConfig::default(), Arc::new(WorkerRegistry::new())),
         WorkerJobAsker::Api,
     );
     let mut state = WorkflowState::new(
@@ -353,7 +349,7 @@ async fn a_model_reads_the_gateways_retries_once_no_worker_overrides_them() {
     // goes back to these, not to a default.
     let mut router_config = RouterConfig::default();
     router_config.retry.max_retries += 2;
-    let app_context = app_context_for_tests(router_config, Arc::clone(&registry), None);
+    let app_context = app_context_for_tests(router_config, Arc::clone(&registry));
     let gateway = app_context.router_config.effective_retry_config();
     let overridden = gateway.max_retries + 3;
     let first = worker_overriding_retries(url, "model", &gateway, overridden);
@@ -397,7 +393,7 @@ async fn a_model_keeps_the_retries_another_of_its_workers_still_overrides() {
 
     let url = "http://worker-a:8080";
     let registry = Arc::new(WorkerRegistry::new());
-    let app_context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry), None);
+    let app_context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry));
     let gateway = app_context.router_config.effective_retry_config();
     let overridden = gateway.max_retries + 1;
     let first = worker_overriding_retries(url, "model", &gateway, gateway.max_retries + 3);
@@ -437,7 +433,7 @@ async fn a_model_reads_the_gateways_retries_once_its_overriding_worker_left() {
     use crate::{app_context::testing::app_context_for_tests, config::RouterConfig};
 
     let registry = Arc::new(WorkerRegistry::new());
-    let app_context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry), None);
+    let app_context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry));
     let gateway = app_context.router_config.effective_retry_config();
     let overriding = worker_overriding_retries(
         "http://worker-a:8080",
