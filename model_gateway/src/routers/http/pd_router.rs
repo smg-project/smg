@@ -336,8 +336,9 @@ enum PdSelectionFailure {
     /// Grand Central refused the pair's decision: the placement's
     /// ready-made 500.
     DecisionFailed(Response),
-    /// A limit of the policy spec in force refused the pair: the
-    /// placement's ready-made 429.
+    /// The policy spec in force refused the pair, by a limit or by an
+    /// admission's hold: the placement's ready-made answer, and a wait's
+    /// ([`placement::turn`]).
     Refused(Response),
     /// The pre-existing string: no workers configured, all unhealthy or
     /// circuit-broken, or the policy declined.
@@ -697,7 +698,7 @@ impl PDRouter {
             PdSelectionFailure::NoPlanBound(refusal) => refusal,
             // The engine's own line says why it refused the decision.
             PdSelectionFailure::DecisionFailed(refusal) => refusal,
-            // A limit of the policy spec in force refused the pair.
+            // The policy spec in force refused the pair: a limit, or a hold.
             PdSelectionFailure::Refused(refusal) => refusal,
             PdSelectionFailure::Incompatible(error) => {
                 error!("Failed to select PD pair error={}", error);
@@ -1118,6 +1119,7 @@ impl PDRouter {
                     cache_namespace,
                     candidate_filter,
                     tried: &tried_before,
+                    hold: None,
                 },
                 sticky_key,
                 // The body's output limit and the request's caller, for
@@ -1392,6 +1394,7 @@ impl PDRouter {
                     cache_namespace,
                     candidate_filter: Some(&keeps_the_shape),
                     tried: &tried_before,
+                    hold: None,
                 };
                 let pairs = || self.pd_pairs(model_id);
                 let noted = |(moved, guard): DecodeMoved| {
@@ -3042,26 +3045,46 @@ impl PDRouter {
             Some(ask) => Some(ask.await),
             None => None,
         };
-        let ((prefill, decode), prefill_ahead) = acquire_prefill(
-            self.prefill_admission.as_deref(),
-            sticky_key,
-            |(prefill, _): &(Placed, Placed)| prefill,
-            // The controller's answer is placed once, by the selection's
-            // first call, which takes it out of its slot: the admission
-            // makes that call as the pair arrives, so a controller's
-            // refusal is the pair's answer there, ahead of any queue. A
-            // selection asked again behind a wait for a slot finds the
-            // slot empty and is the gateway's own.
-            |capacity| self.select_pd_pair(model_id, inputs, capacity, &stated, asked.take()),
-            // The prefill's worker goes on behind its load, and what its
-            // answer owes its send goes with that load.
-            |(prefill, decode)| {
-                let (prefill, unsent) = prefill.unsent();
-                ((prefill, decode), unsent)
-            },
-        )
-        .await
-        .map_err(|error| Box::new(PdSelectionFailure::from(error)))?;
+        // Where the gateway's own engine decides, a pair an admission of
+        // the spec holds waits for its turn here and is asked again with
+        // its ticket. The hold comes first: the prefill admission asks the
+        // engine as the pair arrives, and a held pair leaves it there,
+        // ahead of its queue. A pair that had its turn takes its slot like
+        // any pair.
+        let lends = own.0.is_some() && matches!(decider, placement::Decider::Here(_));
+        let mut hold = placement::RequestHold::default();
+        let ((prefill, decode), prefill_ahead) = loop {
+            let inputs = PlacementInputs {
+                hold: lends.then_some(&hold),
+                ..inputs
+            };
+            let acquired = acquire_prefill(
+                self.prefill_admission.as_deref(),
+                sticky_key,
+                |(prefill, _): &(Placed, Placed)| prefill,
+                // The controller's answer is placed once, by the selection's
+                // first call, which takes it out of its slot: the admission
+                // makes that call as the pair arrives, so a controller's
+                // refusal is the pair's answer there, ahead of any queue. A
+                // selection asked again behind a wait for a slot finds the
+                // slot empty and is the gateway's own.
+                |capacity| self.select_pd_pair(model_id, inputs, capacity, &stated, asked.take()),
+                // The prefill's worker goes on behind its load, and what its
+                // answer owes its send goes with that load.
+                |(prefill, decode)| {
+                    let (prefill, unsent) = prefill.unsent();
+                    ((prefill, decode), unsent)
+                },
+            )
+            .await;
+            let Some(turn) = placement::turn(hold) else {
+                break acquired.map_err(|error| Box::new(PdSelectionFailure::from(error)))?;
+            };
+            drop(acquired);
+            hold = turn
+                .await
+                .map_err(|refusal| Box::new(PdSelectionFailure::Refused(refusal)))?;
+        };
         // Each side's load is held ahead of its send: a dispatch shape says
         // the send where that side goes out, and what a side's answer owes
         // its send stays with its load until then.
@@ -4078,7 +4101,7 @@ impl RouterTrait for PDRouter {
         &self,
         headers: Option<&HeaderMap>,
         tenant_meta: &TenantRequestMeta,
-        body: CountMessageTokensRequest,
+        mut body: CountMessageTokensRequest,
         model_id: &str,
     ) -> Response {
         // Counting generates nothing, so it takes one prefill worker (which
@@ -4094,10 +4117,16 @@ impl RouterTrait for PDRouter {
         // text, when a policy reads any, is owned by the selection's block and
         // dropped at its end, before the first await: neither its slot nor
         // its buffer rides in the task across the round trip.
-        let (placed, body) = {
-            let (request_text, body) =
+        //
+        // A count that an admission of the policy spec holds waits for its
+        // turn here, as a typed request does on the single route, and is
+        // asked again with its ticket. The wait keeps the request alone:
+        // the ask's answer and the routing text are dropped ahead of it.
+        let mut hold = placement::RequestHold::default();
+        let (placed, body) = loop {
+            let (request_text, kept) =
                 Self::count_tokens_routing_text(body, self.policies_need_request_text());
-            let placed = match placement::select_single(
+            let selected = placement::select_single(
                 &self.worker_registry,
                 &self.policy_registry,
                 model_id,
@@ -4112,6 +4141,7 @@ impl RouterTrait for PDRouter {
                     cache_namespace: None,
                     candidate_filter: None,
                     tried: &[],
+                    hold: Some(&hold),
                 },
                 placement::stating(
                     &self.policy_registry,
@@ -4119,7 +4149,16 @@ impl RouterTrait for PDRouter {
                     Some(tenant_meta),
                     placement::Stated::nothing,
                 ),
-            ) {
+            );
+            if let Some(turn) = placement::turn(hold) {
+                drop((selected, request_text));
+                (hold, body) = match turn.await {
+                    Ok(hold) => (hold, kept),
+                    Err(refusal) => return refusal,
+                };
+                continue;
+            }
+            let placed = match selected {
                 Ok(placed) => placed,
                 Err(miss) => {
                     // A miss that says nothing keeps the answer below and
@@ -4153,7 +4192,7 @@ impl RouterTrait for PDRouter {
                     };
                 }
             };
-            (placed, body)
+            break (placed, kept);
         };
         let worker = placed.worker();
 
@@ -13565,3 +13604,8 @@ mod stated_id;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/pd_router/kv_params_splice.rs"]
 mod kv_params_splice;
+
+// A token count that an admission of the policy spec holds.
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/pd_router/holds.rs"]
+mod holds;

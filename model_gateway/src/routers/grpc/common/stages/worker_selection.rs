@@ -379,6 +379,20 @@ pub(crate) fn waited_past_timeout(
     (waited > timeout).then_some(waited)
 }
 
+/// The wait of a pair that an admission holds, as the stage awaits it in
+/// its pair mode and in its encode mode: the hold of the next ask, and the
+/// pair's acceptance stamp moved on by the wait. A ticket's time is no
+/// part of the queue bound.
+async fn held_turn(
+    turn: placement::Turning,
+    accepted: Option<Instant>,
+) -> Result<(placement::RequestHold, Option<Instant>), Response> {
+    let held = AcceptedAt::clock_now();
+    let hold = turn.await?;
+    let waited = AcceptedAt::clock_now().saturating_duration_since(held);
+    Ok((hold, accepted.map(|at| at + waited)))
+}
+
 fn disaggregated((prefill, decode, runtime_type): AdmittedPdPair) -> WorkerSelection {
     WorkerSelection::Disaggregated {
         encode_assignments: None,
@@ -625,6 +639,7 @@ impl<'a> SelectionInputs<'a> {
             cache_namespace: self.cache_namespace,
             candidate_filter,
             tried: &[],
+            hold: None,
         }
     }
 }
@@ -639,7 +654,7 @@ impl WorkerSelectionStage {
     /// is checked against the request's modalities and media references before
     /// it is stored.
     async fn select(&self, ctx: &mut RequestContext) -> Result<(), Response> {
-        let accepted = self.acceptance_for_selection(ctx);
+        let mut accepted = self.acceptance_for_selection(ctx);
         if let Some(refused) = accepted.and_then(|accepted| self.refuse_if_expired(ctx, accepted)) {
             return Err(refused);
         }
@@ -672,8 +687,6 @@ impl WorkerSelectionStage {
         let wire = inputs.wire;
         let accepts_refs = |worker: &dyn Worker| media.accepts_refs(worker);
         let meets_partition = |worker: &dyn Worker| partition.met_by(worker);
-        let placement = inputs.placement(inputs.media_refs.then_some(&accepts_refs));
-        let sticky_key = ctx.state.sticky_key.as_deref();
         // The request's caller, for Grand Central alone: a first selection
         // states it off the request's input, where the engine decides.
         // Under a limit of tokens it states the body's own size too, where
@@ -720,6 +733,7 @@ impl WorkerSelectionStage {
                         caller,
                         own,
                         None,
+                        None,
                     )
                 } else {
                     let decider = own.decider(&self.policy_registry);
@@ -756,24 +770,40 @@ impl WorkerSelectionStage {
                     };
                     // The one selection, handed the answer: it holds the
                     // answer to the stage's rules over the pool as it
-                    // stands behind the wait.
-                    self.select_regular(
-                        model_id,
-                        context_requirements,
-                        media,
-                        admits,
-                        inputs.text,
-                        inputs.tokens(),
-                        inputs.headers,
-                        inputs.rid_key.as_deref(),
-                        inputs.rid,
-                        inputs.cache_namespace,
-                        wire,
-                        &[],
-                        caller,
-                        own,
-                        answer,
-                    )
+                    // stands behind the wait. Where the gateway's own
+                    // engine decides, a request an admission holds waits
+                    // for its turn here and is asked again with its
+                    // ticket. No check of the queue bound stands behind
+                    // that wait: a ticket's time is no part of the bound.
+                    let lends = matches!(decider, placement::Decider::Here(_));
+                    let (mut answer, mut hold) = (answer, placement::RequestHold::default());
+                    loop {
+                        let selected = self.select_regular(
+                            model_id,
+                            context_requirements,
+                            media,
+                            admits,
+                            inputs.text,
+                            inputs.tokens(),
+                            inputs.headers,
+                            inputs.rid_key.as_deref(),
+                            inputs.rid,
+                            inputs.cache_namespace,
+                            wire,
+                            &[],
+                            caller,
+                            own,
+                            answer.take(),
+                            lends.then_some(&hold),
+                        );
+                        let Some(turn) = placement::turn(hold) else {
+                            break selected;
+                        };
+                        // Nothing of the ask waits with the request: the
+                        // stage's future keeps the wait alone.
+                        drop(selected);
+                        hold = turn.await?;
+                    }
                 };
                 match selected {
                     Ok(w) => (WorkerSelection::Single { worker: w }, None),
@@ -790,23 +820,47 @@ impl WorkerSelectionStage {
                 }
             }
             WorkerSelectionMode::PrefillDecode => {
-                let (pair, guard) = self
-                    .admit_selection_within_budget(
-                        ctx,
-                        accepted,
-                        self.admit_pd_pair(
-                            model_id,
-                            placement,
-                            sticky_key,
-                            wire,
-                            media,
-                            inputs.demand,
-                            // A first selection states the budget its
-                            // demand holds, and the request's caller.
-                            caller,
-                        ),
-                    )
-                    .await?;
+                // Where the gateway's own engine decides, a pair an
+                // admission holds waits for its turn ahead of the prefill
+                // admission, and is asked again with its ticket. A
+                // ticket's time is no part of the queue bound: the
+                // acceptance stamp moves on by it ([`held_turn`]).
+                let mut hold = placement::RequestHold::default();
+                let (pair, guard) = loop {
+                    // Made of the request's inputs for each ask, with who
+                    // lends the hold: the stage's future keeps no copy of
+                    // them across a wait.
+                    let placement = PlacementInputs {
+                        hold: self.lends_a_pair_hold().then_some(&hold),
+                        ..inputs.placement(inputs.media_refs.then_some(&accepts_refs))
+                    };
+                    let admitted = self
+                        .admit_selection_within_budget(
+                            ctx,
+                            accepted,
+                            self.admit_pd_pair(
+                                model_id,
+                                placement,
+                                // The key is read off the context for each
+                                // ask: the loop keeps no copy of it.
+                                ctx.state.sticky_key.as_deref(),
+                                wire,
+                                media,
+                                inputs.demand,
+                                // A first selection states the budget its
+                                // demand holds, and the request's caller.
+                                // The call is lent: the loop keeps the one
+                                // copy, and the admission a reference.
+                                &caller,
+                            ),
+                        )
+                        .await;
+                    let Some(turn) = placement::turn(hold) else {
+                        break admitted?;
+                    };
+                    drop(admitted);
+                    (hold, accepted) = held_turn(turn, accepted).await?;
+                };
                 (disaggregated(pair), Some(guard))
             }
             WorkerSelectionMode::EncodePrefillDecode => {
@@ -835,15 +889,28 @@ impl WorkerSelectionStage {
                         ));
                     }
                 };
-                let request: &RequestContext = ctx;
-                let ((encode_assignments, prefill, decode, runtime_type), guard) = self
-                    .admit_selection_within_budget(
+                // A request of this mode that carries no item is a pair's,
+                // and an admission of a pair's plan may hold it. It waits
+                // for its turn here as the pair mode's does, and is asked
+                // again with its ticket. A request with an item meets no
+                // ticket: no spec turns an admission on under the plan
+                // `epd`. Each ask reads the request, its key and who lends
+                // the hold anew: the stage's future keeps none of them
+                // across a wait.
+                let mut hold = placement::RequestHold::default();
+                let ((encode_assignments, prefill, decode, runtime_type), guard) = loop {
+                    let request: &RequestContext = ctx;
+                    let placement = PlacementInputs {
+                        hold: self.lends_a_pair_hold().then_some(&hold),
+                        ..inputs.placement(inputs.media_refs.then_some(&accepts_refs))
+                    };
+                    let admitting = self.admit_selection_within_budget(
                         ctx,
                         accepted,
                         self.admit_encode_prefill_decode_workers(
                             model_id,
                             placement,
-                            sticky_key,
+                            ctx.state.sticky_key.as_deref(),
                             &encode_item_hashes,
                             EpdDemands {
                                 wire,
@@ -869,8 +936,14 @@ impl WorkerSelectionStage {
                                 ),
                             },
                         ),
-                    )
-                    .await?;
+                    );
+                    let admitted = admitting.await;
+                    let Some(turn) = placement::turn(hold) else {
+                        break admitted?;
+                    };
+                    drop(admitted);
+                    (hold, accepted) = held_turn(turn, accepted).await?;
+                };
                 (
                     WorkerSelection::Disaggregated {
                         encode_assignments: if encode_assignments.is_empty() {
@@ -1049,6 +1122,7 @@ impl WorkerSelectionStage {
                     // the gateway's own placer decides it: nobody is asked.
                     placement::OwnPlacer(self.policy_registry.engine()),
                     None,
+                    None,
                 ) {
                     Ok(w) => WorkerSelection::Single { worker: w },
                     Err(miss) => {
@@ -1086,6 +1160,7 @@ impl WorkerSelectionStage {
                     cache_namespace,
                     candidate_filter: Some(&pinned),
                     tried: &ctx.tried,
+                    hold: None,
                 };
                 // What the attempt before stated to Grand Central of its
                 // body, as its decode's answer kept it. The body dropped at
@@ -1353,6 +1428,7 @@ impl WorkerSelectionStage {
             cache_namespace: request.routing.cache_namespace,
             candidate_filter: Some(&takes_the_request),
             tried: request.tried,
+            hold: None,
         };
         let answer = call(placement::DecodeCall {
             registry: &self.worker_registry,
@@ -1417,8 +1493,8 @@ impl WorkerSelectionStage {
     /// `restated` is what the request states to Grand Central
     /// ([`placement::Stated`]) beside the budget `demand` holds: the
     /// placement makes that call where the engine decides, and a classic
-    /// selection never makes it. A first selection hands the call that
-    /// states the request's caller, which rides with two references. A
+    /// selection never makes it. A first selection lends the call that
+    /// states the request's caller, which rides as one reference. A
     /// retry hands what its first answer kept of the body, and states the
     /// request's caller again under the spec in force at that attempt: a
     /// pair's, and an encode request's.
@@ -1466,7 +1542,7 @@ impl WorkerSelectionStage {
         };
         // The selection borrows what this admission holds, as it did before
         // it took a call, and takes the call itself by value: a first
-        // selection's holds two references.
+        // selection's is one reference.
         let (stage, model, inputs, wire, demand) = (self, &model_id, &inputs, &wire, &demand);
         let admitted = match asked {
             // A pair nobody was asked for: the admission as it stood.
@@ -1493,6 +1569,11 @@ impl WorkerSelectionStage {
             }
         };
         admitted.map_err(|error| {
+            // A pair an admission holds is judged by nobody here: its
+            // route reads the hold, and sends no word of this answer.
+            if inputs.hold.is_some_and(placement::RequestHold::waits) {
+                return placement::decision_failed(model_id);
+            }
             Self::acquire_failure(model_id, error, |failure| {
                 self.pd_selection_failure(model_id, failure, media)
             })
@@ -1514,6 +1595,18 @@ impl WorkerSelectionStage {
     fn pair_decider(&self, wire: Option<WireConstraint>) -> Option<placement::Decider> {
         let own = placement::OwnPlacer(self.policy_registry.engine());
         (own.0.is_some() && wire.is_none()).then(|| own.decider(&self.policy_registry))
+    }
+
+    /// Whether a pair's first selection is lent its request's hold: where
+    /// the gateway's own engine decides, which alone issues a ticket this
+    /// stage can wait on. A pair pinned to a wire is lent one too: the
+    /// gateway's engine places it. A gateway that started no engine reads
+    /// the registry's engine and no more.
+    #[inline]
+    fn lends_a_pair_hold(&self) -> bool {
+        let own = placement::OwnPlacer(self.policy_registry.engine());
+        let decides = || own.decider(&self.policy_registry);
+        own.0.is_some() && matches!(decides(), placement::Decider::Here(_))
     }
 
     /// The ask of a pair's two workers where a controller decides
@@ -2916,6 +3009,7 @@ impl WorkerSelectionStage {
         restated: impl FnOnce() -> placement::Stated,
         own: placement::OwnPlacer,
         answer: Option<placement::AskedSingle<'_>>,
+        hold: Option<&placement::RequestHold>,
     ) -> Result<Placed, placement::SingleMiss> {
         let snapshot = self.worker_registry.get_routing_snapshot(model_id);
         // What the pool's windows leave of the demand narrows the candidates.
@@ -2948,6 +3042,7 @@ impl WorkerSelectionStage {
             move || restated().limited(context.output_tokens()),
             own,
             answer,
+            hold,
         )
     }
 
@@ -2985,6 +3080,7 @@ impl WorkerSelectionStage {
             placement::Stated::nothing,
             placement::OwnPlacer(self.policy_registry.engine()),
             None,
+            None,
         )
         .ok()
         .map(Placed::into_worker)
@@ -3021,6 +3117,7 @@ impl WorkerSelectionStage {
         stated: impl FnOnce() -> placement::Stated,
         own: placement::OwnPlacer,
         answer: Option<placement::AskedSingle<'_>>,
+        hold: Option<&placement::RequestHold>,
     ) -> Result<Placed, placement::SingleMiss> {
         // A retry pins the retained wire, and with it the media pin, the
         // pipeline pin and the hint demand, on top of whatever the caller
@@ -3055,6 +3152,7 @@ impl WorkerSelectionStage {
                 cache_namespace,
                 candidate_filter,
                 tried,
+                hold,
             },
             stated,
             answer,
@@ -4706,6 +4804,7 @@ impl SelectionBench {
                 placement::Stated::nothing,
                 placement::OwnPlacer(self.stage.policy_registry.engine()),
                 None,
+                None,
             )
             .ok()
             .map(Placed::into_worker)
@@ -4801,6 +4900,10 @@ impl SelectionBench {
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/callers.rs"]
 mod callers;
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/holds.rs"]
+mod holds;
 
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/pair_callers.rs"]
@@ -5878,6 +5981,7 @@ mod tests {
                 &[],
                 placement::Stated::nothing,
                 placement::OwnPlacer(stage.policy_registry.engine()),
+                None,
                 None,
             )
             .expect("a worker")
@@ -7662,6 +7766,7 @@ mod tests {
                     &[],
                     placement::Stated::nothing,
                     placement::OwnPlacer(stage.policy_registry.engine()),
+                    None,
                     None,
                 )
                 .expect("a worker")
@@ -14311,6 +14416,7 @@ mod tests {
                         &[],
                         placement::Stated::nothing,
                         placement::OwnPlacer(stage.policy_registry.engine()),
+                        None,
                         None,
                     )
                     .expect("a worker is selectable")

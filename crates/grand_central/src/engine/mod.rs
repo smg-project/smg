@@ -89,6 +89,8 @@ pub use in_process::place::{
 #[cfg(feature = "in-process")]
 pub use in_process::policy_labels::{PolicyLabelHost, PolicyLabels};
 #[cfg(feature = "in-process")]
+pub use in_process::request_hold::RequestHold;
+#[cfg(feature = "in-process")]
 pub use in_process::start::WorkerData;
 #[cfg(feature = "in-process")]
 pub use in_process::{

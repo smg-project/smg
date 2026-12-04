@@ -39,6 +39,7 @@ use super::{
     PowerOfTwoLoadMetric, RouterConfig, RoutingKeyOverrideConfig, RoutingMode,
 };
 use crate::{
+    app_context::effective_max_concurrent_requests,
     middleware::scheduler::Class,
     policies::cost::DEFAULT_POLICY as DEFAULT_SELECTION_POLICY,
     tenant::{is_canonical_serving_tenant_key, is_header_tenant_key},
@@ -53,6 +54,15 @@ const HEADER_KEY_UNTRUSTED: &str = "a key any request resolves to while tenant_r
 /// the four bands, by the numbers the plugin contract names.
 const NO_BAND_IN_RANGE: &str =
     "a range that holds a class's band: bulk is -100, default 0, interactive 100 and system 200";
+/// Why an admission under `enforce` is refused while the priority scheduler
+/// is on.
+const BESIDE_SCHEDULER: &str = "a mode this gateway takes while priority_scheduler_enabled is on: the scheduler holds a request for its class already, and a request waits in one hold alone; switch the scheduler off, or write `log-only`";
+/// Why an admission under `enforce` is refused under a controller's
+/// address.
+const UNDER_CONTROL: &str = "a mode this gateway takes while grand_central_address is set: no load report reaches a gateway under a controller, and no gateway reads a controller's turn yet; write `log-only`";
+/// Why an admission's cap is refused where the caps of the admissions under
+/// `enforce` reach the bound on requests in flight.
+const HOLDS_REACH_IN_FLIGHT: &str = "a cap that max_concurrent_requests leaves room for: a held request keeps its place in flight, and with this one the caps of the admissions under `enforce` reach that bound; lower a cap, or raise the bound";
 
 /// The overload veto's two words a gateway reads once for its process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -325,10 +335,25 @@ impl RouterConfig {
 
     /// The table of stages this gateway checks a policy document over:
     /// `own`, the table a build of the host's own handed in, or the stock
-    /// one, with the gateway's five words. It lends its ring, asks the
-    /// engine by its placing calls alone and holds a binding's requests to
-    /// its labels ([`Self::hosted_stages`]), it states a request's caller,
-    /// and it judges a caller's match and a shadow's phase.
+    /// one, with the gateway's six words, five of them under a controller.
+    /// It lends its ring, asks the engine by its placing calls alone and
+    /// holds a binding's requests to its labels ([`Self::hosted_stages`]),
+    /// it states a request's caller, it holds a request on an admission's
+    /// ticket where it follows no controller, and it judges a caller's
+    /// match, a shadow's phase and a hold's fit.
+    ///
+    /// A route of the gateway keeps a request that an admission holds, with
+    /// its connection, until the ticket's turn, and asks the engine again
+    /// with the ticket ([`StageRegistry::holding_requests`]; the
+    /// placement's `Hold`). So a document may write an admission under
+    /// `enforce`.
+    ///
+    /// A gateway under a controller (`grand_central_address`) does not say
+    /// that word. No load report reaches such a gateway, so a line that
+    /// reads one stands crossed there, and no gateway reads a controller's
+    /// turn yet. Its judge refuses `enforce` there at its `mode`, at the
+    /// start and in a spec the controller pushes: over the stock table and
+    /// over a host's own, which may say the word itself.
     ///
     /// The gateway states every request's tenant, the key its own check of
     /// the caller resolves ([`StageRegistry::stating_tenants`]). It states
@@ -339,11 +364,13 @@ impl RouterConfig {
     /// its `match.priority`, a canary's `tenants` and an admission's bands
     /// are checked over the two.
     ///
-    /// The table's judge refuses two things ahead of the document's own
+    /// The table's judge refuses three things ahead of the document's own
     /// check. One is a binding that matches by a caller no request of this
-    /// gateway has (`callers_matched`). The other is a shadow by one
+    /// gateway has (`callers_matched`). Another is a shadow by one
     /// profile that this gateway would load and never run: it asks a single
     /// request at the `single` phase alone ([`PolicySpec::shadows_run`]).
+    /// The third is an admission under `enforce` that this gateway cannot
+    /// keep the hold of (`holds_fit`).
     /// The judge rides the table, so it is asked at every check over it: a
     /// spec a controller pushes is refused as a start's is. A judge that
     /// `own` brought stays and is asked first, and the gateway's behind it
@@ -357,11 +384,23 @@ impl RouterConfig {
     /// makes the table a test lends here too, under the default settings.
     pub fn stage_table(&self, own: Option<StageRegistry>) -> StageRegistry {
         let trusted = self.tenant_resolution.trust_tenant_header;
+        let scheduler = self.priority_scheduler_enabled.then_some(BESIDE_SCHEDULER);
+        let led = self.grand_central_address.as_ref().map(|_| UNDER_CONTROL);
+        let in_flight = effective_max_concurrent_requests(self.max_concurrent_requests);
         let stages = Self::hosted_stages(own).stating_tenants();
         let stages = stages.stating_priorities();
+        let stages = if led.is_none() {
+            stages.holding_requests()
+        } else {
+            stages
+        };
         stages.judged_also_by(move |document| {
             Self::callers_matched(document, trusted)?;
-            document.shadows_run()
+            document.shadows_run()?;
+            // The controller's reason stands ahead of the scheduler's: a
+            // gateway under a controller keeps no hold, whatever its
+            // scheduler's setting and whatever word a host's table says.
+            Self::holds_fit(document, led.or(scheduler), in_flight)
         })
     }
 
@@ -448,6 +487,52 @@ impl RouterConfig {
             }
             let value = serde_json::to_string(bounds).unwrap_or_default();
             return Err(refused(index, "match.priority", value, NO_BAND_IN_RANGE));
+        }
+        Ok(())
+    }
+
+    /// Refuses an admission under `enforce` whose hold this gateway cannot
+    /// keep: the third part of the table's judge ([`Self::stage_table`]).
+    /// An admission that only logs holds no request and is never counted.
+    /// `no_hold` is why this gateway keeps no hold at all, where it keeps
+    /// none, and `in_flight` is the bound on requests in flight where one
+    /// is on (`max_concurrent_requests`).
+    ///
+    /// - Any such admission where the gateway keeps no hold, at its `mode`.
+    ///   Under a controller no load report reaches the gateway, and no
+    ///   gateway reads a controller's turn yet. Beside the priority
+    ///   scheduler a request is held for its class already, and it waits
+    ///   for its class in one hold alone.
+    /// - The admission at which the caps of such admissions reach the
+    ///   bound on requests in flight, at its `queue_size`. A held request
+    ///   keeps its place in flight, so full holds would leave no place to
+    ///   the requests that end a wait. A cap the document leaves out
+    ///   counts as none: its own check refuses that admission, behind the
+    ///   judge.
+    fn holds_fit(
+        document: &PolicySpec,
+        no_hold: Option<&'static str>,
+        in_flight: Option<usize>,
+    ) -> Result<(), SpecError> {
+        let refused = |name: &str, field: &str, value: String, reason| SpecError::BadField {
+            path: format!("admissions.{name}.{field}"),
+            value,
+            reason,
+        };
+        let mut held = 0_usize;
+        for (name, admission) in &document.admissions {
+            if !admission.holds() {
+                continue;
+            }
+            if let Some(reason) = no_hold {
+                return Err(refused(name, "mode", "enforce".to_owned(), reason));
+            }
+            let cap = admission.queue_size.unwrap_or_default();
+            held += usize::from(cap);
+            if in_flight.is_some_and(|bound| held >= bound) {
+                let cap = cap.to_string();
+                return Err(refused(name, "queue_size", cap, HOLDS_REACH_IN_FLIGHT));
+            }
         }
         Ok(())
     }
@@ -708,6 +793,10 @@ mod callers;
 #[cfg(test)]
 #[path = "../../tests/unit/config/policy_document/shadows.rs"]
 mod shadows;
+
+#[cfg(test)]
+#[path = "../../tests/unit/config/policy_document/holds.rs"]
+mod holds;
 
 #[cfg(test)]
 mod tests {

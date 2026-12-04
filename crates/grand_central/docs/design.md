@@ -205,8 +205,9 @@ pub struct BindingSpec {
     pub shadow: Option<ShadowSpec>,          // a second profile run for comparison only
     pub canary: Option<CanarySpec>,          // a second profile that decides a share of the requests
     pub profile_override: Override,          // whether a request may name its profile (`override`)
-    // an admission switched on runs in an SMG gateway, under `log-only`, and in a host that
-    // links the library, under `enforce` where the host holds requests, and is refused
+    // an admission switched on runs in an SMG gateway and in a host that links the library,
+    // under `enforce` where the host holds requests, as a gateway that follows no controller
+    // does, and is refused
     // elsewhere; a canary this build does not decide is refused: section 14
 }
 
@@ -3609,6 +3610,32 @@ request ──> route (HTTP or gRPC, any family)
   A decision that the engine itself refused reads a 500 under the code `grand_central_decision_failed`: no retry hint, and no retry by the gateway.
   Single and pair routes answer it alike, and the encode stage for a request that carries an item.
 
+  A request that an admission of the policy spec holds waits in its route, with no byte sent **[built]**.
+  The route keeps the ticket, waits for its turn and asks the engine again with it.
+  The ask states the wait left to the first ticket, so a request that is held again waits no longer than that.
+  The crate's `RequestHold` keeps the ticket and that wait for the route.
+  Every route that asks for a new arrival waits so: a single request's, a transcription's, a realtime session's set-up, a pair's and the pair route's token count.
+  An encode request with an item meets no ticket: no spec turns an admission on under the plan `epd`.
+  One with no item is a pair's, and waits as a pair does.
+  A gateway under a controller holds no request: no load report reaches it, so its table does not say that it holds requests, and every check of a spec there refuses `enforce` at its `mode`.
+  A held band under a controller is **[planned]**.
+
+  The hold's refusals carry `Retry-After`, the hint the engine drew for the request.
+  A hold at its cap answers 429 under the code `policy_hold_full`.
+  A wait that ran out answers 429 under `policy_hold_timeout`.
+  A shutdown closes the step ahead of its drain.
+  Each held request then answers the shutdown's 503 under `server_shutting_down`, and so does a request that would take a ticket behind the close.
+  Each is a limit and no pool's state: the gateway writes no refusal line for it, and its retry layer does not ask again.
+  A client that leaves gives its ticket up, behind its turn too.
+  A full hold and a closed step are the engine's typed word of a refusal (`Unplaced::refusal`), read where a limit's refusal is: every route answers them, behind a pool nobody is in, which keeps its own.
+
+  The start refuses an admission under `enforce` beside the priority scheduler, at its `mode`: a request waits for its class in one hold alone.
+  It also refuses the admission at which the caps of such admissions reach `max_concurrent_requests`, at its `queue_size`: a held request keeps its place in flight.
+
+  A pair that had its turn takes its prefill slot like any pair.
+  Where the slot comes later than the turn's five seconds, the pair asks again as a new arrival, inside its first ticket's wait.
+  With the prefill admission on, a pair that leaves that queue for a hold is counted there under `unavailable`.
+
   The fourth is the encode stage's own selection **[built]**.
   It takes the pair of a request with no item from `select_pair`.
   A request that carries an item goes to the engine with its three lists, in one call (`encode_by_engine`), where a prefill and a decode of the model can pair.
@@ -5075,7 +5102,8 @@ It is bounded by the tree's size bound and the time between two eviction passes.
 
 - An `admission` switched on: `mode: log-only` runs in an SMG gateway and in a host that links the library: the engine judges and counts, and holds nothing ([the admission step](admission.md));
   the gateway's metrics page shows the counts;
-  `enforce` runs in a host that links the library, where the host says it holds requests, and an SMG gateway refuses it;
+  `enforce` runs in a host that says it holds requests: a host that links the library, and an SMG gateway that follows no controller, whose routes keep a held request until its turn;
+  a gateway under a controller refuses `enforce` at its `mode`;
   the standalone service refuses one that is on
 
 - A request that names its profile (`override: allowed`): built under every plan, and under the `single` plan in a document that matches on a fact of the request, for a host that links the library: it says that it hands names (`StageRegistry::naming_profiles`) and hands the engine one (`InProcess::place_overriding`);
@@ -5367,7 +5395,7 @@ Nothing is drawn then.
 A session whose requests differ in the header falls on both sides, and a pinned key keeps its worker whichever profile decides.
 A document that writes any other `canary` is refused: no engine runs it.
 An `admission` switched on runs under `mode: log-only` in an SMG gateway and in a host that links the library.
-Under `enforce` it runs in a host that links the library and says it holds requests, and an SMG gateway refuses that mode.
+Under `enforce` it runs in a host that says it holds requests: such a host that links the library, and an SMG gateway that follows no controller.
 The standalone service refuses one that is on.
 
 A `pd-pair` binding names its canary's profiles by side (`canary.profiles`), as it names its own, and a side left out keeps the binding's profile.

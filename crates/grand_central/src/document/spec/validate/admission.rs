@@ -7,7 +7,7 @@
 //! runs one that is on, and says what of it this build lacks where it
 //! builds the lines ([`admitted_of`](super::lines::admitted_of)). A build
 //! without that engine runs none: one that is on is refused there by
-//! name, behind every check of shape. So is one under a host whose load
+//! name, behind every check of shape. So is one whose host says its load
 //! reports restate no line, as the standalone controller's do not yet
 //! ([`Host::restates_lines`]). No build counts a limit yet: one that is
 //! on and states a limit is refused at its `limits`.
