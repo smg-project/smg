@@ -87,7 +87,8 @@ impl InProcess {
     }
 
     /// [`Loaded::decide_encode_without_lease`] under the document in
-    /// force, for a case of an engine by itself.
+    /// force, for a case of an engine by itself: lent no room for its
+    /// pair's sides' shadows.
     pub(crate) fn decide_encode_without_lease(
         &self,
         maker: &impl LendsLists,
@@ -95,9 +96,22 @@ impl InProcess {
         placed: &mut EncodePlaced,
         now: Instant,
     ) -> Result<Decision, DecisionRefused> {
+        self.decide_encode_without_lease_beside(maker, items, placed, now, None)
+    }
+
+    /// [`Loaded::decide_encode_without_lease`] under the document in
+    /// force, lent `sides` as its caller lends them.
+    pub(crate) fn decide_encode_without_lease_beside(
+        &self,
+        maker: &impl LendsLists,
+        items: EncodeItems<'_>,
+        placed: &mut EncodePlaced,
+        now: Instant,
+        sides: Option<&mut [Option<Shadowed>; 2]>,
+    ) -> Result<Decision, DecisionRefused> {
         let document = self.in_force();
         self.under(&document)
-            .decide_encode_without_lease(maker, items, placed, now)
+            .decide_encode_without_lease(maker, items, placed, now, sides)
     }
 
     /// [`Loaded::count_shadow`] under the document in force, for a case of

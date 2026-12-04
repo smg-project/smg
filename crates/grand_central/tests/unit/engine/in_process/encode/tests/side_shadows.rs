@@ -384,9 +384,38 @@ fn a_sides_shadow_that_panics_costs_an_encode_request_nothing() {
     assert_eq!(side_kinds(&host), [[0; 4], [0, 1, 0, 0]]);
 }
 
+/// The entry that issues no lease asks an encode request's two sides where
+/// it is lent room for their words, and counts none itself: its caller
+/// counts the two behind its own filing of the pick's leases.
+#[test]
+fn the_entry_with_no_lease_asks_its_sides_shadows_where_it_is_lent_room() {
+    let next = [Some(Rule::Place(0)), Some(Rule::Place(1))];
+    let (host, asked_of) = shadowing((2, 2, 1), [Rule::Place(0); 2], next, |_, _| {});
+    let said = (&[of(1)][..], &[1, 1][..]);
+    let keys = [Identity::plain("item")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let mut placed = EncodePlaced::new();
+    let (asks, now) = (host.asks(said), Instant::now());
+    let mut sides = [None; 2];
+    let room = Some(&mut sides);
+    let engine = &host.engine;
+    let lent = engine.decide_encode_without_lease_beside(&asks, items, &mut placed, now, room);
+    assert!(lent.expect("a decision").pick().is_some());
+    assert_eq!(asks_of(&asked_of), [1, 1]);
+    assert!(sides.iter().all(Option::is_some), "a word a side");
+    assert_eq!(side_kinds(&host), [[0; 4]; 2], "none counted yet");
+
+    engine.count_sides(sides, false);
+    assert_eq!(side_kinds(&host), [[1, 0, 0, 0], [0, 1, 0, 0]]);
+}
+
 /// The entries that ask no side's shadow: the three lists' own decision,
-/// and the entry that issues no lease. Under a document that names both
-/// sides' shadows neither asks one, and neither counts one.
+/// and the entry that issues no lease where it is lent no room. Under a
+/// document that names both sides' shadows neither asks one, and neither
+/// counts one.
 #[test]
 fn the_lists_own_decision_and_the_entry_with_no_lease_ask_no_sides_shadow() {
     let next = [Some(Rule::Place(0)); 2];

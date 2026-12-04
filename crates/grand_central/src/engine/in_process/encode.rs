@@ -63,6 +63,7 @@ use crate::{
         },
         decision_engine::{DecideOutcome, DecisionRefused, Request},
         demands::{Demands, UnmetDemand},
+        explain::shadow::Shadowed,
         framework::{EncodeItems, EncodePlaced, EncodePool, EncoderFacts, PairPools},
         in_process::lists::LentList,
         records::{with_shadow::Lends, HeldCells, Live, PoolRecords},
@@ -972,6 +973,18 @@ impl Loaded<'_, '_> {
     /// host that serves no request counts by the leases it holds on file
     /// ([`RequestMaker::session_counted_under`]).
     ///
+    /// `sides` is the room its caller lends for what the pair's sides'
+    /// shadows say beside the request's first decision. Under a document
+    /// that names a shadow, each side of the pair whose binding names one
+    /// is decided once more by it, right behind the engine's pass
+    /// ([`decide`]), and what the two said is left there, the prefill's
+    /// word then the decode's. They are counted nowhere here: the caller
+    /// counts them once its own filing of the pick's leases stands, and a
+    /// shed's all the same ([`Self::count_sides`]). A pass that ends ahead
+    /// of its pair leaves the room as it found it, and so does every
+    /// request under a document that names no shadow, which pays one test
+    /// of that word. A caller that lends none has no side asked.
+    ///
     /// # Errors
     ///
     /// As [`Self::decide_encode_at`].
@@ -988,15 +1001,24 @@ impl Loaded<'_, '_> {
         items: EncodeItems<'_>,
         placed: &mut EncodePlaced,
         now: Instant,
+        sides: Option<&mut [Option<Shadowed>; 2]>,
     ) -> Result<Decision, DecisionRefused> {
         self.over_three(maker, placed, |lists, request, loads, placed| {
             let sends_to = |target: &_| maker.sends_to(target);
             let encoder = |place| maker.sends_to_encoder(place);
             let token_key = |page| maker.token_key(page);
             let counted = || maker.session_counted_under();
+            // The room for the sides' shadows is the caller's, lent on
+            // under a document that names a shadow, with what the request
+            // lends a side's shadow profile.
+            let spec = &self.document.spec;
+            let lends: Lends<'_> = &|shadow| maker.shadow_ring(spec, shadow);
+            let room = sides
+                .filter(|_| self.document.any_shadow)
+                .map(|said| (said, lends));
             decide(
                 self, lists, request, items, loads, placed, now, token_key, sends_to, encoder,
-                counted, None,
+                counted, room,
             )
         })
     }

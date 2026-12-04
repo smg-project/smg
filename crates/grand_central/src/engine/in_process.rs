@@ -1750,13 +1750,13 @@ impl Loaded<'_, '_> {
     /// that names no shadow, which pays one test of that word. An entry
     /// lent no room is the entry above.
     ///
-    /// In line in its callers: the entry lent no room keeps the code it
-    /// had.
+    /// Out of line, unlike [`Self::decide_without_lease_beside`]: laid in a
+    /// decode call's function, it cost that call more than a call to it.
     ///
     /// # Errors
     ///
     /// Those of [`Self::decide_decode_without_lease`].
-    #[inline(always)]
+    #[inline(never)]
     pub(crate) fn decide_decode_without_lease_beside(
         self,
         maker: &impl LendsLists,

@@ -803,7 +803,9 @@ pub(crate) fn decide_pair(
 /// decides it ([`Loaded::decide_encode_without_lease`]), the one a
 /// gateway's own engine runs under its leasing entry. Where the decision
 /// puts the items stays in `buffers` for the frame's answer
-/// ([`FrameBuffers::answered`]).
+/// ([`FrameBuffers::answered`]). That entry is lent the booking's room for
+/// what the pair's sides' shadows say, as a pair's decision is, and
+/// [`issue_pair`] counts the two.
 ///
 /// The answers come in a pair's order, and a request with a key takes its
 /// encoders' list as a third list in it: what the asking gateway may take
@@ -1006,9 +1008,12 @@ fn decide_sides(
                             maker
                         };
                         match items {
-                            Some(items) => front
-                                .decide_encode_without_lease(&maker, items, placed, now)
-                                .map(|decision| (decision, None)),
+                            Some(items) => {
+                                let room = Some(&mut said);
+                                front
+                                    .decide_encode_without_lease(&maker, items, placed, now, room)
+                                    .map(|decision| (decision, None))
+                            }
                             None => match frame.named_worker() {
                                 None => {
                                     let room = Some(&mut said);

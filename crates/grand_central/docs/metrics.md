@@ -165,11 +165,8 @@ This is the family an embedded gateway publishes, with its labels and their valu
 
 - Each binding that names a shadow has its series from the first scrape under its spec, at zero: the four kinds, for each side it names one at.
 
-- A controller asks the shadow of a single request, and each side's at a pair's first decision.
+- A controller asks the shadow of a single request, and each side's at a pair's first decision and at an encode request's.
   At a decode call it asks the decode side's, beside the decode decided again.
-
-- A controller asks none at an encode request's first decision.
-  So that decision adds nothing to an `epd` binding's `prefill` and `decode` series there.
 
 - Each scrape reads the engine's counts and adds what each grew by.
   No request reads or writes a series.
