@@ -327,6 +327,16 @@ message HelloPage {
 // read. It stands under the spec in force at the restore:
 // `lease.generation` and `lease.dispatch_ttl_ms` are not read.
 //
+// The worker a message names is the one the controller lists under
+// `worker_id`. Where it lists none under that id, it is the worker whose
+// registration key has the fingerprint `worker_key` states: every sentence
+// here reads that worker as the one the message names. So a lease returns
+// to a controller that numbered its workers anew, and to a worker
+// registered again since. A lease whose request ended with the earlier
+// registration counts on the later one until its gateway ends it. Where
+// `worker_key` is 0, names no key the controller lists or names two, the
+// message names a worker the controller does not list.
+//
 // A pair returns a side at a time, and whole or not at all: a side on a
 // worker the controller does not list restores neither. A prefill stated
 // dispatched files the pair, and the decode's dispatch follows where that
@@ -389,6 +399,13 @@ message LeaseAssertion {
   // stands as `dispatched` says. A controller of this build reads it, and
   // a gateway of this build states it until the side's call or dispatch.
   bool chosen = 7;
+  // The fingerprint of the registration key of the worker `worker_id`
+  // names (WorkerRow.registration_key; a key's fingerprint is defined in
+  // policy_plugin.proto). 0 states none. A controller of this build reads
+  // it only for an id it does not list, and no value of it ends a session.
+  // A gateway of this build states it for a worker its list of workers
+  // holds, and for one that left that list among the last 4,096 that did.
+  fixed64 worker_key = 8;
 }
 
 // A session pin the gateway holds: the requests of the key went to this
@@ -403,6 +420,13 @@ message LeaseAssertion {
 // request at its instant. A pin stated on a worker the key holds already
 // moves the key's dates alone: its pins stand in their order, as behind a
 // request the controller itself sent to a pin the key held.
+//
+// The worker a pin names is read as a lease's message names one
+// (LeaseAssertion): the worker listed under `worker_id`, or else the one
+// whose registration key has the fingerprint `worker_key` states. So a pin
+// follows its worker's key, whatever that worker's registration states now:
+// its role, its models or its wires may have moved since the pin's last
+// request.
 //
 // The key's own rule is not known until a decision reads it. So the pin
 // ends as a key of the shortest idle time among the sessions rules of the
@@ -432,6 +456,10 @@ message Pin {
   // Not read, and stated empty by a gateway of this build: the key is
   // within its model already.
   string model = 5;
+  // The fingerprint of the registration key of the worker `worker_id`
+  // names, as a lease's message states it (LeaseAssertion.worker_key). 0
+  // states none.
+  fixed64 worker_key = 6;
 }
 
 // A standing veto re-asserted at reconnect, so the new leader learns it

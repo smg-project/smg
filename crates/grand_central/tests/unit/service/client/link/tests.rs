@@ -237,6 +237,12 @@ pub(crate) fn poll<T>(future: Pin<&mut impl Future<Output = T>>) -> Poll<T> {
     future.poll(&mut Context::from_waker(Waker::noop()))
 }
 
+/// The key the link's pages state beside `worker`: the one its keeper told
+/// of that worker's row, and 0 where it told none.
+pub(crate) fn key_of(link: &Link, worker: WorkerId) -> u64 {
+    link.shared.keys.lock().of(worker.0)
+}
+
 async fn closes(link: &Link, end: impl FnOnce()) {
     let mut closed = pin!(link.closed());
     assert!(poll(closed.as_mut()).is_pending());

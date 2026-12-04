@@ -20,6 +20,8 @@ use arc_swap::ArcSwap;
 use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::FxHashMap;
 
+#[cfg(feature = "worker-host")]
+use crate::engine::view::fingerprint;
 #[cfg(feature = "controller")]
 use crate::engine::{
     explain::shadow::{ShadowCount, ShadowsRead},
@@ -2081,6 +2083,26 @@ impl MemoryStore {
     /// row left (`Objects::remove`).
     pub(crate) fn holds(&self, id: WorkerId) -> bool {
         self.workers.lock().rows.contains_key(&id)
+    }
+
+    /// Every member with the fingerprint of its registration key
+    /// ([`fingerprint`] over the key's bytes), in no order: the index of
+    /// keys, walked once in one hold of the membership lock. Two keys that
+    /// share a fingerprint both stand in the list. A link's keeper asks it
+    /// behind a snapshot its watch laid, for the keys its link states. A
+    /// controller asks it where a gateway's page names by its key a worker
+    /// it does not list. No request's road asks it.
+    #[cfg_attr(
+        not(any(feature = "follower", feature = "controller")),
+        expect(
+            dead_code,
+            reason = "a link's keeper and a controller's session read the keys"
+        )
+    )]
+    pub(crate) fn keyed(&self) -> Vec<(WorkerId, u64)> {
+        let workers = self.workers.lock();
+        let keyed = |(key, id): (&String, &WorkerId)| (*id, fingerprint(key.as_bytes()));
+        workers.by_key.iter().map(keyed).collect()
     }
 
     /// How many gateways hold a standing veto on each worker at `now`: one
@@ -5075,8 +5097,15 @@ impl MemoryStore {
     /// pair: where the page lists the decode alone, a remembered prefill
     /// that still waits reads ended, and the decode's dispatch files the
     /// pair. Where the decode the file remembers had ended, the page
-    /// restores nothing ([`Listed::Refused`]). A record of a term above the
-    /// store's, or whose id names no file yet, is laid nowhere.
+    /// restores nothing ([`Listed::Refused`]).
+    ///
+    /// Among several files, an id of the store's own term from a block
+    /// none of them claimed is another run's: a controller that runs
+    /// alone leads its term again. The blocks up to the id's own are
+    /// claimed first, below the term's mark ([`Blocks::claim_to`]): the id
+    /// then names its block's file, and this run mints no id of those
+    /// blocks. A record of a term above the store's, or whose id names no
+    /// file even so, is laid nowhere.
     ///
     /// `sent` is the pages' word that the gateway sent the request: the
     /// record's own side first, then a pair's decode side. Each dispatch
@@ -5110,7 +5139,11 @@ impl MemoryStore {
         let mut at = self.file_of(id);
         let (mut leases, settled) = loop {
             let leases = self.turn_of(at);
-            match self.blocks.settled(id, files) {
+            // An id of the store's own term from a block no file claimed
+            // is another run's: the blocks up to its own are claimed.
+            let settled = self.blocks.settled(id, files);
+            let settled = settled.or_else(|| self.blocks.claim_to(leases.term, id, files));
+            match settled {
                 Some(named) if named != at => at = named,
                 settled => break (leases, settled),
             }

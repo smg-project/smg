@@ -9,15 +9,15 @@ use std::time::{Duration, Instant};
 
 use tonic::{Code, Status};
 
-use super::{asserted, restore_pins, Asserted, Pages, Pinned, LEASES_MAX, STEP};
+use super::{asserted, by_key, restore_pins, Asserted, KeysRead, Pages, Pinned, LEASES_MAX, STEP};
 use crate::{
     document::{AppliedSpec, PolicySpec},
     engine::{
         sticky_sessions::{SessionExpiry, SessionPins, SessionRule, SessionTable, SessionVerdict},
-        view::{Session, WorkerId},
+        view::{fingerprint, Session, WorkerId},
     },
     service::{proto, protocol::frame_ranges::MAX_REQUEST_ID},
-    store::MemoryStore,
+    store::{identity, MemoryStore, WorkerFacts},
     tracking::lease::{LeaseId, Side},
 };
 
@@ -87,8 +87,8 @@ fn a_hello_takes_pages_where_it_counts_a_lease_or_a_pin_on_protocol_3() {
 #[test]
 fn a_hello_that_counts_past_the_bound_is_refused_before_a_page() {
     assert_eq!(LEASES_MAX, 65_536);
-    // What a session keeps until the last page, at the bound: 6 MiB.
-    assert_eq!(size_of::<Asserted>() * 65_536, 6 << 20);
+    // What a session keeps until the last page, at the bound: 6.5 MiB.
+    assert_eq!(size_of::<Asserted>() * 65_536, 13 << 19);
     let past = Pages::counted(&hello(LEASES_MAX + 1, 0), 3);
     assert_eq!(
         refused(past),
@@ -98,8 +98,8 @@ fn a_hello_that_counts_past_the_bound_is_refused_before_a_page() {
         )
     );
     // A page may list a pin alone, and the pins are kept until the last
-    // page as the leases are, 1.5 MiB of them at the same bound.
-    assert_eq!(size_of::<Pinned>() * 65_536, 3 << 19);
+    // page as the leases are, 2 MiB of them at the same bound.
+    assert_eq!(size_of::<Pinned>() * 65_536, 2 << 20);
     let pins = Pages::counted(&hello(1, LEASES_MAX + 1), 3);
     assert_eq!(refused(pins).0, Code::ResourceExhausted);
     assert!(Pages::counted(&hello(LEASES_MAX, LEASES_MAX), 3)
@@ -356,6 +356,87 @@ fn the_listed_singles_stand_once_each_in_steps() {
     assert_eq!(steps.len(), 2);
     assert_eq!(steps[0], (1..=512).collect::<Vec<u64>>());
     assert_eq!(steps[1], [513, 514]);
+}
+
+/// A side and a pin on a worker the store does not list are read as on the
+/// member whose registration key has the fingerprint their page states: a
+/// controller that numbered its workers anew lists each under another id.
+/// An id the store lists stands, whatever key its page states beside it.
+/// So does one stated with no key, and one whose key names no member. Two
+/// members whose keys share a fingerprint are named by neither.
+#[test]
+fn a_worker_the_store_does_not_list_is_read_by_the_key_its_page_states() {
+    let store = MemoryStore::new();
+    let registered = |key: &str| WorkerFacts {
+        key: key.to_owned(),
+        engine: key.to_owned(),
+        incarnation: 1,
+        models: vec!["m".to_owned()],
+        dp_size: 1,
+        ..WorkerFacts::default()
+    };
+    let (a, b) = ("http://a:8000", "http://b:8000");
+    let [listed, other] = [a, b].map(|key| store.upsert(registered(key)).id());
+    let key = |key: &str| fingerprint(key.as_bytes());
+    // The ids another run gave the same two keys.
+    let [was_a, was_b] = [a, b].map(|key| identity(key, 77).0);
+    assert!(!store.holds(WorkerId(was_a)) && !store.holds(WorkerId(was_b)));
+    let side = |id: u64, worker_id: u64, worker_key: u64| proto::LeaseAssertion {
+        worker_id,
+        worker_key,
+        ..single(id)
+    };
+    let pinned = |session: u64, worker_key: u64| proto::Pin {
+        worker_key,
+        ..pin(session, was_b, 0)
+    };
+    let said = proto::HelloPage {
+        pins: vec![pinned(41, key(b)), pinned(42, 0)],
+        ..page(
+            vec![
+                side(1, was_a, key(a)),
+                side(2, listed.0, key(b)),
+                side(3, was_a, 0),
+                side(4, was_a, key("http://c:8000")),
+            ],
+            true,
+        )
+    };
+    let mut pages = counted(4, 2);
+    pages.page(&said).expect("the page reads");
+    let left = pages.follow_keys(&store, &mut KeysRead::default());
+    assert!(!left, "six rows are one step");
+    let sides = pages.steps().flatten();
+    let booked: Vec<u64> = sides.map(|side| side.lease.booked.0).collect();
+    assert_eq!(booked, [listed.0, listed.0, was_a, was_a]);
+    let pins = pages.pin_steps().flatten();
+    let workers: Vec<u64> = pins.map(|pin| pin.worker.0).collect();
+    assert_eq!(workers, [other.0, was_b]);
+
+    // More rows than a step holds take a call a step: each row is read
+    // once, the pins behind the sides, by the keys the first step walked.
+    let many = u64::try_from(STEP).expect("a step fits") + 2;
+    let sides = (1..=many).map(|id| side(id, was_a, key(a))).collect();
+    let said = proto::HelloPage {
+        pins: vec![pinned(41, key(b))],
+        ..page(sides, true)
+    };
+    let mut pages = counted(u32::try_from(many).expect("a count"), 1);
+    pages.page(&said).expect("the page reads");
+    let mut read = KeysRead::default();
+    let steps = [(); 3].map(|()| pages.follow_keys(&store, &mut read));
+    assert_eq!(steps, [true, false, false]);
+    assert!(pages
+        .steps()
+        .flatten()
+        .all(|side| side.lease.booked == listed));
+    assert!(pages.pin_steps().flatten().all(|pin| pin.worker == other));
+
+    let shared = by_key(vec![(WorkerId(1), 9), (WorkerId(2), 9), (WorkerId(3), 8)]);
+    assert_eq!(
+        (shared.get(&9), shared.get(&8)),
+        (Some(&None), Some(&Some(WorkerId(3))))
+    );
 }
 
 /// A second on the decision clock.

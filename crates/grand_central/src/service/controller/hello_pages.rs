@@ -17,6 +17,19 @@
 //! store files one from a page yet. Of two assertions of one side of a
 //! lease, one stands.
 //!
+//! **A worker named by its key.** A side and a pin name their worker by
+//! its id, and state the fingerprint of its registration key beside it. An
+//! id this replica lists stands, and its key is not read. Under an id it
+//! does not list, the worker is the member whose key has that fingerprint
+//! ([`Pages::follow_keys`]). A controller that numbered its workers anew
+//! lists each under another id, and so does one where a worker was
+//! registered again. Every rule here then reads that member: the rank, a
+//! pair whole or not at all, a lease on file, a remembered pick, a pin
+//! under the document's rules. A key that names no member names none, and
+//! neither does a fingerprint the keys of two members share: such a side
+//! or pin stays on a worker this replica does not list. A pin follows its
+//! key whatever the member's registration states now.
+//!
 //! **A pair's lease.** Its sides are two assertions under one id, joined
 //! once the last page is read ([`Pages::page`]). Both listed, the lease
 //! returns as a single's does, a side at a time: the prefill's dispatch
@@ -115,6 +128,7 @@
 
 use std::time::Instant;
 
+use rustc_hash::FxHashMap;
 use tonic::Status;
 
 use super::{decide, lifecycle};
@@ -144,8 +158,8 @@ use crate::{
 /// The leases a `Hello` counts at most: twice the decisions a gateway's
 /// decide streams hold unanswered at once. No store bounds a gateway's
 /// leases, so the bound is the session's own: the assertions are kept
-/// until the last page, 6 MiB of them at the bound. A `Hello` counts as
-/// many pins at most, kept as long: 1.5 MiB of them at the bound.
+/// until the last page, 6.5 MiB of them at the bound. A `Hello` counts as
+/// many pins at most, kept as long: 2 MiB of them at the bound.
 pub(crate) const LEASES_MAX: u32 = 2 * decide::MAX_STREAMS * decide::WINDOW;
 
 // A link lists its leases up to the bound the two sides hold alike.
@@ -162,6 +176,9 @@ const STEP: usize = 512;
 pub(crate) struct Pinned {
     key: u64,
     worker: WorkerId,
+    /// The fingerprint of the worker's registration key, as the page
+    /// states it: 0 for none.
+    worker_key: u64,
     idle_ms: u32,
     rank: u16,
 }
@@ -174,6 +191,7 @@ impl Pinned {
         (said.key != 0 && said.worker_id != 0).then_some(Self {
             key: said.key,
             worker: WorkerId(said.worker_id),
+            worker_key: said.worker_key,
             idle_ms: said.idle_ms,
             rank,
         })
@@ -186,6 +204,9 @@ impl Pinned {
 pub(crate) struct Asserted {
     /// The side as the wire carries it, booking the worker the page names.
     lease: Lease,
+    /// The fingerprint of that worker's registration key, as the page
+    /// states it: 0 for none.
+    worker_key: u64,
     request: u64,
     /// The term the lease's id was minted under.
     term: u64,
@@ -353,6 +374,61 @@ impl Pages {
     pub(crate) fn pin_steps(&self) -> impl Iterator<Item = &[Pinned]> {
         self.pins.chunks(STEP)
     }
+
+    /// Reads each listed side and pin on a worker `store` does not list as
+    /// on the member its stated key names, ahead of the restore: the id
+    /// its page names becomes that member's. The member is the one whose
+    /// registration key has the stated fingerprint, where one member's key
+    /// has it and no second ([`MemoryStore::keyed`]). A side or a pin
+    /// keeps its id where `store` lists it, where its page states no key,
+    /// and where its key names no member or two.
+    ///
+    /// A step of [`STEP`] rows a call, the sides and then the pins, from
+    /// where `read` stands: the answer is whether the step was whole, so
+    /// that rows can be left, and the session lets its thread go between
+    /// two calls. One lookup of the store's members a row that states a
+    /// key. The keys are walked once a hello, and only where a stated key
+    /// is read: a hello whose every worker is listed hashes none.
+    pub(crate) fn follow_keys(&mut self, store: &MemoryStore, read: &mut KeysRead) -> bool {
+        let sides = self.sides.iter_mut();
+        let sides = sides.map(|side| (&mut side.lease.booked, side.worker_key));
+        let pins = self.pins.iter_mut();
+        let pins = pins.map(|pin| (&mut pin.worker, pin.worker_key));
+        let from = read.rows;
+        for (worker, key) in sides.chain(pins).skip(from).take(STEP) {
+            read.rows += 1;
+            if key == 0 || store.holds(*worker) {
+                continue;
+            }
+            let members = read.members.get_or_insert_with(|| by_key(store.keyed()));
+            if let Some(Some(member)) = members.get(&key) {
+                *worker = *member;
+            }
+        }
+        read.rows - from == STEP
+    }
+}
+
+/// Where a hello's key pass stands between two steps
+/// ([`Pages::follow_keys`]): the rows it read, and the member under each
+/// key's fingerprint from the first stated key it read on.
+#[derive(Debug, Default)]
+pub(crate) struct KeysRead {
+    rows: usize,
+    members: Option<FxHashMap<u64, Option<WorkerId>>>,
+}
+
+/// The member under the fingerprint of each key of `keyed`, and none under
+/// a fingerprint that the keys of two members share.
+fn by_key(keyed: Vec<(WorkerId, u64)>) -> FxHashMap<u64, Option<WorkerId>> {
+    let mut members = FxHashMap::default();
+    for (member, key) in keyed {
+        let named = members.entry(key);
+        named
+            .and_modify(|shared| *shared = None)
+            .or_insert(Some(member));
+    }
+    members
 }
 
 /// One assertion of a page, read whole: `at` is its place in the page's
@@ -418,6 +494,7 @@ fn asserted(at: usize, said: &proto::LeaseAssertion) -> Result<Option<Asserted>,
             tokens: lease.tokens,
             ..Lease::default()
         },
+        worker_key: said.worker_key,
         request: fingerprint(&said.request_id),
         term,
         rank,

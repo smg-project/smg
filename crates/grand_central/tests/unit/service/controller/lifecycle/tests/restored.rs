@@ -508,6 +508,34 @@ fn a_lease_of_a_later_term_or_on_a_worker_that_left_is_not_restored() {
     );
 }
 
+/// A lease another run issued under the term the store leads again stands
+/// in a block of ids no file of this run claimed. Among several files the
+/// restore claims the blocks up to it: the lease is filed, the next id the
+/// store mints opens the block behind, and a frame ends the lease on its
+/// file. One at the term's mark is not restored.
+#[test]
+fn a_lease_another_run_issued_under_the_stores_term_is_restored_among_several_files() {
+    let store = MemoryStore::new().with_decision_slots(2);
+    let at = Instant::now() + Duration::from_secs(40);
+    let (earlier, mark) = (5 << 20 | 17, 3 << 30);
+    let pages = listed(vec![sent(earlier), sent(mark)]);
+    assert_eq!(restored(&store, &pages, at), 1);
+    assert_eq!(
+        [earlier, mark].map(|id| state(&store, id).is_some()),
+        [true, false]
+    );
+    let minted = store.issue_decided(lease(GATEWAY, 0, at), |_| ());
+    let minted = minted.expect("an id under the store's term").id;
+    assert_eq!(
+        minted,
+        LeaseId(6 << 20),
+        "the block behind the restored id's"
+    );
+    let frame = a_completed(earlier, SERVED);
+    completed(&store, &open(&store, GATEWAY), &frame).expect("the frame reads");
+    assert_eq!(state(&store, earlier), None, "its end left the file");
+}
+
 /// What a stock count keeps of a restored lease: the profile's count of
 /// sends takes each dispatched lease the pages list, once, on its worker,
 /// and its time limit runs from the restore: the lease's own date is the
