@@ -116,7 +116,10 @@ impl Qwen3AudioParams {
                             })
                     })
             });
-        if let Some(value) = preprocessor_config.get_extra::<usize>("min_length") {
+        // Read strictly, so a whole number written as a float is taken; a
+        // value that is no sample count stays 0 here and the processor
+        // refuses it.
+        if let Ok(Some(value)) = preprocessor_config.extra_usize("min_length") {
             params.min_length = value;
         }
 
@@ -137,6 +140,10 @@ fn find_model_usize(config: &Value, paths: &[&[&str]]) -> Option<usize> {
 #[derive(Debug, Clone)]
 pub struct Qwen3AudioProcessor {
     params: Qwen3AudioParams,
+    /// A `min_length` of the config that is no sample count, kept for
+    /// [`validate_params`](Self::validate_params) to refuse by key and value:
+    /// a silent 0 would serve every short clip unpadded.
+    invalid_min_length: Option<Value>,
     /// The window, the filter bank and the FFT plan of these parameters, built on the first clip
     /// (after the parameters are validated) and kept for every clip after it.
     frontend: OnceLock<Arc<MelFrontend>>,
@@ -156,15 +163,19 @@ impl Qwen3AudioProcessor {
     pub(crate) fn with_params(params: Qwen3AudioParams) -> Self {
         Self {
             params,
+            invalid_min_length: None,
             frontend: OnceLock::new(),
         }
     }
 
     pub fn from_configs(model_config: &Value, preprocessor_config: &PreProcessorConfig) -> Self {
-        Self::with_params(Qwen3AudioParams::from_configs(
-            model_config,
-            preprocessor_config,
-        ))
+        Self {
+            invalid_min_length: preprocessor_config.extra_usize("min_length").err().cloned(),
+            ..Self::with_params(Qwen3AudioParams::from_configs(
+                model_config,
+                preprocessor_config,
+            ))
+        }
     }
 
     pub fn params(&self) -> &Qwen3AudioParams {
@@ -179,6 +190,11 @@ impl Qwen3AudioProcessor {
         self.validate_params()?;
         TransformError::if_empty(clips)?;
 
+        // The reference pads ahead of its cut, so the pad stops at max_samples.
+        let pad_to = match self.params.max_samples {
+            Some(max_samples) => self.params.min_length.min(max_samples),
+            None => self.params.min_length,
+        };
         let mut waveforms: Vec<Cow<'_, [f32]>> = Vec::with_capacity(clips.len());
         for (clip_index, clip) in clips.iter().enumerate() {
             if clip.sample_rate == 0 {
@@ -221,9 +237,27 @@ impl Qwen3AudioProcessor {
                     "decoded audio contains no samples after truncation".to_string(),
                 ));
             }
-            if samples.len() < self.params.min_length {
-                let mut padded = samples.into_owned();
-                padded.resize(self.params.min_length, 0.0);
+            if samples.len() < pad_to {
+                let pad_error = |e: std::collections::TryReserveError| {
+                    TransformError::ShapeError(format!(
+                        "failed to allocate the Qwen3 audio pad: {e}"
+                    ))
+                };
+                let mut padded = match samples {
+                    Cow::Borrowed(borrowed) => {
+                        let mut padded = Vec::new();
+                        padded.try_reserve_exact(pad_to).map_err(pad_error)?;
+                        padded.extend_from_slice(borrowed);
+                        padded
+                    }
+                    Cow::Owned(mut owned) => {
+                        owned
+                            .try_reserve_exact(pad_to - owned.len())
+                            .map_err(pad_error)?;
+                        owned
+                    }
+                };
+                padded.resize(pad_to, 0.0);
                 samples = Cow::Owned(padded);
             }
             if samples.len() < self.params.hop_length {
@@ -360,8 +394,14 @@ impl Qwen3AudioProcessor {
                 "Qwen3 audio max_samples must be positive".to_string(),
             ));
         }
+        if let Some(value) = &self.invalid_min_length {
+            return Err(TransformError::ShapeError(format!(
+                "Qwen3 audio min_length must be a non-negative integer, got {value}"
+            )));
+        }
         if self.params.n_fft > MAX_N_FFT
             || self.params.n_mels > MAX_N_MELS
+            || self.params.min_length > MAX_MIN_LENGTH
             || self.params.n_window.checked_mul(2).is_none()
         {
             return Err(TransformError::ShapeError(
@@ -384,6 +424,9 @@ impl AudioPreProcessor for Qwen3AudioProcessor {
 
 const MAX_N_FFT: usize = 1 << 16;
 const MAX_N_MELS: usize = 1 << 12;
+/// The longest pad, 2^24 samples (64 MiB of `f32`): every shorter clip takes
+/// one, so a config cannot make the first short clip abort.
+const MAX_MIN_LENGTH: usize = 1 << 24;
 
 #[cfg_attr(
     target_arch = "x86_64",
@@ -1295,11 +1338,53 @@ mod tests {
         ));
     }
 
+    fn processor_of(preprocessor_json: &str) -> Qwen3AudioProcessor {
+        let preprocessor = PreProcessorConfig::from_json(preprocessor_json).unwrap();
+        Qwen3AudioProcessor::from_configs(&serde_json::json!({}), &preprocessor)
+    }
+
     #[test]
     fn reads_min_length_from_the_config() {
-        let preprocessor = PreProcessorConfig::from_json(r#"{"min_length": 8000}"#).unwrap();
-        let params = Qwen3AudioParams::from_configs(&serde_json::json!({}), &preprocessor);
-        assert_eq!(params.min_length, 8000);
-        assert_eq!(Qwen3AudioParams::default().min_length, 0);
+        let min_length = |json: &str| processor_of(json).params().min_length;
+        assert_eq!(min_length(r#"{"min_length": 8000}"#), 8000);
+        assert_eq!(min_length(r#"{"min_length": 8000.0}"#), 8000);
+        assert_eq!(min_length("{}"), 0);
+    }
+
+    #[test]
+    fn refuses_every_clip_of_a_min_length_that_is_no_sample_count() {
+        for value in [r#""8000""#, "-1", "0.5"] {
+            let error = processor_of(&format!(r#"{{"min_length": {value}}}"#))
+                .preprocess_decoded_clips(&[&decoded(8001)])
+                .unwrap_err();
+
+            match error {
+                TransformError::ShapeError(message) => assert_eq!(
+                    message,
+                    format!("Qwen3 audio min_length must be a non-negative integer, got {value}")
+                ),
+                other => panic!("expected a shape error, got {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn bounds_min_length_like_the_other_sizes() {
+        assert!(padding_processor(1 << 24).validate_params().is_ok());
+        assert!(padding_processor((1 << 24) + 1).validate_params().is_err());
+    }
+
+    #[test]
+    fn the_pad_stops_at_max_samples() {
+        let output = Qwen3AudioProcessor::with_params(Qwen3AudioParams {
+            min_length: 8000,
+            max_samples: Some(320),
+            ..Qwen3AudioParams::default()
+        })
+        .preprocess_decoded_clips(&[&decoded(100)])
+        .unwrap();
+
+        assert_eq!(output.encoder_input.shape(), &[1, 128, 2]);
+        assert_eq!(output.item_sizes, vec![(128, 2)]);
     }
 }
