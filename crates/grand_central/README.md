@@ -248,7 +248,7 @@ It still calls the policy spec "the policy document".
 
 - A pair plan beside such a match on the road of an SMG gateway under a standalone service: no case checks that road yet.
 
-- An encode profile, an `overload` block or labels chosen by the request, and a decode profile chosen by it beside a canary.
+- An `overload` block or labels chosen by the request, and a decode profile chosen by it beside a canary.
 
 - A canary's decode profile chosen by the request.
 
