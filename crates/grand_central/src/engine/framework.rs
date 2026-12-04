@@ -7614,9 +7614,12 @@ struct Entry {
 /// decision made over the copy reads the binding here and looks nothing up
 /// ([`Engine::resolve_lent`]).
 ///
-/// It is lent by reference. So the copy that carries it ends with the
-/// engine the binding was found under, and no later document is asked by
-/// an older one's binding. The engine's own lookup makes the one that
+/// It is lent by reference, so the copy that carries it ends with the
+/// engine the binding was found under. That the same engine decides the
+/// copy is held by the road, not by the type: one document decides a
+/// request from its lookup to its answer, and a debug build holds the
+/// binding lent to the one the lookup finds, at each read
+/// ([`Engine::resolve_lent`]). The engine's own lookup makes the one that
 /// names a binding ([`Engine::lend_of`]): a request as its host states it
 /// bears none, and its decision finds its binding itself.
 #[derive(Clone, Copy, Default)]
