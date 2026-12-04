@@ -68,6 +68,7 @@ use smg_service_discovery::{export_manifest, start_service_discovery, RuntimeDis
 // with them; callers read them as `server::http_client()` and its siblings.
 pub use smg_worker::connection::client_factory::{
     blocking_http_client, http_client, http_client_builder, install_crypto_provider,
+    worker_client_builder,
 };
 use smg_worker::{
     connection::engine::EngineConnector,
