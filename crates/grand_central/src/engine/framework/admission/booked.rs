@@ -542,17 +542,21 @@ impl Admitted {
         let Some(key) = lease_events::booked(held.decision, held.lease) else {
             return;
         };
-        // One request's words come one at a time: no decode call marks the
-        // booking between this read and the end below. The prefill's end
-        // is no release of the decode: a call's wait ends here.
+        // The record's one lock holds the read of a part that stays and
+        // the end of one that leaves. The prefill's end is no release of
+        // the decode: a call's wait ends here.
         let mut kept = self.bookings.of(key).lock();
-        let stays = kept.get_mut(&key).is_some_and(|booking| {
-            booking.asked = false;
-            booking.to_send && booking.pools & DECODES != 0
-        });
-        drop(kept);
-        if !stays {
-            self.unbook(key, DECODES);
+        let Some(booking) = kept.get_mut(&key) else {
+            return;
+        };
+        booking.asked = false;
+        if booking.to_send && booking.pools & DECODES != 0 {
+            return;
+        }
+        booking.lines.unbook(booking.part, booking.pools & DECODES);
+        booking.pools &= !DECODES;
+        if booking.pools == 0 {
+            kept.remove(&key);
         }
     }
 

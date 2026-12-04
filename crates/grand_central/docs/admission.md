@@ -1075,6 +1075,11 @@ The piece that leases no place beside another model's admission moved two cells 
 `bucket` reads 3.4 to 5.0 more, 0.22 percent at most: its pick keeps its lease, behind one test more of the spec's word.
 `least_load` reads 0.8 to 2.0 more, 0.04 percent at most: the compiler lays the pass anew around that test.
 
+A pair that asks its decode in a later call keeps its booking's record across that call's issue, where the spec keeps a booking.
+`pair_round_robin_later` and `pair_sessions_later` then pay 46.0 to 47.1 instructions more a decision by `decide_at`, 0.34 percent at most, and 5.9 to 6.0 by the placing call.
+`pair_round_robin_later_by_size` reads 1.0 less, and with no admission the three cells pay no instruction more.
+The three rows are counted against the engine as it stood before that record was kept, on the same main: three runs under an enforced admission.
+
 The cells to count, head against parent:
 
 - The `in_process` cells `round_robin`, `random`, `passthrough`, `power_of_two`, `least_load` and `bucket`, at 8 and 64 workers.
