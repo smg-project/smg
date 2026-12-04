@@ -1626,6 +1626,8 @@ fn worker_only_model_drops_detail_instead_of_refusing_on_inprocess_fleet() {
 /// `detail` is preserved and metered as `detail_steered`.
 #[test]
 fn mixed_worker_only_pd_fleet_checks_pair_compatibility_for_detail() {
+    use smg_worker::pd::pairing::PdPairingMode;
+
     use crate::{config::PolicyConfig, policies::PolicyRegistry};
 
     let worker_only = PlaceholderTokens::worker_only();
@@ -1655,6 +1657,7 @@ fn mixed_worker_only_pd_fleet_checks_pair_compatibility_for_detail() {
     };
     let components_with_pairing = |mode: MmProcessingMode, pairing: PdPairingMode| {
         let mut c = components(mode);
+        c.pixels_go_to = WorkerType::Prefill;
         c.policy_registry = Some(Arc::new(
             PolicyRegistry::new(PolicyConfig::RoundRobin).with_pd_pairing_mode(pairing),
         ));
@@ -1802,6 +1805,224 @@ fn mixed_worker_only_pd_fleet_checks_pair_compatibility_for_detail() {
             )
         })
         .expect("compatible mixed PD fleet preserves detail");
+        assert_eq!(resolved, MmProcessing::Worker, "mode={mode:?}");
+        assert!(plan_has_detail(&p), "mode={mode:?}: detail preserved");
+        let rendered = handle.render();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.starts_with("smg_mm_processing_total{")
+                    && line.contains(r#"mode="worker""#)
+                    && line.contains(r#"reason="detail_steered""#)),
+            "mode={mode:?}: {rendered}"
+        );
+    }
+
+    // A detail-capable Regular worker registered alongside an incapable PD
+    // fleet must not steer a PD router (`pixels_go_to = WorkerType::Prefill`),
+    // since PD selection cannot pick Regular workers.
+    let pd_with_stray_regular = registry_with(vec![
+        pd_worker(
+            "grpc://127.0.0.1:9978",
+            WorkerType::Prefill,
+            NIXL_CONNECTOR,
+            false,
+        ),
+        pd_worker(
+            "grpc://127.0.0.1:9979",
+            WorkerType::Decode,
+            NIXL_CONNECTOR,
+            false,
+        ),
+        applies_hints_and_detail("grpc://127.0.0.1:9980"),
+    ]);
+    for mode in [MmProcessingMode::Auto, MmProcessingMode::Worker] {
+        let mut p = detail_image_plan();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let resolved = metrics::with_local_recorder(&recorder, || {
+            resolve_mm_processing_for(
+                &components_with_pairing(mode, PdPairingMode::Strict),
+                &pd_with_stray_regular,
+                MODEL,
+                &mut p,
+                &worker_only,
+                false,
+            )
+        })
+        .expect("PD router ignores Regular workers and falls back to detail_dropped");
+        assert_eq!(resolved, MmProcessing::Worker, "mode={mode:?}");
+        assert!(
+            !plan_has_detail(&p),
+            "mode={mode:?}: PD router must not keep detail for an unreachable Regular worker"
+        );
+        let rendered = handle.render();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.starts_with("smg_mm_processing_total{")
+                    && line.contains(r#"mode="worker""#)
+                    && line.contains(r#"reason="detail_dropped""#)),
+            "mode={mode:?}: {rendered}"
+        );
+    }
+}
+
+/// On a mixed worker-only EPD fleet (`pixels_go_to = WorkerType::Encode`),
+/// `resolve_mm_processing_for` checks that a detail-capable encode worker can
+/// actually hand off to a compatible prefill/decode pair: split EC connectors
+/// fall back to `detail_dropped` instead of failing at selection with
+/// `DetailNotApplied`, while matching EC connectors preserve `detail`
+/// (`detail_steered`).
+#[test]
+fn mixed_worker_only_epd_fleet_checks_ec_compatibility_for_detail() {
+    let worker_only = PlaceholderTokens::worker_only();
+    let epd_worker = |url: &str, role: WorkerType, ec_connector: &str, detail: bool| {
+        let mut builder = BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(MODEL))
+            .worker_type(role)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .label("kv_connector", NIXL_CONNECTOR);
+        if role != WorkerType::Decode {
+            builder = builder
+                .label("supports_ec_transfer", "true")
+                .label("ec_connector", ec_connector)
+                .label(
+                    "ec_role",
+                    if role == WorkerType::Encode {
+                        "ec_producer"
+                    } else {
+                        "ec_consumer"
+                    },
+                );
+        }
+        if role == WorkerType::Encode {
+            builder = builder
+                .label(
+                    MM_PROCESSOR_LABEL,
+                    if detail {
+                        GATEWAY_PIPELINE_PROCESSOR
+                    } else {
+                        "inprocess"
+                    },
+                )
+                .label(MM_MEDIA_REF_SCHEMES_LABEL, "http,https,data");
+            if detail {
+                builder = builder
+                    .label(MM_ITEM_HINTS_LABEL, "true")
+                    .label(MM_ITEM_DETAIL_LABEL, "true");
+            }
+        }
+        Arc::new(builder.build()) as Arc<dyn Worker>
+    };
+    let epd_components = |mode: MmProcessingMode| {
+        let mut c = components(mode);
+        c.pixels_go_to = WorkerType::Encode;
+        c
+    };
+    let detail_image_plan = || {
+        plan(vec![MediaContentPart::ImageUrl {
+            url: "https://a/high.png".to_string().into(),
+            detail: Some(ImageDetail::High),
+            uuid: None,
+            max_long_side_pixel: None,
+        }])
+    };
+
+    // Split EC connectors: detail-capable encoder A is on ECConnectorA while
+    // the prefill and incapable encoder B share ECConnectorB -> detail_dropped.
+    let split_epd = registry_with(vec![
+        epd_worker(
+            "grpc://127.0.0.1:9981",
+            WorkerType::Encode,
+            "ECConnectorA",
+            true,
+        ),
+        epd_worker(
+            "grpc://127.0.0.1:9982",
+            WorkerType::Encode,
+            "ECConnectorB",
+            false,
+        ),
+        epd_worker(
+            "grpc://127.0.0.1:9983",
+            WorkerType::Prefill,
+            "ECConnectorB",
+            false,
+        ),
+        epd_worker("grpc://127.0.0.1:9984", WorkerType::Decode, "", false),
+    ]);
+    for mode in [MmProcessingMode::Auto, MmProcessingMode::Worker] {
+        let mut p = detail_image_plan();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let resolved = metrics::with_local_recorder(&recorder, || {
+            resolve_mm_processing_for(
+                &epd_components(mode),
+                &split_epd,
+                MODEL,
+                &mut p,
+                &worker_only,
+                false,
+            )
+        })
+        .expect("split-connector EPD falls back to detail_dropped");
+        assert_eq!(resolved, MmProcessing::Worker, "mode={mode:?}");
+        assert!(
+            !plan_has_detail(&p),
+            "mode={mode:?}: detail must be dropped when capable encoder cannot feed prefill"
+        );
+        let rendered = handle.render();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.starts_with("smg_mm_processing_total{")
+                    && line.contains(r#"mode="worker""#)
+                    && line.contains(r#"reason="detail_dropped""#)),
+            "mode={mode:?}: {rendered}"
+        );
+    }
+
+    // Matching EC connector: detail-capable encoder A shares ECConnectorB with
+    // the prefill alongside incapable encoder B -> detail_steered.
+    let matching_epd = registry_with(vec![
+        epd_worker(
+            "grpc://127.0.0.1:9985",
+            WorkerType::Encode,
+            "ECConnectorB",
+            true,
+        ),
+        epd_worker(
+            "grpc://127.0.0.1:9986",
+            WorkerType::Encode,
+            "ECConnectorB",
+            false,
+        ),
+        epd_worker(
+            "grpc://127.0.0.1:9987",
+            WorkerType::Prefill,
+            "ECConnectorB",
+            false,
+        ),
+        epd_worker("grpc://127.0.0.1:9988", WorkerType::Decode, "", false),
+    ]);
+    for mode in [MmProcessingMode::Auto, MmProcessingMode::Worker] {
+        let mut p = detail_image_plan();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let resolved = metrics::with_local_recorder(&recorder, || {
+            resolve_mm_processing_for(
+                &epd_components(mode),
+                &matching_epd,
+                MODEL,
+                &mut p,
+                &worker_only,
+                false,
+            )
+        })
+        .expect("matching-connector EPD preserves detail");
         assert_eq!(resolved, MmProcessing::Worker, "mode={mode:?}");
         assert!(plan_has_detail(&p), "mode={mode:?}: detail preserved");
         let rendered = handle.render();

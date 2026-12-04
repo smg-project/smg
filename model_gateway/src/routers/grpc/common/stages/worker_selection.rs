@@ -4414,7 +4414,7 @@ fn ec_role(worker: &dyn Worker, role: &str) -> bool {
 }
 
 /// EC producers and consumers must speak the same transfer protocol.
-fn ec_pair(encoder: &dyn Worker, prefill: &dyn Worker) -> bool {
+pub(crate) fn ec_pair(encoder: &dyn Worker, prefill: &dyn Worker) -> bool {
     ec_role(encoder, "ec_producer")
         && ec_role(prefill, "ec_consumer")
         && encoder.metadata().spec.labels.get("ec_connector")

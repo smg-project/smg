@@ -18,7 +18,7 @@ use smg_grpc_client::{common_proto as common, vllm_proto as vllm, MediaItemHints
 use smg_worker::{
     identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
     labels::SUPPORTS_VISION_LABEL,
-    pd::pairing::PdPairingMode,
+    pd::prepared_input,
 };
 
 use super::{
@@ -36,7 +36,10 @@ use crate::{
         },
         error,
         grpc::{
-            common::stages::pd_protocol::{EncodeHandoff, PdProtocol},
+            common::stages::{
+                ec_pair,
+                pd_protocol::{EncodeHandoff, PdProtocol},
+            },
             context::WorkerSelection,
         },
     },
@@ -431,52 +434,96 @@ fn fleet_applies_media_hints(
     admitted
 }
 
-/// Whether at least one routable candidate — an encode worker with a
-/// forwardable handoff, a regular worker, or a compatible prefill/decode pair
-/// in the gRPC [`PdPairIndex`](crate::routers::common::pair_index::PdPairIndex)
-/// under `pd_pairing_mode` — in `model_id`'s fleet can apply `MediaRef.detail`
-/// under `pin`.
+/// Whether an encode worker's handoff carries media references
+/// (`PreparedInput`, or `Push` with `supports_ec_transfer`).
+fn encoder_takes_ref_handoff(worker: &dyn Worker) -> bool {
+    match PdProtocol::encode_handoff(worker.metadata().spec.runtime_type) {
+        Some(EncodeHandoff::PreparedInput) => true,
+        Some(EncodeHandoff::Push) => worker_supports_ec_transfer(worker),
+        Some(EncodeHandoff::Rendezvous) | None => false,
+    }
+}
+
+/// Whether `encoder` can hand off to `worker` under EPD selection's runtime,
+/// prepared-input, and EC-connector rules.
+fn encoder_compatible_with(encoder: &dyn Worker, worker: &dyn Worker) -> bool {
+    let runtime = worker.metadata().spec.runtime_type;
+    encoder.metadata().spec.runtime_type == runtime
+        && (PdProtocol::encode_handoff(runtime) != Some(EncodeHandoff::PreparedInput)
+            || prepared_input::compatible(encoder, worker))
+        && (PdProtocol::encode_handoff(runtime) != Some(EncodeHandoff::Push)
+            || *worker.worker_type() != WorkerType::Prefill
+            || ec_pair(encoder, worker))
+}
+
+/// Whether at least one routable candidate in the serving router's selection
+/// pool (`components.pixels_go_to`) — a regular worker, a compatible
+/// prefill/decode pair in the gRPC [`PdPairIndex`](crate::routers::common::pair_index::PdPairIndex),
+/// or an encode worker with a forwardable handoff feeding a compatible PD pair
+/// — can apply `MediaRef.detail` under `pin`.
 ///
 /// Used when neither the router (`!router_serves`) nor every worker in the
 /// fleet can apply `detail`: if a capable worker or compatible pair exists in
-/// a mixed fleet, the gateway preserves `detail` (`detail_steered`) so
-/// selection steers the request to it rather than discarding the override.
+/// the router's own selection pool, the gateway preserves `detail`
+/// (`detail_steered`) so selection steers the request to it rather than
+/// discarding the override.
 fn fleet_has_any_detail_worker(
+    components: &MultimodalComponents,
     registry: &WorkerRegistry,
     model_id: &str,
     pin: PipelinePin,
-    pd_pairing_mode: PdPairingMode,
 ) -> bool {
     let workers = registry.get_by_model(model_id);
     let capable = |w: &dyn Worker| {
         worker_accepts_media_refs(w) && pipeline_admits(pin, w) && worker_takes_item_detail(w)
     };
-    if pool_has_encode_worker(workers.iter()) {
-        return workers.iter().any(|w| {
-            *w.worker_type() == WorkerType::Encode
-                && (PdProtocol::encode_handoff(w.metadata().spec.runtime_type)
-                    == Some(EncodeHandoff::PreparedInput)
-                    || (PdProtocol::encode_handoff(w.metadata().spec.runtime_type)
-                        == Some(EncodeHandoff::Push)
-                        && worker_supports_ec_transfer(w.as_ref())))
-                && capable(w.as_ref())
-        });
+    match components.pixels_go_to {
+        WorkerType::Encode => {
+            let capable_encoders: Vec<&dyn Worker> = workers
+                .iter()
+                .map(Arc::as_ref)
+                .filter(|w| {
+                    *w.worker_type() == WorkerType::Encode
+                        && encoder_takes_ref_handoff(*w)
+                        && capable(*w)
+                })
+                .collect();
+            if capable_encoders.is_empty() {
+                return false;
+            }
+            let snapshot = registry.get_routing_snapshot(model_id);
+            let pairs = snapshot.pd_pairs(PdWire::Grpc, components.pd_pairing_mode());
+            pairs
+                .prefill
+                .iter()
+                .zip(pairs.partners.iter())
+                .any(|(prefill, decodes)| {
+                    capable_encoders
+                        .iter()
+                        .any(|e| encoder_compatible_with(*e, prefill.as_ref()))
+                        && decodes.iter().any(|decode| {
+                            capable_encoders
+                                .iter()
+                                .any(|e| encoder_compatible_with(*e, decode.as_ref()))
+                        })
+                })
+        }
+        WorkerType::Prefill | WorkerType::Decode => {
+            let snapshot = registry.get_routing_snapshot(model_id);
+            let pairs = snapshot.pd_pairs(PdWire::Grpc, components.pd_pairing_mode());
+            pairs
+                .prefill
+                .iter()
+                .zip(pairs.partners.iter())
+                .any(|(prefill, decodes)| {
+                    capable(prefill.as_ref())
+                        && decodes.iter().any(|decode| capable(decode.as_ref()))
+                })
+        }
+        WorkerType::Regular => workers
+            .iter()
+            .any(|w| *w.worker_type() == WorkerType::Regular && capable(w.as_ref())),
     }
-    if workers
-        .iter()
-        .any(|w| *w.worker_type() == WorkerType::Regular && capable(w.as_ref()))
-    {
-        return true;
-    }
-    let snapshot = registry.get_routing_snapshot(model_id);
-    let pairs = snapshot.pd_pairs(PdWire::Grpc, pd_pairing_mode);
-    pairs
-        .prefill
-        .iter()
-        .zip(pairs.partners.iter())
-        .any(|(prefill, decodes)| {
-            capable(prefill.as_ref()) && decodes.iter().any(|decode| capable(decode.as_ref()))
-        })
 }
 
 /// Whether `worker` runs an engine with a vision encoder (`supports_vision`
@@ -731,12 +778,7 @@ pub(crate) fn resolve_mm_processing_for(
                     ensure_worker_expandable(plan, placeholders, pipeline_fleet)?;
                     ensure_fleet_processes_media_refs(registry, model_id)?;
                     if !pins_sglang
-                        && fleet_has_any_detail_worker(
-                            registry,
-                            model_id,
-                            pin,
-                            components.pd_pairing_mode(),
-                        )
+                        && fleet_has_any_detail_worker(components, registry, model_id, pin)
                     {
                         (MmProcessing::Worker, "detail_steered")
                     } else {
@@ -781,12 +823,7 @@ pub(crate) fn resolve_mm_processing_for(
                             .iter()
                             .filter(|worker| *worker.worker_type() == WorkerType::Encode)
                             .all(|worker| {
-                                (PdProtocol::encode_handoff(worker.metadata().spec.runtime_type)
-                                    == Some(EncodeHandoff::PreparedInput)
-                                    || (PdProtocol::encode_handoff(
-                                        worker.metadata().spec.runtime_type,
-                                    ) == Some(EncodeHandoff::Push)
-                                        && worker_supports_ec_transfer(worker.as_ref())))
+                                encoder_takes_ref_handoff(worker.as_ref())
                                     && worker_accepts_media_refs(worker.as_ref())
                                     && (!require_detail
                                         || worker_takes_item_detail(worker.as_ref()))
@@ -809,12 +846,7 @@ pub(crate) fn resolve_mm_processing_for(
                 {
                     let pin = media_refs_pipeline_pin(plan, placeholders);
                     if !pins_sglang
-                        && fleet_has_any_detail_worker(
-                            registry,
-                            model_id,
-                            pin,
-                            components.pd_pairing_mode(),
-                        )
+                        && fleet_has_any_detail_worker(components, registry, model_id, pin)
                     {
                         mixed_detail_forward = true;
                     } else {
