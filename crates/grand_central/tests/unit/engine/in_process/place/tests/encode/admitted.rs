@@ -18,14 +18,14 @@ use crate::{
 const KEYS: [Identity<'static>; 1] = [Identity::hashed(1)];
 
 /// The encode presets, each side by turns.
-fn by_turns() -> PolicySpec {
+pub(super) fn by_turns() -> PolicySpec {
     PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").expect("the presets")
 }
 
 /// An engine under `document`, whose first binding names the admission
 /// `batch` as `written` states it, under a host that states each request's
 /// priority band.
-fn admitting(mut document: PolicySpec, written: Value) -> &'static InProcess {
+pub(super) fn admitting(mut document: PolicySpec, written: Value) -> &'static InProcess {
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
     document.generation = 1;
     document.admissions.insert("batch".to_owned(), admission);
@@ -40,7 +40,7 @@ fn admitting(mut document: PolicySpec, written: Value) -> &'static InProcess {
 
 /// An admission of `lines` that is on under `log-only`: it holds every
 /// band under zero.
-fn lined(lines: Value) -> Value {
+pub(super) fn lined(lines: Value) -> Value {
     json!({
         "enabled": true,
         "lines": lines,
@@ -52,7 +52,7 @@ fn lined(lines: Value) -> Value {
 
 /// What `engine` counted of the admission `batch` in the band -100: the
 /// requests that passed, then those it would hold.
-fn counted(engine: &InProcess) -> (u64, u64) {
+pub(super) fn counted(engine: &InProcess) -> (u64, u64) {
     let mut counts = (0, 0);
     engine.admission_counts(|row| {
         if row.admission == "batch" && row.band == Some(-100) {
