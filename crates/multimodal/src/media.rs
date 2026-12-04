@@ -3802,10 +3802,31 @@ fn video_temp_suffix(bytes: &[u8]) -> &'static str {
 }
 
 /// The file suffix of the container a video's leading bytes read as: MP4 or
-/// QuickTime (`ftyp`), Matroska or WebM, AVI, Ogg, an MPEG program stream.
+/// QuickTime (`ftyp`), QuickTime by another first atom, Matroska or WebM,
+/// AVI, Ogg, an MPEG program stream, GIF, an MPEG transport stream (its sync
+/// byte at the spacing of 188 or 192 byte packets), FLV, ASF.
 fn video_container_suffix(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 12 && bytes.get(4..8) == Some(b"ftyp") {
         return Some(".mp4");
+    }
+    if bytes.len() >= 12
+        && matches!(
+            bytes.get(4..8),
+            Some(
+                b"moov"
+                    | b"mdat"
+                    | b"wide"
+                    | b"free"
+                    | b"skip"
+                    | b"pnot"
+                    | b"udta"
+                    | b"junk"
+                    | b"pict"
+                    | b"uuid"
+            )
+        )
+    {
+        return Some(".mov");
     }
     if bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
         return Some(".webm");
@@ -3818,6 +3839,24 @@ fn video_container_suffix(bytes: &[u8]) -> Option<&'static str> {
     }
     if bytes.starts_with(&[0x00, 0x00, 0x01, 0xba]) {
         return Some(".mpg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some(".gif");
+    }
+    let synced = |first: usize, spacing: usize| {
+        (0..3).all(|packet| bytes.get(first + packet * spacing) == Some(&0x47))
+    };
+    if synced(0, 188) || synced(4, 192) {
+        return Some(".ts");
+    }
+    if bytes.starts_with(b"FLV\x01") {
+        return Some(".flv");
+    }
+    if bytes.starts_with(&[
+        0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11, 0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce,
+        0x6c,
+    ]) {
+        return Some(".asf");
     }
     None
 }

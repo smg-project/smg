@@ -49,19 +49,49 @@ fn every_run_on_a_client_file_names_its_lists_ahead_of_the_input() {
 
 #[test]
 fn opencv_takes_a_client_file_only_in_a_listed_container() {
-    let listed: [(&[u8], &str); 5] = [
+    // A transport stream: the sync byte at the start of three packets.
+    let packets = |first: usize, spacing: usize| {
+        let mut bytes = vec![0; first + 2 * spacing + 1];
+        for packet in 0..3 {
+            bytes[first + packet * spacing] = 0x47;
+        }
+        bytes
+    };
+    let (ts, m2ts) = (packets(0, 188), packets(4, 192));
+    let asf = [
+        0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11, 0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce,
+        0x6c,
+    ];
+    let listed: [(&[u8], &str); 13] = [
         (b"\0\0\0\x18ftypisom", "mov"),
+        (b"\0\0\0\x6cmoov\0\0\0\x6c", "mov"),
+        (b"\0\0\0\x08wide\0\0\0\x08", "mov"),
+        (b"\0\0\0\x0cpnot\0\0\0\x0c", "mov"),
         (&[0x1a, 0x45, 0xdf, 0xa3], "matroska"),
         (b"RIFF\0\0\0\0AVI ", "avi"),
         (b"OggS", "ogg"),
         (&[0x00, 0x00, 0x01, 0xba], "mpeg"),
+        (b"GIF89a", "gif"),
+        (&ts, "mpegts"),
+        (&m2ts, "mpegts"),
+        (b"FLV\x01\x05", "flv"),
+        (&asf, "asf"),
     ];
     for (bytes, demuxer) in listed {
         assert!(opencv_takes_client_file(bytes), "{bytes:?}");
         assert!(CLIENT_FILE_FORMATS.split(',').any(|name| name == demuxer));
     }
 
-    let others: [&[u8]; 4] = [b"", b"unknown", b"RIFF\0\0\0\0WAVE", b"\0\0\0\x18ftyp"];
+    // A sync byte that misses the second packet reads as no stream.
+    let mut unsynced = ts.clone();
+    unsynced[188] = 0;
+    let others: [&[u8]; 5] = [
+        b"",
+        b"unknown",
+        b"RIFF\0\0\0\0WAVE",
+        b"\0\0\0\x18ftyp",
+        &unsynced,
+    ];
     for bytes in others {
         assert!(!opencv_takes_client_file(bytes), "{bytes:?}");
     }
