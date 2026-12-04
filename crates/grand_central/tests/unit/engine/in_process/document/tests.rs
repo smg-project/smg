@@ -111,7 +111,7 @@ impl InProcess {
     ) -> Result<Decision, DecisionRefused> {
         let document = self.in_force();
         self.under(&document)
-            .decide_encode_without_lease(maker, items, placed, now, sides)
+            .decide_encode_without_lease(maker, items, placed, None, now, sides)
     }
 
     /// [`Loaded::count_shadow`] under the document in force, for a case of

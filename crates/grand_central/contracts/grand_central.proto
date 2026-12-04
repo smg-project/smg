@@ -826,6 +826,15 @@ message DecideRequest {
   // again waits the admission's longest wait from its own issue. The
   // library's placing call states it for a request it asks again.
   optional fixed64 ticket = 11;
+  // The size of the request's body in tokens, every prompt of it, as its
+  // host counts it. Zero or absent, the request states none. A limit of
+  // tokens charges the request this size where the controller counts it,
+  // at the request's first decision: a request that states none is charged
+  // one request and no token. Nothing else reads the field, and a decision
+  // places by facts.prompt_tokens as before it. A host states the field on
+  // a session of any protocol: a controller older than the field reads
+  // none, and counts no limit.
+  uint32 body_tokens = 12;
   // Whether this request's host holds a request on a queue ticket until
   // its turn. A controller issues a ticket to a request that says so, and
   // to no other: it sheds any other request where it would hold it, as at

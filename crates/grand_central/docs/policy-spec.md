@@ -399,11 +399,14 @@ One that is on under `log-only` runs in an SMG gateway, in the standalone servic
 The engine judges each request of a held band against the lines and counts it as `passed` or `would-hold`.
 It places the request at once.
 
-A limit of one that is on runs in an SMG gateway and in a host that links the library.
+A limit of one that is on runs in the same three hosts.
 The engine charges each request once, at its first decision: one request, and the size its host states of its body.
 A limit in `enforce` refuses a request it has no room for: the engine sheds it under the name `admission-limit`, with a retry hint, and charges it nowhere.
 The engine counts each request by each limit's answer: `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`.
-The standalone service refuses a limit that is on.
+
+The standalone service charges a request at the ask it decides, by the size the ask states.
+It counts each limit's whole amount, once for every gateway, and reads no `share`.
+A gateway under it still counts what it decides alone, by its `share`.
 
 Under `log-only` at a `share` of 1 a judged request keeps no part of a line booked: its part reaches the line at its send.
 So requests that arrive together are judged against the same room, and `would-hold` reads low under a burst.
@@ -522,9 +525,6 @@ An admission that is on is refused as not in this build in these cases:
 
 - Under a host that states no priority band, where the admission has a line.
   The example below shows that refusal.
-
-- A limit, under the standalone service.
-  It counts no limit yet.
 
 - In a build without the `in-process` feature, which holds no engine over worker lists.
 
@@ -2447,7 +2447,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | A binding's `admission.enabled` | `true`. Name an admission of `admissions` instead. | The block v1 reserved: `{ enabled: false }` names no admission. |
 | `admissions.NAME.enabled` | `true`, with a line under a host that states no band. | See [Admissions](#admissions). |
 | `admissions.NAME.mode` | `enforce`, under a host that does not hold requests. | `log-only`. |
-| `admissions.NAME.limits` | A limit of an admission that is on, under the standalone service or in a build without the `in-process` feature. | See [Admissions](#admissions). |
+| `admissions.NAME.limits` | A limit of an admission that is on, in a build without the `in-process` feature. | See [Admissions](#admissions). |
 | `admissions.NAME.limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant. | `tenant` or `admission`. |
 | `admissions.NAME.limits[N].mode` | `enforce`, in an admission that is on, where an amount times `share` is under 1. The limit would refuse every request. | A larger amount, or `log-only`. |
 | `sessions.issue_session_id` | `true` in a host that issues no id. | See [A session id the engine issues](#a-session-id-the-engine-issues). |
