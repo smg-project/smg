@@ -4,6 +4,7 @@ use std::{
 };
 
 use dashmap::DashSet;
+use llm_multimodal::MediaConnector;
 use llm_tokenizer::registry::TokenizerRegistry;
 use openai_protocol::profile::ProviderProfile;
 use reasoning_parser::ParserFactory as ReasoningParserFactory;
@@ -172,6 +173,10 @@ pub struct AppContext {
     /// registration loads afresh and records again.
     pub worker_loaded_tokenizers: Arc<DashSet<String>>,
     pub multimodal_config_registry: Arc<MultimodalConfigRegistry>,
+    /// The media connector of this context's gRPC routers: they fetch media
+    /// under the one resolved setting, so the first router builds it and the
+    /// next take it.
+    pub(crate) media_connector: OnceLock<Arc<MediaConnector>>,
     pub reasoning_parser_factory: Option<ReasoningParserFactory>,
     pub tool_parser_factory: Option<ToolParserFactory>,
     pub worker_registry: Arc<WorkerRegistry>,
@@ -809,6 +814,7 @@ impl AppContextBuilder {
                 .tokenizer_registry
                 .ok_or(AppContextBuildError::MissingField("tokenizer_registry"))?,
             multimodal_config_registry: Arc::new(MultimodalConfigRegistry::new()),
+            media_connector: OnceLock::new(),
             tokenizer_load_failures: Arc::new(TokenizerLoadFailures::new()),
             worker_loaded_tokenizers: Arc::new(DashSet::new()),
             reasoning_parser_factory: self.reasoning_parser_factory,
@@ -3440,6 +3446,7 @@ pub(crate) mod testing {
             mcp_format_registry: openai_bridge::FormatRegistry::new(),
             tokenizer_registry: Arc::new(llm_tokenizer::registry::TokenizerRegistry::new()),
             multimodal_config_registry: Arc::new(MultimodalConfigRegistry::new()),
+            media_connector: std::sync::OnceLock::new(),
             tokenizer_load_failures: Arc::default(),
             worker_loaded_tokenizers: Arc::default(),
             wasm_manager: None,
