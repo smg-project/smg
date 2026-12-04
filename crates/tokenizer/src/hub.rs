@@ -223,10 +223,12 @@ async fn snapshot_from(
     }
 
     // The config files the loaders read beside the tokenizer (the model type
-    // of the pipeline rule, the EOS ids), best-effort: a repository shipped
-    // as its tokenizer files alone has neither, and the loaders take a missing
-    // file as absent. Any other failure is logged, so a tokenizer loaded as if
-    // the file were absent can be traced to the fetch that failed.
+    // of the pipeline rule, the EOS ids). A repository shipped as its
+    // tokenizer files alone has neither (the Hub answers 404), and the
+    // loaders take a missing file as absent. A size request that failed for
+    // any other cause has already refused the snapshot in `hold_to_bounds`,
+    // so this loop logs only a failure of the fetch itself, and a tokenizer
+    // loaded as if the file were absent can be traced to that fetch.
     // Downloaded separately by name to avoid matching nested files like
     // 1_Pooling/config.json that would break cache_dir resolution.
     for config_file in CONFIG_FILES {
