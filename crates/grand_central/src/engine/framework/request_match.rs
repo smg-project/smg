@@ -1006,12 +1006,6 @@ impl Engine {
                     *needs = needs.or(own).or(asks.needs());
                 }
             }
-            // A side of it may name a shadow: a pair of this document
-            // then asks its sides' shadows of its request's own binding
-            // ([`Self::pair_shadow_of`]).
-            if binding.shadow.is_some() || binding.decode_shadow.is_some() {
-                self.seat_flags |= super::PAIR_SHADOWS_ASKED;
-            }
         }
         self.needs = PHASES.iter().fold(self.needs, |all, &phase| {
             all.or(self.phase_needs[slot(phase)])
@@ -1187,9 +1181,9 @@ impl Engine {
     /// here, and of no other. A call ahead of that road finds no word and
     /// looks the binding up: the pass's test of whether its rows rest is
     /// one, where a document's bindings differ in that word
-    /// (`Engine::rows_stand_under`). A pair's side shadows asked of the
-    /// request read no word: they find the binding by the table
-    /// (`Engine::pair_shadow_of`).
+    /// (`Engine::rows_stand_under`). A pair's side shadows look nothing
+    /// up: they read the place the pair's decision kept
+    /// (`Engine::shadow_found`).
     ///
     /// The word is read under the engine's table of its bindings, as a
     /// single request's is ([`Self::resolve_lent`]), and under a document
@@ -1715,95 +1709,6 @@ impl Engine {
         }
         self.names_by_request(model, phase)
             .then_some(Self::BY_REQUEST)
-    }
-
-    /// The shadow word of the pair binding a request's sides ask their
-    /// shadows of ([`Self::shadow_at`]): the binding each of its pair's
-    /// decisions runs under ([`Self::pair_entry_of`]).
-    ///
-    /// One test says whether a pair binding of the document names a
-    /// side's shadow beside a request field
-    /// ([`super::PAIR_SHADOWS_ASKED`]). Where none does, the lookup of the
-    /// model alone answers, as [`Self::shadow_for`] asks it: so it is
-    /// under every document that states no request field. Where one does,
-    /// the request's own lookup answers ([`Self::asked_pair_shadow`]).
-    ///
-    /// `again` says that the request is a decode call's behind its
-    /// prefill.
-    #[cfg(feature = "in-process")]
-    #[inline]
-    pub(crate) fn pair_shadow_of(
-        &self,
-        facts: &RequestFacts<'_>,
-        again: bool,
-    ) -> Option<(u32, super::ShadowRows)> {
-        if self.seat_flags & super::PAIR_SHADOWS_ASKED == 0 {
-            return self.shadow_for(facts.model, Phase::Prefill);
-        }
-        self.asked_pair_shadow(facts, again)
-    }
-
-    /// [`Self::pair_shadow_of`] under a document one of whose pair
-    /// bindings names a side's shadow beside a request field: the shadow
-    /// word of the binding the request of `facts` takes at its prefill,
-    /// by one lookup, the request's own ([`Self::binding_position_of`]).
-    /// A decode call behind its prefill (`again`) runs under the first of
-    /// the model's pair bindings where none takes its request
-    /// ([`Self::pair_first_taker`]), and asks that binding's shadow. A
-    /// first decision that no binding takes has no word.
-    ///
-    /// The place is found by other calls than the decision's own, so a
-    /// build that checks itself holds it to the binding that decision
-    /// runs under ([`Self::pair_runs_under`]).
-    ///
-    /// Out of line: a pair of any other document never comes here, and
-    /// its entry holds one test beside the lookup it ran before.
-    #[cfg(feature = "in-process")]
-    #[inline(never)]
-    fn asked_pair_shadow(
-        &self,
-        facts: &RequestFacts<'_>,
-        again: bool,
-    ) -> Option<(u32, super::ShadowRows)> {
-        if let Some(at) = self.binding_position_of(facts, Phase::Prefill) {
-            debug_assert!(
-                self.pair_runs_under(facts, again, at),
-                "a pair's shadows are asked of the binding its request takes"
-            );
-            return self.shadow_at(at);
-        }
-        if !again {
-            return None;
-        }
-        let first = self.taker_places(facts.model, Phase::Prefill).next()?;
-        let first = u32::try_from(first).ok()?;
-        if !self.binding_at(first)?.plan.pairs(Phase::Prefill) {
-            return None;
-        }
-        debug_assert!(
-            self.pair_runs_under(facts, again, first),
-            "a decode call no binding takes asks the shadows of the binding it runs under"
-        );
-        self.shadow_at(first)
-    }
-
-    /// Whether `at` is the place of the binding a pair's decision of
-    /// `facts` runs under: its request's own ([`Self::pair_entry_of`]),
-    /// and for a decode call behind its prefill (`again`) the first of the
-    /// model's pair bindings where none takes its request
-    /// ([`Self::pair_first_taker`]), as that call finds it
-    /// ([`Self::decode_again`]). The two are the one binding by pointer.
-    #[cfg(feature = "in-process")]
-    fn pair_runs_under(&self, facts: &RequestFacts<'_>, again: bool, at: u32) -> bool {
-        let ran = self.pair_entry_of(facts);
-        let ran = match ran {
-            None if again => self.pair_first_taker(facts.model),
-            ran => ran,
-        };
-        match (ran, self.binding_at(at)) {
-            (Some(ran), Some(found)) => std::ptr::eq(&ran.binding, found),
-            _ => false,
-        }
     }
 
     /// Whether a binding of the document asks a fact of the request
