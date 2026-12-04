@@ -1635,6 +1635,12 @@ const fn busy_of(refused: DecodeRefused) -> Reason {
 /// or what a later one kept of its stages ([`issuing`]). A side that moved
 /// since was ended or issued anew by another hand, and nothing is told of
 /// it here.
+///
+/// Under a document with an admission the release ends the decodes' part
+/// of the pair's booking first, ahead of the stages' word
+/// ([`frame_decision::decode_taken`]). The issue of a side its sessions
+/// rule keeps from the profile left that part booked, and the lease may
+/// leave the file at this write: no later word then ends it.
 fn take_back(
     store: &MemoryStore,
     world: &StoreSnapshot,
@@ -1644,6 +1650,10 @@ fn take_back(
     reason: ReleaseReason,
 ) {
     if store.unissue_decode(gateway, lease.id, issue) {
+        let stages = world.spec().engine();
+        if stages.admitted().is_some() {
+            frame_decision::decode_taken(stages, lease.id);
+        }
         if let Some(engine) = issuing(world, lease) {
             engine.released(lease, reason);
         }

@@ -6,6 +6,8 @@
 
 use super::*;
 
+mod kept;
+
 /// A preset whose profile takes turns: a side under it reads no number.
 const TURNS: &str = "round_robin";
 

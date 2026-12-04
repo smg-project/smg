@@ -20,7 +20,7 @@ use crate::{
         lease_events::{self, Hearers},
         view::WorkerId,
     },
-    store::{MemoryStore, Sides, StoreSnapshot},
+    store::{DecodeSide, MemoryStore, Sides, StoreSnapshot},
     tracking::lease::{Lease, LeaseId, Said, Side},
 };
 
@@ -201,7 +201,9 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
         found.with_held_single(said, |held| lease_events::single(&hearers, held, said));
         return;
     }
-    let _ends = booked.then(|| Unbooks(world, lease, ended_by(said)));
+    // The decode side is read behind the test, as the file found it ahead
+    // of the word: a lease whose request booked nothing reads none of it.
+    let _ends = booked.then(|| Unbooks(world, lease, ended_by(said, found.decode.as_ref())));
     let micros = |at| world.micros(at);
     found.with_held_pair(said, |held, said| {
         lease_events::pair(&hearers, held, said, micros);
@@ -217,8 +219,12 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
 /// A single's lease ends its one pool at every word. A dispatch entered
 /// the request in the count of sends by then, a release gave it up, and
 /// an end leaves no booking behind it. A pair's lease ends the pools its
-/// word names ([`ended_by`]). A stage's call that unwinds the telling
-/// ends the booking all the same.
+/// word names ([`ended_by`]). The dispatch of a side its sessions rule
+/// keeps from the profile is counted inside the word, by the admissions'
+/// own count: the side's part ends behind that count, at this drop.
+/// Ahead of that word such a decode that was issued ends its part at a
+/// release alone: its own, or one that names no side. A stage's call
+/// that unwinds the telling ends the booking all the same.
 ///
 /// The engine in force is asked. A lease of an earlier document keeps no
 /// booking there: that document's lines went with it, and a later
@@ -242,13 +248,22 @@ impl Drop for Unbooks<'_> {
 
 /// The pools on which a pair's booking ends behind `said`, a word of its
 /// lease. A dispatch ends its own side's part: a count of sends took the
-/// send. An end or a release of the decode's side ends the decodes' part.
+/// send, or the admissions' own count did, of a side its sessions rule
+/// keeps from the profile. An end or a release of the decode's side ends
+/// the decodes' part.
 ///
 /// An end or a release of the prefill's side ends both parts, and so does
 /// a release that names no side. A decode that stood chosen leaves with
-/// its prefill, and one that was issued ended its part at that issue. A
-/// word of a side that a pair does not hold ends none.
-fn ended_by(said: Said) -> u8 {
+/// its prefill, and one whose stages heard its issue ended its part at
+/// that issue. One part stays behind a word of the prefill's side: the
+/// decodes' part of a side that was issued, that its sessions rule keeps
+/// from the profile, and that still waits for its dispatch. No count took
+/// that side at its issue, so its part books on to its own dispatch or
+/// its own release. `decode` is that side as the file found it ahead of
+/// the word: its state, and the word it was filed under
+/// ([`DecodeSide::untold`]). A word of a side that a pair does not hold
+/// ends none.
+fn ended_by(said: Said, decode: Option<&DecodeSide>) -> u8 {
     const BOTH: u8 = lease_events::FIRST_POOL | lease_events::DECODE_POOL;
     let side = match said {
         Said::Dispatched(dispatch, _) => {
@@ -262,7 +277,15 @@ fn ended_by(said: Said) -> u8 {
         Said::Released(side, _) => side,
     };
     match side {
-        None | Some(Side::Prefill) => BOTH,
+        None => BOTH,
+        Some(Side::Prefill) => {
+            let waits = decode.is_some_and(|side| side.untold && side.state.is_issued());
+            if waits {
+                lease_events::FIRST_POOL
+            } else {
+                BOTH
+            }
+        }
         Some(Side::Decode) => lease_events::DECODE_POOL,
         Some(Side::Single | Side::Encode) => 0,
     }
