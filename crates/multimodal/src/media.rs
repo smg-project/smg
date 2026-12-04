@@ -6971,24 +6971,29 @@ fn header_of(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
     } else {
         None
     };
-    let coefficient_bytes = if jpeg {
-        walked.and_then(|header| header.coefficient_bytes)
-    } else {
-        Some(0)
-    };
     // The JPEG decode reads the frame that libjpeg-turbo finds by the
     // segment lengths, which need not be the frame the walk or this decoder
     // reads: libjpeg-turbo takes a restart marker for one with no length.
+    let read = jpeg
+        .then(|| crate::jpeg_turbo::frame_header_end(bytes))
+        .flatten();
+    // The walk's count stands for that frame alone: where its header ends
+    // elsewhere, the count is of another frame, of the same sides or not.
+    let coefficient_bytes = if jpeg {
+        walked
+            .filter(|header| read.is_none_or(|(_, end)| header.frame_end == Some(end)))
+            .and_then(|header| header.coefficient_bytes)
+    } else {
+        Some(0)
+    };
     let decode_frame = |size: (u32, u32)| {
-        jpeg.then(|| crate::jpeg_turbo::frame_header(bytes))
-            .flatten()
-            .and_then(|frame| {
-                Some((
-                    u32::try_from(frame.width).ok()?,
-                    u32::try_from(frame.height).ok()?,
-                ))
-            })
-            .filter(|&frame| frame != size)
+        read.and_then(|(frame, _)| {
+            Some((
+                u32::try_from(frame.width).ok()?,
+                u32::try_from(frame.height).ok()?,
+            ))
+        })
+        .filter(|&frame| frame != size)
     };
     if let Some(WalkedJpegHeader {
         size: Some(size),
@@ -7063,6 +7068,9 @@ struct WalkedJpegHeader {
     /// ([`JpegFrame::coefficient_bytes`]); `None` where the walk read no
     /// frame.
     coefficient_bytes: Option<usize>,
+    /// The offset in the bytes behind the frame header the walk read; `None`
+    /// where it read none.
+    frame_end: Option<usize>,
 }
 
 /// The orientation tag and the frame size of a JPEG, read by a walk of its
@@ -7090,6 +7098,7 @@ fn walked_jpeg_header(bytes: &[u8]) -> Option<WalkedJpegHeader> {
     // Whether the parse would take the header so far, and the frame it read.
     let mut parses = bytes.starts_with(&[0xFF, 0xD8]);
     let mut frame: Option<JpegFrame> = None;
+    let mut frame_end = None;
     let mut color = image::ColorType::Rgb8;
     let mut last = 0;
     // The two bytes of the SOI are behind.
@@ -7118,6 +7127,7 @@ fn walked_jpeg_header(bytes: &[u8]) -> Option<WalkedJpegHeader> {
                         .map(|frame| frame.size),
                     color,
                     coefficient_bytes: frame.map(|frame| frame.coefficient_bytes(scan)),
+                    frame_end,
                 });
             }
             // The length counts its own two bytes.
@@ -7139,7 +7149,11 @@ fn walked_jpeg_header(bytes: &[u8]) -> Option<WalkedJpegHeader> {
             // The frame is read behind a segment the parse refuses or leaves
             // to the decoder too: where the decoder takes the header, its
             // coefficients are those of that frame.
+            let had_frame = frame.is_some();
             let segment_parses = jpeg_segment_parses(byte, body, &mut frame);
+            if !had_frame && frame.is_some() {
+                frame_end = Some(at + length);
+            }
             parses = parses && segment_parses;
             // The frame header sets grayscale for one component. A later Adobe
             // transform changes the layout that image exposes to RGB.

@@ -163,6 +163,24 @@ fn a_jpeg_charges_the_frame_its_decode_reads_where_the_walk_reads_another() {
     assert_eq!(charged(&bytes), PIXELS + 4 * 8 * 9 * 128);
 }
 
+/// The two frames of the case above can have the same sides: here the frame
+/// the walk reads behind the restart marker is a baseline frame of 64 by 64
+/// too. The walk's count is of that frame, so the charge holds the most a
+/// frame of those sides holds.
+#[test]
+fn a_jpeg_charges_the_coefficients_its_decode_reads_where_the_walk_reads_a_frame_of_its_sides() {
+    let mut inner = header(0xC2, 3);
+    inner.drain(..2);
+    let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xD0, 0x00, 2 + inner.len() as u8];
+    bytes.extend_from_slice(&inner);
+    bytes.extend_from_slice(&header(0xC0, 3)[2..]);
+    assert_eq!(
+        walked_jpeg_header(&bytes).and_then(|header| header.size),
+        Some((64, 64))
+    );
+    assert_eq!(charged(&bytes), PIXELS + 4 * 8 * 9 * 128);
+}
+
 /// Where the walk reads no frame of a narrow image, the charge still covers
 /// every block a frame of that size is padded to: here the progressive frame
 /// of [`header`] one pixel wide and 32768 high.
