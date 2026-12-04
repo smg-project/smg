@@ -4019,8 +4019,8 @@ The gRPC service (`crates/grand_central/contracts/grand_central.proto`):
 - `Session` (stream): served in part: hello, dispatched, completed, released and a gateway's veto.
   The policy document is pushed behind every welcome where the controller holds one, and at each generation that enters.
   The gateway's answer is kept.
-  A controller restores the single leases and the pairs' sides a gateway lists on the pages behind its hello, on protocol 3, and the session pins they list behind them: no pair's pin.
-  The reference link lists its single leases there, no pair's yet, and its sessions' pins behind them.
+  A controller restores the single leases and the pairs' sides a gateway lists on the pages behind its hello, on protocol 3, and the session pins they list behind them.
+  The reference link lists its single leases there and each side of its pairs', and its sessions' pins behind them, a pair's side's too.
   A gateway under a controller's address says its hello on it, puts each pushed document in force and reports the requests its controller placed, and the end of one its own engine decided behind an ask.
   It says the veto of its own circuit breaker there
 
@@ -5222,8 +5222,8 @@ It is bounded by the tree's size bound and the time between two eviction passes.
 - The gateway as a host: section 9, behind `--grand-central on`, which is off by default: single requests and pairs on the HTTP and gRPC routes, a realtime session's set-up, a pair's decode asked again, a host's table of stages at the start, an encode request that carries an item on the gRPC route (section 9 names its refusals);
   every classic test of the gateway with the engine on (the bar's fourth point) is not met yet
 
-- The controller: service, election, replication, document apply and roll back: a session restores a gateway's single leases and its pairs' sides from the pages behind its hello, and the reference link lists no pair's yet;
-  a session restores the single requests' pins those pages list too, and the reference link lists them, for at least the 32,768 keys it sent last and 65,536 at the most;
+- The controller: service, election, replication, document apply and roll back: a session restores a gateway's single leases and its pairs' sides from the pages behind its hello, and the reference link lists both;
+  a session restores the pins those pages list too, and the reference link lists them, for at least the 32,768 keys it sent last and 65,536 at the most;
   a controller started anew restores none of either, since it numbers its workers anew and the pages name a worker by its id;
   a standby serves the snapshot's worker rows, spec status and cache index summary, and refuses its leader's health, loads, sessions, leases and gateways by name, since no entry of the log carries them (section 10.1)
 

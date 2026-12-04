@@ -155,11 +155,21 @@ async fn through_the_door(
     door: &mut GrandCentralClient<Channel>,
     engine: SocketAddr,
 ) -> Result<u64, String> {
+    through_the_door_as(door, engine, proto::Role::Single).await
+}
+
+/// [`through_the_door`], for a worker of the role `role`: one side of a
+/// pair, or a single.
+async fn through_the_door_as(
+    door: &mut GrandCentralClient<Channel>,
+    engine: SocketAddr,
+    role: proto::Role,
+) -> Result<u64, String> {
     let ask = proto::RegisterWorkerRequest {
         spec: Some(proto::WorkerSpec {
             url: format!("http://{engine}"),
             wire: proto::WireMode::Grpc.into(),
-            role: proto::Role::Single.into(),
+            role: role.into(),
             runtime: RuntimeType::Vllm.as_str().to_owned(),
             models: vec![MODEL.to_owned()],
             health_policy: Some(proto::HealthPolicy {
@@ -1249,6 +1259,193 @@ async fn a_request_in_flight_keeps_its_lease_at_the_standby_that_takes_the_lead(
         }
         let closed = link.ended();
         assert!(closed.is_none(), "the session took the report: {closed:?}");
+
+        drop(link);
+        for replica in [&mut leader, &mut standby] {
+            replica.terminate().expect("the stop's signal");
+            let stopped = replica.exited().expect("the replica stops");
+            assert!(stopped.success(), "a clean stop: {stopped}");
+        }
+    };
+    tokio::time::timeout(CASE, Box::pin(case))
+        .await
+        .expect("the case ends inside its outer bound");
+}
+
+/// A document whose one binding decides a request at either phase of a
+/// pair under the pair plan, each side in its turn.
+const PAIRED: &str = "apiVersion: smg.policy/v1\nprofiles:\n  side:\n    filter: [healthy]\n    score: []\n    pick: round-robin\nbindings:\n  - match: { phase: [prefill, decode] }\n    plan: pd-pair\n    profiles: { prefill: side, decode: side }\n";
+
+/// A pair in flight crosses a change of leader. The gateway's link took a
+/// pair's lease at the leader, a side for its prefill and one for its
+/// decode, and reported both dispatches. The leader is told to step down,
+/// and the link dials the standby: the pages behind its hello list both
+/// sides. The standby that took the lead restores the pair. Its welcome
+/// counts two, its operator reads each side dispatched on the worker the
+/// pick named, and the reports of the two ends end the lease there.
+///
+/// The pair runs under the slower timing ([`slower`]), as the single's
+/// case does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pair_in_flight_keeps_both_sides_at_the_standby_that_takes_the_lead() {
+    let case = async {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let lease = dir.path().join("lease");
+        let spec = dir.path().join("policy.yaml");
+        std::fs::write(&spec, PAIRED).expect("the leader's file");
+        let flags = flags(&spec);
+        let own = dir.path().join("standby.yaml");
+        std::fs::write(&own, PAIRED).expect("the standby's file");
+        let following = self::flags(&own);
+
+        let (mut leader, port) = first_under(slower(), &lease, &flags);
+        let asked = Instant::now();
+        let link = loop {
+            match Link::connect(dialed(&leader), GATEWAY).await {
+                Ok(link) => break link,
+                Err(refused) => assert!(
+                    asked.elapsed() < ROOM,
+                    "the first replica leads inside the room: {refused}"
+                ),
+            }
+            tokio::time::sleep(PACE).await;
+        };
+        let led = link.term_floor();
+        let mut standby = Replica::start_on(
+            "fleet-standby",
+            (STANDBY, port),
+            Lease::File(&lease),
+            slower(),
+            &following,
+        )
+        .expect("the standby starts");
+        assert!(
+            standby.logs(|replica| replica.logged(FOLLOWING)).await,
+            "the standby follows its leader's log: {}",
+            standby.log()
+        );
+        let channel = Channel::from_shared(format!("http://{}", leader.control))
+            .expect("a uri")
+            .connect()
+            .await
+            .expect("the control listener accepts");
+        let mut door = GrandCentralClient::new(channel);
+        // The pair's two workers: one that prefills and one that decodes.
+        let (prefills, _prefilling) = mock_engine(1).await.expect("a mock engine");
+        let (decodes, _decoding) = mock_engine(1).await.expect("a mock engine");
+        let mut workers = Vec::new();
+        let roles = [proto::Role::Prefill, proto::Role::Decode];
+        for (engine, role) in [prefills, decodes].into_iter().zip(roles) {
+            let worker = through_the_door_as(&mut door, engine, role).await;
+            workers.push(worker.expect("the door takes a worker"));
+        }
+        let registered = Instant::now();
+        while !applied_since(&standby, registered)
+            .await
+            .expect("the standby's metrics page")
+        {
+            assert!(
+                registered.elapsed() < ROOM,
+                "the standby applies a frame behind the registrations inside the room: {}",
+                standby.log()
+            );
+            tokio::time::sleep(PACE).await;
+        }
+
+        // A request takes its pair's lease at the leader, a side each, and
+        // both dispatches are reported.
+        let ask = DecideRequest {
+            request_id: b"pair-in-flight".to_vec(),
+            facts: Some(RequestFacts {
+                model: MODEL.to_owned(),
+                budget_micros: 5_000_000,
+                phase: proto::Phase::Prefill.into(),
+                ..RequestFacts::default()
+            }),
+            ..Default::default()
+        };
+        let (decision, _) = link.ask(ask, ROOM).await.expect("the leader answers");
+        let (Some(Outcome::Pick(_)), [prefill, decode]) =
+            (&decision.outcome, decision.leases.as_slice())
+        else {
+            panic!("a pair's pick under a lease a side: {decision:?}");
+        };
+        assert_eq!(prefill.id, decode.id, "one id: {decision:?}");
+        for side in [prefill, decode] {
+            link.queue_frame(gateway_frame::Frame::Dispatched(proto::Dispatched {
+                lease_id: side.id,
+                target_index: side.target_index,
+                side: side.side,
+                since_decision_micros: 0,
+            }));
+        }
+
+        // The leader lets its lease go. The link dials the standby until
+        // it leads: the pages behind its hello list the pair's two sides.
+        let down = proto::StepDownRequest {
+            successor: String::new(),
+            wait_ms: 30_000,
+        };
+        let answered = door.step_down(stating(down)).await;
+        answered.expect("the leader steps down");
+        let asked = Instant::now();
+        while let Err(refused) = link.redial(dialed(&standby), GATEWAY).await {
+            assert!(
+                asked.elapsed() < ROOM,
+                "the standby leads inside the room: {refused}"
+            );
+            tokio::time::sleep(PACE).await;
+        }
+        assert!(link.term_floor() > led, "a take above term {led}");
+        assert_eq!(link.welcome().leases_restored, 2);
+
+        // The new leader holds the pair as its gateway does: each side
+        // dispatched, on the worker the pick named for it.
+        let channel = Channel::from_shared(format!("http://{}", standby.control))
+            .expect("a uri")
+            .connect()
+            .await
+            .expect("the control listener accepts");
+        let mut promoted = GrandCentralClient::new(channel);
+        let mut rows = leases(&mut promoted)
+            .await
+            .expect("the new leader's leases");
+        rows.sort_by_key(|row| row.lease.map(|lease| lease.side));
+        let stand = |row: &proto::LeaseRow| {
+            let lease = row.lease.map(|lease| (lease.id, lease.side));
+            (lease, row.worker_id, row.dispatched)
+        };
+        let held = [prefill, decode].map(|side| Some((side.id, side.side)));
+        assert_eq!(
+            rows.iter().map(stand).collect::<Vec<_>>(),
+            [(held[0], workers[0], true), (held[1], workers[1], true)],
+            "{rows:?}"
+        );
+
+        // Each side ends: its report ends that side at the new leader,
+        // over the session that stands, and the lease leaves with the last.
+        for side in [prefill, decode] {
+            link.queue_frame(gateway_frame::Frame::Completed(proto::Completed {
+                lease_id: side.id,
+                side: side.side,
+                class: proto::completed::Class::Ok.into(),
+                ..proto::Completed::default()
+            }));
+        }
+        let ended = Instant::now();
+        while !leases(&mut promoted)
+            .await
+            .expect("the new leader's leases")
+            .is_empty()
+        {
+            assert!(
+                ended.elapsed() < ROOM,
+                "the reports end the lease inside the room"
+            );
+            tokio::time::sleep(PACE).await;
+        }
+        let closed = link.ended();
+        assert!(closed.is_none(), "the session took the reports: {closed:?}");
 
         drop(link);
         for replica in [&mut leader, &mut standby] {
