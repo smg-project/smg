@@ -370,6 +370,22 @@ pub(super) fn seams_of<S>(seams: &[S], index: usize, item: impl Fn(&S) -> usize)
     &seams[start..end]
 }
 
+/// Where the next mark of one kind stands in a marked render, `gone` bytes of
+/// it behind: `cached`, the last answer, while it is still ahead; where it is
+/// passed, `find` (the offset in the rest of the render); and none where none
+/// was found before, as the rest only loses its front.
+pub(super) fn next_mark(
+    cached: Option<usize>,
+    gone: usize,
+    find: impl FnOnce() -> Option<usize>,
+) -> Option<usize> {
+    match cached {
+        Some(cached) if cached >= gone => Some(cached),
+        Some(_) => find().map(|found| found + gone),
+        None => None,
+    }
+}
+
 /// The text an item of an array gives a template that writes the pieces of
 /// a message side by side: a string, or the `text` of a part of type `text`.
 fn piece(item: &Value) -> Option<&str> {
@@ -440,12 +456,8 @@ impl Marks {
             let skipped = at + DRAWN + NUMBER;
             rest = &rest[skipped..];
             gone += skipped;
-            let ahead = |mark: &str, cached: Option<usize>| match cached {
-                Some(cached) if cached >= gone => Some(cached),
-                _ => rest.find(mark).map(|found| found + gone),
-            };
-            next_open = ahead(&self.open, next_open);
-            next_close = ahead(&self.close, next_close);
+            next_open = next_mark(next_open, gone, || rest.find(self.open.as_str()));
+            next_close = next_mark(next_close, gone, || rest.find(self.close.as_str()));
         }
         unmarked.push_str(rest);
         Some((unmarked, found))

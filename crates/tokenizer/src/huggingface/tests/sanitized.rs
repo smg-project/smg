@@ -8,7 +8,7 @@ use std::{cell::Cell, collections::HashMap, fs};
 use serde_json::json;
 use tempfile::TempDir;
 
-use super::super::sanitized::seams_of;
+use super::super::sanitized::{next_mark, seams_of};
 use crate::{
     chat_template::ChatTemplateParams,
     traits::{Decoder as _, Encoder as _, PromptEncoding, Tokenizer as _},
@@ -638,5 +638,41 @@ fn each_item_finds_its_seams_by_a_search_of_their_ordered_list() {
     assert!(
         middle < 8 * small && large < 8 * middle,
         "steps {small}, {middle} and {large} for 1,000, 4,000 and 16,000 items"
+    );
+}
+
+/// The marks of a marked render are sought a kind at a time behind each mark:
+/// a kind a search found no more of is not sought again, so the bytes the
+/// searches read grow with the render, where seeking it behind every mark of
+/// the other kind grows with the marks times the render.
+#[test]
+fn a_mark_kind_found_no_more_is_not_sought_again() {
+    // `marks` marks of one kind, one every `STEP` bytes, and none of the other.
+    const STEP: usize = 32;
+    let read = |marks: usize| {
+        let len = marks * STEP;
+        let read = Cell::new(0usize);
+        let (mut kept, mut cut) = (Some(0), None);
+        for mark in 0..marks {
+            let gone = mark * STEP + 1;
+            kept = next_mark(kept, gone, || {
+                let next = (mark + 1) * STEP;
+                read.set(read.get() + next - gone);
+                (next < len).then(|| next - gone)
+            });
+            cut = next_mark(cut, gone, || {
+                read.set(read.get() + len - gone);
+                None
+            });
+        }
+        assert_eq!((kept, cut), (None, None));
+        read.get()
+    };
+    let (small, middle, large) = (read(1_000), read(4_000), read(16_000));
+    // Four times the marks: four times the bytes read, about sixteen times
+    // where the kind found no more is sought behind every mark.
+    assert!(
+        middle < 8 * small && large < 8 * middle,
+        "bytes {small}, {middle} and {large} for 1,000, 4,000 and 16,000 marks"
     );
 }
