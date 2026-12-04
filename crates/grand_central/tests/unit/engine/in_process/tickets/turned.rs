@@ -62,3 +62,41 @@ fn a_turn_is_read_whichever_admission_its_request_is_named_for() {
         "the file passes the turn: {passed:?}"
     );
 }
+
+/// The read of a ticket that a controller's ask states says the request's
+/// own exactly where the file answers the ask by the ticket: while it
+/// waits under the request's admission, where the file answers it again,
+/// and behind its turn, under any admission's name. A ticket that waits
+/// under another admission is none of the request's, and neither is one
+/// that another gateway holds, waiting or turned.
+#[test]
+fn a_gateways_ticket_reads_as_its_requests_own_waiting_and_turned() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let (north, south) = (GatewayId(7), GatewayId(8));
+    let theirs = Asked {
+        gateway: north,
+        ..asked(-100, 1)
+    };
+    let id = held(tickets.admit(&theirs, spec.pool(), &spec, now));
+    let reads =
+        |gateway: GatewayId, admission: &str| tickets.own_for(id, gateway, admission, MODEL, 1);
+    assert!(reads(north, ADMISSION), "it waits under its admission");
+    assert!(!reads(north, "renamed"), "it waits under another one");
+    assert!(!reads(south, ADMISSION), "another gateway, while it waits");
+    let again = Asked {
+        ticket: Some(id),
+        ..theirs
+    };
+    let answered = tickets.admit(&again, spec.pool(), &spec, now);
+    assert_eq!(held(answered), id, "the file answers the ticket again");
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert!(reads(north, ADMISSION), "its own turn");
+    assert!(reads(north, "renamed"), "a turn asks no admission's name");
+    assert!(!reads(south, ADMISSION), "another gateway, behind its turn");
+    let other = tickets.own_for(id, north, ADMISSION, "model-b", 1);
+    assert!(!other, "another model");
+    let wider = tickets.own_for(id, north, ADMISSION, MODEL, 3);
+    assert!(!wider, "other pools");
+}

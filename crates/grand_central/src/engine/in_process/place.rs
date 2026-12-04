@@ -3798,7 +3798,9 @@ pub(super) fn charged_made(
     };
     let (facts, size) = (matched_of(request), request.body_tokens);
     let now = Instant::now();
-    if let Some(refused) = super::admitted::charge(engine, &facts, size, FIRST, Some(made), now) {
+    // The call's own request: no asker's word.
+    let refused = super::admitted::charge(engine, &facts, size, FIRST, Some(made), None, now);
+    if let Some(refused) = refused {
         // The limit's shed, as a whole decision answers it.
         super::single::unleased(refused, false, whole);
         return Some(None);
@@ -3864,7 +3866,9 @@ fn charged_ahead(
         if !request.asked_again {
             let (facts, size) = (matched_of(request), request.body_tokens);
             let now = Instant::now();
-            if let Some(refused) = super::admitted::charge(engine, &facts, size, FIRST, None, now) {
+            // A host's own request: no call's request and no asker's word.
+            let refused = super::admitted::charge(engine, &facts, size, FIRST, None, None, now);
+            if let Some(refused) = refused {
                 // The limit's shed, as a whole decision answers it.
                 return Ok(picked(&refused).map(|_| Charged::Nobody));
             }
@@ -3923,7 +3927,9 @@ fn charge_ahead_of_draw(
     let now = Instant::now();
     if !request.asked_again {
         let size = request.body_tokens;
-        if let Some(refused) = super::admitted::charge(engine, facts, size, FIRST, None, now) {
+        // A host's own request: no call's request and no asker's word.
+        let refused = super::admitted::charge(engine, facts, size, FIRST, None, None, now);
+        if let Some(refused) = refused {
             // The limit's shed, as a whole decision answers it.
             if let Err(shed) = picked(&refused) {
                 return ChargedDraw::Refused((Err(shed), profile, now));

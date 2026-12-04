@@ -73,7 +73,7 @@ use super::{
     hold,
     pair::PairLists,
     place::{first_ask, Made},
-    InProcess, Loaded, PoolMembers,
+    Asker, InProcess, Loaded, PoolMembers,
 };
 use crate::engine::{
     decision::{Decision, Shed, ShedReason, Trace, ADMISSION_LIMIT},
@@ -266,7 +266,7 @@ pub(super) fn pair(
 ) -> Option<Decision> {
     if first_ask(late) {
         // The body's lines are the hold's to ask, behind this call.
-        return judged(own, facts, lists, wires, late, loads, now).0;
+        return judged(own, facts, lists, wires, late, None, loads, now).0;
     }
     None
 }
@@ -299,7 +299,10 @@ pub(super) fn pair(
 /// ([`judged`]), and an encode request's in the ask every entry of its
 /// lists makes ([`super::encode`]). `late` is the request as the engine's
 /// own call made it, and `pools` are the pools its plan books, a single
-/// request's one or a pair's two: a ticket bears them.
+/// request's one or a pair's two: a ticket bears them. `asker` is what a
+/// controller says of the ask ([`Asker`]). Its roads hand no call's
+/// request, and the step reads the asker's ticket and its gateway in that
+/// place.
 ///
 /// What it skips is said here, once, and no caller tests it. A retry: its
 /// first attempt was charged. A decision that a placing call makes again
@@ -320,6 +323,15 @@ pub(super) fn pair(
 /// two requests that hand one turned ticket back at once both pass here
 /// uncharged.
 ///
+/// An ask that a controller decides states its ticket by the asker's
+/// word, and is skipped where that ticket is the request's own
+/// ([`Tickets::own_for`](super::tickets::Tickets::own_for)): its gateway
+/// holds it, it is of the request's model and its pools, and it stands
+/// turned or still waits under the request's admission. A gateway asks
+/// its controller again for a held request, while its ticket waits and at
+/// its turn, and the hold answers each of those asks by the ticket: none
+/// of them charges the request again.
+///
 /// A pair's decode reaches no call of it: the decode asked again is
 /// decided behind the first decision its guard lends, and is judged
 /// nowhere. A request whose binding names no admission that states a
@@ -337,6 +349,7 @@ pub(super) fn charge(
     body_tokens: u32,
     pools: u8,
     late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
     now: Instant,
 ) -> Option<Decision> {
     if facts.attempt != 0 || !first_ask(late) {
@@ -346,13 +359,25 @@ pub(super) fn charge(
     let admitted = engine.admitted()?;
     let at = engine.binding_position_of(facts, facts.phase)?;
     let (list, enforces) = admitted.limited_of(at)?;
-    if let Some(ticket) = late.and_then(Made::ticket) {
-        // The ticket's own turn: its request was charged when it took the
-        // ticket, under the admission its document named then. Any other
-        // ticket leaves its request a new arrival.
-        if own.tickets.turned_for(ticket.id, facts.model, pools) {
-            return None;
+    // The request's own ticket: it was charged when it took the ticket,
+    // under the admission its document named then. Any other ticket
+    // leaves its request a new arrival.
+    let (tickets, model) = (&own.tickets, facts.model);
+    let charged = match asker {
+        // A controller's word of the ask: the ticket its gateway states,
+        // at its turn and while it still waits, as the hold answers it.
+        Some(asker) => asker.ticket.is_some_and(|id| {
+            let named = admitted.limited_name_of(at).unwrap_or_default();
+            tickets.own_for(id, asker.gateway, named, model, pools)
+        }),
+        // The engine's own call: the turn of the ticket it carried.
+        None => {
+            let carried = late.and_then(Made::ticket);
+            carried.is_some_and(|ticket| tickets.turned_for(ticket.id, model, pools))
         }
+    };
+    if charged {
+        return None;
     }
     let (tenant, now_micros) = (facts.tenant.hash, own.clock.micros(now));
     let retry_after_secs = limits::judge(list, enforces, tenant, body_tokens, now_micros)?;
@@ -396,6 +421,10 @@ fn limited(retry_after_secs: u16, seed: u64, generation: u64) -> Decision {
 /// The answer is [`pair`]'s: the shed of a pair that a limit in `enforce`
 /// refuses. Such a pair is not judged, and takes no step here.
 ///
+/// `asker` is what a controller says of the ask ([`Asker`]): the limits'
+/// step reads the ticket it states and its gateway ([`charge`]). The
+/// lists' own decision hands none.
+///
 /// Out of line and cold, as [`pair`] is.
 #[cold]
 #[inline(never)]
@@ -404,12 +433,13 @@ pub(super) fn pair_unleased(
     facts: &RequestFacts<'_>,
     lists: &PairLists<'_>,
     wires: WireModes,
+    asker: Option<&Asker>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
 ) -> Option<Decision> {
     // An entry here is handed no call's request. A pair that a limit
     // refuses comes with no lines.
-    let (refused, lines) = judged(own, facts, lists, wires, None, loads, now);
+    let (refused, lines) = judged(own, facts, lists, wires, None, asker, loads, now);
     if let Some(lines) = lines.filter(|lines| !lines.hold().enforce) {
         // The booking ends at this value's drop. The step is handed no
         // asker's word: under `log-only` it takes no ticket back.
@@ -425,16 +455,23 @@ pub(super) fn pair_unleased(
 /// over its two lists ([`judge`]). The limits come first: this body
 /// stands ahead of the pair's decision and of its hold, and a pair that
 /// a limit in `enforce` refuses leaves it with its shed, not judged.
-/// `late` is the pair's request as the engine's own call made it. The
+/// `late` is the pair's request as the engine's own call made it, and
+/// `asker` what a controller says of the ask where one decides the pair
+/// ([`Asker`]): the limits' step reads the ticket of the ask off it. The
 /// answer is that shed, where a limit refuses, and the judge's own: the
 /// lines of an admission that keeps a booking.
 #[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what a pair's judge takes at its two entries, and a controller's word of the ask"
+)]
 fn judged<'m>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
     lists: &PairLists<'m>,
     wires: WireModes,
     late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
 ) -> (Option<Decision>, Option<&'m Arc<Lines>>) {
@@ -445,7 +482,7 @@ fn judged<'m>(
     }
     if own.document.charges {
         let (stated, pools) = (super::place::body_tokens(late), FIRST | DECODES);
-        let refused = charge(own, facts, stated, pools, late, now);
+        let refused = charge(own, facts, stated, pools, late, asker, now);
         if refused.is_some() {
             return (refused, None);
         }
