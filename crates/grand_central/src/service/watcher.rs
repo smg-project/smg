@@ -455,7 +455,8 @@ impl<G: Generation> Watcher<G> {
                 let wrote = if matches!(event, Event::Needs(_)) {
                     Wrote::Nothing
                 } else {
-                    let (epoch, change, row) = told_rows::told_change(told, now).map_err(unread)?;
+                    let (epoch, change, row) =
+                        told_rows::followed_change(told, now).map_err(unread)?;
                     let wrote = Wrote::of(&change);
                     // A change that does not fit writes nothing, and one
                     // at the epoch the store held already moves none: the
@@ -502,7 +503,7 @@ impl<G: Generation> Watcher<G> {
         for row in &page.workers {
             staged
                 .rows
-                .push(told_rows::told_row(row, now).map_err(unread)?);
+                .push(told_rows::followed_row(row, now).map_err(unread)?);
         }
         if !page.last {
             self.stands = Stands::Inside(staged);

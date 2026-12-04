@@ -31,7 +31,7 @@ use crate::{
         Reachability, WorkerFacts, WorkerPatch, WorkerRow, WorkerStatus,
     },
     tracking::lease::{Lease, LeaseId},
-    worker_host::{Members, Objects},
+    worker_host::{wire_number, Members, Objects},
 };
 
 const TERM: u64 = 1;
@@ -126,10 +126,17 @@ fn plain((epoch, mut rows): (u64, Vec<WorkerRow>)) -> Held {
     (epoch, rows.collect())
 }
 
-/// What the controller's side of these cases holds. Its rows are
-/// written through its store's own entries, which keep them.
+/// What the controller's side of these cases holds, as its watch tells
+/// it. Its rows are written through its store's own entries, which keep
+/// them. Each bears the controller's number of its runtime over its
+/// transport: the store's row keeps none, the watch tells it, and a
+/// followed row keeps what it was told.
 fn held(store: &MemoryStore) -> Held {
-    plain(store.all_rows())
+    let (epoch, mut rows) = plain(store.all_rows());
+    for (_, facts, _, _) in &mut rows {
+        facts.wire_number = wire_number(&facts.engine_kind, facts.wire_modes);
+    }
+    (epoch, rows)
 }
 
 /// What a watcher holds. Its store keeps no row the watch told: the

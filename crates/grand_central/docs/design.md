@@ -4201,7 +4201,7 @@ The membership log tells the data once more:
 |---|---|---|
 | the worker record | the store's table of records (`store/memory.rs`) | the code that keeps the objects, among its reads: a record's status where a leader's log tells it, and a first copy, for the status the log told of each record; and the store itself, for its published copy and the membership log's event |
 | the worker object | the worker-crate registry | the health checker, the follower of cache events, a decision, and a watcher's, a standby's and an operator's first copy |
-| the remainder: 19 of the 25 facts and one bit of a twentieth, with the record's id and revision | beside each worker object (`worker_host/remainder.rs`) | a decision, for the record's id, whether the worker takes images, its wire modes and from where it is reached. A pair's classes read the worker's engine kind, as the worker crate reads a name it knows, and its pairing descriptor too, and for a record that states no descriptor the pairing facts its worker object derives of its labels. What the worker states for a request's hard demands is lent with the list, and a frame that states a demand is held to it. The follower of cache events asks here whether a worker's events are indexed: its signals stand here and its models on the object (`worker_host/kv_feed.rs:182`, through `Objects::row_of`) |
+| the remainder: 20 of the 26 facts and one bit of a twenty-first, with the record's id and revision | beside each worker object (`worker_host/remainder.rs`) | a decision, for the record's id, whether the worker takes images, its wire modes and from where it is reached. A pair's classes read the worker's engine kind, as the worker crate reads a name it knows, and its pairing descriptor too, and for a record that states no descriptor the pairing facts its worker object derives of its labels. What the worker states for a request's hard demands is lent with the list, and a frame that states a demand is held to it. The follower of cache events asks here whether a worker's events are indexed: its signals stand here and its models on the object (`worker_host/kv_feed.rs:182`, through `Objects::row_of`) |
 | the published copy: of a record its id alone, in a controller's list of the members and in a gateway's vetoes; with them the generation and the clock | the store | a decision, for its gateway's vetoes and to test its pick against the list of members; every other loader reads the generation; no row of a record stands in it and no request is decided over it. A pick's booking reads no copy: the lease's file asks the code that keeps the objects for the worker's count, and keeps the handle it is answered |
 | the membership log's event | `service/replication/log.rs` | a watcher behind its first copy; a standby |
 
@@ -4229,7 +4229,7 @@ A pair's classes read the worker's engine kind, as the worker crate reads a name
 A record that states no descriptor is read by what its worker object offers a partner: the pairing facts the object derives of the record's labels and engine kind, as a gateway reads them of its own worker.
 The controller's door lays no descriptor, since its log holds none, so a controller's workers pair by their labels; its reading of a worker's spec lays the pairing protocol and the KV connector the spec holds among those labels.
 The controller's registration calls decide a write over a whole record read back (step 1 below).
-Of the 25 facts a worker's record holds:
+Of the 26 facts a worker's record holds:
 
 - Six stand on the object whole: the address, the role, the models, the labels, the cache block size and the bootstrap port.
   So does the status.
@@ -4250,10 +4250,10 @@ Of the 25 facts a worker's record holds:
 | the drain window | the window in force | a window stated equal to the object's default, which reads back as none |
 | the HTTP version | the version its host dials it by: HTTP/2 where the record states it and the host's own clients are built for HTTP/2 upstreams | what the worker answered where its host dials another way, and HTTP/1.1 apart from none found |
 
-- Ten are not carried to the worker object: the incarnation, the zone, the pairing facts, the encode offer, vision, the admission window, the priority, from where the worker is reached, how its signals arrive and the demand facts.
-  The remainder holds the ten, with the record's id and revision, who registered it and when.
+- Eleven are not carried to the worker object: the incarnation, the zone, the pairing facts, the encode offer, vision, the admission window, the priority, from where the worker is reached, how its signals arrive, the demand facts and the number a controller told of its runtime and transport.
+  The remainder holds the eleven, with the record's id and revision, who registered it and when.
 
-Five of the ten have a place of the object's own that a record does not fill.
+Five of the eleven have a place of the object's own that a record does not fill.
 The object's priority is unsigned where a record's is signed.
 The object derives its pairing facts when it is built, and its admission window too, from a label.
 Its cards state context windows of their own, and its `supports_vision` label states whether it takes images.
@@ -4676,10 +4676,18 @@ The link holds the session's lease as it holds every single lease.
 So that hello's pages list it as dispatched on its worker, and a controller that offers protocol 3 holds it again from its welcome on.
 The set-up writes no row of the gateway's selection metric, whoever decides it.
 
-On the gRPC routes a request held to one runtime and transport is not asked either: every retry there, and a first attempt that names an adapter or asks for token scoring.
+On the gRPC routes a single request held to one runtime and transport is asked too: every retry there, and a first attempt that names an adapter or asks for token scoring.
 Such a request states its hold as a number the gateway gives each worker of its own lists (`Demands::runtime`).
-A controller meets it only for a row whose registration stated the same number (`DemandFacts::runtime`), and a row its own discovery found states none: asked, the controller would refuse a request the gateway can place.
-So the gateway's own engine decides it.
+That number is the gateway's own, and a controller's rows do not bear it.
+A controller numbers each row itself, by its runtime over its transport, and tells that number beside the row (`WorkerRow.wire_number`).
+It reads a row whose registration stated a runtime (`DemandFacts::runtime`) by that stated number, and every other row by its own.
+
+The gateway's client asks under the number its controller reads the held workers' rows by, and the frame states that number as the request's demand.
+The answer is placed only on a worker of the request's own hold.
+Nothing is asked where the held workers are read by no one number: a held worker of no told row, a row told with no number, or held workers under two numbers.
+Nor is anything asked where another worker of the list bears the same registered number.
+The gateway's own engine decides such a request.
+It also decides a pair or an encode request held to one runtime and transport, and the retry of either.
 A decode asked again, a pair's or an encode request's, is the one exception.
 Its call states no such number, so the controller refuses nothing for it, and the route's own rule holds the answer to the pair's runtime.
 
@@ -5181,8 +5189,8 @@ It is bounded by the tree's size bound and the time between two eviction passes.
 
 - The controller finding its own workers: a found gRPC worker's channel is clear text, so the start's client identity and its private CAs reach found HTTP workers alone
 
-- A gateway under a controller: behind `--grand-central-address` the gateway follows the controller's worker list, runs the document the controller pushes, refuses one with a shadow outside the `single` phase as its start does, and asks the controller for a single request's worker on the regular HTTP router, a realtime session's set-up among them, for a pair's two on the HTTP pair router, for either on the gRPC routes, and for an encode request that carries an item and names no worker on the gRPC encode stage, for a first attempt held to no runtime or transport, for a pair's later decode on both pair routes, and for an encode request's later decode on the gRPC encode stage;
-  an encode request with no item or one that names its worker, a gRPC retry and a gRPC first attempt held to one runtime and transport are decided by the gateway's own engine (section 11)
+- A gateway under a controller: behind `--grand-central-address` the gateway follows the controller's worker list, runs the document the controller pushes, refuses one with a shadow outside the `single` phase as its start does, and asks the controller for a single request's worker on the regular HTTP router, a realtime session's set-up among them, and on the gRPC routes, a retry and a request held to one runtime and transport among them, for a pair's two on the HTTP pair router and on the gRPC routes, and for an encode request that carries an item and names no worker on the gRPC encode stage, the gRPC pair and the encode request at a first attempt held to no runtime or transport, for a pair's later decode on both pair routes, and for an encode request's later decode on the gRPC encode stage;
+  an encode request with no item or one that names its worker, the gRPC retry of a pair or of an encode request, and either held to one runtime and transport are decided by the gateway's own engine (section 11)
 
 - User stages in WebAssembly and over gRPC: a document names a plugin of either kind that its host loaded in code (section 12);
   no stock program takes a list of plugins

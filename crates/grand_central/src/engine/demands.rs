@@ -80,7 +80,11 @@ pub struct Demands {
     /// The runtime the request stays on: a retry states the number its
     /// first attempt's worker registered ([`DemandFacts::runtime`]), and
     /// only a worker that registered the same number takes it. `0` demands
-    /// none.
+    /// none. A host under a controller states its own number here too: a
+    /// single request's ask goes out under the number the controller reads
+    /// the rows of those workers by. A host's numbers are below 16,777,216:
+    /// the numbers from there up are a controller's
+    /// ([`WorkerFacts::wire_number`](crate::store::WorkerFacts::wire_number)).
     pub runtime: u32,
     /// Whether the request needs vision: its media holds pixels, and only a
     /// worker that takes images
@@ -239,7 +243,12 @@ pub struct DemandFacts {
     /// numbers are one runtime, and the crate reads no more of it. A host
     /// may give one number to each runtime and transport it dials: a
     /// retry's demand ([`Demands::runtime`]) then holds the request to
-    /// both. `0` states none, and meets no demand for one.
+    /// both. `0` states none, and meets no demand for one in a host's own
+    /// process. A controller reads a row that states none by its own number
+    /// of the row's runtime over its transport
+    /// ([`WorkerFacts::wire_number`](crate::store::WorkerFacts::wire_number)).
+    /// Those numbers are 16,777,216 and above, so a host numbers its
+    /// runtimes under that.
     pub runtime: u32,
     /// Whether the worker processes media by reference.
     pub references: bool,

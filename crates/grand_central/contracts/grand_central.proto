@@ -1090,8 +1090,7 @@ message WorkerRow {
   // party's own number is below that (DemandFacts.runtime): one field of
   // a demand carries either, and the two read apart while each party
   // keeps to its range. 0 states none. A reader that knows no such field
-  // reads every row as one that states none. No build writes or reads it
-  // yet.
+  // reads every row as one that states none.
   uint32 wire_number = 33;
   // The HTTP version the worker answered at its registration on a
   // clear-text URL, as the controller that registered it found. Unset:
@@ -1251,8 +1250,9 @@ message Signals {
 // The two numbers are the registering party's own: equal numbers are one
 // runtime, or one way to decide a constraint. The controller compares them
 // and reads no more of them. A worker that states none meets no demand for
-// a runtime, for media by reference or for a way to decide a constraint,
-// and it takes a request of any size. Whether the worker takes images is
+// media by reference or for a way to decide a constraint, and it takes a
+// request of any size. It meets a demand for a runtime by its row's wire
+// number alone (WorkerRow.wire_number). Whether the worker takes images is
 // no field here: its registration states it beside this block
 // (WorkerSpec.vision). A frame states the demands these facts are held
 // against (DecideRequest.demands).

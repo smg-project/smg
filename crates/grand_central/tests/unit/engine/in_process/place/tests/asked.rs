@@ -89,21 +89,35 @@ impl Host {
         models: impl Fn(usize) -> Vec<String>,
         reach: impl Fn(usize) -> (WireModes, Reachability),
     ) -> Self {
+        Self::stating(engine, workers, peer, |at, stated| {
+            stated.models = models(at);
+            (stated.wire_modes, stated.reachable_from) = reach(at);
+        })
+    }
+
+    /// [`Self::of`], with each row's facts as `state` leaves them ahead of
+    /// the row's write: it is handed the row's place in the list.
+    fn stating(
+        engine: InProcess,
+        workers: usize,
+        peer: &Peer,
+        state: impl Fn(usize, &mut WorkerFacts),
+    ) -> Self {
         let store = MemoryStore::new();
         let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
         let row = |at: usize| {
             let key = format!("http://worker-{at}:8000");
-            let (wire_modes, reachable_from) = reach(at);
-            let stated = WorkerFacts {
+            let mut stated = WorkerFacts {
                 key: key.clone(),
                 engine: key,
                 incarnation: 1,
-                models: models(at),
+                models: vec![MODEL.to_owned()],
                 dp_size: 1,
-                wire_modes,
-                reachable_from,
+                wire_modes: WireModes::HTTP,
+                reachable_from: Reachability::Any,
                 ..WorkerFacts::default()
             };
+            state(at, &mut stated);
             let written = objects.upsert(&store, stated, Registrant::Control);
             written.expect("the store takes the write").id()
         };
@@ -4679,4 +4693,177 @@ async fn a_worker_beside_one_of_fewer_wires_says_no_veto() {
         assert_eq!(sent.target_index, 1);
         assert!(silent(&mut peer));
     }
+}
+
+/// The number a controller tells of a row whose runtime nobody reads,
+/// over gRPC and over HTTP.
+const TOLD: u32 = 16_777_218;
+const TOLD_OTHER: u32 = 16_777_217;
+
+/// A host of three rows and its list of them, for a request held to one
+/// runtime. `rows` states three numbers of each worker, zero for none: the
+/// one its controller told of the row, the runtime the row's registration
+/// stated, and the host's own number of the worker's runtime, which its
+/// list states.
+fn held_host(peer: &Peer, rows: [(u32, u32, u32); 3]) -> (Host, PublishedList) {
+    let host = Host::stating(preset("round_robin"), 3, peer, |at, facts| {
+        (facts.wire_number, facts.demand_facts.runtime) = (rows[at].0, rows[at].1);
+    });
+    let list = numbered(&host.workers, &rows.map(|(_, _, own)| own));
+    (host, list)
+}
+
+/// `workers` as a host lists them with its own number of each one's
+/// runtime, `own`.
+fn numbered(workers: &Arc<[Arc<dyn Worker>]>, own: &[u32]) -> PublishedList {
+    let mut own = own.iter();
+    PublishedList::with_facts(Arc::clone(workers), |_| {
+        let mut facts = FixedFacts::default();
+        facts.demands.runtime = *own.next().expect("a number a worker");
+        facts
+    })
+}
+
+/// A single request over `list` held to the runtime `held`, a number of
+/// its host's own.
+fn held_to(list: &PublishedList, held: u32) -> PlaceRequest<'_> {
+    PlaceRequest {
+        request_id: Some(ID),
+        demands: Demands {
+            runtime: held,
+            ..Demands::default()
+        },
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()))
+    }
+}
+
+/// The runtime a frame demands, zero where it demands none.
+fn demanded(sent: proto::DecideRequest) -> u32 {
+    sent.demands.map_or(0, |demands| demands.runtime)
+}
+
+/// A single request held to one runtime is asked by the number its
+/// controller reads the held workers' rows by: the number the controller
+/// told of a row whose registration stated no runtime, and the number the
+/// registration stated otherwise. The host's own number of a runtime
+/// crosses in no such frame. A request whose number no worker of the list
+/// states, and one over a list that states no facts, name nobody the
+/// request is held to: they are asked as stated.
+#[tokio::test(start_paused = true)]
+async fn a_held_request_is_asked_by_the_number_its_controller_reads_the_held_rows_by() {
+    let mut peer = Peer::speaking(9, 3);
+    peer.read_hello().await;
+    // Two workers of one wire and one of another, which the host numbers 5,
+    // 5 and 9. Its controller told a number of its own of each.
+    let rows = [(TOLD, 0, 5), (TOLD, 0, 5), (TOLD_OTHER, 0, 9)];
+    let (host, list) = held_host(&peer, rows);
+    // No frame here is answered, and an id whose answer is due is asked
+    // no second time: each ask states an id of its own.
+    let framed = |host: &Host, peer: &mut Peer, list: &PublishedList, held: u32, id| {
+        let request = PlaceRequest {
+            request_id: Some(id),
+            ..held_to(list, held)
+        };
+        demanded(host.frame(peer, &request))
+    };
+    assert_eq!(framed(&host, &mut peer, &list, 5, "a"), TOLD);
+    assert_eq!(framed(&host, &mut peer, &list, 9, "b"), TOLD_OTHER);
+    assert_eq!(framed(&host, &mut peer, &list, 4, "c"), 4);
+    let bare = PublishedList::new(Arc::clone(&host.workers));
+    assert_eq!(framed(&host, &mut peer, &bare, 5, "d"), 5);
+    assert_eq!(framed(&host, &mut peer, &list, 0, "e"), 0);
+
+    // A party that numbers both: each row's registration stated the number
+    // the host states of the worker, and the frame states that number.
+    let rows = [(TOLD, 7, 7), (TOLD, 7, 7), (TOLD_OTHER, 8, 8)];
+    let (host, list) = held_host(&peer, rows);
+    assert_eq!(framed(&host, &mut peer, &list, 7, "f"), 7);
+    // A registration's number that names the held workers alone is the
+    // frame's, whatever the host numbers them.
+    let rows = [(TOLD, 7, 5), (TOLD, 7, 5), (TOLD_OTHER, 8, 9)];
+    let (host, list) = held_host(&peer, rows);
+    assert_eq!(framed(&host, &mut peer, &list, 5, "g"), 7);
+}
+
+/// Nothing is asked for a request held to one runtime where its controller
+/// reads the held workers' rows by no one number that names them alone.
+/// There are four such cases: a held worker the holder keeps no row for; a
+/// held row that states no runtime and was told no number; two held rows
+/// read by two numbers; and a number a registration stated that a worker
+/// off the hold is read by too. No frame leaves, the call states no cause,
+/// and the host's own engine places the request on a held worker.
+#[tokio::test(start_paused = true)]
+async fn a_held_request_its_controller_reads_by_no_one_number_is_not_asked() {
+    let mut peer = Peer::speaking(2, 3);
+    peer.read_hello().await;
+    let cases = [
+        ("no number", [(0, 0, 5), (TOLD, 0, 5), (TOLD_OTHER, 0, 9)]),
+        (
+            "two numbers",
+            [(TOLD, 0, 5), (TOLD_OTHER, 0, 5), (TOLD, 0, 9)],
+        ),
+        (
+            "off the hold",
+            [(TOLD, 7, 5), (TOLD, 7, 5), (TOLD_OTHER, 7, 9)],
+        ),
+    ];
+    for (case, rows) in cases {
+        let (host, list) = held_host(&peer, rows);
+        let request = held_to(&list, 5);
+        let asked = host.ask(&request).await;
+        assert!(asked.unavailable().is_none(), "{case}: no cause");
+        assert!(poll(pin!(peer.requests.next())).is_pending(), "{case}");
+        let placement = asked.place(&request).expect("the host's own placement");
+        let held = host.workers[..2].iter();
+        let on_held = |worker: &Arc<dyn Worker>| Arc::ptr_eq(worker, &placement.worker);
+        assert!(held.clone().any(on_held), "{case}: on a held worker");
+        assert_eq!(placement.profile, "round_robin", "{case}");
+    }
+
+    // A held worker the holder keeps no row for: another writer's object.
+    let rows = [(TOLD, 0, 5), (TOLD, 0, 5), (TOLD_OTHER, 0, 9)];
+    let (host, _) = held_host(&peer, rows);
+    let stray = ready_worker("http://stray-0:8000", MODEL);
+    let with_stray: Arc<[Arc<dyn Worker>]> = host.workers.iter().cloned().chain([stray]).collect();
+    let list = numbered(&with_stray, &[5, 5, 9, 5]);
+    let request = held_to(&list, 5);
+    let asked = host.ask(&request).await;
+    assert!(asked.unavailable().is_none(), "no row: no cause");
+    assert!(poll(pin!(peer.requests.next())).is_pending(), "no row");
+    drop(asked);
+}
+
+/// A target of an answer to a request held to one runtime holds only on a
+/// worker the host states that runtime of: one off the hold is passed over
+/// for the next, and the dispatch names the target taken. An answer whose
+/// every target is off the hold is given up, and the host's own engine
+/// places the request on a held worker.
+#[tokio::test(start_paused = true)]
+async fn an_answers_target_off_the_requests_hold_is_passed_over() {
+    let mut peer = Peer::speaking(2, 3);
+    peer.read_hello().await;
+    let rows = [(TOLD_OTHER, 0, 9), (TOLD, 0, 5), (TOLD, 0, 5)];
+    let (host, list) = held_host(&peer, rows);
+    let request = held_to(&list, 5);
+    let told = pick_of(&[host.rows[0], host.rows[2]]);
+    let (_, asked) = host.asked(&mut peer, &request, told).await;
+    let mut placement = asked.place(&request).expect("a placement");
+    assert!(Arc::ptr_eq(&placement.worker, &host.workers[2]));
+    placement.sent(Side::Single);
+    let Frame::Dispatched(sent) = report(&mut peer).await else {
+        panic!("a dispatch");
+    };
+    assert_eq!((sent.lease_id, sent.target_index), (LEASE, 1));
+    placement.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    assert!(matches!(report(&mut peer).await, Frame::Completed(_)));
+
+    let told = pick_of(&[host.rows[0]]);
+    let (_, asked) = host.asked(&mut peer, &request, told).await;
+    let (placed, gave_up) = asked.place_saying(&request);
+    assert_eq!(gave_up, Some(GivenUp::NoTargetHeld));
+    let placement = placed.expect("the host's own placement");
+    let held = host.workers[1..].iter();
+    let on_held = |worker: &Arc<dyn Worker>| Arc::ptr_eq(worker, &placement.worker);
+    assert!(held.clone().any(on_held), "on a held worker");
+    assert_eq!(report(&mut peer).await, released(Reason::CommitFailed));
 }
