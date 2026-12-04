@@ -901,12 +901,11 @@ fn many_bindings_that_ask_are_held_to_the_rule_in_little_time() {
 /// What this build lacks beside a pair's plan in a document that matches
 /// by a fact of the request, refused by its path: a pair's side whose
 /// profile reads who holds a prompt. A pair's binding that lets a request
-/// name its profile is taken there. A host that finds a pair's binding by
-/// its model alone refuses the pair's plan itself, in the words it always
-/// did. A pair's binding matches by a tenant or a priority band as a
-/// binding of one profile does: taken under a host that states the fact,
-/// and refused by the field's own name under one that does not. The `epd`
-/// plan stands beside a pair's where the pair's does.
+/// name its profile is taken there. A pair's binding matches by a tenant
+/// or a priority band as a binding of one profile does: taken under a
+/// host that states the fact, and refused by the field's own name under
+/// one that does not. The `epd` plan stands beside a pair's, under every
+/// host.
 #[test]
 fn what_is_not_built_beside_a_pairs_plan_is_refused_by_its_path() {
     let lacks = |refused: SpecError| match refused {
@@ -923,19 +922,6 @@ fn what_is_not_built_beside_a_pairs_plan_is_refused_by_its_path() {
     );
     let beside = document(&format!("{sized},{epd}")).validate_in(&stock, &[]);
     assert!(beside.is_ok(), "{:?}", beside.err());
-
-    // A host that finds a pair's binding by its model alone.
-    let served = StageRegistry::builtin().without_pairs_by_request();
-    let plan = "a plan of several sides in a document that matches by a fact of the request";
-    for bindings in [sized.clone(), format!("{sized},{epd}")] {
-        assert_eq!(
-            lacks(refusal(&bindings, &served)),
-            ("bindings[0].plan".to_owned(), plan),
-            "{bindings}"
-        );
-    }
-    let plain = format!(r#"{{"match":{{"model":"m"}},{PAIR}}}"#);
-    assert!(document(&plain).validate_in(&served, &[]).is_ok());
 
     // A tenant and a band are the request's own on a pair's binding too,
     // under a host that states them, as on a binding of one profile. A
@@ -1067,14 +1053,10 @@ fn what_is_not_built_beside_a_pairs_plan_is_refused_by_its_path() {
 /// key: it refuses a rule one of them states alone, by its path, and
 /// takes the rule both state. A binding of one profile beside the pair
 /// states the rule under each host where it names another model, and a
-/// pair's binding states it under no match, as before. A host that keys
-/// by the binding and finds a pair's binding by its model alone, as a
-/// controller, refuses the pair's plan ahead of the rule.
+/// pair's binding states it under no match, as before.
 #[test]
 fn a_pairs_sessions_rule_beside_a_match_stands_under_a_host_that_keys_by_binding() {
     const ONE_KEY: &str = "a sessions key chosen by a fact of the request";
-    const THE_PLAN: &str =
-        "a plan of several sides in a document that matches by a fact of the request";
     const SESSIONS: &str = r#""sessions":{"sticky_header":"x-tier"}"#;
     let lacks = |refused: SpecError| match refused {
         SpecError::NotInBuild { path, what } => (path, what),
@@ -1115,18 +1097,6 @@ fn a_pairs_sessions_rule_beside_a_match_stands_under_a_host_that_keys_by_binding
             assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
         }
     }
-    // A host that keys by the binding and finds a pair's binding by its
-    // model alone, as a controller: the pair's plan is refused ahead of the
-    // rule.
-    let by_model = StageRegistry::builtin()
-        .keying_by_binding()
-        .without_pairs_by_request();
-    let bindings = format!("{{{SIZED},{PAIR},{SESSIONS}}},{rest}");
-    assert_eq!(
-        lacks(refusal(&bindings, &by_model)),
-        ("bindings[0].plan".to_owned(), THE_PLAN),
-        "{bindings}"
-    );
     // Where both of the model's pair bindings state the rule they name one
     // key, and the stock catalog takes the document too.
     let both =

@@ -98,7 +98,7 @@ Two places for the class were weighed:
 
 | Place | What it needs | Verdict |
 |---|---|---|
-| (a) The match: a binding of its own for the class, by `match.priority`. | A pair's match takes a band in a host's own process alone. A binding that names an admission would hold every request it takes. | Not the class's place. |
+| (a) The match: a binding of its own for the class, by `match.priority`. | A pair's match takes a band in a host's own process and through the standalone service. A binding that names an admission would hold every request it takes. | Not the class's place. |
 | (b) The admission names its bands. | Nothing new in the match. The default holds no unmarked request, and the range is written once. | Recommended. |
 
 **What `match.priority` is for beside them.**

@@ -25,35 +25,24 @@ fn rest(profiles: &str, more: &str) -> String {
     format!(r#"{{"match":{{"model":"m"}},"plan":"epd","profiles":{profiles}{more}}}"#)
 }
 
-/// The `epd` plan stands beside a match on a fact of the request under a
-/// host that finds a pair's binding by the request it decides: on the
-/// binding that asks, on one behind it, and on one of another model. A host
-/// that finds a pair's binding by its model alone refuses the plan by its
-/// path, in the words it refuses a pair's.
+/// The `epd` plan stands beside a match on a fact of the request, as a
+/// pair's does: on the binding that asks, on one behind it, and on one of
+/// another model. Every host finds an encode request's binding by the
+/// request it decides, so no catalog says a word for it.
 #[test]
-fn the_epd_plan_stands_beside_a_match_where_a_pair_is_found_by_its_request() {
+fn the_epd_plan_stands_beside_a_match_on_the_request() {
     let stock = StageRegistry::builtin();
-    let served = StageRegistry::builtin().without_pairs_by_request();
-    let plan = "a plan of several sides in a document that matches by a fact of the request";
     let behind = rest(
         r#"{"encode":"first","prefill":"third","decode":"third"}"#,
         "",
     );
     let other = format!(r#"{{"match":{{"model":"other"}},{EPD}}}"#);
-    for (bindings, at) in [
-        (format!("{{{SIZED},{EPD}}},{behind}"), "bindings[0].plan"),
-        (
-            format!(r#"{{{SIZED},"profile":"first"}},{other}"#),
-            "bindings[1].plan",
-        ),
+    for bindings in [
+        format!("{{{SIZED},{EPD}}},{behind}"),
+        format!(r#"{{{SIZED},"profile":"first"}},{other}"#),
     ] {
         let validated = document(&bindings).validate_in(&stock, &[]);
         assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
-        assert_eq!(
-            lacks(refusal(&bindings, &served)),
-            (at.to_owned(), plan),
-            "{bindings}"
-        );
     }
     // A header is the request's own on an `epd` binding too.
     let tiered = format!(

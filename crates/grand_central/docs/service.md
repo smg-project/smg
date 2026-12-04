@@ -539,13 +539,13 @@ The `client` feature turns on `follower` and `controller` together.
   So a spec that reads `rid: true` keys a pair as it keys a single request.
 
 - A pair's ask states the caller as a single request's does, in the same two fields.
-  The service takes no pair plan in a spec that matches on the request, so no binding there reads them for a pair.
+  Under a spec that matches on the request the service finds a pair's binding by them, as it finds a single request's.
 
 - Its gRPC encode stage asks the service for an encode request that carries an item: its pair and each item's encoder in one ask, with the same wait.
   It asks ahead of the stage's prefill admission, as the pair router does.
 
 - An encode request's ask states the caller as a pair's does, by the same call.
-  The service takes no `epd` plan in a spec that matches on the request either, so no binding there reads it.
+  Under a spec that matches on the request the service finds an encode request's binding by it, as it finds a pair's.
 
 - A shed or a queue of the service is that request's answer.
   Where the gateway's own engine decides the request and places nobody, the stage may ask that engine once more.

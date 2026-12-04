@@ -244,7 +244,9 @@ It still calls the policy spec "the policy document".
 
 - Such a match beside a shadow profile with `prefix-affinity` or `warmup-slice`.
 
-- A pair plan beside such a match in the standalone service, and `override: allowed` on such an `epd` binding or beside a pair's canary.
+- `override: allowed` on an `epd` binding beside such a match, or on a `pd-pair` binding there beside a pair's canary.
+
+- A pair plan beside such a match on the road of an SMG gateway under a standalone service: no case checks that road yet.
 
 - An encode profile, an `overload` block or labels chosen by the request, and a decode profile chosen by it under `epd` or beside a canary.
 

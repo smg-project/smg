@@ -9936,14 +9936,20 @@ impl Engine {
             .map_or(0, |by| by.cap)
     }
 
-    /// The position of the binding a decode decided after its prefill
-    /// runs under ([`Self::decide_decode`]): the pair binding its model's
-    /// prefill lookup resolves to ([`Self::pair_binding`]), whatever
-    /// phase the call states. A binding of the decode phase listed ahead
-    /// of the pair's decides a decode asked alone, and no pair's. A host
-    /// reads that call's shadow word ([`Self::shadow_at`]) and names its
-    /// sampled record by this position. `None` where the prefill lookup
-    /// finds no pair.
+    /// The position of the pair binding a decode decided after its prefill
+    /// is kept under ([`Self::decide_decode`]): the binding the call's
+    /// request resolves to at the prefill phase by its own facts
+    /// ([`Self::binding_position_of`]), whatever phase the call states. The
+    /// call runs under that binding too ([`Self::decode_again`]). It is the
+    /// binding the pair's first decision ran under where the call states
+    /// again what that request stated to a binding's match, and a pair's
+    /// two records then name one binding. A binding of the decode phase
+    /// listed ahead of the pair's decides a decode asked alone, and no
+    /// pair's. A host names that call's sampled record by this position.
+    /// `None` where the prefill lookup finds no pair: the call then runs
+    /// under the first binding its model's requests can take, where that
+    /// one pairs ([`Self::pair_first_taker`]), and its record names no
+    /// binding.
     #[cfg_attr(
         not(feature = "controller"),
         expect(
@@ -9951,8 +9957,8 @@ impl Engine {
             reason = "the served controller names a decode call's sampled record by it"
         )
     )]
-    pub(crate) fn pair_position(&self, model: &str) -> Option<u32> {
-        let at = self.binding_position(model, Phase::Prefill)?;
+    pub(crate) fn pair_position_of(&self, facts: &RequestFacts<'_>) -> Option<u32> {
+        let at = self.binding_position_of(facts, Phase::Prefill)?;
         let pairs = matches!(self.binding_at(at)?.plan, Plan::PdPair | Plan::Epd { .. });
         pairs.then_some(at)
     }

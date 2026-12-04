@@ -581,9 +581,6 @@ struct BindingContext<'a> {
     /// Whether the host holds a labelled binding's requests to the workers
     /// that carry its labels (`StageRegistry::holding_labels`).
     holds_labels: bool,
-    /// Whether the host finds a pair's binding by the request it decides
-    /// ([`StageRegistry::finds_pairs_by_request`]).
-    pairs_by_request: bool,
     /// What a host names the rows of each profile that reads who holds a
     /// prompt by, by the profile's place, in a document a binding of which
     /// matches by a fact of the request. No word in every other document.
@@ -782,8 +779,6 @@ fn matches_requests(bindings: &[BindingSpec], stated: Stated) -> bool {
 /// request, as a refusal prints it behind the path of what the document
 /// states: [`note_beside_request_match`] for a binding, and the profiles'
 /// walk for a profile.
-const PLAN_BESIDE_A_REQUEST_MATCH: &str =
-    "a plan of several sides in a document that matches by a fact of the request";
 const ROUTING_KEY_BESIDE_A_REQUEST_MATCH: &str =
     "a routing key in a document that matches by a fact of the request";
 const TARGET_BESIDE_A_REQUEST_MATCH: &str =
@@ -864,27 +859,12 @@ const CANARY_DECODE_PROFILE_BY_REQUEST: &str =
 /// it behind the rule's path.
 const SESSIONS_KEY_BY_REQUEST: &str = "a sessions key chosen by a fact of the request";
 
-/// What this build lacks for the plan `plan` of a binding in a document
-/// that matches by a fact of the request, as the refusal prints it. `None`
-/// where the build decides the plan there: the plan of one profile, and a
-/// plan of several sides under a host that finds a pair's binding by the
-/// request it decides (`by_request`). The engine's own pass finds an
-/// encode request's binding as it finds its pair's, so the `epd` plan
-/// stands where the `pd-pair` plan does. A host that finds a pair's
-/// binding by the model alone refuses every plan of several sides, in the
-/// words it always did.
-fn plan_lacks_beside_request_match(plan: PlanName, by_request: bool) -> Option<&'static str> {
-    match plan {
-        PlanName::Single => None,
-        PlanName::PdPair | PlanName::Epd => (!by_request).then_some(PLAN_BESIDE_A_REQUEST_MATCH),
-    }
-}
-
 /// Notes what this build lacks in the binding `b` of a document one of
 /// whose bindings matches by a fact of the request. Such a document's
-/// engine finds a request's binding by the request where it decides. A
-/// plan of several sides this build does not decide there is refused by
-/// its path ([`plan_lacks_beside_request_match`]). A canary is taken: the
+/// engine finds a request's binding by the request where it decides, under
+/// every plan: a pair's first decision and an encode request's pass find
+/// it as a single request's decision does, in every host. No plan is
+/// refused there. A canary is taken: the
 /// engine asks it of a request where the decision finds the request's
 /// binding. The binding a named profile stands in is found by the request
 /// too, where a call that takes a name places it
@@ -978,9 +958,6 @@ fn note_beside_request_match(
     deferred: &mut Deferred,
 ) {
     let plan = b.plan.unwrap_or_default();
-    if let Some(lacks) = plan_lacks_beside_request_match(plan, cx.pairs_by_request) {
-        deferred.note(at.field("plan"), lacks);
-    }
     // The words of a plan of several sides: none for a binding of one
     // profile.
     let under = UnderAPlan::of(plan);
@@ -2331,7 +2308,6 @@ impl PolicySpec {
                 pair_canary,
                 issues_session_ids: catalog.issues_session_ids(),
                 holds_labels: catalog.holds_labels(),
-                pairs_by_request: catalog.finds_pairs_by_request(),
                 holders: &holders,
                 ring,
                 follows_first_decisions: catalog.follows_first_decisions(),
