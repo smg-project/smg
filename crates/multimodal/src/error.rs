@@ -167,8 +167,9 @@ pub enum MediaConnectorError {
     #[error("media decode task failed: {0}")]
     Blocking(#[from] tokio::task::JoinError),
     /// This process's own I/O after the bytes arrived: the scratch file a
-    /// decoder reads from, the pipe of the decoder process it runs (see
-    /// [`MediaFault::Internal`]); never the request's or the media host's.
+    /// decoder reads from, the pipe of the decoder process it runs, the
+    /// storage of its decoded samples (see [`MediaFault::Internal`]); never
+    /// the request's or the media host's.
     #[error("I/O error while decoding media: {0}")]
     DecodeIo(#[source] std::io::Error),
     /// A decoder this process cannot run: not installed, not executable, or

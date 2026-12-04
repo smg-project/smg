@@ -106,7 +106,8 @@ async fn decode_audio_with_symphonia_blocking(
 }
 
 /// What a decoder said about the clip: the media's fault; a clip over the decoded-size cap is the
-/// size refusal, told apart from a decode failure by its code.
+/// size refusal, told apart from a decode failure by its code. Storage the allocator refuses to
+/// the decoded samples is this process's own, as its scratch file is.
 fn audio_decode(error: TransformError) -> MediaConnectorError {
     match error {
         TransformError::DecodedTooLarge {
@@ -117,6 +118,9 @@ fn audio_decode(error: TransformError) -> MediaConnectorError {
             limit,
             knob,
         },
+        TransformError::ReserveRefused(message) => MediaConnectorError::DecodeIo(
+            std::io::Error::new(std::io::ErrorKind::OutOfMemory, message),
+        ),
         other => MediaConnectorError::AudioDecode(other.to_string()),
     }
 }
@@ -687,6 +691,26 @@ mod tests {
         assert_eq!(
             refused.to_string(),
             "decoded audio payload would be 12 bytes, exceeding SMG_AUDIO_MAX_DECODED_BYTES=8"
+        );
+    }
+
+    /// Storage the allocator refuses to the decoded samples is no fault of
+    /// the clip: the decoder's mapping keeps it this process's own.
+    #[test]
+    fn a_refused_sample_reservation_is_no_fault_of_the_clip() {
+        // A capacity past isize::MAX bytes is refused before the allocator is
+        // asked.
+        let error = Vec::<f32>::new().try_reserve_exact(usize::MAX).unwrap_err();
+        let refused = audio_decode(reserve_refused(
+            "failed to reserve 1 decoded audio samples",
+            error,
+        ));
+
+        assert_eq!(refused.fault(), MediaFault::Internal, "{refused}");
+        assert!(
+            matches!(&refused, MediaConnectorError::DecodeIo(io)
+                if io.kind() == std::io::ErrorKind::OutOfMemory),
+            "{refused}"
         );
     }
 
