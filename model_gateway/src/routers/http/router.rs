@@ -15,7 +15,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::{
     future::{BoxFuture, Either},
     stream, Stream, StreamExt,
@@ -2681,6 +2681,11 @@ pub(super) enum BodyReadError {
     Transport(reqwest::Error),
 }
 
+/// The most chunks of a worker body a capped read holds as they came. Each
+/// costs a handle beside its payload and holds the transport buffer it was
+/// read into, so past this count the body is joined as each chunk comes.
+const HELD_CHUNKS_MAX: usize = 16;
+
 /// Buffer a worker response body, capped at `limit` bytes: the body, or why
 /// the read ended. Each caller answers the two ends in its own words.
 pub(super) async fn read_body_capped<S>(mut stream: S, limit: usize) -> Result<Bytes, BodyReadError>
@@ -2705,18 +2710,48 @@ where
     };
     // From the second chunk on, the chunks are held as they came and copied
     // once, at the end, into one buffer of the body's length: no buffer grows
-    // on the way, and none ends with room left over.
+    // on the way, and none ends with room left over. Past `HELD_CHUNKS_MAX`
+    // chunks the body is joined as each chunk comes instead.
     let mut len = first.len() + second.len();
     let mut chunks = vec![first, second];
+    let mut joined: Option<BytesMut> = None;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(BodyReadError::Transport)?;
         len = len.saturating_add(chunk.len());
         if len > limit {
             return Err(BodyReadError::TooLarge);
         }
-        if !chunk.is_empty() {
-            chunks.push(chunk);
+        if chunk.is_empty() {
+            continue;
         }
+        if let Some(joined) = joined.as_mut() {
+            joined.extend_from_slice(&chunk);
+        } else if chunks.len() < HELD_CHUNKS_MAX {
+            chunks.push(chunk);
+        } else {
+            // The buffer a join from the first chunk on holds by now, made
+            // at once: the length of the first two (at least 8 bytes),
+            // doubled at each later chunk that did not fit, so the held
+            // chunks are copied once and each later chunk grows it as it
+            // would have grown.
+            let mut room = (chunks[0].len() + chunks[1].len()).max(8);
+            let mut filled = 0;
+            for piece in chunks.iter().chain([&chunk]) {
+                filled += piece.len();
+                if filled > room {
+                    room = filled.max(room.saturating_mul(2));
+                }
+            }
+            let mut buf = BytesMut::with_capacity(room);
+            for held in std::mem::take(&mut chunks) {
+                buf.extend_from_slice(&held);
+            }
+            buf.extend_from_slice(&chunk);
+            joined = Some(buf);
+        }
+    }
+    if let Some(joined) = joined {
+        return Ok(joined.freeze());
     }
     let mut body = Vec::with_capacity(len);
     for chunk in &chunks {
@@ -6190,6 +6225,50 @@ mod tests {
             panic!("the body has one owner");
         };
         assert_eq!(held.capacity(), (32 << 10) + 1);
+    }
+
+    /// A body of many small chunks holds a bounded count of them however many
+    /// come: each chunk below counts itself while it lives, and the most that
+    /// live at once is the bound of held chunks and the chunk in hand. Past
+    /// the bound the body ends in the buffer a join of each chunk as it comes
+    /// builds.
+    #[tokio::test]
+    async fn a_body_of_many_small_chunks_holds_a_bounded_count_of_them() {
+        struct Counted(Arc<AtomicUsize>);
+        impl AsRef<[u8]> for Counted {
+            fn as_ref(&self) -> &[u8] {
+                b"c"
+            }
+        }
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, AtomicOrdering::Relaxed);
+            }
+        }
+        let alive = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let chunks = stream::iter(0..100_000).map({
+            let (alive, most) = (Arc::clone(&alive), Arc::clone(&most));
+            move |_| {
+                let now = alive.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+                most.fetch_max(now, AtomicOrdering::Relaxed);
+                Ok(Bytes::from_owner(Counted(Arc::clone(&alive))))
+            }
+        });
+        let Ok(body) = read_body_capped(chunks, usize::MAX).await else {
+            panic!("a body under the limit is read whole");
+        };
+        assert_eq!(body.len(), 100_000);
+        assert!(body.iter().all(|&byte| byte == b'c'));
+        assert!(most.load(AtomicOrdering::Relaxed) <= HELD_CHUNKS_MAX + 1);
+        let mut grown = BytesMut::with_capacity(2);
+        for _ in 0..100_000 {
+            grown.extend_from_slice(b"c");
+        }
+        let Ok(held) = body.try_into_mut() else {
+            panic!("the body has one owner");
+        };
+        assert_eq!(held.capacity(), grown.capacity());
     }
 
     fn least_load_policy() -> PolicyConfig {
