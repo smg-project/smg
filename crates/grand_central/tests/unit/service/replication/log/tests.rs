@@ -1247,6 +1247,55 @@ fn a_log_restarted_at_a_snapshots_place_has_no_first_place() {
     assert_eq!(log.first(), None);
 }
 
+/// A log says which places its own line passed and its ring let go: a
+/// place under a term, numbered from where the line started up to the
+/// floor. It says so of no place it cannot tell: one before the line's
+/// start, one the ring still has, one past the head, one under no term.
+/// A restart starts the line at its place, and no number the log held
+/// before it is part of the line.
+#[cfg(feature = "controller")]
+#[test]
+fn a_log_says_which_places_its_line_passed_and_none_that_it_cannot_tell() {
+    let log = Log::new(4).starting_after(1_000);
+    log.term_rose(3);
+    for mark in 0..3 {
+        status(&log, mark);
+    }
+    assert!(!log.passed(at(1_000, 3)), "every write retained");
+    for mark in 3..6 {
+        status(&log, mark);
+    }
+    assert_eq!((log.floor(), log.head()), (at(1_003, 3), at(1_007, 3)));
+    for seq in 1_000..1_003 {
+        assert!(log.passed(at(seq, 3)), "{seq}");
+    }
+    assert!(log.passed(at(1_001, 9)), "whatever term names it");
+    let untold = [
+        at(999, 3),
+        at(1_003, 3),
+        at(1_005, 3),
+        at(1_008, 3),
+        at(1_001, 0),
+    ];
+    for place in untold {
+        assert!(!log.passed(place), "{place:?}");
+    }
+
+    // The log restarts at a snapshot's place past all of that: no
+    // number under it is one this line passed.
+    log.restart(at(5_000, 4)).expect("a place the log takes");
+    assert!(!log.passed(at(1_001, 3)) && !log.passed(at(3_000, 4)));
+    log.term_rose(5);
+    for mark in 0..5 {
+        status(&log, mark);
+    }
+    assert_eq!(log.floor(), at(5_002, 5));
+    assert!(log.passed(at(5_000, 4)) && log.passed(at(5_001, 5)));
+    for place in [at(4_999, 4), at(3_000, 4), at(1_001, 3)] {
+        assert!(!log.passed(place), "{place:?}");
+    }
+}
+
 #[test]
 fn a_log_that_holds_nothing_joins_its_leaders_history_at_the_first_position() {
     // The leader's run drew below this run's number, above it, and the

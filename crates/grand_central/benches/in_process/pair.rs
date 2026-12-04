@@ -11,7 +11,7 @@
 //! three sides, whose encode side places nothing of a pair. A cell named
 //! `pair_..._by_size` places its pair behind a binding that asks a prompt's
 //! size, which no turn meets: each pair's binding is found by its request,
-//! and a decode decided again by the first binding of the pair's model.
+//! at its first decision and at a decode decided again.
 //! The cell `pair_round_robin_past_least_load` gives that binding a prefill
 //! profile that reads each worker's load: the two bindings differ in
 //! whether their rows stand, and each pair rests by its own binding's word.
@@ -47,7 +47,8 @@
 //! takes every `--refused`. Under `limit` each request is answered the
 //! wait for a prefill's room, and a turn counts that wait: where the run
 //! states a rule, the rule is asked of both lists before the call waits,
-//! and one decision more says the wait. `--entry place_ruled` and
+//! and one decision more says the wait under pickers that keep no order.
+//! `--entry place_ruled` and
 //! `--entry place_held` state a route's rule with it (the bench's `ruled`
 //! file). `--entry place_named` asks the one call with a pair that names
 //! its worker ([`NAMED`]). `--entry place_handed` asks it as a host that
@@ -119,8 +120,8 @@ use smg_worker::{
 use tokio::runtime::Builder;
 
 use super::{
-    conversations, encode, handed, measure, mix, place, plain, preset, published, reports, ruled,
-    signals, stretch, Cell, Host, Run, Shadowed, Stated, CALLER_WARM, MODEL,
+    conversations, encode, handed, labelled, measure, mix, place, plain, preset, published,
+    reports, ruled, signals, stretch, Cell, Host, Run, Shadowed, Stated, CALLER_WARM, MODEL,
 };
 
 /// The word of `--entry` that asks the one call with a pair's request
@@ -425,6 +426,9 @@ struct Decodes {
     /// Whether the run's rule takes the prefills behind the first alone
     /// ([`ruled::ALONE`]): each request is then shed behind the rule.
     alone: bool,
+    /// The cell a request by the one call lends beside its rule, where
+    /// the run's entry lends one ([`ruled::kept`]).
+    kept: ruled::Kept,
 }
 
 /// One turn's pair request as its host states it: the request of
@@ -500,6 +504,7 @@ impl Decodes {
         request.prompt.tokens = Some(&place::PROMPT);
         request.prompt.entry = Some(&place::Whole);
         request.admits = ruled::admits(rule);
+        request.admits_kept = self.kept;
         request.demands = self.demands;
         if named {
             request.headers = &NUMBER;
@@ -772,6 +777,21 @@ pub(super) fn returned() -> String {
     format!(" turns={carried} prefill_return_rate={prefill:.4} decode_return_rate={decode:.4}")
 }
 
+/// Names a copy of each side's profile of `document`'s one binding as that
+/// side's shadow: a pair's cell's, and an encode request's, whose pair is
+/// shadowed so at its first decision. The encode side takes none.
+pub(super) fn shadow_each_side(document: &mut PolicySpec) {
+    let sides = document.bindings[0].profiles.clone();
+    let mut shadows = BTreeMap::new();
+    for (side, live) in sides.into_iter().filter(|(side, _)| side != "encode") {
+        let twin = format!("{side}-twin");
+        let profile = document.profiles[&live].clone();
+        document.profiles.insert(twin.clone(), profile);
+        shadows.insert(side, twin);
+    }
+    document.bindings[0].shadow = Some(ShadowSpec::Sides(shadows));
+}
+
 /// Runs the cell of `run` where it is a pair's, one named `pair_...`, and
 /// says whether it did. The cell's request reads nothing the cell makes
 /// behind its engine, and none is made ahead of that.
@@ -790,12 +810,19 @@ pub(super) fn runs(run: &Run) -> bool {
     let other = run.shadow == Shadowed::Other;
     assert!(!other, "a pair's cell names no shadow at another model");
     assert!(run.other_models == 0, "a pair's cell states no other model");
-    assert!(run.labels == 0, "a pair's cell lists no label");
+    let elsewhere = run.labels_at.is_some();
+    assert!(!elsewhere, "a pair's cell lists a label at its own binding");
+    // Under `--labels N` the first worker of each `N` of a side carries
+    // the label the pair's binding lists.
     let side = |side: &str, worker_type| -> Arc<[Arc<dyn Worker>]> {
         let url = |at: usize| format!("http://{side}-{at:04}:8000");
-        (0..run.workers)
-            .map(|at| typed(url(at), worker_type))
-            .collect()
+        let made = |at: usize| match run.labels {
+            every if every != 0 && at.is_multiple_of(every) => {
+                labelled::typed(url(at), worker_type)
+            }
+            _ => typed(url(at), worker_type),
+        };
+        (0..run.workers).map(made).collect()
     };
     let prefills = side("prefill", WorkerType::Prefill);
     let decodes = side("decode", WorkerType::Decode);
@@ -828,18 +855,25 @@ pub(super) fn runs(run: &Run) -> bool {
         }
     }
     let mut document = document();
+    if run.labels != 0 {
+        labelled::held(&mut document, 0);
+    }
     if run.shadow == Shadowed::Twin {
-        // A copy of each side's profile shadows that side. The encode side
-        // takes none.
-        let sides = document.bindings[0].profiles.clone();
-        let mut shadows = BTreeMap::new();
-        for (side, live) in sides.into_iter().filter(|(side, _)| side != "encode") {
-            let twin = format!("{side}-twin");
+        shadow_each_side(&mut document);
+    }
+    if run.canary != 0 {
+        // A copy of each side's profile, as the binding's canary by side,
+        // for `--canary N` in a hundred of the cell's pairs.
+        let mut twins = Vec::new();
+        for (side, live) in document.bindings[0].profiles.clone() {
+            let twin = format!("twin-{side}");
             let profile = document.profiles[&live].clone();
             document.profiles.insert(twin.clone(), profile);
-            shadows.insert(side, twin);
+            twins.push(format!(r#""{side}":"{twin}""#));
         }
-        document.bindings[0].shadow = Some(ShadowSpec::Sides(shadows));
+        let (sides, percent) = (twins.join(","), run.canary);
+        let canary = format!(r#"{{"profiles":{{{sides}}},"percent":{percent}}}"#);
+        document.bindings[0].canary = serde_json::from_str(&canary).expect("a canary");
     }
     if run.refused == Refused::Overload {
         for worker in decodes.iter() {
@@ -854,7 +888,8 @@ pub(super) fn runs(run: &Run) -> bool {
             binding.overload = Some(overload);
         }
     }
-    let spec = validated(&document);
+    super::admitted::named(run, &mut document);
+    let spec = super::admitted::applied(run, validated, &document);
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
     behind(engine);
     // Every prefill pairs with every decode: one partner class a side.
@@ -903,6 +938,7 @@ pub(super) fn runs(run: &Run) -> bool {
             Duration::from_secs(ends + 1)
         }),
         alone,
+        kept: ruled::kept(run),
     };
     let mut receiver = None;
     let feed = TestFeed::attached_to(|loads| receiver = loads);

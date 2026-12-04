@@ -16,7 +16,10 @@ use tokio::sync::broadcast::Receiver;
 #[cfg(feature = "controller")]
 pub(crate) use super::write::tests::{on_let_go, Replica as JournaledReplica};
 use super::*;
-pub(crate) use super::{status::tests::stand, write::tests::lay_standing};
+pub(crate) use super::{
+    status::tests::stand,
+    write::tests::{keep_rows, lay_standing},
+};
 use crate::{
     store::{
         GatewayId, MembershipChange, MemoryStore, Overload, Registrant, WorkerFacts, WorkerPatch,
@@ -113,6 +116,12 @@ impl Replica {
         lay_standing(&self.objects, &self.store);
     }
 
+    /// Have the store keep the rows its holder wrote: a case's writes
+    /// around the holder are decided over them from here.
+    fn keep_rows(&self) {
+        keep_rows(&self.objects, &self.store);
+    }
+
     /// What the registry told since the last call, in its order.
     fn told(&mut self) -> Vec<(&'static str, ObjectId)> {
         told(&mut self.events)
@@ -134,8 +143,12 @@ impl Replica {
         self.objects.registry().get_id_by_url(url).expect("an id")
     }
 
+    /// The row under `url`: the one the store kept, where a writer
+    /// around the holder laid it, and else the one the holder states.
     fn row(&self, url: &str) -> WorkerRow {
-        self.store.by_key(url).expect("a row")
+        let kept = self.store.by_key(url);
+        let row = kept.or_else(|| self.objects.told_row_under(&self.store, url));
+        row.expect("a row")
     }
 
     /// A patch through the holder.
@@ -152,18 +165,30 @@ impl Replica {
         assert!(removed.is_some());
     }
 
-    /// Another writer's patch: the store's own entry, around the holder.
+    /// Another writer's patch, around the holder: the store's own entry
+    /// over a row the store kept, and over a member the holder wrote the
+    /// entry that is handed the row the holder states.
     fn patch_around(&self, url: &str, patch: WorkerPatch) {
-        let row = self.row(url);
-        let change = self.store.patch(row.id, patch, row.revision);
-        assert_eq!(change, Some(MembershipChange::Relabelled { id: row.id }));
+        let (row, kept) = (self.row(url), self.store.by_key(url).is_some());
+        let id = row.id;
+        let change = if kept {
+            self.store.patch(id, patch, row.revision)
+        } else {
+            self.store.patch_handed(row, patch)
+        };
+        assert_eq!(change, Some(MembershipChange::Relabelled { id }));
     }
 
-    /// Another writer's removal: the store's own entry, around the
-    /// holder.
+    /// Another writer's removal, around the holder, as
+    /// [`Self::patch_around`] writes a patch.
     fn remove_around(&self, url: &str) {
-        let row = self.row(url);
-        assert!(self.store.remove(row.id, row.revision).is_some());
+        let (row, kept) = (self.row(url), self.store.by_key(url).is_some());
+        let removed = if kept {
+            self.store.remove(row.id, row.revision)
+        } else {
+            self.store.remove_handed(row)
+        };
+        assert!(removed.is_some());
     }
 
     fn tier(&self, url: &str) -> Option<String> {
@@ -257,7 +282,7 @@ fn a_stored_workers_demand_facts_are_lent_and_hold_a_retry_to_its_runtime() {
             ..facts(key, 1)
         };
         let id = replica.write(stated);
-        let row = replica.store.row(id).expect("the registered row");
+        let row = replica.objects.read_row(id).expect("the registered row");
         replica
             .objects
             .connect_row(&replica.store, id, row.revision);
@@ -313,11 +338,12 @@ fn a_stored_workers_demand_facts_are_lent_and_hold_a_retry_to_its_runtime() {
 }
 
 /// A registration that changes the runtime a stored worker states is
-/// read by the decisions behind it. The door starts another life for
-/// the worker, and the holder lends the new life's
-/// statement under its id: a retry that demands the new runtime lands
-/// on the new life, and one that demands the old runtime is shed under
-/// the stage `wires`, as no worker states it any more.
+/// read by the decisions behind it. The door writes the row in place,
+/// and the holder lends the new statement under the worker's id, in the
+/// registry's next generation and with no publication by the store. A retry
+/// that demands the new runtime lands on the worker, and one that demands
+/// the old runtime is shed under the stage `wires`, as no worker states
+/// it any more. A list cut ahead of the write keeps the old statement.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_registration_that_changes_a_runtime_moves_the_retries_that_demand_it() {
@@ -380,25 +406,33 @@ fn a_registration_that_changes_a_runtime_moves_the_retries_that_demand_it() {
     let Ok(MembershipWriteOutcome::Registered(first)) = wrote else {
         panic!("the first registration is a join: {wrote:?}");
     };
-    // Its checks are on: its connect signal makes the first life ready.
-    let row = replica.store.row(first).expect("the registered row");
+    // Its checks are on: its connect signal makes the row ready.
+    let row = replica.objects.read_row(first).expect("the registered row");
     replica
         .objects
         .connect_row(&replica.store, first, row.revision);
-    assert_eq!(lends(&replica).1, [(Some(first), 7)]);
+    let (ahead, stated) = lends(&replica);
+    assert_eq!(stated, [(Some(first), 7)]);
     assert_eq!(retry(&replica, 7), Ok(Some(first)));
     assert_eq!(retry(&replica, 9), unstated);
 
     // The same worker registers again and states another runtime: the
-    // rule hands the first life's status on to the next.
+    // row is written in place, under the worker's id.
+    let world = replica.store.snapshot();
     let wrote = registers(9);
-    let Ok(MembershipWriteOutcome::Another { old, new }) = wrote else {
-        panic!("a changed runtime is another life: {wrote:?}");
-    };
-    assert_eq!(old, first);
-    assert_eq!(lends(&replica).1, [(Some(new), 9)], "under the new id");
-    assert_eq!(retry(&replica, 9), Ok(Some(new)));
+    assert_eq!(wrote, Ok(MembershipWriteOutcome::InPlace(first)));
+    assert_eq!(lends(&replica).1, [(Some(first), 9)], "under the same id");
+    assert_eq!(retry(&replica, 9), Ok(Some(first)));
     assert_eq!(retry(&replica, 7), unstated);
+    // No publication of the store carried the statement to those
+    // decisions.
+    assert!(Arc::ptr_eq(&replica.store.snapshot(), &world));
+    // A list cut ahead of the write keeps what its generation read: a
+    // decision that took it there decides over the old statement.
+    let kept = replica.objects.lent(&ahead, Role::Single);
+    let kept = kept.facts.expect("the holder lends facts");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].demands.runtime, 7);
 }
 
 /// One side alone is no pair: the holder makes no member and does not run

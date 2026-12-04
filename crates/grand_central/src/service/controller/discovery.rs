@@ -33,7 +33,7 @@ use tracing::error;
 pub(super) use self::flags::DiscoveryFlags;
 use self::{
     event_signal::EventSignals,
-    flags::{refuse, refuse_settings, ClientTls, Credential},
+    flags::{refuse, refuse_settings, ClientTls, Credential, StartTiming},
     host::Host,
     jobs::Jobs,
 };
@@ -46,8 +46,9 @@ use crate::{
     worker_host::{Members, MembershipWriter, Objects},
 };
 
-/// The selected worker discovery provider, the credential it stamps and the
-/// client identity its workers are dialed with.
+/// The selected worker discovery provider, the credential it stamps, the
+/// client identity its workers are dialed with and how long a worker that
+/// is still starting is waited for.
 #[derive(Clone)]
 pub struct DiscoverySettings(Box<Settings>);
 
@@ -58,6 +59,7 @@ struct Settings {
     runtime: RuntimeDiscoveryConfig,
     credential: Option<Credential>,
     dial: ClientTls,
+    timing: StartTiming,
 }
 
 impl DiscoverySettings {
@@ -76,6 +78,7 @@ impl DiscoverySettings {
             runtime,
             credential,
             dial: ClientTls::default(),
+            timing: StartTiming::default(),
         })))
     }
 
@@ -84,6 +87,18 @@ impl DiscoverySettings {
     pub(super) fn dialing_with(mut self, dial: ClientTls) -> Self {
         self.0.dial = dial;
         self
+    }
+
+    /// The settings with `timing`: how long the replica waits for a found
+    /// worker that is still starting. Settings that state none wait as a
+    /// gateway that states none does.
+    pub(super) fn starting_by(mut self, timing: StartTiming) -> Self {
+        self.0.timing = timing;
+        self
+    }
+
+    pub(super) fn timing(&self) -> StartTiming {
+        self.0.timing
     }
 
     pub(super) fn runtime(&self) -> &RuntimeDiscoveryConfig {
@@ -114,6 +129,7 @@ impl fmt::Debug for DiscoverySettings {
             .field("roles", &self.0.roles)
             .field("credential", &self.credential())
             .field("dial", &self.0.dial)
+            .field("timing", &self.0.timing)
             .finish()
     }
 }
@@ -126,6 +142,7 @@ impl PartialEq for DiscoverySettings {
             && self.0.roles == other.0.roles
             && self.0.credential == other.0.credential
             && self.0.dial == other.0.dial
+            && self.0.timing == other.0.timing
     }
 }
 
@@ -167,6 +184,10 @@ impl Discovery {
     /// of each row a discovery made. A certificate and a key that make no
     /// identity are refused here, under the certificate's flag.
     ///
+    /// A registration waits for a worker that is still starting as the
+    /// settings' timing says: the start's three timing flags, or a
+    /// gateway's defaults.
+    ///
     /// The last pair is the replica's store, whose generation in force says
     /// what each row asks, and the document door's word of each generation
     /// that enters. Behind each, while the replica leads, the rows a
@@ -194,7 +215,8 @@ impl Discovery {
                 .map_err(|reason| refuse(dial.flag(), reason))?;
         }
         let signals = EventSignals::new(objects, store, Arc::clone(&door));
-        let jobs = Jobs::new(objects, door, overload, dial).map_err(|error| {
+        let timing = settings.timing();
+        let jobs = Jobs::new(objects, door, overload, timing, dial).map_err(|error| {
             refuse(
                 "--discovery-provider",
                 format!("the jobs of a pass do not run: {error}"),

@@ -7,7 +7,9 @@
 //! same cell under no label may be answered by one pick. Under
 //! `--labels 1` every worker carries the label: the count
 //! beside the plain cell's is then what the hold costs over the same
-//! workers. Under `--labels-at K` the document's binding at `K` lists the
+//! workers. On a pair's cell the first worker of each `N` of each of its
+//! two lists carries the label, and each side is held to those
+//! ([`typed`]). Under `--labels-at K` the document's binding at `K` lists the
 //! label in the place of the cell's own: the cell's requests are held to
 //! no label, and the count beside the same run under no label is what a
 //! labelled document costs a request of another binding.
@@ -25,7 +27,7 @@ use smg_worker::{
     },
     model_card::ModelCard,
     test_support::no_health_check,
-    worker::{WorkerStatus, WorkerType},
+    worker::{WorkerSpec, WorkerStatus, WorkerType},
 };
 
 use super::{address, MODEL};
@@ -48,6 +50,22 @@ pub(super) fn worker(at: usize) -> Arc<dyn Worker> {
     Arc::new(worker)
 }
 
+/// A pair's worker of `worker_type` at `url` with the label in its
+/// registration: ready, and else as the bench makes every worker of a
+/// pair's list.
+pub(super) fn typed(url: String, worker_type: WorkerType) -> Arc<dyn Worker> {
+    let spec = WorkerSpec {
+        worker_type,
+        ..WorkerSpec::new(url)
+    };
+    let worker = <BasicWorkerBuilder>::from_spec(spec)
+        .label(LABEL.0, LABEL.1)
+        .health_config(no_health_check())
+        .build();
+    worker.set_status(WorkerStatus::Ready);
+    Arc::new(worker)
+}
+
 /// Writes the label into `document`: its view lists it, and its binding
 /// at `at` holds its workers to it, the cell's own or another.
 pub(super) fn held(document: &mut PolicySpec, at: usize) {
@@ -59,8 +77,11 @@ pub(super) fn held(document: &mut PolicySpec, at: usize) {
 /// `document` as a host that holds a binding's labels applies it: its
 /// catalog says so, and takes a document that lists none as the stock
 /// catalog does. What a cell validates by whose host adds no stage; a
-/// host's own catalog says the word beside its stages.
+/// host's own catalog says the word beside its stages. It says too that a
+/// later decode is handed its pair's first decision, as a cell's guard
+/// does: a pair's cell takes a canary by that word (`--canary N`).
 pub(super) fn applied(document: &PolicySpec) -> AppliedSpec {
     let catalog = StageRegistry::builtin().holding_labels();
+    let catalog = catalog.following_first_decisions();
     AppliedSpec::validate_in(document, &catalog, &[]).expect("a valid document")
 }

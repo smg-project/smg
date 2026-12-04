@@ -104,6 +104,9 @@ pub struct RouterConfig {
     /// several at the handshake. HTTP/gRPC workers ignore this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zmq_engine_count: Option<usize>,
+    /// Overrides `zmq_engine_count` for startup ZMQ decode workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_zmq_engine_count: Option<usize>,
     pub policy: PolicyConfig,
     /// Token positions at which serving engines retain reusable prefix state;
     /// cache-affinity policies hash request heads at the deepest applicable
@@ -340,6 +343,9 @@ pub struct RouterConfig {
     /// that report no running window.
     #[serde(default = "default_pd_admission_wait_secs")]
     pub pd_admission_wait_secs: u64,
+    /// Leave PD admission to the decode engine even when it reports a running window.
+    #[serde(default)]
+    pub disable_pd_admission: bool,
     /// Restore the conditional load-monitor poll gate: only poll worker groups
     /// when a load-aware routing policy, `engine_metrics`, or overload
     /// protection needs the data. Default `false` — the monitor polls every
@@ -609,6 +615,9 @@ pub struct RouterConfig {
     /// Path of the chat template file: must exist, be readable and not be
     /// empty at configuration validation.
     pub chat_template: Option<String>,
+    /// Allow Python chat rendering from tokenizer_path or, if unset, model_path.
+    #[serde(default)]
+    pub trust_remote_code: bool,
     /// Alias → canonical model ID map. At worker creation, every alias whose
     /// canonical ID equals the worker's model ID is added to that model's
     /// `ModelCard.aliases`. This is the configuration entry for deployments
@@ -707,6 +716,12 @@ pub struct RouterConfig {
     /// Requires Grand Central.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grand_central_address: Option<String>,
+    /// The PEM file of the root that proves that controller's certificate.
+    /// With it the gateway dials its controller under TLS and trusts that
+    /// root alone. With none the dial is plain. Requires
+    /// `grand_central_address`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grand_central_ca_cert_path: Option<String>,
 }
 
 /// Capacity threshold for one PD role.
@@ -2046,6 +2061,7 @@ impl Default for RouterConfig {
             worker_warmup_thin_ratio: default_worker_warmup_thin_ratio(),
             worker_warmup_divert_every: default_worker_warmup_divert_every(),
             pd_admission_wait_secs: default_pd_admission_wait_secs(),
+            disable_pd_admission: false,
             disable_load_monitoring: false,
             worker_overload_protection: default_worker_overload_protection(),
             worker_overload_waiting_requests: default_worker_overload_waiting_requests(),
@@ -2109,9 +2125,11 @@ impl Default for RouterConfig {
             connection_mode: ConnectionMode::Http,
             startup_worker_runtime_type: None,
             zmq_engine_count: None,
+            decode_zmq_engine_count: None,
             model_path: None,
             tokenizer_path: None,
             chat_template: None,
+            trust_remote_code: false,
             disable_tokenizer_autoload: false,
             parser: ParserChoice::default(),
             model_aliases: HashMap::new(),
@@ -2133,6 +2151,7 @@ impl Default for RouterConfig {
             policy_spec_path: None,
             policy_spec: None,
             grand_central_address: None,
+            grand_central_ca_cert_path: None,
             server_cert: None,
             server_key: None,
             server_key_path: None,

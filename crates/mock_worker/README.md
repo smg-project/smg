@@ -713,7 +713,11 @@ ones), the keyed answers under its prompt's key. Nothing found is a miss,
 counted per worker, and the request goes to the canned or realistic engine as
 if no script existed (a gRPC worker fails it instead once a recording is
 loaded: [Recording an engine](#recording-an-engine)). A scripted answer is served by the wire, not by the
-engine simulator: no load, no KV events, no request record. The prompt's text
+engine simulator: no load, no KV events, no request record. A gRPC worker
+keeps what its newest eight scripted calls asked (the request id, the prompt
+ids, the choices as the request names them, the token limit, the stream flag,
+the top logprobs asked and the ids to score), and a test in the same process
+reads them with `mock_worker::script::asked`. The prompt's text
 is what an HTTP worker was sent (the Messages request's top-level `system`,
 a string or text blocks, read ahead of the messages; a message's string
 content or the `text` of its parts; a prompt string or the strings of a

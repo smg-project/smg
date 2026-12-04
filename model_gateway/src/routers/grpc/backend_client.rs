@@ -1046,27 +1046,53 @@ pub(crate) async fn send_tokenspeed_encode_rpc(
     Ok(())
 }
 
+/// Why an EPD encode dispatch failed.
+///
+/// `Status` preserves the gRPC error returned by an encoder worker (code,
+/// message, and metadata trailers such as `smg-media-fault` / `smg-media-code`)
+/// so the gateway can surface client and media errors accurately instead of
+/// collapsing them into a generic 502. `Transport` covers connection, protocol,
+/// and rendezvous-dispatch failures without a worker gRPC status.
+#[derive(Clone, Debug)]
+pub(crate) enum EncodeDispatchFailure {
+    Status(Box<tonic::Status>),
+    Transport(String),
+}
+
+impl std::fmt::Display for EncodeDispatchFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Status(status) => std::fmt::Display::fmt(status, f),
+            Self::Transport(message) => f.write_str(message),
+        }
+    }
+}
+
 /// Hand one encode request of a prepared request to an SGLang gRPC encode
 /// worker over its worker's own connection, under `timeout`. A worker
 /// without a connection, or on another wire, fails the send before the
-/// request leaves; a request the worker refuses fails it with the worker's
-/// own words.
+/// request leaves; a request the worker refuses preserves its `tonic::Status`
+/// (including media trailers) for the gateway to classify.
 pub(crate) async fn send_sglang_encode_rpc(
     worker: &dyn Worker,
     request: sglang_encoder::EncodeRequest,
     timeout: Duration,
-) -> Result<(), String> {
+) -> Result<(), EncodeDispatchFailure> {
     let backend = get_backend_client(worker)
         .await
-        .map_err(|e| e.to_string())?
-        .ok_or("encoder connection unavailable")?;
+        .map_err(|e| EncodeDispatchFailure::Transport(e.to_string()))?
+        .ok_or_else(|| {
+            EncodeDispatchFailure::Transport("encoder connection unavailable".to_string())
+        })?;
     let BackendClient::Grpc(GrpcClient::Sglang(client)) = backend.as_ref() else {
-        return Err("encoder requires SGLang gRPC".into());
+        return Err(EncodeDispatchFailure::Transport(
+            "encoder requires SGLang gRPC".into(),
+        ));
     };
     client
         .encode_native(request, timeout)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|status| EncodeDispatchFailure::Status(Box::new(status)))
 }
 
 /// Build a multimodal-carrying request (chat, messages) for a ZMQ backend: one

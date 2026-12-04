@@ -581,6 +581,20 @@ mod shm_lifecycle {
     }
 }
 
+/// A prepared input's handoff may take this budget ahead of the pair's send.
+/// A controller's file remembers a lease that its dispatch deadline gave up
+/// for 120 seconds and no longer: Grand Central's
+/// `tracking::lease::REMEMBERED_FOR`, private to that crate. A send said
+/// behind that span is not counted. So the budget stays at that span or
+/// under it, and the two are raised together.
+#[test]
+fn a_prepared_inputs_budget_stays_inside_the_span_a_controller_remembers_a_late_lease() {
+    assert!(
+        PREPARED_INPUT_TIMEOUT <= Duration::from_secs(120),
+        "raise Grand Central's `tracking::lease::REMEMBERED_FOR` with this budget"
+    );
+}
+
 /// The prepared-input handoff: its plan, its job and what both read.
 mod prepared_input_plan {
     use axum::http::StatusCode;
@@ -974,7 +988,7 @@ mod prepared_input_plan {
             deadline: tokio::time::Instant::now() + Duration::from_secs(1),
         };
         assert_eq!(
-            job.dispatch().await.unwrap_err(),
+            job.dispatch().await.unwrap_err().to_string(),
             "encoder connection unavailable"
         );
     }

@@ -1,0 +1,164 @@
+//! The cases of a host's trees of sent prefixes: a model's tree, a worker
+//! that left, the size each tree is held to, and the one pass at a time.
+
+use super::*;
+use crate::document::spec::PolicySpec;
+
+const A: &str = "http://a:8000";
+const B: &str = "http://b:8000";
+
+impl SentTrees {
+    /// How many models have a tree, for a case that reads whether one was
+    /// asked for.
+    pub(crate) fn models(&self) -> usize {
+        self.standing.lock().models.len()
+    }
+}
+
+/// The `cache_aware` preset as generation 1, with what `edit` writes.
+fn document(edit: impl FnOnce(&mut PolicySpec)) -> AppliedSpec {
+    let mut document = PolicySpec::preset("cache_aware").expect("a preset of this build");
+    document.generation = 1;
+    edit(&mut document);
+    AppliedSpec::validate(&document).expect("the document validates")
+}
+
+/// The document whose `index` entry of the model `m` states `max_size` and
+/// `sweep_s`: every other model reads the default entry.
+fn sized(max_size: u64, sweep_s: u32) -> AppliedSpec {
+    document(|document| {
+        let entry = document.index.entry("m".into()).or_default();
+        (entry.max_size, entry.sweep_s) = (max_size, sweep_s);
+    })
+}
+
+/// Two prompts of four ids, one a worker.
+fn filled(tree: &TokenTree) {
+    tree.insert_tokens(&[1, 2, 3, 4], A);
+    tree.insert_tokens(&[5, 6, 7, 8], B);
+    assert_eq!(tree.total_token_size(), 8);
+}
+
+fn held(tree: &TokenTree, worker: &str) -> usize {
+    tree.tenant_token_size(&worker.into())
+}
+
+/// A model's tree is made at its first ask, with a page of two ids, and
+/// every later ask is handed that tree. Another model has another.
+#[test]
+fn a_models_tree_is_made_once_with_a_page_of_two_ids() {
+    let trees = SentTrees::default();
+    assert_eq!(trees.models(), 0);
+    let first = trees.token_tree("m");
+    assert_eq!(first.page_size(), SentTrees::PAGE);
+    assert!(Arc::ptr_eq(&first, &trees.token_tree("m")));
+    assert!(!Arc::ptr_eq(&first, &trees.token_tree("n")));
+    assert_eq!(trees.models(), 2);
+}
+
+/// A worker that left is queued where it is told, and the next pass takes
+/// it out of every model's tree. The worker that stays keeps its entries,
+/// and a worker told with no tree standing is forgotten.
+#[test]
+fn a_pass_takes_a_worker_that_left_out_of_every_tree() {
+    let trees = SentTrees::default();
+    let spec = sized(1 << 20, 3_600);
+    let now = Instant::now();
+    trees.left(A);
+    assert!(trees.due(&spec, now).is_none(), "no tree stands");
+    let (m, n) = (trees.token_tree("m"), trees.token_tree("n"));
+    filled(&m);
+    filled(&n);
+    assert!(trees.due(&spec, now).is_none(), "nobody left since");
+    trees.left(A);
+    assert_eq!(
+        (held(&m, A), held(&n, A)),
+        (4, 4),
+        "the telling walks no tree"
+    );
+    trees.due(&spec, now).expect("a worker left").run();
+    assert_eq!((held(&m, A), held(&n, A)), (0, 0));
+    assert_eq!((held(&m, B), held(&n, B)), (4, 4));
+    assert!(trees.due(&spec, now).is_none(), "told once");
+}
+
+/// Each model's tree is held to its own `index` entry, at that entry's
+/// cadence: a pass brings the tree of the model whose cadence is past down
+/// to its size, and leaves a tree under another entry as it stands. A
+/// document that changes the entry changes what the same tree is held to
+/// from its next pass on.
+#[test]
+fn a_tree_is_held_to_its_own_models_index_entry() {
+    let trees = SentTrees::default();
+    let before = Instant::now();
+    let (m, n) = (trees.token_tree("m"), trees.token_tree("n"));
+    let made = Instant::now();
+    filled(&m);
+    filled(&n);
+    let second = Duration::from_secs(1);
+    // The model `m` is held to four ids every second. The model `n` reads
+    // the default entry: 120 seconds.
+    let spec = sized(4, 1);
+    assert!(trees.due(&spec, before).is_none(), "inside the cadence");
+    trees
+        .due(&spec, made + second)
+        .expect("a cadence past")
+        .run();
+    assert_eq!((m.total_token_size(), n.total_token_size()), (4, 8));
+    assert!(trees.due(&spec, made + second).is_none(), "met this second");
+    // A later document halves the entry: the tree that stands is held to
+    // it at its next pass, and it is the same tree.
+    let halved = sized(2, 1);
+    trees
+        .due(&halved, made + 2 * second)
+        .expect("the next")
+        .run();
+    // A prompt leaves whole: the four ids that stood are one prompt's.
+    assert_eq!((m.total_token_size(), n.total_token_size()), (0, 8));
+    assert!(Arc::ptr_eq(&m, &trees.token_tree("m")));
+    // The other model's cadence comes at 120 seconds.
+    trees
+        .due(&sized(4, 1), made + 120 * second)
+        .expect("both")
+        .run();
+    assert_eq!(n.total_token_size(), 8, "under its entry's size");
+}
+
+/// An entry whose cadence is the longest starts no pass, at a tick later
+/// than that cadence too: its tree is held to no size, whatever the
+/// entry's size reads.
+#[test]
+fn a_cadence_at_its_longest_starts_no_pass() {
+    let trees = SentTrees::default();
+    let m = trees.token_tree("m");
+    filled(&m);
+    let spec = sized(1, u32::MAX);
+    let late = Instant::now() + Duration::from_secs(u64::from(u32::MAX) + 1);
+    assert!(trees.due(&spec, late).is_none());
+    assert_eq!(m.total_token_size(), 8);
+}
+
+/// One pass runs at a time: a tick that finds a pass's work unfinished
+/// starts none, and a worker that left meanwhile waits for the tick behind
+/// that work's end.
+#[test]
+fn a_tick_that_finds_a_pass_running_starts_none_and_keeps_who_left() {
+    let trees = SentTrees::default();
+    let spec = sized(1 << 20, 3_600);
+    let now = Instant::now();
+    let m = trees.token_tree("m");
+    filled(&m);
+    trees.left(A);
+    let running = trees.due(&spec, now).expect("a worker left");
+    trees.left(B);
+    assert!(trees.due(&spec, now).is_none(), "the first still runs");
+    running.run();
+    assert_eq!((held(&m, A), held(&m, B)), (0, 4));
+    trees.due(&spec, now).expect("the second's turn").run();
+    assert_eq!(held(&m, B), 0);
+    // A pass that never ran lets the next tick start one all the same.
+    trees.left(A);
+    drop(trees.due(&spec, now).expect("a pass"));
+    trees.left(A);
+    assert!(trees.due(&spec, now).is_some());
+}

@@ -32,6 +32,7 @@ use crate::{
     },
 };
 
+mod canary;
 mod drawn;
 mod side_shadows;
 mod vetoed;
@@ -41,6 +42,7 @@ mod binding_rest;
 mod by_request;
 mod decode_again;
 mod kept_rows;
+mod labels;
 mod leases;
 mod selection;
 mod trees;
@@ -260,6 +262,7 @@ fn unvetoed(places: Option<&[u32]>) -> Beside<'_> {
         places,
         stalled: &[],
         held: &[],
+        counted: None,
         unmet: None,
     }
 }

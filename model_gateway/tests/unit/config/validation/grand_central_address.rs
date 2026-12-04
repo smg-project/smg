@@ -5,6 +5,9 @@
 use super::*;
 
 const ADDRESS: &str = "controller:30100";
+/// A path of the dial's root (`--grand-central-ca-cert-path`). No case here
+/// reads a file.
+const ROOT: &str = "/etc/smg/controller/ca.crt";
 
 /// A configuration under `address`: Grand Central on, no worker URL and no
 /// discovery provider.
@@ -42,7 +45,8 @@ fn refusal(config: &RouterConfig) -> String {
 
 /// A configuration that holds no address meets none of the address's
 /// refusals: the switch off, a worker URL and a discovery provider all
-/// stand as they did.
+/// stand as they did. None of them names a root of the dial, with the
+/// switch off or on: the root's rule reads nothing where none is given.
 #[test]
 fn a_configuration_with_no_address_meets_none_of_its_refusals() {
     for config in [
@@ -62,6 +66,7 @@ fn a_configuration_with_no_address_meets_none_of_its_refusals() {
         },
     ] {
         assert_eq!(config.grand_central_address, None);
+        assert_eq!(config.grand_central_ca_cert_path, None);
         ConfigValidator::validate_grand_central_address(&config).expect("nothing to refuse");
     }
     ConfigValidator::validate(&RouterConfig {
@@ -99,6 +104,34 @@ fn an_address_under_a_providers_mode_is_refused_by_the_modes_name() {
     };
     let reason = refusal(&provider);
     assert!(reason.contains("mode = openai"), "{reason}");
+}
+
+/// The root of the dial (`--grand-central-ca-cert-path`) proves a
+/// controller's certificate: one given with no address is refused under its
+/// own field, with the path as it was written, and the refusal names the
+/// address's flag. The validator's whole pass refuses it too.
+#[test]
+fn a_root_needs_a_controllers_address() {
+    let alone = RouterConfig {
+        mode: listed(),
+        grand_central_ca_cert_path: Some(ROOT.to_owned()),
+        ..RouterConfig::default()
+    };
+    let reason = match ConfigValidator::validate_grand_central_address(&alone) {
+        Err(ConfigError::InvalidValue {
+            field,
+            value,
+            reason,
+        }) => {
+            assert_eq!(field, "grand_central_ca_cert_path");
+            assert_eq!(value, ROOT);
+            reason
+        }
+        other => panic!("the root is refused under its own field: {other:?}"),
+    };
+    assert!(reason.contains("--grand-central-address"), "{reason}");
+    let whole = ConfigValidator::validate(&alone).expect_err("the whole pass refuses it");
+    assert!(whole.to_string().contains(&reason), "{whole}");
 }
 
 /// The follower dials through the crate's client, which this build takes:
@@ -169,6 +202,37 @@ mod followed_here {
             "{reason}"
         );
     }
+
+    /// The validator reads no file. Under an address it takes a root's path
+    /// as it was written, one that names no file among them: the gateway's
+    /// start reads the file, and refuses one it cannot use.
+    #[test]
+    fn a_root_under_an_address_is_taken_unread() {
+        let rooted = RouterConfig {
+            grand_central_ca_cert_path: Some("/no/such/root.pem".to_owned()),
+            ..under(ADDRESS)
+        };
+        ConfigValidator::validate(&rooted).expect("the validator reads no file");
+    }
+}
+
+/// The root's path is written with the configuration where it is set and
+/// left out where it is not, and reads back as it was written.
+#[test]
+fn a_root_is_serialized_where_it_is_set_and_reads_back() {
+    let plain = serde_json::to_value(under(ADDRESS)).expect("a configuration serializes");
+    assert!(plain.get("grand_central_ca_cert_path").is_none());
+    let restored: RouterConfig = serde_json::from_value(plain).expect("it reads back");
+    assert_eq!(restored.grand_central_ca_cert_path, None);
+
+    let rooted = RouterConfig {
+        grand_central_ca_cert_path: Some(ROOT.to_owned()),
+        ..under(ADDRESS)
+    };
+    let form = serde_json::to_value(rooted).expect("a configuration serializes");
+    assert_eq!(form["grand_central_ca_cert_path"], ROOT);
+    let restored: RouterConfig = serde_json::from_value(form).expect("it reads back");
+    assert_eq!(restored.grand_central_ca_cert_path.as_deref(), Some(ROOT));
 }
 
 /// The address is written with the configuration where it is set and left
@@ -193,7 +257,7 @@ type Change = fn(&mut RouterConfig);
 /// Each setting the address's warning watches, under the name the warning
 /// gives it, with a change that takes it off its default. The name is the
 /// field's own path, so one line states both.
-fn watched() -> [(&'static str, Change); 24] {
+fn watched() -> [(&'static str, Change); 19] {
     macro_rules! changes {
         ($($($field:ident).+ = $value:expr;)*) => {
             [$((
@@ -221,11 +285,6 @@ fn watched() -> [(&'static str, Change); 24] {
         worker_overload_waiting_requests = Some(usize::MAX);
         worker_overload_token_usage = Some(0.015625);
         worker_overload_shed = true;
-        circuit_breaker.failure_threshold = 100;
-        circuit_breaker.success_threshold = 30;
-        circuit_breaker.timeout_duration_secs = 600;
-        circuit_breaker.window_duration_secs = 1200;
-        disable_circuit_breaker = true;
         client_identity = Some(b"a certificate and its key".to_vec());
     )
 }
@@ -272,8 +331,8 @@ fn an_address_beside_no_watched_setting_is_warned_of_nothing() {
 
 /// Each watched setting, stated alone under an address, is named and no
 /// other is: so each change does move its setting off the default, and
-/// none of the twenty-four passes for nothing. All of them stated at once
-/// are all named.
+/// none of the nineteen passes for nothing. All of them stated at once are
+/// all named.
 #[test]
 fn each_setting_stated_under_an_address_is_named_and_no_other() {
     let mut all = under(ADDRESS);
@@ -311,6 +370,43 @@ fn a_setting_outside_the_list_is_named_by_no_warning() {
     );
 }
 
+/// The breaker's five settings reach a followed worker: the gateway hands
+/// its holder of followed workers the breaker settings a worker it
+/// registers takes, with the off switch inside them. So each of the five,
+/// stated alone under an address, changes those settings and is named by
+/// no warning. All five beside a listed setting leave that one named
+/// alone, in a warning with no word of a breaker.
+#[test]
+fn a_breaker_setting_stated_under_an_address_is_named_by_no_warning() {
+    let breaker: [Change; 5] = [
+        |config: &mut RouterConfig| config.circuit_breaker.failure_threshold = 100,
+        |config: &mut RouterConfig| config.circuit_breaker.success_threshold = 30,
+        |config: &mut RouterConfig| config.circuit_breaker.timeout_duration_secs = 600,
+        |config: &mut RouterConfig| config.circuit_breaker.window_duration_secs = 1200,
+        |config: &mut RouterConfig| config.disable_circuit_breaker = true,
+    ];
+    let unstated = under(ADDRESS).registration_settings().circuit_breaker;
+    let mut all = under(ADDRESS);
+    for change in breaker {
+        let mut config = under(ADDRESS);
+        change(&mut config);
+        assert_ne!(config.registration_settings().circuit_breaker, unstated);
+        assert_eq!(
+            ConfigValidator::grand_central_address_scope_warning(&config),
+            None
+        );
+        change(&mut all);
+    }
+    all.worker_stall_secs = 20;
+    let warning = ConfigValidator::grand_central_address_scope_warning(&all)
+        .expect("one listed setting is stated");
+    assert!(
+        warning.contains("these settings reach no followed worker: worker_stall_secs."),
+        "{warning}"
+    );
+    assert!(!warning.contains("breaker"), "{warning}");
+}
+
 /// The warning names a setting by its path in the configuration, in the
 /// order of its list. It says where the settings do not reach, and never
 /// that one does nothing. Its last sentence says that a followed worker is
@@ -334,8 +430,8 @@ fn the_warning_says_that_the_settings_reach_no_followed_worker() {
     );
     assert!(
         warning.ends_with(
-            "It is dialed with no client certificate (--client-cert-path) and no key (--api-key) \
-             of this gateway; the key still guards the gateway's own routes"
+            "A followed worker is dialed with no client certificate (--client-cert-path) and no \
+             key (--api-key) of this gateway; the key still guards the gateway's own routes"
         ),
         "{warning}"
     );

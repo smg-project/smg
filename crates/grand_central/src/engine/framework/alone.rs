@@ -90,7 +90,8 @@ pub enum InTheWay {
     /// A scorer: at a single request's place the first of the profile that
     /// orders such a request's rows
     /// ([`Scorer::orders_at`](super::Scorer::orders_at)), and at any other place
-    /// the profile's first.
+    /// the profile's first. None is named at a single request's place
+    /// whose scorers the engine leaves unasked ([`Engine::place_for`]).
     Scorer(&'static str),
     /// The picker: it does not place over a pool by itself, or its pick
     /// reads a fact of the request.
@@ -113,6 +114,10 @@ pub enum InTheWay {
     /// are placed among the workers that carry them, and one pick is made
     /// over every worker its caller hands.
     Labels,
+    /// The binding's admission, where it is on: a request of a band it
+    /// holds is judged against its pressure lines ahead of its decision,
+    /// and one pick reads no band.
+    Admission,
 }
 
 impl fmt::Display for InTheWay {
@@ -127,6 +132,7 @@ impl fmt::Display for InTheWay {
             Self::RequestMatch => f.write_str("the binding's match on a fact of the request"),
             Self::Canary => f.write_str("the binding's canary"),
             Self::Labels => f.write_str("the binding's match on labels"),
+            Self::Admission => f.write_str("the binding's admission"),
         }
     }
 }
@@ -165,11 +171,12 @@ enum OnePick {
     Unread(InTheWay),
     /// Every request, among the workers that carry the binding's labels:
     /// nothing but the labels stands in the way, and the profile's picker
-    /// is the crate's own rotation, which turns the set it is handed. The
-    /// call that places a request cuts its list to those workers first
-    /// and picks among them, ahead of the request's making. The labels
-    /// stand in the way of a caller that asks for picks of a picker alone:
-    /// its pick is made over every worker it hands.
+    /// is one of the crate's own that pick among a part of a list as
+    /// among a list ([`super::OwnPicker`]). The call that places a
+    /// request cuts its list to those workers first and picks among them
+    /// by the picker's kind, ahead of the request's making. The labels
+    /// stand in the way of a caller that asks for picks of a picker
+    /// alone: its pick is made over every worker it hands.
     Labelled(InTheWay),
     /// No request: what stands in the way.
     No(InTheWay),
@@ -237,6 +244,16 @@ impl Engine {
     /// request's, where the scorer says it orders no row of such a request
     /// ([`Scorer::orders_at`]). A profile is picked so there where each of its
     /// scorers says that, and the answer names the first that does not.
+    ///
+    /// No scorer stands in the way there either under round robin,
+    /// `random` or `passthrough` of the stock catalog, where each scorer
+    /// of the profile is that catalog's `least-cost` and no term of it
+    /// names a send or a signal. Those pickers read no score, and such a
+    /// scorer only scores: the engine leaves it unasked for a request one
+    /// pick decides. A whole decision asks it, as before. This is said of
+    /// an engine a document's build made, and of no stage of a host's own:
+    /// a host's scorer beside such a picker stands in the way unless it
+    /// says that it orders no row.
     ///
     /// The binding is asked too, behind the profile's stages. A sessions
     /// rule pins a keyed request ahead of the profile, a shadow profile
@@ -332,7 +349,8 @@ impl Engine {
     /// for it.
     ///
     /// A place where the binding's labels alone stand in the way, under
-    /// the crate's own rotation ([`OnePick::Labelled`]), is answered apart
+    /// one of the crate's own pickers that pick among a part of a list
+    /// ([`OnePick::Labelled`]), is answered apart
     /// ([`Self::labelled_for`]): it reads `None` here, as before, so the
     /// short path is the one it was.
     #[cfg(feature = "in-process")]
@@ -350,22 +368,31 @@ impl Engine {
     }
 
     /// The place of `model` and `phase` where nothing but its binding's
-    /// labels stands between it and one pick, under the crate's own
-    /// rotation ([`OnePick::Labelled`]): the place's profile, and the place
-    /// of the binding's mask among the document's masks
-    /// ([`Self::label_masks`]), the order a list keeps its cuts in. The
-    /// call that places a request takes the next turn of that cut, for a
+    /// labels stands between it and one pick, under one of the crate's own
+    /// pickers that pick among a part of a list ([`OnePick::Labelled`]):
+    /// the place's profile, the place of the binding's mask among the
+    /// document's masks ([`Self::label_masks`]), the order a list keeps
+    /// its cuts in, and the kind of the picker. The call that places a
+    /// request picks by that kind among the workers of that cut, for a
     /// request it states itself. `None` for any other place, and for a
     /// mask past the 256th of a document: the request is made.
+    ///
+    /// The mask's place is one search of the masks the engine keeps
+    /// ([`Self::mask_place`]): no list of the masks is made here, where a
+    /// request of a list's second model asks at each call.
     #[cfg(feature = "in-process")]
-    pub(crate) fn labelled_for(&self, model: &str, phase: Phase) -> Option<(AloneProfile, u8)> {
+    pub(crate) fn labelled_for(
+        &self,
+        model: &str,
+        phase: Phase,
+    ) -> Option<(AloneProfile, u8, super::OwnPicker)> {
         let place = self.named(model, phase).ok()?;
         let OnePick::Labelled(_) = self.one_pick(place) else {
             return None;
         };
-        let mask = self.labels_at(place.at);
-        let at = self.label_masks().iter().position(|&held| held == mask)?;
-        Some((AloneProfile(place.index), u8::try_from(at).ok()?))
+        let by = self.own_picker(place.index)?;
+        let at = self.mask_place(self.labels_at(place.at));
+        Some((AloneProfile(place.index), u8::try_from(at).ok()?, by))
     }
 
     /// The picker of the assignment `random`: a sessions rule of that
@@ -433,7 +460,8 @@ impl Engine {
 
     /// Whether one pick decides a single place the document names among
     /// the workers that carry its binding's labels: nothing but the labels
-    /// stands in the way, under the crate's own rotation
+    /// stands in the way, under one of the crate's own pickers that pick
+    /// among a part of a list
     /// ([`OnePick::Labelled`], [`Self::labelled_for`]). The engine of a
     /// gateway's own process asks it once, where a document is put in
     /// force: under a document that names no such place the call that
@@ -443,6 +471,33 @@ impl Engine {
         self.places()
             .filter(|place| place.phase == Phase::Single)
             .any(|place| matches!(self.one_pick(place), OnePick::Labelled(_)))
+    }
+
+    /// Whether its picker's draw of two rows decides every single place a
+    /// binding of the document names. A document that names no single
+    /// place answers yes, as it does of one pick ([`Self::singles_alone`]):
+    /// no request of it has a place to be asked of. Each is a place
+    /// whose decision reads of a request its seed and the instant alone
+    /// ([`OnePick::Unread`]): such a profile draws for every request,
+    /// holds no scope and leaves no placement to an assignment. And its
+    /// picker is one of the crate's two that draw two rows
+    /// ([`super::DRAWS_TWO`]): with every row kept, that draw's pick of a
+    /// seed is its whole pass's at any size of pool. A picker that takes
+    /// turns draws its list's own turn, which its pass does not.
+    ///
+    /// The engine of a gateway's own process asks it once, where a
+    /// document is put in force: under such a document it asks a plain
+    /// single request's draw ahead of the request's maker. A document that
+    /// names a single place of another kind beside one answers no: none of
+    /// its requests is asked a draw that its place does not take.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn singles_drawn(&self) -> bool {
+        let drawn = |place: Named<'_>| {
+            matches!(self.one_pick(place), OnePick::Unread(_))
+                && super::DRAWS_TWO.contains(&place.profile.picker.name())
+        };
+        let mut singles = self.places().filter(|place| place.phase == Phase::Single);
+        singles.all(drawn)
     }
 
     /// The picker of `profile`, an alone place this document answered
@@ -536,8 +591,9 @@ impl Engine {
     /// What stands between `place` and one pick of its profile's picker:
     /// the first stage of the profile that asks more
     /// ([`Self::stage_in_the_way`]), else the binding's sessions rule, else
-    /// its shadow, else its canary, else the labels or a fact of the
-    /// request in its `match`. `None` where nothing does. [`Self::place_for`] and
+    /// its shadow, else its canary, else its admission where it is on,
+    /// else the labels or a fact of the request in its `match`. `None`
+    /// where nothing does. [`Self::place_for`] and
     /// [`Self::not_alone`] answer by it. A place one pick decides for a
     /// request with no key alone ([`OnePick::NoKey`],
     /// [`OnePick::NoKeyByPicker`], [`OnePick::NoRingKey`]) is not picked
@@ -605,13 +661,19 @@ impl Engine {
     /// made, and one pick, or a decision of no request made, would step
     /// past them ([`Self::asks_more_of_a_keyless_request`]).
     ///
-    /// A binding that asks nothing but its labels, under the crate's own
-    /// rotation, is answered apart ([`OnePick::Labelled`]). One pick of a
-    /// caller's own is still made over every worker it hands, so the
-    /// labels stand in its way. The call that places a request cuts the
-    /// list to the labelled workers first and takes the next turn of their
-    /// rotation, which a whole decision held to them turns too while it
-    /// keeps them all. A host's own maker makes its request, as before.
+    /// A binding that asks nothing but its labels is answered apart
+    /// ([`OnePick::Labelled`]), under one of the crate's own pickers that
+    /// pick among a part of a list as among a list: the rotation, the one
+    /// that picks in a list's order, and one that draws. The builder that
+    /// made the pickers says which kind a profile's is, in one word
+    /// ([`Self::own_picker`]), and says none of a host's own picker. One
+    /// pick of a caller's own is still made over every worker it hands, so
+    /// the labels stand in its way. The call that places a request cuts the
+    /// list to the labelled workers first and picks among them by the
+    /// kind: the next turn of their rotation, the first of them that
+    /// passes, or a draw among those that pass. A whole decision held to
+    /// them names its worker by the same rule. A host's own maker makes
+    /// its request, as before.
     fn one_pick(&self, place: Named<'_>) -> OnePick {
         if let Some(stage) = self.stage_in_the_way(place.index, place.profile, place.phase) {
             let marks = self.marks.get(usize::from(place.index));
@@ -661,14 +723,16 @@ impl Engine {
         if self.canary_at(place.at).is_some() {
             return OnePick::No(InTheWay::Canary);
         }
+        if self.admitted_at(place.at) {
+            return OnePick::No(InTheWay::Admission);
+        }
         if self.labels_at(place.at) != 0 {
-            // The crate's own rotation turns the set it is handed, and a
-            // whole decision held to the labelled workers turns that set
-            // too: the placing call takes the next turn of that rotation.
-            let rotation = self.set_turns.get(usize::from(place.index));
-            let turns = rotation.is_some_and(|turns| *turns);
+            // One word says whether the profile's picker is one of the
+            // crate's own that pick among a part of a list, and which
+            // kind: the placing call picks by it among the labelled
+            // workers, as a whole decision held to them names its worker.
             let alone = binding.plan == Plan::Single && !self.asks_at(place.at);
-            return if turns && alone {
+            return if alone && self.own_picker(place.index).is_some() {
                 OnePick::Labelled(InTheWay::Labels)
             } else {
                 OnePick::No(InTheWay::Labels)
@@ -705,10 +769,10 @@ impl Engine {
     /// request is placed as under `min_load`, a shadow runs beside a whole
     /// decision, a canary decides the requests a fact of each draws, and
     /// labels hold a request to the workers that carry them: one pick does
-    /// none of these. A rule that issued a session id to a request that
-    /// states none would place that request itself, and says so
-    /// (`SessionRule::places_a_request_with_no_key`): no rule of this
-    /// build does (`issue_session_id` is refused by name).
+    /// none of these. A rule that placed a request that states no key
+    /// would say so (`SessionRule::places_a_request_with_no_key`): no rule
+    /// of this build does. A rule that issues a session id places none:
+    /// the request it issues one to states the id as its key.
     fn assigned_at_random(&self, place: Named<'_>) -> bool {
         let binding = place.binding;
         let random = binding.sessions.as_ref().is_some_and(|rule| {
@@ -740,10 +804,11 @@ impl Engine {
 
     /// Whether the binding of `place` asks more of a request that states
     /// no key than its profile's stages and its sessions rule do: it names
-    /// a shadow or a canary, or lists labels. A shadow runs beside a whole
-    /// decision, a canary decides the requests a fact of each draws, and
-    /// labels hold a request made to the workers that carry them: one pick
-    /// does none of these.
+    /// a shadow, a canary or an admission that is on, or lists labels. A
+    /// shadow runs beside a whole decision, a canary decides the requests
+    /// a fact of each draws, labels hold a request made to the workers
+    /// that carry them, and an admission judges a request of a band it
+    /// holds ahead of its decision: one pick does none of these.
     ///
     /// The one list of them. Each test of a place one pick may decide for
     /// such a request reads it: the arm of [`Self::one_pick`] for a
@@ -753,7 +818,29 @@ impl Engine {
     /// is written here once. [`Self::one_pick`] names which of them stands
     /// in the way, in its own order.
     fn asks_more_of_a_keyless_request(&self, place: Named<'_>) -> bool {
-        self.shadowed(place) || self.canary_at(place.at).is_some() || self.labels_at(place.at) != 0
+        self.shadowed(place)
+            || self.canary_at(place.at).is_some()
+            || self.labels_at(place.at) != 0
+            || self.admitted_at(place.at)
+    }
+
+    /// Whether the binding at `at`, in the document's order, names an
+    /// admission that is on ([`Self::admit`]).
+    #[cfg(feature = "in-process")]
+    fn admitted_at(&self, at: u32) -> bool {
+        let admitted = self.admitted.as_ref();
+        admitted.is_some_and(|admitted| admitted.of_binding(at).is_some())
+    }
+
+    /// No build without the engine over worker lists turns an admission
+    /// on.
+    #[cfg(not(feature = "in-process"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the form of the build that turns one on"
+    )]
+    const fn admitted_at(&self, _: u32) -> bool {
+        false
     }
 
     /// Whether a decision of `place` asks its binding's shadow: a single's
@@ -791,11 +878,16 @@ impl Engine {
         // there takes the lease a whole pass takes, so a stage that books
         // by the lease books as before. At a pair's side and at an encode
         // request's place a scorer stays in the way whatever it says.
+        //
+        // The build's word is taken at that one place too: under a picker
+        // that reads no score, scorers that only score order no pick, and
+        // none of them is asked there ([`Self::scorers_unasked`]).
         let word_taken = phase == Phase::Single;
+        let unasked = word_taken && self.scorers_unasked(index);
         let ordering = profile
             .scorers
             .iter()
-            .find(|stage| !word_taken || stage.scorer.orders_at(phase));
+            .find(|stage| !unasked && (!word_taken || stage.scorer.orders_at(phase)));
         if let Some(stage) = ordering {
             return Some(InTheWay::Scorer(stage.scorer.name()));
         }

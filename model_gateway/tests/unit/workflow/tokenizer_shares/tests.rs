@@ -19,6 +19,31 @@ fn source(dir: &tempfile::TempDir) -> String {
     dir.path().to_str().unwrap().to_owned()
 }
 
+#[tokio::test]
+async fn an_existing_holder_does_not_prevent_retrying_a_failed_python_startup() {
+    let dir = tokenizer_dir();
+    // The worker rejects this configuration before importing Transformers.
+    fs::write(
+        dir.path().join("tokenizer_config.json"),
+        r#"{"auto_map":{"AutoTokenizer":["other/repo--tokenizer.CustomTokenizer",null]}}"#,
+    )
+    .unwrap();
+    let source = source(&dir);
+    let shares = TokenizerShares::default();
+    let read = {
+        let source = source.clone();
+        move || FilesRead::of(&source, None)
+    };
+    assert!(read().is_some());
+    let load = || llm_tokenizer::factory::create_registered_tokenizer(&source, None, true);
+    let first = shares.load(read.clone(), load).await.unwrap();
+    assert!(first.python_chat_startup_failed());
+
+    let second = shares.load(read, load).await.unwrap();
+    assert!(second.python_chat_startup_failed());
+    assert!(!Arc::ptr_eq(&first, &second));
+}
+
 #[test]
 fn what_was_read_names_the_directory_whichever_file_of_it_is_the_source() {
     let dir = tokenizer_dir();

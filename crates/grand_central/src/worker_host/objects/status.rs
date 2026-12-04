@@ -22,10 +22,10 @@
 //!
 //! A tell hands a store that tells a journal the models its object serves,
 //! read in that same critical section and ahead of the store's lock: the
-//! log's entry of a status names them and no row. Of the table's row a
-//! leader's status entry holds one thing alone, the status the row left,
-//! which is the log's own word. A store with no journal is handed none,
-//! and no list is built for it.
+//! log's entry of a status names them and no row. Of the member's entry
+//! in the store a leader's status entry holds one thing alone, the status
+//! the row left, which is the log's own word. A store with no journal is
+//! handed none, and no list is built for it.
 //!
 //! A tell the store refuses writes nothing, and the call does not try it
 //! again: the row left the revision the object was built from, no row

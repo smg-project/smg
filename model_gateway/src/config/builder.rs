@@ -105,6 +105,13 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Dial that controller under TLS, trusting the root in the PEM file at
+    /// this path alone. With none the dial is plain.
+    pub fn maybe_grand_central_ca_cert_path(mut self, path: Option<impl Into<String>>) -> Self {
+        self.config.grand_central_ca_cert_path = path.map(Into::into);
+        self
+    }
+
     pub fn cache_boundaries(mut self, boundaries: Vec<usize>) -> Self {
         self.config.cache_boundaries = boundaries;
         self
@@ -158,6 +165,11 @@ impl RouterConfigBuilder {
     /// `RouterConfig::zmq_engine_count`).
     pub fn zmq_engine_count(mut self, count: Option<usize>) -> Self {
         self.config.zmq_engine_count = count;
+        self
+    }
+
+    pub fn decode_zmq_engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.decode_zmq_engine_count = count;
         self
     }
 
@@ -346,6 +358,11 @@ impl RouterConfigBuilder {
 
     pub fn pd_admission_wait_secs(mut self, secs: u64) -> Self {
         self.config.pd_admission_wait_secs = secs;
+        self
+    }
+
+    pub fn disable_pd_admission(mut self, disabled: bool) -> Self {
+        self.config.disable_pd_admission = disabled;
         self
     }
 
@@ -718,6 +735,11 @@ impl RouterConfigBuilder {
 
     pub fn chat_template<S: Into<String>>(mut self, path: S) -> Self {
         self.config.chat_template = Some(path.into());
+        self
+    }
+
+    pub fn trust_remote_code(mut self, trust: bool) -> Self {
+        self.config.trust_remote_code = trust;
         self
     }
 

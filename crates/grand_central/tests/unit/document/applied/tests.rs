@@ -1211,9 +1211,10 @@ fn the_applied_document_answers_a_bindings_key_sources() {
 /// document that states no request field the two questions answer alike,
 /// for every model and phase. Under one a binding of which matches by a
 /// fact of the request, the question asked of a model alone answers none
-/// for a model whose first binding asks such a fact. The question asked of
-/// a request answers by the binding that takes it: here by the prompt's
-/// size, read of facts that hold no key.
+/// for a model whose first binding asks such a fact, where the model's
+/// bindings name two keys. The question asked of a request answers by the
+/// binding that takes it: here by the prompt's size, read of facts that
+/// hold no key.
 #[test]
 fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
     /// The headers `sources` read, in order.
@@ -1246,9 +1247,9 @@ fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
     let of_code = plain.key_sources_for("code/a", Phase::Single);
     assert_eq!(headers(of_code), Some(vec!["x-talk"]));
 
-    // A rule beside the match: taken over a catalog that says its host keys
-    // a request by the request's own binding, and refused over the stock
-    // table, which does not say so.
+    // Rules of two keys beside the match: taken over a catalog that says its
+    // host keys a request by the request's own binding, and refused over
+    // the stock table, which does not say so.
     let sized = doc(
         r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk","x-chat"]},"profiles":{"p":{"pick":"best"}},"bindings":[
                 {"match":{"model":"code/*","prompt_tokens":{"min":8}},"profile":"p","sessions":{"sticky_header":"x-talk"}},
@@ -1272,6 +1273,69 @@ fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
     // A model whose first binding asks nothing is answered alike by both.
     assert_eq!(of_model("other"), None);
     assert_eq!(of_request("other", 8), None);
+}
+
+/// Under a document a binding of which matches by a fact of the request,
+/// the question asked of a model alone answers the sources that every
+/// binding the model's requests can take names alike. Two bindings of the
+/// `code/` models state rules of one header: the stock table takes the
+/// document, and the read by the model answers that header at each phase,
+/// as the read by each request does. Where the later of the two states no
+/// rule the stock table refuses the document, and over a catalog that
+/// says its host keys by the binding the read by the model answers none.
+/// Two bindings that state no rule name no key: the stock table takes
+/// them, and the read answers none, as before.
+#[test]
+fn the_applied_document_answers_by_the_model_the_one_key_its_bindings_name() {
+    const TALK: &str = r#","sessions":{"sticky_header":"x-talk"}"#;
+    /// The headers `sources` read, in order.
+    fn headers(sources: Option<&KeySources>) -> Option<Vec<&str>> {
+        sources.map(|sources| sources.headers().collect())
+    }
+
+    let facts = |phase, tokens| crate::engine::RequestFacts {
+        model: "code/a",
+        phase,
+        prompt_tokens: tokens,
+        ..Default::default()
+    };
+    let spec = |long: &str, rest: &str| {
+        doc(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk"]}},"profiles":{{"p":{{"pick":"best"}}}},"bindings":[
+                {{"match":{{"model":"code/*","prompt_tokens":{{"min":8}}}},"profile":"p"{long}}},
+                {{"match":{{"model":"code/*"}},"profile":"p"{rest}}},
+                {{"profile":"p"}}]}}"#
+        ))
+    };
+    let one = AppliedSpec::validate(&spec(TALK, TALK)).expect("the stock table takes one key");
+    for phase in [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode] {
+        let by_model = one.key_sources_for("code/a", phase);
+        assert_eq!(headers(by_model), Some(vec!["x-talk"]), "{phase:?}");
+        for tokens in [7, 8] {
+            let by_request = one.key_sources_of(&facts(phase, tokens));
+            assert_eq!(by_request, by_model, "{phase:?} {tokens}");
+        }
+    }
+    assert_eq!(one.key_sources_for("other", Phase::Single), None);
+
+    let alone = spec(TALK, "");
+    let refused = AppliedSpec::validate(&alone).err();
+    let at = refused.as_ref().map(ToString::to_string);
+    let rule = concat!(
+        "bindings[0].sessions: a sessions key chosen by a fact of the request is not in ",
+        "this build"
+    );
+    assert_eq!(at.as_deref(), Some(rule));
+    let by_binding = StageRegistry::builtin().keying_by_binding();
+    let alone = AppliedSpec::validate_in(&alone, &by_binding, &[]);
+    let alone = alone.expect("the document validates over the word");
+    assert_eq!(alone.key_sources_for("code/a", Phase::Single), None);
+    let long = alone.key_sources_of(&facts(Phase::Single, 8));
+    assert_eq!(headers(long), Some(vec!["x-talk"]));
+    assert_eq!(alone.key_sources_of(&facts(Phase::Single, 7)), None);
+
+    let none = AppliedSpec::validate(&spec("", "")).expect("no rule, as before");
+    assert_eq!(none.key_sources_for("code/a", Phase::Single), None);
 }
 
 /// Whether a binding names a key source at all is decided when the
@@ -1328,6 +1392,49 @@ fn the_applied_document_says_whether_a_binding_names_a_target() {
         "no key's source"
     );
     assert!(!AppliedSpec::unbound().names_target());
+}
+
+/// A generation limits tokens where an admission that is on writes a limit
+/// of `tokens_per_minute`. A limit of requests alone is none, and neither
+/// is a limit of an admission that is off. No document that validates
+/// holds a limit of an admission that is on yet, so a preset's generation
+/// says no, as the generation no document was applied to does.
+#[test]
+fn a_generation_limits_tokens_where_an_admission_that_is_on_writes_such_a_limit() {
+    let limits = |admissions: &[&str]| {
+        let read = |text: &&str| serde_json::from_str::<Admission>(text).expect("an admission");
+        let admissions: Vec<Admission> = admissions.iter().map(read).collect();
+        limits_tokens(admissions.iter())
+    };
+    let of_tokens =
+        r#"{"enabled":true,"limits":[{"requests_per_minute":5},{"tokens_per_minute":9000}]}"#;
+    let of_requests = r#"{"enabled":true,"limits":[{"requests_per_minute":5}]}"#;
+    let off = r#"{"limits":[{"tokens_per_minute":9000}]}"#;
+    assert!(limits(&[of_tokens]));
+    assert!(limits(&[of_requests, off, of_tokens]));
+    assert!(!limits(&[of_requests, off, r#"{"enabled":true}"#]));
+    assert!(!limits(&[]));
+
+    let mut preset = PolicySpec::preset("random").expect("a preset of this build");
+    preset.generation = 1;
+    let applied = AppliedSpec::validate(&preset).expect("the document validates");
+    assert!(!applied.limits_tokens());
+    assert!(!AppliedSpec::unbound().limits_tokens());
+}
+
+/// The word is stored where a generation is made. No document whose
+/// admission is on and writes a limit validates yet, so this generation is
+/// made of a preset's engine, with the limit written behind the validation.
+#[test]
+fn a_generation_stores_its_limits_word_where_it_is_made() {
+    let mut limited = PolicySpec::preset("random").expect("a preset of this build");
+    limited.generation = 1;
+    let built = limited.built(&STOCK, &[]).expect("the document validates");
+    let digest = limited.digest().expect("the document has a digest");
+    let of_tokens = r#"{"enabled":true,"limits":[{"tokens_per_minute":9000}]}"#;
+    let budget = serde_json::from_str(of_tokens).expect("an admission");
+    limited.admissions.insert("budget".to_owned(), budget);
+    assert!(AppliedSpec::of(&limited, digest, built).limits_tokens());
 }
 
 /// What the bindings say of the overload switch, taken together, is

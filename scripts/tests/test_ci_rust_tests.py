@@ -29,7 +29,7 @@ WORKFLOW = REPO / ".github" / "workflows" / "pr-test-rust.yml"
 
 # The deliberate splits of one package over several shards.
 SPLIT_PACKAGES = {
-    "smg": lambda shard: shard.startswith("gateway-"),
+    "smg": lambda shard: shard in ("gateway-unit", "gateway-integration"),
     "smg-radix-tree": lambda shard: shard in ("kv", "radix-fuzz"),
 }
 INFRA_FILES = (
@@ -235,6 +235,23 @@ class ShardTableTests(unittest.TestCase):
         self.assertTrue(filter_matches(filters["rust-kv"], path), path)
         # Only that file: the rest of the gateway changes no test of the shard.
         self.assertFalse(filter_matches(filters["rust-kv"], "model_gateway/src/lib.rs"))
+
+    def test_the_kv_filter_covers_the_gate_files_the_grand_central_crates_page_test_reads(self):
+        # Grand Central's page test holds its benchmarks page's table of
+        # gates to the gate files, read from this folder by path: a change
+        # there can change its result, so it runs the kv shard.
+        folder = ".github/bench-gates"
+        case = REPO / "crates" / "grand_central" / "tests" / "readme_cases" / "benchmarks.rs"
+        self.assertIn(f'"../../{folder}"', case.read_text())
+        filters = path_filters()
+        gates = sorted((REPO / folder).glob("*.toml"))
+        self.assertTrue(gates, folder)
+        for gate in gates:
+            path = f"{folder}/{gate.name}"
+            self.assertTrue(filter_matches(filters["rust-kv"], path), path)
+        # Only that folder: a benchmark workflow's change runs no test of the shard.
+        workflow = ".github/workflows/benchmark-policy-store.yml"
+        self.assertFalse(filter_matches(filters["rust-kv"], workflow))
 
     def test_the_gateway_filter_covers_the_sources_its_integration_tests_read(self):
         # The metrics catalogue test walks these roots for recorder and family
@@ -523,21 +540,21 @@ class ShardTableTests(unittest.TestCase):
         self.assertEqual(forced["timeout-minutes"], plain["timeout-minutes"])
         # A red case fails its shard: the step is a gate, as the plain run is.
         self.assertNotIn("continue-on-error", forced)
-        # It runs on each of the gateway's integration shards and on no
-        # other shard: the unit shard builds no context of the harness.
+        # A successful integration build enables the second run even when
+        # a test fails in the first run.
+        self.assertEqual(steps[at - 1]["id"], "build-rust-tests")
         self.assertEqual(
-            forced["if"], "startsWith(matrix.shard, 'gateway-') && matrix.shard != 'gateway-unit'"
+            forced["if"],
+            "!cancelled() && matrix.shard == 'gateway-integration'"
+            " && steps.build-rust-tests.outcome == 'success'",
         )
         gateway = [row for row in shard_table() if row["shard"].startswith("gateway-")]
-        self.assertIn("gateway-unit", [row["shard"] for row in gateway])
-        integration = [row for row in gateway if row["shard"] != "gateway-unit"]
-        self.assertTrue(integration)
-        for row in integration:
-            self.assertEqual(script("packages", row["shard"]).split(), ["smg"], row["shard"])
-            # The step sets none of the values the plain run sets where a
-            # shard installs a tool: the two runs differ in the one value
-            # only while these shards install none.
-            self.assertEqual(row["needs"], "-", row["shard"])
+        self.assertEqual([row["shard"] for row in gateway], ["gateway-unit", "gateway-integration"])
+        self.assertEqual(script("packages", "gateway-integration").split(), ["smg"])
+        # The plain run sets SMG_REQUIRE_* according to the tools the shard
+        # installs. A tool-free shard keeps both runs on the same setup,
+        # with SMG_TEST_GRAND_CENTRAL as the sole difference.
+        self.assertEqual(gateway[1]["needs"], "-")
 
     def test_matrix_maps_matched_filters_to_shards(self):
         rows = shard_table()
@@ -550,7 +567,7 @@ class ShardTableTests(unittest.TestCase):
         gateway = json.loads(script("matrix", '["rust-gateway","rust-bindings"]', "false"))
         self.assertEqual(
             [r["shard"] for r in gateway],
-            ["gateway-unit", "gateway-1", "gateway-2", "gateway-3", "bindings"],
+            ["gateway-unit", "gateway-integration", "bindings"],
         )
         multimodal = json.loads(script("matrix", '["rust-multimodal"]', "false"))
         self.assertEqual(

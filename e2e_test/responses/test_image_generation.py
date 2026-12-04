@@ -517,7 +517,7 @@ class TestImageGenerationCloud(_ImageGenerationAssertions):
 @pytest.mark.e2e
 @pytest.mark.model("openai/gpt-oss-20b")
 class TestImageGenerationGrpcSglang(_ImageGenerationAssertions):
-    """``image_generation`` tool against local SGLang + gpt-oss via harmony (R6.3).
+    """``image_generation`` tool against local SGLang + gpt-oss, a Harmony-format model (R6.3).
 
     Failures here indicate a genuine R6.3 integration gap; file as R6.6
     follow-up rather than patching from this PR.

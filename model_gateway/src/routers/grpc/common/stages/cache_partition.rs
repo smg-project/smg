@@ -155,6 +155,12 @@ impl CachePartitionDemand {
         (!self.cache_salt || lists(CACHE_SALT)) && (!self.extra_key || lists(EXTRA_KEY))
     }
 
+    /// Which of the four demands this one is: the place of what the
+    /// gateway's value of a membership generation keeps a demand.
+    pub(crate) fn number(self) -> usize {
+        usize::from(self.cache_salt) + 2 * usize::from(self.extra_key)
+    }
+
     fn fields(self) -> &'static str {
         match (self.cache_salt, self.extra_key) {
             (true, true) => "cache_salt and extra_key",

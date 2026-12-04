@@ -1,16 +1,20 @@
 # Grand Central
 
-Grand Central chooses the worker that serves each request. You write the rules in a *policy spec*, a YAML or JSON document. The same Rust library runs inside a host process and behind a standalone gRPC service.
+Grand Central chooses the worker that serves each request.
+You write the rules in a *policy spec*, a YAML or JSON document.
+The same Rust library runs inside a host process and behind a standalone gRPC service.
 
 ## Try it
 
-Run one decision from a checkout. It needs no running service.
+Run one decision from a checkout.
+It needs no running service.
 
 ```sh
 cargo test -p smg-grand-central --locked --lib the_pick_orders_targets_best_first_and_names_the_survivors
 ```
 
-The test asks for a worker among three, with five, one and three requests in flight. It checks that the worker with one request comes first.
+The test asks for a worker among three, with five, one and three requests in flight.
+It checks that the worker with one request comes first.
 
 This policy spec describes the profile the test runs:
 
@@ -23,17 +27,31 @@ profiles:
     pick: best
 ```
 
-A *profile* is one way to choose a worker. A *binding* says which models use a profile. This spec has no bindings, so every model uses its one profile.
+A *profile* is one way to choose a worker.
+A *binding* says which models use a profile.
+This spec has no bindings, so every model uses its one profile.
 
 ## How a decision works
 
 A profile runs three steps over the workers that serve the request's model.
 
-1. **Filter.** Each filter drops workers that should not take the request. A *hard* filter may drop every worker. A *soft* filter steps aside when it would drop the last ones.
-2. **Score.** Each scorer rates the workers that are left from 0 to 1. Above, `least-requests` rates the worker with the fewest requests in flight highest.
-3. **Pick.** One picker chooses from the scores. A pick names the chosen worker and up to three alternates, best first.
+1. **Filter.**
+   Each filter drops workers that should not take the request.
+   A *hard* filter may drop every worker.
+   A *soft* filter steps aside when it would drop the last ones.
 
-A decision that finds no worker is a *shed*: a refusal that names its reason and a stage or constraint. As a rule it names the one that stopped the decision; a pair's shed can name another. By default a single profile first tries again with the overload veto lifted, then with liveness doubts lifted. See [Decisions and refusals](docs/guarantees.md#decisions-and-refusals).
+2. **Score.**
+   Each scorer rates the workers that are left from 0 to 1.
+   Above, `least-requests` rates the worker with the fewest requests in flight highest.
+
+3. **Pick.**
+   One picker chooses from the scores.
+   A pick names the chosen worker and up to three alternates, best first.
+
+A decision that finds no worker is a *shed*: a refusal that names its reason and a stage or constraint.
+As a rule it names the one that stopped the decision; a pair's shed can name another.
+By default a single profile first tries again with the overload veto lifted, then with liveness doubts lifted.
+See [Decisions and refusals](docs/guarantees.md#decisions-and-refusals).
 
 A profile can weigh one scorer over another:
 
@@ -48,11 +66,13 @@ profiles:
     pick: best
 ```
 
-The combined score is the weighted average of the scorers. A bare name has weight 1, so `least-load` counts for three quarters here.
+The combined score is the weighted average of the scorers.
+A bare name has weight 1, so `least-load` counts for three quarters here.
 
 ## Built-in stages
 
-A *stage* is one filter, scorer or picker. The [stages page](docs/stages.md) has each stage's rules, defaults and limits.
+A *stage* is one filter, scorer or picker.
+The [stages page](docs/stages.md) has each stage's rules, defaults and limits.
 
 ### Filters
 
@@ -102,11 +122,14 @@ A *stage* is one filter, scorer or picker. The [stages page](docs/stages.md) has
 
 ## Run it
 
-Start the SMG gateway with `--grand-central on` to route by Grand Central, in the gateway's own process. Add `--policy-spec FILE` to run a policy spec of your own. A gateway whose every router is a third-party provider's starts no engine: see [the options](docs/design.md#93-the-options).
+Start the SMG gateway with `--grand-central on` to route by Grand Central, in the gateway's own process.
+Add `--policy-spec FILE` to run a policy spec of your own.
+A gateway whose every router is a third-party provider's starts no engine: see [the options](docs/design.md#93-the-options).
 
 ### In a host process
 
-A host program links the library and decides in its own process. The example program is a small host:
+A host program links the library and decides in its own process.
+The example program is a small host:
 
 ```sh
 cargo run -p smg-grand-central --features in-process --example in_process
@@ -115,14 +138,18 @@ cargo run -p smg-grand-central --features in-process --example in_process
 It does three things:
 
 - It starts the engine once, over its worker registry (`InProcess::start`).
+
 - It asks for a worker with one call for each attempt of a request (`InProcess::place`).
+
 - It reports when each request went out and how it ended.
 
 A host that keeps its own list of workers can call `Engine::decide` directly, as the test under [Try it](#try-it) does.
 
 ### As a standalone service
 
-The service is one binary. Build it from a checkout with `protoc` installed. Save the first policy spec above as `policy.yaml` in the checkout root, then run:
+The service is one binary.
+Build it from a checkout with `protoc` installed.
+Save the first policy spec above as `policy.yaml` in the checkout root, then run:
 
 ```sh
 cargo build --release --locked -p smg-grand-central --features controller
@@ -133,14 +160,21 @@ target/release/smg-grand-central --controller-id controller-0 --spec-file policy
 ```
 
 - Register each worker with the `RegisterWorker` call on the control listener.
+
 - Ask for a worker with `Session` and `Decide` on the gateway listener.
+
 - The service checks a changed policy spec before it replaces the running one.
 
-[The controller's wire test](tests/controller_cases/decisions.rs) shows registration and the decision stream end to end. The service page lists every [flag](docs/service.md#start-the-service) and every [call](docs/service.md#a-gateway-that-calls-the-service).
+- An SMG gateway under the service places its pair router's token count itself.
+  [The service page](docs/service.md#a-gateway-that-calls-the-service) says why.
+
+[The controller's wire test](tests/controller_cases/decisions.rs) shows registration and the decision stream end to end.
+The service page lists every [flag](docs/service.md#start-the-service) and every [call](docs/service.md#a-gateway-that-calls-the-service).
 
 ## Presets
 
-A *preset* is a complete policy spec under a name. `PolicySpec::preset("least_load")` builds one.
+A *preset* is a complete policy spec under a name.
+`PolicySpec::preset("least_load")` builds one.
 
 | Preset | How it chooses |
 |---|---|
@@ -155,19 +189,31 @@ A *preset* is a complete policy spec under a name. `PolicySpec::preset("least_lo
 | `cache_aware` | Blends cache warm-up, prefix reuse and least load. |
 | `bucket` | Groups prefill prompts by size. |
 
-Each preset has one profile, the same three filters and a binding for every model. [Presets](docs/presets.md) shows each preset's spec.
+Each preset has one profile, the same three filters and a binding for every model.
+[Presets](docs/presets.md) shows each preset's spec.
 
 ## Extend it
 
 A host can add stages of its own in three ways:
 
-- **A Rust stage.** Implement `Filter`, `Scorer` or `Picker` and register it in the host's stage catalog. See [Register a Rust stage](docs/extending.md#register-a-rust-stage) and the [example program](../../examples/grand-central).
-- **A WebAssembly component.** Compile a component for the `smg:policy` package and load it in the host. See [Load a WebAssembly component](docs/extending.md#load-a-webassembly-component) and the [WIT file](contracts/smg-policy.wit). A policy spec can name a loaded component: see [Name a plugin in a spec](docs/extending.md#name-a-plugin-in-a-spec).
-- **A gRPC plugin.** Implement the `PolicyPlugin` service and let the host call it. See [Call a gRPC plugin](docs/extending.md#call-a-grpc-plugin) and the [service contract](contracts/policy_plugin.proto). A policy spec can name a loaded plugin of either kind.
+- **A Rust stage.**
+  Implement `Filter`, `Scorer` or `Picker` and register it in the host's stage catalog.
+  See [Register a Rust stage](docs/extending.md#register-a-rust-stage) and the [example program](../../examples/grand-central).
+
+- **A WebAssembly component.**
+  Compile a component for the `smg:policy` package and load it in the host.
+  See [Load a WebAssembly component](docs/extending.md#load-a-webassembly-component) and the [WIT file](contracts/smg-policy.wit).
+  A policy spec can name a loaded component: see [Name a plugin in a spec](docs/extending.md#name-a-plugin-in-a-spec).
+
+- **A gRPC plugin.**
+  Implement the `PolicyPlugin` service and let the host call it.
+  See [Call a gRPC plugin](docs/extending.md#call-a-grpc-plugin) and the [service contract](contracts/policy_plugin.proto).
+  A policy spec can name a loaded plugin of either kind.
 
 ## Reference
 
-[REFERENCE.md](REFERENCE.md) holds the detail. It still calls the policy spec "the policy document".
+[REFERENCE.md](REFERENCE.md) holds the detail.
+It still calls the policy spec "the policy document".
 
 - [The policy spec](docs/policy-spec.md): its fields, [bindings](docs/policy-spec.md#bindings) and [plans](docs/policy-spec.md#plans)
 - [Prefill and decode pairs](docs/policy-spec.md#prefill-and-decode) and [encode with a pair](docs/policy-spec.md#encode-with-a-pair)
@@ -181,21 +227,46 @@ A host can add stages of its own in three ways:
 
 ## Not built yet
 
-- An SMG gateway that asks a standalone service for an encode request or a gRPC pair. The pair router's token count and a pair's later decode are not asked either. Its HTTP routers ask for a single request, typed or streamed through, a multipart transcription and a pair.
-- An SMG gateway that asks a standalone service for a gRPC retry, or for a gRPC first attempt held to one runtime and transport. Its gRPC routes ask for every other first attempt.
-- An SMG gateway under a standalone service that presents its client certificate to a followed worker, or speaks HTTP/2 to one on a clear-text URL.
-- A binding that lists labels (`match.labels`) in an SMG gateway, and one under `pd-pair` or `epd` in any host. The standalone service takes the field, and so does a host whose stage catalog says that it holds labels.
-- A match on a prompt size, a header, a tenant or a priority beside three things. A spec with one is refused if it also has a routing key, a shadow or a `consistent-hash` scorer.
-- A pair plan beside such a match, outside one case. A `pd-pair` binding can match on a prompt size or a header where the engine runs in its host's own process. The `epd` plan, the standalone service, and a tenant, a priority or `override: allowed` on a pair's binding stay refused.
-- A decode profile chosen by the request. The `pd-pair` bindings that can take one model's requests name one decode profile and one `overload` block. They differ in `match` and in the prefill profile.
-- A second profile with `prefix-affinity` or `warmup-slice` beside such a match. The spec can hold one, and a pair's side cannot name it.
-- A sessions rule on a `pd-pair` binding beside such a match. Every host refuses it.
-- A binding that matches on a tenant or a priority in an SMG gateway. It refuses the field, and the engine takes it from a host that states that fact. The standalone service states both.
-- `admission` on a binding.
-- `override: allowed` in an SMG gateway and in the standalone service. Neither hands the engine a profile's name yet, and each refuses a spec that writes the word. A host that links the library can run it.
-- A `canary` on a pair. A `canary` by `tenants` in an SMG gateway, which states no request's tenant yet.
-- `--balance-uncached-credit` beside `--cache-index hash`, and the credit in the standalone service. Neither states what a worker holds of a prompt yet, and each refuses the setting. A gateway under the tree index runs it.
-- A plugin loaded with no host code. A policy spec names a plugin that host code loaded.
-- A prefill-decode pair with `manual` on one side and sticky sessions (`--routing-key-override`) on the other. A binding holds one sessions rule, so the gateway refuses to start. Run `manual` on both sides, run `consistent_hashing` in its place, or switch the override off.
+- An SMG gateway that asks a standalone service for an encode request that names its worker or carries no item.
 
-The reference has the [whole list](REFERENCE.md#what-is-not-built-yet).
+- An SMG gateway that asks a standalone service for a gRPC retry, or for a gRPC first attempt held to one runtime and transport.
+
+- An SMG gateway under a standalone service that presents its client certificate to a followed worker.
+
+- HTTP/2 on a clear-text URL to a followed worker that discovery did not find by an `http://` address.
+
+- An SMG gateway that presents a certificate of its own to a standalone service.
+
+- A match on a prompt size, a header, a tenant or a priority beside a target source in a routing key, a second `consistent-hash` profile, or one without `prefix_tokens`.
+
+- Such a match beside a shadow profile with `prefix-affinity` or `warmup-slice`.
+
+- A pair plan beside such a match in the standalone service, and `override: allowed` on such an `epd` binding or beside a pair's canary.
+
+- An encode profile, an `overload` block or labels chosen by the request, and a decode profile chosen by it under `epd` or beside a canary.
+
+- A canary's decode profile chosen by the request.
+
+- In the standalone service, two profiles with `prefix-affinity` or `warmup-slice` for one model beside such a match, where both read rows of their own.
+
+- A routing key, a shadow or the `consistent-hash` profile on a `pd-pair` or an `epd` binding beside such a match.
+
+- An admission that is on in the standalone service: [the admission step](docs/admission.md) is the design.
+
+- An admission's hold in an SMG gateway under a controller.
+
+- An admission's `share` under 1 beside `log-only`, a line that reads a signal, the `epd` plan and a binding's labels.
+
+- An admission beside a `rule_placed: untold` sessions rule.
+
+- An admission's rate limits: [the rate limit](docs/rate-limit.md) is the design.
+
+- `override: allowed` in an SMG gateway and in the standalone service.
+
+- A `canary` under `epd` in a spec that matches on a prompt size, a header, a tenant or a priority.
+
+- A plugin loaded with no host code.
+
+- A prefill-decode pair with `manual` on one side and sticky sessions (`--routing-key-override`) on the other.
+
+The reference says each case whole, with what refuses it and where it runs: the [whole list](REFERENCE.md#what-is-not-built-yet).

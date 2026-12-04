@@ -88,6 +88,7 @@ impl PolicySpec {
             signals: BTreeMap::new(),
             plugins: BTreeMap::new(),
             profiles,
+            admissions: BTreeMap::new(),
             plans: PlansSpec::default(),
             bindings: vec![BindingSpec {
                 profile: Some(name.to_string()),

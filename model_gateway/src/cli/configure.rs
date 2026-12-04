@@ -848,9 +848,12 @@ impl CliArgs {
                      the listed workers register first and the discovered ones join them"
                 ),
             ),
+            // Grand Central reads the file's classes for a request's
+            // priority band, with the scheduler on or off.
             (
                 self.serving.priority_scheduler_config.is_some()
-                    && !self.serving.priority_scheduler_enabled,
+                    && !self.serving.priority_scheduler_enabled
+                    && self.routing.grand_central != "on",
                 ignored(
                     "--priority-scheduler-config",
                     "without --priority-scheduler-enabled",
@@ -1247,6 +1250,7 @@ impl CliArgs {
 
         let builder = routing
             .zmq_engine_count(self.routing.zmq_engine_count)
+            .decode_zmq_engine_count(self.routing.decode_zmq_engine_count)
             .zmq_startup_timeout_secs(self.routing.zmq_startup_timeout_secs)
             .host(&self.routing.host)
             .port(self.routing.port)
@@ -1277,6 +1281,7 @@ impl CliArgs {
             .worker_wedge_secs(self.workers.worker_wedge_secs)
             .worker_stale_secs(self.workers.worker_stale_secs)
             .pd_admission_wait_secs(self.workers.pd_admission_wait_secs)
+            .disable_pd_admission(self.workers.disable_pd_admission)
             .disable_load_monitoring(self.workers.disable_load_monitoring)
             .engine_metrics(self.workers.engine_metrics)
             .multimodal_tensor_transport(self.workers.multimodal_tensor_transport)
@@ -1378,6 +1383,7 @@ impl CliArgs {
             .maybe_model_path(self.model.model_path.as_ref())
             .maybe_tokenizer_path(self.model.tokenizer_path.as_ref())
             .maybe_chat_template(self.model.chat_template.as_ref())
+            .trust_remote_code(self.model.trust_remote_code)
             .model_aliases(model_aliases)
             .maybe_oracle(oracle)
             .maybe_postgres(postgres)
@@ -1387,6 +1393,7 @@ impl CliArgs {
             .maybe_mcp_config_path(self.model.mcp_config_path.as_ref())
             .grand_central(self.routing.grand_central == "on")
             .maybe_grand_central_address(self.routing.grand_central_address.as_ref())
+            .maybe_grand_central_ca_cert_path(self.routing.grand_central_ca_cert_path.as_ref())
             .maybe_policy_spec_path(self.routing.policy_spec.as_ref())
             .retries(!self.serving.disable_retries)
             .upstream_http2(self.routing.upstream_http2)
@@ -1607,13 +1614,15 @@ impl CliArgs {
     /// or spawned.
     ///
     /// The stock stages are this gateway's own table of them
-    /// (`RouterConfig::stock_stages`), which says that a gateway lends its
+    /// (`RouterConfig::stage_table`), which says that a gateway lends its
     /// ring: the print is the document a gateway's own process runs. A
     /// standalone controller keeps its own ring and counts it in blocks.
     /// Its check refuses a prefix ring whose depth holds no whole block of
     /// the document's size, as under `--block-size 512`. It keys short a
     /// ring whose depth ends on none, as under `--block-size 100`. A depth
-    /// of whole blocks suits both.
+    /// of whole blocks suits both. Its check refuses the uncached credit
+    /// too (`--balance-uncached-credit`): its store keeps no pick's word of
+    /// what a worker holds.
     pub(crate) fn policy_spec_print(
         &self,
         prefill_urls: Vec<(String, Option<u16>)>,
@@ -1633,7 +1642,7 @@ impl CliArgs {
         };
         // A document this gateway's check refuses is still the one the flags
         // mean: it prints, with the check's word for what it refuses.
-        match config.hosted_policy(&document, RouterConfig::stock_stages()) {
+        match config.hosted_policy(&document, &config.stage_table(None)) {
             Ok(_) => PolicySpecPrint::Document(yaml),
             Err(refusal) => PolicySpecPrint::DocumentRefused {
                 document: yaml,

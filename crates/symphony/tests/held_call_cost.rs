@@ -2,8 +2,11 @@
 //! header before its brace, a key before its colon, a bare value before its end and the
 //! whitespace between them, and a hold that lasts many deltas allocates in proportion to the
 //! bytes fed: the reader keeps the buffer it holds them in and adds to it, where a fresh copy
-//! of everything held at every delta cost the square of the hold's length. A separate
-//! executable, so it can declare the counting allocator the pin needs.
+//! of everything held at every delta cost the square of the hold's length. A tag that ends at
+//! an angle holds its name up to the quote and its tail up to the angle, and a tail that lasts
+//! many deltas allocates in the same proportion: the name is handed on where its tag ends,
+//! where a copy of it at every delta of the tail cost its length times the tail's deltas. A
+//! separate executable, so it can declare the counting allocator the pin needs.
 
 #![expect(
     unsafe_code,
@@ -76,6 +79,42 @@ const HOLDS: [(&str, &str, &str); 7] = [
     ("call:f{k:[]", " ", "}"),
     // and after the arguments, between two pieces of text.
     ("call:f{}x", " ", "x"),
+];
+
+/// The tables whose tags end at an angle: each with its call as far as the name of the
+/// function tag, and what then leads from that name to the key of a parameter tag.
+const TAGGED: [(&str, &str, &str); 7] = [
+    (
+        "minimax_m2",
+        "<minimax:tool_call>\n<invoke name=\"",
+        "f\">\n<parameter name=\"",
+    ),
+    (
+        "steptml",
+        "<｜tool_calls_begin｜><｜tool_call_begin｜>function<｜tool_sep｜><steptml:invoke name=\"",
+        "f\"><steptml:parameter name=\"",
+    ),
+    (
+        "dots3",
+        "<dots_function_call>\n<invoke name=\"",
+        "f\">\n<parameter name=\"",
+    ),
+    ("minicpm5", "<function name=\"", "f\"><param name=\""),
+    (
+        "deepseek_v4.1",
+        "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"",
+        "f\">\n<｜DSML｜ parameter name=\"",
+    ),
+    (
+        "deepseek_v4",
+        "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"",
+        "f\">\n<｜DSML｜parameter name=\"",
+    ),
+    (
+        "deepseek_v3.2",
+        "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"",
+        "f\">\n<｜DSML｜parameter name=\"",
+    ),
 ];
 
 /// The bytes of one delta of a hold.
@@ -178,5 +217,38 @@ fn a_delta_that_repeats_the_opening_marker_allocates_in_proportion_to_its_bytes(
             "{table}: no call starts before its header's brace: {:?}",
             out.as_slice()
         );
+    }
+}
+
+/// A tag's tail is held behind its name, which the tag's end hands on. The name is as long as
+/// the tail here, so a copy of it at every delta would allocate two thousand times the bytes
+/// fed.
+#[test]
+fn a_tag_tail_that_lasts_many_deltas_allocates_in_proportion_to_the_bytes_fed() {
+    let name = "n".repeat(PIECE * PIECES);
+    let piece = "a".repeat(PIECE);
+    for (table, call, parameter) in TAGGED {
+        for start in [
+            format!("{call}{name}\""),
+            format!("{call}{parameter}{name}\""),
+        ] {
+            let tag = &start[..start.len() - name.len() - 1];
+            let mut out = Events::new();
+            let named = Table::named(table).expect("a table whose tags end at an angle");
+            let mut engine = engine(named, &start, &mut out);
+            let events = out.len();
+            let bytes = allocated(&mut engine, &vec![piece.as_str(); PIECES], &mut out);
+            assert_eq!(out.len(), events, "{table}, {tag:?}: the tail is held");
+            assert!(
+                bytes <= BOUND * PIECE * PIECES,
+                "{table}, {tag:?}: {PIECES} deltas of {PIECE} bytes allocated {bytes} bytes: \
+                 the name is not copied again at every delta of its tail"
+            );
+            allocated(&mut engine, &[">"], &mut out);
+            assert!(
+                out.len() > events,
+                "{table}, {tag:?}: the angle ends the tail"
+            );
+        }
     }
 }

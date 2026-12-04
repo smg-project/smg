@@ -86,6 +86,7 @@ mod records;
 mod reports;
 mod ring;
 mod sessions;
+mod trees;
 mod watches;
 
 /// How long a case waits for a decider before it fails.
@@ -249,7 +250,7 @@ pub(crate) fn preset(name: &str, generation: u64) -> AppliedSpec {
 /// whose view holds a boundary at every block, as deep as a request
 /// carries hashes. A decision that is named its rows can then read and
 /// write the engine's record of sent prefixes. Under a tree index such a
-/// decision reads no record, and a served controller lends no tree, so
+/// decision reads no record, and the bed's store is lent no tree, so
 /// the preset itself is named no holder here
 /// ([`a_served_request_named_its_rows_goes_by_load`]).
 pub(crate) fn keyed_cache_aware(generation: u64) -> AppliedSpec {
@@ -366,12 +367,25 @@ pub(crate) fn fleet(
 fn bed(
     spec: Option<AppliedSpec>,
     leads: bool,
-    (deciders, depth): (usize, usize),
+    slots: (usize, usize),
     steps: impl IntoIterator<Item = Step>,
 ) -> Bed {
     // The bed's store journals to a log of its own, as a replica's does:
     // the reader of who leads stands over that log.
-    let (store, feed) = journaled_at(&LeasePlace::Process, 0, deciders);
+    let journaled = journaled_at(&LeasePlace::Process, 0, slots.0);
+    bed_over(journaled, spec, leads, slots, steps)
+}
+
+/// [`bed`] over a journaled store the case made for its count of
+/// deciders, as the case left it: the fleet is written behind what the
+/// case did there.
+fn bed_over(
+    (store, feed): (Arc<MemoryStore>, Feed),
+    spec: Option<AppliedSpec>,
+    leads: bool,
+    (deciders, depth): (usize, usize),
+    steps: impl IntoIterator<Item = Step>,
+) -> Bed {
     let objects = holder(&store);
     let (workers, _sides) = fleet(&store, &objects);
     if let Some(spec) = spec {
@@ -727,7 +741,7 @@ async fn a_worker_whose_object_leaves_ready_is_passed_by_at_the_next_decision() 
     let (store, objects) = (Arc::clone(&bed.store), Arc::clone(&bed.reads.objects));
     let set = |worker: WorkerId, status: WorkerStatus| {
         if status == WorkerStatus::Draining {
-            let row = store.row(worker).expect("the row");
+            let row = objects.read_row(worker).expect("the row");
             assert!(objects.drain_row(&store, worker, row.revision));
         } else {
             stand(&objects, &store, worker, status);
@@ -886,11 +900,14 @@ async fn a_served_request_lands_where_its_prefix_was_sent() {
 
 /// Under a tree index a served decision that is named its rows reads and
 /// writes no record of sent prefixes: the `cache_aware` preset's. Its
-/// holders are the index's or a lent tree's, and a served controller lends
-/// no tree (`EventIndexes`). So on workers that publish no cache events
-/// the request is named no holder: the record holds no worker behind it,
-/// and the next request of its prefix goes by load, to another worker than
-/// the one a lease books.
+/// holders are the index's or a lent tree's, and this bed's store is lent
+/// neither, as an engine whose host keeps none. So on workers that publish
+/// no cache events the request is named no holder: the record holds no
+/// worker behind it, and the next request of its prefix goes by load, to
+/// another worker than the one a lease books. A controller's build lends
+/// its store the replica's own tree, and the request then lands where its
+/// prefix was sent
+/// ([`trees::a_served_request_under_a_tree_index_lands_where_its_prefix_was_sent`]).
 #[tokio::test]
 async fn a_served_request_named_its_rows_goes_by_load() {
     let mut bed = bed(Some(preset("cache_aware", 1)), true, (1, 8), []);
@@ -948,7 +965,7 @@ async fn sent_one_prefix() -> (Bed, WorkerId, WorkerFacts) {
     let mut bed = bed(Some(keyed_cache_aware(1)), true, (1, 8), []);
     let sent = picked(&bed.ask(hashed(1, 100)).await);
     assert_eq!(sent_prefixes(&bed), Some(vec![sent]));
-    let row = bed.store.row(sent).expect("the row");
+    let row = bed.reads.objects.read_row(sent).expect("the row");
     (bed, sent, row.facts)
 }
 
@@ -981,8 +998,8 @@ async fn a_worker_that_left_behind_an_apply_is_named_for_no_prefix_it_held_befor
     let next = keyed_cache_aware(2);
     bed.store.apply(next).expect("a later generation");
     assert_eq!(sent_prefixes(&bed), Some(vec![sent]));
-    let row = bed.store.row(sent).expect("the row");
-    bed.store.remove(sent, row.revision).expect("removed");
+    let row = bed.reads.objects.read_row(sent).expect("the row");
+    bed.store.remove_handed(row).expect("removed");
     assert_eq!(
         sent_prefixes(&bed),
         Some(Vec::new()),
@@ -1386,8 +1403,8 @@ async fn a_models_requests_are_decided_by_one_decider_in_the_order_they_were_han
 /// removal of a worker a world listed leaves between its store's write and
 /// its object's end.
 fn row_taken_out(bed: &Bed, worker: WorkerId) {
-    let row = bed.store.row(worker).expect("the row");
-    bed.store.remove(worker, row.revision).expect("removed");
+    let row = bed.reads.objects.read_row(worker).expect("the row");
+    bed.store.remove_handed(row).expect("removed");
     let listed = bed.store.snapshot().lists(worker);
     assert!(!listed, "the world lists it");
     assert!(!bed.store.lists(worker), "the table lists it");
@@ -1397,7 +1414,7 @@ fn row_taken_out(bed: &Bed, worker: WorkerId) {
 
 /// The bed's one worker of `role`: its fleet holds one a side.
 fn side_of(bed: &Bed, role: Role) -> WorkerId {
-    let (_, rows) = bed.store.all_rows();
+    let (_, rows) = bed.reads.objects.all_rows(&bed.store);
     let row = rows.iter().find(|row| row.facts.role == role);
     row.expect("the fleet holds one worker a side").id
 }
@@ -1458,7 +1475,7 @@ fn sides_of(answer: &proto::DecideAnswer) -> Vec<(u64, proto::Side, u32)> {
 /// objects count it.
 fn booked<const N: usize>(bed: &Bed, workers: [WorkerId; N]) -> [usize; N] {
     workers.map(|id| {
-        let row = bed.store.row(id).expect("the row");
+        let row = bed.reads.objects.read_row(id).expect("the row");
         let object = bed.reads.objects.registry().get_by_url(&row.facts.key);
         object.expect("its object").load()
     })

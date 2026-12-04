@@ -565,9 +565,11 @@ struct Router {
     decode_policy: Option<PolicyType>,
     decode_selector: HashMap<String, String>,
     decode_urls: Option<Vec<String>>,
+    decode_zmq_engine_count: Option<usize>,
     disable_circuit_breaker: bool,
     disable_health_check: bool,
     disable_load_monitoring: bool,
+    disable_pd_admission: bool,
     disable_retries: bool,
     disable_tokenizer_autoload: bool,
     /// The `discovery` mapping, read by the same rules as
@@ -592,6 +594,7 @@ struct Router {
     eviction_interval_secs: u64,
     grand_central: String,
     grand_central_address: Option<String>,
+    grand_central_ca_cert_path: Option<String>,
     grouped_dp_sticky: String,
     grpc_request_timeout_secs: u64,
     header_read_timeout_secs: u64,
@@ -738,6 +741,7 @@ struct Router {
     tokenizer_cache_l1_max_memory: usize,
     tokenizer_path: Option<String>,
     tool_call_parser: Option<String>,
+    trust_remote_code: bool,
     trust_tenant_header: bool,
     upstream_http2: bool,
     upstream_pool_idle_timeout_secs: u64,
@@ -1437,6 +1441,7 @@ impl Router {
             .connection_mode(self.connection_mode)
             .startup_worker_runtime_type(startup_worker_runtime_type)
             .zmq_engine_count(self.zmq_engine_count)
+            .decode_zmq_engine_count(self.decode_zmq_engine_count)
             .zmq_startup_timeout_secs(self.zmq_startup_timeout_secs)
             .max_payload_size(self.max_payload_size)
             .request_timeout_secs(self.request_timeout_secs)
@@ -1464,6 +1469,7 @@ impl Router {
             .load_monitor_interval_secs(self.load_monitor_interval)
             .load_monitor_interval_ms(self.load_monitor_interval_ms)
             .pd_admission_wait_secs(self.pd_admission_wait_secs)
+            .disable_pd_admission(self.disable_pd_admission)
             .max_concurrent_requests(self.max_concurrent_requests)
             .queue_size(self.queue_size)
             .queue_timeout_secs(self.queue_timeout_secs)
@@ -1548,6 +1554,7 @@ impl Router {
             .maybe_model_path(self.model_path.as_ref())
             .maybe_tokenizer_path(self.tokenizer_path.as_ref())
             .maybe_chat_template(self.chat_template.as_ref())
+            .trust_remote_code(self.trust_remote_code)
             .model_aliases(self.model_aliases.clone())
             .maybe_oracle(oracle)
             .maybe_postgres(postgres_config)
@@ -1557,6 +1564,7 @@ impl Router {
             .maybe_mcp_config_path(self.mcp_config_path.as_ref())
             .grand_central(grand_central)
             .maybe_grand_central_address(self.grand_central_address.as_ref())
+            .maybe_grand_central_ca_cert_path(self.grand_central_ca_cert_path.as_ref())
             .maybe_policy_spec_path(self.policy_spec.as_ref())
             .maybe_storage_hook_wasm_path(self.storage_hook_wasm_path.as_deref())
             .enable_wasm(self.enable_wasm)
@@ -1669,9 +1677,11 @@ impl Router {
         decode_policy = None,
         decode_selector = HashMap::new(),
         decode_urls = None,
+        decode_zmq_engine_count = None,
         disable_circuit_breaker = false,
         disable_health_check = false,
         disable_load_monitoring = false,
+        disable_pd_admission = false,
         disable_retries = false,
         disable_tokenizer_autoload = false,
         discovery = None,
@@ -1692,6 +1702,7 @@ impl Router {
         eviction_interval_secs = 120,
         grand_central = String::from("off"),
         grand_central_address = None,
+        grand_central_ca_cert_path = None,
         grouped_dp_sticky = String::from("off"),
         grpc_request_timeout_secs = 0,
         header_read_timeout_secs = 30,
@@ -1833,6 +1844,7 @@ impl Router {
         tokenizer_cache_l1_max_memory = 52428800,
         tokenizer_path = None,
         tool_call_parser = None,
+        trust_remote_code = false,
         trust_tenant_header = false,
         upstream_http2 = false,
         upstream_pool_idle_timeout_secs = 3,
@@ -1903,9 +1915,11 @@ impl Router {
         decode_policy: Option<PolicyType>,
         decode_selector: HashMap<String, String>,
         decode_urls: Option<Vec<String>>,
+        decode_zmq_engine_count: Option<usize>,
         disable_circuit_breaker: bool,
         disable_health_check: bool,
         disable_load_monitoring: bool,
+        disable_pd_admission: bool,
         disable_retries: bool,
         disable_tokenizer_autoload: bool,
         discovery: Option<Bound<'_, PyAny>>,
@@ -1926,6 +1940,7 @@ impl Router {
         eviction_interval_secs: u64,
         grand_central: String,
         grand_central_address: Option<String>,
+        grand_central_ca_cert_path: Option<String>,
         grouped_dp_sticky: String,
         grpc_request_timeout_secs: u64,
         header_read_timeout_secs: u64,
@@ -2067,6 +2082,7 @@ impl Router {
         tokenizer_cache_l1_max_memory: usize,
         tokenizer_path: Option<String>,
         tool_call_parser: Option<String>,
+        trust_remote_code: bool,
         trust_tenant_header: bool,
         upstream_http2: bool,
         upstream_pool_idle_timeout_secs: u64,
@@ -2193,9 +2209,11 @@ impl Router {
             decode_policy,
             decode_selector,
             decode_urls,
+            decode_zmq_engine_count,
             disable_circuit_breaker,
             disable_health_check,
             disable_load_monitoring,
+            disable_pd_admission,
             disable_retries,
             disable_tokenizer_autoload,
             discovery,
@@ -2216,6 +2234,7 @@ impl Router {
             eviction_interval_secs,
             grand_central,
             grand_central_address,
+            grand_central_ca_cert_path,
             grouped_dp_sticky,
             grpc_request_timeout_secs,
             header_read_timeout_secs,
@@ -2357,6 +2376,7 @@ impl Router {
             tokenizer_cache_l1_max_memory,
             tokenizer_path,
             tool_call_parser,
+            trust_remote_code,
             trust_tenant_header,
             upstream_http2,
             upstream_pool_idle_timeout_secs,

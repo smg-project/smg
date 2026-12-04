@@ -24,6 +24,7 @@ use image::DynamicImage;
 use ndarray::Array4;
 
 use crate::{
+    buffer_pool,
     encoder_inputs::{EncoderInput, ModelSpecificValue, PixelNorm, PreprocessedEncoderInputs},
     vision::{
         preprocessor_config::PreProcessorConfig,
@@ -174,9 +175,25 @@ impl PixtralProcessor {
         )
     }
 
+    /// The `(height, width)` an image has behind its resize.
+    fn resized_size(&self, image: &DynamicImage) -> (usize, usize) {
+        let (height, width) = self.get_resize_output_size(image.height(), image.width());
+        (height as usize, width as usize)
+    }
+
     /// One image resized to its target size, as its R, G and B planes back to
     /// back (`3 * height * width` bytes), with that `(height, width)`.
     fn planes_of(&self, image: &DynamicImage) -> Result<(Vec<u8>, (usize, usize)), TransformError> {
+        let (height, width) = self.resized_size(image);
+        let mut planes = plain_buffer(3 * height * width);
+        self.planes_into(image, &mut planes)?;
+        Ok((planes, (height, width)))
+    }
+
+    /// The planes of [`Self::planes_of`] written into `planes`, the
+    /// `3 * height * width` bytes of the image's size behind its resize:
+    /// every one of them is written.
+    fn planes_into(&self, image: &DynamicImage, planes: &mut [u8]) -> Result<(), TransformError> {
         let (width, height, rgb) = rgb_bytes(image);
         let (target_h, target_w) = self.get_resize_output_size(height as u32, width as u32);
         // An image already at its target size passes through, as the
@@ -190,11 +207,11 @@ impl PixtralProcessor {
             )
         };
         let pixels = target_h as usize * target_w as usize;
-        let mut planes = plain_buffer(3 * pixels);
+        debug_assert_eq!(planes.len(), 3 * pixels);
         let (r_plane, rest) = planes.split_at_mut(pixels);
         let (g_plane, b_plane) = rest.split_at_mut(pixels);
         RgbSplitter::detect().split(&resized, r_plane, g_plane, b_plane);
-        Ok((planes, (target_h as usize, target_w as usize)))
+        Ok(())
     }
 }
 
@@ -223,39 +240,45 @@ impl VisionPreProcessor for PixtralProcessor {
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         TransformError::if_empty(images)?;
 
-        let mut planes = Vec::with_capacity(images.len());
-        let mut original_sizes = Vec::with_capacity(images.len());
-        let mut feature_token_counts = Vec::with_capacity(images.len());
-        for image in images {
-            planes.push(self.planes_of(image)?);
-            original_sizes.push((image.height(), image.width()));
-            feature_token_counts.push(self.calculate_num_tokens(image.width(), image.height())?);
-        }
-
-        let max_height = planes.iter().map(|(_, (h, _))| *h).max().unwrap_or(0);
-        let max_width = planes.iter().map(|(_, (_, w))| *w).max().unwrap_or(0);
+        // Every image's size behind its resize, read ahead of the pixel work:
+        // a batch of one size is written once, into storage taken for all of
+        // it.
+        let sizes: Vec<_> = images
+            .iter()
+            .map(|image| self.resized_size(image))
+            .collect();
+        let max_height = sizes.iter().map(|(h, _)| *h).max().unwrap_or(0);
+        let max_width = sizes.iter().map(|(_, w)| *w).max().unwrap_or(0);
         let plane = max_height * max_width;
-        let batch_size = planes.len();
+        let batch_size = images.len();
+        let original_sizes = images
+            .iter()
+            .map(|image| (image.height(), image.width()))
+            .collect();
+        let mut feature_token_counts = Vec::with_capacity(batch_size);
         let shape = (batch_size, 3, max_height, max_width);
         let norm = PixelNorm {
             channel_block: plane,
             ..self.norm
         };
-        let encoder_input = if planes
-            .iter()
-            .all(|(_, size)| *size == (max_height, max_width))
-        {
-            // Every image at the batch's size: the bytes, a single image's
-            // moved rather than copied.
-            let batch = if let [(single, _)] = planes.as_mut_slice() {
-                std::mem::take(single)
+        let encoder_input = if sizes.iter().all(|size| *size == (max_height, max_width)) {
+            // Every image at the batch's size: the bytes, each image's planes
+            // written into its part of the batch. One image's tensor holds
+            // exactly its length: a cache that charges an entry its length can
+            // keep it. A larger batch's storage comes from the pool a sent
+            // tensor's bytes go back to; one shorter than the pool's smallest
+            // class is served and kept by that class.
+            let len = batch_size * 3 * plane;
+            let mut batch = if batch_size == 1 {
+                plain_buffer(len)
             } else {
-                let mut batch = Vec::with_capacity(batch_size * 3 * plane);
-                for (image_planes, _) in &planes {
-                    batch.extend_from_slice(image_planes);
-                }
-                batch
+                buffer_pool::take_kept_plain(len)
             };
+            for (image, image_planes) in images.iter().zip(batch.chunks_exact_mut(3 * plane)) {
+                self.planes_into(image, image_planes)?;
+                feature_token_counts
+                    .push(self.calculate_num_tokens(image.width(), image.height())?);
+            }
             EncoderInput::bytes(
                 Array4::from_shape_vec(shape, batch)
                     .map_err(|e| TransformError::ShapeError(e.to_string()))?,
@@ -267,6 +290,12 @@ impl VisionPreProcessor for PixtralProcessor {
             // padding is 0.0, a value no byte maps to. The batch is the
             // floats: every byte through the table a float destination would
             // apply, 0.0 beyond each image's own grid.
+            let mut planes = Vec::with_capacity(batch_size);
+            for image in images {
+                planes.push(self.planes_of(image)?);
+                feature_token_counts
+                    .push(self.calculate_num_tokens(image.width(), image.height())?);
+            }
             let table = norm.table_f32();
             let mut batch = scratch::take_f32(batch_size * 3 * plane);
             for ((image_planes, (height, width)), image) in
@@ -292,9 +321,9 @@ impl VisionPreProcessor for PixtralProcessor {
             )
         };
 
-        let image_sizes = planes
+        let image_sizes = sizes
             .iter()
-            .flat_map(|(_, (h, w))| [*h as i64, *w as i64])
+            .flat_map(|(h, w)| [*h as i64, *w as i64])
             .collect();
         Ok(
             PreprocessedEncoderInputs::new(encoder_input, feature_token_counts, original_sizes)

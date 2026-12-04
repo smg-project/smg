@@ -465,6 +465,55 @@ fn a_pair_that_states_a_demand_and_places_of_its_own_is_declined_under_the_place
     }
 }
 
+/// A pair's request that names its decode by a number beside no places of
+/// its decodes is declined under the number's name, and a hard demand it
+/// states is not judged ahead of that, at its first decision and at its
+/// decode decided again: a demand's cut would state places that the
+/// decodes' host never lent, and the number would count them. The request
+/// reads what it reads with no demand, whichever side its demand would
+/// leave nobody.
+#[test]
+fn a_pairs_number_beside_no_places_is_declined_ahead_of_its_demand() {
+    let numbered = |demands| Constraints {
+        target_worker: Some(0),
+        ..demanding(demands)
+    };
+    let pixels = Demands {
+        vision: true,
+        ..Demands::default()
+    };
+    let declined = ((ShedReason::PolicyDeclined, "target-worker"), None);
+    // No prefill takes images, then every prefill and the second decode
+    // alone, then no worker.
+    let fleets: [fn(usize, usize) -> bool; 3] = [
+        |side, _| side == 1,
+        |side, at| side == 0 || at == 1,
+        |_, _| false,
+    ];
+    for (fleet, sees) in fleets.into_iter().enumerate() {
+        let host = stating(2, 2, |side, at| FixedFacts {
+            vision: sees(side, at),
+            ..FixedFacts::default()
+        });
+        let held = prefill_alone(worker_id(host.prefills[0].as_ref()));
+        for (demands, stated) in [(pixels, "a demand"), (Demands::default(), "no demand")] {
+            let cx = numbered(demands);
+            let first = host.decide_among(&OPEN, 0, None, cx, [None, None]);
+            assert_eq!(
+                (shed_of(&first), side_of(&first)),
+                declined,
+                "{fleet}, {stated}"
+            );
+            let again = host.decide_among(&OPEN, 0, Some(&held), cx, [None, None]);
+            assert_eq!(
+                (shed_of(&again), side_of(&again)),
+                declined,
+                "{fleet}, {stated}, again"
+            );
+        }
+    }
+}
+
 /// Both sides of a pair take the hash ring their caller lends, each
 /// over its own list. The gateway hands a pair its model's one ring
 /// where either side's policy reads it
@@ -659,6 +708,87 @@ fn a_pair_that_scores_by_load_reads_the_reports_its_host_hands() {
         let call = host.asks_by(&classes, (seed, true), Some(queues(0, 3)));
         let again = *guard.decide_decode_under(&call, now).expect("a decision");
         assert_eq!(host.picked(&again), (2, 3), "seed {seed}");
+    }
+}
+
+/// Two pairs decided with no send between them take two decodes. The
+/// counts of sends take a pair's decode where its issue is told, so the
+/// second decision reads the first one's decode a request heavier. A
+/// route makes a decode's guard at the selection and sends the decode
+/// behind its prefill's answer. The pairs decided meanwhile read that
+/// pick, as the classic policy's do: it credits its winner inside the
+/// pick (`model_gateway/src/policies/least_load.rs:1127-1160`, at main
+/// `57e5dd111`).
+///
+/// Both decisions read one snapshot, sampled ahead of them
+/// ([`two_light_decodes`]). The prefill's send is counted at its
+/// dispatch, so both pairs take the idle prefill.
+#[test]
+fn a_second_pair_decided_ahead_of_the_firsts_decode_send_takes_another_decode() {
+    for seed in 0..16 {
+        let (host, classes) = of_presets("least_load", "least_load");
+        let loads = two_light_decodes();
+        // Both decisions stand behind the snapshot's sample: no report ends
+        // the first one's send.
+        let now = Instant::now() + Duration::from_millis(10);
+        let asks = host.asks_by(&classes, (seed, false), Some(Arc::clone(&loads)));
+        let first = DecisionGuard::decide_under(&host.engine, GatewayId::LOCAL, &asks, now)
+            .expect("a decision");
+        assert_eq!(host.picked(first.decision()), (2, 1), "seed {seed}");
+        // No send is said: the first pair's prefill has not answered.
+        let asks = host.asks_by(&classes, (seed + 64, false), Some(Arc::clone(&loads)));
+        let second = DecisionGuard::decide_under(&host.engine, GatewayId::LOCAL, &asks, now)
+            .expect("a decision");
+        assert_eq!(host.picked(second.decision()), (2, 3), "seed {seed}");
+    }
+}
+
+/// One snapshot of the workers' reports. The third prefill and the second
+/// decode report an empty queue, and the fourth decode one token in its
+/// queue. Every other worker waits on a long queue.
+fn two_light_decodes() -> Arc<LoadSnapshot> {
+    let mut loads = reports(2, 1);
+    for (url, load) in &mut loads {
+        if url == "grpc://decode-3:9000" {
+            *load = one_rank_load(1, 0.1, 1_000.0);
+        }
+    }
+    LoadSnapshot::from_loads_for_test(loads)
+}
+
+/// A decode asked again behind its prefill is counted where that call's
+/// issue is told, and its dispatch adds nothing. Two pairs state a later
+/// decode, and the first one's call takes the decode with the empty
+/// queue. The second pair's call comes ahead of that decode's send. It
+/// reads that decode a request heavier, and takes the decode with one
+/// token in its queue.
+///
+/// The first decode's dispatch is then said. Each of the two decodes
+/// holds one send, so a third pair's call takes the first again.
+#[test]
+fn a_decode_call_ahead_of_the_last_calls_send_takes_another_decode() {
+    for seed in 0..16 {
+        let (host, classes) = of_presets("least_load", "least_load");
+        let loads = two_light_decodes();
+        // Every call stands behind the snapshot's sample: no report ends a
+        // send.
+        let now = Instant::now() + Duration::from_millis(10);
+        // A pair whose prefill was sent, and the decode its call takes.
+        let called = |seed: u64| {
+            let asks = host.asks_by(&classes, (seed, true), Some(Arc::clone(&loads)));
+            let guard = DecisionGuard::decide_under(&host.engine, GatewayId::LOCAL, &asks, now);
+            let mut guard = guard.expect("a decision");
+            guard.dispatched(now);
+            let again = *guard.decide_decode_under(&asks, now).expect("a decision");
+            (guard, host.picked(&again).1)
+        };
+        let (mut first, decode) = called(seed);
+        assert_eq!(decode, 1, "seed {seed}");
+        let (_second, decode) = called(seed + 64);
+        assert_eq!(decode, 3, "seed {seed}: ahead of the first decode's send");
+        first.dispatched_decode(now);
+        let (_third, decode) = called(seed + 128);
+        assert_eq!(decode, 1, "seed {seed}: the dispatch adds nothing");
     }
 }
 
@@ -1435,26 +1565,30 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
     // One state of a side over a pool's records, under each start of its
     // list. The empty part hands it back, with the unmet demand it names
     // or none, and leaves its list. A part that states something holds it
-    // and its list as a single request's rule does.
+    // and its list as a single request's rule does. Neither touches the
+    // places its number counts.
     let told = |records: &PoolRecords, (places, stalled, held): Stated<'_>| {
         for start in starts {
-            for unmet in [None, Some(UnmetDemand::Vision)] {
+            for unmet in [None, Some(Unmet::Demand(UnmetDemand::Vision))] {
                 let stated = Beside {
                     places,
                     stalled,
                     held,
+                    counted: places,
                     unmet,
                 };
                 let mut kept = start.to_vec();
                 let side = stated.meeting(records, none, &mut kept);
                 let back = (side.places, side.stalled, side.held, side.unmet);
                 assert_eq!(back, (places, stalled, held, unmet), "{start:?}");
+                assert_eq!(side.counted, places, "{start:?}");
                 assert_eq!(kept, start, "{places:?}, {stalled:?}, {held:?}");
             }
             let stated = Beside {
                 places,
                 stalled,
                 held,
+                counted: places,
                 unmet: None,
             };
             for part in parts {
@@ -1466,12 +1600,13 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
                 let mut ruled = Vec::new();
                 let rule = match single::held_in(records, cx, &mut ruled) {
                     Ok(cx) => (cx.places, None),
-                    Err(unmet) => (places, Some(unmet)),
+                    Err(unmet) => (places, Some(Unmet::Demand(unmet))),
                 };
                 let mut kept = start.to_vec();
                 let side = stated.meeting(records, part, &mut kept);
                 let back = (side.places, side.stalled, side.held, side.unmet);
                 assert_eq!(back, (rule.0, stalled, held, rule.1), "{start:?}, {part:?}");
+                assert_eq!(side.counted, places, "{start:?}, {part:?}");
                 assert_eq!(kept, ruled, "{places:?}, {start:?}, {part:?}");
             }
         }
@@ -1578,11 +1713,16 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
             places,
             stalled: &[],
             held: &[],
+            counted: None,
             unmet: None,
         };
         let mut kept = vec![MARK];
         let side = stated.meeting(records, part, &mut kept);
-        let handed = (side.places, side.unmet);
+        let demand = side.unmet.map(|unmet| match unmet {
+            Unmet::Demand(demand) => demand,
+            other => panic!("a demand alone was judged: {other:?}"),
+        });
+        let handed = (side.places, demand);
         assert_eq!(handed, (back, unmet), "{places:?}, {part:?}");
         assert_eq!(kept, list, "{places:?}, {part:?}");
     }

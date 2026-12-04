@@ -4,7 +4,10 @@
 use std::{future::Future, time::Duration};
 
 use futures::stream::{FuturesUnordered, StreamExt};
-use reqwest::Client;
+use reqwest::{
+    header::{HeaderMap, CONTENT_TYPE},
+    Client,
+};
 
 use super::runtimes::{listed, GRPC_RUNTIMES};
 use crate::{
@@ -77,21 +80,66 @@ pub fn grpc_reachable_url(url: &str) -> Result<String, String> {
     }
 }
 
-/// Try HTTP health check (2xx response required).
+/// The content type every gRPC answer starts with, whatever codec it names
+/// behind it (`application/grpc+proto`, say).
+const GRPC_CONTENT_TYPE: &[u8] = b"application/grpc";
+
+/// The header a gRPC server states its own status in.
+const GRPC_STATUS: &str = "grpc-status";
+
+/// What the HTTP probe says of a 2xx answer that is a gRPC server's.
+const GRPC_ANSWER: &str = "Health check failed: the answer is a gRPC server's, by its headers";
+
+/// Whether an answer under `headers` is a gRPC server's: its content type
+/// is a gRPC one, in any case, or it states a gRPC status. A gRPC server
+/// answers a path it does not serve with the HTTP status 200 and states its
+/// refusal in those headers, so the HTTP status alone reads its port as an
+/// HTTP worker's.
+fn answers_grpc(headers: &HeaderMap) -> bool {
+    let grpc_content = headers.get(CONTENT_TYPE).is_some_and(|content| {
+        let head = content.as_bytes().get(..GRPC_CONTENT_TYPE.len());
+        head.is_some_and(|head| head.eq_ignore_ascii_case(GRPC_CONTENT_TYPE))
+    });
+    grpc_content || headers.contains_key(GRPC_STATUS)
+}
+
+/// Try HTTP health check (2xx response required). A 2xx answer that is a
+/// gRPC server's by its headers, its content type or its own status, is
+/// refused: the port is no HTTP worker's. It sends no API key: a
+/// registration that holds the worker's key sends it on its own probes.
 pub async fn try_http_reachable(
     url: &str,
     timeout_secs: u64,
     client: &Client,
 ) -> Result<(), String> {
-    let health_url = http_health_url(url)?;
+    http_reachable_with(url, timeout_secs, client, None).await
+}
 
-    client
-        .get(&health_url)
-        .timeout(Duration::from_secs(timeout_secs))
+/// [`try_http_reachable`] with the worker's API key, where its registration
+/// states one. The key is sent as a bearer token, as on every later request
+/// to the worker, so an engine whose health route asks for the key answers
+/// the check. The error names the status and no part of the request.
+pub(super) async fn http_reachable_with(
+    url: &str,
+    timeout_secs: u64,
+    client: &Client,
+    api_key: Option<&str>,
+) -> Result<(), String> {
+    let health_url = http_health_url(url)?;
+    let timeout = Duration::from_secs(timeout_secs);
+    let mut request = client.get(&health_url).timeout(timeout);
+    if let Some(key) = api_key {
+        request = request.bearer_auth(key);
+    }
+
+    let answer = request
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
         .map_err(|e| format!("Health check failed: {}", e.without_url()))?;
+    if answers_grpc(answer.headers()) {
+        return Err(GRPC_ANSWER.to_string());
+    }
 
     Ok(())
 }

@@ -1,5 +1,13 @@
 use super::*;
-use crate::observability::metrics::test_support::render_with_recorder;
+use crate::{
+    config::types::PolicyConfig,
+    observability::metrics::test_support::render_with_recorder,
+    policies::PolicyRegistry,
+    routers::common::{
+        place_request::callers::limiting_tokens_on,
+        placement::tests::{heard_request, Heard},
+    },
+};
 
 #[test]
 fn buffered_usage_extracts_chat_responses_and_messages_with_cache_fields() {
@@ -524,4 +532,269 @@ fn tenant_usage_target_renders_prometheus_series_cleanly() {
         !rendered.contains("tenant=\"team-b\",model=\"qwen-32b\",endpoint=\"chat\",token_type="),
         "unreported response must not mint smg_tenant_tokens_total:\n{rendered}"
     );
+}
+
+/// The last word a hearing stage heard of a request.
+fn last_heard(heard: &Heard) -> String {
+    let heard = heard.lock().expect("the stage heard");
+    heard.last().cloned().unwrap_or_default()
+}
+
+/// A registry whose callers' word says the spec in force limits tokens. No
+/// spec that validates states such a limit yet, so the word is set by hand.
+fn limiting_tokens() -> PolicyRegistry {
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    limiting_tokens_on(&policies);
+    policies
+}
+
+/// A completions answer carries chat's `usage`, whole and streamed. It is
+/// read for a request's end, and the tenant metrics' routes stay three.
+#[test]
+fn a_completions_answer_is_read_as_chats_and_the_metrics_routes_stay_three() {
+    assert!(reads_usage(COMPLETIONS_ROUTE));
+    assert!(!is_usage_route(COMPLETIONS_ROUTE));
+    for route in [CHAT_COMPLETIONS_ROUTE, RESPONSES_ROUTE, MESSAGES_ROUTE] {
+        assert!(reads_usage(route) && is_usage_route(route), "{route}");
+    }
+    for route in [
+        "/generate",
+        "/v1/embeddings",
+        "/v1/classify",
+        "/v1/rerank",
+        "/v1/messages/count_tokens",
+    ] {
+        assert!(!reads_usage(route), "{route}");
+    }
+
+    let usage = ReportedUsage {
+        input_tokens: 3,
+        output_tokens: 2,
+        cached_tokens: None,
+        cache_write_tokens: None,
+    };
+    assert_eq!(
+        extract_buffered_usage(
+            COMPLETIONS_ROUTE,
+            br#"{"choices":[{"text":"a"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#,
+        ),
+        Some(usage)
+    );
+
+    let mut tracker = SseUsageTracker::new(COMPLETIONS_ROUTE);
+    tracker.feed(
+        b"data: {\"choices\":[{\"text\":\"a\"}]}\n\n\
+          data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n\
+          data: [DONE]\n\n",
+    );
+    // What the events reported so far is what a clean end is recorded with.
+    assert_eq!(tracker.reported(), Some(usage));
+    assert_eq!(tracker.finish_clean(), UsageOutcome::Reported(usage));
+}
+
+/// Under a spec that limits tokens, a whole answer states its tokens on its
+/// request's end where a stage hears that end, on the four routes the
+/// reader reads. The cached tokens of a Messages answer are part of its
+/// prompt's. An answer to another route and one that carries no usage state
+/// none: zero stays the word for a count nobody stated.
+#[test]
+fn a_whole_answer_states_its_tokens_on_a_heard_end() {
+    let limited = limiting_tokens();
+    let chat: &[u8] = br#"{"id":"a","usage":{"prompt_tokens":7,"completion_tokens":9}}"#;
+    let cases: [(&str, &[u8], &str); 6] = [
+        (CHAT_COMPLETIONS_ROUTE, chat, "completed Ok 200 in 7 out 9"),
+        (COMPLETIONS_ROUTE, chat, "completed Ok 200 in 7 out 9"),
+        (
+            RESPONSES_ROUTE,
+            br#"{"usage":{"input_tokens":5,"output_tokens":3}}"#,
+            "completed Ok 200 in 5 out 3",
+        ),
+        (
+            MESSAGES_ROUTE,
+            br#"{"usage":{"input_tokens":4,"cache_read_input_tokens":2,"cache_creation_input_tokens":1,"output_tokens":6}}"#,
+            "completed Ok 200 in 7 out 6",
+        ),
+        ("/generate", chat, "completed Ok 200"),
+        (
+            CHAT_COMPLETIONS_ROUTE,
+            br#"{"id":"no-usage"}"#,
+            "completed Ok 200",
+        ),
+    ];
+    for (route, body, word) in cases {
+        let (heard, guard, end) = heard_request();
+        read_whole(route, body, None, &end, limited.callers());
+        end.report(200, || true);
+        drop((end, guard));
+        assert_eq!(last_heard(&heard), word, "{route}");
+    }
+}
+
+/// A request's end takes an answer's tokens under a spec that limits tokens
+/// and under no other. Under a spec with no such limit a handle that a
+/// stage hears through states none, whole or streamed, and no observer
+/// stands to scan its stream. A tenant's stream is scanned for the tenant
+/// alone there.
+#[test]
+fn a_heard_end_under_no_limit_of_tokens_states_none() {
+    let unlimited = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let callers = unlimited.callers();
+    let answer = br#"{"usage":{"prompt_tokens":7,"completion_tokens":9}}"#;
+
+    let (heard, guard, end) = heard_request();
+    assert!(!end.is_empty());
+    assert!(!end_reads(CHAT_COMPLETIONS_ROUTE, &end, callers));
+    read_whole(CHAT_COMPLETIONS_ROUTE, answer, None, &end, callers);
+    assert!(
+        StreamUsageObserver::for_readers(None, CHAT_COMPLETIONS_ROUTE, &end, callers).is_none()
+    );
+    end.report(200, || true);
+    drop((end, guard));
+    assert_eq!(last_heard(&heard), "completed Ok 200");
+
+    let (heard, guard, end) = heard_request();
+    let target = TenantUsageTarget::new(Arc::from("team-a"), "m", CHAT_COMPLETIONS_ROUTE, "chat");
+    let mut observer =
+        StreamUsageObserver::for_readers(Some(target), CHAT_COMPLETIONS_ROUTE, &end, callers)
+            .expect("a tenant's stream is scanned");
+    observer.feed(b"data: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n");
+    observer.state(&end);
+    end.report(200, || true);
+    drop((end, guard));
+    assert_eq!(last_heard(&heard), "completed Ok 200");
+}
+
+/// A count past the room of a request's end saturates there.
+#[test]
+fn a_count_past_the_room_of_a_requests_end_saturates() {
+    let limited = limiting_tokens();
+    let (heard, guard, end) = heard_request();
+    let past = u64::from(u32::MAX) + 5;
+    let body = format!(r#"{{"usage":{{"prompt_tokens":{past},"completion_tokens":1}}}}"#);
+    read_whole(
+        CHAT_COMPLETIONS_ROUTE,
+        body.as_bytes(),
+        None,
+        &end,
+        limited.callers(),
+    );
+    end.report(200, || true);
+    drop((end, guard));
+    assert_eq!(last_heard(&heard), "completed Ok 200 in 4294967295 out 1");
+}
+
+/// The option off: an empty handle asks for no reading of its own, under a
+/// limit of tokens too. A whole answer with a tenant's target is recorded
+/// for that tenant as it was before a request's end read it too, reported
+/// or not.
+#[test]
+fn a_whole_answer_under_an_empty_handle_is_read_for_its_tenant_alone() {
+    let limited = limiting_tokens();
+    let callers = limited.callers();
+    let rendered = render_with_recorder(|| {
+        let empty = RequestEnd::default();
+        let answer = br#"{"usage":{"prompt_tokens":10,"completion_tokens":5}}"#;
+        assert!(!end_reads(CHAT_COMPLETIONS_ROUTE, &empty, callers));
+        read_whole(CHAT_COMPLETIONS_ROUTE, answer, None, &empty, callers);
+
+        let reported =
+            TenantUsageTarget::new(Arc::from("team-a"), "m", CHAT_COMPLETIONS_ROUTE, "chat");
+        read_whole(
+            CHAT_COMPLETIONS_ROUTE,
+            answer,
+            Some(&reported),
+            &empty,
+            callers,
+        );
+
+        let unreported =
+            TenantUsageTarget::new(Arc::from("team-b"), "m", CHAT_COMPLETIONS_ROUTE, "chat");
+        let no_usage = br#"{"id":"no-usage"}"#;
+        read_whole(
+            CHAT_COMPLETIONS_ROUTE,
+            no_usage,
+            Some(&unreported),
+            &empty,
+            callers,
+        );
+    });
+
+    for expected in [
+        "smg_tenant_tokens_total{tenant=\"team-a\",model=\"m\",endpoint=\"chat\",token_type=\"input\"} 10",
+        "smg_tenant_tokens_total{tenant=\"team-a\",model=\"m\",endpoint=\"chat\",token_type=\"output\"} 5",
+        "smg_tenant_token_usage_outcomes_total{tenant=\"team-a\",model=\"m\",endpoint=\"chat\",outcome=\"reported\"} 1",
+        "smg_tenant_token_usage_outcomes_total{tenant=\"team-b\",model=\"m\",endpoint=\"chat\",outcome=\"unreported\"} 1",
+    ] {
+        assert!(
+            rendered.lines().any(|line| line == expected),
+            "missing `{expected}` in:\n{rendered}"
+        );
+    }
+    assert!(
+        !rendered.contains("tenant=\"team-b\",model=\"m\",endpoint=\"chat\",token_type="),
+        "an answer with no usage mints no tokens:\n{rendered}"
+    );
+}
+
+/// One reading of a whole answer feeds both readers: under a spec that
+/// limits tokens the tenant's series and the request's end hold the same
+/// counts.
+#[test]
+fn one_reading_of_a_whole_answer_feeds_its_tenant_and_its_end() {
+    let limited = limiting_tokens();
+    let mut word = String::new();
+    let rendered = render_with_recorder(|| {
+        let (heard, guard, end) = heard_request();
+        let target = TenantUsageTarget::new(Arc::from("team-a"), "m", MESSAGES_ROUTE, "messages");
+        let answer =
+            br#"{"usage":{"input_tokens":4,"cache_read_input_tokens":2,"output_tokens":6}}"#;
+        read_whole(
+            MESSAGES_ROUTE,
+            answer,
+            Some(&target),
+            &end,
+            limited.callers(),
+        );
+        end.report(200, || true);
+        drop((end, guard));
+        word = last_heard(&heard);
+    });
+
+    assert_eq!(word, "completed Ok 200 in 6 out 6");
+    for expected in [
+        "smg_tenant_tokens_total{tenant=\"team-a\",model=\"m\",endpoint=\"messages\",token_type=\"input\"} 6",
+        "smg_tenant_tokens_total{tenant=\"team-a\",model=\"m\",endpoint=\"messages\",token_type=\"output\"} 6",
+        "smg_tenant_tokens_total{tenant=\"team-a\",model=\"m\",endpoint=\"messages\",token_type=\"cached\"} 2",
+        "smg_tenant_token_usage_outcomes_total{tenant=\"team-a\",model=\"m\",endpoint=\"messages\",outcome=\"reported\"} 1",
+    ] {
+        assert!(
+            rendered.lines().any(|line| line == expected),
+            "missing `{expected}` in:\n{rendered}"
+        );
+    }
+}
+
+/// A stream no tenant reads is scanned for its request's end alone: only
+/// under a spec that limits tokens, where a stage hears that end, on a
+/// route the reader reads. What its events reported is stated ahead of the
+/// end's report.
+#[test]
+fn a_streams_observer_for_its_end_stands_under_a_heard_end_on_a_read_route() {
+    let limited = limiting_tokens();
+    let callers = limited.callers();
+    let empty = RequestEnd::default();
+    assert!(
+        StreamUsageObserver::for_readers(None, CHAT_COMPLETIONS_ROUTE, &empty, callers).is_none()
+    );
+
+    let (heard, guard, end) = heard_request();
+    assert!(StreamUsageObserver::for_readers(None, "/generate", &end, callers).is_none());
+    let mut observer = StreamUsageObserver::for_readers(None, COMPLETIONS_ROUTE, &end, callers)
+        .expect("a heard end under a limit of tokens, on a route the reader reads");
+    observer.feed(b"data: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n");
+    observer.state(&end);
+    end.report(200, || true);
+    observer.finish_clean();
+    drop((end, guard));
+    assert_eq!(last_heard(&heard), "completed Ok 200 in 3 out 2");
 }

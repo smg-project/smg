@@ -1,11 +1,12 @@
 //! What the Responses id generator, the read of a rerank answer, the strict
 //! schema walk, the cleanup of a replayed history, the merge of the root
-//! messages of a chat request and the read of the text of message evidence
-//! allocate, pinned at today's counts, so the next change that formats an id
-//! or a path piece by piece, copies the keys of an answer or the call ids of a
-//! history, builds a new text for every merged message, or lets the text of
-//! the evidence grow push by push, fails a test rather than moving a number
-//! inside a benchmark's noise.
+//! messages of a chat request, the read of the text of message evidence and
+//! the path a refused body is answered with allocate, pinned at today's
+//! counts, so the next change that formats an id or a path piece by piece,
+//! copies the keys of an answer or the call ids of a history, builds a new
+//! text for every merged message, or lets the text of the evidence grow push
+//! by push, fails a test rather than moving a number inside a benchmark's
+//! noise.
 //! A separate executable, so it can declare the counting allocator the pins
 //! need.
 
@@ -167,6 +168,79 @@ fn walking_a_pinned_strict_schema_allocates_nothing() {
     assert_eq!(
         calls, 0,
         "a schema that holds the rule is walked without an allocation"
+    );
+}
+
+/// The path a refused body is answered with is one text extended in place, so
+/// what a refusal allocates grows with the doublings of its buffers.
+#[cfg(feature = "axum")]
+#[test]
+fn refusing_a_body_allocates_by_the_doublings_of_its_path() {
+    use axum::{
+        body::{to_bytes, Body},
+        extract::FromRequest,
+        http::{Request, StatusCode},
+    };
+    use openai_protocol::validated::ValidatedJson;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("a runtime of one thread");
+    // The heads differ from one to the next, so the path shows their order.
+    let heads_of = |heads: usize| {
+        ["a", "b", "c"]
+            .into_iter()
+            .cycle()
+            .take(heads)
+            .collect::<Vec<_>>()
+    };
+    let posted = |heads: usize| {
+        let key = heads_of(heads).join(": ");
+        Request::builder()
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::from(format!("{{\"metadata\":{{\"{key}\":5}}}}")))
+            .expect("the request builds")
+    };
+    let read = |request: Request<Body>| {
+        runtime.block_on(ValidatedJson::<ChatCompletionRequest>::from_request(
+            request,
+            &(),
+        ))
+    };
+    // Warm: what the first read of a thread sets up is not the pin's.
+    assert!(read(posted(2)).is_err(), "a number is no text of metadata");
+    let calls_of = |heads: usize| {
+        let request = posted(heads);
+        let (refused, calls) = allocations_during(|| read(request));
+        let response = refused.err().expect("a number is no text of metadata");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = runtime
+            .block_on(to_bytes(response.into_body(), usize::MAX))
+            .expect("the answer is read");
+        let answer: Value = serde_json::from_slice(&body).expect("the answer is JSON");
+        let path = format!("metadata.{}", heads_of(heads).join("."));
+        assert_eq!(
+            answer.pointer("/error/param").and_then(Value::as_str),
+            Some(path.as_str()),
+            "the path of {heads} heads holds them in order, a dot between two"
+        );
+        calls
+    };
+    let two = calls_of(2);
+    let (small, large) = (calls_of(1_000), calls_of(8_000));
+    eprintln!("allocation calls per refusal: {two}, {small} and {large}");
+    assert!(
+        small <= two + 32,
+        "a longer path costs the doublings of its buffers: {small} against {two}"
+    );
+    assert!(
+        large <= small + 8,
+        "eight times the path costs three more doublings of each buffer: {large} against {small}"
+    );
+    assert!(
+        large > small,
+        "the count sees the path grow: {large} against {small}"
     );
 }
 

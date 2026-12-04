@@ -102,7 +102,7 @@ fn a_told_change_leaves_its_object_standing_and_one_row_in_three_places() {
     let removed = leader.objects.remove(&leader.store, row.id, row.revision);
     assert_eq!(removed, Some(MembershipChange::Removed { id: row.id }));
     follow(&standby, &leader);
-    assert_eq!(standby.store.by_key(A), None);
+    assert_eq!(standby.objects.read_row_under(A), None);
     assert_eq!(standby.object(A), None);
     assert!(standby.objects.is_empty());
 }
@@ -130,23 +130,26 @@ fn a_standbys_own_write_is_lost_at_its_leaders_next_snapshot() {
     let epoch = leader.store.epoch();
     let (store, objects) = (&standby.store, &standby.objects);
     assert!(!objects.follow_at(store, at(epoch), epoch, change, row));
-    let stale = store.by_key(A).expect("the row stands");
+    let stale = objects.told_row_under(store, A).expect("the row stands");
     assert_eq!(stale.revision, 1, "nothing of the event is laid");
     // The applier starts again from the leader's snapshot.
-    assert!(objects.restore_from(store, leader.store.checkpoint()));
+    assert!(objects.restore_from(store, leader.objects.checkpoint(&leader.store)));
     assert_eq!(standby.object(B), None, "the standby's own write is gone");
-    assert_eq!(store.by_key(B), None);
+    assert_eq!(objects.read_row_under(B), None);
     let object = standby.object(A).expect("the leader's row has its object");
-    assert_eq!(objects.row_of(&object), leader.store.by_key(A));
+    assert_eq!(
+        objects.row_of(&object),
+        leader.objects.told_row_under(&leader.store, A)
+    );
     assert_eq!(objects.len(), 1);
 }
 
 /// The locks in their order. Behind the store's write of an event and
 /// ahead of the put, the holder's turn is held, the store's membership
-/// lock is free and its table holds the row, and the registry does not
+/// lock is free and its table holds the member, and the registry does not
 /// list the row's object yet. Behind the event the turn is free. A
 /// removal is told to the store first too: behind the store's write the
-/// turn is held, the table holds the row no more, and the registry lists
+/// turn is held, the table holds the member no more, and the registry lists
 /// the row's object still. The object leaves behind that write.
 #[test]
 fn the_holders_turn_is_held_over_the_stores_write_and_no_lock_of_the_store_over_the_put() {
@@ -158,7 +161,7 @@ fn the_holders_turn_is_held_over_the_stores_write_and_no_lock_of_the_store_over_
         let (within, read) = (Rc::clone(&standby), Rc::clone(&seen));
         on_let_go(move || {
             let turn = within.objects.turn.is_locked();
-            let table = within.store.by_key(A).is_some();
+            let table = !within.store.members().is_empty();
             read.set(Some((turn, table, within.object(A).is_some())));
         });
         seen
@@ -209,7 +212,7 @@ fn a_followed_write_that_takes_a_row_out_is_counted_until_its_objects_end() {
     assert_eq!(removed, Some(MembershipChange::Removed { id: row.id }));
     assert!(counted(&|| follow(&standby, &leader)), "a removal");
     for (name, lay) in LAYS {
-        let cut = leader.store.checkpoint();
+        let cut = leader.objects.checkpoint(&leader.store);
         let laid = || assert!(lay(&standby.objects, &standby.store, cut.clone()));
         assert!(counted(&laid), "{name}");
     }
@@ -217,14 +220,14 @@ fn a_followed_write_that_takes_a_row_out_is_counted_until_its_objects_end() {
 
 /// A cut laid whole takes the holder's turn ahead of the store's write,
 /// by a restore and by a watch's snapshot. While another holds the turn
-/// the call waits there, and the store stands as it was. Behind the
+/// the call waits there, and no object stands for its row. Behind the
 /// turn the cut is laid, and its row has its object.
 #[test]
 fn a_cut_laid_whole_waits_for_the_holders_turn() {
     for (name, lay) in LAYS {
         let (leader, standby) = (Replica::new(), Replica::new());
         leader.upsert(facts(1, "gold"));
-        let cut = leader.store.checkpoint();
+        let cut = leader.objects.checkpoint(&leader.store);
         let (store, objects) = (&standby.store, &standby.objects);
         let (laid, done) = mpsc::channel();
         let turn = objects.turn.lock();
@@ -239,7 +242,7 @@ fn a_cut_laid_whole_waits_for_the_holders_turn() {
                 Err(mpsc::RecvTimeoutError::Timeout),
                 "{name}"
             );
-            assert_eq!(store.by_key(A), None, "{name}: the cut waits");
+            assert!(standby.object(A).is_none(), "{name}: the cut waits");
             drop(turn);
             assert!(call.join().expect("the call ends"), "{name}");
         });
@@ -249,25 +252,29 @@ fn a_cut_laid_whole_waits_for_the_holders_turn() {
 
 /// A watch's snapshot tells a row's age too. A row whose object stands
 /// keeps the instant it was admitted at, as it stood and with facts
-/// changed under its id. The table's row and the row read back from
-/// the object state the first instant. A restore keeps none: its row
-/// takes the cut's.
+/// changed under its id. The row read back from the object states the
+/// first instant, by its entry and by a door's read. A restore keeps
+/// none: its row takes the cut's.
 #[test]
 fn a_watch_snapshots_row_keeps_the_instant_its_object_holds() {
     let (told, watching) = (Replica::new(), Replica::new());
     told.upsert(facts(1, "gold"));
     let (store, objects) = (&watching.store, &watching.objects);
-    assert!(objects.watch_from(store, told.store.checkpoint()));
-    let admitted = store.by_key(A).expect("the snapshot's row").admitted_at;
+    assert!(objects.watch_from(store, told.objects.checkpoint(&told.store)));
+    let admitted = objects.read_row_under(A).expect("the snapshot's row");
+    let admitted = admitted.admitted_at;
     let later = || {
-        let mut cut = told.store.checkpoint();
+        let mut cut = told.objects.checkpoint(&told.store);
         cut.rows[0].admitted_at += Duration::from_secs(5);
         cut
     };
     let instants = || {
         let object = watching.object(A).expect("the row's object");
         let read = objects.row_of(&object).expect("its row");
-        (read.admitted_at, store.by_key(A).map(|row| row.admitted_at))
+        (
+            read.admitted_at,
+            objects.read_row_under(A).map(|row| row.admitted_at),
+        )
     };
     // The row as it stood: its object stays, and its instant.
     assert!(objects.watch_from(store, later()));
@@ -283,31 +290,33 @@ fn a_watch_snapshots_row_keeps_the_instant_its_object_holds() {
 }
 
 /// A watch's snapshot keeps the instant a row's object holds, and not
-/// the table's. The store is handed a snapshot around the holder that
-/// states a later instant, so the table's row and the object's entry
-/// differ. The holder's next snapshot states the entry's instant, on
-/// the table's row and on the row read back from the object.
+/// one the store kept. The store is handed a snapshot around the holder
+/// that states a later instant: that door keeps the row it lays, so the
+/// store's row and the object's entry differ. The holder's next
+/// snapshot states the entry's instant on the row read back from the
+/// object, and leaves the store no row.
 #[test]
-fn a_watch_snapshot_keeps_its_objects_instant_where_the_table_holds_another() {
+fn a_watch_snapshot_keeps_its_objects_instant_where_the_store_kept_another() {
     let (told, watching) = (Replica::new(), Replica::new());
     told.upsert(facts(1, "gold"));
     let (store, objects) = (&watching.store, &watching.objects);
-    assert!(objects.watch_from(store, told.store.checkpoint()));
-    let admitted = store.by_key(A).expect("the snapshot's row").admitted_at;
+    assert!(objects.watch_from(store, told.objects.checkpoint(&told.store)));
+    let admitted = objects.read_row_under(A).expect("the snapshot's row");
+    let admitted = admitted.admitted_at;
     let later = |by: u64| {
-        let mut cut = told.store.checkpoint();
+        let mut cut = told.objects.checkpoint(&told.store);
         cut.rows[0].admitted_at += Duration::from_secs(by);
         cut
     };
     // The store's own door, around the holder.
     assert!(store.watch_from(later(5)));
     let around = store.by_key(A).expect("the row stands").admitted_at;
-    assert_ne!(around, admitted, "the table's row moved");
+    assert_ne!(around, admitted, "the store's row moved");
     assert!(objects.watch_from(store, later(9)));
     let object = watching.object(A).expect("the row's object");
     let read = objects.row_of(&object).expect("its row");
-    let table = store.by_key(A).map(|row| row.admitted_at);
-    assert_eq!((read.admitted_at, table), (admitted, Some(admitted)));
+    assert_eq!(read.admitted_at, admitted);
+    assert_eq!(store.by_key(A), None, "the holder's snapshot keeps no row");
 }
 
 /// A watch's snapshot reads the instant a row keeps inside the holder's
@@ -320,10 +329,10 @@ fn a_watch_snapshot_reads_the_instant_it_keeps_inside_the_holders_turn() {
     let (told, watching) = (Replica::new(), Replica::new());
     told.upsert(facts(1, "gold"));
     let (store, objects) = (&watching.store, &watching.objects);
-    assert!(objects.watch_from(store, told.store.checkpoint()));
-    let mut stated = store.by_key(A).expect("the snapshot's row");
+    assert!(objects.watch_from(store, told.objects.checkpoint(&told.store)));
+    let mut stated = objects.read_row_under(A).expect("the snapshot's row");
     stated.admitted_at += Duration::from_secs(5);
-    let mut cut = told.store.checkpoint();
+    let mut cut = told.objects.checkpoint(&told.store);
     cut.rows[0].admitted_at += Duration::from_secs(9);
     let (laid, done) = mpsc::channel();
     let turn = objects.turn.lock();
@@ -344,9 +353,7 @@ fn a_watch_snapshot_reads_the_instant_it_keeps_inside_the_holders_turn() {
     });
     let object = watching.object(A).expect("the row's object");
     let read = objects.row_of(&object).expect("its row");
-    let table = store.by_key(A).map(|row| row.admitted_at);
-    let kept = stated.admitted_at;
-    assert_eq!((read.admitted_at, table), (kept, Some(kept)));
+    assert_eq!(read.admitted_at, stated.admitted_at);
 }
 
 /// The wire tells a row's age, so each event's row comes with an
@@ -376,6 +383,47 @@ fn a_row_told_in_place_keeps_the_instant_it_was_admitted_at() {
     }
 }
 
+/// A row told in place states what its leader wrote of a decision's
+/// facts: whether the worker takes images, and its demand facts. The
+/// standby's holder lays the row again under its object's id, and the
+/// list it lends next states both as told.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_row_told_in_place_lends_the_decision_facts_its_leader_wrote() {
+    use crate::engine::{DemandFacts, Role};
+
+    let (leader, standby) = (Replica::new(), Replica::new());
+    leader.upsert(facts(1, "gold"));
+    follow(&standby, &leader);
+    let object = standby.object(A);
+    let id = standby.one_row(A).id;
+    // What the standby's holder lends of the model's one worker: its id,
+    // whether it takes images, and the window it states.
+    let lends = || {
+        let registry = standby.objects.registry();
+        let generation = registry
+            .model_generation("m")
+            .expect("the model's generation");
+        let lent = standby.objects.lent(&generation, Role::Single);
+        let stated = lent.facts.expect("the holder lends facts");
+        assert_eq!(stated.len(), 1);
+        (stated[0].id, stated[0].vision, stated[0].demands.window)
+    };
+    assert_eq!(lends(), (Some(id), true, 0));
+
+    leader.upsert(WorkerFacts {
+        vision: false,
+        demand_facts: DemandFacts {
+            window: 4_096,
+            ..DemandFacts::default()
+        },
+        ..facts(1, "gold")
+    });
+    follow(&standby, &leader);
+    assert_eq!(standby.object(A), object, "in place");
+    assert_eq!(lends(), (Some(id), false, 4_096));
+}
+
 /// An event the store does not take lays nothing: here one at an epoch
 /// that is not the next. The object that stands stays in the registry,
 /// and it states the row the table holds.
@@ -395,7 +443,10 @@ fn an_event_the_store_does_not_take_lays_nothing() {
     assert_eq!(standby.store.epoch(), 1, "the store took nothing");
     assert!(Arc::ptr_eq(&stood, &stands()), "the object that stood");
     let object = standby.object(A).expect("the row's object");
-    let table = standby.store.by_key(A).expect("the row stands");
+    let table = standby
+        .objects
+        .told_row_under(&standby.store, A)
+        .expect("the row stands");
     assert_eq!(table.facts, facts(1, "gold"));
     assert_eq!(standby.objects.row_of(&object), Some(table));
 }
@@ -441,24 +492,25 @@ fn a_removal_the_store_does_not_take_leaves_its_object_as_it_stood() {
 }
 
 /// A removal the store does not take reads no row of the store. The
-/// standby's table is handed a patch of the row around the holder, as a
-/// decided change, so the table's row and the object's differ. A removal
-/// out of place leaves the object as it stood: it states the row it
-/// stated, and not the one the store holds under the id.
+/// standby's store is handed a patch of the row around the holder, by
+/// the entry that takes the row before, so the member stands a revision
+/// past its object. A removal out of place leaves the object as it
+/// stood: it states the row it stated.
 #[test]
 fn a_removal_the_store_does_not_take_reads_no_row_of_the_store() {
     let (leader, standby) = (Replica::new(), Replica::new());
     leader.upsert(facts(1, "gold"));
     follow(&standby, &leader);
     let row = standby.one_row(A);
-    let mut around = row.clone();
+    let (mut around, mut before) = (row.clone(), row.clone());
     around.facts = facts(1, "iron");
     around.revision += 1;
     let epoch = standby.store.epoch() + 1;
     let patch = MembershipChange::Relabelled { id: row.id };
-    standby.store.follow(at(epoch), epoch, patch, Some(around));
-    let table = standby.store.row(row.id).expect("the row stands");
-    assert_eq!(table.facts, facts(1, "iron"), "the table's row moved");
+    let store = &standby.store;
+    store.follow_handed(at(epoch), epoch, patch, Some(around), Some(&mut before));
+    let moved = store.told_status(row.id, row.revision + 1);
+    assert!(moved.is_some(), "the member moved a revision on");
     let kept = object_kept(&standby);
     let removal = MembershipChange::Removed { id: row.id };
     assert!(!hand(&standby, 2, removal, None), "out of place");
@@ -503,7 +555,11 @@ fn a_told_change_answers_whether_the_store_took_it() {
     let (change, row) = told(&leader);
     assert!(hand(&standby, 1, change, row.clone()), "a row");
     assert!(!hand(&standby, 0, change, row), "a row told again");
-    let id = standby.store.by_key(A).expect("the row stands").id;
+    let id = standby
+        .objects
+        .read_row_under(A)
+        .expect("the row stands")
+        .id;
     let (from, to) = (WorkerStatus::Pending, WorkerStatus::Ready);
     let status = MembershipChange::StatusChanged { id, from, to };
     assert!(!hand(&standby, 2, status, None), "a status out of place");
@@ -535,7 +591,10 @@ fn a_told_status_is_on_the_object_when_the_event_returns() {
         MembershipChange::StatusChanged { id, from, to },
         None,
     );
-    let table = standby.store.by_key(A).expect("the row stands");
+    let table = standby
+        .objects
+        .told_row_under(&standby.store, A)
+        .expect("the row stands");
     assert_eq!(table.status, WorkerStatus::Ready);
     let object = standby.object(A).expect("the row's object");
     assert_eq!(standby.objects.row_of(&object), Some(table));
@@ -624,75 +683,41 @@ fn a_status_handed_with_a_row_fits_no_table() {
     let (leader, standby) = (Replica::new(), Replica::new());
     leader.upsert(facts(1, "gold"));
     follow(&standby, &leader);
-    let row = standby.store.by_key(A).expect("the row stands");
+    let row = standby
+        .objects
+        .told_row_under(&standby.store, A)
+        .expect("the row stands");
     let (id, from, to) = (row.id, WorkerStatus::Pending, WorkerStatus::Ready);
     let status = MembershipChange::StatusChanged { id, from, to };
     let epoch = standby.store.epoch() + 1;
     standby.store.follow(at(epoch), epoch, status, Some(row));
     assert_eq!(standby.store.epoch() + 1, epoch, "no write landed");
-    let table = standby.store.by_key(A).map(|row| row.status);
+    let table = standby
+        .objects
+        .told_row_under(&standby.store, A)
+        .map(|row| row.status);
     assert_eq!(table, Some(from), "the status stands");
     assert!(standby.statuses().is_empty(), "no status is told");
 }
 
-/// While the table stands, a debug build holds the models a standby's
-/// holder hands with a told status to the ones its table's row serves,
-/// as on a leader. Here another writer of the registry set the object's
-/// models behind its build: the told status that hands them stops.
-#[cfg(debug_assertions)]
-#[test]
-#[should_panic(
-    expected = "the models a holder read off its object are the ones the table's row serves"
-)]
-fn a_told_status_that_hands_models_the_table_does_not_hold_stops_a_debug_build() {
-    let (leader, standby) = (Replica::new(), Replica::new());
-    leader.upsert(facts(1, "gold"));
-    follow(&standby, &leader);
-    refresh(&standby);
-    let id = standby.store.by_key(A).expect("the row stands").id;
-    let (from, to) = (WorkerStatus::Pending, WorkerStatus::Ready);
-    hand(
-        &standby,
-        1,
-        MembershipChange::StatusChanged { id, from, to },
-        None,
-    );
-}
-
-/// The debug hold reads past the first model: a followed status that
-/// hands a part of the models its table's row serves stops too.
-#[cfg(debug_assertions)]
-#[test]
-#[should_panic(
-    expected = "the models a holder read off its object are the ones the table's row serves"
-)]
-fn a_followed_status_that_hands_a_part_of_the_tables_models_stops_a_debug_build() {
-    let (leader, standby) = (Replica::new(), Replica::new());
-    leader.upsert(facts(1, "gold"));
-    follow(&standby, &leader);
-    let id = standby.store.by_key(A).expect("the row stands").id;
-    let (from, to) = (WorkerStatus::Pending, WorkerStatus::Ready);
-    let epoch = standby.store.epoch() + 1;
-    let part: Arc<[String]> = ["m".to_owned()].into();
-    standby
-        .store
-        .status_followed(at(epoch), epoch, id, from, to, Some(part));
-}
-
 /// A gateway's watcher's store tells no entry: it is handed no list with
-/// a told status and is held to nothing. A status told behind a refresh
-/// of the worker's models is taken, in a debug build too.
+/// a told status. A status told behind a refresh of the worker's models
+/// is taken.
 #[test]
 fn a_host_that_tells_no_entry_takes_a_told_status_behind_a_refresh() {
     let (leader, watcher) = (Replica::new(), Replica::untold());
     leader.upsert(facts(1, "gold"));
     follow(&watcher, &leader);
     refresh(&watcher);
-    let id = watcher.store.by_key(A).expect("the row stands").id;
+    let id = watcher
+        .objects
+        .read_row_under(A)
+        .expect("the row stands")
+        .id;
     let (from, to) = (WorkerStatus::Pending, WorkerStatus::Ready);
     let status = MembershipChange::StatusChanged { id, from, to };
     assert!(hand(&watcher, 1, status, None), "a status");
-    let table = watcher.store.by_key(A).map(|row| row.status);
+    let table = watcher.store.told().status(id);
     assert_eq!(table, Some(WorkerStatus::Ready));
 }
 
@@ -711,7 +736,10 @@ fn a_refused_tell_leaves_the_object_at_the_status_its_row_holds() {
     let revision = registry.get(&id).expect("it stands").revision();
     let statuses = || {
         let object = registry.get(&id).expect("it stands").status();
-        let table = replica.store.by_key(A).expect("the row stands");
+        let table = replica
+            .objects
+            .told_row_under(&replica.store, A)
+            .expect("the row stands");
         (object, table.status)
     };
     // The registry's state machine moves the object ahead of a tell,
@@ -772,7 +800,11 @@ fn a_tell_between_an_appliers_two_holds_leaves_object_and_table_at_one_status() 
     assert!(hand(&standby, 1, told, None), "the leader's status lands");
     let registry = standby.objects.registry();
     let object = registry.get(&id).expect("it stands").status();
-    let table = standby.store.by_key(A).expect("the row stands").status;
+    let table = standby
+        .objects
+        .told_row_under(&standby.store, A)
+        .expect("the row stands")
+        .status;
     assert_eq!(
         (object, table),
         (ObjectStatus::NotReady, WorkerStatus::NotReady),
@@ -837,7 +869,10 @@ fn a_row_a_told_change_takes_out_is_told_in_the_status_the_table_holds() {
         let revision = registry.get(&id).expect("it stands").revision();
         let ready = |_: &Arc<dyn Worker>| ((), Some(ObjectStatus::Ready));
         registry.apply_if_revision(&id, revision, ready);
-        let stood = standby.store.by_key(A).expect("the row stands");
+        let stood = standby
+            .objects
+            .told_row_under(&standby.store, A)
+            .expect("the row stands");
         assert_eq!(stood.status, WorkerStatus::Pending, "the table's word");
         let read = standby.objects.row_of(&id).expect("the object's row");
         assert_eq!(read.status, WorkerStatus::Ready, "the object's word");
@@ -856,19 +891,18 @@ fn a_row_a_told_change_takes_out_is_told_in_the_status_the_table_holds() {
 /// The row a standby's holder hands before a told change states the
 /// models its row stated, as on a leader. Here another writer of the
 /// registry set the object's models behind its build: the told removal
-/// and the told next life behind it hand the row the table holds, the
-/// standby's own log is told that row, and a debug build's hold of the
-/// handed row to the table's stands.
+/// and the told next life behind it hand the row as it was stated, and
+/// the standby's own log is told that row.
 #[test]
-fn a_told_change_behind_a_refresh_hands_the_row_its_table_holds() {
+fn a_told_change_behind_a_refresh_hands_the_row_as_it_was_stated() {
     for next_life in [false, true] {
         let (leader, standby) = (Replica::new(), Replica::new());
         leader.upsert(facts(1, "gold"));
         follow(&standby, &leader);
         refresh(&standby);
-        let stood = standby.store.by_key(A).expect("the row stands");
         let id = standby.object(A).expect("the row's object");
         let read = standby.objects.row_of(&id).expect("the object's row");
+        let stood = standby.objects.row_before(read.id).expect("the row before");
         assert_ne!(read.facts.models, stood.facts.models, "the cards moved");
         if next_life {
             leader.upsert(facts(2, "gold"));
@@ -884,10 +918,9 @@ fn a_told_change_behind_a_refresh_hands_the_row_its_table_holds() {
 }
 
 /// A gateway's watcher follows through the same entry, and its store
-/// tells no entry: the row its holder hands is held to the table's there
-/// too. Its refresh of a worker's models sets a fact of the object behind
-/// the build, and the row before states the models its row stated: a told
-/// next life and a told removal are taken behind it, in a debug build too.
+/// tells no entry. Its refresh of a worker's models sets a fact of the
+/// object behind the build, and the row before states the models its row
+/// stated: a told next life and a told removal are taken behind it.
 #[test]
 fn a_host_that_tells_no_entry_takes_a_told_change_behind_a_refresh() {
     let (leader, watcher) = (Replica::new(), Replica::untold());
@@ -918,10 +951,13 @@ fn a_restores_rows_have_their_objects_when_it_returns() {
     assert!(standby.object(B).is_some());
     leader.upsert(facts(1, "gold"));
     leader.upsert(facts(1, "iron"));
-    let cut = leader.store.checkpoint();
+    let cut = leader.objects.checkpoint(&leader.store);
     assert!(standby.objects.restore_from(&standby.store, cut));
     let object = standby.object(A).expect("the cut's row has its object");
-    assert_eq!(standby.objects.row_of(&object), leader.store.by_key(A));
+    assert_eq!(
+        standby.objects.row_of(&object),
+        leader.objects.told_row_under(&leader.store, A)
+    );
     assert_eq!(standby.object(B), None, "a row the cut drops");
     assert_eq!(standby.objects.len(), 1);
 }
@@ -949,7 +985,7 @@ fn a_cut_laid_whole_dates_each_rows_status_anew() {
         // A lay that kept the time would read an instant ahead of this wait.
         thread::sleep(Duration::from_millis(2));
         let lays = Instant::now();
-        let cut = leader.store.checkpoint();
+        let cut = leader.objects.checkpoint(&leader.store);
         assert!(lay(&standby.objects, &standby.store, cut), "{name}");
         assert!(lays <= since(), "{name}: dated at the lay");
     }
@@ -964,11 +1000,11 @@ fn a_cut_that_names_an_id_under_another_address_ends_its_first_object() {
     for (name, lay) in LAYS {
         let (leader, standby) = (Replica::new(), Replica::new());
         leader.upsert(facts(1, "gold"));
-        let cut = leader.store.checkpoint();
+        let cut = leader.objects.checkpoint(&leader.store);
         assert!(lay(&standby.objects, &standby.store, cut), "{name}");
         let first = standby.object(A).expect("the first object");
         // The same id, under another address.
-        let mut cut = leader.store.checkpoint();
+        let mut cut = leader.objects.checkpoint(&leader.store);
         let id = cut.rows[0].id;
         cut.rows[0].facts = WorkerFacts {
             key: B.to_owned(),
@@ -1006,10 +1042,10 @@ fn a_cut_that_swaps_two_rows_addresses_leaves_each_row_its_object() {
             engine: B.to_owned(),
             ..facts(1, "gold")
         });
-        let cut = leader.store.checkpoint();
+        let cut = leader.objects.checkpoint(&leader.store);
         assert!(lay(&standby.objects, &standby.store, cut), "{name}");
         // Each id under the other's address.
-        let mut cut = leader.store.checkpoint();
+        let mut cut = leader.objects.checkpoint(&leader.store);
         let (one, two) = (cut.rows[0].facts.clone(), cut.rows[1].facts.clone());
         (cut.rows[0].facts, cut.rows[1].facts) = (two, one);
         let swapped = cut.rows.clone();
@@ -1035,7 +1071,7 @@ fn a_cut_that_names_an_id_twice_lays_its_last_row_alone() {
     for (name, lay) in LAYS {
         let (leader, standby) = (Replica::new(), Replica::new());
         leader.upsert(facts(1, "gold"));
-        let mut cut = leader.store.checkpoint();
+        let mut cut = leader.objects.checkpoint(&leader.store);
         let first = cut.rows.first().expect("the leader's row").clone();
         let id = first.id;
         // The same id again, under another address.
@@ -1063,27 +1099,31 @@ fn a_cut_that_names_an_id_twice_lays_its_last_row_alone() {
 
 /// A cut laid whole lays its own rows and reads none back to lay an
 /// object, by a restore and by a watch's snapshot. Where the store lets
-/// the cut's locks go, ahead of the lay, the table's row is changed
-/// around the holder. The object states the cut's row.
+/// the cut's locks go, ahead of the lay, the member is changed around
+/// the holder, by the entry that is handed the cut's row. The object
+/// states the cut's row.
 #[test]
-fn a_cut_laid_whole_lays_its_own_row_where_the_table_moved_behind_its_write() {
+fn a_cut_laid_whole_lays_its_own_row_where_the_member_moved_behind_its_write() {
     for (name, lay) in LAYS {
         let (leader, standby) = (Replica::new(), Rc::new(Replica::new()));
         leader.upsert(facts(1, "gold"));
-        let cut = leader.store.checkpoint();
+        let cut = leader.objects.checkpoint(&leader.store);
         let row = cut.rows.first().expect("the leader's row").clone();
-        // A patch of the row, handed to the store itself.
+        // A patch of the row, handed to the store itself with the cut's
+        // row before it.
         let (within, mut moved) = (Rc::clone(&standby), row.clone());
         on_let_go(move || {
+            let mut before = moved.clone();
             moved.facts = facts(1, "iron");
             moved.revision += 1;
             let epoch = within.store.epoch() + 1;
             let patch = MembershipChange::Relabelled { id: moved.id };
-            within.store.follow(at(epoch), epoch, patch, Some(moved));
+            let store = &within.store;
+            store.follow_handed(at(epoch), epoch, patch, Some(moved), Some(&mut before));
         });
         assert!(lay(&standby.objects, &standby.store, cut), "{name}");
-        let table = standby.store.by_key(A).expect("the row stands");
-        assert_eq!(table.facts, facts(1, "iron"), "{name}: the table moved");
+        let moved = standby.store.told_status(row.id, row.revision + 1);
+        assert!(moved.is_some(), "{name}: the member moved a revision on");
         let object = standby.object(A).expect("the row's object");
         assert_eq!(standby.objects.row_of(&object), Some(row), "{name}");
     }
@@ -1103,12 +1143,16 @@ fn a_cuts_statuses_are_on_the_objects_when_it_is_laid() {
         // The leader readies the row, and the standby is not told.
         let id = leader.one_row(A).id;
         leader.objects.connect_row(&leader.store, id, 1);
-        let cut = leader.store.checkpoint();
+        let cut = leader.objects.checkpoint(&leader.store);
         assert!(lay(&standby.objects, &standby.store, cut), "{name}");
         assert_eq!(standby.object(A).as_ref(), Some(&stood), "{name}");
         let row = standby.objects.row_of(&stood).expect("its row");
         assert_eq!(row.status, WorkerStatus::Ready, "{name}");
-        assert_eq!(Some(row), leader.store.by_key(A), "{name}");
+        assert_eq!(
+            Some(row),
+            leader.objects.told_row_under(&leader.store, A),
+            "{name}"
+        );
     }
 }
 
@@ -1127,7 +1171,7 @@ fn a_watch_snapshots_rows_have_their_objects_when_it_returns() {
     watching.upsert(other());
     told.upsert(facts(1, "gold"));
     let (store, objects) = (&watching.store, &watching.objects);
-    assert!(objects.watch_from(store, told.store.checkpoint()));
+    assert!(objects.watch_from(store, told.objects.checkpoint(&told.store)));
     let stands = || {
         let id = watching
             .object(A)
@@ -1138,12 +1182,12 @@ fn a_watch_snapshots_rows_have_their_objects_when_it_returns() {
         )
     };
     let (row, stood) = stands();
-    assert_eq!(row, told.store.by_key(A));
+    assert_eq!(row, told.objects.told_row_under(&told.store, A));
     assert_eq!(watching.object(B), None, "a row the snapshot drops");
     assert_eq!(objects.len(), 1);
     // A second snapshot, with one row more.
     told.upsert(other());
-    assert!(objects.watch_from(store, told.store.checkpoint()));
+    assert!(objects.watch_from(store, told.objects.checkpoint(&told.store)));
     assert!(Arc::ptr_eq(&stood, &stands().1), "the object that stood");
     assert!(watching.object(B).is_some(), "the row the snapshot brings");
     assert_eq!(objects.len(), 2);
@@ -1183,7 +1227,11 @@ fn a_standbys_holder_keeps_a_lane_for_each_told_row_that_asks_for_events() {
     let lane = |id| tables.holds_lane(id, 0);
     leader.upsert(asking(A, true));
     follow(&standby, &leader);
-    let row = leader.store.by_key(A).expect("the leader's row").id;
+    let row = leader
+        .objects
+        .read_row_under(A)
+        .expect("the leader's row")
+        .id;
     assert!(lane(row), "a told row that asks");
     leader.upsert(asking(A, false));
     follow(&standby, &leader);
@@ -1191,7 +1239,7 @@ fn a_standbys_holder_keeps_a_lane_for_each_told_row_that_asks_for_events() {
     leader.upsert(asking(A, true));
     follow(&standby, &leader);
     assert!(lane(row), "told asking again");
-    let stands = leader.store.by_key(A).expect("the leader's row");
+    let stands = leader.objects.read_row_under(A).expect("the leader's row");
     assert_eq!(stands.id, row, "in place");
     let removed = leader
         .objects
@@ -1204,20 +1252,20 @@ fn a_standbys_holder_keeps_a_lane_for_each_told_row_that_asks_for_events() {
 
 /// A removal the store does not take keeps the lane its row holds, with
 /// the block heard for it, and the overload verdict of the object that
-/// stands: a removal call over a row the table moved around the holder,
+/// stands: a removal call over a member that moved around the holder,
 /// and a followed removal out of place.
 #[test]
 fn a_removal_the_store_does_not_take_keeps_its_lane_and_its_verdict() {
     type Removal = fn(&Replica, &WorkerRow) -> bool;
     let removals: [(&str, Removal); 2] = [
         ("a removal call", |replica, row| {
-            let mut around = row.clone();
+            let (mut around, mut before) = (row.clone(), row.clone());
             around.facts.priority = 7;
             around.revision += 1;
             let epoch = replica.store.epoch() + 1;
             let patch = MembershipChange::Relabelled { id: row.id };
-            replica.store.follow(at(epoch), epoch, patch, Some(around));
             let (store, objects) = (&replica.store, &replica.objects);
+            store.follow_handed(at(epoch), epoch, patch, Some(around), Some(&mut before));
             objects.remove(store, row.id, row.revision).is_some()
         }),
         ("a followed removal", |replica, row| {
@@ -1252,13 +1300,13 @@ fn a_cut_laid_whole_leaves_a_lane_for_each_row_that_asks_for_events() {
         let lane = |id| tables.holds_lane(id, 0);
         // A row of the standby's own, which the cut drops.
         standby.upsert(asking(B, true));
-        let dropped = standby.store.by_key(B).expect("its own row").id;
+        let dropped = standby.objects.read_row_under(B).expect("its own row").id;
         assert!(lane(dropped), "{name}");
         leader.upsert(asking(A, true));
         leader.upsert(asking("http://c:8000", false));
-        let cut = leader.store.checkpoint();
+        let cut = leader.objects.checkpoint(&leader.store);
         assert!(lay(&standby.objects, &standby.store, cut), "{name}");
-        let asks = leader.store.by_key(A).expect("the cut's row").id;
+        let asks = leader.objects.read_row_under(A).expect("the cut's row").id;
         assert!(lane(asks), "{name}: a row of the cut that asks");
         assert!(!lane(dropped), "{name}: a row the cut drops");
         assert_eq!(tables.lanes(), 1, "{name}: the quiet row holds none");
@@ -1268,7 +1316,7 @@ fn a_cut_laid_whole_leaves_a_lane_for_each_row_that_asks_for_events() {
         assert_eq!(heard, BatchOutcome::Applied, "{name}");
         assert_eq!(tables.indexed_blocks(asks, 0), 1, "{name}");
         leader.upsert(asking("http://d:8000", true));
-        let next = leader.store.checkpoint();
+        let next = leader.objects.checkpoint(&leader.store);
         assert!(lay(&standby.objects, &standby.store, next), "{name}");
         assert_eq!(tables.lanes(), 2, "{name}: the row the next cut brings");
         let kept = tables.indexed_blocks(asks, 0);
@@ -1373,4 +1421,63 @@ fn a_follower_of_a_recovery_reads_the_new_engine_id_ahead_of_the_ready_status() 
         (readied, (ready, engine("engine-2"))),
     ];
     assert_eq!(follow_each(), told);
+}
+
+/// A row the store took around the holder gets its object at the next
+/// event that tells it. That object keeps the instant the store admitted
+/// the row at, so a second change in place hands the store that instant
+/// and the row keeps it. Each told row comes with an instant of its own,
+/// as off the wire.
+#[test]
+fn a_row_written_around_the_holder_keeps_its_instant_through_two_changes_in_place() {
+    let (leader, standby) = (Replica::new(), Replica::new());
+    leader.upsert(facts(1, "gold"));
+    let (change, row) = told(&leader);
+    let epoch = standby.store.epoch() + 1;
+    standby.store.follow(at(epoch), epoch, change, row);
+    assert!(standby.object(A).is_none(), "no object stands");
+    let admitted = standby.store.by_key(A).expect("the row stands").admitted_at;
+    for (label, by) in [("iron", 5), ("tin", 9)] {
+        leader.upsert(facts(1, label));
+        let (change, row) = told(&leader);
+        let row = row.map(|mut row| {
+            row.admitted_at += Duration::from_secs(by);
+            row
+        });
+        assert!(hand(&standby, 1, change, row), "{label}");
+        let table = standby.objects.read_row_under(A).map(|row| row.admitted_at);
+        assert_eq!(table, Some(admitted), "{label}");
+    }
+}
+
+/// A store keeps no row of a member its holder wrote, behind each door
+/// a holder writes through: a stock controller's write calls, a cut a
+/// standby or a watcher lays whole, and an event either follows. The
+/// member stands in the store, and its row is read off its object.
+#[test]
+fn a_holders_store_keeps_no_row_behind_a_build_a_cut_and_a_change() {
+    let no_row = |what: &str, replica: &Replica| {
+        let store = &replica.store;
+        assert_eq!(store.members().len(), 1, "{what}: the member stands");
+        assert!(store.all_rows().1.is_empty(), "{what}: no row is kept");
+        let stated = replica.objects.all_rows(store).1.len();
+        assert_eq!(stated, 1, "{what}: the holder states the row");
+    };
+    // A stock controller's holder: a build, then a change in place.
+    let leader = Replica::new();
+    leader.upsert(facts(1, "gold"));
+    no_row("a build", &leader);
+    leader.upsert(facts(1, "iron"));
+    no_row("a change in place", &leader);
+    // A cut laid whole, then an event told behind it.
+    for (name, lay) in LAYS {
+        let follower = Replica::new();
+        let cut = leader.objects.checkpoint(&leader.store);
+        assert!(lay(&follower.objects, &follower.store, cut), "{name}");
+        no_row(name, &follower);
+        leader.upsert(facts(1, name));
+        follow(&follower, &leader);
+        assert_eq!(follower.one_row(A).facts, facts(1, name), "{name}");
+        no_row(name, &follower);
+    }
 }

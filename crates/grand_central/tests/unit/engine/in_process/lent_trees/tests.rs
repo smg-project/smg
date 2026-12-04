@@ -16,7 +16,10 @@ use smg_worker::{
 
 use super::*;
 use crate::{
-    document::routing_settings::{PolicySettings, RoutingSettings},
+    document::{
+        routing_settings::{PolicySettings, RoutingSettings},
+        AppliedSpec,
+    },
     engine::in_process::membership::tests::Registry as WorkerRegistry,
 };
 
@@ -1003,13 +1006,178 @@ fn an_ask_that_waits_for_the_stores_reads_the_document_in_force_behind_the_wait(
     assert_eq!(timed, [(30, 3_600)]);
 }
 
-/// The owner's page is the block size of the document it was made
-/// under, and it answers whether a later document's size is that page.
+/// The owner answers whether a block size is its page in force: the page
+/// it was made with, and behind a follow the block size of the document
+/// followed.
 #[test]
 fn the_owner_says_whether_a_block_size_is_its_page() {
-    let trees = owner(document(128, 1));
+    let start = document(128, 1);
+    let trees = owner(start.clone());
     assert!(trees.pages_by(16));
     assert!(!trees.pages_by(64));
+    trees.follow(sized(start, 64));
+    assert!(trees.pages_by(64));
+    assert!(!trees.pages_by(16));
+}
+
+/// `document` with a stated block size of `tokens`.
+fn sized(mut document: PolicySpec, tokens: u32) -> PolicySpec {
+    document.view.block_size = Some(tokens);
+    document
+}
+
+/// What the host was told of the trees and maps let go, in one order.
+fn told(trees: &LentTrees) -> Vec<(String, Option<LentTree>)> {
+    let mut let_go = trees.host.let_go.lock().clone();
+    let_go.sort_by(|one, other| format!("{one:?}").cmp(&format!("{other:?}")));
+    let_go
+}
+
+/// A document that follows can state another block size: a controller's
+/// pushed spec does. The page moves with the follow. A model asked behind
+/// it is handed trees of the store of the new page, made empty, and so is
+/// a side of its pair. A follow lets nothing go: the store of the page
+/// before stands until the retirement, which lets it go whole and tells
+/// the host each tree of both kinds. A string tree takes no page, and
+/// goes with the store it stood in.
+#[test]
+fn a_follow_of_another_block_size_moves_the_page_and_the_retirement_lets_the_old_store_go() {
+    let start = document(1_000_000, 3_600);
+    let trees = owner(start.clone());
+    let (before, words) = (filled(&trees, MODEL), worded(&trees, MODEL));
+    fill(trees.token_tree_of(MODEL, Kept::Prefills));
+    assert_eq!(before.page_size(), 16);
+
+    let followed = trees.follow(sized(start.clone(), 64));
+    assert_eq!(followed, start, "the document followed before");
+    let moved = trees.token_tree(MODEL);
+    assert_eq!((moved.page_size(), moved.total_token_size()), (64, 0));
+    let side = trees.token_tree_of(MODEL, Kept::Prefills);
+    assert_eq!((side.page_size(), side.total_token_size()), (64, 0));
+    let reworded = trees.string_tree(MODEL);
+    assert!(!Arc::ptr_eq(&reworded, &words), "the new store's");
+    assert_eq!(reworded.total_char_size(), 0);
+    assert_eq!(trees.stores.lock().len(), 2, "a follow lets nothing go");
+    assert!(told(&trees).is_empty());
+
+    trees.retire();
+    assert_eq!(trees.stores.lock().len(), 1, "the store of the page before");
+    assert!(Arc::ptr_eq(&trees.token_tree(MODEL), &moved));
+    // In the order `told` sorts them: the model's string tree, then its
+    // own token tree and its side's.
+    let gone = [
+        (MODEL.to_owned(), Some(LentTree::String)),
+        (MODEL.to_owned(), Some(LentTree::Token)),
+        (MODEL.to_owned(), Some(LentTree::Token)),
+    ];
+    assert_eq!(told(&trees), gone);
+    // A store let go is not emptied: a table that still holds a tree of it
+    // reads what the tree held.
+    let kept = (before.total_token_size(), words.total_char_size());
+    assert_eq!(kept, (512, 8 * TEXT_NODE));
+}
+
+/// The way back behind a refused apply. A host puts the trees under a
+/// document ahead of its apply, and back under the one they followed
+/// where the engine refuses it. Behind a follow of another block size and
+/// a follow of the document answered, the page is the first document's
+/// again. Every tree is the tree it was, with its prompts, and the
+/// retirement keeps it. The one store an ask made under the refused page
+/// is the retirement's to let go.
+#[test]
+fn a_follow_back_from_another_block_size_finds_every_tree_with_its_prompts() {
+    let start = document(1_000_000, 3_600);
+    let trees = owner(start.clone());
+    let (tokens, words) = (filled(&trees, MODEL), worded(&trees, MODEL));
+    let side = fill(trees.token_tree_of(MODEL, Kept::Decodes));
+
+    let followed = trees.follow(sized(start, 64));
+    // A table read ahead of the refusal is handed a tree of that page.
+    assert_eq!(trees.token_tree(MODEL).page_size(), 64);
+    trees.follow(followed);
+    trees.retire();
+
+    assert!(trees.pages_by(16), "the page went back with its document");
+    assert!(Arc::ptr_eq(&trees.token_tree(MODEL), &tokens));
+    assert!(Arc::ptr_eq(&trees.string_tree(MODEL), &words));
+    assert!(Arc::ptr_eq(
+        &trees.token_tree_of(MODEL, Kept::Decodes),
+        &side
+    ));
+    let held = (tokens.total_token_size(), side.total_token_size());
+    assert_eq!(held, (512, 512));
+    assert_eq!(words.total_char_size(), 8 * TEXT_NODE);
+    assert_eq!(trees.stores.lock().len(), 1, "the refused page's store");
+    assert_eq!(told(&trees), [(MODEL.to_owned(), Some(LentTree::Token))]);
+}
+
+/// A document that follows with the block size in force moves no page,
+/// whether it states that size or states none. Every tree is the tree it
+/// was, with its prompts, in the one store, and the retirement lets
+/// nothing go.
+#[test]
+fn a_follow_of_the_block_size_in_force_keeps_every_tree() {
+    let start = document(1_000_000, 3_600);
+    assert_eq!(start.view.block_size, None, "the default, in no words");
+    let trees = owner(start.clone());
+    let (tokens, words) = (filled(&trees, MODEL), worded(&trees, MODEL));
+    let side = fill(trees.token_tree_of(MODEL, Kept::Prefills));
+
+    for later in [sized(start.clone(), 16), start] {
+        trees.follow(later);
+        trees.retire();
+        assert!(trees.pages_by(16));
+        assert!(Arc::ptr_eq(&trees.token_tree(MODEL), &tokens));
+        assert!(Arc::ptr_eq(&trees.string_tree(MODEL), &words));
+        assert!(Arc::ptr_eq(
+            &trees.token_tree_of(MODEL, Kept::Prefills),
+            &side
+        ));
+    }
+    let held = (tokens.total_token_size(), side.total_token_size());
+    assert_eq!(held, (512, 512));
+    assert_eq!(words.total_char_size(), 8 * TEXT_NODE);
+    assert_eq!(trees.stores.lock().len(), 1);
+    assert!(told(&trees).is_empty());
+}
+
+/// A follow reads the page as its document's applied form answers the
+/// block size: the stated size, and the default where a document states
+/// none. The owner's maker is handed its page beside its document, and an
+/// owner made with a page that is not its document's block size has it
+/// moved by its first follow, of the same document even.
+#[test]
+fn a_follow_reads_the_page_its_documents_applied_form_answers() {
+    let unstated = document(128, 1);
+    assert_eq!(unstated.view.block_size, None);
+    for document in [sized(unstated.clone(), 64), unstated] {
+        let applied = AppliedSpec::validate(&document).expect("the document validates");
+        let trees = LentTrees::of_document(Host::default(), document.clone(), 8);
+        assert!(trees.pages_by(8), "the page its maker was handed");
+        trees.follow(document);
+        assert!(trees.pages_by(applied.block_size()), "the document's own");
+        assert!(!trees.pages_by(8));
+    }
+}
+
+/// `under` reads its `page` where it makes the owner and nowhere else. An
+/// owner that stands follows the document, and its page is the document's
+/// own block size: whatever page the call names, and whether the document
+/// reads the prefixes sent to each worker or reads none.
+#[test]
+fn under_a_standing_owner_the_page_is_the_documents_and_not_the_one_handed() {
+    let workers = WorkerRegistry::new();
+    let lent = cell(None);
+    let first = document(1_000, 0);
+    assert!(LentTrees::under(&lent, first.clone(), true, 8, &workers).is_none());
+    let trees = Arc::clone(lent.get().expect("the first document that reads them"));
+    assert!(trees.pages_by(8), "the make reads the page handed");
+
+    let later = sized(first.clone(), 64);
+    let before = LentTrees::under(&lent, later, false, 32, &workers);
+    assert_eq!(before, Some(first), "the document followed before");
+    assert!(trees.pages_by(64), "the document's own block size");
+    assert_eq!(trees.token_tree(MODEL).page_size(), 64);
 }
 
 /// A hash `index` entry whose holders live `ttl_s` seconds, swept every

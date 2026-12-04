@@ -2115,3 +2115,95 @@ async fn a_lookup_copies_its_record_behind_the_lock() {
         "the write lock is free while the record is copied"
     );
 }
+
+/// An item read copies its items behind the lock: the lock covers the walk and
+/// one reference count an item, so a write does not wait for the copies.
+#[tokio::test]
+async fn an_item_read_copies_its_items_behind_the_lock() {
+    let store = MemoryConversationItemStorage::new();
+    let conversation = ConversationId::from("conv_copy_behind_the_lock");
+    let created = store
+        .create_item(make_item(
+            "message",
+            Some("user"),
+            json!([{"type": "input_text", "text": "hello"}]),
+        ))
+        .await
+        .unwrap();
+    store
+        .link_item(&conversation, &created.id, Utc::now())
+        .await
+        .unwrap();
+
+    LOCK_FREE_AT_COPY.with(|free| free.set(None));
+    let listed = store
+        .list_items(
+            &conversation,
+            ListParams {
+                limit: 10,
+                order: SortOrder::Asc,
+                after: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1, "the list answers the linked item");
+    assert!(
+        listed[0].id == created.id && listed[0].content == created.content,
+        "the listed item is the stored one"
+    );
+    assert_eq!(
+        LOCK_FREE_AT_COPY.with(std::cell::Cell::get),
+        Some(true),
+        "the write lock is free while a listed item is copied"
+    );
+
+    LOCK_FREE_AT_COPY.with(|free| free.set(None));
+    let found = store.get_item(&created.id).await.unwrap();
+    assert!(
+        found.is_some_and(|item| item.content == created.content),
+        "the item is answered"
+    );
+    assert_eq!(
+        LOCK_FREE_AT_COPY.with(std::cell::Cell::get),
+        Some(true),
+        "the write lock is free while a read item is copied"
+    );
+}
+
+/// A create copies the item it answers behind the lock, for a new id and for
+/// an id the store already holds.
+#[tokio::test]
+async fn a_create_copies_its_answer_behind_the_lock() {
+    let store = MemoryConversationItemStorage::new();
+    let new_item = |text: &str| NewConversationItem {
+        id: Some(ConversationItemId::from("msg_copy_behind_the_lock")),
+        ..make_item(
+            "message",
+            Some("user"),
+            json!([{"type": "input_text", "text": text}]),
+        )
+    };
+
+    // The second create comes with other content under the same id: the
+    // store answers the item it holds, so both passes read the first content.
+    for (held, text) in [(false, "first"), (true, "second")] {
+        LOCK_FREE_AT_COPY.with(|free| free.set(None));
+        let created = store.create_item(new_item(text)).await.unwrap();
+        assert_eq!(
+            created.content,
+            new_item("first").content,
+            "the stored item is answered (held: {held})"
+        );
+        assert_eq!(
+            LOCK_FREE_AT_COPY.with(std::cell::Cell::get),
+            Some(true),
+            "the write lock is free while the answer is copied (held: {held})"
+        );
+    }
+    assert_eq!(
+        store.stored_record_count(),
+        Some(1),
+        "one item under the id"
+    );
+}

@@ -3745,6 +3745,69 @@ mod tests {
         );
     }
 
+    /// `page_since` finds the start of a page by a search, so it rests on
+    /// what `push_record` leaves: every record of the ring holds a number
+    /// above the one ahead of it, whichever worker admitted it, and the
+    /// newest holds the count a cursor reads. This holds both against the
+    /// writer itself. The ring is one static of the process: the case reads
+    /// the whole of it and looks for its own three records by their ids.
+    #[test]
+    fn the_writer_leaves_the_records_in_the_order_of_their_numbers() {
+        // The request id and the worker of each write: two workers, so one
+        // count numbers the records of both.
+        const WRITES: [(&str, &str); 3] = [
+            ("ring-order-0", "ring-order-worker-a"),
+            ("ring-order-1", "ring-order-worker-b"),
+            ("ring-order-2", "ring-order-worker-a"),
+        ];
+        let cursor = records().lock().unwrap_or_else(|p| p.into_inner()).0;
+        for (request_id, worker) in WRITES {
+            push_record(RequestRecord {
+                seq: 0,
+                request_id: request_id.to_string(),
+                worker: worker.to_string(),
+                prompt_tokens: 1,
+                cached_tokens: 0,
+                restored_tokens: 0,
+                oracle_tokens: 0,
+                queued_ms: 0.0,
+                running_at_admit: 0,
+                waiting_at_admit: 0,
+                admitted_unix_ms: 0,
+            });
+        }
+        // The reads under one lock of the ring; the assertions run behind it.
+        let (ascending, newest_holds_count, page) = {
+            let guard = records().lock().unwrap_or_else(|p| p.into_inner());
+            let ring = &guard.1;
+            (
+                ring.iter()
+                    .zip(ring.iter().skip(1))
+                    .all(|(ahead, behind)| ahead.seq < behind.seq),
+                ring.back().map(|newest| newest.seq) == Some(guard.0),
+                page_since(ring, cursor, usize::MAX),
+            )
+        };
+        assert!(
+            ascending,
+            "a record of the ring holds a number at or under the one ahead of it"
+        );
+        // The writer numbers and appends under one lock, so the newest record
+        // holds the count a cursor reads, whatever else writes the ring.
+        assert!(
+            newest_holds_count,
+            "the newest record of the ring does not hold the count a cursor reads"
+        );
+        // The page behind a cursor read ahead of the three holds them in the
+        // order they were written.
+        let mine: Vec<&str> = page
+            .iter()
+            .map(|r| r.request_id.as_str())
+            .filter(|id| WRITES.iter().any(|(written, _)| written == id))
+            .collect();
+        assert_eq!(mine, WRITES.map(|(request_id, _)| request_id));
+    }
+
     /// The arrival of a request reads the engines of the process for the
     /// oracle off the shared list and asks `fleet_engines` for no copy of it,
     /// however many are registered.

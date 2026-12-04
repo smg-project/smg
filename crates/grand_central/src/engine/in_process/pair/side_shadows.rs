@@ -11,9 +11,9 @@
 //! that module as they stand: [`Beside`] and its method `of`,
 //! [`decide_records`], [`decide_decode_records`] and [`first_decode`].
 
-use super::{decide_decode_records, decide_records, first_decode, Beside};
+use super::{decide_decode_records, decide_records, first_decode, under_canary, Beside, Held};
 use crate::engine::{
-    decision::{Decision, PairSide, Pick, ShadowKind, Target},
+    decision::{Decision, PairSide, Pick, ShadowKind},
     explain::shadow::{budget_left, ShadowSide, Shadowed, SHADOW_FLOOR},
     framework::{PairPools, Scratch, ShadowRows},
     in_process::{with_shadow, Loaded},
@@ -34,7 +34,7 @@ use crate::engine::{
 /// ([`later_shadow`]) and the prefill's holds none. The room an entry
 /// lends its decision for those words: an entry that counts no side's
 /// shadow lends none, and its decision asks none.
-pub(super) type SidesSaid = [Option<Shadowed>; 2];
+pub(in crate::engine::in_process) type SidesSaid = [Option<Shadowed>; 2];
 
 /// The room an entry lends its decision for its sides' shadows
 /// ([`SidesSaid`]), with what the request lends a side's shadow profile
@@ -44,7 +44,7 @@ pub(super) type SidesSaid = [Option<Shadowed>; 2];
 /// shadow whose set they emptied asks nothing ([`Engine::shadow_side`]).
 /// A shadow profile one of whose filters declares the ring need asks
 /// ahead of them.
-pub(super) type Room<'s, 'l> = (&'s mut SidesSaid, Lends<'l>);
+pub(in crate::engine::in_process) type Room<'s, 'l> = (&'s mut SidesSaid, Lends<'l>);
 
 /// A pair's first decision by `own` over the records of its two lists
 /// ([`decide_records`]), with what each side's shadow said beside it left
@@ -67,6 +67,8 @@ pub(super) fn decide_shadowed(
 ) -> Decision {
     let engine = own.document.spec.engine();
     let decision = decide_records(engine, facts, sides, pool, pools, scratch);
+    let (cx, [prefills, decodes]) = sides;
+    let sides = || [prefills.of(cx), decodes.of(cx)];
     *said = side_shadows(own, (facts, lends), sides, pool, pools, &decision, scratch);
     decision
 }
@@ -123,10 +125,20 @@ pub(super) fn decide_shadowed(
 /// ([`InProcess::caught`]): a shadow that panics costs its request
 /// nothing, is counted with the engine's faults and says nothing, and the
 /// other side is asked all the same.
-fn side_shadows(
+///
+/// `sides` gives each side's constraints as the live decision read them,
+/// the prefill's then the decode's, and is asked only where a side's
+/// shadow is due. A pair's first decision turns each side's places and
+/// mask into them ([`decide_shadowed`]). An encode request's first
+/// decision hands the two its pass decided the pair under
+/// ([`sides_under`]). Each entry gives a closure of its own, so each
+/// holds this walk in line: one body called by both read 117 to 128
+/// instructions more a pair's first decision with both sides' shadows
+/// named.
+fn side_shadows<'c>(
     own: Loaded<'_, '_>,
     (facts, lends): (&RequestFacts<'_>, Lends<'_>),
-    (cx, sides): (&Constraints<'_>, [Beside<'_>; 2]),
+    sides: impl FnOnce() -> [Constraints<'c>; 2],
     pool: &PoolFacts<'_>,
     pools: PairPools<'_>,
     live: &Decision,
@@ -138,8 +150,13 @@ fn side_shadows(
     let Some((at, ShadowRows::Sides)) = word else {
         return [None; 2];
     };
-    let [prefills, decodes] = sides;
-    let (prefill_cx, decode_cx) = (prefills.of(cx), decodes.of(cx));
+    // A pair its binding's canary decided asks no side's shadow, as a
+    // single request does: a shadow's kinds answer against the binding's
+    // own profiles. The canary is asked as the decision asked it.
+    if engine.pair_canary_takes(at, facts) {
+        return [None; 2];
+    }
+    let [prefill_cx, decode_cx] = sides();
     let left = budget_left(facts);
     PairSide::BOTH.map(|side| {
         if !engine.shadows_side(at, side) {
@@ -189,6 +206,31 @@ fn side_shadows(
             Err(_) => None,
         }
     })
+}
+
+/// [`side_shadows`] for an entry that holds each side's constraints as
+/// its live decision read them: an encode request's first decision
+/// ([`super::super::encode::decided`]). Its pass decides the pair under
+/// constraints it narrows itself, the prefills of a class with an open
+/// encoder and the decodes that take images, and keeps its word of them
+/// in its own buffers. The entry asks here right behind the pass, on the
+/// scratch the pair's decision left, which no later line of the pass
+/// writes: `sides` are the prefills' and the decodes' of that decision
+/// (`Scratch::beside_encode_pair`), and a side's shadow reads the rows
+/// its live side read. `live` is the pass's answer: the pair's pick, or
+/// the shed of a request turned away behind it, beside which a side that
+/// is due is said as skipped.
+pub(in crate::engine::in_process) fn sides_under(
+    own: Loaded<'_, '_>,
+    request: (&RequestFacts<'_>, Lends<'_>),
+    sides: (&Constraints<'_>, &Constraints<'_>),
+    pool: &PoolFacts<'_>,
+    pools: PairPools<'_>,
+    live: &Decision,
+    scratch: &mut Scratch,
+) -> SidesSaid {
+    let sides = || [*sides.0, *sides.1];
+    side_shadows(own, request, sides, pool, pools, live, scratch)
 }
 
 /// What a side's shadow that shows its rows to a plugin said beside the
@@ -267,7 +309,7 @@ pub(super) fn decide_decode_shadowed(
     side: (&Constraints<'_>, Beside<'_>),
     pool: &PoolFacts<'_>,
     pools: PairPools<'_>,
-    held: &Target,
+    held: Held<'_>,
     scratch: &mut Scratch,
     (said, lends): Room<'_, '_>,
 ) -> Decision {
@@ -311,7 +353,7 @@ fn later_shadow(
     (cx, side): (&Constraints<'_>, Beside<'_>),
     pool: &PoolFacts<'_>,
     pools: PairPools<'_>,
-    (held, live): (&Target, &Decision),
+    (held, live): (Held<'_>, &Decision),
     scratch: &mut Scratch,
 ) -> Option<Shadowed> {
     let engine = own.document.spec.engine();
@@ -320,7 +362,13 @@ fn later_shadow(
     let Some((at, ShadowRows::Sides)) = word else {
         return None;
     };
-    if !engine.shadows_side(at, PairSide::Decode) {
+    // A decode its binding's canary decided is due no shadow, as its pair's
+    // first decision was due none ([`side_shadows`]). The live call's rule
+    // is read again, and the canary is asked nothing: the pair it holds
+    // says whether it is its canary's, and the spec in force whether the
+    // binding names one now ([`Engine::decode_again`]).
+    let canarys = under_canary(held) && engine.pair_names_a_canary(at);
+    if !engine.shadows_side(at, PairSide::Decode) || canarys {
         return None;
     }
     let said = |kind, first| {
@@ -372,7 +420,11 @@ fn later_shadow(
 /// Out of line: the path of a document that names no shadow holds no part
 /// of it.
 #[inline(never)]
-pub(super) fn count_sides(own: Loaded<'_, '_>, said: SidesSaid, again: bool) {
+pub(in crate::engine::in_process) fn count_sides(
+    own: Loaded<'_, '_>,
+    said: SidesSaid,
+    again: bool,
+) {
     for (side, said) in PairSide::BOTH.into_iter().zip(said) {
         if let Some(said) = said {
             let asked = if again {

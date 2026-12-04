@@ -83,11 +83,12 @@ fn a_hosts_pair_is_decided_under_the_binding_its_request_takes() {
     }
 }
 
-/// The decode a guard asks again behind its prefill asks no fact of the
-/// request its call makes. Whichever binding the first decision ran under,
-/// and whichever the call's request would take, the call runs the model's
-/// one decode profile: its trace names that profile, and its pick keeps
-/// the prefill the guard holds and the decode that prefill was paired with.
+/// The decode a guard asks again behind its prefill runs under the binding
+/// the request its call makes takes. Whichever binding the first decision
+/// ran under, and whichever the call's request takes, the call runs the
+/// model's one decode profile: its trace names that profile, and its pick
+/// keeps the prefill the guard holds and the decode that prefill was paired
+/// with.
 #[test]
 fn the_guards_decode_call_runs_the_one_decode_profile_whatever_its_request_states() {
     let host = by_size("round_robin", "round_robin", 1, 2);
@@ -150,15 +151,11 @@ fn a_hosts_pair_under_a_match_is_decided_by_its_draws() {
     }
 }
 
-/// A pair's rows rest by the word of the binding its request takes. The
-/// document's first binding scores its prefills by their load, and its
-/// second runs the round-robin profile on both sides. A short prompt's
-/// pair is the second's: it is written with no read of a worker object,
-/// and each seed's pick names, target for target, the workers the same
-/// pair names under that binding alone. A long prompt's pair is the
-/// first's, whose stages score: it reads every worker object.
-#[test]
-fn a_pair_under_a_match_rests_by_the_binding_its_request_takes() {
+/// The round-robin pair presets, and the document of two bindings made of
+/// them: its first binding takes the long prompts and scores its prefills
+/// by their load, and its second runs the round-robin profile on both
+/// sides.
+fn rests_by_size() -> [PolicySpec; 2] {
     let pair = |prefill| PolicySpec::pair_presets(prefill, "round_robin").expect("the presets");
     let mut sized = pair("round_robin");
     let scored = pair("least_load").profiles["prefill"].clone();
@@ -172,7 +169,20 @@ fn a_pair_under_a_match_rests_by_the_binding_its_request_takes() {
         .profiles
         .insert("prefill".to_owned(), "long".to_owned());
     sized.bindings.insert(0, first);
-    let documents = [pair("round_robin"), sized.clone(), sized];
+    [pair("round_robin"), sized]
+}
+
+/// A pair's rows rest by the word of the binding its request takes. The
+/// document's first binding scores its prefills by their load, and its
+/// second runs the round-robin profile on both sides. A short prompt's
+/// pair is the second's: it is written with no read of a worker object,
+/// and each seed's pick names, target for target, the workers the same
+/// pair names under that binding alone. A long prompt's pair is the
+/// first's, whose stages score: it reads every worker object.
+#[test]
+fn a_pair_under_a_match_rests_by_the_binding_its_request_takes() {
+    let [stock, sized] = rests_by_size();
+    let documents = [stock, sized.clone(), sized];
     let hosts = documents.map(|document| host_of(document, 4, 4));
     // What a worker object alone knows: a request in flight a side.
     for host in &hosts {
@@ -198,4 +208,37 @@ fn a_pair_under_a_match_rests_by_the_binding_its_request_takes() {
         let long = said(scores, LONG);
         assert_eq!(long.1, [1, 1], "seed {seed}: its stages score");
     }
+}
+
+/// A decode asked again rests by the word of the binding its request
+/// takes, as the pair's first decision does. A short prompt's pair is the
+/// second binding's, whose profiles read nothing of a worker object: its
+/// decode asked again reads none. A long prompt's pair is the first's,
+/// whose prefill profile scores: its decode asked again reads its decodes'
+/// objects. Each pair's two calls are read where no worker of the process
+/// published a state between them ([`kept_rows::at_rest`]).
+#[test]
+fn a_decode_asked_again_under_a_match_rests_by_the_binding_its_request_takes() {
+    let [_, sized] = rests_by_size();
+    let host = host_of(sized, 4, 4);
+    host.prefills[1].increment_load();
+    host.decodes[2].increment_load();
+    let read = [LONG - 1, LONG].map(|tokens| {
+        let stated = RequestFacts {
+            seed: 3,
+            prompt_tokens: tokens,
+            ..facts()
+        };
+        let free = Constraints::default;
+        kept_rows::at_rest(|| {
+            let first = host.decide_stated(&OPEN, (stated, None), free(), [None, None], UNMASKED);
+            let pick = first.pick().expect("a pair is picked");
+            let held = *pick.targets.first().expect("a target");
+            let again = (stated, Some(&held));
+            let again = host.decide_stated(&OPEN, again, free(), [None, None], UNMASKED);
+            assert!(again.pick().is_some(), "{tokens} token ids");
+            binding_rest::counts_read()
+        })
+    });
+    assert_eq!(read, [[0, 0], [0, 1]]);
 }

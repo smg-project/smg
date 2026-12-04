@@ -67,6 +67,20 @@ impl EngineBuilder {
         counts.find(|count| count.settings == settings).cloned()
     }
 
+    /// The count of sends under `settings` for a reader that is no stage of
+    /// a profile, an admission's pressure line: the count an earlier
+    /// reader asked for under the same two ([`Self::sent_under`]), or a new
+    /// one, which the engine then tells each send as it tells every count.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn count_sent(&mut self, settings: SentSettings) -> Arc<DispatchCredit> {
+        let count = self.sent_under(settings);
+        count.unwrap_or_else(|| {
+            let count = Arc::new(DispatchCredit::new(settings));
+            self.sent_credits.push(Arc::clone(&count));
+            count
+        })
+    }
+
     /// How many profiles the build holds: the place the next one takes.
     pub(crate) fn len(&self) -> usize {
         self.profiles.len()
@@ -106,7 +120,10 @@ impl Engine {
     /// by that limit, and no call changes it after: an engine made in code
     /// ([`Engine::new`]) checks none. The build's pickers are its stage
     /// table's, and the engine is told so here
-    /// ([`Engine::made_by_a_catalog`]): one made in code is not.
+    /// ([`Engine::made_by_a_catalog`]): one made in code is not. Its
+    /// scorers are that table's too: the profiles whose scorers a single
+    /// request's place leaves unasked are said here
+    /// ([`Engine::leave_unasked`]).
     pub(crate) fn built(
         build: EngineBuilder,
         bindings: Vec<Binding>,
@@ -118,6 +135,7 @@ impl Engine {
         engine.sent_credits = build.sent_credits;
         engine.count_sends();
         engine.made_by_a_catalog();
+        engine.leave_unasked(&build.sent_of);
         #[cfg(feature = "in-process")]
         {
             engine.sent_of = build.sent_of;

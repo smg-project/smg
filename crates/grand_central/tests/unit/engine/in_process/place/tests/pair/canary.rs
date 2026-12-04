@@ -1,0 +1,249 @@
+//! The cases of a pair placed under its binding's canary: the labels its
+//! placement names the two sides' profiles by ([`Placement::profile`],
+//! [`Placement::decode_profile`]), at its first call and behind its decode
+//! decided again ([`Placement::decode_again`]).
+//!
+//! The classic router holds no canary, so every answer here is the
+//! engine's own.
+
+use std::collections::BTreeMap;
+
+use super::*;
+use crate::{
+    document::spec::Override,
+    engine::in_process::with_shadow::tests::{Rule, Takes},
+};
+
+/// The labels of the binding's own two profiles, and of its canary's.
+pub(crate) const OWN: [&str; 2] = ["prefill", "decode"];
+pub(crate) const NEXT: [&str; 2] = ["next-prefill", "next-decode"];
+
+/// The canary's header, carried.
+pub(crate) const CARRIED: [(&str, &str); 1] = [("x-canary", "on")];
+
+/// The maker of a picker under `name` that takes the worker at `place` of
+/// the ones its profile's filters left.
+pub(crate) fn taking(
+    name: &'static str,
+    place: usize,
+) -> impl Fn() -> Box<dyn Picker> + Send + Sync + 'static {
+    move || -> Box<dyn Picker> {
+        Box::new(Takes {
+            name,
+            rule: Rule::Place(place),
+            asked: Arc::default(),
+            named: Arc::default(),
+            heard: Arc::default(),
+        })
+    }
+}
+
+/// An engine under the stock pair document, whose caller asks a pair's
+/// decode again behind its prefill, with a canary on its binding
+/// ([`canaried_under`]).
+fn canaried(named: [bool; 2], by: &str) -> &'static InProcess {
+    canaried_where(named, by, false)
+}
+
+/// [`canaried`], and where `names` is set, in a host that hands the profile
+/// a request names: the binding says `override: allowed`, and the catalog
+/// says that word too.
+fn canaried_where(named: [bool; 2], by: &str, names: bool) -> &'static InProcess {
+    let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let mut catalog = StageRegistry::builtin();
+    if names {
+        document.bindings[0].profile_override = Override::Allowed;
+        catalog = catalog.naming_profiles();
+    }
+    canaried_under(document, catalog, named, by)
+}
+
+/// An engine under `document`, whose one binding pairs a prefill with a
+/// decode, over `catalog` and the pickers this adds to it. The binding's
+/// own profile of a side takes the first worker of the side's list. Its
+/// canary names a profile
+/// for each side of `named`, which takes the second, and decides the pairs
+/// `by` names. A side the document's canary names already stands beside
+/// them: the encode side of an `epd` document. The catalog says that its
+/// host hands a later decode its
+/// pair's first decision and that it states a request's tenant, and the
+/// view lists the canary's header first.
+pub(crate) fn canaried_under(
+    mut document: PolicySpec,
+    catalog: StageRegistry,
+    named: [bool; 2],
+    by: &str,
+) -> &'static InProcess {
+    let catalog = catalog.following_first_decisions();
+    let mut catalog = catalog.stating_tenants();
+    document.generation = 1;
+    document.view.headers.insert(0, "x-canary".to_owned());
+    let ahead = document.bindings[0].canary.take();
+    let mut sides = ahead.map_or_else(BTreeMap::new, |canary| canary.profiles);
+    for (at, side) in OWN.into_iter().enumerate() {
+        let (own, next) = (["takes-prefill", "takes-decode"][at], NEXT[at]);
+        for (name, place) in [(own, 0), (next, 1)] {
+            let added = catalog.picker(name, taking(name, place));
+            added.expect("a free name");
+        }
+        let profile = document.profiles.get_mut(side);
+        let profile = profile.expect("the side's profile");
+        profile.filter.clear();
+        profile.pick = own.into();
+        if named[at] {
+            let mut twin = profile.clone();
+            twin.pick = next.into();
+            document.profiles.insert(next.to_owned(), twin);
+            sides.insert(side.to_owned(), next.to_owned());
+        }
+    }
+    let sides = serde_json::to_string(&sides).expect("the sides");
+    let canary = format!(r#"{{ "profiles": {sides}, {by} }}"#);
+    document.bindings[0].canary = serde_json::from_str(&canary).ok();
+    assert!(document.bindings[0].canary.is_some(), "{canary}");
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+    hosted(InProcess::new(spec.expect("a valid document")))
+}
+
+/// What a placement shows of its two sides: each side's label, and the
+/// places of its two workers in `lists`.
+fn shown(lists: &Lists, placement: &Placement<'_>) -> ([Option<&'static str>; 2], (usize, usize)) {
+    let labels = [Some(placement.profile), placement.decode_profile];
+    (labels, lists.places(placement))
+}
+
+/// A placement names each side by the label of the profile that ran it.
+/// For a pair its binding's canary takes, that is the canary's profile of
+/// a side the canary names, and the binding's own of a side it leaves out.
+/// A pair the canary leaves bears the binding's own two. The pair's decode
+/// byte tells the placing call which pair it holds
+/// ([`DecodePlacing::under_canary`](crate::engine::DecodePlacing::under_canary)).
+/// A decode decided again follows its first decision, so the labels the
+/// first call wrote name the profile that ran it too.
+#[test]
+fn a_placement_labels_each_side_by_the_profile_that_ran_it() {
+    let (carried, bare): (&dyn HeaderRead, &dyn HeaderRead) = (&CARRIED, &());
+    let cases = [
+        ([true, true], NEXT, (1, 1)),
+        ([false, true], [OWN[0], NEXT[1]], (0, 1)),
+        ([true, false], [NEXT[0], OWN[1]], (1, 0)),
+    ];
+    for (named, taken, places) in cases {
+        let engine = canaried(named, r#""header": { "name": "x-canary" }"#);
+        let lists = Lists::of(2, 2);
+        let classes = lists.every();
+        for (headers, labels, places) in [(carried, taken, places), (bare, OWN, (0, 0))] {
+            let request = PlaceRequest {
+                decode_again: true,
+                headers,
+                ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            };
+            let mut placement = engine.place(&request).expect("a placement");
+            let stands = (labels.map(Some), places);
+            assert_eq!(shown(&lists, &placement), stands, "{named:?}");
+            placement.sent(Side::Prefill);
+            assert_eq!(placement.decode_again(&request), Ok(()));
+            assert_eq!(shown(&lists, &placement), stands, "{named:?}, again");
+        }
+        assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+    }
+}
+
+/// A canary by a share takes a pair with no key by its first decision's
+/// seed, which the placement's guard holds: the decode decided again
+/// follows that decision through the placing call too. So each placement's
+/// labels name the profiles that ran its sides at both calls: the canary's
+/// two where both of its workers are the canary's, and the binding's own
+/// two where neither is. About half of the requests fall to a share of
+/// fifty.
+#[test]
+fn a_placements_labels_follow_its_first_decision_to_its_decode_call() {
+    let engine = canaried([true; 2], r#""percent": 50"#);
+    let lists = Lists::of(2, 2);
+    let classes = lists.every();
+    let request = PlaceRequest {
+        decode_again: true,
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    let mut taken = 0;
+    for turn in 0..64 {
+        let mut placement = engine.place(&request).expect("a placement");
+        let side = usize::from(placement.profile == NEXT[0]);
+        let stands = ([OWN, NEXT][side].map(Some), (side, side));
+        assert_eq!(shown(&lists, &placement), stands, "turn {turn}");
+        placement.sent(Side::Prefill);
+        assert_eq!(placement.decode_again(&request), Ok(()));
+        assert_eq!(shown(&lists, &placement), stands, "turn {turn}, again");
+        taken += side;
+    }
+    assert!(
+        (12..=52).contains(&taken),
+        "{taken} of 64 requests at a share of 50"
+    );
+    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+}
+
+/// A canary by `tenants` takes the pair of a request whose host states the
+/// tenant by its fingerprint alone ([`PlaceRequest::tenant_hash`]): a pair's
+/// request is made as a single request's is. A decode decided again follows
+/// what its pair says and asks the canary nothing, whatever tenant its own
+/// call states. A request of another tenant is the binding's own, and so is
+/// one that states none.
+#[test]
+fn a_canary_by_tenants_takes_a_pair_whose_tenant_is_stated_by_its_fingerprint() {
+    let engine = canaried([true; 2], r#""tenants": ["gold"]"#);
+    let lists = Lists::of(2, 2);
+    let classes = lists.every();
+    let cases = [
+        (fingerprint(b"gold"), NEXT, (1, 1)),
+        (fingerprint(b"silver"), OWN, (0, 0)),
+        (0, OWN, (0, 0)),
+    ];
+    for (tenant_hash, labels, places) in cases {
+        let request = PlaceRequest {
+            decode_again: true,
+            tenant_hash,
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        };
+        let mut placement = engine.place(&request).expect("a placement");
+        let stands = (labels.map(Some), places);
+        assert_eq!(shown(&lists, &placement), stands, "{tenant_hash:#x}");
+        placement.sent(Side::Prefill);
+        assert_eq!(placement.decode_again(&request), Ok(()));
+        assert_eq!(shown(&lists, &placement), stands, "{tenant_hash:#x}, again");
+    }
+    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+}
+
+/// A pair that names another profile is not its binding's canary's to draw,
+/// at its first call or at its decode decided again
+/// ([`InProcess::place_overriding`]). The spec held for the name leaves the
+/// canary out and the placement keeps the name, so the named profile runs
+/// both sides at both calls. Here the canary takes every pair the binding's
+/// own profiles would decide: a pair that names none is the canary's at
+/// both calls, through the same call.
+#[test]
+fn a_pair_that_names_another_profile_is_not_the_canarys_at_either_call() {
+    let engine = canaried_where([true; 2], r#""percent": 100"#, true);
+    let lists = Lists::of(2, 2);
+    let classes = lists.every();
+    let request = PlaceRequest {
+        decode_again: true,
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    let cases = [
+        (&b""[..], NEXT, (1, 1)),
+        (&b"prefill"[..], [OWN[0]; 2], (0, 0)),
+    ];
+    for (name, labels, places) in cases {
+        let placed = engine.place_overriding(&request, name);
+        let mut placement = placed.expect("a placement");
+        let stands = (labels.map(Some), places);
+        assert_eq!(shown(&lists, &placement), stands, "{name:?}");
+        placement.sent(Side::Prefill);
+        assert_eq!(placement.decode_again(&request), Ok(()));
+        assert_eq!(shown(&lists, &placement), stands, "{name:?}, again");
+    }
+    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+}

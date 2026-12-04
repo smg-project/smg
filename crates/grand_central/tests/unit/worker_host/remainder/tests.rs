@@ -17,8 +17,8 @@ use crate::{
     store::{
         encoding::{EncodeHandoff, EncodeOffer},
         pairing::PairingDescriptor,
-        GatewayId, HealthPolicy, MemoryStore, Overload, Reachability, Registrant, Signals,
-        WorkerFacts, WorkerPatch, WorkerRow, WorkerStatus,
+        GatewayId, HealthPolicy, HttpVersion, MemoryStore, Overload, Reachability, Registrant,
+        Signals, WorkerFacts, WorkerPatch, WorkerRow, WorkerStatus,
     },
     worker_host::{facts, objects::tests::stand, Members, Objects},
 };
@@ -34,14 +34,14 @@ fn at(key: &str) -> WorkerFacts {
     }
 }
 
-/// The row `read` against the row that `stood`: each fact under its
+/// The facts `read` against the facts that `stood`: each fact under its
 /// name, then the two whole.
-fn same(read: &WorkerRow, stood: &WorkerRow, case: &str) {
+fn same_facts(read: &WorkerFacts, stood: &WorkerFacts, case: &str) {
     macro_rules! fact {
         ($($name:ident),+) => {
             $(assert_eq!(
-                read.facts.$name,
-                stood.facts.$name,
+                read.$name,
+                stood.$name,
                 "{case}: {}",
                 stringify!($name)
             );)+
@@ -73,6 +73,13 @@ fn same(read: &WorkerRow, stood: &WorkerRow, case: &str) {
         drain_settle_secs,
         demand_facts
     );
+    assert_eq!(read, stood, "{case}");
+}
+
+/// The row `read` against the row that `stood`: its facts, then what a
+/// row holds beside them, then the two whole.
+fn same(read: &WorkerRow, stood: &WorkerRow, case: &str) {
+    same_facts(&read.facts, &stood.facts, case);
     assert_eq!(read.id, stood.id, "{case}: id");
     assert_eq!(read.status, stood.status, "{case}: status");
     assert_eq!(read.revision, stood.revision, "{case}: revision");
@@ -87,14 +94,30 @@ fn laid(objects: &Objects<Members>, store: &MemoryStore, facts: WorkerFacts) -> 
     written.expect("the store takes the write").id()
 }
 
-/// Hold every row of `store` against the row its object and its
-/// remainder state. Return how many rows were held.
-fn read_back(store: &MemoryStore, objects: &Objects<Members>, case: &str) -> usize {
-    let (_, rows) = store.all_rows();
+/// Hold every row the holder states over `store` against the row its
+/// object and its remainder state, and that row's facts against the
+/// facts its write stated: `wrote` holds them, one a standing row. The
+/// store keeps no row a holder wrote, so the stated facts are the one
+/// witness of a row that is not read off its object. Return how many
+/// rows were held.
+fn read_back(
+    store: &MemoryStore,
+    objects: &Objects<Members>,
+    wrote: &[WorkerFacts],
+    case: &str,
+) -> usize {
+    let (_, rows) = objects.all_rows(store);
     for stood in &rows {
+        let case = format!("{case}, {}", stood.facts.key);
         let object = objects.object(stood.id).expect("the row's object");
         let read = objects.row_of(&object).expect("the row read back");
-        same(&read, stood, &format!("{case}, {}", stood.facts.key));
+        same(&read, stood, &case);
+        let stated = wrote.iter().find(|facts| facts.key == read.facts.key);
+        same_facts(
+            &read.facts,
+            stated.expect("the facts its write stated"),
+            &case,
+        );
         let beside = objects.remainder(&object).expect("the remainder");
         assert_eq!(*beside, RowRemainder::of(stood), "{case}");
     }
@@ -264,11 +287,10 @@ fn a_row_reads_back_from_its_object_and_what_stands_beside_it() {
     for (case, objects) in holders {
         let store = MemoryStore::new();
         let fleet = fleet();
-        let rows = fleet.len();
-        for facts in fleet {
-            laid(&objects, &store, facts);
+        for facts in &fleet {
+            laid(&objects, &store, facts.clone());
         }
-        assert_eq!(read_back(&store, &objects, case), rows);
+        assert_eq!(read_back(&store, &objects, &fleet, case), fleet.len());
     }
 }
 
@@ -302,11 +324,12 @@ fn a_rows_context_window_reads_back_as_the_row_states_it() {
     };
     let found = facts(&<BasicWorkerBuilder>::from_spec(spec).build(), None);
     assert_eq!(found.demand_facts.window, 4_096);
-    for row in [over_the_wire, found] {
-        laid(&objects, &store, row);
+    let wrote = [over_the_wire, found];
+    for row in &wrote {
+        laid(&objects, &store, row.clone());
     }
-    assert_eq!(read_back(&store, &objects, "windows"), 2);
-    let (_, rows) = store.all_rows();
+    assert_eq!(read_back(&store, &objects, &wrote, "windows"), 2);
+    let (_, rows) = objects.all_rows(&store);
     let windows = rows.iter().map(|row| {
         let id = objects.object(row.id).expect("the row's object");
         let object = objects.registry().get(&id).expect("the object itself");
@@ -327,10 +350,13 @@ fn a_rows_maker_its_status_and_its_later_lives_read_back() {
     let store = MemoryStore::new();
     let objects = holder();
     let maker = Registrant::provider("found", "one").expect("a maker");
-    let written = objects.upsert(&store, at(URL), maker);
+    let written = objects.upsert(&store, at(URL), maker.clone());
     let id = written.expect("the store takes the write").id();
     laid(&objects, &store, at("http://control:8000"));
-    assert_eq!(read_back(&store, &objects, "two makers"), 2);
+    let mut wrote = [at(URL), at("http://control:8000")];
+    assert_eq!(read_back(&store, &objects, &wrote, "two makers"), 2);
+    let made = objects.read_row(id).expect("the row").maker;
+    assert_eq!(made, maker, "the maker its write named");
 
     // A status stands on the object, and the store is told it.
     for status in [
@@ -340,20 +366,29 @@ fn a_rows_maker_its_status_and_its_later_lives_read_back() {
         WorkerStatus::Draining,
     ] {
         stand(&objects, &store, id, status);
-        read_back(&store, &objects, &format!("{status:?}"));
+        read_back(&store, &objects, &wrote, &format!("{status:?}"));
     }
 
-    let revision = store.row(id).expect("the row").revision;
+    let revision = objects.read_row(id).expect("the row").revision;
+    let labels = BTreeMap::from([("tier".to_owned(), "gold".to_owned())]);
+    let overload = Overload {
+        kv_usage_permille: Some(650),
+        waiting_requests: None,
+    };
     let patch = WorkerPatch {
-        labels: Some(BTreeMap::from([("tier".to_owned(), "gold".to_owned())])),
+        labels: Some(labels.clone()),
         priority: Some(3),
-        overload: Some(Overload {
-            kv_usage_permille: Some(650),
-            waiting_requests: None,
-        }),
+        overload: Some(overload),
     };
     objects.patch(&store, id, patch, revision).expect("a patch");
-    read_back(&store, &objects, "a patch");
+    // The row's facts are the stated ones with the three the patch named.
+    wrote[0] = WorkerFacts {
+        labels,
+        priority: 3,
+        overload,
+        ..at(URL)
+    };
+    read_back(&store, &objects, &wrote, "a patch");
     let object = objects.object(id).expect("the row's object");
     let first = objects.remainder(&object).expect("the remainder");
     let again = objects.remainder(&object).expect("the remainder");
@@ -365,15 +400,16 @@ fn a_rows_maker_its_status_and_its_later_lives_read_back() {
         vision: true,
         ..at(URL)
     };
+    wrote[0] = next.clone();
     let next = laid(&objects, &store, next);
     assert_ne!(next, id);
-    assert_eq!(read_back(&store, &objects, "another life"), 2);
+    assert_eq!(read_back(&store, &objects, &wrote, "another life"), 2);
     assert_eq!(objects.object(id), None);
 
     let object = objects.object(next).expect("the row's object");
-    let revision = store.row(next).expect("the row").revision;
+    let revision = objects.read_row(next).expect("the row").revision;
     objects.remove(&store, next, revision).expect("a removal");
-    assert_eq!(read_back(&store, &objects, "a removal"), 1);
+    assert_eq!(read_back(&store, &objects, &wrote[1..], "a removal"), 1);
     assert_eq!(objects.row_of(&object), None);
     assert_eq!(objects.remainder(&object), None);
 }
@@ -390,7 +426,10 @@ fn a_row_another_history_made_reads_back_its_maker_under_the_kept_object() {
     let first = Registrant::provider("found", "one").expect("a maker");
     let written = objects.upsert(&store, at(URL), first);
     let id = written.expect("the store takes the write").id();
-    assert_eq!(read_back(&store, &objects, "the first history"), 1);
+    assert_eq!(
+        read_back(&store, &objects, &[at(URL)], "the first history"),
+        1
+    );
     let object = objects.object(id).expect("the row's object");
     let built = registry.get(&object).expect("the object");
     let before = objects.remainder(&object).expect("the remainder");
@@ -399,7 +438,10 @@ fn a_row_another_history_made_reads_back_its_maker_under_the_kept_object() {
     let second = Registrant::provider("found", "two").expect("a maker");
     assert_eq!(other.upsert_by(at(URL), second.clone()).id(), id);
     assert!(objects.restore_from(&store, other.checkpoint()));
-    assert_eq!(read_back(&store, &objects, "another history"), 1);
+    assert_eq!(
+        read_back(&store, &objects, &[at(URL)], "another history"),
+        1
+    );
 
     let after = objects.remainder(&object).expect("the remainder");
     assert_eq!(after.standing, before.standing);
@@ -459,6 +501,7 @@ fn stated() -> WorkerFacts {
             window: 8_192,
             ..DemandFacts::default()
         },
+        http_version: HttpVersion::Http2,
     }
 }
 
@@ -468,7 +511,7 @@ type Move = (&'static str, fn(&mut WorkerFacts));
 /// One move of each fact a row can change within one life: every fact
 /// but the key and the incarnation. Each moves [`stated`]'s row, and the
 /// row a bare worker is found with.
-fn moves() -> [Move; 22] {
+fn moves() -> [Move; 23] {
     [
         ("engine", |facts: &mut WorkerFacts| {
             facts.engine = "grpc://moved:9000".to_owned();
@@ -551,6 +594,9 @@ fn moves() -> [Move; 22] {
                 ..DemandFacts::default()
             };
         }),
+        ("http_version", |facts: &mut WorkerFacts| {
+            facts.http_version = HttpVersion::Http11;
+        }),
     ]
 }
 
@@ -565,14 +611,18 @@ fn each_fact_changed_alone_reads_back_as_it_was_changed() {
         let store = MemoryStore::new();
         let objects = holder().with_host_local_unchecked();
         let id = laid(&objects, &store, stated());
-        assert_eq!(read_back(&store, &objects, fact), 1);
+        assert_eq!(read_back(&store, &objects, &[stated()], fact), 1);
         let object = objects.object(id).expect("the row's object");
 
         let mut facts = stated();
         change(&mut facts);
         assert_ne!(facts, stated(), "{fact}: the fact moved");
-        assert_eq!(laid(&objects, &store, facts), id, "{fact}: one life");
-        assert_eq!(read_back(&store, &objects, fact), 1);
+        assert_eq!(
+            laid(&objects, &store, facts.clone()),
+            id,
+            "{fact}: one life"
+        );
+        assert_eq!(read_back(&store, &objects, &[facts], fact), 1);
         let again = objects.object(id);
         assert_eq!(again.as_ref(), Some(&object), "{fact}: the object's id");
     }
@@ -584,14 +634,20 @@ fn each_fact_changed_alone_reads_back_as_it_was_changed() {
         key: "grpc://engine:9000@2".to_owned(),
         ..stated()
     };
-    assert_ne!(laid(&objects, &store, beside), id);
-    assert_eq!(read_back(&store, &objects, "key"), 2);
+    assert_ne!(laid(&objects, &store, beside.clone()), id);
+    assert_eq!(
+        read_back(&store, &objects, &[stated(), beside.clone()], "key"),
+        2
+    );
     let next = WorkerFacts {
         incarnation: 4,
         ..stated()
     };
-    assert_ne!(laid(&objects, &store, next), id);
-    assert_eq!(read_back(&store, &objects, "incarnation"), 2);
+    assert_ne!(laid(&objects, &store, next.clone()), id);
+    assert_eq!(
+        read_back(&store, &objects, &[next, beside], "incarnation"),
+        2
+    );
     assert_eq!(objects.object(id), None);
 }
 
@@ -640,24 +696,27 @@ fn a_second_cut_keeps_the_very_object_of_each_row_of_a_varied_fleet() {
             ..at("http://blank:8000")
         });
         let rows = fleet.len();
-        for facts in fleet {
-            laid(&objects, &store, facts);
+        for facts in &fleet {
+            laid(&objects, &store, facts.clone());
         }
         let registry = objects.registry();
         let object = |row: &WorkerRow| {
             let id = objects.object(row.id).expect("the row's object");
             registry.get(&id).expect("the object")
         };
-        let (_, table) = store.all_rows();
+        let (_, table) = objects.all_rows(&store);
         assert_eq!(table.len(), rows, "{case}: one row a key");
         let built: Vec<_> = table.iter().map(object).collect();
         for cut in ["a first cut", "a second cut"] {
-            assert!(objects.restore_from(&store, store.checkpoint()), "{case}");
+            assert!(
+                objects.restore_from(&store, objects.checkpoint(&store)),
+                "{case}"
+            );
             for (row, built) in table.iter().zip(&built) {
                 let key = &row.facts.key;
                 assert!(Arc::ptr_eq(built, &object(row)), "{case}, {cut}: {key}");
             }
-            assert_eq!(read_back(&store, &objects, case), rows);
+            assert_eq!(read_back(&store, &objects, &fleet, case), rows);
         }
     }
 }

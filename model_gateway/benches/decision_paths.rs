@@ -118,6 +118,14 @@
 //! engine's second ask, under their own filter, places the pair. The cell
 //! counts that request on both paths. Only an encode cell takes it.
 //!
+//! `--admitted true` sends an encode cell's request through the stage's
+//! admission, as a request takes it: the stage reads who decides the request
+//! ahead of the admission, and the admission's own selection takes the
+//! prefill's load. The bench's gateway is under no controller and holds no
+//! admission queue, so nobody is asked and nothing waits. The cell counts
+//! what a request pays for the ask's arm with no address stated. Only an
+//! encode cell takes it.
+//!
 //! `--ruled true` gives every request a rule of its route's own: one that
 //! refuses the fleet's first worker and takes every other. The classic
 //! path narrows its list by the rule, and the engine is handed it as the
@@ -175,16 +183,22 @@
 //! load guard. Without it the route drops its guard at once and reports no
 //! outcome. `streamed` is a streamed answer: the route asks the guard a
 //! handle on the request's end, and the stream's reader reports the outcome
-//! through it while the guard stands. It is counted against `passed`, which
-//! shows the guard to an opaque reader and reports nothing. `answer` is an
-//! answer read whole: the route reports through the answer it keeps past
-//! its guard. It is counted against `kept`, which keeps that answer and
-//! reports nothing. A pair route tells each side through that side's own
-//! guard. `answer` is a pair read whole. Under `streamed` the prefill is
-//! told through its guard, and the decode's reader reports through the
-//! handle asked of the decode's guard. Both are counted against `passed`. A
-//! pair route keeps no answer, so a pair cell takes no `kept`, and none of
-//! the forms below, which are a single request's.
+//! through it while the guard stands. The route first asks the handle
+//! whether the stream is scanned for its usage: an empty handle asks for no
+//! scan, and under a full one a spec that limits no tokens asks for none.
+//! It is counted against `passed`, which shows the guard to an opaque
+//! reader and reports nothing. `answer` is an answer read whole: the route
+//! reports through the answer it keeps past its guard. Behind that guard it
+//! asks the guard's handle, in the same two steps, whether the answer's
+//! usage is read for the request's end. It is counted against `kept`, which
+//! keeps that answer and reports nothing. A pair route tells each side
+//! through that side's own guard. `answer` is a pair read whole. Under
+//! `streamed` the prefill is told through its guard, and the decode's
+//! reader reports through the handle asked of the decode's guard. The pair
+//! route asks that handle the same question of its answer's usage. Both are
+//! counted against `passed`. A pair route keeps no answer, so a pair cell
+//! takes no `kept`, and none of the forms below, which are a single
+//! request's.
 //!
 //! `told` is a single request of the gRPC execution stage, behind a
 //! dispatch that answered: the stage asks its selection whether the request
@@ -217,6 +231,11 @@
 //! `--balance-uncached-credit true` sets the policy's uncached credit the
 //! same way: a pick on a holder of the prompt is booked what is left to
 //! prefill.
+//! `--cache-index hash` puts the policy under its hash index, with heads
+//! that end at 256 and at 512 tokens, as the gateway's `--cache-index hash
+//! --cache-boundaries 256,512` does. Each path then decides inside the
+//! placement map of the prompts it sent, and a prompt of 1,024 tokens
+//! reaches both heads. `tree`, the default, leaves the tree index.
 //!
 //! No Criterion harness: a cell runs a fixed count of decisions, so the same
 //! binary counts instructions under callgrind (two counts, one difference).
@@ -252,7 +271,7 @@ use openai_protocol::{
 use smg::{
     app_context::AppContextBuilder,
     config::{
-        types::{PolicyConfig, RoutingMode},
+        types::{CacheIndexKind, PolicyConfig, RoutingMode},
         RouterConfig,
     },
     observability::metrics::{start_prometheus, PrometheusConfig},
@@ -327,6 +346,9 @@ struct Cell {
     /// An encode cell's pair stands under a liveness doubt, beside one idle
     /// decode worker of another runtime that no encoder serves.
     doubted: bool,
+    /// An encode cell's request goes through the stage's admission, where
+    /// the stage reads who decides it.
+    admitted: bool,
     /// Every request states a rule of its route that refuses the fleet's
     /// first worker and takes every other.
     ruled: bool,
@@ -356,6 +378,9 @@ struct Cell {
     /// The cache-aware policy's uncached credit; `false` books every pick
     /// its whole prompt.
     balance_uncached_credit: bool,
+    /// The cache-aware policy under its hash index, with heads that end at
+    /// 256 and at 512 tokens; `false` leaves it under its tree index.
+    hashed: bool,
 }
 
 fn cell() -> Cell {
@@ -376,6 +401,7 @@ fn cell() -> Cell {
         encode: false,
         encode_policy: None,
         doubted: false,
+        admitted: false,
         ruled: false,
         keys: 0,
         prompts: 1,
@@ -387,6 +413,7 @@ fn cell() -> Cell {
         overlap_decay: 0.0,
         selection_accounting_ttl_ms: 0,
         balance_uncached_credit: false,
+        hashed: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -420,6 +447,7 @@ fn cell() -> Cell {
             "--encode" => cell.encode = value.parse().unwrap(),
             "--encode-policy" => cell.encode_policy = Some(value),
             "--doubted" => cell.doubted = value.parse().unwrap(),
+            "--admitted" => cell.admitted = value.parse().unwrap(),
             "--ruled" => cell.ruled = value.parse().unwrap(),
             "--keys" => cell.keys = value.parse().unwrap(),
             "--prompts" => cell.prompts = value.parse().unwrap(),
@@ -432,6 +460,13 @@ fn cell() -> Cell {
                 cell.selection_accounting_ttl_ms = value.parse().unwrap();
             }
             "--balance-uncached-credit" => cell.balance_uncached_credit = value.parse().unwrap(),
+            "--cache-index" => {
+                cell.hashed = match value.as_str() {
+                    "hash" => true,
+                    "tree" => false,
+                    other => panic!("no cache index {other}"),
+                }
+            }
             "--end" => {
                 cell.end = Some(match value.as_str() {
                     "passed" => Ended::Passed,
@@ -463,6 +498,10 @@ fn cell() -> Cell {
         !cell.doubted || cell.encode,
         "a doubted pair is an encode cell's"
     );
+    assert!(
+        !cell.admitted || cell.encode,
+        "an admitted request is an encode cell's"
+    );
     // A ruled cell's rule names the gRPC fleet's first worker, and the route
     // that states it takes token ids and tells no end.
     assert!(
@@ -479,8 +518,8 @@ fn cell() -> Cell {
 fn policy_config(name: &str, cell: &Cell) -> PolicyConfig {
     // The cache-aware policy has no form of one word: its thresholds are
     // the ones the command line gives it with every switch left out, and
-    // its temperature, its decay, its accounting time and its uncached
-    // credit are the cell's.
+    // its temperature, its decay, its accounting time, its uncached credit
+    // and its index are the cell's.
     if name == "cache_aware" {
         let mut config = PolicyConfig::cache_aware(0.3, 64, 1.5, 120, 67_108_864);
         if let PolicyConfig::CacheAware {
@@ -488,6 +527,8 @@ fn policy_config(name: &str, cell: &Cell) -> PolicyConfig {
             overlap_decay,
             selection_accounting_ttl_ms,
             balance_uncached_credit,
+            cache_index,
+            cache_boundaries,
             ..
         } = &mut config
         {
@@ -495,6 +536,10 @@ fn policy_config(name: &str, cell: &Cell) -> PolicyConfig {
             *overlap_decay = cell.overlap_decay;
             *selection_accounting_ttl_ms = cell.selection_accounting_ttl_ms;
             *balance_uncached_credit = cell.balance_uncached_credit;
+            if cell.hashed {
+                *cache_index = CacheIndexKind::Hash;
+                *cache_boundaries = vec![256, 512];
+            }
         }
         return config;
     }
@@ -1260,6 +1305,23 @@ fn build(cell: &Cell) -> Built {
         };
         let stages: Vec<SelectionBench> = models.iter().map(stage_of).collect();
         let requests = encode_requests();
+        // The same request through the stage's admission, as a closure of
+        // its own: an encode cell without `--admitted` runs the code it ran
+        // before this flag, instruction for instruction.
+        if cell.admitted {
+            let routing: Routing = Box::new(move |_tokens, turn| {
+                let stage = &stages[(turn % stages.len() as u64) as usize];
+                let images = &requests[(turn % requests.len() as u64) as usize];
+                let (prefill, encoders) = stage.admit_encode(images)?;
+                assert_eq!(encoders, images.len(), "each image has its encoder");
+                Some(Arc::as_ptr(&prefill).addr())
+            });
+            return Built {
+                routing,
+                feed,
+                runtime,
+            };
+        }
         let routing: Routing = Box::new(move |_tokens, turn| {
             let stage = &stages[(turn % stages.len() as u64) as usize];
             let images = &requests[(turn % requests.len() as u64) as usize];

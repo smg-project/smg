@@ -49,7 +49,7 @@ use llm_multimodal::{
         preprocessor_config::PreProcessorConfig,
         processors::{
             nemotron_omni::NemotronGeometry, MiniMaxM3VisionProcessor, NemotronOmniProcessor,
-            Qwen3VLProcessor,
+            Qwen3VLProcessor, Step3VLProcessor,
         },
         transforms::{resize_bicubic_pil, resize_bilinear_pil, resize_lanczos_pil},
         VideoClipOptions, VisionPreProcessor,
@@ -752,7 +752,10 @@ fn floats(inputs: &PreprocessedEncoderInputs) -> &[f32] {
 
 /// A call takes the storage of the tensor a sent request returned: against a call that
 /// finds none it allocates one buffer less, the tensor's own, and it writes the same
-/// values into the storage it took. Every road of a processor that appends its tensor.
+/// values into the storage it took. Every road of a processor that appends its tensor,
+/// and one view, a batch of several views written back to back and a batch whose wide
+/// images add crops beside their views. The batch of views alone allocates less than two
+/// tensors beside the storage it took, so no view is copied into it.
 #[test]
 fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
     let _window = window();
@@ -779,7 +782,12 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
         "video_target_num_patches": 1024, "video_temporal_patch_size": 2,
         "video_maintain_aspect_ratio": true
     })));
+    let step3 = Step3VLProcessor::new();
     let image = DynamicImage::ImageRgb8(RgbImage::from_fn(640, 480, |x, y| {
+        image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+    }));
+    // Wide enough that each image adds crops beside its view.
+    let wide = DynamicImage::ImageRgb8(RgbImage::from_fn(1000, 600, |x, y| {
         image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
     }));
     let frames = [vec![10_u8; 64 * 64 * 3], vec![240_u8; 64 * 64 * 3]];
@@ -794,7 +802,7 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
         frame_indices: vec![0, 15],
     };
     type Road<'a> = (&'a str, Box<dyn Fn() -> PreprocessedEncoderInputs + 'a>);
-    let roads: [Road<'_>; 5] = [
+    let roads: [Road<'_>; 8] = [
         (
             "packed image",
             Box::new(|| packed.preprocess(&[&image]).expect("preprocess")),
@@ -823,6 +831,18 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
                     .expect("preprocess")
             }),
         ),
+        (
+            "one view",
+            Box::new(|| step3.preprocess(&[&image]).expect("preprocess")),
+        ),
+        (
+            "two views in one batch",
+            Box::new(|| step3.preprocess(&[&image, &image]).expect("preprocess")),
+        ),
+        (
+            "two views and their crops in one batch",
+            Box::new(|| step3.preprocess(&[&wide, &wide]).expect("preprocess")),
+        ),
     ];
     let mut failures = Vec::new();
     println!("road | tensor bytes | calls, bytes with the storage | calls, bytes without it");
@@ -850,12 +870,67 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
                 with.calls, with.bytes, without.calls, without.bytes
             ));
         }
+        // Written once: a batch filled by a copy out of buffers of its own allocates its
+        // tensor a second time beside the storage it took.
+        if *road == "two views in one batch" && with.bytes >= 2 * tensor {
+            failures.push(format!(
+                "{road}: {} bytes with the returned storage, two tensors of {tensor} or more: \
+                 a view is copied into the batch",
+                with.bytes
+            ));
+        }
     }
     assert!(
         failures.is_empty(),
         "a call does not take the storage a sent tensor returned:\n{}",
         failures.join("\n")
     );
+}
+
+/// A batch whose crops outweigh its views, behind a sent batch whose returned storage holds
+/// either buffer, gives that storage to its crops: against a call that finds none it
+/// allocates one buffer less, the crops' own, so the buffer it allocates is the smaller.
+#[test]
+fn a_batch_gives_the_storage_a_sent_request_returned_to_its_larger_buffer() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let step3 = Step3VLProcessor::new();
+    let pixels = |width, height| {
+        DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+        }))
+    };
+    let small = pixels(640, 480);
+    // The views of the small images sent first return storage that holds the crops of
+    // the next image, four or eight crops of 504 x 504 beside its one view.
+    for (sent_images, width, height, crops) in [(2, 1024, 768, 4), (4, 1920, 1080, 8)] {
+        // Nothing on the float pool's shelf ahead of the sent batch.
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let next = pixels(width, height);
+        let crops_bytes = crops * 3 * 504 * 504 * size_of::<f32>();
+        let batch = vec![&small; sent_images];
+        sent(step3.preprocess(&batch).expect("preprocess"));
+        let (with_storage, with) = counted(|| step3.preprocess(&[&next]).expect("preprocess"));
+        // `with_storage` holds the storage until it drops: the next call finds none.
+        let (without_storage, without) =
+            counted(|| step3.preprocess(&[&next]).expect("preprocess"));
+        let views_bytes = size_of_val(floats(&with_storage));
+        drop((with_storage, without_storage));
+        assert!(
+            crops_bytes > views_bytes,
+            "{width}x{height}: its crops outweigh its views"
+        );
+        assert_eq!(
+            (without.calls, without.bytes),
+            (with.calls + 1, with.bytes + crops_bytes),
+            "{width}x{height} behind {sent_images} sent views: the call allocates its crops of \
+             {crops_bytes} bytes beside the returned storage, not its views of {views_bytes}"
+        );
+    }
 }
 
 /// The Inkling2 processor reads an RGBA8 image where it stands: against the same pixels
@@ -1219,5 +1294,159 @@ fn a_float_batch_sent_from_another_thread_is_the_storage_of_the_next() {
         empty_the_float_shelf(),
         len,
         "two trims in a row free the shelved batch"
+    );
+}
+
+fn pixel_bytes(inputs: &PreprocessedEncoderInputs) -> &[u8] {
+    match &inputs.encoder_input {
+        EncoderInput::U8 { patches, .. } => patches.as_slice(),
+        _ => None,
+    }
+    .expect("a byte tensor in its own layout")
+}
+
+/// A batch of same-size images that stays bytes takes the storage of the tensor a sent
+/// request returned: against a call that finds none it allocates one buffer less, the
+/// tensor's own at the capacity its pool keeps, and it writes every byte of the storage
+/// it took, which held another image. Two images and three, and two whose batch is
+/// shorter than the pool's smallest class, which that class serves and keeps.
+#[test]
+fn a_byte_batch_takes_the_tensor_storage_a_sent_request_returned() {
+    use llm_multimodal::vision::processors::PixtralProcessor;
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let processor = PixtralProcessor::new();
+    let mut failures = Vec::new();
+    println!(
+        "size, images | tensor bytes | calls, bytes with the storage | calls, bytes without it"
+    );
+    for (width, height, images, short) in [
+        (640_u32, 480_u32, 2_usize, false),
+        (640, 480, 3, false),
+        (128, 128, 2, true),
+    ] {
+        let image = DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+        }));
+        // The same size with another value at every byte.
+        let other = DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([
+                255 - (x % 256) as u8,
+                255 - (y % 256) as u8,
+                255 - ((x + y) % 256) as u8,
+            ])
+        }));
+        let list = vec![&image; images];
+        let others = vec![&other; images];
+        let run = || processor.preprocess(&list).expect("preprocess");
+        // Nothing idle in the byte pool for a call to take: the call a host makes on a
+        // period, twice in a row.
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        // The bytes a call writes, out of storage of its own that is freed here.
+        let values = pixel_bytes(&run()).to_vec();
+        let tensor = values.len();
+        // The storage the next call takes held the other image: a byte that call leaves
+        // unwritten differs in every build profile.
+        sent(processor.preprocess(&others).expect("preprocess"));
+        let (second, with) = counted(run);
+        let same = pixel_bytes(&second) == values.as_slice();
+        // `second` holds the storage until it drops: the third call finds none.
+        let (third, without) = counted(run);
+        drop((second, third));
+        println!(
+            "{width}x{height}, {images} | {tensor} | {}, {} | {}, {}",
+            with.calls, with.bytes, without.calls, without.bytes
+        );
+        if (tensor < buffer_pool::SMALLEST) != short {
+            failures.push(format!(
+                "{width}x{height}, {images}: a tensor of {tensor} bytes is on the other side of \
+                 the pool's smallest class"
+            ));
+        }
+        if !same {
+            failures.push(format!(
+                "{width}x{height}, {images}: the bytes differ on the storage it took"
+            ));
+        }
+        // A batch shorter than the smallest class is kept at that class's capacity.
+        let kept = buffer_pool::allocation_capacity(tensor.max(buffer_pool::SMALLEST));
+        if (without.calls, without.bytes) != (with.calls + 1, with.bytes + kept) {
+            failures.push(format!(
+                "{width}x{height}, {images}: {} calls and {} bytes with the returned storage, \
+                 {} and {} without: the difference is not the tensor's one buffer of {kept} bytes",
+                with.calls, with.bytes, without.calls, without.bytes
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "a byte batch does not take the storage a sent tensor returned:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// One image's byte tensor holds exactly its length, whatever the byte pool holds: a
+/// cache that charges an entry its length can keep it. With storage of its class idle
+/// in the pool and with none, the call allocates the same: the tensor itself, at its
+/// length and not at a class of the pool.
+#[test]
+fn a_single_image_byte_tensor_holds_its_exact_length() {
+    use llm_multimodal::vision::processors::PixtralProcessor;
+
+    /// More than a call allocates beside its tensor, less than a class adds to a length.
+    const BESIDE: usize = 4096;
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let processor = PixtralProcessor::new();
+    let mut failures = Vec::new();
+    println!("size | tensor bytes | calls, bytes with idle storage | calls, bytes with none");
+    for (width, height) in [(640_u32, 480_u32), (256, 256), (16, 16)] {
+        let image = DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+        }));
+        let one = vec![&image; 1];
+        let run = || processor.preprocess(&one).expect("preprocess");
+        let tensor = pixel_bytes(&run()).len();
+        // Storage of the class a pooled take of the tensor is served from, idle in the pool.
+        let class = buffer_pool::allocation_capacity(tensor.max(buffer_pool::SMALLEST));
+        buffer_pool::recycle(Vec::with_capacity(class));
+        let (first, with) = counted(run);
+        drop(first);
+        // Nothing idle in the byte pool: the call a host makes on a period, twice in a row.
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let (second, without) = counted(run);
+        drop(second);
+        println!(
+            "{width}x{height} | {tensor} | {}, {} | {}, {}",
+            with.calls, with.bytes, without.calls, without.bytes
+        );
+        if (with.calls, with.bytes) != (without.calls, without.bytes) {
+            failures.push(format!(
+                "{width}x{height}: {} calls and {} bytes with idle storage in the pool, {} and \
+                 {} with none: the tensor's storage depends on the pool",
+                with.calls, with.bytes, without.calls, without.bytes
+            ));
+        }
+        if !(tensor..tensor + BESIDE).contains(&without.bytes) {
+            failures.push(format!(
+                "{width}x{height}: {} bytes for a tensor of {tensor}: not the tensor at its length",
+                without.bytes
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "one image's byte tensor does not hold its exact length:\n{}",
+        failures.join("\n")
     );
 }

@@ -20,6 +20,8 @@ use arc_swap::ArcSwap;
 use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::FxBuildHasher;
 
+#[cfg(feature = "in-process")]
+use crate::engine::decision::Share;
 use crate::{
     engine::{
         decision::Target,
@@ -66,7 +68,7 @@ pub(crate) struct RankCredit {
     /// ([`Self::unprice`], [`Self::take_fold_out`]), so it never counts a
     /// dispatch the held word does not. The held word's subtraction there
     /// is a `Release` and the read of both words loads the held word with
-    /// `Acquire`, so a reader finds that order on every target. A read
+    /// `SeqCst`, so a reader finds that order on every target. A read
     /// loads the two words apart: across a record it may see one without
     /// the other for the dispatch in flight, and across a release or a
     /// settle for each dispatch that its held word counts and that goes
@@ -78,7 +80,7 @@ pub(crate) struct RankCredit {
     /// kept as the count beside it is: raised behind the held word at a
     /// record, and lowered ahead of it at a release and at a settle,
     /// whose subtraction from the held word is a `Release`. A read loads
-    /// the held word with `Acquire` and this one behind it. Across a
+    /// the held word with `SeqCst` and this one behind it. Across a
     /// record it may see a dispatch in one word and not in the other: its
     /// request without its estimate, or the estimate of a dispatch that
     /// landed behind the read of the held word. Across a release or a
@@ -196,6 +198,9 @@ impl Dispatches {
     /// oldest. Instants mostly rise, so the newest is asked
     /// first: a dispatch no older than it is a push, and the place is
     /// searched for the one that is.
+    // In line at its callers: as a call it costs each record of a send 12
+    // instructions, counted with Callgrind.
+    #[inline(always)]
     fn hold(&mut self, at_micros: u64, size: SendSize) {
         let newest = self.0.back().map(|&(held_at, _)| held_at);
         if newest.is_some_and(|newest| newest > at_micros) {
@@ -558,9 +563,13 @@ impl RankCredit {
         let at = lane_of_this_thread();
         let mut dispatches = self.lanes[at].dispatches.lock();
         dispatches.hold(at_micros, size);
+        // Sequentially consistent, as the read of this word is
+        // ([`Self::held_word`]). An admission's lines read the word behind
+        // the store of their table of senders, and a send reads that table
+        // behind this add: one side finds the other's word.
         let held = self
             .held
-            .fetch_add(Self::weight(size.tokens()), Ordering::Relaxed);
+            .fetch_add(Self::weight(size.tokens()), Ordering::SeqCst);
         if size.is_unsized() {
             self.unsized_held.fetch_add(1, Ordering::Relaxed);
             self.estimated_held
@@ -824,7 +833,7 @@ impl RankCredit {
 
     /// The second step at a release: takes the dispatch its lane let go
     /// out of the held word. The subtraction is a `Release`: a read that
-    /// loads the word with `Acquire` finds every write made ahead of it,
+    /// loads the word with `SeqCst` finds every write made ahead of it,
     /// the count of the dispatches of no tokens among them
     /// ([`Self::sent_through`]).
     #[inline(always)]
@@ -849,7 +858,7 @@ impl RankCredit {
     /// adds its estimate. Inlined into a reader's row loop: three loads
     /// and a compare a row, the row's oldest instant, the held word and
     /// the estimates' word, with the release behind a call. The held word
-    /// is loaded with `Acquire`, against the `Release` of a release's and
+    /// is loaded with `SeqCst`, against the `Release` of a release's and
     /// a settle's subtraction: the estimates are read as they stood at
     /// that write or later, so no read adds the estimate of a dispatch
     /// the held word has let go, on any target.
@@ -865,7 +874,7 @@ impl RankCredit {
     /// The held requests and stated token-work of [`Self::counts_through`]
     /// with the count of the held dispatches of no tokens in the
     /// estimates' place: three loads too. The held word is loaded with
-    /// `Acquire`, against the `Release` of a release's and a settle's
+    /// `SeqCst`, against the `Release` of a release's and a settle's
     /// subtraction: the count is read as it stood at that write or later,
     /// so no read finds more dispatches of no tokens than dispatches
     /// across a release, on any target.
@@ -894,14 +903,15 @@ impl RankCredit {
         (self.sent_behind(&held), self.estimated_behind(&held))
     }
 
-    /// The first step of a read: the held word, loaded with `Acquire`
+    /// The first step of a read: the held word, loaded with `SeqCst`
     /// against the `Release` of a release's and a settle's
     /// subtraction. A read hands the value to the loads of the row's other
     /// two words, and so finds each as it stood at that subtraction or
-    /// later.
+    /// later. The load also stands in one order with a record's add
+    /// ([`Self::record`]): an admission's lines rest on that.
     #[inline(always)]
     fn held_word(&self) -> HeldWord {
-        HeldWord(self.held.load(Ordering::Acquire))
+        HeldWord(self.held.load(Ordering::SeqCst))
     }
 
     /// The second step of [`Self::counts_through`]: the requests the held
@@ -1245,6 +1255,21 @@ pub(crate) struct RankSend {
     pub(super) rank: (WorkerId, u16),
     pub(super) at_micros: u64,
     pub(super) size: SendSize,
+    /// The share of the prompt the send's decision said that worker
+    /// holds, as a lease's dispatch states its pick's: none where the
+    /// decision stated none. A tally reads none of it: a count that
+    /// credits a send's remainder does.
+    pub(super) share: Share,
+}
+
+#[cfg(feature = "in-process")]
+impl RankSend {
+    /// The rank the send went to and its prompt's tokens, stated or
+    /// estimated: what an admission's line counts of it, as it counts a
+    /// lease's dispatch ([`Lease::prompt_size`]).
+    pub(crate) const fn counted(&self) -> ((WorkerId, u16), u32) {
+        (self.rank, self.size.0 & SendSize::MOST)
+    }
 }
 
 /// A slot of a [`RankTable`]: a rank beside its entry, or free.
@@ -1497,6 +1522,13 @@ impl Credits {
     /// behind a removal. A rank the tally knows takes the dispatch
     /// unasked: a removal forgets the worker's entries, and a join of the
     /// id forgets what entered under it since.
+    ///
+    /// Built into each caller. An engine counts a send by one of two
+    /// loops, and runs each a second time where an admission's lines
+    /// follow the counts. Left to the compiler, the two copies of a loop
+    /// shared this function out of line: 15 instructions a dispatch,
+    /// counted with Callgrind.
+    #[inline(always)]
     pub(crate) fn dispatched(
         &self,
         lease: &Lease,

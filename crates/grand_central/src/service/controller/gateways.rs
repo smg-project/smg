@@ -73,6 +73,7 @@ use crate::{
     engine::view::WorkerId,
     service::{elector::Fence, proto::gateway_veto::Kind, protocol::frame_ranges::VETOES_MAX},
     store::{GatewayId, MemoryStore, VetoWrite},
+    worker_host::SentTrees,
 };
 
 /// A worker's ends, one a kind's number: most hold one or two.
@@ -203,6 +204,9 @@ pub(crate) struct Gateways {
     fence: Arc<Fence>,
     store: Arc<MemoryStore>,
     table: Mutex<Table>,
+    /// The replica's trees of sent prefixes, where its worker objects keep
+    /// any ([`Self::keeping`]): their pass rides the sweep's clock.
+    trees: Option<Arc<SentTrees>>,
 }
 
 #[derive(Default)]
@@ -421,7 +425,16 @@ impl Gateways {
             fence,
             store,
             table: Mutex::new(Table::default()),
+            trees: None,
         }
+    }
+
+    /// The table whose sweep also runs the pass of `trees`, the replica's
+    /// trees of sent prefixes ([`Self::run`]).
+    #[must_use]
+    pub(crate) fn keeping(mut self, trees: Option<Arc<SentTrees>>) -> Self {
+        self.trees = trees;
+        self
     }
 
     /// The grace period, as a `Welcome` tells it.
@@ -652,7 +665,10 @@ impl Gateways {
     /// ([`MemoryStore::expire`]): a file of leases whose decider waits for
     /// a job issues nothing, so nothing else would end its due leases. So
     /// does the upkeep of the engine that decides under the store's
-    /// standing document: that engine runs no task of its own.
+    /// standing document: that engine runs no task of its own. And so does
+    /// the pass of the replica's trees of sent prefixes: what is due is
+    /// asked here under that document, and its work is handed to a thread
+    /// that may block, so no tick waits for a tree.
     pub(crate) async fn run(&self, mut stop: watch::Receiver<bool>) {
         let mut tick = tokio::time::interval((self.grace / 10).max(Duration::from_millis(1)));
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -673,8 +689,18 @@ impl Gateways {
                     // process: a session key past its end leaves its
                     // table, and so does the record of sent prefixes of a
                     // model no worker is left in. A replica runs it
-                    // whether it leads or not.
-                    self.store.deciding(|world| world.applied().sweep(now));
+                    // whether it leads or not. Its trees of sent prefixes
+                    // are asked what is due under the same document: the
+                    // workers that left, and each tree whose cadence is
+                    // past.
+                    let due = self.store.deciding(|world| {
+                        world.applied().sweep(now);
+                        let trees = self.trees.as_ref()?;
+                        trees.due(world.spec(), now)
+                    });
+                    if let Some(pass) = due {
+                        drop(tokio::task::spawn_blocking(move || pass.run()));
+                    }
                 }
                 _ = stop.wait_for(|stop| *stop) => break,
             }

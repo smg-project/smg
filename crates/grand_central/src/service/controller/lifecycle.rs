@@ -13,6 +13,21 @@
 //! ticket: this build issues none, so the one a `Released` names is one it
 //! does not hold.
 //!
+//! A `Dispatched` said behind that deadline's end is not lost while the
+//! lease's file remembers the lease: for 120 seconds from that end, and
+//! the last 4,096 such leases of the file at most. The file holds the
+//! lease again, each side that waited booked, and the engine hears each
+//! side's issue again ahead of the dispatch ([`lease_words`]). A
+//! `Completed` or a `Released` that names a remembered lease finds none.
+//!
+//! A `Dispatched` that names the encode side of a pair's lease dispatches
+//! no side: it says that the request's encode is out ahead of its pair.
+//! Met while the pair's prefill waits, it keeps the lease past its
+//! dispatch deadline until the prefill's own `Dispatched`, a `Released`,
+//! or the end of its gateway. It books nothing more, and no stage hears
+//! it. A gateway built on this crate's client says it where it places an
+//! encode request by its controller's answer.
+//!
 //! What a frame says of a lease is handed to the leases' file, never
 //! written by its session ([`MemoryStore::hand`]): the file's decider
 //! applies it where it is at work or keeps its watch over the file, and
@@ -163,7 +178,7 @@ pub(crate) fn released(
 /// such an id. A frame under one is handed to no file: none could find a
 /// lease, and each would take a slot of a file's ring, where a full ring
 /// holds its hand.
-const fn own(lease: LeaseId) -> bool {
+pub(super) const fn own(lease: LeaseId) -> bool {
     lease.0 & LeaseId::OWN != 0
 }
 

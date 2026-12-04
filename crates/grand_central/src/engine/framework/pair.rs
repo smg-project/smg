@@ -33,8 +33,9 @@
 use std::cell::OnceCell;
 
 use super::{
+    binding_labels::{debug_assert_held, debug_assert_sides_held},
     carries_a_column, classed, counts_no_place, filter, held_to, keeps_its_first, live_sides,
-    number_not_counted, places, reason_of, rows_not_written, run_profile, run_profile_joined,
+    number_not_counted, places, reason_of, rows_not_written, run_pair_side, run_profile_joined,
     run_side, run_side_lent, shed, target_missed, vetoed, with_lent, AllVetoed, Buffers, Count,
     Engine, Filter, Half, PairPools, Scratch, Set, ShedOver,
 };
@@ -84,6 +85,28 @@ use crate::{
 #[inline]
 fn states_more_than_its_lists(facts: &RequestFacts<'_>, cx: &Constraints<'_>) -> bool {
     !facts.session_key.is_none() || carries_a_column(facts) || counts_no_place(cx)
+}
+
+/// What a decode decided again follows its pair's first decision by, under
+/// a binding that names a canary ([`Engine::decode_again`]). A pair is its
+/// canary's whole or the binding's own whole: the canary is asked once, at
+/// the pair's first decision, and a caller that holds the pair hands what
+/// the pair says. A caller that holds none asks the canary again, by what
+/// it does hold.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FollowsBy {
+    /// The pair the caller holds, which says whether its canary decided it
+    /// ([`DecodePlacing::under_canary`](crate::engine::DecodePlacing::under_canary)):
+    /// the engine over worker lists, which holds the first decision's
+    /// target.
+    #[cfg(feature = "in-process")]
+    Pair(bool),
+    /// The seed of the pair's first decision, which opens the canary's
+    /// stream again ([`Engine::decide_decode_held`]).
+    Seed(u64),
+    /// This call's own request: its key, its tenant, a header
+    /// ([`Engine::decide_decode`]).
+    Request,
 }
 
 impl Engine {
@@ -273,12 +296,19 @@ impl Engine {
         let Some(entry) = self.pair_entry_of(facts) else {
             return shed(ShedReason::PolicyDeclined, BINDING, bare);
         };
+        debug_assert_sides_held(entry.labels, [(prefills, cx), (decodes, decode_cx)]);
         // The binding's word for a pool a soft veto empties: the live
         // decode side is put to the all-vetoed rule by it ([`Set::ruled`]).
         let (binding, vetoed) = (&entry.binding, entry.vetoed);
-        let decode_index = binding.decode_profile.unwrap_or(binding.profile);
+        // The sides' profiles are the binding's own, or its canary's for a
+        // pair the canary takes: one question of the request, by its key
+        // or its seed ([`Canary::takes`]). The pick's pairs state its
+        // answer ([`DecodePlacing::under_canary`]).
+        let canary = entry.canary.as_ref().filter(|canary| canary.takes(facts));
+        let sides = canary.map_or_else(|| live_sides(binding), |canary| canary.sides());
+        let ([prefill_index, decode_index], canary) = (sides, canary.is_some());
         let (Some(prefill_profile), Some(decode_profile)) = (
-            self.profiles.get(usize::from(binding.profile)),
+            self.profiles.get(usize::from(prefill_index)),
             self.profiles.get(usize::from(decode_index)),
         ) else {
             return shed(ShedReason::PolicyDeclined, BINDING, bare);
@@ -287,7 +317,7 @@ impl Engine {
         // handed rows written for the decision. A mask beside that side's
         // rows says they are not, and the decision is declined before
         // either scope opens. A side that shows nothing reads no mask here.
-        let prefill_shown = self.marks[usize::from(binding.profile)].scoped();
+        let prefill_shown = self.marks[usize::from(prefill_index)].scoped();
         let decode_shown = self.marks[usize::from(decode_index)].scoped();
         if (prefill_shown && !cx.stalled.is_empty())
             || (decode_shown && !decode_cx.stalled.is_empty())
@@ -295,11 +325,7 @@ impl Engine {
             // The side whose shown rows stand beside a mask is the one that
             // declines: the prefill's first.
             let prefill = prefill_shown && !cx.stalled.is_empty();
-            let declining = if prefill {
-                binding.profile
-            } else {
-                decode_index
-            };
+            let declining = if prefill { prefill_index } else { decode_index };
             return rows_not_written(bare, declining);
         }
         // One scope per side: the WIT view has one candidate list, so the
@@ -393,7 +419,7 @@ impl Engine {
         // read `run_cx`. The lifted constraints are a second value beside
         // the stated ones, which the pair's default still reads: it judges
         // the pool as it stands with no lift.
-        let lifted_run = self.weighing_lift(binding.profile, vetoed, cx);
+        let lifted_run = self.weighing_lift(prefill_index, vetoed, cx);
         let run_cx = lifted_run.as_ref().unwrap_or(cx);
         debug_assert!(
             pools.first.within(&pools.table).is_ok(),
@@ -423,13 +449,13 @@ impl Engine {
         // the fold is asked about a side ([`fold_side`]). A side that is
         // placed reads no fold here: an assignment's pass reads its own
         // ([`Self::assign`]).
-        let prefill_fold = || self.row_tests[usize::from(binding.profile)];
+        let prefill_fold = || self.row_tests[usize::from(prefill_index)];
         let mut prefill =
-            if self.places_side(entry, binding.profile, PairSide::Prefill, &prefill_facts) {
+            if self.places_side(entry, prefill_index, PairSide::Prefill, &prefill_facts) {
                 self.placed_prefill(
                     firsts,
                     binding,
-                    prefill_profile,
+                    (prefill_index, prefill_profile),
                     &prefill_facts,
                     pool,
                     prefills,
@@ -437,9 +463,9 @@ impl Engine {
                     scratch,
                 )
             } else {
-                run_profile(
+                run_pair_side(
                     prefill_profile,
-                    binding.profile,
+                    prefill_index,
                     &prefill_facts,
                     pool,
                     Set::side(prefills, None, Some(shown)).folded(prefill_fold()),
@@ -457,7 +483,7 @@ impl Engine {
                 Decision::Shed(refused) if refused.reason != ShedReason::PolicyDeclined => {
                     let takes = Half::new(
                         prefill_profile,
-                        binding.profile,
+                        prefill_index,
                         &prefill_facts,
                         prefills,
                         run_cx,
@@ -478,16 +504,13 @@ impl Engine {
                 std::mem::swap(&mut scratch.classes, &mut scratch.firsts);
             } else {
                 firsts = false;
-                prefill = if self.places_side(
-                    entry,
-                    binding.profile,
-                    PairSide::Prefill,
-                    &prefill_facts,
-                ) {
+                let places =
+                    self.places_side(entry, prefill_index, PairSide::Prefill, &prefill_facts);
+                prefill = if places {
                     self.placed_prefill(
                         false,
                         binding,
-                        prefill_profile,
+                        (prefill_index, prefill_profile),
                         &prefill_facts,
                         pool,
                         prefills,
@@ -495,9 +518,9 @@ impl Engine {
                         scratch,
                     )
                 } else {
-                    run_profile(
+                    run_pair_side(
                         prefill_profile,
-                        binding.profile,
+                        prefill_index,
                         &prefill_facts,
                         pool,
                         Set::side(prefills, None, Some(&scratch.classes)).folded(prefill_fold()),
@@ -538,7 +561,7 @@ impl Engine {
                     // the pair of the least load ([`vetoed::paired`]). The
                     // default reads the classes with an open partner, so it
                     // is asked before they are written over.
-                    let (first, second) = (binding.profile, decode_index);
+                    let (first, second) = (prefill_index, decode_index);
                     let sides = [
                         Half::new(prefill_profile, first, &prefill_facts, prefills, cx),
                         Half::new(decode_profile, second, &decode_facts, decodes, decode_cx),
@@ -547,7 +570,7 @@ impl Engine {
                     // under a binding that sheds a list wholly over its
                     // thresholds, and under no other ([`ShedOver`]).
                     let says = vetoed == AllVetoed::Shed;
-                    let words = (vetoed == AllVetoed::Steer, self.weighs(first));
+                    let words = ((vetoed == AllVetoed::Steer, self.weighs(first)), canary);
                     if let Some(pair) = vetoed::paired(sides, &pools.table, words, pool, scratch) {
                         return pair;
                     }
@@ -803,7 +826,7 @@ impl Engine {
                     // target's pair and its word in every pair, the
                     // prefill side's as the pick's.
                     let placed = prefill_pick.targets.placing();
-                    targets.pair_under(prefill_target, *session_verdict, placed);
+                    targets.pair_under(prefill_target, *session_verdict, placed, canary);
                     // The pair's trace is the prefill's, with the mark of
                     // the veto the rule lifted for the decode side, or of
                     // the overload veto the prefill's own run was placed
@@ -1088,7 +1111,8 @@ impl Engine {
             session_verdict,
         } = paired;
         let placed = prefill_pick.targets.placing();
-        targets.pair_under(prefill_target, *session_verdict, placed);
+        // No binding that names a canary is asked by its draw.
+        targets.pair_under(prefill_target, *session_verdict, placed, false);
         let lifted = trace.lifted;
         *trace = prefill_pick.trace;
         // The whole pass counts the prefills it keeps, and a pair that
@@ -1758,6 +1782,10 @@ impl Engine {
     /// Decides the decode side for a held prefill. The model's pair binding
     /// runs its decode profile over that prefill's partners in `pools`.
     /// Each picked target names the held prefill and one of those decodes.
+    /// Where a request's facts choose among the model's pair bindings, the
+    /// binding is the one `facts` take, as at the pair's first decision:
+    /// the call reads that binding's sessions rule. Where none of them
+    /// takes `facts`, the first of them decides.
     /// A missing prefill is shed under `prefill-gone`, whatever the call's
     /// constraints state: it is looked for before they are read. A shed
     /// made once the decode profile resolves names that profile. `pool`
@@ -1806,6 +1834,20 @@ impl Engine {
     /// side's key, at this call's `now_micros`. A host that asks this entry
     /// itself tells the side it issues under a lease that states that
     /// instant, or none ([`Lease::issued_micros`]).
+    ///
+    /// Under a binding that names a canary this entry holds no pair, and
+    /// asks the canary again, of this call's request: its key, its tenant,
+    /// a header. A call that states another of them than the pair's first
+    /// decision did may so be decided by the other profile. Where the
+    /// model's pair bindings match by a fact of the request, the binding
+    /// is the one this call's facts find: a host that states other facts
+    /// at the later call may meet another binding's canary. The entry is
+    /// handed no first decision, so a request with no key under a canary
+    /// by a share is decided by the binding's own decode profile here. A
+    /// caller that holds the first decision's seed asks
+    /// [`Self::decide_decode_held`]. A road that holds the pair itself
+    /// asks nothing and follows what the pair says: a placement's later
+    /// decode, and `PairLists::decide` with the pair's first target.
     #[expect(
         clippy::too_many_arguments,
         reason = "the request and the pair's pools, beside the pair the call is held by"
@@ -1820,6 +1862,55 @@ impl Engine {
         decode_cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Decision {
+        let held = (prefill, first_decode, FollowsBy::Request);
+        self.decode_again(facts, pool, pools, held, decode_cx, scratch)
+    }
+
+    /// [`Self::decide_decode`] for a caller that holds the seed of its
+    /// pair's first decision ([`Trace::seed`]): `first_seed`. Under a
+    /// binding that names a canary by a share, a request with no key fell
+    /// to its side by that seed, and the decode follows it: the seed opens
+    /// the canary's stream here and no other draw of this call, which stay
+    /// this request's own. A key, a tenant and a header are asked of this
+    /// call's request, as that entry asks them, and of the binding this
+    /// call's facts find, as there: a host that states other facts at the
+    /// later call may meet another binding's canary, and a placement's
+    /// later decode follows what its pair says. Under a binding that names
+    /// no canary the seed is read nowhere, and the call is
+    /// [`Self::decide_decode`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the decode entry's inputs, beside the first decision's seed"
+    )]
+    pub fn decide_decode_held(
+        &self,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        pools: PairPools<'_>,
+        prefill: WorkerId,
+        first_decode: Option<(WorkerId, u16)>,
+        first_seed: u64,
+        decode_cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+    ) -> Decision {
+        let held = (prefill, first_decode, FollowsBy::Seed(first_seed));
+        self.decode_again(facts, pool, pools, held, decode_cx, scratch)
+    }
+
+    /// The decode decided again, for its two entries and for the engine
+    /// over worker lists. `held` is what the caller holds of the pair: its
+    /// prefill, the decode its first decision named, and what the call
+    /// follows that decision by ([`FollowsBy`]).
+    #[inline]
+    pub(crate) fn decode_again(
+        &self,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        pools: PairPools<'_>,
+        (prefill, first_decode, follows): (WorkerId, Option<(WorkerId, u16)>, FollowsBy),
+        decode_cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+    ) -> Decision {
         let bare = Trace {
             seed: facts.seed,
             generation: pool.generation,
@@ -1831,17 +1922,40 @@ impl Engine {
         let Some((decodes, mut decode_facts)) = pools.side(PairSide::Decode, facts) else {
             return shed(ShedReason::PolicyDeclined, AFFINITY_COLUMN, bare);
         };
-        // The call asks no fact of its request. What it reads of its
-        // binding, a model's pair bindings state alike, and the first of
-        // them answers: the decode profile, the word for a pool the
-        // overload veto empties and the sessions rule. The byte of a placed
-        // side differs between them by a prefill's picker alone, and the
-        // decode side is placed by its own picker's mark behind that byte.
-        let Some(entry) = self.pair_first_taker(facts.model) else {
+        // The binding the call's request takes, as the pair's first
+        // decision found it: the call reads that binding's sessions rule
+        // and its byte of a placed side. The decode profile and the word
+        // for a pool the overload veto empties a model's pair bindings
+        // state alike, and their canaries name one decode profile. A
+        // request none of them takes, as a call may state one behind a new
+        // spec, runs under the first of them: its prefill has run.
+        let entry = self.pair_entry_of(facts);
+        let Some(entry) = entry.or_else(|| self.pair_first_taker(facts.model)) else {
             return shed(ShedReason::PolicyDeclined, BINDING, bare);
         };
         let binding = &entry.binding;
-        let index = binding.decode_profile.unwrap_or(binding.profile);
+        // The decode side's profile is the binding's own, or its canary's
+        // for a pair a canary took at its first decision. A caller that
+        // holds the pair hands what the pair says, and the canary is asked
+        // nothing here: the pair is a canary's whole, whatever this call's
+        // request states. That request may find another binding than the
+        // pair's first decision did. A document's check holds a model's
+        // pair bindings to one decode profile for such a pair, and one
+        // that names no canary to its own: the canary of the binding this
+        // call's request finds names that profile, and the binding's own
+        // is it where the binding names no canary. The spec in force names
+        // the profile: a pair a canary took under a spec that names none
+        // now is decided by the binding's own. The engine's two entries
+        // hold no pair, and ask again the canary of the binding this
+        // call's request finds. This call's pairs state what decided it.
+        let canary = entry.canary.as_ref();
+        let canary = match follows {
+            #[cfg(feature = "in-process")]
+            FollowsBy::Pair(under) => canary.filter(|_| under),
+            FollowsBy::Seed(seed) => canary.filter(|canary| canary.takes_again(facts, Some(seed))),
+            FollowsBy::Request => canary.filter(|canary| canary.takes_again(facts, None)),
+        };
+        let index = canary.map_or_else(|| live_sides(binding), |canary| canary.sides())[1];
         let Some(profile) = self.profiles.get(usize::from(index)) else {
             return shed(ShedReason::PolicyDeclined, BINDING, bare);
         };
@@ -1863,6 +1977,7 @@ impl Engine {
         if counts_no_place(decode_cx) {
             return number_not_counted(bare, index);
         }
+        debug_assert_held(entry.labels, decodes, decode_cx);
         // This call has one draw sequence, seeded by its own request.
         decode_facts.seed = facts.seed;
         let _opened = shown.then(|| profile.open(&decode_facts, decodes, pool));
@@ -1924,7 +2039,7 @@ impl Engine {
             // a pair's first decision does: the run asks it ahead of the
             // stages where the fold is asked about a side.
             let fold = self.row_tests[usize::from(index)];
-            run_side::<true>(
+            run_side::<false, true>(
                 profile,
                 index,
                 &decode_facts,
@@ -1946,8 +2061,12 @@ impl Engine {
         // this one.
         if let Decision::Pick(pick) = &mut decision {
             let decode = std::mem::take(&mut pick.session_verdict);
-            pick.targets
-                .pair_under(&target_of(prefill), decode, Placing::Stages);
+            pick.targets.pair_under(
+                &target_of(prefill),
+                decode,
+                Placing::Stages,
+                canary.is_some(),
+            );
             return decision;
         }
         // The decode's run named no worker: the refusal is the decode side's.

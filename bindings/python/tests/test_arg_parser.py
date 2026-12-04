@@ -991,6 +991,7 @@ class TestParseRouterArgs:
                 "--router-tenant-rate-limit-enabled",
                 "--router-tenant-rate-limit-config",
                 "/etc/smg/rate-limit.yaml",
+                "--router-tenant-token-metrics-enabled",
             ]
         )
 
@@ -1000,6 +1001,7 @@ class TestParseRouterArgs:
         assert router_args.tenant_api_keys == [("team-red", "secret-red")]
         assert router_args.tenant_rate_limit_enabled is True
         assert router_args.tenant_rate_limit_config == "/etc/smg/rate-limit.yaml"
+        assert router_args.tenant_token_metrics_enabled is True
 
     def test_prefixed_disable_overload_protection_flag(self):
         """The --router-prefixed disable flag reaches the same field."""
@@ -2811,6 +2813,27 @@ class TestGrandCentral:
         address = "controller:30100"
         keywords = _rust_router_kwargs(grand_central="on", grand_central_address=address)
         assert keywords["grand_central_address"] == address
+
+    def test_the_root_of_a_controllers_dial_is_unset_by_default(self):
+        for args in (RouterArgs(), parse_router_args([])):
+            assert args.grand_central_ca_cert_path is None
+        assert _rust_router_kwargs()["grand_central_ca_cert_path"] is None
+
+    def test_the_root_of_a_controllers_dial_survives_parsing(self):
+        root = "/etc/smg/controller/ca.crt"
+        parsed = parse_router_args(["--grand-central-ca-cert-path", root])
+        assert parsed.grand_central_ca_cert_path == root
+        prefixed = _prefixed(["--router-grand-central-ca-cert-path", root])
+        assert prefixed.grand_central_ca_cert_path == root
+
+    def test_the_root_of_a_controllers_dial_reaches_the_native_constructor(self):
+        root = "/etc/smg/controller/ca.crt"
+        keywords = _rust_router_kwargs(
+            grand_central="on",
+            grand_central_address="controller:30100",
+            grand_central_ca_cert_path=root,
+        )
+        assert keywords["grand_central_ca_cert_path"] == root
 
     def test_an_omitted_policy_stays_unset_through_parsing_and_keyword_conversion(self):
         assert parse_router_args([]).policy is None

@@ -333,6 +333,10 @@ struct RoutingArgs {
     #[arg(long, value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
     zmq_engine_count: Option<usize>,
 
+    /// DP engines per startup ZMQ decode endpoint. Overrides --zmq-engine-count for decode.
+    #[arg(long, value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
+    decode_zmq_engine_count: Option<usize>,
+
     /// Seconds any one stage of a ZMQ engine's startup handshake (its HELLO,
     /// its READY, its input registration) may stay silent before the router
     /// gives the handshake up and binds again. The router did not launch the
@@ -757,6 +761,16 @@ struct RoutingArgs {
     #[arg(long, value_name = "HOST:PORT", help_heading = "Routing Policy")]
     grand_central_address: Option<String>,
 
+    /// Dial that controller under TLS: the PEM file of the root that proves
+    /// the controller's certificate. The gateway trusts that root alone for
+    /// the dial, holds the certificate to the address's host, and presents
+    /// no certificate of its own. With no file the dial is plain. A file
+    /// that cannot be read, that holds a block that does not decode, or
+    /// that holds no certificate, refuses the start.
+    /// Needs --grand-central-address
+    #[arg(long, value_name = "PATH", help_heading = "Routing Policy")]
+    grand_central_ca_cert_path: Option<String>,
+
     /// Run this policy document in place of the one the routing flags mean.
     /// The document replaces those flags. A policy name, a policy's own
     /// setting, the overload switch and shed flag, the warm-up and pairing
@@ -925,6 +939,10 @@ struct WorkerArgs {
     /// gated
     #[arg(long, default_value_t = 30, help_heading = "Load Monitoring")]
     pd_admission_wait_secs: u64,
+
+    /// Let the decode engine admit PD requests without a gateway limit on its running window.
+    #[arg(long, help_heading = "Load Monitoring")]
+    disable_pd_admission: bool,
 
     // ==================== Multimodal ====================
     /// Multimodal tensor transport mode: `inline` (default), `shm` (same-host
@@ -1271,8 +1289,8 @@ struct ServingArgs {
     #[arg(long, num_args = 0.., help_heading = "Prometheus Metrics")]
     prometheus_duration_buckets: Vec<f64>,
 
-    /// Report worker-reported token usage by authenticated tenant on HTTP
-    /// workers (`smg_tenant_tokens_total` and
+    /// Report worker-reported token usage by authenticated tenant on regular
+    /// HTTP workers (`smg_tenant_tokens_total` and
     /// `smg_tenant_token_usage_outcomes_total`). Only configured
     /// `tenant_api_keys` tenants are labelled.
     #[arg(long, default_value_t = false, help_heading = "Prometheus Metrics")]
@@ -1647,6 +1665,10 @@ struct ModelArgs {
     /// Chat template path: an existing, non-empty template file
     #[arg(long, help_heading = "Tokenizer")]
     chat_template: Option<String>,
+
+    /// Allow Python chat rendering from --tokenizer-path or, if unset, --model-path
+    #[arg(long, help_heading = "Tokenizer")]
+    trust_remote_code: bool,
 
     /// Disable automatic tokenizer loading at startup and worker registration
     #[arg(long, default_value_t = false, help_heading = "Tokenizer")]
@@ -2369,9 +2391,10 @@ mod tests {
 
     /// The flags under the routing policy heading a document does not
     /// replace: the controller's own, and what the gateway reads itself.
-    const BESIDE_A_DOCUMENT: [&str; 9] = [
+    const BESIDE_A_DOCUMENT: [&str; 10] = [
         "grand_central",
         "grand_central_address",
+        "grand_central_ca_cert_path",
         "policy_spec",
         "print_policy_spec",
         "dp_aware",
@@ -2902,6 +2925,24 @@ mod tests {
         ])
         .ignored_companions(&prefill, &[]);
         assert!(paired.is_empty(), "{paired:?}");
+    }
+
+    /// The scheduler's file with the scheduler off. With Grand Central off
+    /// the launcher's note reads as it always read, word for word, with
+    /// the option written out or left at its default. With Grand Central
+    /// on the note is not said: the engine reads the file's classes for a
+    /// request's priority band there.
+    #[test]
+    fn the_schedulers_file_is_named_ignored_with_grand_central_off_alone() {
+        let file = ["--priority-scheduler-config", "/dev/null"];
+        let noted = |option: &[&str]| {
+            let flags = [option, &file].concat();
+            cli_args_from(&flags).ignored_companions(&[], &[])
+        };
+        let note = "--priority-scheduler-config is ignored without --priority-scheduler-enabled";
+        assert_eq!(noted(&[]), [note]);
+        assert_eq!(noted(&["--grand-central", "off"]), [note]);
+        assert_eq!(noted(&["--grand-central", "on"]), [""; 0]);
     }
 
     /// The arguments of `smg launch ...`, the form a deployment uses.
@@ -3577,14 +3618,16 @@ mod tests {
     /// `RouterConfig`, where the dispatch path latches it at startup.
     #[test]
     fn pd_admission_wait_flag_flows_into_router_config() {
-        let cli = cli_args_from(&["--pd-admission-wait-secs", "5"]);
+        let cli = cli_args_from(&["--pd-admission-wait-secs", "5", "--disable-pd-admission"]);
         let router_config = cli.to_router_config(vec![], vec![]).unwrap();
         assert_eq!(router_config.pd_admission_wait_secs, 5);
         let server_config = cli.to_server_config(router_config).unwrap();
         assert_eq!(server_config.router_config.pd_admission_wait_secs, 5);
+        assert!(server_config.router_config.disable_pd_admission);
 
         let defaults = cli_args_from(&[]).to_router_config(vec![], vec![]).unwrap();
         assert_eq!(defaults.pd_admission_wait_secs, 30);
+        assert!(!defaults.disable_pd_admission);
     }
 
     /// The streamed-body stall timeout is a router-only setting and must

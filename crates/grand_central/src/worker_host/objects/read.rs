@@ -27,10 +27,11 @@
 //! for a watch's start, a standby's restore and an operator's read
 //! ([`Objects::checkpoint`]), and the few rows of an operator's lone read
 //! ([`Objects::rows_serving`]). A row's facts are read off its object in
-//! the holder's turn. Its status is the one the journal told
-//! ([`MemoryStore::told`]), not its object's: an object stands in a
-//! status its log has not told yet between a driver's move and the tell,
-//! and a copy holds the log's word at the copy's place. A cut takes no
+//! the holder's turn. Its status is the one its last write left in the
+//! store ([`MemoryStore::told`]), which a journaled store told its
+//! journal, not its object's: an object stands in a status its log has
+//! not told yet between a driver's move and the tell, and a copy holds
+//! the log's word at the copy's place. A cut takes no
 //! object's mutation lock. A row a writer left with no turn of the holder
 //! is in no first copy until a cut laid whole lays it. A standby's applier
 //! and a watcher also lay it at the next event that tells the row and that
@@ -50,8 +51,9 @@ use crate::{
     store::{memory::Told, MemoryStore, StoreCheckpoint, WorkerRow},
 };
 
-/// The row `laid` stands for, with the status the journal told of it.
-/// `None` where the journal told none: the row left the store's table.
+/// The row `laid` stands for, with its told status: the one its last
+/// write left in the store. `None` where the store holds no entry of
+/// the row: it left the store.
 fn told_row(laid: &Laid, told: &Told) -> Option<WorkerRow> {
     let mut row = laid.remainder.row(laid.object.as_ref());
     row.status = told.status(row.id)?;

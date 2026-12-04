@@ -104,7 +104,7 @@ mod tests {
         }
 
         fn remove(&self, row: RowId) -> bool {
-            let Some(standing) = self.store.row(row) else {
+            let Some(standing) = self.objects.read_row(row) else {
                 return false;
             };
             let (store, objects) = (&self.store, &self.objects);
@@ -562,7 +562,7 @@ mod tests {
             let ready = |facts: WorkerFacts| {
                 let written = objects.upsert(&store, facts, Registrant::Control);
                 let id = written.expect("the store took the registration").id();
-                let revision = store.row(id).expect("the row").revision;
+                let revision = objects.read_row(id).expect("the row").revision;
                 objects.connect_row(&store, id, revision);
                 id
             };
@@ -721,7 +721,7 @@ mod tests {
             .expect("the replica takes the lead");
             let written = objects.upsert(&store, row, Registrant::Control);
             let id = written.expect("the store took the registration").id();
-            let revision = store.row(id).expect("the row").revision;
+            let revision = objects.read_row(id).expect("the row").revision;
             objects.connect_row(&store, id, revision);
 
             // The monitor marks a worker at the first record it takes, and

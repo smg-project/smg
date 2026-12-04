@@ -73,6 +73,14 @@ pub(crate) struct SentSettings {
 /// profile that decides no request would give a count of its own no read
 /// from its decisions.
 ///
+/// A send enters the count at its dispatch. A pair's decode enters where
+/// its side's issue is told: with its prefill at the pair's first decision,
+/// or at its decode call. So it counts ahead of a send that waits for its
+/// prefill's answer, and the pairs decided meanwhile read it. A decode that
+/// stood chosen enters at its dispatch, as does one sent to another target
+/// than its pick's first. A decode that is issued and never sent counts
+/// until its row's next report or the time limit.
+///
 /// Under a profile whose `prefix-affinity` writes `spill.uncached_credit`
 /// a send counts the prompt its worker still has to prefill, as the
 /// classic policy books a hit: the tokens its lease states less the tokens
@@ -231,7 +239,9 @@ impl DispatchCredit {
     }
 
     /// Counts one send. `present` is asked only where the send would
-    /// enter a rank the count does not know.
+    /// enter a rank the count does not know. Built into each caller, as
+    /// the count's own function is ([`Credits::dispatched`]).
+    #[inline(always)]
     pub(crate) fn dispatched(
         &self,
         lease: &Lease,
@@ -263,6 +273,28 @@ impl DispatchCredit {
             });
     }
 
+    /// [`Self::sent`] by the share the send states of what its worker
+    /// holds, as [`Self::dispatched_holding`] counts a lease's dispatch by
+    /// its decision's statement: a count that credits a remainder counts
+    /// the send at what is left to prefill ([`Self::remainder`]), and any
+    /// other counts it whole. The engine tells an owed send this way to
+    /// each of its counts where one of them credits a remainder, as it
+    /// tells a lease's dispatch there: the count in force at the send may
+    /// be a later document's than the one that decided.
+    ///
+    /// In line at its two callers, the road of a document with no
+    /// admission and the road of one that turns an admission on: with one
+    /// caller a build had it in line, and with two it stood out of line.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn sent_holding(&self, sent: RankSend, present: impl FnOnce() -> bool) {
+        let held = sent.share.held_of(sent.size.tokens());
+        self.credits()
+            .sent(sent, present, |since, at_micros, size| {
+                since.record(at_micros, self.remainder(Side::Single, size, held));
+            });
+    }
+
     /// Counts one send whose worker holds `held` tokens of its prompt, by
     /// its decision's statement. A count that credits a remainder
     /// ([`Self::credits_remainder`]) counts the send at what is left to
@@ -270,6 +302,11 @@ impl DispatchCredit {
     /// [`Self::dispatched`] does. The engine tells a send this way where
     /// one of its counts credits a remainder, and never under a document
     /// that writes no such profile.
+    ///
+    /// In line at its two callers, as [`Self::sent_holding`] is: the road
+    /// of a document with no admission keeps it in line as it had it with
+    /// one caller.
+    #[inline(always)]
     pub(crate) fn dispatched_holding(
         &self,
         lease: &Lease,

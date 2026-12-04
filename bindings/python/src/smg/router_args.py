@@ -418,10 +418,12 @@ class RouterArgs:
     decode_policy: str | None = None  # Specific policy for decode nodes in PD mode
     decode_selector: dict[str, str] = dataclasses.field(default_factory=dict)
     decode_urls: list[str] = dataclasses.field(default_factory=list)
+    decode_zmq_engine_count: int | None = None
     disable_circuit_breaker: bool = False
     disable_health_check: bool = False
     # Restore the conditional load-monitor poll gate (default: poll always)
     disable_load_monitoring: bool = False
+    disable_pd_admission: bool = False
     disable_retries: bool = False
     # Disable automatic tokenizer loading at startup and worker registration
     disable_tokenizer_autoload: bool = False
@@ -468,6 +470,9 @@ class RouterArgs:
     # The gateway listener (HOST:PORT) of the Grand Central controller this
     # gateway is under; it then follows the controller's worker list
     grand_central_address: str | None = None
+    # The PEM file of the root that proves that controller's certificate;
+    # with it the gateway dials its controller under TLS
+    grand_central_ca_cert_path: str | None = None
     # Pin a routing key's requests to one engine of a grouped data-parallel
     # worker: off (the default) or hash
     grouped_dp_sticky: str = "off"
@@ -600,8 +605,9 @@ class RouterArgs:
     # Kubernetes Pod label containing the worker's prefill/decode pairing protocol
     pairing_protocol_label: str = "smg.ai/pairing-protocol"
     # Which parser reads a chat completion's reasoning and tool calls: Symphony ("symphony",
-    # the default) for the models its registry knows, or the per-model parsers ("legacy"); a
-    # request's X-SMG-Parser header overrides it
+    # the default) for the models its registry knows, or the per-model parsers ("legacy"; a
+    # model whose cards mark a table is read by that table under either choice); a request's
+    # X-SMG-Parser header overrides it
     parser: str = "symphony"
     # Seconds a PD dispatch waits for a slot in the decode engine's running
     # window before shedding; 0 sheds immediately
@@ -749,6 +755,7 @@ class RouterArgs:
     tokenizer_cache_l1_max_memory: int = 50 * 1024 * 1024  # 50MB
     tokenizer_path: str | None = None
     tool_call_parser: str | None = None
+    trust_remote_code: bool = False
     # Tenant resolution: trust an upstream tenant header (tenant_header_name names it)
     trust_tenant_header: bool = False
     upstream_http2: bool = False
@@ -1061,6 +1068,19 @@ class RouterArgs:
                 " controller, no answer in time or no target it can send to."
                 f" Needs --{prefix}grand-central on and Linux or macOS, and is"
                 " refused beside worker URLs, a discovery provider or a mesh."
+            ),
+        )
+        routing_group.add_argument(
+            f"--{prefix}grand-central-ca-cert-path",
+            metavar="PATH",
+            default=RouterArgs.grand_central_ca_cert_path,
+            help=(
+                "Dial that controller under TLS: the PEM file of the root that proves the"
+                " controller's certificate. The gateway trusts that root alone for the dial,"
+                " holds the certificate to the address's host, and presents no certificate of"
+                " its own. With no file the dial is plain. A file that cannot be read, that"
+                " holds a block that does not decode, or that holds no certificate, refuses"
+                f" the start. Needs --{prefix}grand-central-address."
             ),
         )
         routing_group.add_argument(
@@ -1598,6 +1618,11 @@ class RouterArgs:
                 " for the retries that take a failed transcription to another"
                 " worker; 0 disables both kinds of buffering"
             ),
+        )
+        routing_group.add_argument(
+            f"--{prefix}disable-pd-admission",
+            action="store_true",
+            help="Let the decode engine admit PD requests without a gateway limit on its running window.",
         )
         routing_group.add_argument(
             f"--{prefix}pd-admission-wait-secs",
@@ -2301,8 +2326,8 @@ class RouterArgs:
             action="store_true",
             default=False,
             help=(
-                "Report worker-reported token usage by authenticated tenant on HTTP"
-                " workers (smg_tenant_tokens_total and"
+                "Report worker-reported token usage by authenticated tenant on regular"
+                " HTTP workers (smg_tenant_tokens_total and"
                 " smg_tenant_token_usage_outcomes_total). Only configured"
                 " tenant_api_keys tenants are labelled."
             ),
@@ -2812,6 +2837,12 @@ class RouterArgs:
             help="Chat template path (optional): an existing, non-empty template file",
         )
         tokenizer_group.add_argument(
+            f"--{prefix}trust-remote-code",
+            action="store_true",
+            default=RouterArgs.trust_remote_code,
+            help="Allow Python chat rendering from --tokenizer-path or, if unset, --model-path",
+        )
+        tokenizer_group.add_argument(
             f"--{prefix}disable-tokenizer-autoload",
             action="store_true",
             default=RouterArgs.disable_tokenizer_autoload,
@@ -2930,6 +2961,12 @@ class RouterArgs:
                 "engines as the first to dial declares, one for an engine that "
                 "declares none)"
             ),
+        )
+        backend_group.add_argument(
+            f"--{prefix}decode-zmq-engine-count",
+            type=_positive_int,
+            default=RouterArgs.decode_zmq_engine_count,
+            help="DP engines per startup ZMQ decode endpoint. Overrides --zmq-engine-count for decode.",
         )
         backend_group.add_argument(
             f"--{prefix}zmq-startup-timeout-secs",

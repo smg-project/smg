@@ -451,7 +451,9 @@ What the syntax says, and what the assembler does with it:
   same rule (their sections): no assembler of this module closes a call its syntax refused bytes
   in, with one reading of their own: a bare closing tag between members carries no member the
   client could lose, so there it is refused and counted but costs the call nothing, where this
-  assembler reads it as any tag out of its place.
+  assembler reads it as any tag out of its place. The keyed and Qwen tagged assemblers count it
+  as a tag out of its place all the same (`TagOutOfPlace`); the XML assembler alone counts it
+  under a reason of its own (`StrayClosingTag`, which says the tag carried nothing).
 - **Every byte of the call lands in exactly one event.**
 
 ## The XML assembler (`tagged::xml`)
@@ -480,8 +482,9 @@ What the syntax says, and what the assembler does with it:
   not only for the tags. Whitespace right after an opening tag is held
   until the element's next byte says what it is: a leaf's text when text or its own closing tag
   follows (a value that is one space is one space), the template's when a child tag follows.
-- **A value's type comes from the request's tools at every depth** (`Declared::kind_at`:
-  below an object a key selects a property, below an array any element selects its items). A
+- **A value's type comes from the request's tools at every depth** (`Declared::kind_at`,
+  asked once an element, at its opening tag, and kept while it is open: below an object a key
+  selects a property, below an array any element selects its items). A
   declared string is its text, streamed as it arrives; every other leaf is written whole at
   its closing tag through `json`, which reads the booleans and numbers the template writes
   as text and infers the rest. An empty element is `[]` or `{}` when the tool declares an
@@ -500,6 +503,24 @@ What the syntax says, and what the assembler does with it:
   bound, and when it names an element further out; the call's own end closes no element so.
   Nothing is taken from a value: the template writes it directly between the tags, with no
   escaping.
+- **A key written again keeps its first value.** A tag that names a key its object already holds
+  (the arguments object, or an object nested in them written as tags; a list's items have no keys,
+  and a value the model writes as JSON text is its text as written) opens the model's second value
+  of the member, and the first was streamed by then. So the second is never written, and the
+  arguments stay one value per key, the first, decided at that tag. One `Malformed {
+  KeyWrittenTwice }` event of no bytes says so. The element is read as any other, so it ends where
+  it would, and what it would have written leaves as its bytes, `Dropped { MalformedCall }`, as
+  they arrive. Nothing inside it is counted again or makes the call less whole, and one the call's
+  end finds open is dropped with it, with these exceptions, which refuse the rest of the call as
+  they do without the repeat: a nesting past the bound; a close that names the element or one
+  around it while an element inside it is open (an inner close left out), after which every member
+  would land inside the dropped element; a close out of its place inside it whose named element
+  the call's end finds still open; a tag the end cut short between elements inside it; and the
+  call's end finding it, or an element inside it, before its text's close or its first child,
+  where tags read as a value's text may hold members (a streamed string the end finds open is
+  dropped quietly, as the end closes one without the repeat). A third value goes as the second.
+  The keys of the objects open are one list for the call, each object's run walked at a tag and
+  dropped at its close; past 64 keys an object's run moves to a set.
 - **A top-level null is never written.** The template leaves an argument whose value is `None`
   out (`for k, v in arguments.items() if v is not none`), so no output carries one; the
   parity test counts that as a corpus class.
@@ -510,6 +531,18 @@ What the syntax says, and what the assembler does with it:
   closing tag is the leaf's text; a closing tag that matches nothing open is refused, as is text
   where the syntax has tags (`tagged::refuse`: a `Malformed` event of no bytes counts it, the bytes
   leave as `Dropped { MalformedCall }`, never content).
+- **A declared parameter's tag ends a string left open.** Inside a string the tool declares,
+  its text begun, an opening tag behind the template's separator that names a parameter the
+  tool declares beside the string (in the object around it, not the string's own) ends the
+  string there: the model left its closing tag out, and the template never writes the
+  separator inside a value. The string's bytes already streamed stand, the string closes with
+  no bytes of its own behind one `Malformed { OpenAtASiblingsTag }` event of no bytes (before
+  its closing quote, or before a nullable string's value held for its close), and the tag
+  opens that parameter as a tag after any close does: a parameter the call's end then finds
+  begun and empty is refused as anywhere, and the call gets no close. Decided at the tag, as a
+  stream must: waiting for the string's own closing tag would hold its bytes back.
+  A tag that names nothing declared there, one with no separator before it, a string with no
+  text yet and a string under a list read the tag as the string's text, as before.
 - **The name ends at its quote**, and the invoke tag at `>`; text between the two is refused,
   as for DSML. An invoke with no name starts no call, and it is refused whole, the terminal that
   ended it included.
@@ -541,6 +574,25 @@ What the syntax says, and what the assembler does with it:
   (`tagged::end_cut_call`); what an invoke that named no call held is refused as
   `UnterminatedRegion` too, so that the reader's release of a refused output that made no call
   takes the whole slice.
+- **The stop ends a call the model wrote whole.** The model's own stop (`EngineFinish::Stop`)
+  where a parameter was written, every element the model opened is closed, no tag is begun and
+  nothing was refused that costs the call (a stray closing tag costs nothing) is the call's
+  end: the call ends `CallEnd::Closed`, as at its closing tag, which carries nothing of the
+  arguments (`Assembler::whole_but_its_close`), where the arguments also hold every parameter
+  the function's schema lists as `required` (`Assembler::wrote_required`). The object closes as
+  at any ending and the one `Malformed { OpenAtTheStop }` event of no bytes still says the
+  closing tag was missing. A stop inside an element (a string, a held value, a container),
+  right after the invoke tag before any parameter, or before a required parameter (a name the
+  `required` list holds that the arguments object does not, a key inside a value counting for
+  none) still finds the call open, `Stop`, and a cut is a cut. So a stop can take only optional
+  parameters from a call it closes, which no reader can tell from a model that left them out. A
+  schema with no `required` list or an empty one, and a function no tool declares, have nothing
+  to miss; a request that forces the function reads the same. The list is read from the
+  request's tools where the stop is decided (`Declared::required`), never per byte. The
+  invoke's own closing tag ends a call whatever it holds. A stop sequence of the
+  request's is no stop here: a driver hands it over as another finish, which ends the call as
+  a cut does (the stop row in `format`). The decision falls at the stop, so nothing streamed
+  before it changes.
 - **Every byte of the invoke lands in exactly one event**, with the tagged assemblers'
   accounting: the name's bytes in `ToolCallStart`, each tag's and value's bytes in the
   fragments they produce, text where the syntax has tags refused run by run
@@ -667,8 +719,8 @@ What the syntax says, and what the assembler does with it:
   `sunny! Enjoy`), so that a tool named and not called keeps its own reason. Such a character
   ends the row before it and leaves as text itself (a `,` or a bracket as the list's wrapping),
   and the whitespace after it is dropped: a sentence it parts is one stretch of text a row, not
-  one stretch. The three pythonic tables share the rule: the list between markers (`olmo3`,
-  `lfm2.5`) and the turn's bare list once a call opened it (`llama4`).
+  one stretch. The four pythonic tables share the rule: the list between markers (`olmo3`,
+  `lfm2.5`, `lfm2.5_quoted`) and the turn's bare list once a call opened it (`llama4`).
 - **A list bare in the turn** (`Assembler::bare`, which the engine picks for a table no row of
   which enters the arguments state, as it picks the bare JSON list): a `[` is held with the name
   after it until a `(` says it opens a list, or anything else gives it back as content. At the

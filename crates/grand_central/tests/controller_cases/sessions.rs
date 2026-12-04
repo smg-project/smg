@@ -60,8 +60,8 @@ async fn a_gateway_gone_past_its_grace_period_is_let_go_by_the_run_loop() {
             .into_inner();
         let hello = Hello {
             gateway_id: GATEWAY.to_owned(),
-            protocol_min: 1,
-            protocol_max: 1,
+            protocol_min: 2,
+            protocol_max: 2,
             ..Hello::default()
         };
         frames
@@ -179,8 +179,8 @@ async fn a_gateways_term_floor_above_the_term_moves_the_lone_replica_above_it() 
                         term_floor: FLOOR,
                         frame: Some(gateway_frame::Frame::Hello(Hello {
                             gateway_id: GATEWAY.to_owned(),
-                            protocol_min: 1,
-                            protocol_max: 1,
+                            protocol_min: 2,
+                            protocol_max: 2,
                             ..Hello::default()
                         })),
                     })
@@ -261,8 +261,8 @@ async fn a_serve_dropped_under_an_open_session_closes_the_fence_at_the_drop() {
                 term_floor: 0,
                 frame: Some(gateway_frame::Frame::Hello(Hello {
                     gateway_id: GATEWAY.to_owned(),
-                    protocol_min: 1,
-                    protocol_max: 1,
+                    protocol_min: 2,
+                    protocol_max: 2,
                     ..Hello::default()
                 })),
             })

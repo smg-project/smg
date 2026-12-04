@@ -239,7 +239,14 @@ fn lending_everywhere() -> (Affinity, Arc<Host>, Arc<PlacementMap>) {
 /// The cache-aware preset under a hash index for every model: a holder
 /// lives `ttl_s` seconds, and a prompt's heads end at `boundaries` tokens.
 fn hashed_at(boundaries: &[u32], ttl_s: u32) -> AppliedSpec {
-    use crate::document::spec::IndexSpec;
+    hashed_under(boundaries, ttl_s, false)
+}
+
+/// [`hashed_at`], and where `credits` the profile's `prefix-affinity`
+/// writes the uncached credit: its count of sends then credits a send's
+/// remainder.
+fn hashed_under(boundaries: &[u32], ttl_s: u32, credits: bool) -> AppliedSpec {
+    use crate::document::spec::{IndexSpec, ScoreSpec};
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
     document.generation = 1;
     document.view.boundaries = boundaries.to_vec();
@@ -249,6 +256,13 @@ fn hashed_at(boundaries: &[u32], ttl_s: u32) -> AppliedSpec {
         ..IndexSpec::default()
     };
     document.index.insert("*".into(), index);
+    let profile = document.profiles.get_mut("cache_aware");
+    for stage in &mut profile.expect("the preset's profile").score {
+        if let (true, ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix))) = (credits, stage) {
+            let spill = prefix.spill.get_or_insert_with(Default::default);
+            spill.uncached_credit = Some(true);
+        }
+    }
     AppliedSpec::validate(&document).expect("the document validates")
 }
 

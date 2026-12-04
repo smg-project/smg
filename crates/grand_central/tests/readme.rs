@@ -114,7 +114,7 @@ const README_DOCUMENTS: usize = 2;
 const DOCUMENTS: usize = 2;
 
 /// The documents the policy spec's page shows running, counted the same way.
-const PAGE_DOCUMENTS: usize = 8;
+const PAGE_DOCUMENTS: usize = 10;
 
 /// The documents the stages' page shows running, counted the same way.
 const STAGES_DOCUMENTS: usize = 1;
@@ -154,8 +154,8 @@ const BENCHMARKS_DOCUMENTS: usize = 0;
 const README_COMMANDS: usize = 4;
 
 /// The documents the pages show refused: two stand on the guarantees page
-/// and two on the policy spec's page.
-const REFUSALS: usize = 4;
+/// and four on the policy spec's page.
+const REFUSALS: usize = 6;
 
 /// The flags the standalone binary declares, at the least: a walk that
 /// finds fewer has lost the shape of a source file, and a change that
@@ -945,9 +945,9 @@ fn the_worker_rows_page_states_the_bounds_of_its_table_as_the_crate_holds_them()
             table.join("\n")
         ));
     }
-    // The weights a row is charged by the store's measure: each sentence
-    // whole, at its line's end. A number, a unit or a condition that moves
-    // fails it.
+    // The weights a row is charged by the store's measure: each text whole,
+    // at the end of a list item, which is read with the lines that continue
+    // it. A number, a unit or a condition that moves fails it.
     let weights = [
         format!(
             "Its numbers weigh {} bytes, and each text it counts weighs its bytes and {} more.",
@@ -965,11 +965,20 @@ fn the_worker_rows_page_states_the_bounds_of_its_table_as_the_crate_holds_them()
             grouped(WorkerFacts::PRIORITY),
             grouped(WorkerFacts::DRAIN_WINDOW)
         ),
+        format!(
+            "- A row that states the HTTP version its worker answered weighs {} bytes more.",
+            grouped(WorkerFacts::HTTP_VERSION)
+        ),
     ];
+    let items: Vec<String> = prose(&page)
+        .into_iter()
+        .filter(|read| read.item)
+        .map(|read| format!("- {}", read.text))
+        .collect();
     lost.extend(
         weights
             .into_iter()
-            .filter(|said| !page.lines().any(|line| line.ends_with(said.as_str()))),
+            .filter(|said| !items.iter().any(|item| item.ends_with(said.as_str()))),
     );
     assert!(
         lost.is_empty(),

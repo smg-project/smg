@@ -88,7 +88,10 @@ impl Leader {
     /// The tell behind a probe that moved the object: the table still
     /// holds the status the object left.
     fn tell(&self, leads: bool) -> HealthWrite {
-        let table = self.store.by_key(A).expect("the row stands");
+        let table = self
+            .objects
+            .told_row_under(&self.store, A)
+            .expect("the row stands");
         let object = self.objects.registry().get(&self.id).expect("it stands");
         let moved = (status(table.status), object.status());
         self.objects
@@ -97,7 +100,10 @@ impl Leader {
 
     /// The status the table holds under the key, then its object's.
     fn statuses(&self) -> (Option<WorkerStatus>, Option<ObjectStatus>) {
-        let table = self.store.by_key(A).map(|row| row.status);
+        let table = self
+            .objects
+            .told_row_under(&self.store, A)
+            .map(|row| row.status);
         let object = self.objects.registry().get_by_url(A);
         (table, object.map(|object| object.status()))
     }
@@ -257,8 +263,9 @@ fn a_refused_tell_behind_a_second_move_takes_nothing_back() {
     assert!(matches!(leader.probe(true), ProbeAnswer::Moved { .. }));
     let first = (ObjectStatus::Pending, ObjectStatus::Ready);
     assert!(matches!(leader.probe(false), ProbeAnswer::Moved { .. }));
-    // The store's own removal: the holder's object stands a while yet.
-    leader.store.remove(leader.row, 1).expect("removed");
+    // A removal around the holder: its object stands a while yet.
+    let before = leader.objects.read_row(leader.row).expect("the row");
+    leader.store.remove_handed(before).expect("removed");
     let (store, objects) = (&leader.store, &leader.objects);
     let told = objects.tell_status(store, &leader.id, leader.revision, first, &|| true);
     assert_eq!(told, HealthWrite::NoRow);

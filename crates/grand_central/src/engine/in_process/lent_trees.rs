@@ -13,7 +13,10 @@
 //! The owner keeps the trees in the store type the classic policy keeps its
 //! own in, under the numbers of the document in force. Its block size is a
 //! token tree's page, and a model's `index` entry states the size its trees
-//! are held to and how often. The one size holds a token tree in tokens and
+//! are held to and how often. A store keeps the page it was made with: a
+//! document that follows with another block size moves the page, and a
+//! retirement lets the stores of the page before go
+//! ([`LentTrees::retire`]). The one size holds a token tree in tokens and
 //! a string tree in its own unit: its chars and a weight for each node a
 //! worker stands on. The classic policy's one setting does the same, and
 //! the host's own pass holds a tree to it ([`TreeHost::hold_to_size`]).
@@ -54,10 +57,9 @@
 //! same runtime: it ends with the purge. One thread runs each store's
 //! timer: it ends where a retirement lets the store go, or with the owner.
 //!
-//! The owner writes no log line and no series, as nothing of the engine in
-//! a host's process does. What a host keeps of a tree's size it writes in
-//! its own two passes, and what the owner has to say it hands the host as a
-//! value ([`TreeWord`]).
+//! The owner writes no log line and no series. What a host keeps of a
+//! tree's size it writes in its own two passes, and what the owner has to
+//! say it hands the host as a value ([`TreeWord`]).
 
 use std::{
     collections::BTreeSet,
@@ -82,6 +84,7 @@ use super::overlap::{CacheIndex, CacheIndexes};
 use crate::{
     document::spec::{IndexKind, IndexSpec, PolicySpec},
     engine::view::Phase,
+    policies::cache_aware::Gates,
 };
 
 /// What the owner of the lent trees asks of its host ([`LentTrees`]): the
@@ -214,21 +217,12 @@ pub enum TreeWord<'a> {
 /// ([`EngineCaches`]).
 #[derive(Debug)]
 pub struct LentTrees<H> {
-    /// The document the engine runs: a model's `index` entry sizes its
-    /// trees and times its placement map ([`PolicySpec::index_for`]). A
-    /// document a worker's label puts in force takes its place
-    /// ([`Self::follow`]).
-    document: Mutex<PolicySpec>,
-    /// A token tree's page in tokens: the block size of the document the
-    /// owner was made under. Every later document of this process's own
-    /// making states the same size, so the page never moves. The settings'
-    /// builder holds one block size for the sides of a document, a
-    /// label's among them, and refuses a label that names another. A
-    /// controller's pushed spec is held to nothing here: where it states
-    /// another size the trees keep their page, and the host says so
-    /// ([`Self::pages_by`]).
-    page: usize,
-    /// One store for each size and cadence the models asked so far take.
+    /// The document the engine runs, with a token tree's page under it
+    /// ([`InForce`]). A document a worker's label puts in force takes its
+    /// place, and so does a spec a controller pushed ([`Self::follow`]).
+    in_force: Mutex<InForce>,
+    /// One store for each page, size and cadence the models asked so far
+    /// take.
     stores: Mutex<Vec<SizedTrees>>,
     /// One store of placement maps for each lifetime and cadence the
     /// models asked so far take.
@@ -237,6 +231,36 @@ pub struct LentTrees<H> {
     /// its key of the unnamed model and its words. Each store's timer holds
     /// it too.
     host: Arc<H>,
+}
+
+/// The document the trees follow and a token tree's page under it. The two
+/// change in one hold of their lock ([`LentTrees::follow`]), and an ask
+/// reads its model's entry and the page in one hold
+/// ([`LentTrees::sized_by`]).
+#[derive(Debug)]
+struct InForce {
+    /// The document the engine runs: a model's `index` entry sizes its
+    /// trees and times its placement map ([`PolicySpec::index_for`]).
+    document: PolicySpec,
+    /// A token tree's page in tokens: the block size of `document`. The
+    /// owner's maker is handed it beside its document
+    /// ([`LentTrees::lend`]), and every follow reads it from the document
+    /// it is handed ([`page_of`]). Every document of a process's own
+    /// making states one block size: the settings' builder holds one for
+    /// the sides of a document, a label's among them, and refuses a label
+    /// that names another. So in a process whose maker was handed its
+    /// document's block size, the page moves under a controller's pushed
+    /// spec alone.
+    page: usize,
+}
+
+/// The block size of `document` as a token tree's page: the stated size,
+/// or the default where the document states none. It is the size the
+/// document's applied form answers
+/// ([`AppliedSpec::block_size`](crate::document::AppliedSpec::block_size)).
+fn page_of(document: &PolicySpec) -> usize {
+    let size = Gates::of(None, None, document.view.block_size).block_size;
+    usize::try_from(size).unwrap_or(usize::MAX)
 }
 
 /// The placement maps of the models whose `index` entries state one
@@ -317,9 +341,12 @@ enum Kept {
 }
 
 /// The trees of the models whose `index` entries state one size and one
-/// cadence, with the pass that holds them to it.
+/// cadence, at one page, with the pass that holds them to it.
 #[derive(Debug)]
 struct SizedTrees {
+    /// The page of the store's token trees, its sides' too: the page in
+    /// force where the store was made.
+    page: usize,
     max_size: u64,
     sweep_s: u32,
     trees: Arc<ModelTrees>,
@@ -363,6 +390,7 @@ impl SizedTrees {
             })
         });
         Self {
+            page,
             max_size,
             sweep_s,
             trees,
@@ -380,9 +408,9 @@ impl<H: TreeHost> LentTrees<H> {
     /// take them as the classic policy's do. A supplied document states its
     /// own.
     fn of_document(host: H, document: PolicySpec, page: u32) -> Self {
+        let page = usize::try_from(page).unwrap_or(usize::MAX);
         Self {
-            document: Mutex::new(document),
-            page: usize::try_from(page).unwrap_or(usize::MAX),
+            in_force: Mutex::new(InForce { document, page }),
             stores: Mutex::new(Vec::new()),
             placements: Mutex::new(Vec::new()),
             host: Arc::new(host),
@@ -390,8 +418,13 @@ impl<H: TreeHost> LentTrees<H> {
     }
 
     /// The owner in `cell`. The first call makes it under the numbers of
-    /// `document`, whose block size is `page` tokens. Every later call is
-    /// handed that owner, whatever it names.
+    /// `document`, whose block size is `page` tokens: the size the
+    /// document's applied form answers
+    /// ([`AppliedSpec::block_size`](crate::document::AppliedSpec::block_size)).
+    /// A later follow reads the page from its own document
+    /// ([`Self::follow`]), so an owner made with another page has it moved
+    /// by its first follow. Every later call is handed that owner,
+    /// whatever it names.
     ///
     /// The owner makes its host itself, by `Default`. A host whose answers
     /// hold state of its own has no public maker yet.
@@ -415,17 +448,21 @@ impl<H: TreeHost> LentTrees<H> {
     /// use std::sync::{Arc, OnceLock};
     ///
     /// use smg_grand_central::{
-    ///     document::PolicySpec,
+    ///     document::{AppliedSpec, PolicySpec},
     ///     engine::{LentTrees, TreeHost},
     /// };
     /// use smg_worker::registry::{Generation, WorkerRegistry};
     ///
-    /// fn lent<H, G>(document: &PolicySpec, workers: &WorkerRegistry<G>) -> Arc<LentTrees<H>>
+    /// fn lent<H, G>(
+    ///     document: &PolicySpec,
+    ///     spec: &AppliedSpec,
+    ///     workers: &WorkerRegistry<G>,
+    /// ) -> Arc<LentTrees<H>>
     /// where
     ///     H: TreeHost + Default,
     ///     G: Generation,
     /// {
-    ///     LentTrees::lend(&OnceLock::new(), document, 16, workers)
+    ///     LentTrees::lend(&OnceLock::new(), document, spec.block_size(), workers)
     /// }
     /// ```
     ///
@@ -464,14 +501,18 @@ impl<H: TreeHost> LentTrees<H> {
         Arc::clone(cell.get_or_init(made))
     }
 
-    /// Puts the trees of `cell` under `document`, a document a worker's
-    /// label is about to put in force. An owner that stands follows it
-    /// ([`Self::follow`]), and the document it followed before is answered
-    /// for a caller whose apply is refused. Where none stands and the
-    /// document reads the prefixes sent to each worker (`reads`), the owner
-    /// is made under it ([`Self::lend`]). The first document in force to
-    /// read them is then a label's. A document that reads none makes no
-    /// owner.
+    /// Puts the trees of `cell` under `document`, a document about to be
+    /// put in force: a worker's label's, or a spec a controller pushed. An
+    /// owner that stands follows it ([`Self::follow`]), and the document it
+    /// followed before is answered for a caller whose apply is refused.
+    /// Where none stands and the document reads the prefixes sent to each
+    /// worker (`reads`), the owner is made under it ([`Self::lend`]). The
+    /// first document in force to read them is then a later one. A document
+    /// that reads none makes no owner.
+    ///
+    /// `page` is read where the call makes the owner, and nowhere else: an
+    /// owner that stands reads its page from `document`, whether the
+    /// document reads those prefixes or not.
     ///
     /// An owner made here makes its host itself, by `Default`, as one made
     /// by [`Self::lend`] does. A host whose answers hold state of its own
@@ -516,14 +557,29 @@ impl<H: TreeHost> LentTrees<H> {
     /// controller's pushed spec can write a model's entry anew. Behind its
     /// apply the stores it leaves are let go, and a store that stays is
     /// emptied of what it held for a model that left it ([`Self::retire`]).
+    ///
+    /// A token tree's page moves with the document: from here on it is
+    /// `document`'s own block size, the stated one or the default where it
+    /// states none, as its applied form answers it
+    /// ([`AppliedSpec::block_size`](crate::document::AppliedSpec::block_size)),
+    /// whatever the document reads. The two change in one hold of their
+    /// lock. A model asked behind a follow of another block size is handed
+    /// the trees of that page's store, made empty at its first ask: its
+    /// token tree, each side's, and its string tree, which takes no page
+    /// and stands in the store of the token tree. A follow lets nothing
+    /// go. The stores of the page before keep their trees until a
+    /// retirement, so a follow back, behind a refused apply, finds each
+    /// tree with its prompts.
     pub fn follow(&self, document: PolicySpec) -> PolicySpec {
-        std::mem::replace(&mut *self.document.lock(), document)
+        let page = page_of(&document);
+        std::mem::replace(&mut *self.in_force.lock(), InForce { document, page }).document
     }
 
     /// Lets go of every store the document in force names no more: a store
     /// of trees whose size and cadence no `index` entry of that document
-    /// states, nor the entry's defaults, and a store of placement maps
-    /// whose lifetime and cadence none states. A store's timer ends here,
+    /// states, nor the entry's defaults, a store of trees of another page
+    /// than that document's, whole, and a store of placement maps whose
+    /// lifetime and cadence none states. A store's timer ends here,
     /// with its thread, and its trees go with the last table of the engine
     /// that still holds one. The store's pass sets its models' gauges no
     /// more, so the host sets each to nothing here, behind the drop
@@ -547,31 +603,36 @@ impl<H: TreeHost> LentTrees<H> {
     ///
     /// A host calls it behind the apply of a spec its controller pushed,
     /// and behind nothing else. A push can write a model's entry anew each
-    /// time, and each size and cadence a model took would keep its prompts,
-    /// its store and its timer for the host's life. A model whose entry
-    /// goes back to numbers it had starts from an empty tree. A spec a
-    /// worker's label builds leaves no store behind ([`Self::follow`]).
+    /// time, and state another block size, and each page, size and cadence
+    /// a model took would keep its prompts, its store and its timer for
+    /// the host's life. A model whose entry goes back to numbers it had
+    /// starts from an empty tree, and so does every model behind a push of
+    /// another block size. A spec a worker's label builds leaves no store
+    /// behind ([`Self::follow`]).
     pub fn retire(&self) {
-        let (sized, timed): (Vec<_>, Vec<_>) = {
-            let document = self.document.lock();
+        let (page, (sized, timed)): (usize, (Vec<_>, Vec<_>)) = {
+            let in_force = self.in_force.lock();
             let defaults = IndexSpec::default();
-            let entries = document.index.values().chain([&defaults]);
-            entries
+            let entries = in_force.document.index.values().chain([&defaults]);
+            let numbers = entries
                 .map(|entry| {
                     let (max_size, ttl_s, sweep_s) = (entry.max_size, entry.ttl_s, entry.sweep_s);
                     ((max_size, sweep_s), (ttl_s, sweep_s))
                 })
-                .unzip()
+                .unzip();
+            (in_force.page, numbers)
         };
         // Each store is taken out under its lock and dropped behind it: the
         // drop waits for the timer's thread, and no ask waits with it. A
         // store that stays is copied out there and walked behind the lock,
-        // as a purge walks it.
+        // as a purge walks it. A store of another page than the one in
+        // force goes whole, whatever its numbers.
         let (kept, left) = {
             let mut stores = self.stores.lock();
-            let (kept, left): (Vec<_>, Vec<_>) = std::mem::take(&mut *stores)
-                .into_iter()
-                .partition(|store| sized.contains(&(store.max_size, store.sweep_s)));
+            let (kept, left): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut *stores).into_iter().partition(|store| {
+                    store.page == page && sized.contains(&(store.max_size, store.sweep_s))
+                });
             let lent: Vec<_> = kept
                 .iter()
                 .map(|store| ((store.max_size, store.sweep_s), store.maps()))
@@ -676,18 +737,20 @@ impl<H: TreeHost> LentTrees<H> {
         }
     }
 
-    /// Whether a token tree's page is `block_size` tokens: the block size
-    /// of the document the owner was made under. A controller's pushed spec
-    /// can state another, and the trees keep their page then.
+    /// Whether the page in force is `block_size` tokens: the page of a
+    /// token tree asked from here on. It is the page the owner was made
+    /// with, and behind a follow the block size of the document followed
+    /// ([`Self::follow`]). A tree of a store of the page before keeps its
+    /// own page until a retirement lets the store go.
     pub fn pages_by(&self, block_size: u32) -> bool {
-        usize::try_from(block_size).is_ok_and(|size| size == self.page)
+        usize::try_from(block_size).is_ok_and(|size| size == self.in_force.lock().page)
     }
 
     /// The number of the document the trees are sized by: for a case that
     /// reads which spec they follow.
     #[cfg(any(test, feature = "test-util"))]
     pub fn follows(&self) -> u64 {
-        self.document.lock().generation
+        self.in_force.lock().document.generation
     }
 
     /// The lock of the stores of trees, held: for a case that makes a
@@ -732,9 +795,18 @@ impl<H: TreeHost> LentTrees<H> {
     /// ([`Self::store_of`] says why), so that lock is the outer of the two:
     /// nothing takes a store's lock under the document's.
     fn entry_of(&self, model: &str) -> IndexSpec {
-        let document = self.document.lock();
-        let entry = document.index_for(model);
-        entry.map_or_else(IndexSpec::default, |(_, entry)| entry.clone())
+        self.sized_by(model).1
+    }
+
+    /// The page in force and `model`'s `index` entry ([`Self::entry_of`]),
+    /// read in one hold of the document's lock: a follow changes the two
+    /// together, so an ask finds its store by the page and the numbers of
+    /// one document.
+    fn sized_by(&self, model: &str) -> (usize, IndexSpec) {
+        let in_force = self.in_force.lock();
+        let entry = in_force.document.index_for(model);
+        let entry = entry.map_or_else(IndexSpec::default, |(_, entry)| entry.clone());
+        (in_force.page, entry)
     }
 
     /// The placement map of `model`, made at its first ask: every later ask
@@ -775,8 +847,9 @@ impl<H: TreeHost> LentTrees<H> {
         drop(stores);
         if unswept {
             let index: Vec<String> = self
-                .document
+                .in_force
                 .lock()
+                .document
                 .index
                 .iter()
                 .filter(|(_, entry)| {
@@ -812,7 +885,7 @@ impl<H: TreeHost> LentTrees<H> {
     /// asked for.
     fn token_tree_of(&self, model: &str, kept: Kept) -> Arc<TokenTree> {
         let mut store = self.store_of(model);
-        let (max_size, sweep_s) = (store.max_size, store.sweep_s);
+        let (page, max_size, sweep_s) = (store.page, store.max_size, store.sweep_s);
         // The store's first token tree takes the word the store owes.
         let unheld = std::mem::take(&mut store.unsaid);
         let (trees, sides) = store.maps();
@@ -825,10 +898,10 @@ impl<H: TreeHost> LentTrees<H> {
             Kept::Prefills => Some(&sides.prefills),
             Kept::Decodes => Some(&sides.decodes),
         };
-        // A side's map is made here, of the store's page.
-        let map = side.map_or(&*trees, |side| {
-            side.get_or_init(|| ModelTrees::new(self.page))
-        });
+        // A side's map is made here, of the store's page as the store
+        // holds it: the page in force can have moved since the store was
+        // found.
+        let map = side.map_or(&*trees, |side| side.get_or_init(|| ModelTrees::new(page)));
         let tree = map.token_tree_or_new(self.key_of(model));
         if unheld {
             // Entries of one size and one cadence share the store, and a
@@ -836,8 +909,9 @@ impl<H: TreeHost> LentTrees<H> {
             // hash kind is not named. The document is read behind the drop
             // of the store: no ask waits for the host's line.
             let index: Vec<String> = self
-                .document
+                .in_force
                 .lock()
+                .document
                 .index
                 .iter()
                 .filter(|(_, entry)| {
@@ -865,30 +939,30 @@ impl<H: TreeHost> LentTrees<H> {
         trees.string_tree_or_new(self.key_of(model))
     }
 
-    /// The store of the trees of `model`'s size and cadence, made at the
-    /// first ask for a tree of that size and cadence. The two are the
-    /// model's `index` entry of the document in force at the ask
-    /// ([`Self::entry_of`]). It is handed under the lock of the stores: a
+    /// The store of the trees of `model`'s size and cadence at the page in
+    /// force, made at the first ask for a tree of that page, size and
+    /// cadence. The size and the cadence are the model's `index` entry of
+    /// the document in force at the ask, and the page is that document's
+    /// ([`Self::sized_by`]). It is handed under the lock of the stores: a
     /// caller takes what it reads of the store and lets the lock go before
     /// it looks a tree up.
     ///
-    /// The entry is read under that lock. A retirement takes the lock for
-    /// the stores it lets go, behind the document it lets them go by
-    /// ([`Self::retire`]). So an ask stands whole on one side of it. Ahead
-    /// of it, the store the ask makes is the retirement's to let go. Behind
-    /// it, the ask reads the document in force. An ask that read its entry
-    /// ahead of the lock could make a store again, with its timer, by
+    /// The entry and the page are read under that lock. A retirement takes
+    /// the lock for the stores it lets go, behind the document it lets them
+    /// go by ([`Self::retire`]). So an ask stands whole on one side of it.
+    /// Ahead of it, the store the ask makes is the retirement's to let go.
+    /// Behind it, the ask reads the document in force. An ask that read its
+    /// entry ahead of the lock could make a store again, with its timer, by
     /// numbers the retirement had just let go.
     fn store_of(&self, model: &str) -> MappedMutexGuard<'_, SizedTrees> {
         let mut stores = self.stores.lock();
-        let IndexSpec {
-            max_size, sweep_s, ..
-        } = self.entry_of(model);
-        let found = stores
-            .iter()
-            .position(|store| store.max_size == max_size && store.sweep_s == sweep_s);
+        let (page, entry) = self.sized_by(model);
+        let (max_size, sweep_s) = (entry.max_size, entry.sweep_s);
+        let found = stores.iter().position(|store| {
+            store.page == page && store.max_size == max_size && store.sweep_s == sweep_s
+        });
         let at = found.unwrap_or_else(|| {
-            stores.push(SizedTrees::new(&self.host, self.page, max_size, sweep_s));
+            stores.push(SizedTrees::new(&self.host, page, max_size, sweep_s));
             stores.len() - 1
         });
         MutexGuard::map(stores, |stores| &mut stores[at])

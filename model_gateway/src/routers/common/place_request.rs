@@ -18,16 +18,225 @@
 //! reads of it: whether it takes images, and whether it processes media by
 //! reference and by whose pipeline ([`stated_facts`]).
 
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU8, Ordering},
+    Arc, OnceLock,
+};
 
-use smg_grand_central::engine::{
-    worker_id, FixedFacts, HashSeeds, HeaderRead, PlaceRequest, PromptEntry, TextKey, TokenKey,
-    WorkerId, WorkerLists, WorkerRule,
+use axum::http::HeaderMap;
+use smg_grand_central::{
+    document::AppliedSpec,
+    engine::{
+        fingerprint, worker_id, FixedFacts, HashSeeds, HeaderRead, PlaceRequest, PromptEntry,
+        TextKey, TokenKey, WorkerId, WorkerLists, WorkerRule,
+    },
 };
 use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType};
 
 use super::placement::{was_tried, PipelinePin, PlacementInputs, Stated, WireConstraint};
-use crate::{middleware::request_id, policies::CacheNamespace, routers::grpc::multimodal};
+use crate::{
+    middleware::{
+        request_id,
+        scheduler::{Class, StaticTenantPolicyResolver, TenantPolicyResolver, PRIORITY_HEADER},
+    },
+    policies::{CacheNamespace, PolicyRegistry},
+    routers::grpc::multimodal,
+    tenant::RouteRequestMeta,
+};
+
+/// What this gateway states of a request's caller where Grand Central
+/// decides: the caller's tenant, as the gateway's own check resolved it,
+/// and the priority band of the class the request is admitted under. The
+/// gateway's catalog says it states both
+/// ([`RouterConfig::stage_table`](crate::config::RouterConfig::stage_table)).
+///
+/// It reads each of a request only where a binding of the spec in force
+/// matches by it, for the tenant where a canary names its requests by
+/// their tenants, or for the band where an admission of the spec is on
+/// ([`Engine::asks_of_callers`](smg_grand_central::engine::Engine::asks_of_callers)).
+/// A tenant is stated by the
+/// fingerprint of its key, hashed at that read. A band is the class of the
+/// request's priority header under its tenant's highest class, the two
+/// steps admission resolves it by ([`Class::admitted`]), by its number
+/// ([`Class::band`]). Under a spec that reads neither, a request pays
+/// one test of one word, in the engine's arm, and nothing of its caller is
+/// looked up: a classic placement never makes the call that asks
+/// ([`Stated`]).
+///
+/// The same word says whether an admission of the spec in force states a
+/// limit of tokens ([`AppliedSpec::limits_tokens`]). A route that holds its
+/// request's body and charges it to a tenant then states the body's own
+/// size beside its caller ([`Self::states_sized`]), and under every other
+/// spec the body is not walked for it. A route that would send a body on
+/// unread hands the request back to be read ([`Self::states_unread`]).
+#[derive(Default)]
+pub(crate) struct Callers {
+    /// What the spec in force asks: [`Self::TENANTS`], [`Self::BANDS`],
+    /// [`Self::SIZES`], any of them together, or zero for none.
+    asked: AtomicU8,
+    /// Each tenant's highest class, by the priority scheduler's settings:
+    /// set once, at the start of a gateway whose engine decides, with the
+    /// scheduler on or off.
+    classes: OnceLock<StaticTenantPolicyResolver>,
+}
+
+impl Callers {
+    /// A binding of the spec in force matches by a tenant, or a canary
+    /// names its requests by their tenants.
+    const TENANTS: u8 = 1;
+    /// A binding of the spec in force matches by a priority band, or an
+    /// admission of it is on.
+    const BANDS: u8 = 2;
+    /// An admission of the spec in force states a limit of tokens.
+    const SIZES: u8 = 4;
+
+    /// Reads again what `spec`, the spec in force, asks of a caller and
+    /// whether it limits tokens: at the start, behind each spec a worker's
+    /// label puts in force, and behind each spec this gateway's controller
+    /// pushes. The three answers are stored as one word.
+    pub(crate) fn read_spec(&self, spec: &AppliedSpec) {
+        let (tenants, bands) = spec.engine().asks_of_callers();
+        let tenants = if tenants { Self::TENANTS } else { 0 };
+        let bands = if bands { Self::BANDS } else { 0 };
+        let sizes = if spec.limits_tokens() { Self::SIZES } else { 0 };
+        self.asked.store(tenants | bands | sizes, Ordering::Release);
+    }
+
+    /// Takes the priority scheduler's word of each tenant's highest class,
+    /// once: a second one is not taken.
+    pub(crate) fn set_classes(&self, classes: StaticTenantPolicyResolver) {
+        let _ = self.classes.set(classes);
+    }
+
+    /// `stated` with the facts of the request's caller the spec in force
+    /// reads, read off the request's `headers` and off `caller`, its
+    /// route's meta: what a route's [`Stated`] call answers.
+    #[inline]
+    pub(crate) fn states(
+        &self,
+        stated: Stated,
+        headers: Option<&HeaderMap>,
+        caller: Option<&RouteRequestMeta>,
+    ) -> Stated {
+        self.states_by(stated, headers, || caller)
+    }
+
+    /// [`Self::states`] for a route that looks its request's meta up:
+    /// `caller` is called only under a spec that reads a caller or
+    /// limits tokens, the specs whose word is not zero.
+    #[inline]
+    pub(crate) fn states_by<'m>(
+        &self,
+        stated: Stated,
+        headers: Option<&HeaderMap>,
+        caller: impl FnOnce() -> Option<&'m RouteRequestMeta>,
+    ) -> Stated {
+        match self.asked.load(Ordering::Relaxed) {
+            0 => stated,
+            asked => self.read(stated, asked, headers, caller()),
+        }
+    }
+
+    /// [`Self::states`] for a route that holds its request's body. Under a
+    /// spec with a limit of tokens the record states the body's own size
+    /// too: `tokens`, the route's count of the body, is called under such
+    /// a spec and under no other. The test is the one [`Self::states`]
+    /// makes: a spec that asks nothing pays that one word for the caller
+    /// and the size together.
+    #[inline]
+    pub(crate) fn states_sized(
+        &self,
+        stated: Stated,
+        headers: Option<&HeaderMap>,
+        caller: Option<&RouteRequestMeta>,
+        tokens: impl FnOnce() -> u32,
+    ) -> Stated {
+        match self.asked.load(Ordering::Relaxed) {
+            0 => stated,
+            asked if asked & Self::SIZES == 0 => self.read(stated, asked, headers, caller),
+            asked => self.read(stated.sized(tokens()), asked, headers, caller),
+        }
+    }
+
+    /// [`Self::states_by`] for a route that would send its request's body
+    /// on unread. `None` under a spec with a limit of tokens: the limit
+    /// charges the body's own size, which a header must not set, so the
+    /// route hands the request back to be read. The test is the one
+    /// [`Self::states`] makes.
+    #[inline]
+    pub(crate) fn states_unread<'m>(
+        &self,
+        stated: Stated,
+        headers: Option<&HeaderMap>,
+        caller: impl FnOnce() -> Option<&'m RouteRequestMeta>,
+    ) -> Option<Stated> {
+        match self.asked.load(Ordering::Relaxed) {
+            0 => Some(stated),
+            asked if asked & Self::SIZES != 0 => None,
+            asked => Some(self.read(stated, asked, headers, caller())),
+        }
+    }
+
+    /// Whether an admission of the spec in force states a limit of tokens:
+    /// the bit [`Self::read_spec`] stores. A route reads an HTTP answer's
+    /// usage for its request's end under such a spec and under no other.
+    #[inline]
+    pub(crate) fn limits_tokens(&self) -> bool {
+        self.asked.load(Ordering::Relaxed) & Self::SIZES != 0
+    }
+
+    /// [`Self::states`] under a spec that reads a tenant or a
+    /// band, `asked` saying which. A request whose route hands no meta
+    /// states no caller: it is of no tenant and in band zero. A class is
+    /// never read unclamped: where the scheduler's settings were not
+    /// handed, every request is in band zero. Under a spec that asks a
+    /// body's size alone the caller's two facts stay zero. Out of line: a
+    /// spec that asks nothing never comes here.
+    #[cold]
+    #[inline(never)]
+    fn read(
+        &self,
+        stated: Stated,
+        asked: u8,
+        headers: Option<&HeaderMap>,
+        caller: Option<&RouteRequestMeta>,
+    ) -> Stated {
+        let (tenants, bands) = (asked & Self::TENANTS != 0, asked & Self::BANDS != 0);
+        let Some(key) = caller.map(RouteRequestMeta::tenant_key) else {
+            return stated;
+        };
+        let tenant = if tenants {
+            fingerprint(key.as_str().as_bytes())
+        } else {
+            0
+        };
+        let band = match self.classes.get() {
+            Some(classes) if bands => {
+                let header = headers.and_then(|headers| headers.get(PRIORITY_HEADER));
+                let header = header.and_then(|value| value.to_str().ok());
+                Class::admitted(header, classes.policy(key).max_class).band()
+            }
+            _ => 0,
+        };
+        stated.of_caller(tenant, band)
+    }
+}
+
+/// The call a route hands its placement ([`Stated`]) for a request whose
+/// caller it holds: `stated`, the route's own call, with the caller's facts
+/// the spec in force reads ([`Callers::states`]). They are read off
+/// the request's `headers` and off `caller`, the route's meta of the
+/// request, where the placement makes the call: in the engine's arm. A
+/// classic placement never makes it, and pays the references that ride
+/// with the call: `policies`, `headers` and `caller`.
+pub(crate) fn stating<'a>(
+    policies: &'a PolicyRegistry,
+    headers: Option<&'a HeaderMap>,
+    caller: Option<&'a RouteRequestMeta>,
+    stated: impl FnOnce() -> Stated + 'a,
+) -> impl FnOnce() -> Stated + 'a {
+    move || policies.callers().states(stated(), headers, caller)
+}
 
 /// The workers at the engines a request's failed attempts were sent to,
 /// each by the id the engine knows it by ([`tried_ids`]): every rank of a
@@ -178,8 +387,7 @@ pub(crate) fn stated_facts(workers: &[Arc<dyn Worker>]) -> Box<[FixedFacts]> {
 ///   and turn suffixes off by its document's own rule. The key classic
 ///   placement derives of the id ([`PlacementInputs::rid_key`]) is not
 ///   handed: it lost its suffixes once, and stands only under the sticky
-///   override. The one exception is the HTTP pair route: its attempt holds
-///   the derived key alone, and states it as the id.
+///   override.
 /// - The name of the header that holds the gateway's own id of the request
 ///   ([`request_id::OWN_REQUEST_ID`]): the id the response's `x-request-id`
 ///   header shows. The gateway restates it on the request under a policy
@@ -191,7 +399,9 @@ pub(crate) fn stated_facts(workers: &[Arc<dyn Worker>]) -> Box<[FixedFacts]> {
 ///   request whose route hands no headers holds none.
 /// - The route's own rule for a worker (the candidate filter). The engine
 ///   asks it of the worker it picked, where classic placement narrows the
-///   list by it.
+///   list by it. Under a picker that takes turns it asks a single
+///   request's rule of the whole list first, and turns the request among
+///   the workers the rule takes.
 /// - The retry number, as the count of engines the request tried: the
 ///   inputs hold no other. It is the retry number where each attempt took
 ///   an engine of its own, and less where an engine was tried twice. A
@@ -205,12 +415,21 @@ pub(crate) fn stated_facts(workers: &[Arc<dyn Worker>]) -> Box<[FixedFacts]> {
 ///   engine holds the request to the workers that state the same number
 ///   ([`stated_facts`]), a pair's request a side at a time, and decides
 ///   among them. A request pinned to no wire states no demand here.
+/// - The caller's tenant, by its key's fingerprint, and its priority band,
+///   as the route states them for the engine alone ([`Stated::tenant`],
+///   [`Stated::priority`]): each where the spec in force reads it
+///   ([`Callers`]), and zero under every other spec, which states none.
+/// - The size of the request's body, as the route states it for the engine
+///   alone ([`Stated::body_tokens`]): under a spec with a limit of tokens,
+///   where the gateway's own limiter charges the route, and zero everywhere
+///   else. It rides beside the prompt, which stays what the stages place
+///   the request by.
 ///
-/// Neither the inputs nor what a route states hold a tenant, a priority, a
-/// media count or a budget, so this function states none. The maker of an
-/// encode request adds three things to what it returns: its items, the
-/// request's media by count, and the pipeline its references are pinned
-/// to, as one more demand (`with_pair_request` in the placement).
+/// Neither the inputs nor what a route states hold a media count or a
+/// budget, so this function states none. The maker of an encode request
+/// adds three things to what it returns: its items, the request's media by
+/// count, and the pipeline its references are pinned to, as one more
+/// demand (`with_pair_request` in the placement).
 #[must_use]
 pub(crate) fn place_request<'a>(
     model_id: &'a str,
@@ -237,6 +456,9 @@ pub(crate) fn place_request<'a>(
         .candidate_filter
         .map(|rule| -> WorkerRule<'a> { rule });
     request.max_output_tokens = stated.max_output_tokens;
+    request.body_tokens = stated.body_tokens;
+    request.tenant_hash = stated.tenant;
+    request.priority = stated.priority;
     request.explain_id_header = Some(request_id::OWN_REQUEST_ID.as_str());
     request.demands.runtime = wire.map_or(0, |wire| wire_number(wire.runtime, wire.connection));
     request
@@ -253,6 +475,10 @@ fn seeds(namespace: Option<CacheNamespace>) -> HashSeeds {
         seeds
     })
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/common/place_request/callers.rs"]
+pub(crate) mod callers;
 
 #[cfg(test)]
 mod tests {
@@ -278,9 +504,9 @@ mod tests {
 
     /// Each input a placement function takes reaches the engine under the
     /// field that names it, over the list its caller hands, with the output
-    /// limit its route states for the engine alone and the name of the
-    /// header that holds the gateway's own id of the request, and the
-    /// request states nothing else.
+    /// limit and the body's size its route states for the engine alone and
+    /// the name of the header that holds the gateway's own id of the
+    /// request, and the request states nothing else.
     #[test]
     fn a_request_states_what_its_placement_inputs_hold() {
         let tokens = [7_u32, 8, 9];
@@ -310,8 +536,9 @@ mod tests {
             cache_namespace: Some(namespace),
             candidate_filter: Some(&filter),
             tried: &engines,
+            hold: None,
         };
-        let stated = Stated::of_limit(Some(256));
+        let stated = Stated::of_limit(Some(256)).sized(48);
         let request = place_request(
             MODEL,
             WorkerLists::Single(lent),
@@ -349,8 +576,10 @@ mod tests {
         let admits = request.admits.expect("a rule");
         assert!(!admits(fleet[0].as_ref()) && admits(fleet[1].as_ref()));
 
-        // The body's output limit, as the route stated it for the engine.
+        // The body's output limit, as the route stated it for the engine,
+        // and the body's own size, apart from the prompt of three ids.
         assert_eq!(request.max_output_tokens, 256);
+        assert_eq!(request.body_tokens, 48);
         // The gateway's own id of the request, by the name of the header
         // that holds it and by no word: the engine reads the value off the
         // request's headers, and finds none where the route hands no
@@ -392,6 +621,7 @@ mod tests {
         assert!(request.prompt.tokens.is_none());
         assert_eq!(request.prompt.seeds, seeds);
         assert_eq!(request.max_output_tokens, 0, "a route that states no limit");
+        assert_eq!(request.body_tokens, 0, "a route that states no size");
 
         // A request pinned to a wire states the number of that wire's
         // runtime and transport as its one demand. What else the wire holds

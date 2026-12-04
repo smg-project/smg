@@ -645,7 +645,9 @@ impl Bed {
                 None,
                 wire,
                 &[],
+                placement::Stated::nothing,
                 placement::OwnPlacer(self.stage.policy_registry.engine()),
+                None,
                 None,
             ) {
                 Ok(worker) => worker,

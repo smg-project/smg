@@ -29,6 +29,7 @@ use crate::{
     store::MemoryStore,
 };
 
+mod audited;
 mod polls;
 mod read_whole;
 mod shared_lease;

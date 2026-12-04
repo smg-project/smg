@@ -26,6 +26,7 @@ const PLAIN: &[&str] = &[
     "connection_mode",
     "startup_worker_runtime_type",
     "zmq_engine_count",
+    "decode_zmq_engine_count",
     "policy",
     "cache_boundaries",
     "routing_key_override",
@@ -66,6 +67,7 @@ const PLAIN: &[&str] = &[
     "worker_warmup_thin_ratio",
     "worker_warmup_divert_every",
     "pd_admission_wait_secs",
+    "disable_pd_admission",
     "disable_load_monitoring",
     "worker_overload_protection",
     "worker_overload_waiting_requests",
@@ -126,6 +128,7 @@ const PLAIN: &[&str] = &[
     "model_path",
     "tokenizer_path",
     "chat_template",
+    "trust_remote_code",
     "model_aliases",
     "disable_tokenizer_autoload",
     "parser",
@@ -140,6 +143,7 @@ const PLAIN: &[&str] = &[
     "grand_central",
     "policy_spec_path",
     "grand_central_address",
+    "grand_central_ca_cert_path",
 ];
 
 /// The fields `redacted` rewrites before they leave, as the classification

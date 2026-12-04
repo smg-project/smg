@@ -11,6 +11,7 @@ use openai_protocol::{
     common::{ContentPart, InputAudio},
     transcription::{AudioFile, TranscriptionRequest},
 };
+use serde_json::Value;
 use tracing::warn;
 
 use super::{audio_format, parse_response_format, resolve_family, supported_families};
@@ -92,9 +93,11 @@ impl PipelineStage for TranscriptionPreparationStage {
 }
 
 /// Build the chat-shaped request for one audio file: an optional sanitized
-/// system prompt, the audio as a user turn, and — when a language is given —
-/// an assistant continuation that forces the transcript (via the generic
-/// `continue_final_message` prefill). Greedy, single-choice, whole-file.
+/// system prompt, the audio as a user turn (ahead of the family's instruction,
+/// if it has one), the family's template flags, and — when a language is
+/// given — an assistant continuation that forces the transcript (via the
+/// generic `continue_final_message` prefill). Greedy, single-choice,
+/// whole-file.
 fn build_chat_request(
     body: &TranscriptionRequest,
     audio: &AudioFile,
@@ -121,13 +124,27 @@ fn build_chat_request(
         }
     }
 
-    messages.push(ChatMessage::User {
-        content: MessageContent::Parts(vec![ContentPart::InputAudio {
-            input_audio: InputAudio {
-                data: BASE64_STANDARD.encode(&audio.bytes).into(),
-                format: audio_format(audio),
+    let audio_part = ContentPart::InputAudio {
+        input_audio: InputAudio {
+            data: BASE64_STANDARD.encode(&audio.bytes).into(),
+            format: audio_format(audio),
+        },
+    };
+    // The audio goes first: a template that takes one string a message gets
+    // the parts joined by a newline, and moves a leading audio anchor behind
+    // the text with one space, which is how the family's processor renders
+    // them; a text first would keep the newline.
+    let parts = match family.instruction() {
+        Some(text) => vec![
+            audio_part,
+            ContentPart::Text {
+                text: text.to_string(),
             },
-        }]),
+        ],
+        None => vec![audio_part],
+    };
+    messages.push(ChatMessage::User {
+        content: MessageContent::Parts(parts),
         name: None,
         ext: Default::default(),
     });
@@ -141,6 +158,13 @@ fn build_chat_request(
                 format!("{} does not support language '{}'", family.name(), unsupported.0),
             ))
         })?;
+    let flags = family.template_flags();
+    let chat_template_kwargs = (!flags.is_empty()).then(|| {
+        flags
+            .iter()
+            .map(|&(name, value)| (name.to_string(), Value::Bool(value)))
+            .collect()
+    });
     let continue_final_message = prefill.is_some();
     if let Some(prefill) = prefill {
         messages.push(ChatMessage::Assistant {
@@ -162,6 +186,7 @@ fn build_chat_request(
         stream: false,
         temperature: Some(body.temperature.unwrap_or(0.0)),
         continue_final_message,
+        chat_template_kwargs,
         skip_special_tokens: true,
         separate_reasoning: false,
         stream_reasoning: false,

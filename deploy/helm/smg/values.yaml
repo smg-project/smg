@@ -45,6 +45,21 @@ router:
   #    Central).
   grandCentralAddress: ""
 
+  # -- The root that proves the controller's certificate, from an existing
+  #    Secret: existingSecret names the Secret, and secretKey its key that
+  #    holds the root as a PEM file. With no Secret (the default) the router
+  #    dials its controller in clear. With one the chart mounts that key
+  #    read-only at /etc/smg/grand-central-ca/ca.crt and passes
+  #    --grand-central-ca-cert-path: the gateway dials under TLS, trusts
+  #    that root alone and holds the certificate to the host of
+  #    grandCentralAddress. A root with no address is refused at render, as
+  #    the gateway refuses it at its start. This release's own controller
+  #    serves TLS only where grandCentral.extraArgs hands it --tls-cert:
+  #    the root is for a controller that does.
+  grandCentralCaCert:
+    existingSecret: ""
+    secretKey: ca.crt
+
   # -- Disaggregated serving: the roles the gateway's --pd-disaggregation and
   #    --epd-disaggregation take. mode "" (the default) is a regular fleet, "pd"
   #    prefill and decode workers, "epd" encode, prefill and decode workers. The
@@ -403,10 +418,11 @@ router:
   reasoningParser: ""
   toolCallParser: ""
   # -- Which parser reads a chat completion's reasoning and tool calls: "symphony"
-  #    (one table per model family) or "legacy" (the older per-model parsers). Empty
-  #    renders no --parser, so the image's own default applies (Symphony from the
-  #    release after 1.13.0 on, the older parsers on 1.13.0). A set value needs an
-  #    image of 1.13.0 or later and applies to gRPC and ZMQ workers only.
+  #    (one table per model family) or "legacy" (the older per-model parsers; a
+  #    model whose cards mark a table is read by that table under either choice).
+  #    Empty renders no --parser, so the image's own default applies (Symphony from
+  #    the release after 1.13.0 on, the older parsers on 1.13.0). A set value needs
+  #    an image of 1.13.0 or later and applies to gRPC and ZMQ workers only.
   parser: ""
 
 # =============================================================================

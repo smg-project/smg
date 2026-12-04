@@ -290,6 +290,10 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     // Ornith-1.5-122B writes Qwen 3.5's tagged calls under ChatML with the thought opened in the
     // prompt (`<think>\n`) and closed there as an empty block when the request turns thinking off.
     ("ornith-1.5-122b", GenerationPrompt::OpensTheThought),
+    // ZAYA1 writes Qwen 3.5's tagged calls between call markers of its own under ChatML, with the
+    // thought opened in the prompt (`<think>\n`).
+    ("zaya1-74b-preview", GenerationPrompt::OpensTheThought),
+    ("zaya1-8b", GenerationPrompt::OpensTheThought),
     // MemT-1.0-Nano writes Qwen 3.5's tagged calls under ChatML with the thought opened in the
     // prompt (`<think>\n`) and closed there as an empty block when the request turns thinking off.
     ("memt-1.0-nano", GenerationPrompt::OpensTheThought),
@@ -589,9 +593,33 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     // either thinking setting (its render set), and the model writes `<think>` itself or not.
     ("olmo-3-7b-instruct", GenerationPrompt::Plain),
     ("lfm2.5-1.2b-instruct", GenerationPrompt::ModelDecides),
+    // LFM2.5-VL-450M's template writes no thought marker and a string argument between double
+    // quotes as it is, no escape: the `lfm2.5_quoted` table reads its calls.
+    ("lfm2.5-vl-450m", GenerationPrompt::Plain),
+    ("lfm2.5-vl-450m-extract", GenerationPrompt::Plain),
     // LFM2.5-24B-A2B's template opens the thought in the prompt whatever the request says (`<think>`
     // after the assistant header, no newline, in both thinking settings of its render set).
     ("lfm2.5-24b-a2b", GenerationPrompt::AlwaysOpensTheThought),
+    // The LFM2 line and LFM2.5's base, Japanese and vision checkpoints: their templates end the
+    // generation prompt at the assistant header and write no thought marker; LFM2.5's table
+    // reads the Python calls the four with a tool template write.
+    ("lfm2-1.2b", GenerationPrompt::Plain),
+    ("lfm2-1.2b-rag", GenerationPrompt::Plain),
+    ("lfm2-2.6b", GenerationPrompt::Plain),
+    ("lfm2-2.6b-exp", GenerationPrompt::Plain),
+    ("lfm2-2.6b-longevity", GenerationPrompt::Plain),
+    ("lfm2-350m-extract", GenerationPrompt::Plain),
+    ("lfm2-350m-math", GenerationPrompt::Plain),
+    ("lfm2-350m-pii-extract-jp", GenerationPrompt::Plain),
+    ("lfm2-8b-a1b", GenerationPrompt::Plain),
+    ("lfm2-vl-1.6b", GenerationPrompt::Plain),
+    ("lfm2-vl-3b", GenerationPrompt::Plain),
+    ("lfm2.5-1.2b-base", GenerationPrompt::Plain),
+    ("lfm2.5-1.2b-jp", GenerationPrompt::Plain),
+    ("lfm2.5-1.2b-jp-202606", GenerationPrompt::Plain),
+    ("lfm2.5-350m-base", GenerationPrompt::Plain),
+    ("lfm2.5-vl-1.6b", GenerationPrompt::Plain),
+    ("lfm2.5-vl-1.6b-extract", GenerationPrompt::Plain),
     // Llama 4's list stands bare in the turn after the content, every value between double
     // quotes; the template has no thought and ends the generation prompt with the opener and two
     // newlines, which the shared tail does not write and the replay does not need.
@@ -630,6 +658,10 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     // MiniCPM5: the model writes its own `<think>`, as Qwen3 does; thinking off closes it in the
     // prompt.
     ("minicpm5-2b", GenerationPrompt::ModelWritesTheThought),
+    // MiniCPM5-1B and its Base and SFT checkpoints: the prompt shapes of MiniCPM5-2B.
+    ("minicpm5-1b", GenerationPrompt::ModelWritesTheThought),
+    ("minicpm5-1b-base", GenerationPrompt::ModelWritesTheThought),
+    ("minicpm5-1b-sft", GenerationPrompt::ModelWritesTheThought),
     // colgrep-agent-2B (a MiniCPM5-2B fine-tune) writes the MiniCPM5-2B base template: the same
     // prompt shapes, the model writing its own `<think>`.
     ("colgrep-agent-2b", GenerationPrompt::ModelWritesTheThought),
@@ -932,14 +964,14 @@ impl Recorded for Table {
         )
     }
 
-    /// Whether the table's template writes every value between double quotes without escaping
-    /// a quote inside it (Llama 4's `"%s"`): what the template wrote for a string argument that
-    /// holds a `"` does not say where the value ends, so the parser reads it back only when the
-    /// quotes inside pair up with nothing between a pair that would end or reopen the value, and
-    /// a case that differs and whose reference holds one is counted apart from the differences
-    /// (`docs/tables.md`).
+    /// Whether the table's template writes a string between double quotes without escaping a
+    /// quote inside it (Llama 4's `"%s"` of every value, LFM2.5-VL-450M's of a string): what the
+    /// template wrote for a string argument that holds a `"` does not say where the value ends,
+    /// so the parser reads it back only when the quotes inside pair up with nothing between a
+    /// pair that would end or reopen the value, and a case that differs and whose reference holds
+    /// one is counted apart from the differences (`docs/tables.md`).
     fn quotes_values(self) -> bool {
-        matches!(self, Self::Llama4)
+        matches!(self, Self::Llama4 | Self::Lfm2_5Quoted)
     }
 
     /// Whether the table's list of calls stands bare after the content, so that the table reads
@@ -956,12 +988,12 @@ impl Recorded for Table {
     /// call's tags.
     fn known_differences(self, slug: &str, prompt: GenerationPrompt) -> Vec<KnownDifference> {
         let list = match self {
-            Self::Qwen3 | Self::Qwen2_5 => KNOWN_DIFFERENCES,
+            Self::Qwen3 | Self::Qwen2_5 | Self::Ripple => KNOWN_DIFFERENCES,
             Self::Qwen3Tagged | Self::Qwen3TaggedDirect => KNOWN_TAGGED_DIFFERENCES,
             // Seed-OSS, Hy4, Olmo 3, Llama 4, xLAM, the json table, Kimi K3, Muse Spark, K2-Horizon,
-            // Inkling, Gemma 4, LongCat, gpt-oss and the plain table read neither of the probes'
-            // Qwen markers: `</think>` stays reasoning text and the fenced `<tool_call>` block
-            // stays content, as the reference says.
+            // Inkling, Gemma 4, LongCat, gpt-oss, Ergo and the plain table read neither of the
+            // probes' Qwen markers: `</think>` stays reasoning text and the fenced `<tool_call>`
+            // block stays content, as the reference says.
             Self::SeedOss
             | Self::Hy4
             | Self::Olmo3
@@ -980,11 +1012,12 @@ impl Recorded for Table {
             | Self::MistralV13
             | Self::LongCat
             | Self::GptOss
+            | Self::Ergo
             | Self::Plain => &[],
             // Ling and GLM read `<tool_call>` and `</think>`, so their two probes are the
             // tagged ones' (no call comes of the fence); IQuest, Hy V3 (whose `<tool_call>` opens a
             // call inside its block alone), the DSML tables, Kimi K2, LFM2.5,
-            // MiniMax M2, Step 3, MiniCPM5, dots3 and Llama Nemotron read `</think>` but not
+            // MiniMax M2, Step 3, MiniCPM5, dots3, Llama Nemotron and Zaya read `</think>` but not
             // `<tool_call>`.
             Self::Ling | Self::Glm | Self::Glm4 => KNOWN_TAGGED_DIFFERENCES,
             Self::IQuest
@@ -997,11 +1030,13 @@ impl Recorded for Table {
             | Self::KimiK2
             | Self::Kimi
             | Self::Lfm2_5
+            | Self::Lfm2_5Quoted
             | Self::MinimaxM2
             | Self::Steptml
             | Self::MiniCpm5
             | Self::Dots3
-            | Self::LlamaNemotron => KNOWN_REASONING_PROBE,
+            | Self::LlamaNemotron
+            | Self::Zaya => KNOWN_REASONING_PROBE,
             Self::MinimaxM3 => KNOWN_M3_DIFFERENCES,
         };
         // A template that writes no thought for the probe's request leaves the reasoning out, so

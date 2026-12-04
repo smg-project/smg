@@ -19,26 +19,33 @@
 //! words at the engine that issued it: an engine whole, or what a later
 //! engine kept of the stages that stood by the lease's generation. An
 //! engine whole is named as the engine itself, or as a `Stood` under no
-//! generation's bound; what a later engine kept is a `Stood` too. A
+//! generation's bound; what a later engine kept is a `Stood` too. An
+//! engine whole whose requests book their parts on an admission's lines
+//! is named as a `Holding`, which hears where a booking ends. A
 //! host's load reports are told under that feature too, to the stages
 //! that keep a number of them (`Engine::tell_loads`).
 //!
 //! This module is a child of the framework's because it reads private
 //! items of that module as they stand: the engine's fields `sessions`,
-//! `takers`, `profiles`, `keepers`, `hears` and `sent_alone`, its method
-//! `with_sends`,
+//! `takers`, `profiles`, `keepers`, `hears` and `one_whole_count`, its
+//! method `with_sends`,
 //! [`StagePlace`] and its method `stage`, the method `of` of [`Takers`],
 //! and under `in-process` the engine's field `born`, its method
 //! `heard_on` and the method `profile` of [`StagePlace`].
 
 // `Takers` is named only by doc links of this module.
-use std::sync::Arc;
-
 #[cfg(doc)]
 use super::Takers;
-use super::{Engine, StagePlace};
+use super::{Engine, StagePlace, Tells};
+#[cfg(feature = "in-process")]
+use crate::engine::decision_engine::HeldDecision;
+#[cfg(feature = "in-process")]
+use crate::engine::lease_events::pool_of;
 #[cfg(feature = "in-process")]
 use crate::engine::view::Session;
+// `DispatchCredit` is named only by doc links of this module.
+#[cfg(doc)]
+use crate::tracking::dispatch_credit::DispatchCredit;
 #[cfg(feature = "in-process")]
 use crate::tracking::rank_credit::RankSend;
 // `Needs` and `SessionTable` are named only by doc links of this module,
@@ -52,9 +59,8 @@ use crate::{
         view::WorkerId,
     },
     stages::lifecycle::Lifecycle,
-    tracking::{
-        dispatch_credit::DispatchCredit,
-        lease::{EventKind, EventSet, Lease, Membership, Outcome, ReleaseReason, Side, Signal},
+    tracking::lease::{
+        EventKind, EventSet, Lease, Membership, Outcome, ReleaseReason, Side, Signal,
     },
 };
 
@@ -176,12 +182,16 @@ impl Engine {
     }
 
     /// [`Self::dispatched_sent`] for a host that holds the send's
-    /// decision: `holding` answers the tokens of the prompt the send's
+    /// decision: `stated` answers the tokens of the prompt the send's
     /// worker holds by that decision's statement, and none where it
-    /// states none. A tally whose profile credits a send's remainder
-    /// counts the send less those ([`DispatchCredit::dispatched_holding`]).
-    /// `holding` is asked once, and only by an engine that holds such a
-    /// tally: under any other document no instruction of it runs.
+    /// states none ([`Stated::holding`]). A tally whose profile credits a
+    /// send's remainder counts the send less those
+    /// ([`DispatchCredit::dispatched_holding`]). The word is asked once,
+    /// and only by an engine that holds such a tally: under any other
+    /// document no instruction of it runs. So is the word of a part the
+    /// send's request booked on an admission's lines
+    /// ([`Stated::booked`]): a document that turns an admission on asks
+    /// it, and no other.
     #[inline]
     pub(crate) fn dispatched_held(
         &self,
@@ -190,12 +200,12 @@ impl Engine {
         side: Side,
         since_decision_micros: u32,
         present: impl Fn() -> bool,
-        holding: impl FnOnce() -> u32,
+        stated: impl Stated,
     ) {
         let Some(first) = self.sent_credits.first() else {
             return;
         };
-        if self.sent_alone {
+        if self.one_whole_count {
             // One count that counts every send whole is the common
             // document: its record runs in line behind the caller's
             // telling. The word may be stale to no and never to yes: a
@@ -207,13 +217,45 @@ impl Engine {
             );
             first.dispatched(lease, target, side, since_decision_micros, present);
         } else {
-            self.credit_dispatch(lease, target, side, since_decision_micros, present, holding);
+            self.credit_dispatch(lease, target, side, since_decision_micros, present, stated);
         }
+    }
+
+    /// The counts' part of a pair's decode, taken where the side's issue is
+    /// told: with its prefill at the pair's first decision, or at its decode
+    /// call. Each count of sends takes the decode's send there, dated at
+    /// the issue and whole, by the function a dispatch enters it by
+    /// ([`Self::dispatched_held`]). A host can make a decode's guard ahead
+    /// of its send, and sends the decode behind its prefill's answer. The
+    /// pairs decided in between read the decode in the count, as the
+    /// classic policy credits a pick where it is decided.
+    ///
+    /// The side's dispatch then tells the counts nothing
+    /// ([`lease_events::pair`](crate::engine::lease_events::pair)). A side
+    /// that stood chosen is issued by its dispatch and counted there, and
+    /// so is a decode sent to another target than the pick's first. A
+    /// served controller issues a pair again where a late dispatch files
+    /// its lease again, and counts the decode at that issue too. A
+    /// decode that is issued and never sent counts until its worker's next
+    /// report or the count's time limit: no word takes a send back.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn decode_issued(
+        &self,
+        decode: &Lease,
+        target: &Target,
+        present: impl Fn() -> bool,
+    ) {
+        self.dispatched_held(decode, target, Side::Decode, 0, present, || 0);
     }
 
     /// Out of line: a document of several counts is rare, and so is one
     /// whose count credits a send's remainder. One count that counts every
-    /// send whole is told in line ([`Self::dispatched_held`]).
+    /// send whole is told in line ([`Self::dispatched_held`]). One byte of
+    /// the engine names the road here ([`Tells`]). Under a document that
+    /// turns an admission on it names a road of its own
+    /// (`Engine::credit_admitted`): the two roads of every other document
+    /// keep nothing for the lines.
     #[inline(never)]
     fn credit_dispatch(
         &self,
@@ -222,31 +264,163 @@ impl Engine {
         side: Side,
         since_decision_micros: u32,
         present: impl Fn() -> bool,
-        holding: impl FnOnce() -> u32,
+        stated: impl Stated,
     ) {
-        let credits = |count: &Arc<DispatchCredit>| count.credits_remainder();
-        if !self.sent_credits.iter().any(credits) {
+        let tells = self.tells;
+        if tells == Tells::Holding {
+            // The holding is read once, for every count that credits by it.
+            let held = stated.holding();
+            for credit in &self.sent_credits {
+                let since = since_decision_micros;
+                credit.dispatched_holding(lease, target, side, since, &present, held);
+            }
+        } else if tells == Tells::Whole {
             for credit in &self.sent_credits {
                 credit.dispatched(lease, target, side, since_decision_micros, &present);
             }
-            return;
+        } else {
+            #[cfg(feature = "in-process")]
+            self.credit_admitted(
+                lease,
+                target,
+                side,
+                since_decision_micros,
+                &present,
+                &stated,
+            );
         }
-        // The holding is read once, for every count that credits by it.
-        let held = holding();
-        for credit in &self.sent_credits {
-            credit.dispatched_holding(lease, target, side, since_decision_micros, &present, held);
+    }
+
+    /// [`Self::credit_dispatch`] under a document that turns an admission
+    /// on. The tallies take the send as they do under any document: by
+    /// the holding its decision states where the engine's byte says that
+    /// one of them credits a remainder ([`Tells::LinesHolding`]), and
+    /// whole under the other word. Then the send is counted to the
+    /// admission's lines ([`Admitted::sent`]): by its worker as a tally
+    /// names it, and by the size a tally counts. A part the send's
+    /// request booked on those lines ends there, on the pool of the side
+    /// that went ([`Admitted::unbook`]): the lines count the send from
+    /// here. The road takes `present` and `stated` by reference: its
+    /// caller hands on what it was handed, and copies neither for the
+    /// call.
+    ///
+    /// [`Admitted::sent`]: super::admission::Admitted::sent
+    /// [`Admitted::unbook`]: super::admission::Admitted::unbook
+    #[cfg(feature = "in-process")]
+    #[inline(never)]
+    fn credit_admitted(
+        &self,
+        lease: &Lease,
+        target: &Target,
+        side: Side,
+        since_decision_micros: u32,
+        present: &impl Fn() -> bool,
+        stated: &impl Stated,
+    ) {
+        if self.tells == Tells::LinesHolding {
+            let held = stated.holding();
+            for credit in &self.sent_credits {
+                let since = since_decision_micros;
+                credit.dispatched_holding(lease, target, side, since, present, held);
+            }
+        } else {
+            for credit in &self.sent_credits {
+                credit.dispatched(lease, target, side, since_decision_micros, present);
+            }
+        }
+        if let Some(admitted) = &self.admitted {
+            let (worker, rank) = match (side, target.pair) {
+                (Side::Decode, Some(pair)) => (pair.decode_id, pair.decode_dp_rank),
+                _ => (target.id, target.dp_rank),
+            };
+            let part = super::admission::Part {
+                requests: 1,
+                tokens: lease.prompt_size(),
+            };
+            admitted.sent(worker, rank, part);
+            if let Some(key) = stated.booked() {
+                admitted.unbook(key, pool_of(side));
+            }
         }
     }
 
     /// Records a send that no lease states in each profile tally that
     /// stages read: the send of a placement that owes it under no lease
     /// ([`Self::owes_sends_alone`]). Each tally takes it as it takes a
-    /// lease's dispatch ([`Self::dispatched_sent`]), by the same function
-    /// and under the same test of a rank it does not know.
+    /// lease's dispatch ([`Self::dispatched_held`]), by the same function
+    /// and under the same test of a rank it does not know. One tally that
+    /// counts every send whole is told in line, as that dispatch tells it.
     #[cfg(feature = "in-process")]
     pub(crate) fn sent(&self, sent: RankSend, present: impl Fn() -> bool) {
-        for credit in &self.sent_credits {
-            credit.sent(sent, &present);
+        let Some(first) = self.sent_credits.first() else {
+            return;
+        };
+        if self.one_whole_count {
+            debug_assert!(
+                self.sent_credits.len() == 1 && !first.credits_remainder(),
+                "one count, and it counts every send whole"
+            );
+            first.sent(sent, present);
+        } else {
+            self.credit_sent(sent, present);
+        }
+    }
+
+    /// Out of line, as [`Self::credit_dispatch`] is: a document of several
+    /// counts is rare, and so is one whose count credits a send's
+    /// remainder. The engine's byte names the road here too ([`Tells`]).
+    /// Where one count credits a remainder, each takes the send less the
+    /// share it states of what its worker holds
+    /// ([`DispatchCredit::sent_holding`]), as each takes a lease's
+    /// dispatch by its holding: a count with no floor counts the send
+    /// whole there. Under a document that turns an admission on the byte
+    /// names a road of its own ([`Self::sent_admitted`]): the two roads
+    /// of every other document keep nothing for the lines.
+    #[cfg(feature = "in-process")]
+    #[inline(never)]
+    fn credit_sent(&self, sent: RankSend, present: impl Fn() -> bool) {
+        let tells = self.tells;
+        if tells == Tells::Holding {
+            for credit in &self.sent_credits {
+                credit.sent_holding(sent, &present);
+            }
+        } else if tells == Tells::Whole {
+            for credit in &self.sent_credits {
+                credit.sent(sent, &present);
+            }
+        } else {
+            self.sent_admitted(sent, &present);
+        }
+    }
+
+    /// [`Self::credit_sent`] under a document that turns an admission on:
+    /// the tallies take the send as they do under any document, by the
+    /// engine's byte, and then the send is counted to the admission's
+    /// lines ([`Admitted::sent`]), as a dispatch is
+    /// ([`Self::credit_admitted`]): by its worker as a tally names it,
+    /// and by the size a tally counts. A placement made under the
+    /// document before may state its send under this one.
+    ///
+    /// [`Admitted::sent`]: super::admission::Admitted::sent
+    #[cfg(feature = "in-process")]
+    #[inline(never)]
+    fn sent_admitted(&self, sent: RankSend, present: &impl Fn() -> bool) {
+        if self.tells == Tells::LinesHolding {
+            for credit in &self.sent_credits {
+                credit.sent_holding(sent, present);
+            }
+        } else {
+            for credit in &self.sent_credits {
+                credit.sent(sent, present);
+            }
+        }
+        if let Some(admitted) = &self.admitted {
+            let ((worker, rank), tokens) = sent.counted();
+            let part = super::admission::Part {
+                requests: 1,
+                tokens,
+            };
+            admitted.sent(worker, rank, part);
         }
     }
 
@@ -368,6 +542,34 @@ impl<'a> Stood<'a> {
     }
 }
 
+/// What the teller of a dispatch states of the send's request
+/// ([`Engine::dispatched_held`]). Each word is asked once, and only by an
+/// engine that reads it: a count that credits a send's remainder asks what
+/// the send's worker holds, and an admission's lines ask for the part the
+/// request booked. A closure states the first word alone: its request
+/// booked none.
+pub(crate) trait Stated {
+    /// The tokens of the prompt the send's worker holds, by the statement
+    /// of the send's decision: none where it states none.
+    fn holding(&self) -> u32;
+
+    /// The key the send's request booked its part under on an admission's
+    /// lines, where its pick bears that word
+    /// ([`Targets::book`](crate::engine::decision::Targets::book)).
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn booked(&self) -> Option<u64> {
+        None
+    }
+}
+
+impl<F: Fn() -> u32> Stated for F {
+    #[inline(always)]
+    fn holding(&self) -> u32 {
+        self()
+    }
+}
+
 /// What hears a lease's words at the engine that issued it: that engine's
 /// session table, and its stages. An engine whole is one: the engine in
 /// force hears the leases of its own generation. A host that holds its
@@ -378,8 +580,30 @@ impl<'a> Stood<'a> {
 /// stage built since no more than the part that hears on
 /// ([`Lifecycle::lasting_part`]). The rule of a lease's words tells either in
 /// its one order ([`lease_events`](crate::engine::lease_events)).
+///
+/// One hearer more is an engine whole whose requests book their parts on
+/// an admission's lines ([`Holding`]). It says so by a constant
+/// ([`Self::BOOKS`]), and the rule tells it where a booking ends
+/// ([`Self::unbooked`]). The rule's test is of that constant: as every
+/// other hearer runs it, the rule holds no instruction of a booking.
 #[cfg(feature = "in-process")]
 pub(crate) trait Issuing: Copy {
+    /// Whether the requests of this hearer's engine book their parts on
+    /// an admission's lines: the rule of a lease's words then tells it
+    /// where a booking ends ([`Self::unbooked`]), and a dispatch told
+    /// under it states the word of its request's part
+    /// ([`Stated::booked`]).
+    const BOOKS: bool = false;
+
+    /// Ends, on the pools `pools`, the booking an admission's lines keep
+    /// for the request `held` lends: a side of it was given up, or left
+    /// with its prefill. Told to a hearer that says [`Self::BOOKS`], and
+    /// to no other: none of the others keeps a booking.
+    #[inline(always)]
+    fn unbooked(self, held: &HeldDecision<'_>, pools: u8) {
+        let _ = (held, pools);
+    }
+
     /// The session table's part of a dispatch
     /// ([`Engine::dispatched_table`]).
     fn dispatched_table(self, lease: &Lease, target: &Target, side: Side);
@@ -439,6 +663,52 @@ impl Issuing for &Engine {
     #[inline(always)]
     fn completed(self, lease: &Lease, outcome: &Outcome) {
         self.on_completed(lease, outcome);
+    }
+}
+
+/// The engine whole of a document one of whose admissions holds requests
+/// (`mode: enforce`), as it hears the words of its own leases: what the
+/// engine itself hears, and where the booking a request keeps on an
+/// admission's lines ends ([`Issuing::BOOKS`]). The engine over worker
+/// lists names it for every lease of such a document, on a road of its
+/// own. So the rule that a document which holds no request runs is
+/// compiled with no instruction of a booking.
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Holding<'a>(pub(crate) &'a Engine);
+
+#[cfg(feature = "in-process")]
+impl Issuing for Holding<'_> {
+    const BOOKS: bool = true;
+
+    fn unbooked(self, held: &HeldDecision<'_>, pools: u8) {
+        if let Some(admitted) = self.0.admitted() {
+            admitted.ended(held, pools);
+        }
+    }
+
+    fn dispatched_table(self, lease: &Lease, target: &Target, side: Side) {
+        self.0.dispatched_table(lease, target, side);
+    }
+
+    fn dispatched_stages(self, lease: &Lease, target: &Target, side: Side, since_micros: u32) {
+        self.0.dispatched_stages(lease, target, side, since_micros);
+    }
+
+    fn released_table(self, lease: &Lease, reason: ReleaseReason) {
+        self.0.released_table(lease, reason);
+    }
+
+    fn released_stages(self, lease: &Lease, reason: ReleaseReason) {
+        self.0.released_stages(lease, reason);
+    }
+
+    fn decision_issued(self, lease: &Lease, decision: &Decision) {
+        self.0.on_decision_issued(lease, decision);
+    }
+
+    fn completed(self, lease: &Lease, outcome: &Outcome) {
+        self.0.on_completed(lease, outcome);
     }
 }
 

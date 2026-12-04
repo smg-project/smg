@@ -6,6 +6,11 @@
 //! holds the answer for the refused pair to what the selection did. One
 //! case does not: it holds whom a refused pair asks the route's rule of,
 //! and one of its fleets has a worker available on each side.
+//!
+//! The last case is a labelled pair's. The gateway places it among the
+//! workers that carry its binding's labels, and answers it as a pair
+//! nobody can take where a side holds none: it is not placed past its
+//! binding.
 
 use openai_protocol::{
     model_card::ModelCard,
@@ -23,7 +28,10 @@ use super::{
     tests::{engine_on, one_pair, pairs_of, pd_registry, MODEL},
     *,
 };
-use crate::{config::types::PolicyConfig, routers::grpc::backend_client::BasicWorkerBuilder};
+use crate::{
+    config::types::{PolicyConfig, RouterConfig},
+    routers::grpc::backend_client::BasicWorkerBuilder,
+};
 
 /// How a case leaves a worker of its fleet.
 #[derive(Clone, Copy, Debug)]
@@ -533,4 +541,94 @@ fn a_prefill_side_its_stage_empties_is_the_role_beside_a_decode_side_vetoed_whol
         let read = (failure.role, kind(&failure.verdict));
         assert_eq!(read, (WorkerRole::Prefill, "unavailable"), "{decode:?}");
     }
+}
+
+/// A labelled `pd-pair` binding through the gateway's placing call. The
+/// spec is taken over the gateway's own table of stages, which says that
+/// the gateway holds labels, and the engine holds each side of the pair to
+/// the workers of its list that carry the label. Every pair stands on the
+/// labelled prefill and the labelled decode, though the other worker of
+/// each side is as free.
+///
+/// Where no decode carries the label the engine sheds the pair for its
+/// decode side, and the gateway answers a pair nobody can take, with the
+/// engine's word for the labels on its refusal's line: the pair is not
+/// placed past its binding.
+#[test]
+fn a_labelled_pair_is_placed_among_the_workers_that_carry_its_labels() {
+    // A fleet on one KV transport: the workers of `gold` carry the label.
+    let fleet = |gold: &[(&str, WorkerType)], plain: &[(&str, WorkerType)]| {
+        let registry = WorkerRegistry::new();
+        for (labelled, workers) in [(true, gold), (false, plain)] {
+            for (url, worker_type) in workers {
+                let worker = BasicWorkerBuilder::new(*url)
+                    .model(ModelCard::new(MODEL))
+                    .worker_type(*worker_type)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Vllm)
+                    .kv_connector("NixlConnector")
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    });
+                let worker = if labelled {
+                    worker.label("tier", "gold")
+                } else {
+                    worker
+                };
+                let registered = registry.register(Arc::new(worker.build()));
+                registered.expect("worker registers");
+            }
+        }
+        registry
+    };
+    let held_to_gold = || {
+        let document = PolicySpec::pair_presets("round_robin", "round_robin");
+        let mut document = document.expect("the pair presets");
+        document.view.labels.push("tier=gold".to_owned());
+        let binding = document.bindings.first_mut();
+        let binding = binding.expect("the presets' binding");
+        binding.matcher.labels.push("tier=gold".to_owned());
+        let stages = RouterConfig::default().stage_table(None);
+        let spec = AppliedSpec::validate_in(&document, &stages, &[]);
+        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        engine_on(&policies, spec.expect("the gateway's table holds labels"));
+        policies
+    };
+    let placed = |registry: &WorkerRegistry, policies: &PolicyRegistry| {
+        let pairs = pairs_of(registry, policies);
+        let (inputs, stated) = (PlacementInputs::default(), Stated::nothing);
+        select_pair(
+            registry, policies, MODEL, &pairs, None, None, inputs, stated, None,
+        )
+    };
+    let prefills = [
+        ("grpc://p-gold:1", WorkerType::Prefill),
+        ("grpc://p:1", WorkerType::Prefill),
+    ];
+    let decodes = [
+        ("grpc://d-gold:1", WorkerType::Decode),
+        ("grpc://d:1", WorkerType::Decode),
+    ];
+
+    let registry = fleet(&[prefills[0], decodes[0]], &[prefills[1], decodes[1]]);
+    let policies = held_to_gold();
+    for turn in 0..8 {
+        let pair = placed(&registry, &policies).expect("a labelled pair");
+        let took = (pair.prefill.url(), pair.decode.url());
+        assert_eq!(took, (prefills[0].0, decodes[0].0), "turn {turn}");
+    }
+
+    let none = fleet(&[prefills[0]], &[prefills[1], decodes[1]]);
+    let policies = held_to_gold();
+    let failure = placed(&none, &policies)
+        .err()
+        .expect("no decode carries the label");
+    // The refusal's line carries the engine's word for the labels.
+    let by_labels = matches!(
+        failure.verdict,
+        PlacementFailure::ShedUnder("binding-labels")
+    );
+    assert!(by_labels, "{:?}", failure.verdict);
+    assert_eq!(failure.role, WorkerRole::Decode);
 }
