@@ -4055,7 +4055,7 @@ Its data stands in an in-memory store (`store/memory.rs`), in the worker crate's
   a record it writes asks for the worker's cache events where the document in force at the find reads them for the worker's first model, and behind a document applied later the leader's discovery states that word again for the records it wrote
 
 - worker objects: a second form of the same workers, of the worker crate's type;
-  each states its registration's overload thresholds over one default, which its start states (8 queued requests and 0.8 usage by its flags' defaults), an external record's over none, as every record's is while the document in force switches the default off, and the load monitor judges by them while the replica leads;
+  each states its registration's overload thresholds over one default, which its start states (0.8 usage and a queue threshold when configured), an external record's over none, as every record's is while the document in force switches the default off, and the load monitor judges by them while the replica leads;
   an object's status leads its record's, and a single request's decision reads the workers here
 
 - loads: a single request's decision is given the monitor's snapshot where the document reads reports and keeps none;
@@ -5654,7 +5654,7 @@ What that leaves of a binding's block:
   A document that names one is refused when it is applied, by the number's path, and the refusal says where a number is stated: a worker's registration, or its program's default.
   The two that a gateway's routing settings state are the defaults its worker objects are built with where the switch below is on, and the crate's translation of those settings writes neither onto a binding.
   A gateway states them on its command line, beside a supplied document too.
-  A standalone controller states them on its own command line, by the gateway's two flags, and its worker objects are built with them: the flags' defaults are 8 queued requests and 0.8 usage.
+  A standalone controller states them on its own command line with the gateway's two flag names. Its workers take 0.8 KV usage by default and a queue limit when configured.
 
 - **Its shed word [built].**
   A binding keeps whether a request is shed when every worker is vetoed.

@@ -207,6 +207,13 @@ impl Replica {
         Self::stating(Config::DEFAULT_WORKER_OVERLOAD)
     }
 
+    fn with_queue_limit() -> Self {
+        Self::stating(OverloadThresholds {
+            waiting_requests: Some(8),
+            ..Config::DEFAULT_WORKER_OVERLOAD
+        })
+    }
+
     /// [`Self::new`] of a start that states `overload`.
     fn stating(overload: OverloadThresholds) -> Self {
         let store = Arc::new(MemoryStore::new());
@@ -360,11 +367,10 @@ async fn a_worker_that_names_no_threshold_is_judged_by_its_starts() {
 /// counts stand through it: they are the replica's, not one lead's.
 #[tokio::test(start_paused = true)]
 async fn the_counts_read_a_leads_polls_and_each_verdict_that_changed() {
-    let mut replica = Replica::new();
+    let mut replica = Replica::with_queue_limit();
     replica.register(facts(A));
     assert_eq!((replica.counts)(), LoadTotals::default(), "no lead yet");
 
-    // Nine wait: over the eight of the program's default.
     replica.engine.waiting.store(9, SeqCst);
     replica.role.send_replace(Some(1));
     assert!(comes(|| replica.overloaded(A)).await);
@@ -397,10 +403,9 @@ async fn a_standby_polls_nothing() {
 /// nothing, so it starts no task for the record.
 #[tokio::test(start_paused = true)]
 async fn a_standby_drops_a_pushed_load_record() {
-    let mut replica = Replica::new();
+    let mut replica = Replica::with_queue_limit();
     replica.register(facts(A));
 
-    // Nine wait: over the eight of the program's default.
     replica.push(A, 9);
     time::sleep(EVERY).await;
     assert_eq!(replica.waiting(A), None, "a standby published a report");
@@ -416,7 +421,7 @@ async fn a_standby_drops_a_pushed_load_record() {
 /// tick.
 #[tokio::test(start_paused = true)]
 async fn a_leader_takes_a_pushed_load_record_as_a_poll() {
-    let mut replica = Replica::new();
+    let mut replica = Replica::with_queue_limit();
     replica.register(facts(A));
     replica.role.send_replace(Some(1));
     assert!(
@@ -424,8 +429,7 @@ async fn a_leader_takes_a_pushed_load_record_as_a_poll() {
         "the take's poll"
     );
 
-    // Nine wait: over the eight of the program's default. The engine
-    // still answers a poll with none.
+    // The engine still answers a poll with no waiting requests.
     replica.push(A, 9);
     assert!(replica.overloaded(A), "the record is judged at once");
     assert!(replica.pushes(A), "the monitor took the record");
@@ -455,7 +459,7 @@ async fn a_leader_takes_a_pushed_load_record_as_a_poll() {
 /// out.
 #[tokio::test(start_paused = true)]
 async fn a_pushed_load_record_lands_behind_no_stop() {
-    let mut replica = Replica::new();
+    let mut replica = Replica::with_queue_limit();
     replica.register(facts(A));
     replica.role.send_replace(Some(1));
     assert!(
@@ -464,7 +468,7 @@ async fn a_pushed_load_record_lands_behind_no_stop() {
     );
 
     // The word turns, and a record comes at every turn the stopping
-    // task yields: nine wait, over the eight of the program's default.
+    // task yields, with enough waiting requests to cross the queue limit.
     replica.role.send_replace(None);
     for _ in 0..64 {
         replica.push(A, 9);
@@ -485,7 +489,7 @@ async fn a_pushed_load_record_lands_behind_no_stop() {
 /// where the record came.
 #[tokio::test(start_paused = true)]
 async fn a_load_record_inside_the_stop_is_dropped() {
-    let mut replica = Replica::new();
+    let mut replica = Replica::with_queue_limit();
     replica.register(facts(A));
     replica.role.send_replace(Some(1));
     assert!(
@@ -494,8 +498,7 @@ async fn a_load_record_inside_the_stop_is_dropped() {
     );
 
     // The period's poll is answered late, and the lead ends while it
-    // is in flight: nine wait in the record that comes at its drop,
-    // over the eight of the program's default.
+    // is in flight. The record that comes at its drop exceeds the queue limit.
     replica.engine.late.store(60_000, SeqCst);
     let polled = replica.polls();
     time::sleep(EVERY).await;
@@ -675,13 +678,15 @@ async fn a_row_one_gateway_alone_reaches_is_asked_for_no_load() {
 /// term to the next leaves the monitor running.
 #[tokio::test(start_paused = true)]
 async fn a_leads_end_stops_the_monitor_and_the_next_lead_starts_it_again() {
-    let mut replica = Replica::new();
+    let mut replica = Replica::with_queue_limit();
     replica.register(facts(A));
-    // Nine wait: over the eight of the program's default.
     replica.engine.waiting.store(9, SeqCst);
     replica.role.send_replace(Some(1));
     assert!(comes(|| replica.waiting(A) == Some(9)).await);
-    assert!(replica.overloaded(A), "judged by the default thresholds");
+    assert!(
+        replica.overloaded(A),
+        "judged by the configured queue threshold"
+    );
 
     replica.role.send_replace(None);
     assert!(
@@ -767,9 +772,8 @@ async fn a_take_behind_a_follow_reads_no_report_of_the_lead_before() {
 /// and nothing polls behind it.
 #[tokio::test(start_paused = true)]
 async fn the_stop_ends_the_monitor() {
-    let mut replica = Replica::new();
+    let mut replica = Replica::with_queue_limit();
     replica.register(facts(A));
-    // Nine wait: over the eight of the program's default.
     replica.engine.waiting.store(9, SeqCst);
     replica.role.send_replace(Some(1));
     assert!(comes(|| replica.overloaded(A)).await);
@@ -786,9 +790,8 @@ async fn the_stop_ends_the_monitor() {
 /// the stop alone.
 #[tokio::test(start_paused = true)]
 async fn a_word_with_no_teller_stops_the_monitor() {
-    let mut replica = Replica::new();
+    let mut replica = Replica::with_queue_limit();
     replica.register(facts(A));
-    // Nine wait: over the eight of the program's default.
     replica.engine.waiting.store(9, SeqCst);
     replica.role.send_replace(Some(1));
     assert!(comes(|| replica.overloaded(A)).await);
@@ -809,13 +812,12 @@ async fn a_word_with_no_teller_stops_the_monitor() {
 /// the stop.
 #[tokio::test(start_paused = true)]
 async fn a_poll_in_flight_at_the_leads_end_lands_nothing() {
-    let mut replica = Replica::new();
+    let mut replica = Replica::with_queue_limit();
     replica.register(facts(A));
     replica.role.send_replace(Some(1));
     assert!(comes(|| replica.waiting(A) == Some(0)).await);
 
-    // The next poll answers a second late, with nine waiting: over the
-    // eight of the program's default.
+    // The next poll answers a second late with a queue above the limit.
     replica.engine.waiting.store(9, SeqCst);
     replica.engine.late.store(1_000, SeqCst);
     time::sleep(EVERY).await;
