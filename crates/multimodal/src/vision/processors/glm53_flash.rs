@@ -42,6 +42,9 @@ struct Params {
     max_pixels: usize,
     mean: [f64; 3],
     std: [f64; 3],
+    /// Whether the config resamples by the bicubic filter (as [`Pixels`]
+    /// reads it): only then is a picture past 200:1 served.
+    bicubic: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -162,6 +165,7 @@ impl Params {
             max_pixels,
             mean: triple(&config.image_mean, PreProcessorConfig::CLIP_MEAN),
             std: triple(&config.image_std, PreProcessorConfig::CLIP_STD),
+            bicubic: pil_to_filter(config.resampling.or(Some(3))) == FilterType::CatmullRom,
         })
     }
 
@@ -203,15 +207,6 @@ impl Params {
     ) -> Result<Geometry, TransformError> {
         if frames == 0 || height == 0 || width == 0 {
             return Err(shape("GLM dimensions must be positive"));
-        }
-        // Matches the reference family's guard (see qwen smart_resize):
-        // beyond 200:1 the budget search degenerates to a 1-pixel strip on a
-        // (factor, factor) canvas, silently destroying the image.
-        let (long, short) = (height.max(width) as f64, height.min(width) as f64);
-        if long / short > 200.0 {
-            return Err(shape(format!(
-                "GLM aspect ratio must be below 200:1, got {height}x{width}"
-            )));
         }
         let align =
             |value: usize| product(&[value.div_ceil(self.factor), self.factor], "GLM alignment");
@@ -260,14 +255,66 @@ impl Params {
         if volume(frames, height, width) >= self.min_pixels as u128 {
             scale = scale.min(1.0);
         }
-        Ok(Geometry {
+        let geometry = Geometry {
             target,
             content: (
                 ((height as f64 * scale).floor() as usize).clamp(1, target.0),
                 ((width as f64 * scale).floor() as usize).clamp(1, target.1),
             ),
-        })
+        };
+        // The reference resize holds no aspect check and serves a picture past
+        // 200:1 at the grid above. Past 200:1 it is served under the bicubic
+        // filter alone, with its resize held to the allocation limit the
+        // loader reserves every decoded image against
+        // (`image::Limits::default()`, the decoder's).
+        let (long, short) = (height.max(width) as f64, height.min(width) as f64);
+        if long / short > 200.0
+            && (!self.bicubic
+                || image::Limits::default()
+                    .max_alloc
+                    .is_some_and(|limit| resize_bytes((height, width), geometry.content) > limit))
+        {
+            return Err(shape(format!(
+                "GLM aspect ratio must be below 200:1, got {height}x{width}"
+            )));
+        }
+        Ok(geometry)
     }
+}
+
+/// The support of the bicubic filter, in source samples on each side of an
+/// output sample before a downscale widens it.
+const BICUBIC_SUPPORT: f64 = 2.0;
+
+/// An upper bound of the bytes the bicubic resize of [`prepare`] holds for
+/// one frame resized from `source` to `content` (each height x width), from
+/// the sizes alone: the taps of both axes (a float weight and its fixed point
+/// forms, 16 bytes each), eight rows of the width pass at four floats a pixel,
+/// the width-pass rows the height pass reads, one pass's bytes and the output.
+fn resize_bytes(source: (usize, usize), content: (usize, usize)) -> u64 {
+    let window = |input: usize, output: usize| {
+        let scale = (input as f64 / output as f64).max(1.0);
+        ((2.0 * BICUBIC_SUPPORT * scale).ceil() as u64)
+            .saturating_add(1)
+            .min(input as u64)
+    };
+    let (window_h, window_w) = (window(source.0, content.0), window(source.1, content.1));
+    let [in_h, in_w, out_h, out_w] =
+        [source.0, source.1, content.0, content.1].map(|side| side as u64);
+    let taps = out_w
+        .saturating_mul(window_w.saturating_add(4))
+        .saturating_add(out_h.saturating_mul(window_h.saturating_add(4)));
+    let rows = out_w
+        .saturating_mul(window_h.saturating_add(16))
+        .saturating_mul(12);
+    let pass = out_w.saturating_mul(in_h).max(in_w.saturating_mul(out_h));
+    taps.saturating_mul(16)
+        .saturating_add(in_w.saturating_add(out_w).saturating_mul(128))
+        .saturating_add(rows)
+        .saturating_add(
+            pass.saturating_add(out_w.saturating_mul(out_h))
+                .saturating_mul(3),
+        )
 }
 
 /// A video processor config's `max_image_tokens`, or the checkpoint video
@@ -1339,14 +1386,77 @@ mod tests {
     }
 
     #[test]
-    fn extreme_aspect_ratio_is_rejected() {
-        // Without the guard a 1x250000 strip degenerates to a 1-pixel
-        // content on a (factor, factor) canvas instead of erroring.
+    fn a_picture_past_200_to_1_is_served_at_the_reference_grid() {
+        // The reference resize holds no aspect check: a 1 x 250 and a
+        // 250 x 1 picture are served, and its budget search leaves a
+        // 1 x 250000 strip on one aligned patch.
         let params = Params::from_config(&config(MAX_IMAGE_TOKENS), false).unwrap();
-        let err = params.geometry(1, 1, 250_000).unwrap_err();
-        assert!(err.to_string().contains("aspect ratio"), "{err}");
-        // Just inside the limit still resolves.
-        assert!(params.geometry(1, 10, 1990).is_ok());
+        let target = |height, width| {
+            params
+                .geometry(params.temporal, height, width)
+                .unwrap()
+                .target
+        };
+        assert_eq!(target(250, 1), (1792, 28));
+        assert_eq!(target(1, 250), (28, 1792));
+        assert_eq!(target(1, 250_000), (params.factor, params.factor));
+        assert_eq!(target(10, 1990), (28, 2016));
+        let processor =
+            Glm53FlashProcessor::from_config_for(&config(MAX_IMAGE_TOKENS), Modality::Image)
+                .unwrap();
+        assert_eq!(processor.calculate_num_tokens(1, 250).unwrap(), 64);
+        assert_eq!(processor.calculate_num_tokens(250, 1).unwrap(), 64);
+    }
+
+    #[test]
+    fn a_picture_past_200_to_1_is_held_to_the_decoders_allocation_limit() {
+        // The limit every decoded image is reserved against.
+        let limit = image::Limits::default().max_alloc.unwrap();
+        assert_eq!(limit, 512 * 1024 * 1024);
+        let params = Params::from_config(&config(MAX_IMAGE_TOKENS), false).unwrap();
+        // The plan alone: no picture is decoded and no buffer is taken.
+        let plan = |height, width| params.geometry(params.temporal, height, width);
+        assert_eq!(
+            plan(1, 1_000_000).unwrap().target,
+            (params.factor, params.factor)
+        );
+        assert!(plan(1_000_000, 1).is_ok());
+        for (height, width) in [(1, 4_000_000), (20_000_000, 1)] {
+            let error = plan(height, width).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!(
+                    "GLM aspect ratio must be below 200:1, got {height}x{width}"
+                )),
+                "{error}"
+            );
+        }
+        // The count refuses what the encode refuses.
+        let processor =
+            Glm53FlashProcessor::from_config_for(&config(MAX_IMAGE_TOKENS), Modality::Image)
+                .unwrap();
+        assert!(processor.calculate_num_tokens(4_000_000, 1).is_err());
+        assert!(processor.calculate_num_tokens(1_000_000, 1).is_ok());
+    }
+
+    #[test]
+    fn a_picture_past_200_to_1_is_refused_as_before_under_another_filter() {
+        // Bilinear (`resample` 2): main's refusal stands, by the plan and by
+        // the count; inside 200:1 the picture is served.
+        let mut bilinear = config(MAX_IMAGE_TOKENS);
+        bilinear.resampling = Some(2);
+        let params = Params::from_config(&bilinear, false).unwrap();
+        let error = params
+            .geometry(params.temporal, 1, 250)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("GLM aspect ratio must be below 200:1, got 1x250"),
+            "{error}"
+        );
+        assert!(params.geometry(params.temporal, 10, 1990).is_ok());
+        let processor = Glm53FlashProcessor::from_config_for(&bilinear, Modality::Image).unwrap();
+        assert!(processor.calculate_num_tokens(250, 1).is_err());
+        assert!(processor.calculate_num_tokens(1990, 10).is_ok());
     }
 
     #[test]
