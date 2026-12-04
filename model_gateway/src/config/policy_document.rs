@@ -514,7 +514,9 @@ impl RouterConfig {
     /// response (`middleware::request_id`), over the issued one. The client
     /// would be shown the request's id, and no request would follow the pin
     /// under the issued one. A rule that reads that header behind the one
-    /// its id comes back under is taken.
+    /// its id comes back under is taken. The validator asks the judge ahead
+    /// of the document's own check, so a document that holds another fault
+    /// too is refused for this rule first.
     fn issued_ids_return(document: &PolicySpec) -> Result<(), SpecError> {
         let mut issued = document.issued_session_headers();
         match issued.find(|(_, header)| header == "x-request-id") {
@@ -2253,7 +2255,8 @@ mod tests {
     /// controller's push is checked over: the table's judge refuses it. The
     /// refusal is of the kind a host that issues no id refuses the word by.
     /// The rule without the word is taken, and so is the word where that
-    /// header stands behind the one the id comes back under.
+    /// header stands behind the one the id comes back under. A document
+    /// that holds another fault too is refused for the rule first.
     #[test]
     fn a_rule_whose_issued_id_comes_back_under_x_request_id_is_refused_by_the_words_path() {
         let spec = |rule: &str| {
@@ -2285,6 +2288,16 @@ mod tests {
         let behind = r#""sticky_header":"x-talk","headers":["x-talk","x-request-id"],
             "issue_session_id":true"#;
         assert_eq!(hosted(behind), None, "that header behind the id's own");
+
+        // A document that holds a fault of the crate's own check too reads
+        // this refusal first: the validator asks the judge ahead of every
+        // check. A host that issues no id reads the document's fault.
+        let mut both = spec(&word);
+        both.api_version = "smg.policy/v0".to_owned();
+        assert_eq!(config.hosted_policy(&both, table).err(), refused);
+        assert_eq!(both.validate_in(table, &[]).err(), refused);
+        let stock = both.validate_in(&StageRegistry::builtin(), &[]).err();
+        assert!(matches!(stock, Some(SpecError::ApiVersion(_))), "{stock:?}");
     }
 
     /// One model's single binding with a shadow stands ahead of a pair's
