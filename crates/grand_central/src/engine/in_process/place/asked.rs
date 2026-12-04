@@ -685,18 +685,31 @@ fn frame<G: Generation>(
     };
     let mut stated = made.make(spec);
     stated.facts.tried = &rows;
-    // A frame states the place of the value a plain ring places the
-    // request by: the contract spells that text's recipe, and no head's.
-    // So the places cross where this document's word for the request is
-    // that value's place. A request's heads and a pair's two lists cross
-    // in no frame: a controller places such a request by its own ring.
+    // A frame states the one list of places this document's word for the
+    // request reads: its routing value's own place, or its heads' places,
+    // the deepest head's first. A controller walks its lay of the ring
+    // from them. A pair whose sides read the ring by two words is stated
+    // two lists, and those cross in no frame: a controller places such a
+    // pair by its own ring. One lookup of the binding answers both words.
+    //
+    // A request that names a profile is decided under that profile's
+    // document, whose word may cut the prompt at other heads than this
+    // document's. Its frame states a routing value's own place alone, as
+    // it did: a controller places such a prompt by its own ring.
     let places = &mut stated.facts.ring_positions;
-    if !places.is_empty()
-        && !spec
-            .engine()
-            .states_key_place(request.model, request.phase())
-    {
-        *places = &[];
+    if !places.is_empty() {
+        let engine = spec.engine();
+        let profiles = engine.ring_profiles(request.model, request.phase());
+        let by_heads = || {
+            let unnamed = match profile {
+                Names::Stated(name) => name.is_empty(),
+                Names::Kept(number) => number.is_none(),
+            };
+            unnamed && engine.head_rule_of(profiles).is_some()
+        };
+        if !engine.key_place_of(profiles) && !by_heads() {
+            *places = &[];
+        }
     }
     let id = if stated.id.is_empty() {
         made.explain_id()

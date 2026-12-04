@@ -1957,19 +1957,20 @@ impl LentRing for ByLength {
     }
 }
 
-/// The frame of a request that lends its host's ring states where the
-/// request's routing value stands on that ring, under a document whose
-/// ring places the value by its own text: one place, the lender's answer
-/// for the text. The wire contract spells that recipe, and a controller
-/// lays the ring by it. A head's place is of another recipe: under the
-/// prefix form the host's own request states the places its lender
-/// answers, and the frame states none. A request that lends no ring
-/// states none, and neither does one with no routing value, nor one under
-/// a document with no ring.
+/// The frame of a request that lends its host's ring states the places
+/// the host's own request states on that ring, under a document whose
+/// word for the request is one list of places. Under a ring that places
+/// the routing value by its own text that is one place, the lender's
+/// answer for the text. Under the prefix form it is the lender's answer
+/// for each head, the deepest head's first: the routing value's as a
+/// head, else the prompt's heads'. The wire contract spells both recipes,
+/// and a controller walks its lay of the ring from the places. A request
+/// that lends no ring states none, and neither does one with no routing
+/// value under the plain ring, nor one under a document with no ring.
 #[tokio::test(start_paused = true)]
-async fn the_frame_states_its_routing_values_place_on_a_lent_ring_and_no_heads() {
-    // A window of six: no ask of the case is answered.
-    let mut peer = Peer::new(6);
+async fn the_frame_states_the_places_its_documents_word_reads_on_a_lent_ring() {
+    // A window of seven: no ask of the case is answered.
+    let mut peer = Peer::new(7);
     peer.read_hello().await;
     let keyed = [("x-smg-routing-key", "conv-1")];
     let tokens: Vec<u32> = (0..64).collect();
@@ -2004,11 +2005,12 @@ async fn the_frame_states_its_routing_values_place_on_a_lent_ring_and_no_heads()
     assert_eq!(places(ring, &keyed, false), (Vec::new(), Vec::new()));
     assert_eq!(places(ring, &(), true), (Vec::new(), Vec::new()));
     // The prefix form: the key's place as a head, and a prompt's heads.
-    let head = (vec![2_000 + text], Vec::new());
-    assert_eq!(places("prefix_hash", &keyed, true), head);
+    let head = vec![2_000 + text];
+    assert_eq!(places("prefix_hash", &keyed, true), (head.clone(), head));
     let (heads, sent) = places("prefix_hash", &(), true);
     assert!(!heads.is_empty(), "the host's own request reads its heads");
-    assert!(sent.is_empty(), "no head's place crosses");
+    assert_eq!(sent, heads, "the heads' places cross as they are stated");
+    assert_eq!(places("prefix_hash", &(), false), (Vec::new(), Vec::new()));
     assert_eq!(
         places("round_robin", &keyed, true),
         (Vec::new(), Vec::new())
@@ -2071,6 +2073,69 @@ async fn the_frame_states_no_tenant_for_a_request_that_states_none() {
     let sent = host.frame(&mut peer, &named);
     let tenant = sent.facts.and_then(|facts| facts.tenant);
     assert!(tenant.is_some(), "the tenant the request states");
+}
+
+/// A pair's frame states the one list of places its two sides read. Under
+/// a pair of two rings of the prefix form that is the lender's answer for
+/// the routing value as a head, else for each head of the prompt, as the
+/// host's own request states them. A pair whose sides read the ring by two
+/// words is stated a list a side by its host, and its frame states none: a
+/// controller places such a pair by its stages' own rings.
+#[tokio::test(start_paused = true)]
+async fn a_pairs_frame_states_the_one_list_its_two_sides_read() {
+    // A window of three: no ask of the case is answered.
+    let mut peer = Peer::new(3);
+    peer.read_hello().await;
+    let keyed = [("x-smg-routing-key", "conv-1")];
+    let tokens: Vec<u32> = (0..64).collect();
+    let gate = Gate {
+        full: usize::MAX,
+        no_room: usize::MAX,
+        asked: RefCell::default(),
+    };
+    let mut asks = 0_u8;
+    // The prefill side's places as the host's own request states them,
+    // whether the decode side is stated a list of its own, and the
+    // frame's places.
+    let mut places = |sides: [&str; 2], headers: &dyn HeaderRead| {
+        let mut document = PolicySpec::pair_presets(sides[0], sides[1]).expect("presets");
+        document.generation = 1;
+        let pair = PairHost::of(engine_of(&document), 2, 0, &peer);
+        // Each ask under an id of its own: an earlier one's stays taken.
+        asks += 1;
+        let id = char::from(asks).to_string();
+        let ring: &dyn LentRing = &ByLength;
+        let request = PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&tokens),
+                ..Prompt::NONE
+            },
+            headers,
+            ring: Some(ring),
+            ..PairHost::request(&id, pair.lists(&gate))
+        };
+        let made = Made::new(pair.host.engine, &request, &[]);
+        let own = made.make(pair.host.engine.standing_spec()).facts;
+        let own = (
+            own.ring_positions.to_vec(),
+            own.decode_ring_positions.is_some(),
+        );
+        let sent = pair.host.frame(&mut peer, &request);
+        let sent = sent.facts.expect("the request's facts").ring_positions;
+        (own, sent)
+    };
+    let text = "conv-1".len() as u64;
+    let prefix = ["prefix_hash"; 2];
+    let head = vec![2_000 + text];
+    assert_eq!(places(prefix, &keyed), ((head.clone(), false), head));
+    let ((heads, apart), sent) = places(prefix, &());
+    assert!(!heads.is_empty() && !apart, "one list is both sides'");
+    assert_eq!(sent, heads, "the heads' places cross as they are stated");
+    // Two words: the prefill side by the value's text, the decode side
+    // by the value as a head.
+    let ((prefill, apart), sent) = places(["consistent_hashing", "prefix_hash"], &keyed);
+    assert_eq!((prefill, apart), (vec![text], true), "a list a side");
+    assert!(sent.is_empty(), "two lists cross in no frame");
 }
 
 /// Nothing of a request that is not asked is made in the first half: no

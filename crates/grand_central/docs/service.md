@@ -647,7 +647,14 @@ The `client` feature turns on `follower` and `controller` together.
 - That holds a single request, a pair's two sides and a decode asked again.
   An encode item whose key carries its text is placed by that text on the same ring.
 
-- Under `prefix_hash` the service places a prompt by its own ring, on another worker than the gateway's ring would.
+- A prompt under `prefix_hash` keeps the worker the gateway's own hash ring gives it.
+  The gateway's frame states where the prompt's heads stand on that ring, the deepest head's first and 64 at the most.
+  The service walks its own lay of the ring from the first of them.
+
+- That holds a pair whose two sides read the ring by the one word too, and a decode asked again.
+
+- A prompt whose request names its profile is still placed by the service's own ring.
+  Its frame states its routing key's own place alone, which a profile of the plain ring reads.
 
 - A realtime session's set-up is asked as a `single` request of its model, with the same wait.
   Its lease is dispatched at the set-up and ends with the session, with no outcome.
