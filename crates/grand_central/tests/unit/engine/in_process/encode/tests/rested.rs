@@ -27,6 +27,16 @@ fn rested(preset: &str, [prefills, decodes, encoders]: [usize; 3]) -> Host {
     Host::under(spec, prefills, decodes, encoders)
 }
 
+/// Whether the rows of a request the encode side lays its pass for rest
+/// under `spec`, for a request of the host's model.
+fn rests(spec: &AppliedSpec) -> bool {
+    let request = RequestFacts {
+        model: "model-a",
+        ..RequestFacts::default()
+    };
+    spec.engine().rows_stand_under(&request, || true)
+}
+
 /// A host's admission is asked between the test of the three lists'
 /// published states and the write of the encoders' rows. An encoder that
 /// turns not ready while the admission answers takes no item: its row is
@@ -39,8 +49,7 @@ fn an_encoder_that_turns_not_ready_inside_the_admission_takes_no_item() {
     let placed_on = PRESETS.map(|preset| {
         let mut host = rested(preset, [1, 1, 3]);
         let spec = host.engine.spec();
-        let rests = spec.engine().rows_stand_under("model-a", || true);
-        assert!(rests, "{preset}: its rows rest");
+        assert!(rests(&spec), "{preset}: its rows rest");
         let said = (&[of(1), of(1), of(1)][..], &[1][..]);
         let keys = [Identity::plain("item-a")];
         let mut placed = EncodePlaced::new();
@@ -78,8 +87,7 @@ fn an_encode_request_at_rest_leaves_a_worker_that_is_not_ready_on_each_list() {
     for preset in PRESETS {
         let mut host = rested(preset, [2, 2, 2]);
         let spec = host.engine.spec();
-        let rests = spec.engine().rows_stand_under("model-a", || true);
-        assert!(rests, "{preset}: its rows rest");
+        assert!(rests(&spec), "{preset}: its rows rest");
         let said = (&[of(1), of(1)][..], &[1, 1][..]);
         let keys = [Identity::plain("item-a")];
         let mut placed = EncodePlaced::new();

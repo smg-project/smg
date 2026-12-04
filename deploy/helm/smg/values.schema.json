@@ -36,6 +36,15 @@
           "type": ["string", "null"],
           "description": "The address of a Grand Central controller's gateway listener, as host:port (--grand-central-address, passed with --grand-central on). Empty leaves the router on its own. The gateway refuses it beside worker URLs, a discovery provider or the mesh."
         },
+        "grandCentralCaCert": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "description": "The root that proves the controller's certificate, from an existing Secret: its key is mounted as a file and passed as --grand-central-ca-cert-path. With no Secret the router dials its controller in clear. A root with no grandCentralAddress is refused, and so is a key of this block that the chart does not know: a misspelled one would leave the dial in clear.",
+          "properties": {
+            "existingSecret": { "type": ["string", "null"] },
+            "secretKey": { "type": ["string", "null"] }
+          }
+        },
         "parser": { "type": "string", "enum": ["", "legacy", "symphony"] },
         "mmTurbojpeg": {
           "type": "string",
@@ -49,11 +58,15 @@
         },
         "replicas": { "type": "integer", "minimum": 1 },
         "progressDeadlineSeconds": { "type": "integer", "minimum": 1 },
+        "engineCount": { "type": ["integer", "null"], "minimum": 1 },
         "disaggregation": {
           "type": "object",
           "additionalProperties": false,
           "properties": {
             "mode": { "type": "string", "enum": ["", "pd", "epd"] },
+            "prefillEngineCount": { "type": ["integer", "null"], "minimum": 1 },
+            "decodeEngineCount": { "type": ["integer", "null"], "minimum": 1 },
+            "encodeEngineCount": { "type": ["integer", "null"], "minimum": 1 },
             "prefillPolicy": {
               "type": "string",
               "enum": [
@@ -85,6 +98,9 @@
                 "prefix_hash"
               ]
             },
+            "prefillDpAware": { "type": ["boolean", "null"] },
+            "decodeDpAware": { "type": ["boolean", "null"] },
+            "encodeDpAware": { "type": ["boolean", "null"] },
             "encodePolicy": {
               "type": "string",
               "enum": ["", "random", "round_robin", "consistent_hashing"]
@@ -257,6 +273,36 @@
             "minReplicas": { "type": "integer", "minimum": 1 },
             "maxReplicas": { "type": "integer", "minimum": 1 },
             "targetCPUUtilizationPercentage": { "type": "integer", "minimum": 1, "maximum": 100 }
+          }
+        },
+        "gatewayApi": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": ["boolean", "null"] },
+            "gatewayClassName": {
+              "type": ["string", "null"],
+              "minLength": 1,
+              "maxLength": 253,
+              "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+            },
+            "createGatewayClass": { "type": ["boolean", "null"] },
+            "gatewayName": { "type": ["string", "null"] },
+            "gatewayNamespace": {
+              "type": ["string", "null"],
+              "maxLength": 63,
+              "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+            },
+            "leaseName": {
+              "type": ["string", "null"],
+              "maxLength": 253,
+              "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+            },
+            "allowAllSecrets": { "type": ["boolean", "null"] },
+            "secretResourceNames": {
+              "type": ["array", "null"],
+              "items": { "type": "string", "minLength": 1 }
+            }
           }
         }
       }

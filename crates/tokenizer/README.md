@@ -170,7 +170,11 @@ gateway's request schema.
    2. Strings that look like OpenAI model names (`gpt-*`, `davinci`, `curie`, `babbage`, `ada`) use
       `TiktokenTokenizer`.
    3. Everything else attempts a Hugging Face Hub download via `download_tokenizer_from_hf`.
-- Chat templates can be injected with `create_tokenizer_with_chat_template`.
+- Chat templates can be injected with `create_tokenizer_with_chat_template`. It reads the files
+  beside the tokenizer as a gateway that runs remote code does, where `create_tokenizer{,_async}`,
+  `create_tokenizer_from_file`, `create_tokenizer_async_with_chat_template` and
+  `create_tokenizer_with_chat_template_blocking` read them as the release before the Python chat
+  renderer did.
 - Async creation uses `tokio` for network access. The blocking variant reuses or spins up a runtime
   when called from synchronous contexts.
 - SentencePiece (`.model`) and GGUF files are detected but currently return a clear `not supported`

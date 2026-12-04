@@ -1,0 +1,333 @@
+//! The limits in `enforce` ahead of the hold: a request over a budget is
+//! refused before the hold is asked, on a single request's road and on a
+//! pair's, and a ticket's turn is known by the file's own test.
+
+use super::{
+    super::{counted, validated},
+    *,
+};
+use crate::engine::{
+    decision::{Decision, Shed, ADMISSION_LIMIT},
+    framework::admission::AdmissionResult,
+};
+
+/// `document` as [`holding`] makes it, whose admission states one limit by
+/// admission too, in `enforce`, of `requests` a minute.
+fn enforcing(document: PolicySpec, lines: Value, queue_size: u16, requests: u32) -> PolicySpec {
+    let mut document = holding(document, 1, lines, queue_size);
+    let limits = json!([
+        { "by": "admission", "requests_per_minute": requests, "mode": "enforce" },
+    ]);
+    for admission in document.admissions.values_mut() {
+        admission.limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
+    }
+    document
+}
+
+/// What the one limit of the admission `batch` counted under the document
+/// `engine` runs: the requests it passed, and those it refused.
+fn judged(engine: &InProcess) -> (u64, u64) {
+    let document = engine.in_force();
+    let admitted = document.spec.engine().admitted();
+    let mut counts = (0, 0);
+    admitted
+        .expect("an admission is on")
+        .limit_counts(|_, _, by, _| counts = (by[0], by[1]));
+    counts
+}
+
+/// Whether `answer` is the shed of a limit: the reason of a flow limit
+/// under the limits' name.
+fn over_a_budget(answer: &Result<(), Unplaced>) -> bool {
+    matches!(
+        answer,
+        Err(Unplaced::Shed {
+            reason: ShedReason::FlowLimit,
+            emptied_by: ADMISSION_LIMIT,
+            ..
+        })
+    )
+}
+
+/// The budget comes ahead of the hold on a single request's road. A
+/// request of a held band that a limit in `enforce` refuses takes no
+/// ticket and books no part, where the hold would have held it: it is
+/// shed under the limits' name. A request of a band the admission does
+/// not hold is refused the same way.
+#[test]
+fn a_single_request_over_a_budget_takes_no_ticket_and_no_room() {
+    // Two workers of one send each: the line's limit is two. The budget is
+    // two requests a minute as well.
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let engine = hosted(&enforcing(stock("round_robin"), lines, 4, 2));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |priority: i32| {
+        let request = request(priority, 0, None, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    let fitted: Vec<_> = (0..2).map(|_| place(-100).expect("room")).collect();
+    assert_eq!(held(engine), (vec![2.0], 2));
+    assert_eq!(judged(engine), (2, 0));
+
+    // The line is full: a request with budget left would wait on a ticket.
+    let third = place(-100).map(|_| ());
+    assert!(over_a_budget(&third), "{third:?}");
+    assert_eq!(held(engine), (vec![2.0], 2), "no part booked");
+    assert_eq!(counted(engine, AdmissionResult::Held), 0, "no ticket taken");
+    assert_eq!(judged(engine), (2, 1));
+
+    let unheld = place(0).map(|_| ());
+    assert!(over_a_budget(&unheld), "{unheld:?}");
+    assert_eq!(judged(engine), (2, 2), "a limit counts every band");
+    drop(fitted);
+}
+
+/// The budget comes ahead of the hold on a pair's road as well. A pair of
+/// a held band over the budget is answered at its entry, with the limits'
+/// shed and no lease: it takes no ticket and books no part. A pair of a
+/// band the admission does not hold is answered the same way.
+#[test]
+fn a_pair_over_a_budget_takes_no_ticket_and_no_room() {
+    // Two prefills of one send each, and two decodes of four: the
+    // prefills' line holds two pairs. The budget is two pairs a minute.
+    let lines = json!([
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 1 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+    ]);
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let engine = hosted(&enforcing(presets, lines, 4, 2));
+    let sides = Sides::two();
+    let place = |priority: i32| {
+        let request = PlaceRequest {
+            priority,
+            ..sides.request(false)
+        };
+        engine.place(&request)
+    };
+    let fitted: Vec<_> = (0..2)
+        .map(|_| place(-100).expect("room on both pools"))
+        .collect();
+    assert_eq!(judged(engine), (2, 0));
+    let booked = held(engine);
+
+    // The prefills' line is full: a pair with budget left would wait.
+    let third = place(-100).map(|_| ());
+    assert!(over_a_budget(&third), "{third:?}");
+    assert_eq!(held(engine), booked, "no part booked");
+    assert_eq!(counted(engine, AdmissionResult::Held), 0, "no ticket taken");
+    assert_eq!(judged(engine), (2, 1));
+
+    let unheld = place(0).map(|_| ());
+    assert!(over_a_budget(&unheld), "{unheld:?}");
+    assert_eq!(judged(engine), (2, 2), "a limit counts every band");
+    drop(fitted);
+}
+
+/// Whether `decision` is the shed of a limit, as a host that asks a
+/// decision by itself reads it.
+fn shed_over_a_budget(decision: &Decision) -> bool {
+    matches!(
+        decision,
+        Decision::Shed(Shed {
+            reason: ShedReason::FlowLimit,
+            emptied_by: ADMISSION_LIMIT,
+            ..
+        })
+    )
+}
+
+/// A pair over a budget is shed by whichever call decides it. The lists'
+/// own call and the call that takes no lease pass no hold: each charges a
+/// pair once ahead of its decision, of a band the admission holds and of
+/// one it does not, and answers the limits' shed in the place of that
+/// decision once the budget is spent.
+#[test]
+fn a_pair_over_a_budget_is_shed_by_a_call_that_passes_no_hold() {
+    let lines = json!([
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+    ]);
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let engine = hosted(&enforcing(presets, lines, 4, 3));
+    let sides = Sides::two();
+    let lists = PairLists {
+        prefill: sides.published[0].lent(),
+        decode: sides.published[1].lent(),
+        classes: &sides.classes,
+        admission: &Open,
+        prefill_places: None,
+        decode_places: None,
+        prefill_stalled: &[],
+        prefill_held: &[],
+        decode_stalled: &[],
+        decode_held: &[],
+    };
+    let of_band = |priority: i32| {
+        let mut request = stated();
+        request.facts.phase = Phase::Prefill;
+        request.facts.priority = priority;
+        request
+    };
+    // The lists' own call.
+    let over_lists = |priority: i32| {
+        let mut request = of_band(priority);
+        lists.decide(engine, None, Instant::now(), &mut request, None)
+    };
+    let held_band = over_lists(-100);
+    assert!(held_band.pick().is_some(), "{held_band:?}");
+    assert_eq!(judged(engine), (1, 0), "a band the admission holds");
+    let unheld = over_lists(0);
+    assert!(unheld.pick().is_some(), "{unheld:?}");
+    assert_eq!(judged(engine), (2, 0), "a band the admission does not hold");
+
+    // The call that takes no lease, as a controller decides.
+    let unleased = |priority: i32| {
+        let asks = Asks {
+            members: WorkerLists::Pair(lists),
+            ..Asks::of(of_band(priority), None)
+        };
+        let decided = engine.decide_without_lease(&asks, Instant::now());
+        decided.expect("an answer").0
+    };
+    let held_band = unleased(-100);
+    assert!(held_band.pick().is_some(), "{held_band:?}");
+    assert_eq!(judged(engine), (3, 0), "charged by that call as well");
+
+    // The budget of three is spent: each call sheds the next pair.
+    let refused = over_lists(-100);
+    assert!(shed_over_a_budget(&refused), "{refused:?}");
+    let refused = unleased(0);
+    assert!(shed_over_a_budget(&refused), "{refused:?}");
+    assert_eq!(judged(engine), (3, 2));
+    assert_eq!(counted(engine, AdmissionResult::Held), 0, "no hold ran");
+}
+
+/// A ticket's turn is not judged again: its request was judged and charged
+/// when it took the ticket, and it passes at the turn though the budget is
+/// spent. A request that hands back a ticket whose turn has not come, or a
+/// number the engine never issued, is the new arrival the hold takes it
+/// for: it is judged, and refused over the budget.
+#[tokio::test]
+async fn a_tickets_turn_is_not_judged_again_and_any_other_ticket_is_a_new_arrival() {
+    // Two workers of one send each: the line's limit is two. The budget is
+    // three requests a minute.
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let engine = hosted(&enforcing(stock("round_robin"), lines, 4, 3));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |ticket: Option<Ticket>| {
+        let request = request(-100, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    let fitted: Vec<_> = (0..2).map(|_| place(None).expect("room")).collect();
+    let waits = place(None).map(|_| ());
+    let Err(Unplaced::Held(ticket)) = waits else {
+        panic!("the line is full: {waits:?}");
+    };
+    assert_eq!(judged(engine), (3, 0), "charged where it took its ticket");
+
+    // The budget is spent. Ahead of its turn the ticket is no turn.
+    let early = place(Some(ticket)).map(|_| ());
+    assert!(over_a_budget(&early), "{early:?}");
+    let forged = Ticket {
+        id: ticket.id + 1,
+        ..ticket
+    };
+    let unknown = place(Some(forged)).map(|_| ());
+    assert!(over_a_budget(&unknown), "{unknown:?}");
+    assert_eq!(judged(engine), (3, 2));
+    assert_eq!(
+        counted(engine, AdmissionResult::Held),
+        1,
+        "one ticket in all"
+    );
+
+    drop(fitted);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let placed = place(Some(ticket)).expect("its turn came");
+    assert_eq!(judged(engine), (3, 2), "its turn is not judged again");
+    drop(placed);
+}
+
+/// A ticket's turn is its request's own behind an apply that names the
+/// admission otherwise: the file passes the request on its model and its
+/// pools, and the limits' step reads the turn by that test. The request
+/// was charged when it took the ticket, so the renamed admission's limit
+/// charges it nothing, and a spent budget does not refuse it at its turn.
+#[tokio::test]
+async fn a_turn_behind_an_apply_that_renames_the_admission_is_charged_once() {
+    // Two workers of one send each: the line's limit is two. The budget is
+    // three requests a minute.
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let engine = hosted(&enforcing(stock("round_robin"), lines.clone(), 4, 3));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        let request = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    let fitted: Vec<_> = (0..2).map(|_| place(-100, None).expect("room")).collect();
+    let waits = place(-100, None).map(|_| ());
+    let Err(Unplaced::Held(ticket)) = waits else {
+        panic!("the line is full: {waits:?}");
+    };
+    assert_eq!(judged(engine), (3, 0), "charged where it took its ticket");
+    drop(fitted);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+
+    // The later spec names the admission otherwise, with a budget of one
+    // request a minute, which a request of a band it does not hold spends.
+    let mut next = enforcing(stock("round_robin"), lines, 4, 1);
+    next.generation = 2;
+    let admission = next.admissions.remove("batch").expect("the admission");
+    next.admissions.insert("bulk".to_owned(), admission);
+    next.bindings[0].admission = Some(BindingAdmission::Named("bulk".to_owned()));
+    engine
+        .apply(validated(&next))
+        .expect("a number above the standing");
+    let unheld = place(0, None).expect("a band the admission does not hold");
+    assert_eq!(
+        judged(engine),
+        (1, 0),
+        "the renamed admission's budget is spent"
+    );
+
+    let placed = place(-100, Some(ticket)).expect("its turn came, and no limit refuses it");
+    assert_eq!(judged(engine), (1, 0), "its turn is charged nowhere again");
+    drop((unheld, placed));
+}
+
+/// A pair that a controller asks for and a limit in `enforce` refuses
+/// takes no ticket. The entry that takes no lease judges the pair ahead
+/// of the step that the controller's word of the ask opens. It answers
+/// the limits' shed in the place of that step, where the hold would have
+/// held the pair: the refused pair charges no limit, and the hold counts
+/// no second request.
+#[test]
+fn a_pair_a_controller_asks_for_over_a_budget_takes_no_ticket() {
+    // Two prefills of one send each: the prefills' line holds two pairs.
+    let lines = json!([
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 1 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+    ]);
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let engine = hosted(&enforcing(presets, lines, 4, 3));
+    let sides = Sides::two();
+    let fitted: Vec<_> = (0..2)
+        .map(|_| engine.place(&sides.request(false)))
+        .collect();
+    assert!(fitted.iter().all(Result::is_ok), "room on both pools");
+    let waits = asked_by_a_controller(engine, &sides, 1);
+    assert!(matches!(waits, Decision::Queue(_)), "a ticket: {waits:?}");
+    assert_eq!(judged(engine), (3, 0), "the budget of three is spent");
+
+    let refused = asked_by_a_controller(engine, &sides, 2);
+    assert!(shed_over_a_budget(&refused), "{refused:?}");
+    assert_eq!(judged(engine), (3, 1), "refused, and charged nothing");
+    let held = counted(engine, AdmissionResult::Held);
+    assert_eq!(held, 1, "the hold was asked of no second pair");
+    drop(fitted);
+}

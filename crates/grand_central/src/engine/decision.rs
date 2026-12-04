@@ -240,6 +240,30 @@ impl Targets {
         self.placing
     }
 
+    /// Says that the request's part stands booked on its admission's
+    /// pressure lines: the lines end the booking by the words of the
+    /// pick's lease. The word is on no lease, so the pick alone carries
+    /// it, in the byte of its placing, beside the word of who placed it.
+    /// A pick kept from the profile takes no such word, since no count of
+    /// sends hears its dispatch: the answer is whether the word was
+    /// written.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn book(&mut self) -> bool {
+        let booked = match self.placing {
+            Placing::Stages => Placing::StagesBooked,
+            Placing::Rule => Placing::RuleBooked,
+            Placing::RuleUntold | Placing::StagesBooked | Placing::RuleBooked => return false,
+        };
+        self.placing = booked;
+        true
+    }
+
+    /// Whether the request's part stands booked ([`Self::book`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) const fn booked(&self) -> bool {
+        matches!(self.placing, Placing::StagesBooked | Placing::RuleBooked)
+    }
+
     /// Takes the word of `held`, a pair's list, for the prefill side: a
     /// decode asked again decides no prefill, and its pick keeps the word
     /// the pair's first decision stated of that side. The word is on no
@@ -307,6 +331,11 @@ impl Targets {
         placed: Placing,
         canary: bool,
     ) {
+        // A decode side's list comes fresh from its run, and a booking's
+        // word is written on a request's own pick behind its issue: none
+        // reaches a pair's byte.
+        #[cfg(feature = "in-process")]
+        debug_assert!(!self.booked(), "a booked list is paired");
         // Taken by the first pair: the pairs behind it read none.
         let mut verdict = DecodeVerdict::of(decode);
         let bit = if canary { DecodePlacing::CANARY } else { 0 };
@@ -379,7 +408,7 @@ impl Targets {
 pub enum ShedReason {
     /// Every candidate is over the overload thresholds and shedding is on.
     Saturated,
-    /// A queue at its limit.
+    /// A queue at its limit, or a rate limit's budget.
     FlowLimit,
     /// Nothing routable is left after the filters.
     NoEndpoints,
@@ -851,6 +880,17 @@ pub(crate) enum Placing {
     Stages,
     Rule,
     RuleUntold,
+    /// [`Self::Stages`] of a pick whose request's part stands booked on
+    /// its admission's pressure lines ([`Targets::book`]): the word reads
+    /// as the stages' to every reader but the lines. The engine over
+    /// worker lists alone books. The word is a list's own, written behind
+    /// its request's issue: it reaches no pair's byte
+    /// ([`Targets::pair_under`]).
+    #[cfg(feature = "in-process")]
+    StagesBooked,
+    /// [`Self::Rule`] of such a pick. It reaches no pair's byte either.
+    #[cfg(feature = "in-process")]
+    RuleBooked,
 }
 
 /// What a pair keeps of its decode side's placing, in the last byte the
@@ -879,8 +919,9 @@ impl DecodePlacing {
     /// The rule placed the side alone and keeps it from the profile
     /// ([`RulePlaced::Untold`]).
     pub const RULE_UNTOLD: Self = Self(Placing::RuleUntold as u8);
-    /// The bit of a pair the binding's canary decided, beside the word.
-    const CANARY: u8 = 4;
+    /// The bit of a pair the binding's canary decided, beside the word:
+    /// the byte's top one, which no word's number holds.
+    const CANARY: u8 = 0x80;
 
     /// Who placed the side ([`PlacedBy`]).
     #[must_use]
@@ -912,6 +953,20 @@ impl DecodePlacing {
     #[must_use]
     pub const fn under_canary(self) -> bool {
         self.0 & Self::CANARY != 0
+    }
+
+    /// The word with the canary's bit said where `canary` holds: what a
+    /// controller hands a decode decided again of the pair its file of
+    /// leases holds. The file keeps the bit of the pair's first decision
+    /// beside the side's word, and the call's held pair says both.
+    #[cfg(feature = "controller")]
+    #[must_use]
+    pub(crate) const fn decided_under(self, canary: bool) -> Self {
+        if canary {
+            Self(self.0 | Self::CANARY)
+        } else {
+            self
+        }
     }
 }
 
@@ -968,6 +1023,10 @@ impl Pick {
         match self.targets.placing {
             Placing::Stages => PlacedBy::Stages,
             Placing::Rule | Placing::RuleUntold => PlacedBy::Rule,
+            #[cfg(feature = "in-process")]
+            Placing::StagesBooked => PlacedBy::Stages,
+            #[cfg(feature = "in-process")]
+            Placing::RuleBooked => PlacedBy::Rule,
         }
     }
 
@@ -1012,6 +1071,10 @@ pub struct Shed {
     /// that holds no worker names `partnered`
     /// ([`Engine::decide_pair`](crate::engine::framework::Engine::decide_pair)).
     pub emptied_by: &'static str,
+    /// The seconds after which a retry may find room: the host's retry
+    /// hint, one at least. Under [`ADMISSION_LIMIT`] alone zero is said
+    /// too: no retry helps, because the request asks more than a whole
+    /// budget of a limit that refused it.
     pub retry_after_secs: u16,
     /// The binding's scale-from-zero budget lets the host hold the request.
     pub wait_allowed: bool,
@@ -1246,25 +1309,30 @@ pub const BINDING: &str = "binding";
 
 /// The name a request is shed under ([`ShedReason::FlowLimit`]) where the
 /// admission that would hold it holds its cap of tickets. A caller that
-/// reads the name answers that the hold is full, with the retry hint. No
-/// build sheds under it yet.
+/// reads the name answers that the hold is full, with the retry hint.
 pub const ADMISSION: &str = "admission";
 
 /// The name a request is declined under ([`ShedReason::PolicyDeclined`])
 /// where it would take a ticket behind the close of the step: its host is
-/// shutting down. No build declines under it yet.
+/// shutting down.
 pub const ADMISSION_CLOSED: &str = "admission-closed";
 
-/// The name kept for a request that a limit of its admission refuses: the
-/// list `limits` of an admission is reserved for a rate limit. No build
-/// sheds under it yet.
+/// The name a request is shed under ([`ShedReason::FlowLimit`]) where a
+/// limit of its admission refuses it: an admission states its limits in
+/// the list `limits`, and one in `enforce` refuses a request its budget
+/// has no room for. A caller that reads the name answers that the request
+/// is over a rate limit, with the retry hint. A hint of zero says that no
+/// retry helps ([`Shed::retry_after_secs`]). A request is judged at its
+/// first ask alone: an ask that states a later attempt passes unjudged.
 pub const ADMISSION_LIMIT: &str = "admission-limit";
 
 /// The name a request that names its profile is declined under
 /// ([`ShedReason::PolicyDeclined`]): its binding says `override: allowed`,
-/// and the name is of no profile that binding could name. The call that
-/// takes a name says it (`InProcess::place_overriding`). A caller that
-/// reads the name may answer that no retry changes it.
+/// and the name is of no profile that binding could name. Each call that
+/// takes a name says it (`InProcess::place_overriding`,
+/// `InProcess::place_asked_overriding`), and so does a controller of a
+/// frame that states one. A caller that reads the name may answer that no
+/// retry changes it.
 pub const PROFILE_OVERRIDE: &str = "profile-override";
 
 /// Whether `name` is one of the engine's own refusal words: a name the
@@ -1307,6 +1375,11 @@ pub(crate) const CONTEXT_WINDOW: &str = "context-window";
 /// ([`UnmetDemand::Decoding`](crate::engine::demands::UnmetDemand::Decoding)).
 pub(crate) const DECODING: &str = "decoding";
 
+/// The stage a pool is shed under when none of its rows takes a realtime
+/// session
+/// ([`UnmetDemand::Realtime`](crate::engine::demands::UnmetDemand::Realtime)).
+pub(crate) const REALTIME: &str = "realtime";
+
 impl crate::engine::UnmetDemand {
     /// The stage a pool this demand left nobody is shed under. A runtime is
     /// the rest of a request's wire, and is shed as its gateway's wires
@@ -1323,6 +1396,7 @@ impl crate::engine::UnmetDemand {
             Self::Pipeline => PIPELINE,
             Self::Window => CONTEXT_WINDOW,
             Self::Decoding => DECODING,
+            Self::Realtime => REALTIME,
         }
     }
 }
@@ -1440,7 +1514,7 @@ pub(crate) const CONTROLLER: &str = "controller";
 /// [`refuses_under`] of a name before it ships a stage. Under
 /// [`CONTROLLER`] the client's door also reads a stage of the
 /// controller's own document.
-pub(crate) const KEPT: [&str; 34] = [
+pub(crate) const KEPT: [&str; 35] = [
     WIRES,
     SUBSET_HINT,
     PLACES,
@@ -1455,6 +1529,7 @@ pub(crate) const KEPT: [&str; 34] = [
     PIPELINE,
     CONTEXT_WINDOW,
     DECODING,
+    REALTIME,
     AFFINITY_COLUMN,
     WRITTEN_ROWS,
     SHADOW_FRAMES,

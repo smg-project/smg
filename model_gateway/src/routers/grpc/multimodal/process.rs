@@ -20,6 +20,7 @@ use llm_multimodal::{
     VisionPreProcessor,
 };
 use llm_tokenizer::TokenizerTrait;
+use openai_protocol::worker::RuntimeType;
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use tracing::{debug, info, warn};
@@ -282,6 +283,7 @@ pub(crate) async fn process_multimodal_plan(
     image_wire_dtype: Option<EncoderDtype>,
     image_wire_cap: Option<usize>,
     transparency: TransparencyPolicy,
+    runtime: Option<RuntimeType>,
     encoder_budget: Option<usize>,
 ) -> Result<MultimodalOutput> {
     process_multimodal_plan_with_admission(
@@ -295,6 +297,7 @@ pub(crate) async fn process_multimodal_plan(
         image_wire_dtype,
         image_wire_cap,
         transparency,
+        runtime,
         encoder_budget,
         None,
     )
@@ -314,6 +317,7 @@ pub(super) async fn process_multimodal_plan_with_admission(
     image_wire_dtype: Option<EncoderDtype>,
     image_wire_cap: Option<usize>,
     transparency: TransparencyPolicy,
+    runtime: Option<RuntimeType>,
     encoder_budget: Option<usize>,
     admission: Option<&mut dyn PreprocessAdmission>,
 ) -> Result<MultimodalOutput> {
@@ -348,6 +352,11 @@ pub(super) async fn process_multimodal_plan_with_admission(
         .model_registry
         .lookup(&metadata)
         .ok_or_else(|| anyhow::anyhow!("Multimodal not supported for model: {model_id}"))?;
+    // A request whose workers all run one engine reads as that engine's
+    // processors read: the configs of its overlay, built once per loaded
+    // model and runtime; the configs as they stand otherwise.
+    let overlay = runtime.and_then(|runtime| model_config.for_runtime(spec, runtime));
+    let model_config = overlay.as_ref().unwrap_or(&model_config);
     let vision_processors = model_config.vision_processors(spec);
     // The frames decode under the destination engine's transparency policy,
     // unless the processor takes the image as decoded and handles alpha itself.
@@ -362,7 +371,7 @@ pub(super) async fn process_multimodal_plan_with_admission(
         model_type,
         spec,
         tokenizer_id,
-        model_config: &model_config,
+        model_config,
         vision_processors,
         image_wire_dtype,
         image_wire_cap,
@@ -1129,9 +1138,12 @@ fn preprocess_clip(
         match rgb_video.frame_refs() {
             Ok(frame_refs) => match processor.preprocess_video_rgb(&frame_refs, &clip) {
                 Ok(preprocessed) => return Ok(preprocessed),
-                // The frame path would ask for the same output again.
+                // The frame path reads the same sizes through the same plan:
+                // it would refuse the same shape or ask for the same output
+                // again.
                 Err(
-                    error @ (TransformError::ReserveRefused(_)
+                    error @ (TransformError::ShapeError(_)
+                    | TransformError::ReserveRefused(_)
                     | TransformError::CpuBudgetExhausted(_)),
                 ) => {
                     return Err(video_preprocessing_error(error));

@@ -290,6 +290,10 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     // Ornith-1.5-122B writes Qwen 3.5's tagged calls under ChatML with the thought opened in the
     // prompt (`<think>\n`) and closed there as an empty block when the request turns thinking off.
     ("ornith-1.5-122b", GenerationPrompt::OpensTheThought),
+    // ZAYA1 writes Qwen 3.5's tagged calls between call markers of its own under ChatML, with the
+    // thought opened in the prompt (`<think>\n`).
+    ("zaya1-74b-preview", GenerationPrompt::OpensTheThought),
+    ("zaya1-8b", GenerationPrompt::OpensTheThought),
     // MemT-1.0-Nano writes Qwen 3.5's tagged calls under ChatML with the thought opened in the
     // prompt (`<think>\n`) and closed there as an empty block when the request turns thinking off.
     ("memt-1.0-nano", GenerationPrompt::OpensTheThought),
@@ -589,6 +593,10 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     // either thinking setting (its render set), and the model writes `<think>` itself or not.
     ("olmo-3-7b-instruct", GenerationPrompt::Plain),
     ("lfm2.5-1.2b-instruct", GenerationPrompt::ModelDecides),
+    // LFM2.5-VL-450M's template writes no thought marker and a string argument between double
+    // quotes as it is, no escape: the `lfm2.5_quoted` table reads its calls.
+    ("lfm2.5-vl-450m", GenerationPrompt::Plain),
+    ("lfm2.5-vl-450m-extract", GenerationPrompt::Plain),
     // LFM2.5-24B-A2B's template opens the thought in the prompt whatever the request says (`<think>`
     // after the assistant header, no newline, in both thinking settings of its render set).
     ("lfm2.5-24b-a2b", GenerationPrompt::AlwaysOpensTheThought),
@@ -956,14 +964,14 @@ impl Recorded for Table {
         )
     }
 
-    /// Whether the table's template writes every value between double quotes without escaping
-    /// a quote inside it (Llama 4's `"%s"`): what the template wrote for a string argument that
-    /// holds a `"` does not say where the value ends, so the parser reads it back only when the
-    /// quotes inside pair up with nothing between a pair that would end or reopen the value, and
-    /// a case that differs and whose reference holds one is counted apart from the differences
-    /// (`docs/tables.md`).
+    /// Whether the table's template writes a string between double quotes without escaping a
+    /// quote inside it (Llama 4's `"%s"` of every value, LFM2.5-VL-450M's of a string): what the
+    /// template wrote for a string argument that holds a `"` does not say where the value ends,
+    /// so the parser reads it back only when the quotes inside pair up with nothing between a
+    /// pair that would end or reopen the value, and a case that differs and whose reference holds
+    /// one is counted apart from the differences (`docs/tables.md`).
     fn quotes_values(self) -> bool {
-        matches!(self, Self::Llama4)
+        matches!(self, Self::Llama4 | Self::Lfm2_5Quoted)
     }
 
     /// Whether the table's list of calls stands bare after the content, so that the table reads
@@ -1009,7 +1017,7 @@ impl Recorded for Table {
             // Ling and GLM read `<tool_call>` and `</think>`, so their two probes are the
             // tagged ones' (no call comes of the fence); IQuest, Hy V3 (whose `<tool_call>` opens a
             // call inside its block alone), the DSML tables, Kimi K2, LFM2.5,
-            // MiniMax M2, Step 3, MiniCPM5, dots3 and Llama Nemotron read `</think>` but not
+            // MiniMax M2, Step 3, MiniCPM5, dots3, Llama Nemotron and Zaya read `</think>` but not
             // `<tool_call>`.
             Self::Ling | Self::Glm | Self::Glm4 => KNOWN_TAGGED_DIFFERENCES,
             Self::IQuest
@@ -1022,11 +1030,13 @@ impl Recorded for Table {
             | Self::KimiK2
             | Self::Kimi
             | Self::Lfm2_5
+            | Self::Lfm2_5Quoted
             | Self::MinimaxM2
             | Self::Steptml
             | Self::MiniCpm5
             | Self::Dots3
-            | Self::LlamaNemotron => KNOWN_REASONING_PROBE,
+            | Self::LlamaNemotron
+            | Self::Zaya => KNOWN_REASONING_PROBE,
             Self::MinimaxM3 => KNOWN_M3_DIFFERENCES,
         };
         // A template that writes no thought for the probe's request leaves the reasoning out, so

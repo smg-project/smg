@@ -722,7 +722,8 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
     // The sum's words, each by its own call.
     let words = StageRegistry::builtin()
         .keying_by_binding()
-        .following_first_decisions();
+        .following_first_decisions()
+        .reading_holders_by_profile();
     // A catalog prints every word it holds, so a word that joins the sum
     // or leaves it shows here.
     assert_eq!(format!("{sum:?}"), format!("{words:?}"));
@@ -739,8 +740,9 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
         );
         serde_json::from_str(&text).expect("a well-formed document")
     };
-    // A sessions rule beside a match on a fact of the request: the sum's
-    // word opens it, and the stock table refuses it by the rule's path.
+    // A sessions rule beside a match on a fact of the request, where the
+    // model's other binding states none: the sum's word opens it, and the
+    // stock table refuses it by the rule's path.
     let ruled = document(concat!(
         r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"p","#,
         r#""sessions":{"sticky_header":"x-session-id"}},{"profile":"p"}"#
@@ -751,7 +753,7 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
         ruled.validate().err(),
         Some(SpecError::NotInBuild {
             path: "bindings[0].sessions".to_owned(),
-            what: "a sessions rule in a document that matches by a fact of the request",
+            what: "a sessions key chosen by a fact of the request",
         })
     );
     // A canary on a pair's binding: the sum's word opens it, and the stock
@@ -773,6 +775,33 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
             what: "a canary under the pd-pair plan",
         })
     );
+    // Two profiles that read who holds a prompt by rows of their own for
+    // one model's requests: the sum's word opens them. A catalog that says
+    // the sum's other words alone keeps the refusal of the later binding,
+    // as the stock table does, by the field that names its profile.
+    let aware = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    let aware = aware.profiles.into_values().next().expect("its profile");
+    let mut apart = aware.clone();
+    apart.filter.truncate(1);
+    let mut rows = document(concat!(
+        r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"held"},"#,
+        r#"{"profile":"apart"}"#
+    ));
+    rows.profiles
+        .extend([("held".to_owned(), aware), ("apart".to_owned(), apart)]);
+    let others = StageRegistry::builtin()
+        .keying_by_binding()
+        .following_first_decisions();
+    let second = || {
+        SpecError::NotInBuild {
+        path: "bindings[1].profile".to_owned(),
+        what: "a second profile that reads who holds a prompt by rows of its own for one model's requests in a document that matches by a fact of the request",
+    }
+    };
+    assert!(rows.validate_in(&sum, &[]).is_ok());
+    assert!(rows.validate_in(&words, &[]).is_ok());
+    assert_eq!(rows.validate_in(&others, &[]).err(), Some(second()));
+    assert_eq!(rows.validate().err(), Some(second()));
     // A match by a tenant asks a word of what a host states. The sum does
     // not say it, and refuses the field as the stock table does.
     let tenant = document(r#"{"match":{"tenant":"acme"},"profile":"p"},{"profile":"p"}"#);

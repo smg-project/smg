@@ -30,9 +30,10 @@ use crate::{
 const MODEL: &str = "test-model";
 
 /// A scorer that ranks every worker alike and says its profile's name for
-/// each request it is shown.
+/// each request it is shown. The encode mode's cases of a caller take it
+/// too.
 #[derive(Debug)]
-struct SaysProfile(Said, &'static str);
+pub(super) struct SaysProfile(pub(super) Said, pub(super) &'static str);
 
 impl Lifecycle for SaysProfile {}
 
@@ -131,7 +132,7 @@ fn pair_ctx(
 /// What the profiles said since the last read, a name once where it was
 /// said in a row: how often one decision asks its scorer is the engine's
 /// own.
-fn said_since(said: &Said) -> Vec<&'static str> {
+pub(super) fn said_since(said: &Said) -> Vec<&'static str> {
     let mut words = std::mem::take(&mut *said.lock().expect("the profiles said"));
     words.dedup();
     words

@@ -229,6 +229,7 @@ fn a_block_of_demand_facts_is_the_rows_whole_and_one_left_out_keeps_the_rows() {
         host_pipeline: true,
         window: 32_768,
         decoding: 255,
+        realtime: false,
     };
     assert_eq!(stated(&spec(), None), Ok(DemandFacts::default()));
     assert_eq!(stated(&with(every), None), Ok(held));

@@ -1200,8 +1200,13 @@ pub struct SessionsSpec {
     #[serde(default = "default_inflight_cap")]
     #[schemars(range(min = 1))]
     pub inflight_cap: u16,
-    /// Issue a session id to a request that carries none (default false;
-    /// not in this build: set, it is refused by name).
+    /// Whether a request that brings no key is issued a session id
+    /// (default false). The id is the request's key. The request that
+    /// brings it back, in a header the binding reads its key from, follows
+    /// the pin. The word runs in a host that issues ids, and any other
+    /// refuses it. It is refused too where no header of the key takes an
+    /// id's 32 bytes, and beside a `ttl_s` of `4294967295`: the pin of an
+    /// id that never comes back would never leave.
     #[serde(default)]
     pub issue_session_id: bool,
     /// Which pin leads once both of a key's pins are routable (default
@@ -1473,15 +1478,20 @@ const MAX_ADMISSION_LINES: usize = 4;
 /// under one hour.
 const MAX_ADMISSION_WAIT_MS: u32 = 3_599_999;
 
-/// How an admission treats a request of a band it may hold.
+/// The most limits an admission lists.
+const MAX_ADMISSION_LIMITS: usize = 4;
+
+/// How an admission treats a request of a band it may hold, and how one of
+/// its limits treats a request over its budget.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
 pub enum AdmissionMode {
-    /// The admission judges each request and counts what it would hold.
+    /// The admission judges each request and counts what it would hold. A
+    /// limit judges each request and counts what it would refuse.
     #[default]
     LogOnly,
-    /// The admission also holds.
+    /// The admission also holds. A limit also refuses.
     Enforce,
 }
 
@@ -1548,10 +1558,51 @@ impl AdmissionLine {
     }
 }
 
-/// An admission of a document's `admissions`: one hold, which its
-/// bindings name. It keeps one cap in a host, and one order and its lines'
-/// sums for each model. An admission that is off, and one that no binding
-/// names, is checked for its shape and does nothing.
+/// Whose budget a limit of an admission is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum LimitBy {
+    /// Each tenant's own: one budget for each tenant a request states.
+    #[default]
+    Tenant,
+    /// The admission's: one budget for every request of the bindings that
+    /// name the admission.
+    Admission,
+}
+
+/// One limit of an admission's `limits`: a budget for a minute, in
+/// requests, in tokens or in both. The validator holds its shape. The
+/// engine over worker lists runs a limit of an admission that is on: it
+/// counts each request, and refuses one over a budget in `enforce`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct AdmissionLimit {
+    /// Whose budget the limit is (default `tenant`).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub by: LimitBy,
+    /// The budget in requests a minute: from 1 to 4294967295. Left out,
+    /// requests have no budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("minimum" = 1))]
+    pub requests_per_minute: Option<u32>,
+    /// The budget in tokens a minute: from 1 to 4294967295. Left out,
+    /// tokens have no budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("minimum" = 1))]
+    pub tokens_per_minute: Option<u32>,
+    /// Whether the limit refuses a request over its budget, or judges and
+    /// counts alone (default `log-only`).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub mode: AdmissionMode,
+}
+
+/// An admission of a document's `admissions`, which its bindings name: a
+/// hold, a list of limits, or both. With a line it is a hold: it keeps one
+/// cap in a host, and one order and its lines' sums for each model. An
+/// admission that is off, and one that no binding names, is checked for
+/// its shape and does nothing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -1560,51 +1611,72 @@ pub struct Admission {
     #[serde(default, skip_serializing_if = "is_default")]
     pub enabled: bool,
     /// Whether the admission holds, or judges and counts alone (default
-    /// `log-only`).
+    /// `log-only`). A word of the hold: an admission with no line leaves
+    /// it at its default.
     #[serde(default, skip_serializing_if = "is_default")]
     pub mode: AdmissionMode,
     /// The bands the admission may hold: `min` and `max`, both inclusive
-    /// (default `{ max: -1 }`, every band under 0).
+    /// (default `{ max: -1 }`, every band under 0). A word of the hold: an
+    /// admission with no line leaves it at its default.
     #[serde(
         default = "Admission::default_bands",
         skip_serializing_if = "Admission::holds_default_bands"
     )]
     pub priority: Bounds<i32>,
-    /// The pressure lines: at most 4. An admission with no line is
-    /// refused.
+    /// The pressure lines of the hold: at most 4. An admission with no
+    /// line holds no request, and one that is on then states a limit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("maxItems" = MAX_ADMISSION_LINES))]
     pub lines: Vec<AdmissionLine>,
-    /// The longest a ticket waits, from its request's first decision, in
-    /// milliseconds: from 1 to 3599999. An admission that leaves it out is
-    /// refused.
+    /// The longest a ticket waits, from its issue, in milliseconds: from 1
+    /// to 3599999. An admission with a line that leaves it out is refused,
+    /// and so is one with no line that writes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS))]
-    pub max_wait_ms: Option<u32>,
+    pub queue_timeout_ms: Option<u32>,
     /// The most tickets the admission holds in one host: from 1 to 65535.
-    /// An admission that leaves it out is refused.
+    /// An admission with a line that leaves it out is refused, and so is
+    /// one with no line that writes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1))]
-    pub max_held: Option<u16>,
+    pub queue_size: Option<u16>,
     /// The range a refusal's retry hint is drawn from, in seconds: `min`
     /// and `max`, each from 1 to 65535, `min` at or under `max`. An
-    /// admission that leaves it out is refused.
+    /// admission with a line that leaves it out is refused, and so is one
+    /// with no line that writes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_s: Option<Bounds<u16>>,
-    /// The part of a line's room one host may use, where several hosts
-    /// decide alone: above 0, at most 1 (default 1).
+    /// The part of a line's room and of a limit's budget one host may
+    /// use, where several hosts decide alone: above 0, at most 1 (default
+    /// 1).
     #[serde(
         default = "Admission::whole_share",
         skip_serializing_if = "Admission::is_whole_share"
     )]
     #[schemars(extend("exclusiveMinimum" = 0, "maximum" = 1))]
     pub share: f64,
-    // The key is read, and the field stays the crate's own until a limit
-    // has a type of its own.
-    /// Reserved for a rate limit: a list that holds a rule is refused. An
-    /// empty list reads as the key left out.
-    #[serde(default, skip_serializing_if = "Admission::writes_no_rule")]
-    pub(crate) limits: Option<Vec<serde_json::Value>>,
+    /// The limits: at most 4, each a budget for a minute. A key with
+    /// nothing under it, and an empty list, read as the key left out.
+    #[serde(
+        default,
+        deserialize_with = "listed_or_nothing",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    #[schemars(
+        with = "Option<Vec<AdmissionLimit>>",
+        extend("maxItems" = MAX_ADMISSION_LIMITS)
+    )]
+    pub limits: Vec<AdmissionLimit>,
+}
+
+/// A list a document may write with nothing under its key: the key then
+/// reads as left out.
+fn listed_or_nothing<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 impl Admission {
@@ -1630,17 +1702,6 @@ impl Admission {
 
     const fn whole_share() -> f64 {
         1.0
-    }
-
-    /// Whether `limits` holds no rule: the key left out, the key with
-    /// nothing under it, or an empty list. The three read alike, so the
-    /// document writes none of them.
-    #[expect(
-        clippy::ref_option,
-        reason = "the signature serde's `skip_serializing_if` calls"
-    )]
-    fn writes_no_rule(limits: &Option<Vec<serde_json::Value>>) -> bool {
-        limits.as_ref().is_none_or(Vec::is_empty)
     }
 
     // serde hands the field by reference.
@@ -1810,10 +1871,11 @@ pub struct BindingSpec {
     /// `locked`). One name speaks for both sides of a pair.
     #[serde(rename = "override", skip_serializing_if = "is_default")]
     pub profile_override: Override,
-    /// The admission that may hold the binding's requests: the name of an
-    /// admission the document lists under `admissions`. The block v1
-    /// reserved is still read: `{ enabled: false }` names no admission,
-    /// and `{ enabled: true }` is refused.
+    /// The admission the binding's requests are under, a hold, a list of
+    /// limits or both: the name of an admission the document lists under
+    /// `admissions`. The block v1 reserved is still read:
+    /// `{ enabled: false }` names no admission, and `{ enabled: true }` is
+    /// refused.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admission: Option<BindingAdmission>,
 }
@@ -2001,7 +2063,8 @@ pub struct PolicySpec {
     ))]
     pub profiles: BTreeMap<String, ProfileSpec>,
     /// The admissions the document's bindings name, by name: a name is
-    /// written as a signal's. At most 16. One name is one hold.
+    /// written as a signal's. At most 16. One name with a line is one
+    /// hold.
     #[serde(
         default,
         deserialize_with = "keyed_once",
@@ -2455,9 +2518,10 @@ impl PolicySpec {
     /// empty and leaves out `single`, would load and never run.
     ///
     /// The engine itself asks such a shadow at whichever phase a lone
-    /// request is asked in. So this crate's validator takes the document,
-    /// and no check of the crate calls this: a document another host takes
-    /// stands as it stood.
+    /// request is asked in. So the validator takes the document over a
+    /// catalog that says nothing of it, and a document another host takes
+    /// stands as it stood. It calls this over a catalog whose host says
+    /// the word ([`StageRegistry::asking_singles_at_the_single_phase`]).
     ///
     /// # Errors
     ///

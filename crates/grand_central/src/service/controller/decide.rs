@@ -105,7 +105,10 @@ use super::{
     wire::{self, Checked, Refusal},
 };
 use crate::{
-    service::proto::{self, busy::Reason},
+    service::{
+        proto::{self, busy::Reason},
+        protocol::TAKES_TICKETS,
+    },
     store::GatewayId,
     tracking::lease::ReleaseReason,
 };
@@ -285,7 +288,9 @@ pub(crate) struct Answers<S = Streaming<proto::DecideRequest>> {
     /// lead.
     placed: Option<u64>,
     /// The presence the stream holds, `None` while it holds none: its end
-    /// is the stream's.
+    /// is the stream's. It bears the row's word of the protocol version
+    /// the gateway's standing session speaks, which says whether the
+    /// gateway takes tickets ([`TAKES_TICKETS`]).
     presence: Option<Presence>,
     /// The listeners' close ([`Shared::stop`]): the run loop says the word
     /// once, so a change of it is the stream's end.
@@ -412,14 +417,15 @@ impl<S> Answers<S> {
     /// each under the reasons a decider gives where its own last read
     /// finds the same.
     fn fenced(&self, decided: wire::Decided) -> proto::DecideAnswer {
-        let (id, term, decision, lease, encode) = match decided {
+        let (id, term, decision, lease, encode, minted) = match decided {
             wire::Decided::Decision {
                 id,
                 term,
                 decision,
                 lease,
                 encode,
-            } => (id, term, decision, lease, encode),
+                minted,
+            } => (id, term, decision, lease, encode, minted),
             wire::Decided::Frame(frame) => return frame,
         };
         let deciders = &self.shared.deciders;
@@ -438,6 +444,10 @@ impl<S> Answers<S> {
         if let Some(leased) = lease {
             self.hand.given_up(&leased, release);
         }
+        // A ticket the answer minted goes with it: `Busy` names no number.
+        if let Some(ticket) = minted {
+            self.hand.unheard(ticket);
+        }
         deciders.busy(id, reason)
     }
 
@@ -448,7 +458,7 @@ impl<S> Answers<S> {
         let received = deciders.now();
         // A frame is checked before anything is said of it: an answer
         // carries its request's id back, and the check bounds the id.
-        let request = Checked::new(frame).map_err(refused)?;
+        let mut request = Checked::new(frame).map_err(refused)?;
         if self.credit == 0 {
             let busy = deciders.busy(request.into_id(), Reason::NoCredit);
             self.own = Some((busy, false));
@@ -472,6 +482,15 @@ impl<S> Answers<S> {
             self.presence = Some(presence);
             self.armed = None;
             self.placed = Some(term);
+        }
+        // The frame is judged by the version its gateway's standing
+        // session said by this receipt: the row's word, which the
+        // stream's place shares, by one load under no lock. A session
+        // that replaced another speaks no version until its `Hello` says
+        // one. Over a session that takes no ticket none is issued.
+        let speaks = self.presence.as_ref().map_or(0, Presence::speaks);
+        if speaks < TAKES_TICKETS {
+            request.say_no_ticket();
         }
         // A budget of 0 is gone at its receipt, and so is the one a frame
         // that states none carries: told here, it takes no place of its
@@ -526,12 +545,13 @@ impl<S> Drop for Answers<S> {
         let mut dropped = 0;
         while let Ok(decided) = self.decided.try_recv() {
             dropped += 1;
-            if let wire::Decided::Decision {
-                lease: Some(leased),
-                ..
-            } = decided
-            {
-                self.hand.given_up(&leased, abandoned);
+            if let wire::Decided::Decision { lease, minted, .. } = decided {
+                if let Some(leased) = lease {
+                    self.hand.given_up(&leased, abandoned);
+                }
+                if let Some(ticket) = minted {
+                    self.hand.unheard(ticket);
+                }
             }
         }
         if dropped != 0 {

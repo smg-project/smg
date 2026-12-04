@@ -8,6 +8,7 @@ use super::*;
 mod asked_again;
 mod give_up;
 mod marks;
+mod unheard;
 
 /// A decision waits in its stream's queue as it was made, with the
 /// lease issued for its pick and what is left of that lease's span: its
@@ -25,6 +26,7 @@ async fn a_decision_is_handed_to_its_stream_as_it_was_made_and_a_busy_as_its_fra
         decision,
         lease: Some(leased),
         encode: None,
+        minted: None,
     })) = handed
     else {
         panic!("a decision as it was made, with its lease: {handed:?}");

@@ -504,6 +504,11 @@ impl QwenVLProcessorBase {
         self
     }
 
+    /// Return the explicit `(height, width)` video frame target set for one clip, if any.
+    pub(super) fn video_frame_target(&self) -> Option<(usize, usize)> {
+        self.video_frame_target
+    }
+
     /// Whether frames are resized to the planned grid (`do_resize`).
     pub(super) fn resizes(&self) -> bool {
         self.transforms.do_resize

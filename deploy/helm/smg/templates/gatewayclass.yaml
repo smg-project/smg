@@ -1,0 +1,13 @@
+{{- if (.Values.router.gatewayApi).enabled }}
+{{- $gw := .Values.router.gatewayApi }}
+{{- if or (not (hasKey $gw "createGatewayClass")) (kindIs "invalid" $gw.createGatewayClass) $gw.createGatewayClass }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: {{ $gw.gatewayClassName | default "smg" | quote }}
+  labels:
+    {{- include "smg.labels" . | nindent 4 }}
+spec:
+  controllerName: smg.ai/gateway-controller
+{{- end }}
+{{- end }}

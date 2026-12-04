@@ -433,10 +433,42 @@ fn a_standing_object_finds_its_row_by_itself() {
     assert_eq!(found(&replica), 2, "a row's end");
 }
 
+/// The holder reads a standing row's reach two ways: by the row's record,
+/// and by the row's object itself, which answers its record with it. Each
+/// states the wires and the dialing gateway that the row's registration
+/// stated. A worker that states no gateway is dialed by any. A row that
+/// left answers neither way.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_holder_reads_a_rows_reach_by_its_record_and_by_its_object() {
+    let replica = Replica::new();
+    let theirs = Reachability::Gateway(GatewayId(7));
+    let stated = WorkerFacts {
+        reachable_from: theirs,
+        ..facts(A, 1)
+    };
+    let wires = stated.wire_modes;
+    let row = replica.write(stated);
+    replica.write(facts(B, 1));
+    let reach = replica.objects.reach_of(row).expect("A's row stands");
+    assert_eq!((reach.wires, reach.from), (wires, theirs));
+    let object = replica.at(A);
+    let standing = replica.objects.reach_standing(&object);
+    assert_eq!(standing, Some((row, reach)), "by the object itself");
+    let other = replica.objects.reach_standing(&replica.at(B));
+    let (_, other) = other.expect("B's row stands");
+    assert_eq!(other.from, Reachability::Any, "a worker that states none");
+    replica.remove(A);
+    assert_eq!(replica.objects.reach_of(row), None);
+    assert_eq!(replica.objects.reach_standing(&object), None);
+}
+
 /// A cut laid whole reads every row once: one write of each kind went
-/// around the holder ahead of it. The objects of
-/// the rows that went leave first, then each row that does not stand as
-/// its object was built is laid again.
+/// around the holder ahead of it. The object of a row that went and left
+/// its address to no row leaves first, then each row that does not stand
+/// as its object was built is laid again. A row that went whose address
+/// a row of the cut takes leaves at that row's lay: its removal is told
+/// right ahead of that row's registration.
 /// A row only a status write touched keeps the very object, and takes
 /// the cut's status. A
 /// registration refreshed with equal facts moved its revision and is
@@ -505,10 +537,15 @@ fn a_cut_laid_whole_drops_the_rows_that_went_and_lays_the_moved_rows_again() {
     // The cut's one status that moved, E's, is told behind the lays.
     let mut told = replica.told();
     assert_eq!(told.pop(), Some(("status", e)));
-    let left: HashSet<_> = told.iter().take(2).cloned().collect();
-    assert_eq!(left, HashSet::from([("removed", a), ("removed", c)]));
-    let laid: HashSet<_> = told.iter().skip(2).cloned().collect();
+    // A left its address to no row: its object leaves first. C's old life
+    // leaves at its next life's put, right ahead of that registration.
+    assert_eq!(told.first(), Some(&("removed", a)));
+    let handed = told.iter().position(|word| *word == ("removed", c.clone()));
+    let handed = handed.expect("C's old life leaves");
+    assert_eq!(told.get(handed + 1), Some(&("registered", c_next.clone())));
+    let laid: HashSet<_> = told.iter().skip(1).cloned().collect();
     let each = [
+        ("removed", c),
         ("replaced", b),
         ("registered", c_next),
         ("registered", d),

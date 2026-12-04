@@ -16,6 +16,11 @@ use super::{
     target::{MISSED, TARGET},
     *,
 };
+use crate::engine::{
+    framework::{DecisionScope, Engine, Scratch},
+    in_process::binding_labels as labels_road,
+    view::{Constraints, PoolFacts},
+};
 
 /// A model of the binding held to `tier=gold`.
 const GOLD: &str = "gold-1";
@@ -261,6 +266,204 @@ fn a_labelled_binding_takes_the_requests_its_other_fields_take() {
     assert_eq!(taken(&[7; 7]), ([2; 6], vec!["short"]));
 }
 
+/// A request beside a request field is decided by the binding its facts
+/// choose, found once and lent to its decision, over a list under the
+/// draw's floor and over one above it: 8 workers and 64. The first binding
+/// asks a prompt of eight tokens or more and holds its workers to
+/// `tier=gold`. Every worker carries the label, so the cut is the list, or
+/// every third does, so it is not. A long prompt's requests go round the
+/// workers that carry the label and reach each of them, under `long`. A
+/// short prompt's go round the whole list under `short`: the next
+/// binding's, which lists none. A retry of each lands on the same workers
+/// less the one it names tried. Every decision takes its binding by the
+/// word the road lent, and none runs the table's lookup again. A debug
+/// build holds the binding a decision is lent to the one its own lookup
+/// finds, at each read.
+#[test]
+fn a_request_beside_a_request_field_is_decided_by_the_binding_found_once() {
+    let engine = long_held();
+    for (size, every) in [(8, 1), (8, 3), (64, 1), (64, 3)] {
+        let carries = |place: usize| place.is_multiple_of(every);
+        let list: Arc<[Arc<dyn Worker>]> = (0..size)
+            .map(|place| {
+                let labels: &[(&str, &str)] = if carries(place) {
+                    &[("tier", "gold")]
+                } else {
+                    &[]
+                };
+                carrying(place, labels)
+            })
+            .collect();
+        let members = PublishedList::new(Arc::clone(&list));
+        let tried = [worker_id(list[0].as_ref())];
+        let taken = |tokens: &[u32], retried: bool| {
+            let prompt = Prompt {
+                tokens: Some(tokens),
+                ..Prompt::NONE
+            };
+            let request = PlaceRequest {
+                prompt,
+                attempt: u8::from(retried),
+                tried: if retried { &tried[..] } else { &[] },
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            };
+            let (mut reached, mut profiles) = (BTreeSet::new(), BTreeSet::new());
+            Engine::resolved_how();
+            for _ in 0..2 * size {
+                let (at, profile) = went(&list, engine.place(&request));
+                reached.insert(at);
+                profiles.insert(profile);
+            }
+            // Each decision takes its binding by the word the road lent,
+            // and none runs the table's lookup again.
+            let (lent, found) = Engine::resolved_how();
+            assert!(
+                usize::try_from(lent).is_ok_and(|lent| lent >= 2 * size) && found == 0,
+                "{size} workers, the label on every {every}: {lent} by the word, {found} by the table"
+            );
+            (reached, Vec::from_iter(profiles))
+        };
+        let said = format!("{size} workers, the label on every {every}");
+        let gold = BTreeSet::from_iter((0..size).filter(|&place| carries(place)));
+        let all = BTreeSet::from_iter(0..size);
+        let less_first = |places: &BTreeSet<usize>| {
+            let mut places = places.clone();
+            places.remove(&0);
+            places
+        };
+        assert_eq!(
+            taken(&[7; 8], false),
+            (gold.clone(), vec!["long"]),
+            "{said}"
+        );
+        assert_eq!(
+            taken(&[7; 7], false),
+            (all.clone(), vec!["short"]),
+            "{said}"
+        );
+        assert_eq!(
+            taken(&[7; 8], true),
+            (less_first(&gold), vec!["long"]),
+            "{said}, a retry"
+        );
+        assert_eq!(
+            taken(&[7; 7], true),
+            (less_first(&all), vec!["short"]),
+            "{said}, a retry"
+        );
+    }
+}
+
+/// A host's filter that asks the engine again from inside a decision. It
+/// copies the facts it is shown, states a prompt of one token in its copy,
+/// and has the engine decide the copy over the rows it was shown. It notes
+/// the profile that decision ran under. A decision asked from inside its
+/// own asks no third.
+#[derive(Debug)]
+struct AsksAgain {
+    host: Arc<OnceLock<&'static InProcess>>,
+    said: Arc<Mutex<Vec<String>>>,
+    inside: Mutex<bool>,
+}
+
+impl DecisionScope for AsksAgain {
+    fn open(&self, facts: &RequestFacts<'_>, rows: &[Candidate], pool: &PoolFacts<'_>) {
+        let Some(host) = self.host.get() else {
+            return;
+        };
+        if std::mem::replace(&mut *self.inside.lock(), true) {
+            self.said.lock().push("inside".to_owned());
+            return;
+        }
+        let spec = host.spec();
+        let engine = spec.engine();
+        let mut copy = *facts;
+        copy.prompt_tokens = 1;
+        let (cx, mut scratch) = (Constraints::default(), Scratch::default());
+        let decided = engine.decide(&copy, pool, rows, &cx, &mut scratch);
+        let profile = decided.pick().map(|pick| usize::from(pick.trace.profile));
+        let name = profile.and_then(|index| engine.profile_names().nth(index));
+        self.said.lock().push(name.unwrap_or("none").to_owned());
+        *self.inside.lock() = false;
+    }
+
+    fn close(&self) {}
+}
+
+impl Filter for AsksAgain {
+    fn name(&self) -> &'static str {
+        "asks-again"
+    }
+
+    fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+        true
+    }
+
+    fn needs(&self) -> Needs {
+        Needs::default()
+    }
+
+    fn scope(&self) -> Option<&dyn DecisionScope> {
+        Some(self)
+    }
+}
+
+/// A stage of a host may ask the engine again from inside a decision, over
+/// a copy of the facts it is shown. The copy is decided by its own
+/// binding. Here the first binding asks a prompt of eight tokens or more
+/// and holds its workers to `tier=gold`, and its profile `long` holds the
+/// filter that asks again. The filter's copy states a prompt of one token,
+/// so it is the next binding's, under `short`. The binding the labels'
+/// road found for the first request is no word of the copy: the request
+/// goes under `long` and the copy under `short`, over a list under the
+/// draw's floor and over one above it.
+#[test]
+fn a_copy_of_the_facts_a_stage_is_shown_is_decided_by_its_own_binding() {
+    let host = Arc::new(OnceLock::new());
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let mut catalog = StageRegistry::builtin().holding_labels().naming_profiles();
+    let (its_host, its_said) = (Arc::clone(&host), Arc::clone(&said));
+    let added = catalog.filter("asks-again", move || {
+        Box::new(AsksAgain {
+            host: Arc::clone(&its_host),
+            said: Arc::clone(&its_said),
+            inside: Mutex::new(false),
+        })
+    });
+    added.expect("a free name");
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"labels":["tier=gold"]},
+        "profiles":{
+          "long":{"filter":["healthy","not-tried","asks-again"],"pick":"round-robin"},
+          "short":{"filter":["healthy","not-tried"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"model":"*","prompt_tokens":{"min":8},"labels":["tier=gold"]},
+           "profile":"long"},
+          {"match":{"model":"*"},"profile":"short"}]}"#;
+    let document = serde_json::from_str(text).expect("a well-formed document");
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let engine = hosted(InProcess::new(applied.expect("the document validates")));
+    assert!(host.set(engine).is_ok(), "the host is stated once");
+    for size in [8, 64] {
+        let list: Arc<[Arc<dyn Worker>]> = (0..size)
+            .map(|place| carrying(place, &[("tier", "gold")]))
+            .collect();
+        let members = PublishedList::new(Arc::clone(&list));
+        let prompt = Prompt {
+            tokens: Some(&[7; 8]),
+            ..Prompt::NONE
+        };
+        let request = PlaceRequest {
+            prompt,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        said.lock().clear();
+        let (_, profile) = went(&list, engine.place(&request));
+        assert_eq!(profile, "long", "{size} workers");
+        assert_eq!(*said.lock(), ["short"], "{size} workers: the copy");
+    }
+}
+
 /// A request that states its route's rule is held to the workers that
 /// carry its binding's labels and that the rule takes. Under a picker that
 /// takes turns the workers the rule takes are the call's places ahead of
@@ -293,6 +496,71 @@ fn a_ruled_request_is_held_to_the_meet_of_its_labels_and_its_rule() {
     assert_eq!(shares(GOLD, &[0, 1, 4]), Err(NONE_CARRIES));
     assert_eq!(shares(ZONED, &[0]), Ok([0, 0, 0, 0, 8, 0]));
     assert_eq!(shares(ZONED, &[0, 4]), Err(NONE_CARRIES));
+}
+
+/// A request its host holds to no place is decided where it stands: for
+/// the decision's time its places are the list's own cut for its
+/// binding's labels, and it is given back as it was made, held to no
+/// place. A request its host holds to places of its own is decided as a
+/// copy held to the meet of the two, and keeps the places its host
+/// stated. Either pick carries the labels.
+#[test]
+fn a_labelled_bindings_request_is_given_back_as_it_was_made() {
+    let engine = labelled();
+    let published = PublishedList::new(six());
+    let members = engine.members_of(published.lent());
+    let document = engine.in_force();
+    let own = engine.under(&document);
+    let now = Instant::now();
+    let asked = |seed| {
+        let facts = RequestFacts {
+            model: GOLD,
+            seed,
+            ..RequestFacts::default()
+        };
+        Request::of(b"labelled", facts)
+    };
+    let first = |decision: Decision| {
+        let pick = decision.pick().expect("a worker carries the labels");
+        pick.targets
+            .as_slice()
+            .first()
+            .map(|target| target.position)
+    };
+    // The gold workers stand at 0, 1 and 4, and the host's own places
+    // meet them at 1 alone.
+    let stated = [1, 2, 3];
+    for seed in 0..6 {
+        let maker = asked(seed);
+        let (mut request, mut said) = (asked(seed), None);
+        let decision = labels_road::decide(
+            own,
+            &mut request,
+            members,
+            &maker,
+            None,
+            None,
+            now,
+            &mut said,
+        );
+        let at = first(decision);
+        assert!(matches!(at, Some(0 | 1 | 4)), "{at:?}");
+        assert_eq!(request.constraints.places, None);
+
+        request.constraints.places = Some(&stated);
+        let decision = labels_road::decide(
+            own,
+            &mut request,
+            members,
+            &maker,
+            None,
+            None,
+            now,
+            &mut said,
+        );
+        assert_eq!(first(decision), Some(1));
+        assert_eq!(request.constraints.places, Some(&stated[..]));
+    }
 }
 
 /// A request with no key under a labelled binding whose profile leaves it
@@ -559,6 +827,11 @@ fn a_keyless_request_under_a_rule_is_decided_among_the_labelled_workers() {
 /// and those of every other model to `tier=gold`. With `sampled`, every
 /// decision is kept as a sample.
 pub(super) fn turned_among_gold(sampled: bool) -> &'static InProcess {
+    holding(&gold_turns(sampled))
+}
+
+/// The document of [`turned_among_gold`].
+fn gold_turns(sampled: bool) -> PolicySpec {
     let explain = if sampled {
         r#""explain":{"sample":1},"#
     } else {
@@ -573,7 +846,22 @@ pub(super) fn turned_among_gold(sampled: bool) -> &'static InProcess {
               {{"match":{{"model":"zoned-*","labels":["zone","tier=gold"]}},"profile":"live"}},
               {{"match":{{"model":"*","labels":["tier=gold"]}},"profile":"live"}}]}}"#
     );
-    holding(&serde_json::from_str(&text).expect("a well-formed document"))
+    serde_json::from_str(&text).expect("a well-formed document")
+}
+
+/// [`turned_among_gold`] with the scorer that only scores behind the
+/// rotation: `least-cost` over the tokens a worker's report says wait in
+/// its queue. The rotation reads no score, so the engine leaves the scorer
+/// unasked at a single request's place. Nothing but the labels then stands
+/// between such a place and one pick, as under no scorer. A request made
+/// is decided whole, and its decision asks the scorer.
+fn costed_among_gold() -> &'static InProcess {
+    let mut document = gold_turns(false);
+    let cost = r#"{"least-cost":{"terms":{"load.waiting_uncached_tokens":1},
+        "unreported":"missing-as-zero"}}"#;
+    let live = document.profiles.get_mut("live");
+    live.expect("the live profile").score = vec![serde_json::from_str(cost).expect("a scorer")];
+    holding(&document)
 }
 
 /// The labelled place the engine's value of `members` finds for a single
@@ -607,9 +895,37 @@ fn labelled_over(engine: &'static InProcess, members: &PublishedList, model: &st
 /// keeps a record under a document that keeps none.
 #[test]
 fn a_labelled_place_under_the_rotation_takes_one_pick_among_its_workers() {
+    one_pick_among_gold(turned_among_gold(false));
+}
+
+/// The rotation's law of a labelled place holds with the scorer that only
+/// scores behind it ([`costed_among_gold`]). A first attempt is one pick's
+/// among the labelled workers, and no request is made for it. A later
+/// attempt is a request made, and its whole decision asks the scorer. The
+/// two still take the turns of one rotation. A caller of picks alone is
+/// still named the labels, where it was named the scorer.
+#[test]
+fn a_labelled_place_under_a_scorer_left_unasked_takes_one_pick_among_its_workers() {
+    use crate::engine::framework::{InTheWay, Place};
+
+    let engine = costed_among_gold();
+    let rules = engine.standing_spec().engine();
+    let place = rules.place_for(MODEL, Phase::Single);
+    let labels = Place::NotAlone {
+        profile: "live",
+        in_the_way: InTheWay::Labels,
+    };
+    assert!(place == labels, "{place:?}");
+    assert!(engine.loaded().document.picks_labelled);
+    one_pick_among_gold(engine);
+}
+
+/// The law of a labelled place under the rotation, asked of `engine`: the
+/// two cases above ask it, of the rotation with no scorer and with one
+/// left unasked.
+fn one_pick_among_gold(engine: &'static InProcess) {
     use crate::engine::decision::Overlap;
 
-    let engine = turned_among_gold(false);
     let list = six();
     let members = PublishedList::new(Arc::clone(&list));
     // `tier=gold` is the first of the document's masks, ascending, and
@@ -693,8 +1009,24 @@ fn a_labelled_place_under_the_rotation_takes_one_pick_among_its_workers() {
 /// order is the survivors' rotation alone.
 #[test]
 fn a_turn_that_lands_on_a_labelled_worker_out_of_service_is_passed_on() {
+    a_missed_turn_among_gold(|| turned_among_gold(false));
+}
+
+/// A missed turn of the cut is passed on by the same law with the scorer
+/// that only scores behind the rotation ([`costed_among_gold`]): the pick,
+/// the pass behind it and a request made, whose whole decision asks the
+/// scorer, turn the rotations they turn under no scorer.
+#[test]
+fn a_missed_turn_is_passed_on_among_labelled_workers_under_a_scorer_left_unasked() {
+    a_missed_turn_among_gold(costed_among_gold);
+}
+
+/// The law of a missed turn among labelled workers, asked of the engines
+/// `fresh` makes: the two cases above ask it, of the rotation with no
+/// scorer and with one left unasked.
+fn a_missed_turn_among_gold(fresh: fn() -> &'static InProcess) {
     let order = |attempts: [u8; 2], requests: u8| {
-        let engine = turned_among_gold(false);
+        let engine = fresh();
         let list = six();
         list[1].set_status(WorkerStatus::NotReady);
         let members = PublishedList::new(Arc::clone(&list));
@@ -732,7 +1064,7 @@ fn a_turn_that_lands_on_a_labelled_worker_out_of_service_is_passed_on() {
 
     // The pass behind a missed turn and a request made turn one rotation,
     // the survivors': by turns, the two take both survivors each time.
-    let engine = turned_among_gold(false);
+    let engine = fresh();
     let list = six();
     list[1].set_status(WorkerStatus::NotReady);
     let members = PublishedList::new(Arc::clone(&list));
@@ -1370,4 +1702,80 @@ fn the_count_answers_nothing_where_no_one_binding_holds_every_request_to_labels(
         None,
         "no binding names it"
     );
+}
+
+/// A host that sends a model's requests down more routes than one asks
+/// whether a binding places the request each route makes. A single
+/// request is placed under the single plan, a pair's two sides under a
+/// pair's, and an encode request under `epd` alone. A model no binding
+/// names is placed at no phase.
+///
+/// At a pair's phase the word answers for a side of a pair. Under a plan
+/// of one profile it says no there, while the document holds a place for
+/// a lone request of that phase: another call's answer.
+///
+/// Where a prompt's size chooses among a model's bindings, the word says
+/// yes where any of them has the side: a single binding behind a pair's
+/// that asks a size places the model's single requests.
+#[test]
+fn the_plans_word_answers_for_the_request_a_hosts_route_makes() {
+    use crate::engine::framework::Place;
+
+    let planned = |plan: &str| {
+        let turns = r#"{"filter":["healthy","not-tried"],"pick":"round-robin"}"#;
+        let encode = if plan == "epd" {
+            r#""encode":"items","#
+        } else {
+            ""
+        };
+        let sides = if plan == "single" {
+            r#""profile":"first""#.to_owned()
+        } else {
+            format!(r#""plan":"{plan}","profiles":{{{encode}"prefill":"first","decode":"later"}}"#)
+        };
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{{"items":{turns},"first":{turns},"later":{turns}}},
+                "bindings":[{{"match":{{"model":"gold-*"}},{sides}}}]}}"#
+        );
+        holding(&serde_json::from_str(&text).expect("a well-formed document"))
+    };
+    let phases = [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode];
+    for (plan, places) in [
+        ("single", [true, false, false, false]),
+        ("pd-pair", [false, true, true, false]),
+        ("epd", [false, true, true, true]),
+    ] {
+        let engine = planned(plan);
+        let said = phases.map(|phase| engine.plan_places(GOLD, phase));
+        assert_eq!(said, places, "{plan}");
+        let unnamed = phases.map(|phase| engine.plan_places("other-1", phase));
+        assert_eq!(unnamed, [false; 4], "{plan}: no binding names the model");
+    }
+
+    let handle = planned("single").spec();
+    let lone = handle.place_for(GOLD, Phase::Prefill);
+    assert!(
+        !matches!(lone, Place::Unbound | Place::NoSide),
+        "a lone prefill under a plan of one profile: {lone:?}"
+    );
+
+    // Two single bindings, the first of which asks a size: no pair.
+    let asked_first = long_held();
+    assert!(asked_first.plan_places(MODEL, Phase::Single));
+    assert!(!asked_first.plan_places(MODEL, Phase::Prefill));
+
+    // A pair's binding that asks a size, and a single one behind it.
+    let turns = r#"{"filter":["healthy","not-tried"],"pick":"round-robin"}"#;
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{{"first":{turns},"later":{turns}}},
+            "bindings":[
+              {{"match":{{"model":"gold-*","prompt_tokens":{{"min":8}}}},"plan":"pd-pair",
+                "profiles":{{"prefill":"first","decode":"later"}}}},
+              {{"match":{{"model":"gold-*","phase":["single"]}},"profile":"first"}}]}}"#
+    );
+    let by_size = holding(&serde_json::from_str(&text).expect("a well-formed document"));
+    let said = phases.map(|phase| by_size.plan_places(GOLD, phase));
+    assert_eq!(said, [true, true, true, false], "a size chooses the plan");
 }

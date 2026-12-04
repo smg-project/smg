@@ -178,6 +178,9 @@ struct Sides {
     /// The ring the host lends for the items in the cell `encode_ring`: the
     /// encoders in their list's order.
     ring: Option<ListOrder>,
+    /// The cell a request by the one call lends beside its rule, where
+    /// the run's entry lends one ([`ruled::kept`]).
+    kept: ruled::Kept,
 }
 
 /// One turn's encode request as its host states it: the request of
@@ -364,6 +367,7 @@ impl Sides {
             request.encode = Some(items);
             request.ring = ring;
             request.admits = admits;
+            request.admits_kept = self.kept;
             request
         };
         let mut answer = host.engine.place(&request);
@@ -407,10 +411,14 @@ pub(super) fn runs(run: &Run) -> bool {
     if !name.starts_with("encode_") {
         return false;
     }
-    // A shadow profile decides beside a single request's decision, and the
-    // rule for a list over its thresholds is a pair's cell's to run.
-    assert!(run.shadow == Shadowed::No, "an encode cell runs no shadow");
+    // A shadow at a binding of another model is a single request's cell's
+    // to name, and the rule for a list over its thresholds is a pair's
+    // cell's to run.
+    let other = run.shadow == Shadowed::Other;
+    assert!(!other, "an encode cell names no shadow at another model");
     assert!(run.labels == 0, "an encode cell lists no label");
+    let admits = run.admission.is_some() || run.limit.is_some();
+    assert!(!admits, "an encode cell names no admission");
     assert!(
         run.other_models == 0,
         "an encode cell states no other model"
@@ -446,7 +454,10 @@ pub(super) fn runs(run: &Run) -> bool {
     let fewest = if prepared { ITEMS } else { 1 };
     let encoders = side("encoder", (run.workers / 8).max(fewest), WorkerType::Encode);
     ENCODERS.store(encoders.len(), Ordering::Relaxed);
-    let document = document();
+    let mut document = document();
+    if run.shadow == Shadowed::Twin {
+        pair::shadow_each_side(&mut document);
+    }
     let spec = AppliedSpec::validate(&document).expect("a valid document");
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
     behind(engine);
@@ -479,6 +490,7 @@ pub(super) fn runs(run: &Run) -> bool {
         }),
         ring: matches!(name, "encode_ring" | "encode_ring_prepared")
             .then(|| ListOrder::of(&encoders)),
+        kept: ruled::kept(run),
     };
     let mut receiver = None;
     let feed = TestFeed::attached_to(|loads| receiver = loads);

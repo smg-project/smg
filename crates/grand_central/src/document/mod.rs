@@ -29,21 +29,23 @@ pub(crate) mod routing_settings;
 pub(crate) mod spec;
 
 pub use applied::AppliedSpec;
-pub use routing_key::{strip_lineage, DerivedKey, DerivedKeys, KeySource, KeySources};
+pub use routing_key::{
+    strip_lineage, DerivedKey, DerivedKeys, KeySource, KeySources, ISSUED_SESSION,
+};
 pub use routing_settings::{
     ConnectionModeSetting, LeftOut, LoadMetricSetting, ModeSettings, PolicySettings,
     RoutingKeyOverrideSettings, RoutingSettings, RoutingSettingsError,
 };
 pub use spec::{
-    AcrossRanks, Admission, AdmissionLine, AdmissionMode, AdmissionSpec, AffinitySource,
-    Assignment, BestParams, BestWithTemperatureParams, BindingAdmission, BindingSpec,
-    BoundedLoadParams, Bounds, BucketParams, CanarySpec, Capacity, ConsistentHashParams,
-    CostMargin, DecodePick, Digest, ExplainSpec, FilterSpec, FilterStage, HasRoomParams,
-    HeaderMatch, IndexKind, IndexSpec, KeySourceSpec, KvPressureParams, LeastCostParams,
-    LeastLoadParams, Match, NamedPlugin, Needs, OverloadSpec, OverloadSwitch, OverloadWord,
-    OverloadWordDiffers, Override, Pairing, PdPairPlanSpec, PickSpec, PickStage, PlanName,
-    PlansSpec, PluginFailure, PolicySpec, PrefixAffinityParams, ProfileSpec, Recovery,
-    ResidentWorkParams, RoutingKeySpec, RulePlaced, ScoreSpec, ScoreStage, SessionsSpec,
+    AcrossRanks, Admission, AdmissionLimit, AdmissionLine, AdmissionMode, AdmissionSpec,
+    AffinitySource, Assignment, BestParams, BestWithTemperatureParams, BindingAdmission,
+    BindingSpec, BoundedLoadParams, Bounds, BucketParams, CanarySpec, Capacity,
+    ConsistentHashParams, CostMargin, DecodePick, Digest, ExplainSpec, FilterSpec, FilterStage,
+    HasRoomParams, HeaderMatch, IndexKind, IndexSpec, KeySourceSpec, KvPressureParams,
+    LeastCostParams, LeastLoadParams, LimitBy, Match, NamedPlugin, Needs, OverloadSpec,
+    OverloadSwitch, OverloadWord, OverloadWordDiffers, Override, Pairing, PdPairPlanSpec, PickSpec,
+    PickStage, PlanName, PlansSpec, PluginFailure, PolicySpec, PrefixAffinityParams, ProfileSpec,
+    Recovery, ResidentWorkParams, RoutingKeySpec, RulePlaced, ScoreSpec, ScoreStage, SessionsSpec,
     ShadowSpec, ShedWordDiffers, SignalSpec, SpecError, SpillParams, Unreported, ViewListPositions,
     ViewLists, ViewSpec, WarmupSliceParams, Weight, API_VERSION, DENIED_HEADERS,
     DENIED_KEY_HEADERS, FILTERS, KEY_BYTES, MANUAL_SESSION_HEADER, MAX_ADMISSIONS,

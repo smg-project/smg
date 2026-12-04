@@ -356,6 +356,70 @@ fn a_second_audit_holds_no_key_of_the_first() {
     assert_eq!(again.bindings[1].shadow, None);
 }
 
+/// An audit's base digests as the file the audit was composed over,
+/// whatever the composition wrote beside it: the binding of a spec that
+/// writes none, a plugin the audit alone names, a pair's shadows by side,
+/// and a second audit over the first. A spec of one profile that writes
+/// its one binding out composes into the same spec as one that writes
+/// none, so the base is either file. No other spec is the base: not the
+/// composed spec and not the audited one. A spec that bears no mark has
+/// no base.
+#[test]
+fn an_audits_base_digests_as_the_file_it_was_composed_over() {
+    let digest = |spec: &PolicySpec| spec.digest().expect("a digest");
+    let base_of = |audit: &PolicySpec| {
+        let base = based(audit).expect("its digests");
+        base.expect("an audit's spec")
+    };
+    let audited = read(RANDOM);
+
+    // No binding written, and the same spec with its one binding written.
+    let (bare, written) = (read(LEAST_LOAD), read(STANDING));
+    assert_ne!(digest(&bare), digest(&written), "bindings as written");
+    for file in [&bare, &written] {
+        assert!(based(file).expect("its digests").is_none(), "no mark");
+        let audit = composed(file, &audited).expect("an audit");
+        let base = base_of(&audit);
+        assert!(base.is(digest(&bare)) && base.is(digest(&written)));
+        assert!(!base.is(digest(&audit)) && !base.is(digest(&audited)));
+    }
+
+    // A plugin the audit alone names.
+    let mut plugged = read(RANDOM);
+    let profile = plugged.profiles.get_mut("default").expect("a profile");
+    profile.filter.push("tiers".into());
+    plugged
+        .plugins
+        .insert("tiers".to_owned(), NamedPlugin::default());
+    let audit = composed(&bare, &plugged).expect("an audit");
+    assert!(audit.plugins.contains_key("tiers"));
+    assert!(base_of(&audit).is(digest(&bare)));
+
+    // A pair's shadows by side: its bindings are written, and are the
+    // base's one form.
+    let paired = read(PAIRED);
+    let ahead = PAIRED.replace(
+        "  pre:\n    filter: [healthy]\n    pick: round-robin\n",
+        "  pre:\n    filter: [healthy]\n    pick: random\n",
+    );
+    let first = composed(&paired, &read(&ahead)).expect("an audit");
+    assert!(matches!(
+        first.bindings[0].shadow,
+        Some(ShadowSpec::Sides(_))
+    ));
+    let base = base_of(&first);
+    assert!(base.is(digest(&paired)) && !base.is(digest(&bare)));
+
+    // A second audit over the first, over a pair and over no binding.
+    let other = read(&PAIRED.replace("pick: random", "pick: round-robin"));
+    let second = composed(&first, &other).expect("the second audit");
+    assert!(base_of(&second).is(digest(&paired)));
+    let unbound = composed(&bare, &audited).expect("an audit");
+    let other = read(&RANDOM.replace("pick: random", "pick: round-robin"));
+    let second = composed(&unbound, &other).expect("the second audit");
+    assert!(base_of(&second).is(digest(&bare)));
+}
+
 /// No document an operator hands over writes a profile under the audit's
 /// prefix: the first such profile is refused by its path. A name that
 /// only begins like the prefix is a name like any other.

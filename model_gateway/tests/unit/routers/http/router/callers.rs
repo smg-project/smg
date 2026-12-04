@@ -16,6 +16,7 @@ use super::{
 };
 use crate::{
     config::types::PolicyConfig,
+    middleware::tenant_resolution::TakenRouteRequestMeta,
     routers::{
         common::{
             place_request::callers::{asking, callers_engine_on, Said, OWN_TENANT},
@@ -167,5 +168,143 @@ async fn a_streamed_request_states_the_caller_its_tenant_resolution_left() {
         let response = router.route_streaming_request(request, "/generate", false);
         drop(response.await.expect("a streamed request"));
         assert_eq!(said_since(&said), [profile], "{tenant:?}");
+    }
+}
+
+/// A router over one worker that advertises the `realtime` label, behind an
+/// upstream that answers a REST set-up. Grand Central decides its set-ups
+/// under the spec of [`callers_engine_on`]. With it, what the spec's
+/// profiles said.
+async fn realtime_router() -> (Router, Said) {
+    let (url, _hits) = fixed_status_upstream(&["/v1/realtime/sessions"], StatusCode::OK).await;
+    let worker = BasicWorkerBuilder::new(&url)
+        .model(ModelCard::new(MODEL))
+        .worker_type(WorkerType::Regular)
+        .label("realtime", "true")
+        .health_config(no_health_check())
+        .build();
+    let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![worker]);
+    let said = callers_engine_on(&router.policy_registry);
+    (router, said)
+}
+
+/// A realtime session's set-up states its caller. The selection is handed
+/// the look-up of the caller's meta and makes it where the engine decides:
+/// the tenant's own profile takes its set-ups, the bands' profile another
+/// tenant's in a band over `default`, and a set-up that holds no meta states
+/// none.
+#[tokio::test]
+async fn a_realtime_set_up_is_decided_by_the_binding_its_caller_names() {
+    let (router, said) = realtime_router().await;
+    let interactive = asking("interactive");
+    for (tenant, headers, profile) in [
+        (Some(OWN_TENANT), None, "own"),
+        (Some("auth:other"), None, "rest"),
+        (None, None, "rest"),
+        (Some("auth:other"), Some(&interactive), "high"),
+    ] {
+        let meta = tenant.map(caller);
+        let handle = router.select_realtime_worker(MODEL, headers, || meta.as_ref());
+        drop(handle.await.expect("a realtime worker"));
+        assert_eq!(said_since(&said), [profile], "{tenant:?}");
+    }
+}
+
+/// A set-up by a REST route hands on the meta its handler lent it, and one
+/// that was lent none states none: a session's set-up, a client secret's and
+/// a transcription session's alike.
+#[tokio::test]
+async fn a_rest_set_up_states_the_caller_its_handler_lent() {
+    let (router, said) = realtime_router().await;
+    let own = caller(OWN_TENANT);
+    let session: RealtimeSessionCreateRequest =
+        serde_json::from_value(json!({"type": "realtime", "model": MODEL})).unwrap();
+    let secret = RealtimeClientSecretCreateRequest {
+        session: session.clone(),
+    };
+    let transcription: RealtimeTranscriptionSessionCreateRequest =
+        serde_json::from_value(json!({"type": "transcription", "model": MODEL})).unwrap();
+    for (meta, profile) in [(Some(&own), "own"), (None, "rest")] {
+        drop(router.route_realtime_session(None, meta, &session).await);
+        assert_eq!(said_since(&said), [profile], "a session's set-up");
+        let set_up = router.route_realtime_client_secret(None, meta, &secret);
+        drop(set_up.await);
+        assert_eq!(said_since(&said), [profile], "a client secret's");
+        let set_up = router.route_realtime_transcription_session(None, meta, &transcription);
+        drop(set_up.await);
+        assert_eq!(said_since(&said), [profile], "a transcription session's");
+    }
+}
+
+/// A WebRTC offer the SDP check takes: a session's four lines and its
+/// `sha-256` fingerprint, no media.
+const OFFER: &str = concat!(
+    "v=0\r\no=- 1 0 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n",
+    "a=fingerprint:sha-256 ",
+    "00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:",
+    "10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F\r\n",
+);
+
+/// A set-up's request as the tenant's layer leaves it: `tenant`'s meta on it
+/// where there is one, and `body` as an SDP offer.
+fn set_up_request(tenant: Option<&str>, body: &'static str) -> Request<Body> {
+    let offer = Request::builder().header("content-type", "application/sdp");
+    let mut request = offer.body(Body::from(body)).unwrap();
+    if let Some(tenant) = tenant {
+        request.extensions_mut().insert(caller(tenant));
+    }
+    request
+}
+
+/// A set-up over a WebSocket looks its caller up on the request it came in,
+/// where the tenant's layer left the meta. It goes no further than its
+/// selection here: a set-up with no credentials is refused behind it.
+#[tokio::test]
+async fn a_set_up_on_a_socket_states_the_caller_its_request_holds() {
+    let (router, said) = realtime_router().await;
+    for (tenant, profile) in [(Some(OWN_TENANT), "own"), (None, "rest")] {
+        let set_up = router.route_realtime_ws(set_up_request(tenant, ""), MODEL);
+        drop(set_up.await);
+        assert_eq!(said_since(&said), [profile], "{tenant:?}");
+    }
+}
+
+/// A set-up by a WebRTC offer looks its caller up the same way, behind the
+/// check of its offer.
+#[tokio::test]
+async fn a_set_up_by_an_offer_states_the_caller_its_request_holds() {
+    let (router, said) = realtime_router().await;
+    for (tenant, profile) in [(Some(OWN_TENANT), "own"), (None, "rest")] {
+        let set_up = router.route_realtime_webrtc(set_up_request(tenant, OFFER), MODEL);
+        drop(set_up.await);
+        assert_eq!(said_since(&said), [profile], "{tenant:?}");
+    }
+}
+
+/// A REST set-up's handler takes its caller's meta off the request to lend
+/// it on. The meta is the request's own, moved out: the request holds none
+/// behind it, and a request that carries none gives none.
+#[tokio::test]
+async fn a_handlers_taken_meta_leaves_the_request() {
+    async fn handler(
+        TakenRouteRequestMeta(taken): TakenRouteRequestMeta,
+        request: Request<Body>,
+    ) -> String {
+        let left = request.extensions().get::<TenantRequestMeta>().is_some();
+        let key = taken.map_or_else(|| "none".to_string(), |meta| meta.tenant_key().to_string());
+        format!("{key} left={left}")
+    }
+    for (tenant, answer) in [
+        (Some(OWN_TENANT), "auth:acme left=false"),
+        (None, "none left=false"),
+    ] {
+        let mut request = Request::builder().uri("/").body(Body::empty()).unwrap();
+        if let Some(tenant) = tenant {
+            request.extensions_mut().insert(caller(tenant));
+        }
+        let app = axum::Router::new().route("/", axum::routing::get(handler));
+        let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&body[..], answer.as_bytes(), "{tenant:?}");
     }
 }

@@ -8,13 +8,16 @@ mod by_answer;
 mod drawn;
 mod encode;
 mod first_ask;
+mod issued;
 mod kept_names;
+mod key_first;
 mod lent_ring;
 mod lent_ring_shadows;
 mod no_hash_cell;
 mod overriding;
 mod pair;
 mod prompt_entry;
+mod refusal;
 mod request;
 mod request_match;
 mod ring_owner;
@@ -380,8 +383,10 @@ fn keyed() -> InProcess {
 
 /// A whole decision's pick is handed on. A shed hands on its reason, the
 /// stage that left nobody, its retry hint and the side of a pair it names,
-/// and a queue ticket is answered as queued. The side costs the answer no
-/// byte: it stands in one the shed's answer had spare.
+/// and a queue ticket is answered as queued: a controller's answer is read
+/// so, whatever number its queue names. The side costs the answer no byte:
+/// it stands in one the shed's answer had spare. A queue of a decision the
+/// engine made itself hands its ticket on, with the wait left to it.
 #[test]
 fn a_decision_that_placed_nothing_says_why() {
     assert!(picked(&Decision::Pick(Pick::default())).is_ok());
@@ -405,13 +410,22 @@ fn a_decision_that_placed_nothing_says_why() {
     assert_eq!(size_of::<Unplaced>(), 24);
     let queue = Queue {
         ticket: 1,
-        max_wait_micros: 0,
+        max_wait_micros: 9,
         trace: Trace::default(),
     };
     assert_eq!(
         picked(&Decision::Queue(queue)).err(),
         Some(Unplaced::Queued)
     );
+    let held = Ticket {
+        id: 1,
+        max_wait_micros: 9,
+    };
+    assert_eq!(
+        picked_own(&Decision::Queue(queue)).err(),
+        Some(Unplaced::Held(held))
+    );
+    assert!(picked_own(&Decision::Pick(Pick::default())).is_ok());
 }
 
 /// A plain request is placed on the worker at the place the engine picked,

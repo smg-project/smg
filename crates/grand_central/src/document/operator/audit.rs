@@ -25,10 +25,18 @@
 //!
 //! The composed document is its own mark ([`marked`]): it is an audit's
 //! where a binding's shadow names a profile under the audit's prefix. No
-//! document an operator hands over writes a profile under that prefix
-//! ([`kept_names`]), so none bears the mark by its own hand. An audit over
-//! a standing audit starts from the standing spec less the first audit:
-//! its shadows, its profiles, and the `plugins` entries they alone named.
+//! document an operator hands this build writes a profile under that
+//! prefix ([`kept_names`]). A record of an older build may: a spec store's
+//! file whose binding names such a profile as its shadow bears the mark
+//! from this build's start on, until another spec is enforced, and the
+//! next audit replaces that shadow. An audit over a standing audit starts
+//! from the standing spec less the first audit ([`base`]): its shadows,
+//! its profiles, and the `plugins` entries they alone named.
+//!
+//! That base is the document a file holds where an audit runs beside the
+//! file's own. Every pass of a composed document takes the base by its
+//! digests ([`based`]), and a controller under a file holds its file to
+//! them ([`Base`]).
 //!
 //! The door writes the composed spec out as YAML ([`written`]): the one
 //! place this crate writes a spec as text. What it writes reads back to the
@@ -131,17 +139,70 @@ fn base(standing: &PolicySpec) -> PolicySpec {
     base
 }
 
+/// The binding a spec of one profile decides by where it writes none: that
+/// profile bound to every request, as its validator builds it.
+fn built(spec: &PolicySpec) -> BindingSpec {
+    BindingSpec {
+        profile: spec.profiles.keys().next().cloned(),
+        ..BindingSpec::default()
+    }
+}
+
 /// The bindings `spec` decides by: the ones it writes, or where it writes
-/// none the one that binds its one profile to every request, as its
-/// validator builds it.
+/// none the one its validator builds ([`built`]).
 fn bindings(spec: &PolicySpec) -> Cow<'_, [BindingSpec]> {
     if !spec.bindings.is_empty() {
         return Cow::Borrowed(&spec.bindings);
     }
-    Cow::Owned(vec![BindingSpec {
-        profile: spec.profiles.keys().next().cloned(),
-        ..BindingSpec::default()
-    }])
+    Cow::Owned(vec![built(spec)])
+}
+
+/// An audit's base by its digests: the document a file holds where the
+/// audit runs beside the file's own.
+///
+/// A composed spec writes its bindings out ([`bindings`]). A spec of one
+/// profile that writes no binding, and that spec with the binding its
+/// validator builds written out ([`built`]), compose into one spec. So
+/// where the base's one binding is that binding, a file may hold either
+/// spec, and the base has two digests.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(
+    not(any(test, feature = "controller")),
+    expect(
+        dead_code,
+        reason = "Only a controller's door holds a file to an audit's base."
+    )
+)]
+pub(crate) struct Base {
+    /// The base as the composed spec writes its bindings.
+    written: Digest,
+    /// The base with no binding written, where a spec of one profile may
+    /// write none.
+    bare: Option<Digest>,
+}
+
+impl Base {
+    /// Whether a document of `digest` is this base.
+    #[cfg(any(test, feature = "controller"))]
+    pub(crate) fn is(&self, digest: Digest) -> bool {
+        self.written == digest || self.bare == Some(digest)
+    }
+}
+
+/// The base of `spec` by its digests ([`Base`]) where `spec` is an audit's
+/// composed document ([`marked`]), and none for any other spec.
+pub(super) fn based(spec: &PolicySpec) -> Result<Option<Base>, SpecError> {
+    if !marked(spec) {
+        return Ok(None);
+    }
+    let mut stripped = base(spec);
+    let written = stripped.digest()?;
+    let mut bare = None;
+    if stripped.profiles.len() == 1 && stripped.bindings == [built(&stripped)] {
+        stripped.bindings.clear();
+        bare = Some(stripped.digest()?);
+    }
+    Ok(Some(Base { written, bare }))
 }
 
 /// The blocks an audit reads for itself: the generation, which the door

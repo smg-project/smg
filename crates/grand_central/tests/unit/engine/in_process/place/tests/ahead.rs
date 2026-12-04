@@ -129,9 +129,9 @@ fn place_in(list: &[Arc<dyn Worker>], placement: &Placement<'_>) -> usize {
 /// and so has `bucket`, whose one pick takes a lease. The preset that names
 /// a target source is asked the worker a request names. Where one pick
 /// decides the place and the document asks more of it, a decision is asked
-/// too: a sample kept, a stage that takes a word on a lease, a session
-/// table that takes one. The same picker that takes no word has the place
-/// asked.
+/// too: a sample kept, a stage that takes a word on a lease. Where a
+/// session table alone takes one, the request's key is asked. The same
+/// picker that takes no word has the place asked.
 #[test]
 fn a_document_says_what_a_single_request_is_asked_first() {
     for name in ["round_robin", "random", "passthrough"] {
@@ -139,12 +139,17 @@ fn a_document_says_what_a_single_request_is_asked_first() {
         assert!(alone_under(&engine), "{name}");
         assert_eq!(first_under(&engine), SingleFirst::Place, "{name}");
     }
-    let whole = ["least_load", "cache_aware"];
-    for name in whole.into_iter().chain(["prefix_hash", "manual"]) {
+    for name in ["least_load", "cache_aware", "prefix_hash"] {
         let engine = preset(name);
         assert!(!alone_under(&engine), "{name}");
         assert_eq!(first_under(&engine), SingleFirst::Decision, "{name}");
     }
+    // The preset whose sessions rule alone stands in the way of one pick
+    // is asked a request's key ([`super::key_first`] holds each test of the
+    // word).
+    let keyed = preset("manual");
+    assert!(!alone_under(&keyed), "manual");
+    assert_eq!(first_under(&keyed), SingleFirst::Key, "manual");
     // The preset whose picker draws two rows is asked that draw
     // ([`super::drawn`] holds each test of the word).
     let drawn = preset("power_of_two");
@@ -164,15 +169,15 @@ fn a_document_says_what_a_single_request_is_asked_first() {
     let ruled = PolicySpec::preset("round_robin").expect("a built-in preset");
     let ruled = engine_of(&ruled_ahead(ruled));
     let (hearing, _) = by_turn(EventSet::LEASE, false);
-    let more = [
-        (&sampled, "a sample"),
-        (&ruled, "the table's word"),
-        (hearing, "a stage's word"),
-    ];
+    let more = [(&sampled, "a sample"), (hearing, "a stage's word")];
     for (engine, why) in more {
         assert!(alone_under(engine), "{why}: one pick decides the place");
         assert_eq!(first_under(engine), SingleFirst::Decision, "{why}");
     }
+    // The table's word alone: one pick decides the place of a binding
+    // that states no rule, and the document has a request's key asked.
+    assert!(alone_under(&ruled), "one pick decides the place");
+    assert_eq!(first_under(&ruled), SingleFirst::Key, "the table's word");
     let (silent, _) = by_turn(EventSet::NONE, false);
     assert!(alone_under(silent), "one pick decides the place");
     assert_eq!(first_under(silent), SingleFirst::Place);

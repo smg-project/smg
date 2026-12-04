@@ -25,6 +25,49 @@ from smg.smg_rs import (
 class TestRouterArgs:
     """Test RouterArgs dataclass and its methods."""
 
+    @pytest.mark.parametrize("use_prefix", [False, True])
+    def test_role_engine_counts_and_hidden_legacy_flags(self, use_prefix):
+        prefix = "--router-" if use_prefix else "--"
+        parser = argparse.ArgumentParser()
+        RouterArgs.add_cli_args(parser, use_router_prefix=use_prefix)
+        args = RouterArgs.from_cli_args(
+            parser.parse_args(
+                [
+                    f"{prefix}engine-count",
+                    "2",
+                    f"{prefix}prefill-engine-count",
+                    "4",
+                    f"{prefix}decode-engine-count",
+                    "16",
+                    f"{prefix}encode-engine-count",
+                    "1",
+                ]
+            ),
+            use_router_prefix=use_prefix,
+        )
+        assert (
+            args.engine_count,
+            args.prefill_engine_count,
+            args.decode_engine_count,
+            args.encode_engine_count,
+        ) == (
+            2,
+            4,
+            16,
+            1,
+        )
+        legacy = RouterArgs.from_cli_args(
+            parser.parse_args(
+                [f"{prefix}zmq-engine-count", "4", f"{prefix}decode-zmq-engine-count", "16"]
+            ),
+            use_router_prefix=use_prefix,
+        )
+        assert (legacy.zmq_engine_count, legacy.decode_zmq_engine_count) == (4, 16)
+        assert legacy.engine_count is None and legacy.decode_engine_count is None
+        assert "zmq-engine-count" not in parser.format_help()
+        with pytest.raises(SystemExit):
+            parser.parse_args([f"{prefix}encode-engine-count", "0"])
+
     @pytest.mark.parametrize("role", ["prefill", "decode"])
     def test_pd_readiness_capacity_flags(self, role):
         """Both roles expose fixed-denominator percentage and absolute gates."""
@@ -726,6 +769,41 @@ class TestParseRouterArgs:
         for raw in ("0", "-1", "invalid", "1.5"):
             with pytest.raises(SystemExit):
                 parse_router_args([flag, raw])
+
+    def test_media_fetch_retry_flags(self):
+        """Media fetch retry flags default to None, validate bounds, and reach the binding."""
+        defaults = parse_router_args([])
+        assert defaults.mm_fetch_max_retries is None
+        assert defaults.mm_fetch_initial_backoff_ms is None
+        assert defaults.mm_fetch_max_backoff_ms is None
+
+        assert parse_router_args(["--mm-fetch-max-retries", "0"]).mm_fetch_max_retries == 0
+        args = parse_router_args(
+            [
+                "--mm-fetch-max-retries",
+                "3",
+                "--mm-fetch-initial-backoff-ms",
+                "100",
+                "--mm-fetch-max-backoff-ms",
+                "2000",
+            ]
+        )
+        assert args.mm_fetch_max_retries == 3
+        assert args.mm_fetch_initial_backoff_ms == 100
+        assert args.mm_fetch_max_backoff_ms == 2000
+        with patch("smg.router._Router") as native:
+            Router.from_args(args)
+        assert native.call_args.kwargs["mm_fetch_max_retries"] == 3
+        assert native.call_args.kwargs["mm_fetch_initial_backoff_ms"] == 100
+        assert native.call_args.kwargs["mm_fetch_max_backoff_ms"] == 2000
+
+        for raw in ("-1", "invalid", "1.5"):
+            with pytest.raises(SystemExit):
+                parse_router_args(["--mm-fetch-max-retries", raw])
+        for flag in ("--mm-fetch-initial-backoff-ms", "--mm-fetch-max-backoff-ms"):
+            for raw in ("0", "-1", "invalid", "1.5"):
+                with pytest.raises(SystemExit):
+                    parse_router_args([flag, raw])
 
     def test_rdma_listen_ip_takes_an_ip_address_only(self):
         """The RDMA listener address is parsed as the router validates it: a plain IPv4
@@ -2813,6 +2891,27 @@ class TestGrandCentral:
         address = "controller:30100"
         keywords = _rust_router_kwargs(grand_central="on", grand_central_address=address)
         assert keywords["grand_central_address"] == address
+
+    def test_the_root_of_a_controllers_dial_is_unset_by_default(self):
+        for args in (RouterArgs(), parse_router_args([])):
+            assert args.grand_central_ca_cert_path is None
+        assert _rust_router_kwargs()["grand_central_ca_cert_path"] is None
+
+    def test_the_root_of_a_controllers_dial_survives_parsing(self):
+        root = "/etc/smg/controller/ca.crt"
+        parsed = parse_router_args(["--grand-central-ca-cert-path", root])
+        assert parsed.grand_central_ca_cert_path == root
+        prefixed = _prefixed(["--router-grand-central-ca-cert-path", root])
+        assert prefixed.grand_central_ca_cert_path == root
+
+    def test_the_root_of_a_controllers_dial_reaches_the_native_constructor(self):
+        root = "/etc/smg/controller/ca.crt"
+        keywords = _rust_router_kwargs(
+            grand_central="on",
+            grand_central_address="controller:30100",
+            grand_central_ca_cert_path=root,
+        )
+        assert keywords["grand_central_ca_cert_path"] == root
 
     def test_an_omitted_policy_stays_unset_through_parsing_and_keyword_conversion(self):
         assert parse_router_args([]).policy is None

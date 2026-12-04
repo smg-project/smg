@@ -22,9 +22,10 @@ use opencv::{
     prelude::*,
     videoio,
 };
+use rand::RngExt;
 use reqwest::{header::LOCATION, redirect, Client, StatusCode};
 use tokio::{fs, io::AsyncReadExt, process::Command, task, time};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use url::Url;
 
 #[cfg(feature = "opencv-video")]
@@ -68,8 +69,9 @@ const DEFAULT_VIDEO_MAX_DECODE_PIXELS: u64 = 1_000_000_000_000;
 const SEEK_PLAN_MIN_FRAMES: usize = 1024;
 const SEEK_PLAN_MIN_FRAMES_PER_PICK: usize = 128;
 /// What is kept of a decoder or probe command's diagnostics, and what is
-/// read of a command that answers on standard output in a short text.
-const VIDEO_COMMAND_TEXT_BYTES: usize = 1024 * 1024;
+/// read of a command that answers on standard output in a short text: of
+/// the audio commands as of the video ones.
+pub(crate) const VIDEO_COMMAND_TEXT_BYTES: usize = 1024 * 1024;
 const DEFAULT_AUDIO_MAX_INPUT_BYTES: usize = 256 * 1024 * 1024;
 const _: () = assert!(DEFAULT_VIDEO_MAX_INPUT_BYTES < DEFAULT_VIDEO_MAX_DECODED_BYTES);
 static VIDEO_DECODE_BACKEND: OnceLock<Option<String>> = OnceLock::new();
@@ -101,15 +103,99 @@ use super::{
     },
 };
 
-/// Budget for one image or audio fetch by URL, from connecting to the last
-/// byte of the body.
+/// Budget for one image or audio fetch attempt by URL, from connecting to the
+/// last byte of the body.
 pub const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
-/// Budget for one video fetch by URL, from connecting to the last byte of
-/// the body. A clip is many times the size of an image, and the serving
+/// Budget for one video fetch attempt by URL, from connecting to the last byte
+/// of the body. A clip is many times the size of an image, and the serving
 /// engine's own loader gives a video several times what it gives an image
 /// (30 s against 5 s): under an image-sized budget a clip the engine's own
 /// server answers times out here.
 pub const DEFAULT_VIDEO_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default retry count for transient HTTP media URL fetch failures (`0`
+/// disables retries for backwards compatibility).
+pub const DEFAULT_FETCH_MAX_RETRIES: u32 = 0;
+/// Default initial backoff delay before the first retry, in milliseconds.
+pub const DEFAULT_FETCH_INITIAL_BACKOFF_MS: u64 = 50;
+/// Default upper bound on the exponential backoff delay, in milliseconds.
+pub const DEFAULT_FETCH_MAX_BACKOFF_MS: u64 = 5_000;
+/// Default exponential backoff multiplier applied per retry attempt.
+pub const DEFAULT_FETCH_BACKOFF_MULTIPLIER: f32 = 1.5;
+/// Default symmetric jitter factor (`D' = D * (1 + U[-j, +j])`).
+pub const DEFAULT_FETCH_JITTER_FACTOR: f32 = 0.2;
+
+/// Retry policy for transient HTTP media URL fetch failures.
+///
+/// Uses exponential backoff with symmetric jitter matching the gateway's
+/// request retry backoff (`D = min(initial * multiplier^attempt, max)`,
+/// `D' = D * (1 + U[-jitter, +jitter])`, clamped to `max_backoff_ms`).
+/// Retries are disabled by default (`max_retries = 0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MediaFetchRetryConfig {
+    /// Maximum retries after the initial attempt fails (`0` disables retries).
+    pub max_retries: u32,
+    /// Initial backoff delay before the first retry, in milliseconds.
+    pub initial_backoff_ms: u64,
+    /// Upper bound on the computed backoff delay, in milliseconds.
+    pub max_backoff_ms: u64,
+    /// Exponential multiplier applied per retry attempt (`>= 1.0`).
+    pub backoff_multiplier: f32,
+    /// Symmetric jitter factor in `0.0..=1.0`.
+    pub jitter_factor: f32,
+}
+
+impl Default for MediaFetchRetryConfig {
+    fn default() -> Self {
+        Self {
+            max_retries: DEFAULT_FETCH_MAX_RETRIES,
+            initial_backoff_ms: DEFAULT_FETCH_INITIAL_BACKOFF_MS,
+            max_backoff_ms: DEFAULT_FETCH_MAX_BACKOFF_MS,
+            backoff_multiplier: DEFAULT_FETCH_BACKOFF_MULTIPLIER,
+            jitter_factor: DEFAULT_FETCH_JITTER_FACTOR,
+        }
+    }
+}
+
+impl MediaFetchRetryConfig {
+    /// Compute the backoff wait before retry `retry_index` (0-based).
+    ///
+    /// Non-finite or out-of-range multipliers and jitter factors are clamped so
+    /// delay calculation never overflows or panics, and the returned duration
+    /// never exceeds `max_backoff_ms`.
+    pub fn backoff_delay(&self, retry_index: u32) -> Duration {
+        let max_ms = self.max_backoff_ms;
+        if self.initial_backoff_ms == 0 || max_ms == 0 {
+            return Duration::ZERO;
+        }
+        let multiplier = if self.backoff_multiplier.is_finite() && self.backoff_multiplier >= 1.0 {
+            f64::from(self.backoff_multiplier)
+        } else {
+            1.0
+        };
+        let exp = multiplier.powi(retry_index.min(i32::MAX as u32) as i32);
+        let raw_ms = (self.initial_backoff_ms as f64) * exp;
+        let base_ms = if raw_ms.is_finite() && raw_ms >= 0.0 {
+            (raw_ms.round() as u64).min(max_ms)
+        } else {
+            max_ms
+        };
+
+        let jitter = if self.jitter_factor.is_finite() {
+            f64::from(self.jitter_factor).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if jitter > 0.0 {
+            let mut rng = rand::rng();
+            let scale: f64 = rng.random_range(-jitter..=jitter);
+            let delta = (base_ms as f64 * scale).round();
+            let adjusted = (base_ms as f64 + delta).clamp(0.0, max_ms as f64) as u64;
+            return Duration::from_millis(adjusted);
+        }
+
+        Duration::from_millis(base_ms)
+    }
+}
 
 #[derive(Clone)]
 pub struct MediaConnectorConfig {
@@ -126,12 +212,15 @@ pub struct MediaConnectorConfig {
     /// there is one.
     pub allow_private_hosts: bool,
     pub allowed_local_media_path: Option<PathBuf>,
-    /// Budget for one image or audio fetch by URL, connect to last byte;
-    /// zero leaves only the HTTP client's own timeout.
+    /// Per-attempt budget for an image or audio fetch by URL, connect to last
+    /// byte; zero leaves only the HTTP client's own timeout.
     pub fetch_timeout: Duration,
-    /// Budget for one video fetch by URL, connect to last byte; zero leaves
-    /// only the HTTP client's own timeout.
+    /// Per-attempt budget for a video fetch by URL, connect to last byte; zero
+    /// leaves only the HTTP client's own timeout.
     pub video_fetch_timeout: Duration,
+    /// Retry policy for transient HTTP media URL fetch failures (disabled by
+    /// default).
+    pub fetch_retry: MediaFetchRetryConfig,
 }
 
 impl Default for MediaConnectorConfig {
@@ -142,6 +231,7 @@ impl Default for MediaConnectorConfig {
             allowed_local_media_path: None,
             fetch_timeout: DEFAULT_FETCH_TIMEOUT,
             video_fetch_timeout: DEFAULT_VIDEO_FETCH_TIMEOUT,
+            fetch_retry: MediaFetchRetryConfig::default(),
         }
     }
 }
@@ -498,6 +588,7 @@ pub struct MediaConnector {
     allowed_local_media_path: Option<PathBuf>,
     fetch_timeout: Duration,
     video_fetch_timeout: Duration,
+    fetch_retry: MediaFetchRetryConfig,
     reserve_bytes: Option<Arc<ByteReservation<'static>>>,
 }
 
@@ -534,6 +625,7 @@ impl MediaConnector {
             allowed_local_media_path,
             fetch_timeout: config.fetch_timeout,
             video_fetch_timeout: config.video_fetch_timeout,
+            fetch_retry: config.fetch_retry,
             reserve_bytes: None,
         })
     }
@@ -902,18 +994,14 @@ impl MediaConnector {
         .await
     }
 
-    /// `GET` `url` under `budget`, from connecting to the last byte of the
-    /// body, with the body held to `limit` bytes. Running out of the budget
-    /// in either phase (before the headers, or while the body arrives) is
-    /// reported as the timeout it is, with the URL and the budget.
+    /// Fetch HTTP media bytes with bounded retries on transient failures.
     ///
-    /// Every hop is held to the connector's scheme rule and admitted under
-    /// the host policy before it is connected: the URL the request named and
-    /// each redirect target, by name against the allow-list and by address
-    /// against the address policy, with the checked addresses pinned for the
-    /// client's resolver while the hop connects. A redirect the policy
-    /// refuses is reported with its target; the chain is followed at most
-    /// [`MAX_REDIRECTS`] times, under the one budget.
+    /// Runs up to `1 + fetch_retry.max_retries` attempts. Each attempt starts
+    /// from `url`, re-validates every hop under the host policy, and has its
+    /// own `budget`, with exponential backoff between failed attempts (worst-case
+    /// latency is `(1 + max_retries) * budget` plus backoff delays). Byte
+    /// reservations carry their peak across retries so a broken mid-body
+    /// transfer does not double-charge the caller's request budget.
     async fn fetch_http_bytes(
         &self,
         url: &Url,
@@ -929,6 +1017,57 @@ impl MediaConnector {
                 url.scheme().to_string(),
             ));
         }
+
+        let max_retries = self.fetch_retry.max_retries;
+        let mut reserved_peak = 0usize;
+        let mut attempt = 0u32;
+        loop {
+            match self
+                .fetch_http_bytes_once(url, budget, limit, media, &mut reserved_peak)
+                .await
+            {
+                Ok(bytes) => return Ok(bytes),
+                Err(err) if attempt < max_retries && is_retryable_fetch_error(&err) => {
+                    let delay = self.fetch_retry.backoff_delay(attempt);
+                    attempt += 1;
+                    warn!(
+                        url = %redact_url_for_log(url),
+                        media,
+                        attempt,
+                        max_retries,
+                        delay_ms = delay.as_millis() as u64,
+                        reason = %retry_error_summary(&err),
+                        "transient media fetch failure; retrying"
+                    );
+                    if !delay.is_zero() {
+                        time::sleep(delay).await;
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// `GET` `url` once under `budget`, from connecting to the last byte of the
+    /// body, with the body held to `limit` bytes. Running out of the budget in
+    /// either phase (before the headers, or while the body arrives) is reported
+    /// as the timeout it is, with the URL and the budget.
+    ///
+    /// Every hop is held to the connector's scheme rule and admitted under
+    /// the host policy before it is connected: the URL the request named and
+    /// each redirect target, by name against the allow-list and by address
+    /// against the address policy, with the checked addresses pinned for the
+    /// client's resolver while the hop connects. A redirect the policy
+    /// refuses is reported with its target; the chain is followed at most
+    /// [`MAX_REDIRECTS`] times, under the one budget.
+    async fn fetch_http_bytes_once(
+        &self,
+        url: &Url,
+        budget: Duration,
+        limit: usize,
+        media: &'static str,
+        reserved_peak: &mut usize,
+    ) -> Result<Bytes, MediaConnectorError> {
         let started = Instant::now();
         let timed_out = || MediaConnectorError::Timeout {
             url: url.to_string(),
@@ -995,12 +1134,18 @@ impl MediaConnector {
             }
 
             let resp = resp.error_for_status()?;
-            return collect_http_body_with_limit(resp, limit, media, self.byte_reservation(media))
-                .await
-                .map_err(|err| match err {
-                    MediaConnectorError::Http(http) if http.is_timeout() => timed_out(),
-                    other => other,
-                });
+            return collect_http_body_with_limit_and_peak(
+                resp,
+                limit,
+                media,
+                self.byte_reservation(media),
+                reserved_peak,
+            )
+            .await
+            .map_err(|err| match err {
+                MediaConnectorError::Http(http) if http.is_timeout() => timed_out(),
+                other => other,
+            });
         }
     }
 
@@ -1263,19 +1408,36 @@ fn reserve_input_bytes(
     Ok(())
 }
 
+/// Collect an HTTP response body up to `limit` bytes, reserving input memory.
+#[cfg(test)]
 async fn collect_http_body_with_limit(
+    response: reqwest::Response,
+    limit: usize,
+    media: &'static str,
+    reserve: Option<&ByteReservation<'_>>,
+) -> Result<Bytes, MediaConnectorError> {
+    let mut reserved_peak = 0usize;
+    collect_http_body_with_limit_and_peak(response, limit, media, reserve, &mut reserved_peak).await
+}
+
+/// Collect an HTTP response body up to `limit` bytes, charging only increases
+/// over `reserved_peak` so retries after broken transfers do not double-charge.
+async fn collect_http_body_with_limit_and_peak(
     mut response: reqwest::Response,
     limit: usize,
     media: &'static str,
     reserve: Option<&ByteReservation<'_>>,
+    reserved_peak: &mut usize,
 ) -> Result<Bytes, MediaConnectorError> {
     let declared = response.content_length().unwrap_or_default();
     if declared > limit as u64 {
         return Err(MediaConnectorError::PayloadTooLarge { media, limit });
     }
     let declared = declared as usize;
-    reserve_input_bytes(reserve, declared)?;
-    let mut reserved_peak = declared;
+    if declared > *reserved_peak {
+        reserve_input_bytes(reserve, declared - *reserved_peak)?;
+        *reserved_peak = declared;
+    }
     let mut body = Vec::with_capacity(declared);
     while let Some(chunk) = response.chunk().await? {
         let total = checked_payload_length(body.len(), chunk.len(), limit, media)?;
@@ -1285,13 +1447,83 @@ async fn collect_http_body_with_limit(
             // A moving reallocation can hold both buffers. Charge only the
             // increase over this body's previously admitted peak.
             let peak = old_capacity.saturating_add(capacity);
-            reserve_input_bytes(reserve, peak.saturating_sub(reserved_peak))?;
-            reserved_peak = reserved_peak.max(peak);
+            reserve_input_bytes(reserve, peak.saturating_sub(*reserved_peak))?;
+            *reserved_peak = (*reserved_peak).max(peak);
             body.reserve_exact(capacity - body.len());
         }
         body.extend_from_slice(&chunk);
     }
     Ok(body.into())
+}
+
+/// Whether an HTTP status from a media origin indicates a transient failure
+/// worth retrying (matching the gateway's retryable HTTP status set).
+fn is_retryable_fetch_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::REQUEST_TIMEOUT
+            | StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+/// Format a media URL for diagnostic logs without credentials, query
+/// parameters (such as presigned URL tokens), or fragments.
+fn redact_url_for_log(url: &Url) -> String {
+    let mut sanitized = url.clone();
+    let _ = sanitized.set_username("");
+    let _ = sanitized.set_password(None);
+    sanitized.set_query(None);
+    sanitized.set_fragment(None);
+    sanitized.into()
+}
+
+/// Summarize a retryable fetch error for diagnostic logs without embedding raw
+/// URLs or query-string credentials.
+fn retry_error_summary(error: &MediaConnectorError) -> String {
+    match error {
+        MediaConnectorError::Timeout { budget, .. } => format!("timed out after {budget:?}"),
+        MediaConnectorError::Http(err) => {
+            if let Some(status) = err.status() {
+                format!("HTTP {}", status.as_u16())
+            } else if err.is_timeout() {
+                "HTTP client timeout".to_string()
+            } else if err.is_body() {
+                "HTTP body transfer error".to_string()
+            } else if err.is_decode() {
+                "HTTP response decode error".to_string()
+            } else {
+                "HTTP transport error".to_string()
+            }
+        }
+        _ => "transient fetch error".to_string(),
+    }
+}
+
+/// Whether a media HTTP fetch error is transient and eligible for retry.
+///
+/// Matches [`crate::MediaFault::Transient`] plus HTTP 408/429 and non-connect
+/// transport errors (such as stale keep-alive resets). Policy refusals,
+/// malformed URLs, unresolvable hosts, refused/TLS connect failures, size caps,
+/// byte budget exhaustion, redirect errors, and non-retryable 4xx responses are
+/// never retried.
+fn is_retryable_fetch_error(error: &MediaConnectorError) -> bool {
+    match error {
+        MediaConnectorError::Timeout { .. } => true,
+        MediaConnectorError::Http(err) => {
+            if let Some(status) = err.status() {
+                return is_retryable_fetch_status(status);
+            }
+            if err.is_builder() || err.is_redirect() || err.is_connect() {
+                return false;
+            }
+            err.is_timeout() || err.is_body() || err.is_decode() || err.is_request()
+        }
+        _ => false,
+    }
 }
 
 /// Whether the connector fetches URLs of `scheme`: the request's own URL and
@@ -3450,9 +3682,11 @@ async fn decode_selected_video(
         }
     }
     // A failed selection is resampled by rate, a change of sampling rule a
-    // deployment hears of with the decoder's own words rather than by finding
-    // another frame count. A run the decoder refused (or a seek that did not
-    // land) is a property of the build and warns; a selection that came back
+    // deployment hears of from this line rather than by finding another frame
+    // count; the decoder's own words are at the debug level of the run that
+    // failed, as the error reads one fixed sentence. A run the decoder
+    // refused (or a seek that did not land) is a property of the build and
+    // warns; a selection that came back
     // short, a probed frame count past the stream's end, is a property of the
     // clip and informs.
     if is_short_selection(&selected_error) {
@@ -4108,20 +4342,6 @@ async fn run_video_command_output_with_reservation(
     stdout_limit: usize,
     reservation: Option<VideoOutputReservation<'_>>,
 ) -> Result<Output, MediaConnectorError> {
-    async fn read_pipe(
-        pipe: &mut Option<impl AsyncReadExt + Unpin>,
-        bytes: &mut Vec<u8>,
-        limit: usize,
-    ) -> Result<(), MediaConnectorError> {
-        if let Some(pipe) = pipe {
-            pipe.take(u64::try_from(limit).unwrap_or(u64::MAX))
-                .read_to_end(bytes)
-                .await
-                .map_err(MediaConnectorError::DecodeIo)?;
-        }
-        Ok(())
-    }
-
     let mut stdout = Vec::new();
     stdout.try_reserve_exact(stdout_bytes).map_err(|e| {
         out_of_memory(format!(
@@ -4163,21 +4383,7 @@ async fn run_video_command_output_with_reservation(
             }
             Ok(())
         },
-        async {
-            read_pipe(&mut stderr_pipe, &mut stderr, VIDEO_COMMAND_TEXT_BYTES).await?;
-            match &mut stderr_pipe {
-                // A text that fills what is kept may go on: the rest is read
-                // and dropped, as a full pipe nobody reads holds the command
-                // until the timeout.
-                Some(rest) if stderr.len() >= VIDEO_COMMAND_TEXT_BYTES => {
-                    tokio::io::copy(rest, &mut tokio::io::sink())
-                        .await
-                        .map(|_| ())
-                        .map_err(MediaConnectorError::DecodeIo)
-                }
-                _ => Ok(()),
-            }
-        },
+        read_decoder_text(&mut stderr_pipe, &mut stderr),
     );
     let timeout = video_process_timeout();
     let ended = time::timeout(timeout, run).await;
@@ -4195,9 +4401,52 @@ async fn run_video_command_output_with_reservation(
     }
 }
 
+/// Reads `pipe` to its end, or to `limit` bytes, into `bytes`.
+pub(crate) async fn read_pipe(
+    pipe: &mut Option<impl AsyncReadExt + Unpin>,
+    bytes: &mut Vec<u8>,
+    limit: usize,
+) -> Result<(), MediaConnectorError> {
+    if let Some(pipe) = pipe {
+        pipe.take(u64::try_from(limit).unwrap_or(u64::MAX))
+            .read_to_end(bytes)
+            .await
+            .map_err(MediaConnectorError::DecodeIo)?;
+    }
+    Ok(())
+}
+
+/// Reads the diagnostics of a decoder command into `text`: the first
+/// [`VIDEO_COMMAND_TEXT_BYTES`] are kept. A text that fills what is kept may
+/// go on: the rest is read and dropped, as a full pipe nobody reads holds
+/// the command until the timeout.
+pub(crate) async fn read_decoder_text(
+    pipe: &mut Option<impl AsyncReadExt + Unpin>,
+    text: &mut Vec<u8>,
+) -> Result<(), MediaConnectorError> {
+    read_pipe(pipe, text, VIDEO_COMMAND_TEXT_BYTES).await?;
+    match pipe {
+        Some(rest) if text.len() >= VIDEO_COMMAND_TEXT_BYTES => {
+            tokio::io::copy(rest, &mut tokio::io::sink())
+                .await
+                .map(|_| ())
+                .map_err(MediaConnectorError::DecodeIo)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// What a client reads of an external decoder that exited with a failure,
+/// one sentence for a video and an audio input alike. The decoder's own
+/// text stays in the caller's log line.
+pub(crate) fn external_decode_failed(program: &str) -> String {
+    format!("{program} could not decode the input")
+}
+
 /// [`run_video_command_output`] for a command whose exit status is the
 /// decoder's verdict on the clip: a failure is the media's
-/// ([`MediaConnectorError::VideoDecode`]), with the decoder's stderr.
+/// ([`MediaConnectorError::VideoDecode`]) and reads
+/// [`external_decode_failed`]; the decoder's stderr goes to a debug line.
 async fn run_video_command_checked(
     command: Command,
     program: &'static str,
@@ -4214,9 +4463,13 @@ async fn run_video_command_checked(
     )
     .await?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(MediaConnectorError::VideoDecode(format!(
-            "{program} failed: {stderr}"
+        debug!(
+            program,
+            stderr = %String::from_utf8_lossy(&output.stderr),
+            "external video decode failed"
+        );
+        return Err(MediaConnectorError::VideoDecode(external_decode_failed(
+            program,
         )));
     }
     Ok(output)
@@ -5961,7 +6214,8 @@ fn validate_max_long_side_pixel(value: Option<u32>) -> Result<(), MediaConnector
 /// An icon file is read as the PNG its chosen entry holds, when it holds one
 /// (`ico_png_entry`). AVIF is not decoded: no decoder for it is among the
 /// crate's dependencies, and such a file is refused with a typed error that
-/// names the format.
+/// names the format. OpenEXR, Radiance HDR and farbfeld are refused the same
+/// way: their decoders are left out of the build.
 ///
 /// `header_orientation` is the tag [`read_image_header`] read from these
 /// bytes, when the caller holds it: the JPEG path then applies it without

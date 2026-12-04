@@ -68,6 +68,7 @@ use smg_service_discovery::{export_manifest, start_service_discovery, RuntimeDis
 // with them; callers read them as `server::http_client()` and its siblings.
 pub use smg_worker::connection::client_factory::{
     blocking_http_client, http_client, http_client_builder, install_crypto_provider,
+    worker_client_builder,
 };
 use smg_worker::{
     connection::engine::EngineConnector,
@@ -98,7 +99,10 @@ use crate::{
         discovery::{start_mesh_discovery, MeshDiscoveryConfig},
         MeshAdapters,
     },
-    middleware::{self, inert::InertLayer, AdmissionQueue, AuthConfig},
+    middleware::{
+        self, inert::InertLayer, tenant_resolution::TakenRouteRequestMeta, AdmissionQueue,
+        AuthConfig,
+    },
     observability::{
         heap_profile, history_metrics, inflight_tracker::InFlightRequestTracker, logging,
         logging::LoggingConfig, metrics, metrics::PrometheusConfig, metrics_server, otel_trace,
@@ -747,36 +751,42 @@ async fn v1_realtime_ws(
     state.router.route_realtime_ws(req, &model).await
 }
 
+// A realtime set-up's handler takes the caller's meta off the request and
+// lends it to its route: the set-up charges no tenant, and Grand Central
+// alone reads its caller.
 async fn v1_realtime_session(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    TakenRouteRequestMeta(caller): TakenRouteRequestMeta,
     ValidatedJson(body): ValidatedJson<RealtimeSessionCreateRequest>,
 ) -> Response {
     state
         .router
-        .route_realtime_session(Some(&headers), &body)
+        .route_realtime_session(Some(&headers), caller.as_ref(), &body)
         .await
 }
 
 async fn v1_realtime_client_secret(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    TakenRouteRequestMeta(caller): TakenRouteRequestMeta,
     ValidatedJson(body): ValidatedJson<RealtimeClientSecretCreateRequest>,
 ) -> Response {
     state
         .router
-        .route_realtime_client_secret(Some(&headers), &body)
+        .route_realtime_client_secret(Some(&headers), caller.as_ref(), &body)
         .await
 }
 
 async fn v1_realtime_transcription_session(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    TakenRouteRequestMeta(caller): TakenRouteRequestMeta,
     ValidatedJson(body): ValidatedJson<RealtimeTranscriptionSessionCreateRequest>,
 ) -> Response {
     state
         .router
-        .route_realtime_transcription_session(Some(&headers), &body)
+        .route_realtime_transcription_session(Some(&headers), caller.as_ref(), &body)
         .await
 }
 
@@ -1999,12 +2009,20 @@ async fn start_observability(
         config.router_config.clone(),
     );
 
+    // The metrics and probe listeners take the bounds the data listener holds
+    // on a connection that carries no request (see `serve_listeners`).
+    let side_timeouts = ConnectionTimeouts::from_secs(
+        config.router_config.header_read_timeout_secs,
+        config.router_config.idle_connection_timeout_secs,
+    );
+
     if let (Some(handle), Some(prometheus_config)) = (metrics_handle, &config.prometheus_config) {
         let (_metrics_addr, _server_handle) = metrics_server::start_metrics_server(
             handle,
             prometheus_config.host.clone(),
             prometheus_config.port,
             app_context.policy_registry.engine(),
+            side_timeouts,
         )
         .await?;
         runtime_metrics::spawn_observer();
@@ -2016,8 +2034,12 @@ async fn start_observability(
     );
 
     if let Some(probe_port) = config.router_config.health_check_port {
-        let probe_addr =
-            start_probe_listener(&config.router_config.host, probe_port, probe_state.clone())?;
+        let probe_addr = start_probe_listener(
+            &config.router_config.host,
+            probe_port,
+            probe_state.clone(),
+            side_timeouts,
+        )?;
         info!("Probe listener started on {probe_addr} (--health-check-port {probe_port})");
     }
     Ok(probe_state)
@@ -3089,6 +3111,8 @@ pub async fn startup_with(
     let admin_handle_clone = admin_handle.clone();
     let admin_stop = admin_handle.clone();
     let inflight_tracker = app_context.inflight_tracker.clone();
+    // The gateway's own engine, whose admission step the shutdown closes.
+    let engine = app_context.policy_registry.engine();
     let budget = ShutdownBudget::from_grace_secs(
         config.shutdown_grace_period_secs,
         config.shutdown_settle_secs,
@@ -3102,6 +3126,14 @@ pub async fn startup_with(
     )]
     let shutdown = spawn(async move {
         shutdown_signal().await;
+        // The shutdown's first act: the engine closes the admission step of
+        // its policy spec. A request that waits on a ticket is answered the
+        // shutdown's 503 now, and none is held from here on, so no held
+        // request stands in the drain's way. With no engine nothing is
+        // closed, and the shutdown below runs as it did.
+        if let Some(engine) = engine {
+            engine.close_admission();
+        }
         // The mesh hears of the stop first: `Leaving` goes to the live
         // members during the settle window (the broadcast is bounded by 3 s,
         // then a second for propagation, then the gossip loop stops), so
@@ -4105,8 +4137,9 @@ mod serve_together_tests {
 /// small streaming writes need not wait for outstanding data to be
 /// acknowledged, and the connections that carry no request bounded (see
 /// [`connection_timeouts`]). This changes no HTTP payload; the separately
-/// configured TLS listener gets the same through [`tls_acceptor`].
-fn http_acceptor(
+/// configured TLS listener gets the same through [`tls_acceptor`], and the
+/// metrics and probe listeners serve through this one.
+pub(crate) fn http_acceptor(
     timeouts: ConnectionTimeouts,
 ) -> ConnectionTimeoutAcceptor<axum_server::accept::NoDelayAcceptor> {
     ConnectionTimeoutAcceptor::new(axum_server::accept::NoDelayAcceptor::new(), timeouts)

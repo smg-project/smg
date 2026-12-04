@@ -40,6 +40,7 @@ impl Decided {
                 decision,
                 lease,
                 encode,
+                minted: _,
             } => decided(id, term, &decision, lease.as_ref(), encode),
             Self::Frame(frame) => frame,
         }
@@ -545,6 +546,32 @@ fn a_frame_keeps_the_number_its_request_names_its_worker_by() {
     assert_eq!(said(widest, single), (false, widest));
 }
 
+/// The profile a frame's request names is kept whole, as its bytes came,
+/// and is one of the words few frames say: a frame that names none reads
+/// as none. The longest name is 256 bytes, and a longer one is refused by
+/// the field's name.
+#[test]
+fn a_frame_keeps_the_profile_its_request_names_inside_its_range() {
+    let naming = |name: &[u8]| {
+        let mut frame = full();
+        frame.named_profile = name.to_vec();
+        Checked::new(frame)
+    };
+    let said = |name: &[u8]| {
+        let frame = naming(name).expect("a name inside its range");
+        let kept = frame.named_profile().to_vec();
+        (frame.says_more(), frame.names_profile(), kept)
+    };
+    assert_eq!(said(b""), (false, false, Vec::new()));
+    assert_eq!(said(b"turns"), (true, true, b"turns".to_vec()));
+    assert_eq!(said(&[0xff, 0]), (true, true, vec![0xff, 0]));
+    let longest = vec![b'n'; 256];
+    assert_eq!(said(&longest), (true, true, longest.clone()));
+    let longer = [longest, vec![b'n']].concat();
+    let refused = naming(&longer).err();
+    assert_eq!(refused, Some(Refusal::OutOfRange("named_profile")));
+}
+
 /// A demand as a case's frame states it, each part a value of its own,
 /// and the engine's demand it reads as.
 fn demanded() -> (proto::Demands, Demands) {
@@ -555,6 +582,7 @@ fn demanded() -> (proto::Demands, Demands) {
         input_window: 4_096,
         output_window: 512,
         decoding: 3,
+        realtime: true,
     };
     let read = Demands {
         runtime: 7,
@@ -563,6 +591,7 @@ fn demanded() -> (proto::Demands, Demands) {
         input_window: 4_096,
         output_window: 512,
         decoding: 3,
+        realtime: true,
     };
     (stated, read)
 }
@@ -701,6 +730,35 @@ fn a_decode_of_zero_is_refused_by_its_field() {
     frame.decode_of = Some(0);
     let refused = Checked::new(frame).err();
     assert_eq!(refused, Some(Refusal::OutOfRange("decode_of")));
+}
+
+/// A frame keeps the ticket its request holds, a word few frames say. No
+/// ticket has the number 0, and a frame that asks a lease's decode side
+/// holds none: each is refused by the field. A frame its stream says is of
+/// a gateway that takes no ticket reads as one that states none. That
+/// word is no rare one: every frame of an older session bears it.
+#[test]
+fn a_frame_keeps_its_ticket_and_one_of_an_older_session_states_none() {
+    let stated = |ticket: Option<u64>, of: Option<u64>| {
+        let mut frame = full();
+        (frame.ticket, frame.decode_of) = (ticket, of);
+        Checked::new(frame)
+    };
+    let said = |frame: &Checked| (frame.says_more(), frame.ticket(), frame.takes_tickets());
+    let ticket = 3 << 32 | 7;
+    let none = stated(None, None).expect("a frame that states no ticket");
+    assert_eq!(said(&none), (false, None, true));
+    let mut held = stated(Some(ticket), None).expect("a frame that states its ticket");
+    assert_eq!(said(&held), (true, Some(ticket), true));
+    let last = stated(Some(u64::MAX), None).expect("the widest number");
+    assert_eq!(last.ticket(), Some(u64::MAX));
+
+    let out_of_range = Some(Refusal::OutOfRange("ticket"));
+    assert_eq!(stated(Some(0), None).err(), out_of_range);
+    assert_eq!(stated(Some(ticket), Some(1 << 32 | 9)).err(), out_of_range);
+
+    held.say_no_ticket();
+    assert_eq!(said(&held), (false, None, false), "no rare word is left");
 }
 
 /// The full frame at `phase` with the items of an encode request: `keys`

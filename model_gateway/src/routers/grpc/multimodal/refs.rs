@@ -585,28 +585,41 @@ pub(crate) fn resolve_mm_processing_for(
         MmProcessingMode::Router => (MmProcessing::Router, "config"),
         MmProcessingMode::Worker => {
             let hinted = plan_carries_hints(plan)?;
+            let sets_detail = placeholders.resizes_source_images() && plan_sets_detail(plan);
+            let detail_forwarded = !sets_detail
+                || (!hinted
+                    && pool_accepts_prepared_input_detail(&registry.get_by_model(model_id)));
             // The hints (the long-side cap, the sampling rate) ride the
             // references to a fleet whose media-processing workers all apply
             // them. Otherwise they are knobs of the router's own pipeline: a
             // hinted request that pipeline can serve is preprocessed here, as
             // under `auto`; every other request keeps forwarding references.
-            // A hinted plan whose image sets its `detail` keeps that pipeline
-            // too: a reference has no field for it, and the worker would
-            // process the image at the default. So does one of a request
-            // pinned to SGLang, whose workers apply no hints.
-            if hinted
+            // For a family whose spec resizes source media by `detail`, a plan
+            // whose image or video sets a non-default `detail` keeps the router
+            // pipeline unless an unhinted prepared-input encode pool carries it
+            // via `ImageOption.detail`: ordinary media references have no field
+            // for `detail`, so forwarding would size the media at the default.
+            // So does a hinted request pinned to SGLang, whose workers apply no
+            // hints.
+            let hint_fallback = hinted
                 && (pins_sglang
-                    || plan_sets_image_detail(plan)
                     || !fleet_applies_hints(
                         registry,
                         model_id,
                         media_refs_pipeline_pin(plan, placeholders),
-                    ))
-            {
+                    ));
+            if hint_fallback || !detail_forwarded {
                 if !router_serves(plan, placeholders) {
                     return Err(MmRefsError::HintUnsupported);
                 }
-                (MmProcessing::Router, "hint_fallback")
+                (
+                    MmProcessing::Router,
+                    if hint_fallback {
+                        "hint_fallback"
+                    } else {
+                        "detail_fallback"
+                    },
+                )
             } else {
                 // A family the engine's processor does not expand still
                 // forwards when every media-processing worker of the model
@@ -637,6 +650,7 @@ pub(crate) fn resolve_mm_processing_for(
                 // push handoff processes them itself; its prefill/decode
                 // workers consume the identity and need no media processor.
                 let epd = pool_has_encode_worker(workers.iter());
+                let prepared_input_encode = pool_accepts_prepared_input_detail(&workers);
                 let push_encode = epd
                     && workers
                         .iter()
@@ -650,12 +664,18 @@ pub(crate) fn resolve_mm_processing_for(
                                     && worker_supports_ec_transfer(worker.as_ref())))
                                 && worker_accepts_media_refs(worker.as_ref())
                         });
-                let uniform = push_encode
+                let sets_detail = placeholders.resizes_source_images() && plan_sets_detail(plan);
+                let fleet_uniform = push_encode
                     || (!workers.is_empty()
                         && !epd
                         && workers
                             .iter()
                             .all(|worker| worker_accepts_media_refs(worker.as_ref())));
+                let uniform = if sets_detail {
+                    prepared_input_encode
+                } else {
+                    fleet_uniform
+                };
                 // The gateway's own pipeline on every worker expands any
                 // spec's anchor; a fleet mixing it with the engine's
                 // processors keeps the spec's opt-in.
@@ -677,6 +697,8 @@ pub(crate) fn resolve_mm_processing_for(
                             "auto_uniform"
                         },
                     )
+                } else if sets_detail && fleet_uniform {
+                    (MmProcessing::Router, "detail_fallback")
                 } else if epd {
                     (MmProcessing::Router, "auto_epd")
                 } else {
@@ -957,18 +979,40 @@ pub(crate) fn resolve_mm_processing(
     resolve_mm_processing_for(components, registry, model_id, plan, placeholders, false)
 }
 
-/// Whether an image of `plan` sets a `detail` other than the default
-/// (`auto`): the router's pipeline applies it, and a media reference has no
-/// field for it.
-fn plan_sets_image_detail(plan: &MediaPlan) -> bool {
+/// Whether an image or video part of `plan` sets a `detail` other than the
+/// default (`auto`): ordinary media references have no field for it, while
+/// prepared-input encoders carry it via `EncodeRequest.item_options`.
+fn plan_sets_detail(plan: &MediaPlan) -> bool {
     plan.parts().iter().any(|part| {
         matches!(
             part,
-            MediaContentPart::ImageUrl { detail: Some(detail), .. }
-                | MediaContentPart::ImageBase64 { detail: Some(detail), .. }
-                if *detail != ImageDetail::Auto
+            MediaContentPart::ImageUrl {
+                detail: Some(ImageDetail::Low | ImageDetail::High),
+                ..
+            } | MediaContentPart::ImageBase64 {
+                detail: Some(ImageDetail::Low | ImageDetail::High),
+                ..
+            } | MediaContentPart::VideoUrl {
+                detail: Some(ImageDetail::Low | ImageDetail::High),
+                ..
+            }
         )
     })
+}
+
+/// Whether `workers` is an encode pool whose encoders use `PreparedInput`
+/// (`EncodeRequest.item_options`), which forwards per-item `detail` on both
+/// images and videos.
+fn pool_accepts_prepared_input_detail(workers: &[Arc<dyn Worker>]) -> bool {
+    pool_has_encode_worker(workers.iter())
+        && workers
+            .iter()
+            .filter(|worker| *worker.worker_type() == WorkerType::Encode)
+            .all(|worker| {
+                PdProtocol::encode_handoff(worker.metadata().spec.runtime_type)
+                    == Some(EncodeHandoff::PreparedInput)
+                    && worker_accepts_media_refs(worker.as_ref())
+            })
 }
 
 /// Whether a part of `plan` carries a per-item hint, which only a worker that

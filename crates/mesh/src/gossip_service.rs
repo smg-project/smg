@@ -321,6 +321,18 @@ impl Gossip for GossipService {
             }
             Some(gossip::gossip_message::Payload::PingReq(PingReq { node: Some(node) })) => {
                 log::debug!("PingReq to node {} addr:{}", node.name, node.address);
+                // A relayed probe goes to a member this node holds, at the
+                // address it holds that member at, and to no other address.
+                let held = self
+                    .state
+                    .read()
+                    .get(&node.name)
+                    .is_some_and(|member| member.address == node.address);
+                if !held {
+                    return Err(Status::not_found(
+                        "PingReq names no member this node holds at that address",
+                    ));
+                }
                 // The probe sent on the asker's behalf carries no table: the
                 // asker's is not this node's to send, and the target's own
                 // answer is what the asker is waiting for.

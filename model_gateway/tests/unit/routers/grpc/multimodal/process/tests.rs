@@ -262,9 +262,9 @@ fn the_pool_queue_stage_is_recorded_under_the_models_label() {
     );
 }
 
-/// A processor whose RGB path is refused its output; its frame path
-/// must not run.
-struct RefusedRgb;
+/// A processor whose RGB path refuses the clip with the error it holds; its
+/// frame path must not run.
+struct RefusedRgb(fn() -> TransformError);
 
 impl VisionPreProcessor for RefusedRgb {
     fn default_mean(&self) -> [f64; 3] {
@@ -297,7 +297,7 @@ impl VisionPreProcessor for RefusedRgb {
         _: &[llm_multimodal::RgbFrameRef<'_>],
         _: &VideoClipOptions,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        Err(TransformError::ReserveRefused("no room".to_string()))
+        Err((self.0)())
     }
 }
 
@@ -316,11 +316,71 @@ fn a_refused_rgb_clip_is_answered_without_the_frame_path() {
         "video-hash".to_string(),
     );
 
-    let error = preprocess_clip(&RefusedRgb, &video).expect_err("refused");
+    // Its output refused, and a shape its plan refuses: both are answered
+    // from the RGB path, with no copy of the frames and no second pass.
+    for (processor, text) in [
+        (
+            RefusedRgb(|| TransformError::ReserveRefused("no room".to_string())),
+            "no room",
+        ),
+        (
+            RefusedRgb(|| TransformError::ShapeError("no plan".to_string())),
+            "no plan",
+        ),
+    ] {
+        let error = preprocess_clip(&processor, &video).expect_err("refused");
+
+        assert_eq!(
+            error.to_string(),
+            format!("Video preprocessing failed: Shape error: {text}")
+        );
+    }
+}
+
+/// A processor with neither video path of its own: both trait defaults.
+struct NoVideoPath;
+
+impl VisionPreProcessor for NoVideoPath {
+    fn default_mean(&self) -> [f64; 3] {
+        [0.0; 3]
+    }
+    fn default_std(&self) -> [f64; 3] {
+        [1.0; 3]
+    }
+    fn calculate_num_tokens(&self, _: u32, _: u32) -> Result<usize, TransformError> {
+        Ok(1)
+    }
+    fn model_name(&self) -> &'static str {
+        "no-video"
+    }
+    fn preprocess(
+        &self,
+        _: &[&image::DynamicImage],
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        Err(TransformError::ShapeError("images".to_string()))
+    }
+}
+
+#[test]
+fn a_clip_for_a_processor_with_no_video_path_reads_the_frame_path_refusal() {
+    let frame = llm_multimodal::types::DecodedRgbFrame {
+        width: 1,
+        height: 1,
+        offset: 0,
+        len: 3,
+    };
+    let video = VideoClip::new_rgb(
+        llm_multimodal::types::DecodedRgbVideo::new(Bytes::from_static(&[0; 3]), vec![frame]),
+        Bytes::new(),
+        VideoSource::InlineBytes,
+        "video-hash".to_string(),
+    );
+
+    let error = preprocess_clip(&NoVideoPath, &video).expect_err("refused");
 
     assert_eq!(
         error.to_string(),
-        "Video preprocessing failed: Shape error: no room"
+        "Video preprocessing failed: Shape error: no-video does not support video preprocessing"
     );
 }
 
@@ -1364,6 +1424,7 @@ async fn a_requests_frame_count_samples_the_clip_the_gateway_fetches() {
         ] {
             let plan = MediaPlan::new([MediaContentPart::VideoUrl {
                 url: url.clone(),
+                detail: None,
                 uuid: None,
                 fps: None,
                 max_long_side_pixel: None,

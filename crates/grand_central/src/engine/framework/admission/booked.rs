@@ -1,0 +1,437 @@
+//! The parts an admission books on its pressure lines.
+//!
+//! **Which admission keeps a booking** ([`Hold::keeps`]): one under
+//! `enforce`, and one under `log-only` whose document states a `share`
+//! under 1, so that its count reads what `enforce` would hold. Under
+//! `log-only` at the whole share a part is judged by the booking's own
+//! rule with nothing booked ([`Lines::fits`]): requests that arrive
+//! together are each judged against the same room.
+//!
+//! A request of a held band that passes books its part on every line of
+//! its pools at once ([`Lines::book`]): one request and its prompt's
+//! tokens, as a count of sends takes them. The part stays in each line's
+//! use until its send is counted there, or until its request is given up
+//! ([`Admitted::unbook`]). So the room a load report opens is handed out
+//! once, and a line reads every request that is on its way to its workers.
+//!
+//! A booking is kept by the key of its request ([`Admitted::record`]): a
+//! single request's seed, a pair's lease. The key says which of the two
+//! it is ([`Key`]). The words of the request's lease end it, a pool at a
+//! time and each pool once, whichever word says so twice. A lease's guard
+//! says a word of each side it holds, at its drop too, so no booking
+//! outlives its request.
+
+use std::{
+    collections::hash_map::Entry,
+    sync::{
+        atomic::Ordering::{Acquire, Relaxed, Release},
+        Arc,
+    },
+};
+
+use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
+
+use super::{Admitted, Engine, LineRule, Lines, Part, Sums, CROSSED, UNLISTED, WAITS};
+pub(crate) use crate::engine::lease_events::{DECODE_POOL as DECODES, FIRST_POOL as FIRST};
+use crate::{
+    engine::{decision_engine::HeldDecision, lease_events, view::Phase},
+    stages::cost_terms::Coefficients,
+};
+
+/// What an admission's document says of the requests it holds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Hold {
+    /// Whether the admission holds requests (`mode: enforce`). Under
+    /// `log-only` it counts what it would hold.
+    pub(crate) enforce: bool,
+    /// The part of a line's room this host may use (`share`): the whole
+    /// of it for a host that reads no share.
+    pub(crate) share: f64,
+    /// The longest a ticket waits, in milliseconds (`queue_timeout_ms`).
+    pub(crate) queue_timeout_ms: u32,
+    /// The most tickets the admission holds in one host (`queue_size`).
+    pub(crate) queue_size: u16,
+    /// The range a refusal's retry hint is drawn from, in seconds
+    /// (`retry_after_s`).
+    pub(crate) retry_after_s: (u16, u16),
+}
+
+impl Hold {
+    /// Whether a part that passes stays booked until its send: under
+    /// `enforce`, and under `log-only` at a `share` under 1. Such an
+    /// admission's document hears the words of its leases that end a
+    /// booking, which every request of the document pays for. Under
+    /// `log-only` at the whole share a part is judged with nothing
+    /// booked ([`Lines::fits`]), and the document pays none of it.
+    pub(crate) fn keeps(&self) -> bool {
+        self.enforce || self.share < 1.0
+    }
+}
+
+impl Lines {
+    /// What the admission's document says of the requests it holds.
+    pub(crate) const fn hold(&self) -> &Hold {
+        &self.hold
+    }
+
+    /// Whether a request of a held band passes with no word of the file
+    /// of tickets: no line is crossed, and no ticket waits.
+    pub(crate) fn open(&self) -> bool {
+        self.latch.load(Relaxed) == 0
+    }
+
+    /// Says whether a ticket of the admission waits for the model: the
+    /// word a request of a held band reads first ([`Self::open`]).
+    pub(crate) fn waits(&self, any: bool) {
+        if any {
+            self.latch.fetch_or(WAITS, Relaxed);
+        } else {
+            self.latch.fetch_and(!WAITS, Relaxed);
+        }
+    }
+
+    /// Whether a pool the lines read holds no worker at all: its lists
+    /// stand empty, or the last one that stood did. A pool whose workers
+    /// stand and are not counted, their reports stale, is staffed. So is
+    /// a pool between two lists of its host, by the count its last list
+    /// left ([`Self::unlisted`]).
+    pub(crate) fn unstaffed(&self) -> bool {
+        let pools = self.rules.iter().map(|rule| rule.pool);
+        pools.into_iter().any(|pool| {
+            let members = self.members.get(pool);
+            members.is_some_and(|members| members.load(Relaxed) & !UNLISTED == 1)
+        })
+    }
+
+    /// Whether no list of a pool the lines read stands, said once: the
+    /// host dropped the list that was asked, and no request was judged
+    /// over the next one yet. So it is where no request asked the lines
+    /// at all: a ticket that waits across a pushed document stands on
+    /// the later document's lines, which no request was judged over.
+    /// Such a pool's lines count no worker, and a request alone asks a
+    /// list. The word is taken at its read, and the next whole pass of
+    /// the lines says it again while it holds: the file of tickets gives
+    /// one ticket its turn by it, whose request has the list asked.
+    pub(crate) fn unlisted(&self) -> bool {
+        let mut said = false;
+        for rule in self.rules.iter() {
+            let Some(members) = self.members.get(rule.pool) else {
+                continue;
+            };
+            // The word is taken by the call that reads it set.
+            if members.load(Relaxed) & UNLISTED != 0 {
+                said |= members.fetch_and(!UNLISTED, Relaxed) & UNLISTED != 0;
+            }
+        }
+        said
+    }
+
+    /// The lines' number, which no other lines of the process have.
+    pub(crate) const fn number(&self) -> u64 {
+        self.number
+    }
+
+    /// Whether a booking weighs on a line: a line's sum names a `sent.`
+    /// term. Where none does, a part adds nothing to any line, and no
+    /// count of sends ends it: the admission books none.
+    pub(crate) fn prices_sends(&self) -> bool {
+        let priced = |terms: &Coefficients| terms.sent_requests != 0.0 || terms.sent_tokens != 0.0;
+        self.rules.iter().any(|rule| priced(&rule.terms))
+    }
+
+    /// Books `part` on the lines of `pools` where no line is crossed and
+    /// every line holds with it: the answer is whether it stands booked.
+    /// The part is tried first, and judged with what every other request
+    /// booked or tries: two requests never take the same room. A part
+    /// that is tried is in no line's use ([`Self::tried`]). It holds back
+    /// the other bookings, and no request and no pass reads a line as at
+    /// its limit by it: a part that is taken back the next instant
+    /// crosses no line. A part that holds is booked ahead of the end of
+    /// its try, so a read finds it tried or booked, and never in neither.
+    ///
+    /// This host uses its share of a line's room at the most (`share`):
+    /// what it added since the workers' reports, sent, booked or tried,
+    /// stays under that share of the limit less what the reports hold. A
+    /// part over a line's whole limit fits where the line stands at or
+    /// under its reopen mark, and under its limit. A line
+    /// found at its limit is marked crossed here, where it counts a
+    /// worker: the next request then reads the latch alone. A pool that a
+    /// restate left with nobody has no room either, and no request marks
+    /// it: that crossing is its pass's word, and its first counted worker
+    /// ends it.
+    pub(crate) fn book(&self, part: Part, pools: u8) -> bool {
+        of_pools(&self.tried, pools).for_each(|sums| sums.add(part));
+        let holds = self.latch.load(Relaxed) & CROSSED == 0 && self.holds_booked(part, pools, true);
+        if holds {
+            of_pools(&self.booked, pools).for_each(|sums| sums.add(part));
+        }
+        of_pools(&self.tried, pools).for_each(|sums| sums.end(part));
+        holds
+    }
+
+    /// Whether `part` would stand booked on the lines of `pools`, by
+    /// [`Self::book`]'s own rule, with nothing tried and nothing booked:
+    /// the judgment of an admission that keeps no booking
+    /// ([`Hold::keeps`]). It writes no sum, so requests that arrive
+    /// together are each judged against the same room. A line found at
+    /// its limit is marked crossed, as a booking marks it.
+    ///
+    /// No part is ever tried or booked on such an admission's lines, so
+    /// the sums of both are not read. In line at the step, whose caller
+    /// settles which admission it serves: a road that keeps a booking
+    /// holds none of it.
+    #[inline(always)]
+    pub(crate) fn fits(&self, part: Part, pools: u8) -> bool {
+        self.latch.load(Relaxed) & CROSSED == 0 && self.holds_booked(part, pools, false)
+    }
+
+    /// Ends a booking of `part` on the lines of `pools`.
+    pub(crate) fn unbook(&self, part: Part, pools: u8) {
+        of_pools(&self.booked, pools).for_each(|sums| sums.end(part));
+    }
+
+    /// What the requests that try to book add to a line, the one that
+    /// asks among them ([`Self::book`]). No line's use counts it
+    /// ([`Self::added`]).
+    fn tried(&self, rule: &LineRule) -> f64 {
+        let tried = &self.tried[rule.pool];
+        let (requests, tokens) = (tried.requests.load(Acquire), tried.tokens.load(Acquire));
+        requests as f64 * rule.terms.sent_requests + tokens as f64 * rule.terms.sent_tokens
+    }
+
+    /// The sends counted to a line's pool since its workers' restates:
+    /// all that this host added to a line no part is booked on
+    /// ([`Self::added`], less the booked parts).
+    fn sent(&self, rule: &LineRule) -> f64 {
+        let since = &self.since[rule.pool];
+        let (requests, tokens) = (since.requests.load(Acquire), since.tokens.load(Acquire));
+        requests as f64 * rule.terms.sent_requests + tokens as f64 * rule.terms.sent_tokens
+    }
+
+    /// Whether every line holds with `part` booked on the lines of
+    /// `pools`. `own` says whether the part stands among the tried ones,
+    /// as [`Self::book`] puts it there. Where it does not
+    /// ([`Self::fits`]), the part is counted beside what the line holds,
+    /// and no tried or booked part is read: the lines hold none. In line
+    /// at its two callers, each with its own word settled: one rule in
+    /// the source, and the booking's road reads no word of the other.
+    #[inline(always)]
+    fn holds_booked(&self, part: Part, pools: u8, own: bool) -> bool {
+        let mut holds = true;
+        for (rule, sums) in self.rules.iter().zip(&self.sums) {
+            // A line of a pool the request books nothing on reads no part.
+            let asked = if pools & (1 << rule.pool) == 0 {
+                0.0
+            } else {
+                rule.asked(part)
+            };
+            // The stations in the order a part passes them: tried, then
+            // booked and sent ([`Self::added`]), then what the workers
+            // held and the limit as one restate left the two
+            // ([`Self::used`]). A part moves on by an add to the next
+            // station ahead of its end at the one it leaves.
+            let (tried, added) = if own {
+                (self.tried(rule), self.added(rule))
+            } else {
+                (0.0, self.sent(rule))
+            };
+            let (held, limit) = sums.whole();
+            // The line's use, as the judge reads it: no tried part.
+            let used = held + added;
+            let full = used >= limit;
+            // The mark is a counted line's: its limit is above zero. A mark
+            // stored behind an empty line's first worker would hold that
+            // line to its reopen mark: an empty pool's crossing is its
+            // pass's.
+            if full && limit > 0.0 && !sums.crossed.swap(true, Relaxed) {
+                // The close releases the mark: a pass whose open writes
+                // over this close reads the flag set behind it.
+                self.latch.fetch_or(CROSSED, Release);
+            }
+            holds &= !full
+                && if asked > limit {
+                    // The parts that the other requests try.
+                    let others = if own {
+                        used + tried - asked
+                    } else {
+                        used + tried
+                    };
+                    others <= rule.reopen * limit
+                } else {
+                    let with = if own {
+                        added + tried
+                    } else {
+                        added + tried + asked
+                    };
+                    with <= self.hold.share * (limit - held)
+                };
+        }
+        holds
+    }
+}
+
+/// The sums of `sums` that the pools of `pools` name.
+fn of_pools(sums: &[Sums; 2], pools: u8) -> impl Iterator<Item = &Sums> {
+    let named = move |(pool, _): &(usize, &Sums)| pools & (1 << pool) != 0;
+    sums.iter().enumerate().filter(named).map(|(_, sums)| sums)
+}
+
+/// How many locks the bookings stand under: a request takes the one of
+/// its key.
+const SHARDS: usize = 16;
+
+/// One part that stands booked: the lines it is booked on, and the pools
+/// that still book it.
+#[derive(Debug)]
+struct Booking {
+    lines: Arc<Lines>,
+    part: Part,
+    pools: u8,
+}
+
+/// The key a booking is kept under: its request's seed, or the number of
+/// its request's lease. The value says which of the two it is. A host
+/// states a request's seed and a store mints a lease's number, so one
+/// number may be both: a booking kept under the one is never found under
+/// the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Key {
+    /// A request's seed: a single request's, and under a controller each
+    /// request's until its lease is filed.
+    Seed(u64),
+    /// The number of a request's lease: a pair's, and under a controller
+    /// each request's from its filing on.
+    Lease(u64),
+}
+
+/// The parts that stand booked under one engine, by the key of each one's
+/// request.
+#[derive(Debug, Default)]
+pub(super) struct Bookings([Mutex<FxHashMap<Key, Booking>>; SHARDS]);
+
+impl Bookings {
+    fn of(&self, key: Key) -> &Mutex<FxHashMap<Key, Booking>> {
+        // A seed's low bits are drawn, and a lease's number counts up.
+        let (Key::Seed(number) | Key::Lease(number)) = key;
+        let at = usize::try_from(number % SHARDS as u64).unwrap_or(0);
+        &self.0[at % SHARDS]
+    }
+}
+
+impl Admitted {
+    /// Whether an admission of the document keeps a booking
+    /// ([`Hold::keeps`]): such a document takes the release of a lease,
+    /// which ends a booking.
+    pub(crate) fn holds(&self) -> bool {
+        self.held_bands().is_some()
+    }
+
+    /// The bands that the document's admissions which keep a booking hold
+    /// ([`Hold::keeps`]), as one range over each one's, both ends
+    /// inclusive: `None` where no admission keeps one. A request of a band
+    /// outside the range books on none of them.
+    pub(crate) fn held_bands(&self) -> Option<(i32, i32)> {
+        let holding = self.admissions.iter().filter(|of| of.hold.keeps());
+        let bands = holding.map(|of| of.bands);
+        bands.reduce(|(least, most), (low, high)| (least.min(low), most.max(high)))
+    }
+
+    /// Keeps the booking of `part` on `lines`' pools `pools` under `key`,
+    /// so that the words of its request's lease end it
+    /// ([`Self::unbook`]). The answer is whether it is kept: no, where a
+    /// booking stands under the key already, as under a host that states
+    /// one seed for two requests. Its caller ends a booking that is not
+    /// kept at once.
+    pub(crate) fn record(&self, key: Key, lines: &Arc<Lines>, part: Part, pools: u8) -> bool {
+        match self.bookings.of(key).lock().entry(key) {
+            Entry::Occupied(_) => false,
+            Entry::Vacant(free) => {
+                free.insert(Booking {
+                    lines: Arc::clone(lines),
+                    part,
+                    pools,
+                });
+                true
+            }
+        }
+    }
+
+    /// Ends the booking under `key` on those of `pools` it still books:
+    /// its part leaves their lines. A pool ends once, whatever word says
+    /// it again, and a key that keeps no booking ends nothing: a lease of
+    /// an earlier document's engine, or a request that booked none.
+    pub(crate) fn unbook(&self, key: Key, pools: u8) {
+        let mut kept = self.bookings.of(key).lock();
+        let Some(booking) = kept.get_mut(&key) else {
+            return;
+        };
+        booking.lines.unbook(booking.part, booking.pools & pools);
+        booking.pools &= !pools;
+        if booking.pools == 0 {
+            kept.remove(&key);
+        }
+    }
+
+    /// Moves the booking kept under the seed `seed` to the number `lease`
+    /// of its request's lease. A controller keeps a request's booking
+    /// under its seed at the decision ([`Self::record`]). From the filing
+    /// on it keeps it under the lease's number: the words the file tells
+    /// of that lease end it there ([`Self::unbook`]). Nothing moves where
+    /// no booking stands under the seed.
+    ///
+    /// Another request's seed that reads as the lease's number is another
+    /// key ([`Key`]). Its booking stands where it stood, and the words of
+    /// that lease never reach it. A lease whose own number keeps a booking
+    /// already takes no second: the moved one ends at once.
+    #[cfg(feature = "controller")]
+    pub(crate) fn rekey(&self, seed: u64, lease: u64) {
+        let (from, to) = (Key::Seed(seed), Key::Lease(lease));
+        let Some(booking) = self.bookings.of(from).lock().remove(&from) else {
+            return;
+        };
+        match self.bookings.of(to).lock().entry(to) {
+            Entry::Occupied(_) => booking.lines.unbook(booking.part, booking.pools),
+            Entry::Vacant(free) => {
+                free.insert(booking);
+            }
+        }
+    }
+
+    /// Ends, on the pools `pools`, the booking of the request `held`
+    /// lends, where its pick bears the word of one
+    /// ([`lease_events::booked`]): a side of the request was given up, or
+    /// left with its prefill. Out of line and cold: a release reads the
+    /// held decision here alone.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn ended(&self, held: &HeldDecision<'_>, pools: u8) {
+        if let Some(key) = lease_events::booked(held.decision, held.lease) {
+            self.unbook(key, pools);
+        }
+    }
+
+    /// The lines of the admission named `name` for `model`, where the
+    /// bindings that take the model's requests at `phase` name that
+    /// admission and it holds requests: made where the model was not
+    /// asked yet, so a ticket that waits under an earlier document keeps
+    /// its place under this one.
+    pub(crate) fn room(
+        &self,
+        engine: &Engine,
+        name: &str,
+        model: &str,
+        phase: Phase,
+    ) -> Option<Arc<Lines>> {
+        let (admission, ..) = engine.admission_for(model, phase)?;
+        let of = self.admissions.get(admission)?;
+        if *of.name != *name || !of.hold.enforce {
+            return None;
+        }
+        self.lines(admission, model)
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/engine/framework/admission/booked/tests.rs"]
+pub(crate) mod tests;

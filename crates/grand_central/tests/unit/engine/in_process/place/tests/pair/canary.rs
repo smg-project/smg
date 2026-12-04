@@ -15,19 +15,32 @@ use crate::{
 };
 
 /// The labels of the binding's own two profiles, and of its canary's.
-const OWN: [&str; 2] = ["prefill", "decode"];
-const NEXT: [&str; 2] = ["next-prefill", "next-decode"];
+pub(crate) const OWN: [&str; 2] = ["prefill", "decode"];
+pub(crate) const NEXT: [&str; 2] = ["next-prefill", "next-decode"];
 
 /// The canary's header, carried.
-const CARRIED: [(&str, &str); 1] = [("x-canary", "on")];
+pub(crate) const CARRIED: [(&str, &str); 1] = [("x-canary", "on")];
+
+/// The maker of a picker under `name` that takes the worker at `place` of
+/// the ones its profile's filters left.
+pub(crate) fn taking(
+    name: &'static str,
+    place: usize,
+) -> impl Fn() -> Box<dyn Picker> + Send + Sync + 'static {
+    move || -> Box<dyn Picker> {
+        Box::new(Takes {
+            name,
+            rule: Rule::Place(place),
+            asked: Arc::default(),
+            named: Arc::default(),
+            heard: Arc::default(),
+        })
+    }
+}
 
 /// An engine under the stock pair document, whose caller asks a pair's
-/// decode again behind its prefill. The binding's own profile of a side
-/// takes the first worker of the side's list. Its canary names a profile
-/// for each side of `named`, which takes the second, and decides the pairs
-/// `by` names. The catalog says that its host hands a later decode its
-/// pair's first decision and that it states a request's tenant, and the
-/// view lists the canary's header first.
+/// decode again behind its prefill, with a canary on its binding
+/// ([`canaried_under`]).
 fn canaried(named: [bool; 2], by: &str) -> &'static InProcess {
     canaried_where(named, by, false)
 }
@@ -36,24 +49,38 @@ fn canaried(named: [bool; 2], by: &str) -> &'static InProcess {
 /// a request names: the binding says `override: allowed`, and the catalog
 /// says that word too.
 fn canaried_where(named: [bool; 2], by: &str, names: bool) -> &'static InProcess {
-    let taking = |name: &'static str, place: usize| {
-        move || -> Box<dyn Picker> {
-            Box::new(Takes {
-                name,
-                rule: Rule::Place(place),
-                asked: Arc::default(),
-                named: Arc::default(),
-                heard: Arc::default(),
-            })
-        }
-    };
-    let catalog = StageRegistry::builtin().following_first_decisions();
-    let mut catalog = catalog.stating_tenants();
     let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-    document.generation = 1;
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let mut catalog = StageRegistry::builtin();
+    if names {
+        document.bindings[0].profile_override = Override::Allowed;
+        catalog = catalog.naming_profiles();
+    }
+    canaried_under(document, catalog, named, by)
+}
+
+/// An engine under `document`, whose one binding pairs a prefill with a
+/// decode, over `catalog` and the pickers this adds to it. The binding's
+/// own profile of a side takes the first worker of the side's list. Its
+/// canary names a profile
+/// for each side of `named`, which takes the second, and decides the pairs
+/// `by` names. A side the document's canary names already stands beside
+/// them: the encode side of an `epd` document. The catalog says that its
+/// host hands a later decode its
+/// pair's first decision and that it states a request's tenant, and the
+/// view lists the canary's header first.
+pub(crate) fn canaried_under(
+    mut document: PolicySpec,
+    catalog: StageRegistry,
+    named: [bool; 2],
+    by: &str,
+) -> &'static InProcess {
+    let catalog = catalog.following_first_decisions();
+    let mut catalog = catalog.stating_tenants();
+    document.generation = 1;
     document.view.headers.insert(0, "x-canary".to_owned());
-    let mut sides = BTreeMap::new();
+    let ahead = document.bindings[0].canary.take();
+    let mut sides = ahead.map_or_else(BTreeMap::new, |canary| canary.profiles);
     for (at, side) in OWN.into_iter().enumerate() {
         let (own, next) = (["takes-prefill", "takes-decode"][at], NEXT[at]);
         for (name, place) in [(own, 0), (next, 1)] {
@@ -68,17 +95,13 @@ fn canaried_where(named: [bool; 2], by: &str, names: bool) -> &'static InProcess
             let mut twin = profile.clone();
             twin.pick = next.into();
             document.profiles.insert(next.to_owned(), twin);
-            sides.insert(side, next);
+            sides.insert(side.to_owned(), next.to_owned());
         }
     }
     let sides = serde_json::to_string(&sides).expect("the sides");
     let canary = format!(r#"{{ "profiles": {sides}, {by} }}"#);
     document.bindings[0].canary = serde_json::from_str(&canary).ok();
     assert!(document.bindings[0].canary.is_some(), "{canary}");
-    if names {
-        document.bindings[0].profile_override = Override::Allowed;
-        catalog = catalog.naming_profiles();
-    }
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
     hosted(InProcess::new(spec.expect("a valid document")))
 }
@@ -163,10 +186,10 @@ fn a_placements_labels_follow_its_first_decision_to_its_decode_call() {
 
 /// A canary by `tenants` takes the pair of a request whose host states the
 /// tenant by its fingerprint alone ([`PlaceRequest::tenant_hash`]): a pair's
-/// request is made as a single request's is. A decode decided again reads
-/// the tenant off its own call's request, so the host states it at both
-/// calls. A request of another tenant is the binding's own, and so is one
-/// that states none.
+/// request is made as a single request's is. A decode decided again follows
+/// what its pair says and asks the canary nothing, whatever tenant its own
+/// call states. A request of another tenant is the binding's own, and so is
+/// one that states none.
 #[test]
 fn a_canary_by_tenants_takes_a_pair_whose_tenant_is_stated_by_its_fingerprint() {
     let engine = canaried([true; 2], r#""tenants": ["gold"]"#);

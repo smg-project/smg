@@ -704,7 +704,7 @@ async fn a_pairs_request_that_states_no_id_is_read_by_the_gateways_own_id() {
     let prefill = "http://127.0.0.1:19880".to_string();
     let decode = "http://127.0.0.1:19881".to_string();
     let mut config = RouterConfig::builder()
-        .prefill_decode_mode(vec![(prefill.clone(), None)], vec![decode.clone()])
+        .prefill_decode_mode(vec![(prefill, None)], vec![decode])
         .host("127.0.0.1")
         .port(0)
         .worker_startup_timeout_secs(5)
@@ -719,6 +719,9 @@ async fn a_pairs_request_that_states_no_id_is_read_by_the_gateways_own_id() {
     ];
     let gateway = AppTestContext::new_with_config(config, workers).await;
     let app = gateway.create_app();
+    // A worker binds another port where the one its config names is held,
+    // so the decision names the URL the harness bound for each.
+    let (prefill, decode) = (gateway.worker_url_for(19880), gateway.worker_url_for(19881));
 
     let (status, headers, answer) = sent(&app, generate_with_no_id()).await;
     assert_eq!(status, StatusCode::OK, "{answer}");

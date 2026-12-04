@@ -35,6 +35,12 @@ pub const PROTOCOL_VERSION: u32 = 3;
 /// and upgrades first.
 pub const PROTOCOL_FLOOR: u32 = PROTOCOL_VERSION - 1;
 
+/// The first protocol version whose gateways hold requests: a session
+/// that speaks it takes a queue ticket. A controller issues no ticket over
+/// an older session, and sheds the request where it would hold it.
+#[cfg(feature = "controller")]
+pub(crate) const TAKES_TICKETS: u32 = 3;
+
 /// The metadata entry a caller states its name in, on a listener that takes
 /// identities as told.
 pub const PRINCIPAL_ENTRY: &str = "x-smg-principal";
@@ -45,6 +51,21 @@ pub const PRINCIPAL_ENTRY: &str = "x-smg-principal";
 /// `ABORTED` for other ends too, in other words.
 #[cfg(any(feature = "follower", feature = "controller"))]
 pub(crate) const SESSION_REPLACED: &str = "a newer session of this gateway took this one's place";
+
+/// The first protocol version whose sessions take the pages behind a
+/// `Hello`: a gateway's link sends them to a controller that offers it,
+/// and a controller reads them on a session that speaks it.
+#[cfg(any(feature = "follower", feature = "controller"))]
+pub(crate) const PAGED_FROM: u32 = 3;
+
+/// The first word of the status a controller refuses a page of a `Hello`
+/// by: the frame's own name. A gateway's link reads a refusal of its pages
+/// by it. A controller reads the pages whole and can refuse the `Hello`
+/// behind them for another cause, a term floor above its term or a
+/// presence table at its ceiling: such a status names no page, under any
+/// code.
+#[cfg(any(feature = "follower", feature = "controller"))]
+pub(crate) const PAGE_NAMED: &str = "HelloPage";
 
 /// The store's key for the gateway whose session was authenticated as
 /// `subject`: the subject's fingerprint, never `0`, which is the embedded

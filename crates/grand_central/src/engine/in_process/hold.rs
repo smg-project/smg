@@ -1,0 +1,541 @@
+//! The admission step of an admission that holds requests (`mode:
+//! enforce`), in a host's own process.
+//!
+//! A request of a band the admission holds is judged ahead of its
+//! decision ([`step`]). It passes while no line is crossed, no ticket of
+//! its model waits and its part fits every line: its part is then booked
+//! on those lines at once, with no lock taken. Any other request of a held
+//! band goes to the engine's file of tickets ([`Tickets::admit`]): it
+//! takes a ticket, or it is refused at the cap and behind the close. The
+//! decision's third answer, a queue ticket, names it to the host, which
+//! waits for the ticket's turn and places the request again with it.
+//!
+//! **Under `log-only`** a request of a held band takes the same step and
+//! no ticket. Where an admission that holds requests sends it to the file
+//! of tickets, it is counted `would-hold` and decided at once with no part
+//! booked. At a pool that holds no worker it passes with nothing booked,
+//! as that file answers it. Under an admission that keeps a booking
+//! ([`Hold::keeps`]) a pass books its part and holds it to its send, as
+//! the next paragraph says. One at the whole `share` judges the part by
+//! the booking's own rule and books nothing ([`Lines::fits`]).
+//!
+//! **A booking's end.** A request that passes stays in each line's use
+//! until its send is counted there. Ahead of its decision the part is its
+//! step's own ([`Booking`]), which ends it at its drop: a decision that
+//! unwinds leaves no part booked. Behind the decision its pick bears the
+//! word ([`Targets::book`]), and the booking is kept by the key of its
+//! request ([`Admitted::record`]): a single request's seed, a pair's
+//! lease. The words of the lease end it, a pool at a time: a side's
+//! dispatch, where the count of sends takes it, a side's release, and a
+//! prefill's end that takes a decode with it which was never sent. A count
+//! of sends takes a pair's decode where the side is issued: with its
+//! prefill, at the pair's first decision, or at its decode call. So the
+//! decodes' part of a pair ends behind that decision
+//! ([`Booking::keep_pair`]) or that call ([`decode_taken`]), and only a
+//! decode that stands chosen books on to its send. A request the decision
+//! places nowhere ends its booking at once, and so does a side no count of
+//! sends takes the dispatch of. A sessions rule that keeps its picks from
+//! the profile would make such a side: the validator refuses that rule
+//! beside an admission that is on, so no request of this build meets one.
+//!
+//! **Who is asked.** A document one of whose admissions keeps a booking
+//! sends a made single request here behind the judge every admission's
+//! request passes ([`admitted::judge`]), and a pair of a band it holds at
+//! the pair's entry ([`super::pair::decided`]). A request is asked once a
+//! placing call: a decision the call makes again passes with no part
+//! booked, as a retry does. A request of an admission that keeps no
+//! booking is judged by the step inside that judge, and is decided on
+//! the road every other request takes.
+//!
+//! Of a host's own calls the placing calls alone take a ticket back. A
+//! request that its host decides by a maker of its own passes the same
+//! step, and that call hands no ticket back: such a host gives up each
+//! ticket it is answered. A pair at an entry that issues no lease is
+//! asked there under `log-only`, and its booking ends at once
+//! ([`admitted::pair_unleased`]).
+//!
+//! A controller decides by a maker of its own too. It states the ticket
+//! of a gateway's ask at an entry of its own, beside the request
+//! ([`Asker`]). A pair it decides is asked at that entry, ahead of the
+//! pair's decision. It issues the pair's sides behind that decision, at
+//! its filing: the pair's booking is kept whole until then
+//! ([`Booking::keep_unfiled`]). Its engine is built at the whole
+//! `share`, so its admission keeps a booking under `enforce` alone.
+//!
+//! [`Tickets::admit`]: super::tickets::Tickets::admit
+//! [`Targets::book`]: crate::engine::decision::Targets::book
+//! [`Admitted::record`]: crate::engine::framework::admission::Admitted::record
+//! [`Hold::keeps`]: crate::engine::framework::admission::Hold::keeps
+
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use smg_worker::load::state::LoadSnapshot;
+
+use super::{
+    admitted, binding_labels,
+    place::{first_ask, Made, Ticket},
+    tickets::{self, Asked},
+    Loaded, PoolMembers,
+};
+use crate::{
+    engine::{
+        decision::{Decision, Queue, Shed, ShedReason, Trace, ADMISSION, ADMISSION_CLOSED},
+        decision_engine::{DecideOutcome, Request, RequestMaker},
+        explain::shadow::Shadowed,
+        framework::admission::{booked::Key, Judged, Lines, Part, DECODES, FIRST},
+        lease_events,
+        view::RequestFacts,
+    },
+    store::GatewayId,
+    tracking::lease::{Lease, LeaseId, Side},
+};
+
+/// What a request's host says of the admission step beside the request.
+/// A host's own process says it by its placing call ([`Self::own`]). A
+/// controller says it of each ask of a gateway, at its own entry
+/// ([`Loaded::decide_without_lease_beside`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Asker {
+    /// The number of the ticket the request hands back.
+    pub(crate) ticket: Option<u64>,
+    /// The wait left to that ticket on its host's clock
+    /// ([`Asked::wait_left`]). A controller states none: its file keeps
+    /// each ticket's own deadline.
+    pub(crate) wait_left: Option<Duration>,
+    /// The word a new ticket's number is minted under
+    /// ([`Asked::minted_under`]).
+    pub(crate) minted_under: u64,
+    /// Whether the host holds requests ([`Asked::holds`]).
+    pub(crate) holds: bool,
+    /// The gateway whose request it is ([`Asked::gateway`]).
+    pub(crate) gateway: GatewayId,
+}
+
+impl Asker {
+    /// A host's own process: the ticket its placing call `carried`, a
+    /// number under the host's own word, and a host that holds. A spec
+    /// whose admission holds requests is refused for a host that does not
+    /// say so, so the step asks no second time.
+    pub(crate) fn own(carried: Option<Ticket>) -> Self {
+        Self {
+            ticket: carried.map(|ticket| ticket.id),
+            wait_left: carried.map(|ticket| Duration::from_micros(ticket.max_wait_micros.into())),
+            minted_under: LeaseId::OWN,
+            holds: true,
+            gateway: GatewayId::LOCAL,
+        }
+    }
+}
+
+/// No asker: what a host's own process hands a decision in the place of
+/// one, and the step then reads that host's own word ([`Asker::own`]). The
+/// value has no size: the call that decides a made single request passes
+/// no word for it. Handed as an option, the word cost a request whose
+/// profile reads a signal 6 instructions, counted with Callgrind.
+pub(super) struct NoAsker;
+
+impl From<NoAsker> for Option<&Asker> {
+    fn from(_: NoAsker) -> Self {
+        None
+    }
+}
+
+/// What the step says of a request ahead of its decision.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "matched where it is returned; a boxed answer would allocate at each held request"
+)]
+pub(super) enum Step<'m> {
+    /// The request is decided as ever: it is not its call's first
+    /// decision, or it passes with no part booked.
+    Go,
+    /// The request passes, and its part stands booked on the lines.
+    Booked(Booking<'m>),
+    /// The request is answered here: a ticket, or a refusal.
+    Answer(Decision),
+}
+
+/// A part that stands booked on an admission's lines, ahead of its
+/// request's decision. It ends the booking at its drop, on every pool it
+/// still books: a decision that unwinds leaves no part on the lines.
+/// Behind the decision the booking is kept under its request's key or
+/// ended ([`Self::keep`]).
+pub(super) struct Booking<'m> {
+    lines: &'m Arc<Lines>,
+    part: Part,
+    /// The pools the part still stands on by this value's word alone.
+    pools: u8,
+}
+
+impl Drop for Booking<'_> {
+    fn drop(&mut self) {
+        self.lines.unbook(self.part, self.pools);
+    }
+}
+
+impl Booking<'_> {
+    /// Keeps the booking behind `decision`, under `key`, or ends it:
+    /// `later` are the pools whose send a count takes behind this
+    /// decision. It is kept on the pools of `later` whose side's dispatch
+    /// a count of sends takes ([`lease_events::stages_hear`]): the pick
+    /// then bears the word ([`Targets::book`]), and the words of its lease
+    /// end the booking. Every other pool ends here, and so does the whole
+    /// booking of a decision that picks no worker, of a pick that takes no
+    /// word, and of a key that keeps a booking already.
+    ///
+    /// [`Targets::book`]: crate::engine::decision::Targets::book
+    fn keep(mut self, own: Loaded<'_, '_>, later: u8, key: Key, decision: &mut Decision) {
+        let hears = |side, pool| {
+            if later & pool != 0 && lease_events::stages_hear(decision, side) {
+                pool
+            } else {
+                0
+            }
+        };
+        let side = if self.pools & DECODES == 0 {
+            Side::Single
+        } else {
+            Side::Prefill
+        };
+        let heard = hears(side, FIRST) | hears(Side::Decode, DECODES);
+        let admitted = own.document.spec.engine().admitted();
+        if let (Decision::Pick(pick), Some(admitted)) = (decision, admitted) {
+            if heard != 0 && admitted.record(key, self.lines, self.part, heard) {
+                // The record's pools are its own from here.
+                self.pools &= !heard;
+                if !pick.targets.book() {
+                    // A pick that takes no word tells no end: its record
+                    // goes, and the pools it kept end with it.
+                    admitted.unbook(key, heard);
+                }
+            }
+        }
+        // The pools no record keeps end at this value's drop: all of them
+        // where none is kept.
+    }
+
+    /// Behind a pair's first decision and its issue: the booking is kept
+    /// under the pair's lease ([`Self::keep`]), or ended where the
+    /// decision placed no pair or issued no lease. The prefills' part
+    /// books on to the prefill's send. The decodes' part ends here, where
+    /// the decode was issued with its prefill: a count of sends took it at
+    /// that issue. It books on where the request sends its decode `later`:
+    /// that decode stands chosen.
+    pub(super) fn keep_pair(self, own: Loaded<'_, '_>, later: bool, of: &mut DecideOutcome) {
+        let on = if later { FIRST | DECODES } else { FIRST };
+        if let Some(key) = of
+            .lease
+            .as_ref()
+            .map(|leased| Key::Lease(leased.lease.id.0))
+        {
+            self.keep(own, on, key, &mut of.decision);
+        }
+    }
+
+    /// [`Self::keep_pair`] behind the decision of a pair whose host files
+    /// the lease itself, a controller. The booking is kept under the
+    /// request's seed, as a single's is, and that host moves it under the
+    /// lease it files. Both parts book on: no count of sends holds the
+    /// decode ahead of the filing. That host ends the decodes' part behind
+    /// the decode's issue, where a count takes it.
+    pub(super) fn keep_unfiled(self, own: Loaded<'_, '_>, decision: &mut Decision) {
+        let key = Key::Seed(decision.trace().seed);
+        self.keep(own, FIRST | DECODES, key, decision);
+    }
+}
+
+/// The admission step of the request `facts` state under `lines`, the
+/// lines of an admission that holds its band, in either mode, ahead of
+/// its decision: `booked_on` are the pools its part books, a single
+/// request's one or a pair's prefills and decodes. `late` is the request
+/// as the engine's own call made it, which names the ticket its host
+/// hands back with it ([`Made::ticket`]). `asker` is what a controller
+/// says beside the request: the ticket it hands back, the word a new
+/// ticket is minted under, and whether the host holds. With none the
+/// request is a host's own ([`Asker::own`]).
+///
+/// A first decision passes, takes a ticket or is refused, and the answer
+/// is counted: a pass at a ticket's turn is the ticket's, and is not
+/// counted again. Such a pass books on by the part the turn booked: what
+/// ends is what was booked, whatever size the request states at its
+/// turn. A ticket that still waits and is answered again is not counted
+/// again either.
+///
+/// A request that had its turn is not held again: a decision with an
+/// attempt above zero passes the step. So does a decision that a placing
+/// call makes again, past targets it could not send to ([`first_ask`]):
+/// the request was asked at the call's first. The word is the call's own,
+/// so a request that a stage places from inside that later decision is
+/// asked here as any other. An ask that its host states as made again,
+/// with no ticket, passes by the same test: the request was asked here
+/// at its first ask.
+///
+/// Under `log-only` the same judgment counts and holds nothing. A request
+/// that does not pass is counted `would-hold` and decided at once, with
+/// no part booked: no ticket is issued, and none is taken back. At a pool
+/// that holds no worker it passes with nothing booked, as the file of
+/// tickets answers it under `enforce` ([`Lines::unstaffed`]). An
+/// admission that keeps no booking judges the part by the booking's own
+/// rule and books nothing ([`Lines::fits`]).
+///
+/// `keeps` is the admission's own word ([`Hold::keeps`]), as the caller
+/// read it: each of the four callers stands on one side of it. The step
+/// is in line there, so each holds the road of its side alone: one step
+/// in the source. The judge of an admission that keeps no booking runs
+/// the judgment and the count, and a road that keeps a booking holds no
+/// instruction of that judgment. The road through the file of tickets is
+/// out of line ([`filed`]).
+///
+/// [`Hold::keeps`]: crate::engine::framework::admission::Hold::keeps
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what the step reads of a request: its lines, its pools, its call's request, its host's word of the asker and the lines' own word"
+)]
+pub(super) fn step<'m>(
+    own: Loaded<'_, '_>,
+    lines: &'m Arc<Lines>,
+    facts: &RequestFacts<'_>,
+    booked_on: u8,
+    late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
+    now: Instant,
+    keeps: bool,
+) -> Step<'m> {
+    debug_assert_eq!(
+        keeps,
+        lines.hold().keeps(),
+        "the caller read the lines' word"
+    );
+    if facts.attempt != 0 || !first_ask(late) {
+        return Step::Go;
+    }
+    // An admission that keeps no booking is under `log-only`.
+    let enforce = keeps && lines.hold().enforce;
+    // The ticket the request hands back: a controller's word of it, or the
+    // one a host's own placing call carries. An admission under `log-only`
+    // issued no ticket, and takes none back.
+    let ticket = match asker {
+        Some(asker) => asker.ticket,
+        None => late.and_then(Made::ticket).map(|ticket| ticket.id),
+    }
+    .filter(|_| enforce);
+    let part = Part::of(facts);
+    // No line is crossed and no ticket waits: the request books its part
+    // where it fits, and takes no lock. An admission that keeps no booking
+    // is judged by the booking's own rule, and writes no sum.
+    if ticket.is_none() && lines.open() {
+        let booked = keeps && lines.book(part, booked_on);
+        if booked || (!keeps && lines.fits(part, booked_on)) {
+            return passed(lines, facts, true, booked.then_some((part, booked_on)));
+        }
+    }
+    if !enforce {
+        // No ticket under `log-only`: the count says what the file of
+        // tickets would answer, and the request is decided at once. That
+        // file passes a request at a pool that holds no worker, with
+        // nothing booked.
+        if lines.unstaffed() {
+            return passed(lines, facts, true, None);
+        }
+        lines.count(facts.priority, Judged::WouldHold);
+        return Step::Go;
+    }
+    filed(own, lines, facts, (part, booked_on), late, asker, now)
+}
+
+/// The step's answer to a request that passes: `booked` is the part that
+/// stands booked for it and the pools it stands on, and `counted` says
+/// whether the pass is counted. A pass at a ticket's turn is not: it is
+/// the ticket's.
+#[inline(always)]
+fn passed<'m>(
+    lines: &'m Arc<Lines>,
+    facts: &RequestFacts<'_>,
+    counted: bool,
+    booked: Option<(Part, u8)>,
+) -> Step<'m> {
+    if counted {
+        lines.count(facts.priority, Judged::Passed);
+    }
+    let Some((part, pools)) = booked else {
+        return Step::Go;
+    };
+    let booking = Booking { lines, part, pools };
+    if lines.prices_sends() {
+        return Step::Booked(booking);
+    }
+    // A part that weighs on no line is no booking: no count of sends
+    // would end it, so it ends here, at the value's drop.
+    Step::Go
+}
+
+/// The step's road through the engine's file of tickets, under `enforce`:
+/// a line is crossed, a ticket waits, the part did not fit, or the
+/// request comes back with a ticket. `part` is the request's, with the
+/// pools it books. `late` and `asker` are the step's own: the file reads
+/// the whole word of the request's asker, a controller's or the host's
+/// own ([`Asker::own`]). Out of line: the step's first rows stand in line
+/// at its callers without it.
+#[inline(never)]
+fn filed<'m>(
+    own: Loaded<'_, '_>,
+    lines: &'m Arc<Lines>,
+    facts: &RequestFacts<'_>,
+    (part, booked_on): (Part, u8),
+    late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
+    now: Instant,
+) -> Step<'m> {
+    // A host's own word of the step, where no controller states one.
+    let asker = asker
+        .copied()
+        .unwrap_or_else(|| Asker::own(late.and_then(Made::ticket)));
+    let asked = Asked {
+        admission: lines.name(),
+        model: facts.model,
+        band: facts.priority,
+        part,
+        pools: booked_on,
+        seed: facts.seed,
+        ticket: asker.ticket,
+        wait_left: asker.wait_left,
+        minted_under: asker.minted_under,
+        holds: asker.holds,
+        gateway: asker.gateway,
+    };
+    let trace = Trace {
+        seed: facts.seed,
+        generation: own.document.spec.generation(),
+        ..Trace::default()
+    };
+    let refused = |judged, reason, emptied_by, retry_after_secs| {
+        lines.count(facts.priority, judged);
+        Step::Answer(Decision::Shed(Shed {
+            reason,
+            emptied_by,
+            retry_after_secs,
+            wait_allowed: false,
+            side: None,
+            trace,
+        }))
+    };
+    match own.tickets.admit(&asked, &**lines, own.document, now) {
+        tickets::Admitted::Passed { booked } => {
+            passed(lines, facts, asker.ticket.is_none(), booked)
+        }
+        tickets::Admitted::Held {
+            id,
+            max_wait_micros,
+        } => {
+            // The ticket the request states was counted where it was
+            // issued.
+            if asker.ticket != Some(id) {
+                lines.count(facts.priority, Judged::Held);
+            }
+            Step::Answer(Decision::Queue(Queue {
+                ticket: id,
+                max_wait_micros,
+                trace,
+            }))
+        }
+        tickets::Admitted::Full { retry_after_secs } => {
+            let reason = ShedReason::FlowLimit;
+            refused(Judged::Full, reason, ADMISSION, retry_after_secs)
+        }
+        tickets::Admitted::Closed { retry_after_secs } => {
+            let reason = ShedReason::PolicyDeclined;
+            refused(Judged::Closed, reason, ADMISSION_CLOSED, retry_after_secs)
+        }
+    }
+}
+
+/// The decision of a made single request that `lines` hold, the lines of
+/// an admission that keeps a booking ([`admitted::judge`]): its admission
+/// step, and behind a pass the decision every request of such a document
+/// takes ([`binding_labels::decide`]). A request that books its part is
+/// decided here, so that its booking is kept behind its pick
+/// ([`Booking::keep`]) or ended where the decision placed it nowhere.
+///
+/// `asker` is what a controller says of the ask beside its request. With
+/// none the request is a host's own: the ticket is the one its placing
+/// call carries ([`Asker::own`]).
+///
+/// Out of line and cold, behind the judge's answer: a request no admission
+/// holds runs none of it.
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what the decision of a made single request takes, its lines, its host's word of the step and the word its shadow said"
+)]
+pub(super) fn single<'a>(
+    own: Loaded<'_, '_>,
+    lines: &Arc<Lines>,
+    request: &mut Request<'a>,
+    members: &'a PoolMembers,
+    maker: &dyn RequestMaker,
+    late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+    said: &mut Option<Shadowed>,
+) -> Decision {
+    let booking = match step(own, lines, &request.facts, FIRST, late, asker, now, true) {
+        Step::Go => None,
+        Step::Answer(decision) => return decision,
+        Step::Booked(booking) => Some(booking),
+    };
+    let mut decision = binding_labels::decide(own, request, members, maker, late, loads, now, said);
+    if let Some(booking) = booking {
+        let key = Key::Seed(decision.trace().seed);
+        booking.keep(own, FIRST, key, &mut decision);
+    }
+    decision
+}
+
+/// A pair's admission step ahead of its first decision, by the lists of
+/// its two sides: what the pair's entry does with the answer
+/// ([`super::pair::decided`]). `late` is the pair's request as the
+/// engine's own call made it, and `asker` what a controller says beside
+/// a pair it decides ([`Asker`]). A pair no admission holds, and one whose
+/// admission keeps no booking, is decided as ever: the pair's entry
+/// judges such a pair itself, ahead of its decision ([`admitted::pair`],
+/// [`admitted::pair_unleased`]).
+pub(super) fn pair<'m>(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    sides: [&'m PoolMembers; 2],
+    late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+) -> Step<'m> {
+    match admitted::held_by(own, facts, &sides, loads, now) {
+        Some(lines) if lines.hold().keeps() => {
+            step(own, lines, facts, FIRST | DECODES, late, asker, now, true)
+        }
+        _ => Step::Go,
+    }
+}
+
+/// Behind a decode call that issued the side of a pair: the pair's
+/// booking ends on the decodes' lines. `first` is the decision the pair
+/// holds and `lease` the lease it was issued, as the call's host lends
+/// them. A count of sends took the decode at that issue, and its
+/// dispatch counts no more.
+pub(super) fn decode_taken(own: Loaded<'_, '_>, first: &Decision, lease: &Lease) {
+    let Some(key) = lease_events::booked(first, lease) else {
+        return;
+    };
+    if let Some(admitted) = own.document.spec.engine().admitted() {
+        admitted.unbook(key, DECODES);
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/engine/in_process/hold/tests.rs"]
+mod tests;

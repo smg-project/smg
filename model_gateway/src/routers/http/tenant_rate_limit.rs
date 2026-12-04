@@ -374,7 +374,7 @@ pub(crate) struct TenantReservation {
 pub(crate) struct TenantEstimate<'a> {
     manager: &'a RateLimitManager,
     tenant_meta: &'a TenantRequestMeta,
-    estimated_input_tokens: u32,
+    pub(crate) estimated_input_tokens: u32,
     samples_per_prompt: u32,
 }
 
@@ -511,7 +511,11 @@ fn hold_in_body(response: Response, attachment: ReservationAttachment) -> Respon
 /// reports none of these whole. Which of the input the engine served from
 /// its cache is not recorded; which of the output it counted as reasoning
 /// is recorded on `/v1/interactions` only.
-fn usage_from_body(route: &str, samples_per_prompt: u32, body: &[u8]) -> Option<UsageSettlement> {
+pub(crate) fn usage_from_body(
+    route: &str,
+    samples_per_prompt: u32,
+    body: &[u8],
+) -> Option<UsageSettlement> {
     if route == "/generate" {
         let value: Value = serde_json::from_slice(body).ok()?;
         return generate_usage(&value, samples_per_prompt);

@@ -22,7 +22,7 @@ use crate::{
     engine::{
         decision::{Decision, ShedReason},
         framework::Filter,
-        view::{Candidate, Constraints, RequestFacts, Role, WorkerId},
+        view::{Candidate, Constraints, RequestFacts, Role, WireModes, WorkerId},
     },
     service::proto,
     stages::{lifecycle::Lifecycle, registry::StageRegistry},
@@ -488,6 +488,89 @@ fn the_number_counts_among_the_workers_that_meet_the_frames_demands() {
 
     let wires = Some((ShedReason::NoEndpoints, "wires"));
     assert_eq!(reached(0, 3), Err(wires), "no worker states the runtime 3");
+}
+
+/// A controller reads a row whose registration stated no runtime by its
+/// own number of the row's runtime over its transport, the number it
+/// tells with the row. A frame that stays on that number counts the rows
+/// of that runtime and transport and no other, and a number past them is
+/// shed under `target-worker`. A row whose registration stated a runtime
+/// is read by that number alone. A wire's number that no row has is shed
+/// under the demand's own stage.
+#[test]
+fn a_frame_that_stays_on_a_wire_number_counts_the_rows_of_that_runtime_and_transport() {
+    use super::{demanding, written_ready};
+    use crate::{
+        engine::DemandFacts,
+        store::{Reachability, WorkerFacts},
+        worker_host::wire_number,
+    };
+
+    let store = ring_store();
+    let objects = holder(&store);
+    let row = |name: &'static str, kind: &str, modes: WireModes, runtime: u32| {
+        let key = format!("http://{name}:8000");
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            incarnation: 1,
+            role: Role::Single,
+            engine_kind: kind.to_owned(),
+            wire_modes: modes,
+            models: vec![PAIRED.to_owned()],
+            dp_size: 1,
+            max_running: Some(4),
+            reachable_from: Reachability::Any,
+            demand_facts: DemandFacts {
+                runtime,
+                ..DemandFacts::default()
+            },
+            ..WorkerFacts::default()
+        };
+        (name, written_ready(&store, &objects, facts))
+    };
+    let (grpc, http) = (WireModes::GRPC, WireModes::HTTP);
+    let members = [
+        row("w0", "vllm", grpc, 0),
+        row("w1", "vllm", http, 0),
+        row("w2", "vllm", grpc, 0),
+        row("w3", "sglang", grpc, 0),
+        row("w4", "vllm", grpc, 7),
+    ];
+    // The workers of `names`, in the order a number counts in.
+    let order = list_order(&objects, Role::Single, &members);
+    let of = |names: &[&str]| -> Vec<WorkerId> {
+        let named = |id: &WorkerId| {
+            let listed = |(name, member): &(&str, WorkerId)| member == id && names.contains(name);
+            members.iter().any(listed)
+        };
+        order.iter().copied().filter(named).collect()
+    };
+    let now = Instant::now();
+    let reached = |number: u32, runtime: u32| {
+        let demands = proto::Demands {
+            runtime,
+            ..proto::Demands::default()
+        };
+        let frame = demanding(naming(frame_for(PAIRED, 1, 3), number), demands);
+        reached_by(&served(&store, &objects, frame, GATEWAY, (now, now), None))
+    };
+    let over_grpc = wire_number("vllm", grpc);
+    let held = of(&["w0", "w2"]);
+    assert_eq!(held.len(), 2);
+    for (number, &worker) in (0..).zip(&held) {
+        assert_eq!(reached(number, over_grpc), Ok(worker), "{number}");
+    }
+    assert_eq!(reached(2, over_grpc), Err(MISSED), "two rows of that wire");
+    let over_http = wire_number("vllm", http);
+    assert_eq!(reached(0, over_http), Ok(of(&["w1"])[0]));
+    assert_eq!(reached(1, over_http), Err(MISSED));
+    let other = wire_number("sglang", grpc);
+    assert_eq!(reached(0, other), Ok(of(&["w3"])[0]));
+    assert_eq!(reached(0, 7), Ok(of(&["w4"])[0]), "its registration's");
+    assert_eq!(reached(1, 7), Err(MISSED));
+    let wires = Some((ShedReason::NoEndpoints, "wires"));
+    assert_eq!(reached(0, wire_number("sglang", http)), Err(wires));
 }
 
 /// A frame that stands alone at a side's phase counts among the workers

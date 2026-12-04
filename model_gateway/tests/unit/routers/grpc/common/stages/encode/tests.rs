@@ -581,6 +581,20 @@ mod shm_lifecycle {
     }
 }
 
+/// A prepared input's handoff may take this budget ahead of the pair's send.
+/// A controller's file remembers a lease that its dispatch deadline gave up
+/// for 120 seconds and no longer: Grand Central's
+/// `tracking::lease::REMEMBERED_FOR`, private to that crate. A send said
+/// behind that span is not counted. So the budget stays at that span or
+/// under it, and the two are raised together.
+#[test]
+fn a_prepared_inputs_budget_stays_inside_the_span_a_controller_remembers_a_late_lease() {
+    assert!(
+        PREPARED_INPUT_TIMEOUT <= Duration::from_secs(120),
+        "raise Grand Central's `tracking::lease::REMEMBERED_FOR` with this budget"
+    );
+}
+
 /// The prepared-input handoff: its plan, its job and what both read.
 mod prepared_input_plan {
     use axum::http::StatusCode;
@@ -1164,6 +1178,52 @@ mod prepared_input_plan {
             ),
             ("video", 1, 2, 0)
         );
+
+        // Video detail forwards positional `ImageOption.detail` and alters routing digests.
+        let video_detailed = prepare_chat_json(serde_json::json!({
+            "model": "qwen3-vl",
+            "messages": [{"role": "user", "content": [
+                {"type": "video_url", "video_url": {"url": "https://example.test/clip.mp4", "detail": "high"}},
+                {"type": "video_url", "video_url": {"url": "https://example.test/clip2.mp4", "detail": "default"}}
+            ]}]
+        }))
+        .unwrap()
+        .unwrap();
+        let video_default_only = prepare_chat_json(serde_json::json!({
+            "model": "qwen3-vl",
+            "messages": [{"role": "user", "content": [
+                {"type": "video_url", "video_url": {"url": "https://example.test/clip.mp4", "detail": "default"}}
+            ]}]
+        }))
+        .unwrap()
+        .unwrap();
+        assert_ne!(video_detailed.hashes()[0], video_default_only.hashes()[0]);
+        let video_detailed_req = video_detailed
+            .job(&mut base_gen_request(), &workers)
+            .unwrap()
+            .parts
+            .into_iter()
+            .next()
+            .unwrap()
+            .request;
+        assert_eq!(video_detailed_req.modality, "video");
+        assert_eq!(
+            video_detailed_req
+                .item_options
+                .iter()
+                .map(|o| o.detail.as_str())
+                .collect::<Vec<_>>(),
+            vec!["high", "auto"]
+        );
+        let video_default_req = video_default_only
+            .job(&mut base_gen_request(), &workers)
+            .unwrap()
+            .parts
+            .into_iter()
+            .next()
+            .unwrap()
+            .request;
+        assert!(video_default_req.item_options.is_empty());
 
         for (bad, expect_capability) in [
             (

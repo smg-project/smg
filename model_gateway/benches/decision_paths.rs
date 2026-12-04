@@ -118,6 +118,14 @@
 //! engine's second ask, under their own filter, places the pair. The cell
 //! counts that request on both paths. Only an encode cell takes it.
 //!
+//! `--admitted true` sends an encode cell's request through the stage's
+//! admission, as a request takes it: the stage reads who decides the request
+//! ahead of the admission, and the admission's own selection takes the
+//! prefill's load. The bench's gateway is under no controller and holds no
+//! admission queue, so nobody is asked and nothing waits. The cell counts
+//! what a request pays for the ask's arm with no address stated. Only an
+//! encode cell takes it.
+//!
 //! `--ruled true` gives every request a rule of its route's own: one that
 //! refuses the fleet's first worker and takes every other. The classic
 //! path narrows its list by the rule, and the engine is handed it as the
@@ -175,16 +183,22 @@
 //! load guard. Without it the route drops its guard at once and reports no
 //! outcome. `streamed` is a streamed answer: the route asks the guard a
 //! handle on the request's end, and the stream's reader reports the outcome
-//! through it while the guard stands. It is counted against `passed`, which
-//! shows the guard to an opaque reader and reports nothing. `answer` is an
-//! answer read whole: the route reports through the answer it keeps past
-//! its guard. It is counted against `kept`, which keeps that answer and
-//! reports nothing. A pair route tells each side through that side's own
-//! guard. `answer` is a pair read whole. Under `streamed` the prefill is
-//! told through its guard, and the decode's reader reports through the
-//! handle asked of the decode's guard. Both are counted against `passed`. A
-//! pair route keeps no answer, so a pair cell takes no `kept`, and none of
-//! the forms below, which are a single request's.
+//! through it while the guard stands. The route first asks the handle
+//! whether the stream is scanned for its usage: an empty handle asks for no
+//! scan, and under a full one a spec that limits no tokens asks for none.
+//! It is counted against `passed`, which shows the guard to an opaque
+//! reader and reports nothing. `answer` is an answer read whole: the route
+//! reports through the answer it keeps past its guard. Behind that guard it
+//! asks the guard's handle, in the same two steps, whether the answer's
+//! usage is read for the request's end. It is counted against `kept`, which
+//! keeps that answer and reports nothing. A pair route tells each side
+//! through that side's own guard. `answer` is a pair read whole. Under
+//! `streamed` the prefill is told through its guard, and the decode's
+//! reader reports through the handle asked of the decode's guard. The pair
+//! route asks that handle the same question of its answer's usage. Both are
+//! counted against `passed`. A pair route keeps no answer, so a pair cell
+//! takes no `kept`, and none of the forms below, which are a single
+//! request's.
 //!
 //! `told` is a single request of the gRPC execution stage, behind a
 //! dispatch that answered: the stage asks its selection whether the request
@@ -332,6 +346,9 @@ struct Cell {
     /// An encode cell's pair stands under a liveness doubt, beside one idle
     /// decode worker of another runtime that no encoder serves.
     doubted: bool,
+    /// An encode cell's request goes through the stage's admission, where
+    /// the stage reads who decides it.
+    admitted: bool,
     /// Every request states a rule of its route that refuses the fleet's
     /// first worker and takes every other.
     ruled: bool,
@@ -384,6 +401,7 @@ fn cell() -> Cell {
         encode: false,
         encode_policy: None,
         doubted: false,
+        admitted: false,
         ruled: false,
         keys: 0,
         prompts: 1,
@@ -429,6 +447,7 @@ fn cell() -> Cell {
             "--encode" => cell.encode = value.parse().unwrap(),
             "--encode-policy" => cell.encode_policy = Some(value),
             "--doubted" => cell.doubted = value.parse().unwrap(),
+            "--admitted" => cell.admitted = value.parse().unwrap(),
             "--ruled" => cell.ruled = value.parse().unwrap(),
             "--keys" => cell.keys = value.parse().unwrap(),
             "--prompts" => cell.prompts = value.parse().unwrap(),
@@ -478,6 +497,10 @@ fn cell() -> Cell {
     assert!(
         !cell.doubted || cell.encode,
         "a doubted pair is an encode cell's"
+    );
+    assert!(
+        !cell.admitted || cell.encode,
+        "an admitted request is an encode cell's"
     );
     // A ruled cell's rule names the gRPC fleet's first worker, and the route
     // that states it takes token ids and tells no end.
@@ -1282,6 +1305,23 @@ fn build(cell: &Cell) -> Built {
         };
         let stages: Vec<SelectionBench> = models.iter().map(stage_of).collect();
         let requests = encode_requests();
+        // The same request through the stage's admission, as a closure of
+        // its own: an encode cell without `--admitted` runs the code it ran
+        // before this flag, instruction for instruction.
+        if cell.admitted {
+            let routing: Routing = Box::new(move |_tokens, turn| {
+                let stage = &stages[(turn % stages.len() as u64) as usize];
+                let images = &requests[(turn % requests.len() as u64) as usize];
+                let (prefill, encoders) = stage.admit_encode(images)?;
+                assert_eq!(encoders, images.len(), "each image has its encoder");
+                Some(Arc::as_ptr(&prefill).addr())
+            });
+            return Built {
+                routing,
+                feed,
+                runtime,
+            };
+        }
         let routing: Routing = Box::new(move |_tokens, turn| {
             let stage = &stages[(turn % stages.len() as u64) as usize];
             let images = &requests[(turn % requests.len() as u64) as usize];

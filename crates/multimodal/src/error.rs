@@ -32,11 +32,14 @@ pub enum TransformError {
     #[error("{0}")]
     CpuBudgetExhausted(String),
 
-    /// The bytes the audio would decode to are over the cap `knob` sets: a
-    /// size refusal, which the decoder reports as
-    /// [`MediaConnectorError::DecodedTooLarge`].
-    #[error("decoded audio payload is {bytes} bytes, exceeding {knob}={limit}")]
+    /// The bytes the audio would decode to, or a resample of it would hold,
+    /// are over the cap `knob` sets: a size refusal. `stage` names what was
+    /// measured: `"decoded"`, which the decoder reports as
+    /// [`MediaConnectorError::DecodedTooLarge`], or `"resampled"`, which
+    /// stays a transform error of preprocessing with the same code.
+    #[error("{stage} audio payload is {bytes} bytes, exceeding {knob}={limit}")]
     DecodedTooLarge {
+        stage: &'static str,
         bytes: usize,
         limit: usize,
         knob: &'static str,

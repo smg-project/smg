@@ -319,12 +319,12 @@ use futures::stream;
 use super::{
     checked_payload_length, collect_http_body_with_limit, decode_base64_with_limit,
     decoder_unavailable, effective_sample_fps, ensure_input_byte_limit,
-    expected_sampled_frame_count, fallback_failed, fps_filter_for_metadata, is_video_budget_error,
-    parse_ffmpeg_duration_seconds, parse_ffprobe_video_info, parse_ppm_stream,
-    read_file_with_limit, run_video_command_output, split_png_stream, video_metadata_from,
-    video_temp_suffix, write_temp_video_file, FrameSampling, MediaConnector, MediaConnectorConfig,
-    MediaConnectorError, MediaSource, ProbedVideoInfo, VideoFetchConfig, VideoMetadata,
-    VIDEO_COMMAND_TEXT_BYTES,
+    expected_sampled_frame_count, external_decode_failed, fallback_failed, fps_filter_for_metadata,
+    is_video_budget_error, parse_ffmpeg_duration_seconds, parse_ffprobe_video_info,
+    parse_ppm_stream, read_file_with_limit, run_video_command_checked, run_video_command_output,
+    split_png_stream, video_metadata_from, video_temp_suffix, write_temp_video_file, FrameSampling,
+    MediaConnector, MediaConnectorConfig, MediaConnectorError, MediaSource, ProbedVideoInfo,
+    VideoFetchConfig, VideoMetadata, VIDEO_COMMAND_TEXT_BYTES,
 };
 use crate::error::MediaFault;
 
@@ -763,6 +763,22 @@ async fn a_command_is_read_up_to_what_its_caller_can_use() {
         .expect("the run");
     assert!(output.status.success());
     assert_eq!(output.stderr.len(), VIDEO_COMMAND_TEXT_BYTES);
+}
+
+/// A decoder that fails says why in its own text; the client reads one
+/// sentence for a failed external decode, none of that text.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_external_decode_answers_one_sentence() {
+    let mut failing = tokio::process::Command::new("sh");
+    failing.args(["-c", "echo diagnostic >&2; exit 1"]);
+    let error = run_video_command_checked(failing, "ffprobe", 0, VIDEO_COMMAND_TEXT_BYTES, None)
+        .await
+        .expect_err("a failed decode");
+    assert!(
+        matches!(&error, MediaConnectorError::VideoDecode(text) if *text == external_decode_failed("ffprobe")),
+        "{error}"
+    );
 }
 
 /// A decoder this process cannot start is this process's fault, not the
@@ -1684,4 +1700,34 @@ async fn a_link_under_the_root_that_points_outside_is_refused() {
         matches!(&error, MediaConnectorError::DisallowedLocalPath(got) if *got == link.display().to_string()),
         "{error:?}"
     );
+}
+
+/// Retry diagnostic logs strip userinfo, query parameters (such as presigned
+/// URL signatures), and fragments from the URL and error summary.
+#[test]
+fn retry_logs_redact_url_credentials_and_query_string() {
+    use std::time::Duration;
+
+    use url::Url;
+
+    use super::{redact_url_for_log, retry_error_summary};
+
+    let url = Url::parse(
+        "https://user:secret@bucket.example:8443/path/image.png?X-Amz-Signature=deadbeef&token=abc#frag",
+    )
+    .expect("valid URL");
+    let redacted = redact_url_for_log(&url);
+    assert_eq!(redacted, "https://bucket.example:8443/path/image.png");
+    assert!(!redacted.contains("secret"));
+    assert!(!redacted.contains("deadbeef"));
+    assert!(!redacted.contains("token"));
+    assert!(!redacted.contains("frag"));
+
+    let timeout_summary = retry_error_summary(&MediaConnectorError::Timeout {
+        url: url.to_string(),
+        budget: Duration::from_secs(5),
+    });
+    assert_eq!(timeout_summary, "timed out after 5s");
+    assert!(!timeout_summary.contains("deadbeef"));
+    assert!(!timeout_summary.contains("secret"));
 }

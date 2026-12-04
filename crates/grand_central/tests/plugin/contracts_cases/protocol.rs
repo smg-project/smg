@@ -179,6 +179,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "held",
                 "places",
                 "target_worker",
+                "counted",
             ],
             wire_only: &[],
             wire: &[
@@ -703,6 +704,7 @@ fn the_demands_fields_are_pinned() {
         ("input_window", 4, Type::Uint32),
         ("output_window", 5, Type::Uint32),
         ("decoding", 6, Type::Uint32),
+        ("realtime", 7, Type::Bool),
     ];
     let parts: Vec<(String, i32, Type)> = parts
         .iter()

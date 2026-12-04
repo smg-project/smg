@@ -86,6 +86,7 @@ mod records;
 mod reports;
 mod ring;
 mod sessions;
+mod trees;
 mod watches;
 
 /// How long a case waits for a decider before it fails.
@@ -245,11 +246,66 @@ pub(crate) fn preset(name: &str, generation: u64) -> AppliedSpec {
     applied(&document)
 }
 
+/// The `round_robin` preset as generation `generation`, with the admission
+/// of [`holding_under`].
+pub(crate) fn holding_requests(generation: u64) -> AppliedSpec {
+    holding_under("round_robin", generation)
+}
+
+/// The preset `name` as generation `generation`, with an admission that
+/// holds every band under zero ([`holding_with`]), over this build's own
+/// stages. The admission has one line of one send a worker.
+pub(crate) fn holding_under(name: &str, generation: u64) -> AppliedSpec {
+    let mut document = PolicySpec::preset(name).expect("a preset of this build");
+    document.generation = generation;
+    let lines = serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    holding_with(document, lines, StageRegistry::builtin())
+}
+
+/// [`holding_at`] the whole share of each line's room.
+pub(crate) fn holding_with(
+    document: PolicySpec,
+    lines: serde_json::Value,
+    catalog: StageRegistry,
+) -> AppliedSpec {
+    holding_at(1.0, document, lines, catalog)
+}
+
+/// `document` with an admission that holds every band under zero, which
+/// its first binding names, over the stages of `catalog`. The admission
+/// has the lines `lines`, the share `share` of their room, a wait of a
+/// second and eight tickets at most. It is validated for a host that
+/// states bands and holds requests: the standalone service's own catalog
+/// refuses an admission under `enforce`.
+pub(crate) fn holding_at(
+    share: f64,
+    mut document: PolicySpec,
+    lines: serde_json::Value,
+    catalog: StageRegistry,
+) -> AppliedSpec {
+    let written = serde_json::json!({
+        "enabled": true,
+        "mode": "enforce",
+        "share": share,
+        "lines": lines,
+        "queue_timeout_ms": 1000,
+        "queue_size": 8,
+        "retry_after_s": { "min": 1, "max": 2 },
+    });
+    let admission = serde_json::from_value(written).expect("a well-formed admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    let named = spec::BindingAdmission::Named("batch".to_owned());
+    document.bindings[0].admission = Some(named);
+    let catalog = catalog.stating_priorities().holding_requests();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    applied.expect("the document validates for a host that holds requests")
+}
+
 /// The `cache_aware` preset as generation `generation` under a hash index
 /// whose view holds a boundary at every block, as deep as a request
 /// carries hashes. A decision that is named its rows can then read and
 /// write the engine's record of sent prefixes. Under a tree index such a
-/// decision reads no record, and a served controller lends no tree, so
+/// decision reads no record, and the bed's store is lent no tree, so
 /// the preset itself is named no holder here
 /// ([`a_served_request_named_its_rows_goes_by_load`]).
 pub(crate) fn keyed_cache_aware(generation: u64) -> AppliedSpec {
@@ -531,16 +587,16 @@ fn checked(frame: proto::DecideRequest) -> Checked {
     Checked::new(frame).expect("a frame the record holds")
 }
 
-/// `request` as a decider takes it for `gateway`, received and taken
-/// at the two instants with budget left, with the decider's `place` at
-/// the leases' files.
+/// `request` as a decider takes it for `gateway` under the term 1,
+/// received and taken at the two instants with budget left, with the
+/// decider's `place` at the leases' files.
 pub(crate) fn taken_at<'a>(
     request: &'a Checked,
     gateway: GatewayId,
     (received, now): (Instant, Instant),
     place: Option<&'a crate::store::AtWork>,
 ) -> DecisionCall<'a, Checked> {
-    let taken = DecisionCall::at(request, gateway, received, now);
+    let taken = DecisionCall::at(request, gateway, 1, received, now);
     taken.expect("budget is left").placed(place)
 }
 
@@ -899,11 +955,14 @@ async fn a_served_request_lands_where_its_prefix_was_sent() {
 
 /// Under a tree index a served decision that is named its rows reads and
 /// writes no record of sent prefixes: the `cache_aware` preset's. Its
-/// holders are the index's or a lent tree's, and a served controller lends
-/// no tree (`EventIndexes`). So on workers that publish no cache events
-/// the request is named no holder: the record holds no worker behind it,
-/// and the next request of its prefix goes by load, to another worker than
-/// the one a lease books.
+/// holders are the index's or a lent tree's, and this bed's store is lent
+/// neither, as an engine whose host keeps none. So on workers that publish
+/// no cache events the request is named no holder: the record holds no
+/// worker behind it, and the next request of its prefix goes by load, to
+/// another worker than the one a lease books. A controller's build lends
+/// its store the replica's own tree, and the request then lands where its
+/// prefix was sent
+/// ([`trees::a_served_request_under_a_tree_index_lands_where_its_prefix_was_sent`]).
 #[tokio::test]
 async fn a_served_request_named_its_rows_goes_by_load() {
     let mut bed = bed(Some(preset("cache_aware", 1)), true, (1, 8), []);

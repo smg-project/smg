@@ -72,14 +72,17 @@ impl Tokenizer {
         Ok(Tokenizer(create_tokenizer_from_file(file_path)?))
     }
 
-    /// Create a tokenizer from a file path with an optional chat template
+    /// Create a tokenizer from a file path with an optional chat template; it
+    /// reads the files beside the tokenizer as `create_tokenizer_from_file`
+    /// does.
     pub fn from_file_with_chat_template(
         file_path: &str,
         chat_template_path: Option<&str>,
     ) -> Result<Tokenizer> {
-        Ok(Tokenizer(create_tokenizer_with_chat_template(
+        Ok(Tokenizer(factory::create_tokenizer_reading(
             file_path,
             chat_template_path,
+            factory::Readings::Released,
         )?))
     }
 

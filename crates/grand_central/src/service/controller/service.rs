@@ -30,12 +30,14 @@
 //! A spec source that is a file takes no write, since no call writes a
 //! file: `ApplyPolicySpec` answers a dry run's verdict with nothing applied
 //! and an enforce `read_only`, and `RollbackPolicySpec` answers
-//! `read_only`. A spec store takes an enforce: the document is persisted,
-//! then applied as the next generation. It takes a rollback to a generation
-//! on file, whose document runs again as the next generation, and
-//! `GetPolicySpec` answers a generation on file by its number. One dry run
-//! runs at a time and one write, and a call past the ones that wait their
-//! turn is told to ask again.
+//! `read_only`. An audit writes no file and is served there: its composed
+//! document enters beside the file, which from then on states the audit's
+//! base and not what runs. A spec store takes an enforce: the document is
+//! persisted, then applied as the next generation. It takes a rollback to a
+//! generation on file, whose document runs again as the next generation,
+//! and `GetPolicySpec` answers a generation on file by its number. One dry
+//! run runs at a time and one write, and a call past the ones that wait
+//! their turn is told to ask again.
 
 use std::{
     future::Future,
@@ -69,7 +71,7 @@ use super::{
     generations::{
         Format, Generations, SpecRejected, Unanswered, DRY_RUNS_WAITING, WRITES_WAITING,
     },
-    hello_pages::{self, Asserted, Pages},
+    hello_pages::{self, Asserted, Pages, Pinned},
     lifecycle::{self, OwnFailed},
     membership::MembershipCalls,
     principal::{self, Layer, Principal},
@@ -86,7 +88,7 @@ use crate::{
         operator::{DryRun, EnforceOutcome, EnforceRefused, NeedsRow},
         spec::Digest,
     },
-    engine::{explain::DecisionRecord, framework::Engine, view::WorkerId},
+    engine::{explain::DecisionRecord, framework::Engine, in_process::Turned, view::WorkerId},
     service::{
         elector::Elector,
         proto::{
@@ -116,6 +118,12 @@ const NO_TERM_LED: &str =
 /// moment: the next call reads the later term.
 const TAKE_OVER: &str =
     "this replica's store leads a later term than this call was admitted under: retry";
+
+/// A leader's refusal of an audit under a file whose replica stopped
+/// leading under the call's turn, or leads under another term by then:
+/// nothing was entered. A moment: the next call is refused by the leader's
+/// name, or served under the later term.
+const LEAD_ENDED: &str = "this replica's lead ended under this call and nothing was entered: retry";
 
 /// The refusal of a watch and of the operators' snapshot by a replica that
 /// does not lead and is not synced with a leader's log: a standby behind
@@ -306,12 +314,15 @@ impl Shared {
         (catalog, place): (Arc<StageRegistry>, &LeasePlace),
         deciders: usize,
     ) -> io::Result<Self> {
-        let gateways = Arc::new(Gateways::new(
+        // The sweep's clock carries the pass of the trees the worker objects
+        // were handed.
+        let gateways = Gateways::new(
             session::GRACE_PERIOD,
             session::PRESENT_MAX,
             elector.fence(),
             Arc::clone(&store),
-        ));
+        );
+        let gateways = Arc::new(gateways.keeping(objects.sent_trees()));
         // The store's word to the engine asks this replica's worker objects.
         // It is given here, ahead of the deciders' start and of any hand: a
         // word the store was given before fails a debug build.
@@ -533,6 +544,14 @@ impl Shared {
     /// The holder identity this replica elects under.
     pub(crate) fn identity(&self) -> &str {
         self.lead.identity()
+    }
+
+    /// The list of the turns of the tickets `gateway` holds in the engine
+    /// of this state's store: what the gateway's session tells
+    /// ([`Turned`]).
+    pub(crate) fn turned_of(&self, gateway: GatewayId) -> Arc<Turned> {
+        self.store
+            .with_snapshot(|world| world.front().turned_of(gateway))
     }
 
     /// A stream's hand at the leases' files of this state's store, opened
@@ -779,6 +798,12 @@ impl LeaseHand {
         lifecycle::released(&self.store, &self.hand, frame)
     }
 
+    /// Gives up `ticket`, which an answer to the hand's gateway minted
+    /// and which did not leave ([`lifecycle::ticket_given_up`]).
+    pub(crate) fn unheard(&self, ticket: u64) {
+        lifecycle::ticket_given_up(&self.store, self.hand.gateway(), ticket);
+    }
+
     /// The inverse rule of the pages the hand's gateway said behind its
     /// `Hello` ([`hello_pages::release_unlisted`]).
     pub(crate) fn release_unlisted(&self, pages: &Pages) {
@@ -786,10 +811,17 @@ impl LeaseHand {
     }
 
     /// One step of the restore of those pages' leases at `now`
-    /// ([`hello_pages::restore`]): how many of the step's leases stand.
+    /// ([`hello_pages::restore`]): how many of the step's sides stand.
     pub(crate) fn restored(&self, step: &[Asserted], now: Instant) -> u32 {
         let listed = |id, rank| self.objects.lists_rank(id, rank);
         hello_pages::restore(&self.store, &self.hand, listed, step, now)
+    }
+
+    /// One step of the restore of those pages' pins at `now`
+    /// ([`hello_pages::restore_pins`]): how many of the step's pins stand.
+    pub(crate) fn pinned(&self, step: &[Pinned], now: Instant) -> u32 {
+        let listed = |id, rank| self.objects.lists_rank(id, rank);
+        hello_pages::restore_pins(&self.store, listed, step, now)
     }
 
     /// Gives `leased` up under `reason`, for an answer that does not leave
@@ -1191,8 +1223,11 @@ fn explained(
 }
 
 /// The answer of a write call its source cannot take: the spec's source is
-/// a file, which no call writes. Nothing was validated; the number and the
-/// digest are the standing generation's.
+/// a file, which no call writes, and the call is an enforce or a rollback.
+/// Nothing was validated; the number and the digest are the standing
+/// generation's. An audit writes no file and is not answered here, but
+/// for the audit of a replica built with no source, which takes none
+/// ([`Generations::takes_audits`]).
 fn read_only(generations: &Generations) -> proto::ApplyResult {
     let (generation, digest) = generations.standing();
     proto::ApplyResult {
@@ -1204,11 +1239,13 @@ fn read_only(generations: &Generations) -> proto::ApplyResult {
     }
 }
 
-/// A document's verdict as a write call answers it, a dry run's or an
-/// enforce's: accepted, with the number the document runs under (a dry
-/// run's: would run under now) and its digest, or refused, with the
-/// standing number and digest and one issue by its field. `read_only` is
-/// whether the source takes no write: a file takes none.
+/// A document's verdict as a write call answers it, a dry run's, an
+/// enforce's or an audit's: accepted, with the number the document runs
+/// under (a dry run's: would run under now; an audit's: the composed
+/// document's) and its digest, or refused, with the standing number and
+/// digest and one issue by its field. `read_only` is whether the source
+/// takes no write: a file takes none, and an audit accepted under one is
+/// on no file.
 fn verdict(
     (standing, standing_digest): (u64, Option<Digest>),
     outcome: Result<(u64, Digest), SpecRejected>,
@@ -1243,8 +1280,9 @@ fn verdict(
 
 /// The status of a spec call that gave no answer of its own: a guard's by
 /// the standing generation, a full wait's as one to ask again, a generation
-/// no document is held for as not found, and a call's thread that did not
-/// end or a file that was not read as internal.
+/// no document is held for as not found, a call's thread that did not end
+/// or a file that was not read as internal, and an audit whose replica's
+/// lead ended under it as one to try again.
 fn unanswered(unanswered: Unanswered) -> Status {
     match unanswered {
         Unanswered::Manager(door @ EnforceRefused::Guarded(..)) => {
@@ -1258,6 +1296,7 @@ fn unanswered(unanswered: Unanswered) -> Status {
             "{WRITES_WAITING} applies wait their turn: ask again later"
         )),
         Unanswered::Unwritten(join) => Status::internal(format!("the apply did not end: {join}")),
+        Unanswered::Unled => Status::unavailable(LEAD_ENDED),
         Unanswered::Manager(EnforceRefused::NotHeld(not_held)) => {
             Status::not_found(not_held.to_string())
         }
@@ -1376,9 +1415,9 @@ impl GrandCentral for Service {
             }
         }
         let taken = self.shared.snapshot(asked, term).await?;
-        let stood = self.told_under(Instant::now())?;
+        let stood @ (leads_now, _) = self.told_under(Instant::now())?;
         if stood != under {
-            let why = if stood.0 { TAKE_OVER } else { TERM_STARTED };
+            let why = if leads_now { TAKE_OVER } else { TERM_STARTED };
             return Err(Status::unavailable(why));
         }
         Ok(Response::new(taken))
@@ -1429,21 +1468,27 @@ impl GrandCentral for Service {
     /// one order: the scope, the lead, the mode, the source, the guard, the
     /// document. A replica that does not lead refuses by the leader's name.
     /// A write states its mode: none is refused by its field. Under a file,
-    /// which no call writes, an enforce and an audit answer `read_only`
-    /// with the standing number and digest, whatever the guard and the
-    /// document. Under a spec store an enforce whose `expected_digest` is
-    /// not the standing one is refused: another apply landed first. Any
-    /// other is persisted, then applied as the next generation, one apply
-    /// at a time ([`Generations::enforce_in_turn`]), and answers the number
-    /// it runs under, or the one issue it was refused by. An audit is
-    /// guarded alike and takes the same turn
-    /// ([`Generations::audit_in_turn`]): its document serves no request,
-    /// and what is persisted and applied is the standing document with the
-    /// audited profiles beside its bindings as shadows. It answers that
-    /// document's number and digest. A dry run is guarded alike and answers
-    /// its document's verdict with nothing applied, one dry run at a time
-    /// ([`Generations::dry_run_in_turn`]). It checks a document as an
-    /// enforce's: no dry run of an audit is served.
+    /// which no call writes, an enforce answers `read_only` with the
+    /// standing number and digest, whatever the guard and the document.
+    /// Under a spec store an enforce whose `expected_digest` is not the
+    /// standing one is refused: another apply landed first. Any other is
+    /// persisted, then applied as the next generation, one apply at a time
+    /// ([`Generations::enforce_in_turn`]), and answers the number it runs
+    /// under, or the one issue it was refused by. An audit is guarded
+    /// alike and takes the same turn ([`Generations::audit_in_turn`]),
+    /// under either source: its document serves no request, and what is
+    /// applied is the standing document with the audited profiles beside
+    /// its bindings as shadows. A spec store persists that document first.
+    /// Under a file it is entered and written nowhere, the answer reads
+    /// `read_only` beside its verdict, and the file from then on states
+    /// the audit's base and not what runs. An audit answers the composed
+    /// document's number and digest. A replica built with no source, which
+    /// holds a spec it followed, takes none: its audit answers `read_only`
+    /// as its enforce does ([`Generations::takes_audits`]). A dry run is
+    /// guarded alike and answers its document's verdict with nothing
+    /// applied, one dry run at a time ([`Generations::dry_run_in_turn`]).
+    /// It checks a document as an enforce's: no dry run of an audit is
+    /// served.
     async fn apply_policy_spec(
         &self,
         request: Request<proto::ApplyRequest>,
@@ -1456,12 +1501,11 @@ impl GrandCentral for Service {
         self.leading(Instant::now())?;
         let apply = request.into_inner();
         let mode = match proto::ApplyMode::try_from(apply.mode) {
+            // A dry run writes no source: it is served under any.
             Ok(proto::ApplyMode::DryRun) => proto::ApplyMode::DryRun,
-            Ok(write @ (proto::ApplyMode::Enforce | proto::ApplyMode::Audit))
-                if generations.writable() =>
-            {
-                write
-            }
+            // An audit is written by a spec store or entered beside a file.
+            Ok(proto::ApplyMode::Audit) if generations.takes_audits() => proto::ApplyMode::Audit,
+            Ok(proto::ApplyMode::Enforce) if generations.writable() => proto::ApplyMode::Enforce,
             Ok(proto::ApplyMode::Enforce | proto::ApplyMode::Audit) => {
                 return Ok(Response::new(read_only(generations)));
             }
@@ -1504,7 +1548,7 @@ impl GrandCentral for Service {
                 ran,
                 needs,
             } = written.map_err(unanswered)?;
-            verdict(standing, ran, needs, false)
+            verdict(standing, ran, needs, !generations.writable())
         };
         Ok(Response::new(answer))
     }
@@ -1541,11 +1585,12 @@ impl GrandCentral for Service {
 
     /// `RollbackPolicySpec` by a controller with a spec source: the scope,
     /// the lead, then the source. Under a file, which no call writes, the
-    /// answer is `read_only`, with the standing number and digest. Under a
-    /// spec store the document of the generation the call names, one on
-    /// file, is persisted and applied again as the next generation, one
-    /// write at a time ([`Generations::roll_back_in_turn`]), and the call
-    /// answers as an enforce does. A call that names no generation is
+    /// answer is `read_only`, with the standing number and digest: a
+    /// rollback there ends no audit, and the file's next document does.
+    /// Under a spec store the document of the generation the call names,
+    /// one on file, is persisted and applied again as the next generation,
+    /// one write at a time ([`Generations::roll_back_in_turn`]), and the
+    /// call answers as an enforce does. A call that names no generation is
     /// refused by the field, and one that names a generation not on file is
     /// answered `NOT_FOUND`.
     async fn rollback_policy_spec(

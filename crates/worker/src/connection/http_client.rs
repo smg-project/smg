@@ -15,7 +15,7 @@ use std::{
 
 use tracing::{debug, error, warn};
 
-use crate::{connection::client_factory::http_client_builder, worker::HttpPoolConfig};
+use crate::{connection::client_factory::worker_client_builder, worker::HttpPoolConfig};
 
 /// Default pool settings for worker-directed HTTP clients.
 const DEFAULT_POOL_MAX_IDLE_PER_HOST: usize = 500;
@@ -138,6 +138,12 @@ impl WorkerHttpClientCache {
         }
     }
 
+    /// Whether the host built this cache for HTTP/2 upstreams
+    /// ([`WorkerHttpClientSettings::upstream_http2`]).
+    pub fn upstream_http2(&self) -> bool {
+        self.settings.upstream_http2
+    }
+
     /// The shared client for a worker's effective pool config and HTTP
     /// version, rebuilt when no live worker holds it anymore.
     pub fn get(
@@ -213,7 +219,7 @@ impl WorkerHttpClientCache {
             .map_err(|e| format!("Failed to add CA certificate: {e}"))?;
 
         let make_builder = || {
-            let mut builder = http_client_builder()
+            let mut builder = worker_client_builder()
                 .pool_max_idle_per_host(key.pool_max_idle_per_host)
                 .pool_idle_timeout(pool_idle_timeout)
                 .timeout(Duration::from_secs(key.timeout_secs))
@@ -347,17 +353,17 @@ const FALLBACK: &str = "the fallback worker HTTP client";
 #[cfg(test)]
 pub(crate) const NO_CLIENT: &str = "no client builds in this case";
 
-/// The fallback client of a worker built with none: the factory's builder as
-/// it stands (the factory's headers, no total timeout, no TLS setting and
-/// nothing of the cache's host settings), finished by the two tries the
-/// cache's clients take ([`two_tries`]). So a host with no root certificate
-/// gets a client with no root store. Its warning is written once a process:
-/// every slot builds the same client, and a fleet of them on one host is one
-/// fact.
+/// The fallback client of a worker built with none: the factory's builder for
+/// a worker as it stands (the factory's headers, no redirect followed, no
+/// total timeout, no TLS setting and nothing of the cache's host settings),
+/// finished by the two tries the cache's clients take ([`two_tries`]). So a
+/// host with no root certificate gets a client with no root store. Its
+/// warning is written once a process: every slot builds the same client, and
+/// a fleet of them on one host is one fact.
 fn fallback_client() -> Result<reqwest::Client, String> {
     static WARNED: AtomicBool = AtomicBool::new(false);
     let (client, without_roots) = two_tries(
-        http_client_builder,
+        worker_client_builder,
         false,
         FALLBACK,
         reqwest::ClientBuilder::build,
@@ -597,7 +603,10 @@ pub mod no_root_store {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
+    use crate::connection::client_factory::http_client_builder;
 
     /// A host's settings with no TLS, HTTP/1 and the gateway's default
     /// timeouts; a case replaces the fields it is about.
@@ -967,6 +976,110 @@ mod tests {
         let slot = LazyHttpClient::deferred();
         let answer = slot.client().get(&url).send().await.expect("an answer");
         assert_eq!(answer.text().await.expect("body"), "identity");
+    }
+
+    /// The address a redirect case names: it answers 200 and counts the
+    /// requests that reach it, and of those the ones that carry `x-api-key`.
+    async fn spawn_redirect_target() -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let reached = Arc::new(AtomicUsize::new(0));
+        let keyed = Arc::new(AtomicUsize::new(0));
+        let (counted, keys) = (Arc::clone(&reached), Arc::clone(&keyed));
+        let app = axum::Router::new().fallback(move |headers: http::HeaderMap| {
+            let (counted, keys) = (Arc::clone(&counted), Arc::clone(&keys));
+            async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                if headers.contains_key("x-api-key") {
+                    keys.fetch_add(1, Ordering::SeqCst);
+                }
+                "reached"
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the redirect target");
+        let addr = listener.local_addr().expect("redirect target address");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test server lives for the duration of the test process"
+        )]
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("redirect target serve");
+        });
+        (format!("http://{addr}/target"), reached, keyed)
+    }
+
+    /// An address that answers every request with `status` and a `Location`
+    /// naming `target`.
+    async fn spawn_redirect(status: http::StatusCode, target: String) -> String {
+        let app = axum::Router::new().fallback(move || {
+            let target = target.clone();
+            async move { (status, [(http::header::LOCATION, target)]) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the redirecting server");
+        let addr = listener.local_addr().expect("redirecting server address");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test server lives for the duration of the test process"
+        )]
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("redirecting serve");
+        });
+        format!("http://{addr}/moved")
+    }
+
+    /// A worker client follows no redirect, the cache's client and a slot's
+    /// fallback client alike: a redirect answer reaches the caller as that
+    /// answer, and nothing reaches the address its `Location` names.
+    #[tokio::test]
+    async fn a_redirect_answer_reaches_the_caller_and_is_not_followed() {
+        let (target, reached, _) = spawn_redirect_target().await;
+        let moved = spawn_redirect(http::StatusCode::TEMPORARY_REDIRECT, target).await;
+        let cached = cache(settings())
+            .get(&HttpPoolConfig::default(), false)
+            .expect("client");
+        let slot = LazyHttpClient::deferred();
+        for client in [cached.as_ref(), slot.client()] {
+            let answer = client.get(&moved).send().await.expect("an answer");
+            assert_eq!(answer.status(), http::StatusCode::TEMPORARY_REDIRECT);
+        }
+        assert_eq!(reached.load(Ordering::SeqCst), 0);
+    }
+
+    /// A key header a request carries through a worker client never reaches
+    /// the address a redirect names: a 308 keeps the method, the body and
+    /// every header but the authorization ones on a hop to another address.
+    #[tokio::test]
+    async fn a_key_header_does_not_reach_the_address_a_redirect_names() {
+        let (target, _, keyed) = spawn_redirect_target().await;
+        let moved = spawn_redirect(http::StatusCode::PERMANENT_REDIRECT, target).await;
+        let client = cache(settings())
+            .get(&HttpPoolConfig::default(), false)
+            .expect("client");
+        let answer = client
+            .post(&moved)
+            .header("x-api-key", "the gateway key")
+            .body("{}")
+            .send()
+            .await
+            .expect("an answer");
+        assert_eq!(answer.status(), http::StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(keyed.load(Ordering::SeqCst), 0);
+    }
+
+    /// The builder the gateway's shared client and its upstream model listing
+    /// take is the one the worker clients take: it follows no redirect.
+    #[tokio::test]
+    async fn the_builder_for_workers_and_upstreams_follows_no_redirect() {
+        let (target, reached, _) = spawn_redirect_target().await;
+        let moved = spawn_redirect(http::StatusCode::FOUND, target).await;
+        let client = worker_client_builder().build().expect("client");
+        let answer = client.get(&moved).send().await.expect("an answer");
+        assert_eq!(answer.status(), http::StatusCode::FOUND);
+        assert_eq!(reached.load(Ordering::SeqCst), 0);
     }
 
     /// First asks of one slot at once run one build. One ask is the function
