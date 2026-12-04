@@ -164,6 +164,12 @@ pub struct Config {
     /// workers alone or to its gRPC workers and ZMQ ranks together, the encode
     /// role to the gRPC wire's alone. `None` is a regular worker.
     pub role: Option<Role>,
+    /// How long an encode worker takes for each media reference it encodes,
+    /// in milliseconds (`--encode-ms-per-item`): an admitted request's answer
+    /// waits that long for each reference it takes, on every wire of the
+    /// encode role, so a bench of media processing holds a known engine-side
+    /// cost per item. Zero, the default, answers once the request is admitted.
+    pub encode_ms_per_item: u64,
     /// First bootstrap port of the prefill or encode workers
     /// (`--bootstrap-base-port`): worker `i` binds `base + i` (a ZMQ rank `I`
     /// binds `base + grpc_count + I`, after the gRPC workers), where a
@@ -440,6 +446,7 @@ impl Default for Config {
             step_reports: false,
             supports_vision: None,
             role: None,
+            encode_ms_per_item: 0,
             bootstrap_base_port: None,
             prefill_engine: false,
             pairing_protocol: None,
@@ -618,6 +625,9 @@ impl Config {
                 }
                 "--admin-port" => cfg.admin_port = Some(parse(value(&mut args, &flag)?, &flag)?),
                 "--worker-type" => cfg.role = Some(value(&mut args, &flag)?.parse()?),
+                "--encode-ms-per-item" => {
+                    cfg.encode_ms_per_item = parse(value(&mut args, &flag)?, &flag)?;
+                }
                 "--bootstrap-base-port" => {
                     cfg.bootstrap_base_port = Some(parse(value(&mut args, &flag)?, &flag)?);
                 }
@@ -760,6 +770,13 @@ impl Config {
             return Err(
                 "--worker-type encode is the gRPC wire's role: the ZMQ ranks of this mock serve \
                  prefill and decode, not encode"
+                    .to_string(),
+            );
+        }
+        if cfg.encode_ms_per_item > 0 && cfg.role != Some(Role::Encode) {
+            return Err(
+                "--encode-ms-per-item prices the media an encode worker takes: it needs \
+                 --worker-type encode"
                     .to_string(),
             );
         }
@@ -1362,6 +1379,10 @@ pub fn usage() -> String {
                                 completion, the tokenspeed and sglang wires' encoder service); each\n\
                                 advertises the role in its server info (disaggregation_mode; kv_role and\n\
                                 ec_role behind their connectors on the vllm wire)\n\
+       --encode-ms-per-item <ms>  how long an encode worker takes for each media reference it\n\
+                                encodes (default 0): an admitted request's answer waits that\n\
+                                long for each reference it takes; a nonzero value needs\n\
+                                --worker-type encode\n\
        --bootstrap-base-port <port>  first bootstrap port of the prefill or encode workers: worker\n\
                                 i binds base+i (a ZMQ rank I binds base+grpc_count+I, after the\n\
                                 gRPC workers), accepts and closes each connection (the gateway's\n\
@@ -2246,6 +2267,26 @@ mod tests {
         let default_wire = parse(&[&grpc[..], &["--worker-type", "encode"]].concat())
             .expect("the default wire is tokenspeed, which has an encoder");
         assert_eq!(default_wire.grpc_wire, SchedulerWire::TokenSpeed);
+    }
+
+    /// `--encode-ms-per-item` prices the media of the encode role alone: it
+    /// is taken beside `--worker-type encode`, 0 by default, and a nonzero
+    /// value is refused for any other role and for a regular worker.
+    #[test]
+    fn encode_ms_per_item_needs_the_encode_role() {
+        let grpc = ["--grpc-base-port", "19000", "--grpc-count", "1"];
+        let encode = ["--worker-type", "encode"];
+        let priced = ["--encode-ms-per-item", "25"];
+        let cfg = parse(&[&grpc[..], &encode, &priced].concat()).expect("an encode worker");
+        assert_eq!(cfg.encode_ms_per_item, 25);
+        let cfg = parse(&[&grpc[..], &encode].concat()).expect("an encode worker");
+        assert_eq!(cfg.encode_ms_per_item, 0, "no cost by default");
+        let regular: &[&str] = &[];
+        for role in [&["--worker-type", "prefill"][..], regular] {
+            let err = parse(&[&grpc[..], role, &priced].concat())
+                .expect_err("no encode role, no media to price");
+            assert!(err.contains("needs --worker-type encode"), "{err}");
+        }
     }
 
     /// `--prefill-engine true` is taken only where the process serves

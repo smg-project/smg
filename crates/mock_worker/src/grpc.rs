@@ -36,7 +36,7 @@ use tonic_health::pb::{
 };
 
 use crate::{
-    admin_ops::{AdminOps, ProfileOptions},
+    admin_ops::{AdminOps, Media, ProfileOptions},
     bootstrap::{accept_and_close, bind, handed},
     config::{Config, Role, SchedulerWire},
     drain::{InFlight, WorkerInFlight},
@@ -521,9 +521,14 @@ impl MockScheduler {
                     .unwrap_or(0)
             }
         };
+        Ok((rank, self.hold(rank)))
+    }
+
+    /// Count one more request on `rank` until the guard is dropped.
+    fn hold(&self, rank: usize) -> Placed {
         let in_flight = Arc::clone(&self.ranks[rank].in_flight);
         in_flight.fetch_add(1, Ordering::Relaxed);
-        Ok((rank, Placed(in_flight)))
+        Placed(in_flight)
     }
 }
 
@@ -931,20 +936,42 @@ pub(crate) fn health_service_name(wire: SchedulerWire, role: Option<Role>) -> &'
     }
 }
 
+/// How long an encode worker takes for `references` media references at
+/// `ms_per_item` each (`--encode-ms-per-item`): zero at the default.
+pub(crate) fn encode_wait(ms_per_item: u64, references: usize) -> Duration {
+    let references = u64::try_from(references).unwrap_or(u64::MAX);
+    Duration::from_millis(ms_per_item.saturating_mul(references))
+}
+
+/// The [`Media`] of a wire's modality: video and audio as named, anything
+/// else an image, as the engines read a media item that names no modality.
+pub(crate) fn media_of(modality: common::Modality) -> Media {
+    match modality {
+        common::Modality::Video => Media::Video,
+        common::Modality::Audio => Media::Audio,
+        _ => Media::Image,
+    }
+}
+
 impl MockScheduler {
     /// The realistic engine's fault and admission hooks for a side that
     /// serves no tokens (the prefill role's prompt-side completion, the
     /// encode role's encoder completion), as the regular path counts them
-    /// ([`Engine::admit_without_tokens`]), then the canned delay. `Ok(true)`
-    /// when the fault asks for a `finish=error` completion, counted as a cut.
+    /// ([`Engine::admit_without_tokens`]), then the canned delay. The first
+    /// field is true when the fault asks for a `finish=error` completion,
+    /// counted as a cut; the second is the rank the request was admitted on
+    /// (`None` on a worker of no ranks), whose count it leaves before the
+    /// canned delay.
     pub(crate) async fn admit_without_tokens(
         &self,
         request_id: &str,
         pin: Option<i32>,
-    ) -> Result<bool, Status> {
+    ) -> Result<(bool, Option<usize>), Status> {
         let mut finish_error = false;
+        let mut admitted_on = None;
         if !self.ranks.is_empty() {
             let (rank, _placed) = self.place_logged(request_id, pin)?;
+            admitted_on = Some(rank);
             finish_error = self.ranks[rank]
                 .engine
                 .admit_without_tokens()
@@ -954,7 +981,24 @@ impl MockScheduler {
         if !self.cfg.gen_delay.is_zero() {
             tokio::time::sleep(self.cfg.gen_delay).await;
         }
-        Ok(finish_error)
+        Ok((finish_error, admitted_on))
+    }
+
+    /// The encode role's own work on the media of an admitted request, each
+    /// entry `references` of one [`Media`]: they count in the admin answer,
+    /// then the answer waits `encode_ms_per_item` for each of them
+    /// ([`encode_wait`]; none at the default), the request in flight and
+    /// counted on `rank`, the rank it was admitted on.
+    pub(crate) async fn encode_media(&self, rank: Option<usize>, taken: &[(Media, usize)]) {
+        for &(media, references) in taken {
+            self.ops.record_encoded(media, references);
+        }
+        let references = taken.iter().map(|&(_, references)| references).sum();
+        let wait = encode_wait(self.cfg.encode_ms_per_item, references);
+        if !wait.is_zero() {
+            let _placed = rank.map(|rank| self.hold(rank));
+            tokio::time::sleep(wait).await;
+        }
     }
 
     /// Place a request on a rank ([`Self::place`]) and, where the worker
@@ -1110,14 +1154,10 @@ impl MockScheduler {
             if self.cfg.prefill_engine && !self.ranks.is_empty() {
                 return self.prefill_on_engine(input, in_flight).await;
             }
-            let finish_reason = if self
+            let (finish_error, _) = self
                 .admit_without_tokens(&input.request_id, input.pin)
-                .await?
-            {
-                "error"
-            } else {
-                "stop"
-            };
+                .await?;
+            let finish_reason = if finish_error { "error" } else { "stop" };
             let complete = Frame::Complete(Complete {
                 output_ids: Vec::new(),
                 finish_reason: finish_reason.to_string(),
@@ -3794,6 +3834,55 @@ mod tests {
             .map(|rank| rank.in_flight.load(Ordering::Relaxed))
             .collect();
         assert_eq!(counts, vec![0, 0, 0]);
+    }
+
+    /// An encode request's priced wait counts on the rank it was admitted
+    /// on, so an unpinned request admitted meanwhile goes to the other rank
+    /// even where the scan starts at the busy one.
+    #[tokio::test]
+    async fn a_priced_encode_wait_counts_on_its_rank() {
+        use futures::FutureExt;
+
+        let (service, _stop) = MockScheduler::for_tests(
+            Config {
+                realistic: true,
+                grpc_dp_size: 2,
+                role: Some(Role::Encode),
+                encode_ms_per_item: 60_000,
+                engine: engine::EngineParams {
+                    timing: engine::TimingModel::linear(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            65_417,
+        );
+        let counts = |service: &MockScheduler| -> Vec<usize> {
+            service
+                .ranks
+                .iter()
+                .map(|rank| rank.in_flight.load(Ordering::Relaxed))
+                .collect()
+        };
+        async fn admit(service: &MockScheduler, id: &str) -> usize {
+            let (finish_error, rank) = service.admit_without_tokens(id, None).await.expect(id);
+            assert!(!finish_error);
+            rank.expect("a worker of ranks places its requests")
+        }
+        let busy = admit(&service, "enc-wait-a").await;
+        let mut wait = Box::pin(service.encode_media(Some(busy), &[(Media::Image, 1)]));
+        assert!(
+            wait.as_mut().now_or_never().is_none(),
+            "the image takes its cost"
+        );
+        let mut expected = vec![0, 0];
+        expected[busy] = 1;
+        assert_eq!(counts(&service), expected);
+        admit(&service, "enc-wait-b").await;
+        let next = admit(&service, "enc-wait-c").await;
+        assert_ne!(next, busy, "the scan starts at the busy rank");
+        drop(wait);
+        assert_eq!(counts(&service), vec![0, 0]);
     }
 
     /// Every rank of the worker `--worker-kv-tokens` names reports the

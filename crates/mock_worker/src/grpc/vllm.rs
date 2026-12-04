@@ -23,8 +23,8 @@ use vllm::{
 };
 
 use super::{
-    constraint, media_id, media_identity, Frame, GenerateInput, LogProbs, MediaSpan, MockScheduler,
-    Rendezvous, Shaping, TokenizerStream,
+    constraint, media_id, media_identity, media_of, Frame, GenerateInput, LogProbs, Media,
+    MediaSpan, MockScheduler, Rendezvous, Shaping, TokenizerStream,
 };
 use crate::{
     config::{Config, Role},
@@ -177,8 +177,9 @@ impl VllmEngine for MockScheduler {
             let in_flight = InFlight::enter_on(&self.in_flight);
             let request_id = std::mem::take(&mut req.request_id);
             let pin = req.data_parallel_rank;
+            let taken = media_taken(&req);
             let mut complete = encoder_completion(&self.cfg, self.port(), req)?;
-            let finish_error = self.admit_without_tokens(&request_id, pin).await?;
+            let (finish_error, rank) = self.admit_without_tokens(&request_id, pin).await?;
             if finish_error {
                 if let Some(vllm::generate_response::Response::Complete(complete)) =
                     complete.response.as_mut()
@@ -187,6 +188,9 @@ impl VllmEngine for MockScheduler {
                 }
             }
             self.ops.record_encode();
+            if !finish_error {
+                self.encode_media(rank, &taken).await;
+            }
             let stream: GenStream =
                 Box::pin(in_flight.until_done(futures::stream::once(async move { Ok(complete) })));
             return Ok(Response::new(stream));
@@ -582,6 +586,29 @@ fn logprobs(logprobs: LogProbs) -> vllm::OutputLogProbs {
             })
             .collect(),
     }
+}
+
+/// The media an encoder completion takes, by [`Media`] in its order: each
+/// media reference under its own modality, or each hash of a
+/// router-preprocessed batch under the batch's, as [`encoder_completion`]
+/// answers one hash per media item.
+fn media_taken(req: &vllm::GenerateRequest) -> [(Media, usize); 3] {
+    let mut taken = [(Media::Image, 0), (Media::Video, 0), (Media::Audio, 0)];
+    let mut take = |modality, references| taken[media_of(modality) as usize].1 += references;
+    if let Some(refs) = req
+        .media_refs
+        .as_ref()
+        .filter(|refs| !refs.items.is_empty())
+    {
+        for item in &refs.items {
+            take(item.modality(), 1);
+        }
+    } else {
+        for batch in req.mm_inputs.iter().chain(&req.extra_mm_inputs) {
+            take(batch.modality(), batch.mm_hashes.len());
+        }
+    }
+    taken
 }
 
 /// An encode worker's answer to a `Generate`: the encoder's token-less
@@ -1994,5 +2021,91 @@ mod tests {
             Value::String(legacy),
             "a plain reference folds as before hints existed"
         );
+    }
+
+    /// An encode worker's completion counts each media reference under its
+    /// own modality in the admin answer, and each hash of a preprocessed
+    /// batch under the batch's; under `encode_ms_per_item` the completion
+    /// waits for them: still pending at its first poll, the media counted,
+    /// its wait the cost of each times the media counted, then out. At the
+    /// default 0 it is out at its first poll.
+    #[tokio::test]
+    async fn an_encode_worker_takes_its_media_at_the_cost_per_item() {
+        use std::time::Duration;
+
+        use common::Modality::{Image, Video};
+        use futures::FutureExt;
+
+        use crate::grpc::encode_wait;
+
+        let encode = |items: &[(common::Modality, &str)]| {
+            let mut req = request("vw-encode-cost", &[1, 2, 3], false);
+            req.media_refs = Some(vllm::MediaRefs {
+                items: items
+                    .iter()
+                    .map(|(modality, url)| vllm::MediaRef {
+                        modality: *modality as i32,
+                        url: (*url).to_string(),
+                        ..Default::default()
+                    })
+                    .collect(),
+            });
+            req.ec_transfer_params_json = Some("{}".to_string());
+            req
+        };
+        let worker = |encode_ms_per_item, port| {
+            MockScheduler::for_tests(
+                Config {
+                    role: Some(Role::Encode),
+                    grpc_wire: SchedulerWire::Vllm,
+                    encode_ms_per_item,
+                    ..Config::default()
+                },
+                port,
+            )
+        };
+        let media = [(Image, "https://x/a.png"), (Video, "https://x/v.mp4")];
+        let (free, _stop) = worker(0, 65_415);
+        VllmEngine::generate(&free, Request::new(encode(&media)))
+            .now_or_never()
+            .expect("no cost per item: out at the first poll")
+            .expect("the encoder's completion");
+        let mut batch = request("vw-encode-batch", &[1, 2], false);
+        batch.mm_inputs = Some(vllm::MultimodalInputs {
+            mm_hashes: vec!["h-a".to_string(), "h-b".to_string()],
+            modality: Video as i32,
+            ..Default::default()
+        });
+        batch.ec_transfer_params_json = Some("{}".to_string());
+        read_frames(&free, batch).await;
+        let status = free.ops.status();
+        assert_eq!(status["encodes"], 2);
+        assert_eq!(
+            status["encode_references"],
+            json!({"image": 1, "video": 3, "audio": 0})
+        );
+
+        let (priced, _stop) = worker(20, 65_416);
+        let call = VllmEngine::generate(&priced, Request::new(encode(&media)));
+        tokio::pin!(call);
+        assert!(
+            call.as_mut().now_or_never().is_none(),
+            "the completion waits for its media"
+        );
+        let status = priced.ops.status();
+        assert_eq!(status["encodes"], 1);
+        assert_eq!(
+            status["encode_references"],
+            json!({"image": 1, "video": 1, "audio": 0})
+        );
+        assert_eq!(
+            encode_wait(20, 2),
+            Duration::from_millis(40),
+            "the wait: 20 ms for each of the two counted"
+        );
+        tokio::time::timeout(Duration::from_secs(60), call)
+            .await
+            .expect("the priced completion comes")
+            .expect("the encoder's completion");
     }
 }
