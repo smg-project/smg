@@ -360,6 +360,32 @@ pub(crate) fn invalid(
     e
 }
 
+/// The most prompts one batch may hold: a completion's `prompt`, or the
+/// `input` of an embeddings or a classify request, given as an array of
+/// prompts. Each prompt of a batch is one more prompt the workers serve (on
+/// the gRPC router its own request to a worker), so the bound settles how
+/// many prompts one batch can ask of the workers. The public API states the
+/// same bound for an embedding's input.
+pub(crate) const MAX_BATCH_PROMPTS: usize = 2048;
+
+/// Refuses a batch of more than [`MAX_BATCH_PROMPTS`] prompts; `field` is the
+/// request field the message names.
+pub(crate) fn validate_batch_len(
+    field: &str,
+    len: usize,
+) -> Result<(), validator::ValidationError> {
+    if len > MAX_BATCH_PROMPTS {
+        return Err(invalid(
+            "array_above_max_length",
+            format!(
+                "Invalid '{field}': array too long. Expected an array with maximum length \
+                 {MAX_BATCH_PROMPTS}, but got an array with length {len} instead."
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// The parameter under which a validation error of a rule checked across
 /// fields names the field the refusal is about: the error envelope's
 /// `param`. The validator crate files such a rule's error under the whole
