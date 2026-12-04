@@ -2151,7 +2151,12 @@ pub(crate) fn issue_decode(
     };
     let issued = store.issue_decided_decode(taken.gateway, lease, side, taken.now, told);
     let stages = world.spec().engine();
-    if issued.is_ok() && stages.admitted().is_some() {
+    // A count of sends took the side at this issue where its stages hear
+    // of it, and there alone the decodes' part ends behind it. A side its
+    // sessions rule keeps from the profile is counted at its dispatch: its
+    // part books on until the file tells that word. The side's word is
+    // asked last: a document with no admission asks what it asked before.
+    if issued.is_ok() && stages.admitted().is_some() && hears {
         decode_taken(stages, lease);
     }
     let issued = issued.map_err(DecodeUnissued::Lease)?;
@@ -2159,26 +2164,39 @@ pub(crate) fn issue_decode(
     Ok(Some(issued))
 }
 
-/// Behind the issue of a pair's decode side, under a document with an
-/// admission: the booking the pair's lease keeps ends on the decodes'
-/// lines. The issue is where a count of sends takes the decode.
+/// Behind the issue of a pair's decode side that its stages hear of,
+/// under a document with an admission: the booking the pair's lease keeps
+/// ends on the decodes' lines. The issue is where a count of sends takes
+/// the decode.
 ///
 /// A decode issued with its prefill is taken at the pair's filing, behind
 /// the counts ([`issue_pair`]). A pair that sends its decode later books
 /// that part while the decode stands chosen, and its decode call's issue
-/// ends it. A side that its sessions rule keeps from the profile is
-/// counted nowhere, and a decode call ends its part all the same. A lease
-/// that keeps no booking ends nothing.
+/// ends it ([`issue_decode`]). A side that its sessions rule keeps from
+/// the profile is not taken here, at either issue: no count of sends
+/// holds it yet. Its part books on to its dispatch, where the admissions'
+/// own count takes the send and the file's teller ends the part behind
+/// that word ([`lease_words`]). A lease that keeps no booking ends
+/// nothing.
 ///
 /// An issue that is taken back, where its answer does not leave, books
-/// that part no more. The decodes' lines read one decode too few until
-/// the pair's next decode call or its end.
+/// that part no more. The file tells the take-back as the side's release,
+/// which ends what a kept side's issue left booked. A decider that takes
+/// its own issue back tells no word through the file, and ends that part
+/// by this function (`decision_slots::take_back`): the lease may leave
+/// the file at that write. The decodes' lines read one decode too few
+/// from there. Where the side's stages hear its issue, they do so until
+/// the pair's next decode call or its end. A kept side's next issue is
+/// counted nowhere and books nothing again: its lines read one too few
+/// until that side's dispatch, or the pair's end.
+///
+/// [`lease_words`]: super::lease_words
 ///
 /// Out of line and cold: an issue under a document with no admission
 /// holds no part of it.
 #[cold]
 #[inline(never)]
-fn decode_taken(stages: &Engine, lease: LeaseId) {
+pub(super) fn decode_taken(stages: &Engine, lease: LeaseId) {
     if let Some(admitted) = stages.admitted().filter(|admitted| admitted.holds()) {
         admitted.unbook(Key::Lease(lease.0), lease_events::DECODE_POOL);
     }
