@@ -2252,12 +2252,13 @@ impl PolicySpec {
             build.push(built, asked);
         }
         // The admissions, behind the profiles and ahead of the bindings
-        // that name them. One that is on asks four words of the host.
+        // that name them. One that is on asks five words of the host.
         let host = Host {
             states_bands: stated.priorities,
             holds_requests: catalog.holds_requests(),
             restates_lines: catalog.restates_lines(),
             states_tenants: stated.tenants,
+            counts_limits: catalog.counts_limits(),
         };
         check_admissions(self, &signal_columns, host, &mut deferred)?;
         // A binding addresses its profile by position in the built vector,

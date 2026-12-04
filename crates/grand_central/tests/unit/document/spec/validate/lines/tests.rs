@@ -9,6 +9,7 @@ use crate::{
         AcrossRanks, Admission, AdmissionMode, AppliedSpec, BindingAdmission, PolicySpec,
         SignalSpec, SpecError,
     },
+    engine::framework::{limits::Answer, ADMISSIONS},
     stages::registry::StageRegistry,
 };
 
@@ -251,4 +252,112 @@ fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
         profile.sent_ttl_ms = Some(9_000);
     }
     assert!(validated(&two).is_ok());
+}
+
+/// `document` under the generation 1, whose first binding names the
+/// admission `batch`: on, with no line, under `limits` and the share
+/// `share`.
+fn limiting(mut document: PolicySpec, limits: Value, share: f64) -> PolicySpec {
+    let written = json!({ "enabled": true, "limits": limits, "share": share });
+    let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
+    document.generation = 1;
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document
+}
+
+/// An admission that states limits and no line is turned on with its
+/// limits alone. The engine keeps them and no line, so the document asks
+/// its host no report and no band, and the engine leases no send for a
+/// line. The admission's `share` scales each budget: what a line lacks
+/// under a share is noted of no admission without a line. Nor is a
+/// sessions rule that keeps its picks from the profile: a limit counts no
+/// send. A limit of tokens asks each request's size, and a limit by tenant
+/// each request's tenant.
+#[test]
+fn an_admission_with_no_line_is_turned_on_with_its_limits_alone() {
+    let requests = json!([{ "by": "admission", "requests_per_minute": 8 }]);
+    let counted = validated(&limiting(single(), requests, 0.5)).expect("in this build");
+    let engine = counted.engine();
+    let admitted = engine.admitted().expect("an admission is on");
+    assert!(admitted.has_limits() && !admitted.has_lines());
+    assert!(
+        admitted.named_at(0),
+        "the binding names an admission that is on"
+    );
+    assert_eq!(
+        admitted.of_binding(0),
+        None,
+        "and none that holds a request"
+    );
+    assert_eq!(
+        engine.seat_flags() & ADMISSIONS,
+        0,
+        "no line: no lease and no count out of line"
+    );
+    assert!(!counted.needs().loads && !counted.needs().prompt_size);
+    assert_eq!(engine.asks_of_callers(), (false, false));
+    let limit = &admitted.limits_of(0)[0];
+    let passed = |_: &u32| limit.charge(0, 0, 0) == Answer::Passed;
+    assert_eq!(
+        (0..8).filter(passed).count(),
+        4,
+        "half of eight requests a minute"
+    );
+
+    // The default key is the tenant: its host states each request's.
+    let tokens = json!([{ "tokens_per_minute": 1000 }]);
+    let catalog = StageRegistry::builtin().stating_tenants();
+    let sized = AppliedSpec::validate_in(&limiting(single(), tokens, 1.0), &catalog, &[]);
+    let sized = sized.expect("in this build");
+    assert!(
+        sized.needs().prompt_size,
+        "a limit of tokens charges each request's size"
+    );
+    assert_eq!(
+        sized.engine().asks_of_callers(),
+        (true, false),
+        "a limit by tenant reads each request's tenant"
+    );
+
+    // A sessions rule that keeps its picks from the profile is a line's
+    // lack: no count takes such a pick's send, and a limit counts none.
+    let requests = json!([{ "by": "admission", "requests_per_minute": 8 }]);
+    let mut kept = limiting(single(), requests, 1.0);
+    let rule = json!({ "sticky_header": "x-session-id", "rule_placed": "untold" });
+    kept.view.headers = vec!["x-session-id".to_owned()];
+    kept.bindings[0].sessions = Some(serde_json::from_value(rule).expect("a well-formed rule"));
+    assert!(validated(&kept).is_ok(), "no line: no count of sends");
+}
+
+/// An admission of lines and limits is turned on with both: the engine
+/// keeps its lines as before, and its limits beside them. A limit under
+/// the plan `epd` is noted as a line is: no decision of that plan charges
+/// one yet.
+#[test]
+fn an_admission_of_lines_and_limits_is_turned_on_with_both() {
+    let mut both = admitting(single(), sends());
+    let limits = json!([{ "by": "admission", "requests_per_minute": 8 }]);
+    for admission in both.admissions.values_mut() {
+        admission.limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
+    }
+    let counted = validated(&both).expect("in this build");
+    let engine = counted.engine();
+    let admitted = engine.admitted().expect("an admission is on");
+    assert!(admitted.has_limits() && admitted.has_lines());
+    assert_eq!(admitted.of_binding(0), Some(0));
+    assert_eq!(admitted.limits_of(0).len(), 1);
+    assert_ne!(engine.seat_flags() & ADMISSIONS, 0);
+    assert_eq!(
+        engine.asks_of_callers(),
+        (false, true),
+        "the lines read the band"
+    );
+
+    let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
+    let three_sided = limiting(presets.expect("presets"), limits, 1.0);
+    assert_eq!(
+        lacks(&three_sided),
+        ("bindings[0].admission".to_owned(), ON_UNDER_EPD)
+    );
 }

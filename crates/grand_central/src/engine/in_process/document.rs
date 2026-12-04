@@ -49,7 +49,7 @@ use crate::{
             shadow::{ShadowCount, ShadowCounts, ShadowSide, Shadowed, ShadowsRead, SHADOW_ROWS},
             DecisionRecord, Samples,
         },
-        framework::{ShadowRows, Stood, ADMISSIONS, CANARIES, SHADOWS},
+        framework::{ShadowRows, Stood, CANARIES, SHADOWS},
         sticky_sessions::SessionVerdict,
         view::{fingerprint, FixedFacts, WorkerId},
     },
@@ -252,11 +252,20 @@ pub(in crate::engine) struct InForce {
     /// by the request
     /// ([`Engine::list_word_at`](crate::engine::Engine::list_word_at)).
     pub(super) any_second: bool,
-    /// Whether a binding of the document names an admission that is on
-    /// ([`ADMISSIONS`]), read once, here. It is read behind a test a
-    /// decision makes already: a single request's of [`Self::asks_ahead`],
-    /// which such a document sets.
+    /// Whether a binding of the document names an admission that is on,
+    /// one that states a line or one that states a limit
+    /// ([`Engine::admitted`](crate::engine::Engine::admitted)), read
+    /// once, here. It is read behind a test a decision makes already: a
+    /// single request's of [`Self::asks_ahead`], which such a document
+    /// sets.
     pub(super) admits: bool,
+    /// Whether an admission of the document that is on states a limit,
+    /// read once, here: a request is then charged ahead of its judge
+    /// and of its hold ([`super::admitted::charge`]). A decision reads it
+    /// behind its test of [`Self::admits`]: a document that turns no
+    /// admission on runs no instruction of a limit, and one whose
+    /// admissions state none runs this test alone.
+    pub(super) charges: bool,
     /// Whether the first ask of the engine's own call may be answered the
     /// rows a rank left in front, however few ([`super::single::decide`]):
     /// a profile of the document decides by rank and may put rows in
@@ -433,11 +442,13 @@ impl InForce {
         let needs = spec.needs();
         let seat_flags = spec.engine().seat_flags();
         let any_shadow = seat_flags & SHADOWS != 0;
-        let admits = seat_flags & ADMISSIONS != 0;
         let any_second = seat_flags & (SHADOWS | CANARIES) != 0
             || (spec.engine().matches_requests() && needs.affinity);
         let engine = spec.engine();
         let held_bands = engine.admitted().and_then(|admitted| admitted.held_bands());
+        let on = engine.admitted();
+        let admits = on.is_some();
+        let charges = on.is_some_and(|on| on.has_limits());
         let holds_labels = engine.holds_labels();
         let fronts_first_asks = engine.fronts_by_rank()
             && !any_shadow
@@ -481,6 +492,7 @@ impl InForce {
             unborne: None,
             any_second,
             admits,
+            charges,
             fronts_first_asks,
             samples,
             kept: Mutex::default(),
@@ -1299,6 +1311,15 @@ impl InProcess {
         next.spec.engine().succeed(standing.spec.engine());
         if let Some(ids) = &ids {
             self.told(&new, &Membership::Snapshot(ids));
+        }
+        // The standing document's limits settle their counters, the last
+        // step ahead of the swap: its amounts pay the time a counter
+        // idled under it, and the next document's amounts pay the time
+        // behind this instant alone.
+        if standing.charges {
+            if let Some(admitted) = standing.spec.engine().admitted() {
+                admitted.settle(&self.clock, Instant::now());
+            }
         }
         let (number, words) = (next.applied, next.words());
         // A standing document that holds requests tells no lease in line

@@ -847,8 +847,8 @@ impl AppliedSpec {
     /// stands, and reads a body that it would send on unread. An admission
     /// no binding names counts too.
     ///
-    /// No generation answers yes yet: the validator refuses a limit of an
-    /// admission that is on.
+    /// A host that counts no limit holds no such generation: its
+    /// validator refuses an admission that is on and states a limit.
     #[must_use]
     pub const fn limits_tokens(&self) -> bool {
         self.limits_tokens

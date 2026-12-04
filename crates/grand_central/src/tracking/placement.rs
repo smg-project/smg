@@ -556,7 +556,9 @@ pub struct Placement<'a> {
     /// tells its controller nothing, and its send is not counted: the
     /// count of sends reads its worker one send short until that worker's
     /// next report. Such a placement answers that no event is owed
-    /// ([`Self::owes_events`]).
+    /// ([`Self::owes_events`]). Where it owed its send under no lease, its
+    /// id ([`Self::id`]) is then the fingerprint of the worker's address:
+    /// another id where the host states ids of its own.
     pub encoders: Encoders,
     /// The routing key the document derived for the request, for its
     /// host's in-flight counters. `None` where none was derived. Neither

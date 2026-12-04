@@ -255,11 +255,11 @@ It still calls the policy spec "the policy document".
 
 - An admission's hold in an SMG gateway under a controller.
 
-- An admission's `share` under 1 beside `log-only`, a line that reads a signal, the `epd` plan and a binding's labels.
+- The `epd` plan under an admission.
 
-- An admission beside a `rule_placed: untold` sessions rule.
+- A `share` under 1 with `log-only` and a `rule_placed: untold` sessions rule, each beside an admission's line.
 
-- An admission's rate limits: [the rate limit](docs/rate-limit.md) is the design.
+- A refusal by an admission's rate limit: [the rate limit](docs/rate-limit.md) is the design.
 
 - `override: allowed` in an SMG gateway and in the standalone service.
 

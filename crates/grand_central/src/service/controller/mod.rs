@@ -412,6 +412,11 @@ impl Controller {
     /// lines a report. So the validator refuses through it an admission
     /// that is on, by the admission's path.
     ///
+    /// It counts no admission's limits yet: a controller's count is one
+    /// counter for every gateway, charged at the ask it decides. So the
+    /// validator refuses through it a limit of an admission that is on,
+    /// by the limits' path.
+    ///
     /// It hands a decode decided again its pair's first decision, by its
     /// file of leases: a decode call names a lease, and the file keeps
     /// beside the pair's decode side whether the binding's canary decided
@@ -433,6 +438,7 @@ impl Controller {
             .following_first_decisions()
             .issuing_no_session_id()
             .without_restated_lines()
+            .without_counted_limits()
     }
 
     /// Validates the configuration, installs the process crypto provider,

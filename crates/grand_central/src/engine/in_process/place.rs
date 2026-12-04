@@ -468,9 +468,11 @@ pub struct PlaceRequest<'a> {
     /// The size in tokens of the request's body, every prompt of it, as
     /// its host states it apart from the prompt
     /// ([`Stated::sized`](crate::tracking::Stated::sized)). Zero states
-    /// none. No build reads it yet: the stages, a binding's match and a
-    /// send's count read the size of the prompt itself
-    /// ([`RequestFacts::prompt_size`]), which this word does not change.
+    /// none. An admission's limit of tokens charges it, and charges a
+    /// request that states none no token. Nothing else reads it: the
+    /// stages, a binding's match and a send's count read the size of the
+    /// prompt itself ([`RequestFacts::prompt_size`]), which this word does
+    /// not change.
     pub body_tokens: u32,
     /// The media the request carries, by count.
     pub media: MediaCounts,
@@ -3250,6 +3252,15 @@ pub(super) struct Call {
 pub(super) fn first_ask(late: Option<&Made<'_, '_>>) -> bool {
     let again = |call: &Call| call.spent & ASKED_AGAIN != 0;
     !late.is_some_and(|made| made.of_call.is_some_and(again))
+}
+
+/// The size of its body that the request of `late` states
+/// ([`PlaceRequest::body_tokens`]): what a limit of tokens charges it
+/// ([`admitted::charge`](super::admitted::charge)), and no other reader's.
+/// Zero where the request states none, and where a host asks a decision
+/// by itself: its maker states no such word.
+pub(super) fn body_tokens(late: Option<&Made<'_, '_>>) -> u32 {
+    late.map_or(0, |made| made.request.body_tokens)
 }
 
 impl Call {
