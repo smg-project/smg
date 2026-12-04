@@ -283,11 +283,10 @@ struct DispatchLane {
 /// no part of the sums stands for a send that such a release lets go.
 /// The end of one takes nothing, one born ended adds nothing
 /// ([`RankCredit::record_ended`]), and a row that reads its sends as
-/// ended lets them go first ([`RankCredit::end_held`]). What the far
-/// bound lets go takes its part out only where the newest of it was
-/// made behind the instant ([`RankCredit::settle_held`]). The row then
-/// holds a send made no earlier, and the release that reaches that one
-/// starts the sums.
+/// ended lets them go first ([`RankCredit::end_held`]). Of what the far
+/// bound lets go, only a send made behind the instant takes its part
+/// out ([`RankCredit::settle_held`]). The row then holds a send made no
+/// earlier, and the release that reaches that one starts the sums.
 #[derive(Debug, Default)]
 struct Ended {
     since: AtomicU64,
@@ -781,23 +780,29 @@ impl RankCredit {
         }
         let over = singles.saturating_sub(RANK_CREDIT_KEPT);
         if over != 0 && folds.room() == 0 {
-            let mut gone = Fold::default();
-            Self::take_oldest(held_lanes, over, u64::MAX, &mut gone);
-            // What the far bound lets go leaves the row's ended sends as
-            // it leaves the held word, ended or not: the sends less the
-            // ended ones stay the sends in flight, whichever sends went.
-            // Sends the newest of which was made at or before the instant
-            // the ended sends count behind leave nothing there: a report
+            // The sends made at or before the instant the ended sends
+            // count behind go first, and leave nothing there: a report
             // states each, and none has a part among them ([`Ended`]). A
             // release stores its instant ahead of this settle, so what
             // its own report covers goes that way too.
-            let tokens = gone.tokens.saturating_add(gone.estimates);
-            let tokens = i64::try_from(tokens).unwrap_or(i64::MAX);
-            if gone.newest_micros > self.ended().since.load(Ordering::Relaxed) {
+            let since = self.ended().since.load(Ordering::Relaxed);
+            let mut stated = Fold::default();
+            let over = over - Self::take_oldest(held_lanes, over, since, &mut stated);
+            if stated.stands() {
+                self.take_fold_out(stated);
+            }
+            // What the far bound lets go beside them leaves the row's
+            // ended sends as it leaves the held word, ended or not: the
+            // sends less the ended ones stay the sends in flight,
+            // whichever sends went.
+            let mut gone = Fold::default();
+            if Self::take_oldest(held_lanes, over, u64::MAX, &mut gone) != 0 {
+                let tokens = gone.tokens.saturating_add(gone.estimates);
+                let tokens = i64::try_from(tokens).unwrap_or(i64::MAX);
                 self.end(-i64::from(gone.sends), -tokens);
                 self.let_go(i64::from(gone.sends), tokens, gone.newest_micros);
+                self.take_fold_out(gone);
             }
-            self.take_fold_out(gone);
         }
         self.publish_folds(folds);
     }

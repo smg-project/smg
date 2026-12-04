@@ -348,6 +348,26 @@ fn a_release_that_starts_nothing_leaves_nothing_of_what_its_settle_lets_go() {
     assert_eq!(flying(&row, 100_000), (1, 1), "a later send, and no other");
 }
 
+/// A report states the sends it covers among what its settle lets go. A
+/// row takes 57,346 sends of one token at the instants 1 to 57,346 with
+/// no read between them. A report sampled at 49,153 settles them first:
+/// the fold fills to 49,152, and the far bound lets two sends go, the
+/// ones made at 49,153 and 49,154. The report states the first of the
+/// two, which takes nothing out of the ended sends. The second counts
+/// on: the row reads the 8,193 sends made behind the report.
+#[test]
+fn a_report_states_the_sends_it_covers_among_what_its_settle_lets_go() {
+    take_lane(0);
+    let row = RankCredit::default();
+    for at in 1..=57_346 {
+        row.record(at, SendSize::stated(1));
+    }
+    assert_eq!(flying(&row, 49_153), (8_193, 8_193), "each send behind it");
+    assert_eq!(row.ended_so_far(), (-1, -1), "the one the bound let go");
+    row.send_ended(1, 49_154);
+    assert_eq!(flying(&row, 49_153), (8_192, 8_192), "it left at its end");
+}
+
 /// A copy takes the ended sends of the row it reads with that row's
 /// sends, and the instant they count behind.
 #[test]
