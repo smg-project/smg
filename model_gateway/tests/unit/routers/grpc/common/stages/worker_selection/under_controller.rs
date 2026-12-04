@@ -8,13 +8,19 @@
 //! decode is asked of the controller again behind the prefill's answer, as
 //! a pair's is. A decode the gateway's own engine placed asks it nothing.
 //!
+//! A request that an admission holds waits in the stage under a
+//! controller's address too, in each of the stage's modes.
+//!
 //! The cases stand on the two targets that build the controller's client.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::{collections::BTreeSet, net::SocketAddr, sync::mpsc};
 
 use axum::http::StatusCode;
-use openai_protocol::{common::CachePartition, worker::WorkerStatus};
+use openai_protocol::{
+    common::CachePartition,
+    worker::{RuntimeType, WorkerStatus},
+};
 use smg_grand_central::{
     document::{DecodePick, PolicySpec},
     engine::WorkerId,
@@ -25,13 +31,25 @@ use smg_grand_central::{
 use tokio::sync::oneshot;
 
 use super::{
-    tests::{dispatch_ctx, ec_registry, grpc_wire, retained_plan},
+    tests::{dispatch_ctx, ec_registry, grpc_wire, prepared_ctx_of, retained_plan},
     *,
 };
 use crate::{
-    app_context::{worker_follower_tests::controller_config, AppContext},
+    app_context::{
+        worker_follower_tests::{controller_config, gateway_no_controller_answers},
+        AppContext,
+    },
     config::{RouterConfig, RoutingMode},
-    routers::grpc::{backend_client::get_backend_client, context::LoadGuards},
+    routers::{
+        common::{
+            placement::{
+                hold::{holding_spec, holding_spec_by},
+                HOLD_TIMEOUT_CODE,
+            },
+            snapshot::test_support::grpc_worker,
+        },
+        grpc::{backend_client::get_backend_client, context::LoadGuards},
+    },
 };
 
 const MODEL: &str = "sample-model";
@@ -1123,4 +1141,111 @@ async fn a_decode_the_gateways_own_engine_placed_asks_its_controller_nothing() {
     assert!(stands(&app), "the session stood throughout");
 
     served.stopped().await;
+}
+
+/// A gateway under a controller's address that nobody serves, under `spec`
+/// ([`gateway_no_controller_answers`]), with a stage of `mode` over its own
+/// registries. One regular worker of [`MODEL`] stands there in the single
+/// mode, and a prefill and a decode in a pair's.
+async fn held_stage(
+    mode: WorkerSelectionMode,
+    spec: PolicySpec,
+) -> (Arc<AppContext>, WorkerSelectionStage) {
+    let app = gateway_no_controller_answers(RouterConfig::default(), spec).await;
+    if matches!(mode, WorkerSelectionMode::Regular) {
+        let single = grpc_worker("grpc://127.0.0.1:8431", MODEL, RuntimeType::Vllm, &[]);
+        hold_here(&app, single);
+    } else {
+        hold_here(&app, fit(8431, WorkerType::Prefill));
+        hold_here(&app, fit(8432, WorkerType::Decode));
+    }
+    let (workers, policies) = (&app.worker_registry, &app.policy_registry);
+    let stage = WorkerSelectionStage::new(Arc::clone(workers), Arc::clone(policies), mode, None);
+    (app, stage)
+}
+
+/// The context of a generate request of [`MODEL`] that carries no item,
+/// accepted now, over the gateway's own registry.
+fn accepted_now(app: &AppContext) -> RequestContext {
+    let body = serde_json::json!({"model": MODEL, "text": "Hello"});
+    let registry = Arc::clone(&app.worker_registry);
+    let mut ctx = prepared_ctx_of(registry, Some(AcceptedAt::clock_now()), body);
+    ctx.input.model_id = MODEL.to_string();
+    ctx
+}
+
+/// A request that an admission holds waits in a stage of `mode` under a
+/// controller's address too. Nobody serves the address here, so no ask
+/// finds an answer and the gateway's own engine decides the request, lent
+/// its hold. The spec's line reads a load report, and none reaches a
+/// gateway under a controller: the line stands crossed. The request takes
+/// a ticket of the gateway's own, whose turn never comes, waits its whole
+/// wait and is answered the hold's 429 under its own code, with the
+/// admission's retry hint, and no worker.
+async fn waits_its_whole_wait_where_no_controller_answers(mode: WorkerSelectionMode) {
+    let pair = !matches!(mode, WorkerSelectionMode::Regular);
+    let (app, stage) = held_stage(mode, holding_spec_by(true, 300, pair)).await;
+    let mut held = accepted_now(&app);
+    let asked = Instant::now();
+    let Err(late) = stage.execute(&mut held).await else {
+        panic!("no turn came");
+    };
+    let waited = asked.elapsed();
+    assert!(waited >= Duration::from_millis(300), "{waited:?}");
+    assert_eq!(late.status(), StatusCode::TOO_MANY_REQUESTS);
+    let code = error::extract_error_code_from_response(&late);
+    assert_eq!(code, HOLD_TIMEOUT_CODE);
+    let hint = late.headers().get(RETRY_AFTER);
+    assert_eq!(hint.and_then(|sent| sent.to_str().ok()), Some("3"));
+    assert!(held.state.workers.is_none());
+}
+
+#[tokio::test]
+async fn a_single_request_no_controller_answers_waits_its_whole_wait() {
+    let mode = WorkerSelectionMode::Regular;
+    Box::pin(waits_its_whole_wait_where_no_controller_answers(mode)).await;
+}
+
+#[tokio::test]
+async fn a_pair_no_controller_answers_waits_its_whole_wait() {
+    let mode = WorkerSelectionMode::PrefillDecode;
+    Box::pin(waits_its_whole_wait_where_no_controller_answers(mode)).await;
+}
+
+#[tokio::test]
+async fn a_pair_of_the_encode_mode_no_controller_answers_waits_its_whole_wait() {
+    let mode = WorkerSelectionMode::EncodePrefillDecode;
+    Box::pin(waits_its_whole_wait_where_no_controller_answers(mode)).await;
+}
+
+/// A single request the gateway's own engine holds under a controller's
+/// address waits past the stage's queue bound and is placed at its turn.
+/// The spec holds behind one send on the worker, a line of sends alone,
+/// which the gateway's own engine counts by itself. The first request
+/// takes that send and keeps it with its context. The second takes a
+/// ticket and waits on it two seconds, past the queue bound of one. The
+/// stage moves the request's acceptance on by the wait, in the single mode
+/// too: a ticket's time is no part of the bound, which the ask at the turn
+/// checks. The turn comes behind the first request's end, and the request
+/// is placed then.
+#[tokio::test]
+async fn a_single_request_held_under_an_address_waits_past_the_queue_bound() {
+    let mode = WorkerSelectionMode::Regular;
+    let (app, stage) = held_stage(mode, holding_spec(60_000, false)).await;
+    let stage = stage.with_queue_timeout(Duration::from_secs(1));
+    let mut first = accepted_now(&app);
+    let placed = stage.execute(&mut first).await;
+    assert!(placed.is_ok(), "the line has room");
+    let mut held = accepted_now(&app);
+    {
+        let waiting = stage.execute(&mut held);
+        tokio::pin!(waiting);
+        let waits = tokio::time::timeout(Duration::from_secs(2), &mut waiting).await;
+        assert!(waits.is_err(), "the request waits for its turn");
+        drop(first);
+        let placed = tokio::time::timeout(WITHIN, waiting).await;
+        let placed = placed.expect("the turn comes");
+        assert!(placed.is_ok(), "the request is placed at its turn");
+    }
+    assert!(held.state.workers.is_some(), "the stage placed the request");
 }

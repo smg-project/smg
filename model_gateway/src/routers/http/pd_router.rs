@@ -3046,28 +3046,28 @@ impl PDRouter {
         } else {
             inputs
         };
-        let ask = match &decider {
-            placement::Decider::Controller(asking) => {
-                self.ask_pd_pair(asking, model_id, inputs, stated())
-            }
-            placement::Decider::Here(_) => None,
-        };
-        let mut asked = match ask {
-            Some(ask) => Some(ask.await),
-            None => None,
-        };
-        // Where the gateway's own engine decides, a pair an admission of
-        // the spec holds waits for its turn here and is asked again with
-        // its ticket. The hold comes first: the prefill admission asks the
-        // engine as the pair arrives, and a held pair leaves it there,
-        // ahead of its queue. A pair that had its turn takes its slot like
-        // any pair.
-        let lends = own.0.is_some() && matches!(decider, placement::Decider::Here(_));
+        // A pair an admission of the spec holds waits for its turn here,
+        // whoever decides, and is asked again with its ticket: a controller
+        // is asked at each round. The hold comes first: the prefill
+        // admission asks the engine as the pair arrives, and a held pair
+        // leaves it there, ahead of its queue. A pair that had its turn
+        // takes its slot like any pair.
+        let lends = own.0.is_some();
         let mut hold = placement::RequestHold::default();
         let ((prefill, decode), prefill_ahead) = loop {
             let inputs = PlacementInputs {
                 hold: lends.then_some(&hold),
                 ..inputs
+            };
+            let ask = match &decider {
+                placement::Decider::Controller(asking) => {
+                    self.ask_pd_pair(asking, model_id, inputs, stated())
+                }
+                placement::Decider::Here(_) => None,
+            };
+            let mut asked = match ask {
+                Some(ask) => Some(ask.await),
+                None => None,
             };
             let mut ran = false;
             let acquired = acquire_prefill(
@@ -13763,7 +13763,7 @@ mod stated_id;
 #[path = "../../../tests/unit/routers/http/pd_router/kv_params_splice.rs"]
 mod kv_params_splice;
 
-// A token count that an admission of the policy spec holds.
+// A token count and a pair that an admission of the policy spec holds.
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/pd_router/holds.rs"]
 mod holds;

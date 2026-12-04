@@ -24,19 +24,21 @@ use crate::{
 /// The pool of the single cases' one worker.
 const POOL: RoutingPool = RoutingPool::GrpcPipelineRegular;
 
-/// The engine of a gateway over `registry` under a spec that holds, as
-/// the gateway's start runs one: checked over the gateway's own table,
-/// with the engine's task on the case's runtime, so a turn comes at its
-/// upkeep. The admission `batch` holds every band up to zero behind one
-/// line of one send a worker: a pair's line reads its prefill pool. So it
-/// holds a request that states no band too, as a route's case sends one.
-/// It keeps one ticket, waits `wait_ms` at the longest and hints three
-/// seconds.
-pub(crate) fn holding_engine(
-    registry: &Arc<WorkerRegistry>,
-    wait_ms: u32,
-    pair: bool,
-) -> &'static InProcess {
+/// A spec that holds. The admission `batch` holds every band up to zero
+/// behind one line of one send a worker: a pair's line reads its prefill
+/// pool. So it holds a request that states no band too, as a route's case
+/// sends one. It keeps one ticket, waits `wait_ms` at the longest and
+/// hints three seconds. A case under a controller's address runs this spec
+/// too.
+pub(crate) fn holding_spec(wait_ms: u32, pair: bool) -> PolicySpec {
+    holding_spec_by(false, wait_ms, pair)
+}
+
+/// [`holding_spec`], whose line reads a worker's queue beside its sends
+/// where `by_report` says so, under an age limit of its reports. Where no
+/// report comes such a line stands crossed: a request it holds gets no
+/// turn.
+pub(crate) fn holding_spec_by(by_report: bool, wait_ms: u32, pair: bool) -> PolicySpec {
     let (pool, plan) = if pair {
         (
             r#""pool":"prefill","#,
@@ -45,16 +47,36 @@ pub(crate) fn holding_engine(
     } else {
         ("", r#""profile":"p""#)
     };
+    let (view, used) = if by_report {
+        (
+            r#""view":{"max_report_age_ms":15000},"#,
+            r#""load.queued":1,"sent.requests":1"#,
+        )
+    } else {
+        ("", r#""sent.requests":1"#)
+    };
     let text = format!(
-        r#"{{"apiVersion":"smg.policy/v1","generation":1,
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,{view}
             "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
             "admissions":{{"batch":{{"enabled":true,"mode":"enforce","priority":{{"max":0}},
-                "lines":[{{{pool}"used":{{"sent.requests":1}},"capacity":1}}],
+                "lines":[{{{pool}"used":{{{used}}},"capacity":1}}],
                 "queue_timeout_ms":{wait_ms},"queue_size":1,
                 "retry_after_s":{{"min":3,"max":3}}}}}},
             "bindings":[{{"match":{{"model":"*"}},{plan},"admission":"batch"}}]}}"#
     );
-    let document: PolicySpec = serde_json::from_str(&text).expect("a policy spec");
+    serde_json::from_str(&text).expect("a policy spec")
+}
+
+/// The engine of a gateway over `registry` under a spec that holds
+/// ([`holding_spec`]), as the gateway's start runs one: checked over the
+/// gateway's own table, with the engine's task on the case's runtime, so a
+/// turn comes at its upkeep.
+pub(crate) fn holding_engine(
+    registry: &Arc<WorkerRegistry>,
+    wait_ms: u32,
+    pair: bool,
+) -> &'static InProcess {
+    let document = holding_spec(wait_ms, pair);
     let config = RouterConfig::default();
     let spec = config.hosted_policy(&document, &config.stage_table(None));
     let spec = spec.expect("the gateway's table takes a spec that holds");
