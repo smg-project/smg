@@ -78,7 +78,7 @@ use serde_json::Value;
 use smg::routers::grpc::utils::{process_chat_messages, request_as_rendered};
 use smg_test_harness::hub_fetch::{
     answered, cached_download, fetch, rate_limit_wait, RATE_LIMITED_TRIES, RATE_LIMIT_WINDOW,
-    TRANSPORT_ERROR_RETRIES, TRANSPORT_ERROR_WAIT,
+    TRANSPORT_ERROR_LONGEST_WAIT, TRANSPORT_ERROR_RETRIES, TRANSPORT_ERROR_WAIT,
 };
 use validator::Validate;
 
@@ -2861,25 +2861,14 @@ fn a_download_whose_body_breaks_is_sent_again_and_lands_on_the_second_try() {
 /// answered error.
 #[test]
 fn a_broken_body_reads_as_answered_and_no_answer_does_not() {
-    const CUT_EVERY_TIME: &[Reply] = &[
-        Reply::CutBody,
-        Reply::CutBody,
-        Reply::CutBody,
-        Reply::CutBody,
-    ];
-    const NO_ANSWER_EVER: &[Reply] = &[
-        Reply::NoAnswer,
-        Reply::NoAnswer,
-        Reply::NoAnswer,
-        Reply::NoAnswer,
-    ];
-    const ANSWERED_THEN_NOT: &[Reply] = &[
-        Reply::CutBody,
-        Reply::NoAnswer,
-        Reply::NoAnswer,
-        Reply::NoAnswer,
-    ];
-    assert_eq!(CUT_EVERY_TIME.len(), TRANSPORT_ERROR_RETRIES as usize + 1);
+    const TRIES: usize = TRANSPORT_ERROR_RETRIES as usize + 1;
+    const CUT_EVERY_TIME: &[Reply] = &[Reply::CutBody; TRIES];
+    const NO_ANSWER_EVER: &[Reply] = &[Reply::NoAnswer; TRIES];
+    const ANSWERED_THEN_NOT: &[Reply] = &{
+        let mut replies = [Reply::NoAnswer; TRIES];
+        replies[0] = Reply::CutBody;
+        replies
+    };
     let client = smg::server::blocking_http_client();
     let fetch_error = |replies: &'static [Reply]| {
         let (url, served) = loopback(replies).unwrap();
@@ -2887,16 +2876,16 @@ fn a_broken_body_reads_as_answered_and_no_answer_does_not() {
         assert_eq!(served.load(Ordering::SeqCst), replies.len());
         error
     };
+    // Each fetch waits out every retry: the three run at once.
+    let [cut, no_answer, answered_then_not] = std::thread::scope(|scope| {
+        [CUT_EVERY_TIME, NO_ANSWER_EVER, ANSWERED_THEN_NOT]
+            .map(|replies| scope.spawn(move || fetch_error(replies)))
+            .map(|fetching| fetching.join().unwrap())
+    });
+    assert!(answered(&cut), "a body cut under the read is an answer");
+    assert!(!answered(&no_answer), "no connection is no answer");
     assert!(
-        answered(&fetch_error(CUT_EVERY_TIME)),
-        "a body cut under the read is an answer"
-    );
-    assert!(
-        !answered(&fetch_error(NO_ANSWER_EVER)),
-        "no connection is no answer"
-    );
-    assert!(
-        answered(&fetch_error(ANSWERED_THEN_NOT)),
+        answered(&answered_then_not),
         "the first answered error is kept past later tries that never connected"
     );
 }
@@ -2910,16 +2899,11 @@ fn a_broken_body_reads_as_answered_and_no_answer_does_not() {
     reason = "the requests counted and the times measured are test diagnostic output"
 )]
 fn a_download_that_breaks_at_every_try_fails_after_the_bounded_retries() {
-    const BROKEN_EVERY_TIME: &[Reply] = &[
-        Reply::NoAnswer,
-        Reply::CutBody,
-        Reply::CutBody,
-        Reply::CutBody,
-    ];
-    assert_eq!(
-        BROKEN_EVERY_TIME.len(),
-        TRANSPORT_ERROR_RETRIES as usize + 1
-    );
+    const BROKEN_EVERY_TIME: &[Reply] = &{
+        let mut replies = [Reply::CutBody; TRANSPORT_ERROR_RETRIES as usize + 1];
+        replies[0] = Reply::NoAnswer;
+        replies
+    };
     let client = smg::server::blocking_http_client();
     let dir = tempfile::tempdir().unwrap();
     let (url, served) = loopback(BROKEN_EVERY_TIME).unwrap();
@@ -2934,7 +2918,9 @@ fn a_download_that_breaks_at_every_try_fails_after_the_bounded_retries() {
         served.load(Ordering::SeqCst),
         TRANSPORT_ERROR_RETRIES as usize + 1
     );
-    let waits = TRANSPORT_ERROR_WAIT * (2u32.pow(TRANSPORT_ERROR_RETRIES) - 1);
+    let waits: Duration = (0..TRANSPORT_ERROR_RETRIES)
+        .map(|retry| (TRANSPORT_ERROR_WAIT * 2u32.pow(retry)).min(TRANSPORT_ERROR_LONGEST_WAIT))
+        .sum();
     assert!(
         elapsed >= waits,
         "the waits of {waits:?} in all were honoured: {elapsed:?}"
