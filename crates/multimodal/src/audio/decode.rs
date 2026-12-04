@@ -68,8 +68,15 @@ pub struct DecodedAudio {
 /// external decoder's scratch file is written from it. What a decoder says about the clip is the
 /// media's fault ([`MediaConnectorError::AudioDecode`]); this process's own
 /// scratch file, pipe or task, and a decoder it cannot start, are its own
-/// (see [`MediaConnectorError::fault`]).
+/// (see [`MediaConnectorError::fault`]). The samples are finite: a clip that
+/// decodes to a NaN or an infinity is refused here, whichever decoder read it.
 pub async fn decode_audio_mono_f32(bytes: Bytes) -> Result<DecodedAudio, MediaConnectorError> {
+    let decoded = decode_audio_with_backend(bytes).await?;
+    ensure_finite_samples(&decoded.samples)?;
+    Ok(decoded)
+}
+
+async fn decode_audio_with_backend(bytes: Bytes) -> Result<DecodedAudio, MediaConnectorError> {
     match audio_decode_backend_override() {
         Some("symphonia") => decode_audio_with_symphonia_blocking(bytes).await,
         Some("ffmpeg") => decode_audio_with_ffmpeg(bytes).await,
@@ -623,6 +630,43 @@ fn finish_decoded_audio(
     })
 }
 
+/// Refuses a clip that decoded to a NaN or an infinity: the media's fault
+/// ([`MediaConnectorError::AudioDecode`]). Both decoders hand such samples
+/// over as they are, a float container's stored values and a downmix that
+/// overflows alike, and the preprocessing that reads the clip takes finite
+/// samples only. Judged after the decode that succeeded, so the external
+/// decoder is not run for a clip the in-process one read.
+fn ensure_finite_samples(samples: &[f32]) -> Result<(), MediaConnectorError> {
+    let Some(chunk) = first_non_finite_chunk(samples) else {
+        return Ok(());
+    };
+    let start = chunk * FINITE_SCAN_CHUNK;
+    let index = start
+        + samples[start..]
+            .iter()
+            .take_while(|s| s.is_finite())
+            .count();
+    Err(MediaConnectorError::AudioDecode(format!(
+        "decoded audio has a non-finite sample ({}) at index {index}",
+        samples[index]
+    )))
+}
+
+const FINITE_SCAN_CHUNK: usize = 256;
+
+/// The first `FINITE_SCAN_CHUNK`-sample chunk that holds a NaN or an
+/// infinity: the branch-free fold over a chunk is what the compiler
+/// vectorizes, so a clip with none is scanned at vector width.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2"))
+)]
+fn first_non_finite_chunk(samples: &[f32]) -> Option<usize> {
+    samples
+        .chunks(FINITE_SCAN_CHUNK)
+        .position(|chunk| !chunk.iter().fold(true, |ok, s| ok & s.is_finite()))
+}
+
 /// The sample rate a header or a probe states, held to the bound: none (0 Hz)
 /// is a clip with no duration, above `MAX_AUDIO_SAMPLE_RATE_HZ` a corrupt
 /// field; either is refused before any sample is decoded or resampled.
@@ -911,6 +955,85 @@ mod tests {
 
     fn wav_i16_mono(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
         wav_i16(sample_rate, 1, samples)
+    }
+
+    /// A float clip that holds a NaN or an infinity, or whose two channels
+    /// overflow when mixed down to mono, is refused as the request's fault,
+    /// naming the first such sample, in the scan's first chunk or a later
+    /// one; the same clip with finite samples decodes as it is.
+    #[tokio::test]
+    async fn a_clip_that_decodes_to_a_non_finite_sample_is_the_requests() {
+        let mut long = vec![0.5; 600];
+        long[263] = f32::NEG_INFINITY;
+        long[512] = f32::NAN;
+        for (channels, samples, expected) in [
+            (1, vec![0.0, 0.25, f32::NAN, -0.25], "(NaN) at index 2"),
+            (1, vec![0.0, f32::INFINITY, 0.5], "(inf) at index 1"),
+            (1, long, "(-inf) at index 263"),
+            (2, vec![0.1, 0.1, f32::MAX, f32::MAX], "(inf) at index 1"),
+        ] {
+            let error = decode_audio_mono_f32(Bytes::from(wav_f32(16_000, channels, &samples)))
+                .await
+                .expect_err(expected);
+            assert!(
+                matches!(&error, MediaConnectorError::AudioDecode(message)
+                    if *message == format!("decoded audio has a non-finite sample {expected}")),
+                "{error}"
+            );
+            assert_eq!(error.fault(), MediaFault::Client);
+            assert_eq!(error.code(), MediaErrorCode::InvalidRequest);
+        }
+
+        let decoded = decode_audio_mono_f32(Bytes::from(wav_f32(16_000, 1, &[0.0, 0.25, -0.25])))
+            .await
+            .expect("finite samples");
+        assert_eq!(decoded.sample_rate, 16_000);
+        assert_eq!(decoded.samples, [0.0, 0.25, -0.25]);
+    }
+
+    /// A clip only the external decoder reads (a float PCM AVI file, which
+    /// the in-process one does not take) carries a stored NaN or infinity
+    /// through it, and is refused the same way. Runs where ffmpeg and
+    /// ffprobe are installed, skips elsewhere.
+    #[tokio::test]
+    async fn a_clip_the_external_decoder_reads_is_held_to_the_same_check() {
+        if !crate::test_support::video_tools_available()
+            || audio_decode_backend_override() == Some("symphonia")
+        {
+            return;
+        }
+        // Muxed by ffmpeg from raw float samples, which it copies as stored.
+        let avi_f32 = |samples: &[f32]| {
+            let dir = tempfile::tempdir().expect("a temp dir");
+            let raw = dir.path().join("clip.f32");
+            let avi = dir.path().join("clip.avi");
+            let pcm: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+            std::fs::write(&raw, pcm).expect("the samples");
+            let status = std::process::Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
+                .args(["-f", "f32le", "-ar", "16000", "-ac", "1", "-i"])
+                .arg(&raw)
+                .args(["-c:a", "pcm_f32le"])
+                .arg(&avi)
+                .status()
+                .expect("ffmpeg runs");
+            assert!(status.success(), "ffmpeg wrote the clip");
+            Bytes::from(std::fs::read(&avi).expect("the clip"))
+        };
+        let error = decode_audio_mono_f32(avi_f32(&[0.0, 0.25, f32::NAN, -0.25]))
+            .await
+            .expect_err("a NaN");
+        assert!(
+            matches!(&error, MediaConnectorError::AudioDecode(message)
+                if message == "decoded audio has a non-finite sample (NaN) at index 2"),
+            "{error}"
+        );
+        assert_eq!(error.fault(), MediaFault::Client);
+
+        let decoded = decode_audio_mono_f32(avi_f32(&[0.0, 0.25, -0.25]))
+            .await
+            .expect("finite samples");
+        assert_eq!(decoded.samples, [0.0, 0.25, -0.25]);
     }
 
     #[test]

@@ -214,11 +214,8 @@ impl NemotronTranscribeAudioProcessor {
         // a short clip beside a long one still consumes a full padded row.
         let mut width = 0;
         for (index, clip) in clips.clone().enumerate() {
-            if clip.sample_rate == 0
-                || clip.samples.is_empty()
-                || clip.samples.iter().any(|s| !s.is_finite())
-            {
-                return Err(TransformError::ShapeError(format!("invalid audio clip at batch index {index}: expected finite samples and a positive sample rate")));
+            if clip.sample_rate == 0 || clip.samples.is_empty() {
+                return Err(TransformError::ShapeError(format!("invalid audio clip at batch index {index}: expected samples and a positive sample rate")));
             }
             let length = resampled_length(
                 clip.samples.len(),
@@ -531,18 +528,7 @@ mod tests {
             _ => panic!("expected int64 lengths"),
         }
         assert!(processor.preprocess_decoded(&[]).is_err());
-        for bad in [
-            clip(0, 16000),
-            clip(4, 0),
-            DecodedAudio {
-                samples: vec![f32::NAN],
-                sample_rate: 16000,
-            },
-            DecodedAudio {
-                samples: vec![f32::INFINITY],
-                sample_rate: 16000,
-            },
-        ] {
+        for bad in [clip(0, 16000), clip(4, 0)] {
             assert!(processor.preprocess_decoded(&[bad]).is_err());
         }
     }
