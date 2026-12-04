@@ -372,10 +372,19 @@ impl Waiter {
     }
 
     /// The ticket's turn came, at the word of the controller that issued
-    /// it: the reader of the host's session says it.
+    /// it: the reader of the host's session says it. `false` where the
+    /// wait had ended already, by any word: this waiter takes no turn, and
+    /// the word that ended it stands.
     #[cfg(feature = "follower")]
-    pub(crate) fn turned(&self) {
-        self.end(NOW);
+    pub(crate) fn turned(&self) -> bool {
+        let waited = self
+            .end
+            .compare_exchange(0, NOW, Ordering::AcqRel, Ordering::Acquire);
+        if waited.is_ok() {
+            // A word said ahead of the host's first poll keeps its permit.
+            self.wake.notify_one();
+        }
+        waited.is_ok()
     }
 
     fn read(&self) -> Option<Wait> {

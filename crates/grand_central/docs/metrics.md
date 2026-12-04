@@ -134,7 +134,7 @@ Its `document_awaited` counts the requests of a controller that holds no spec.
 
 - Such a controller has no spec source, an empty spec store, or a first spec still awaited by its new leader.
 
-- It answers each request `Busy` with no reason, and the request's gateway decides it.
+- It answers each request `Busy` with no reason, and the request's gateway decides it, or asks again where the request holds a ticket.
 
 - A leader that answers so while its worker list is unproven counts under no cause.
   `smg_grand_central_decide_busy_total` holds those answers under `unspecified`.

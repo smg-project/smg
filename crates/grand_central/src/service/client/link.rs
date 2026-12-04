@@ -803,16 +803,26 @@ impl Link {
 
     /// Files `waiter` for the ticket of number `id`, which an answer of
     /// the link's controller queued a request under: the session's reader
-    /// tells it the ticket's turn. A turn told ahead of this call is told
-    /// here: the answer was still on the other stream.
+    /// tells it the ticket's turn, and a session that stands tells it to
+    /// ask again ([`State::asks_again`]). A turn the link kept for the
+    /// ticket is told here ([`State::turn`]): the answer was still on the
+    /// other stream, or the waiter before this one had ended. So is the
+    /// word of a session that stood while that waiter had ended. A waiter
+    /// filed again under its number takes the place of the one before.
     pub(crate) fn holds(&self, id: u64, waiter: &Arc<Waiter>) {
         let mut state = self.shared.state.lock();
         let early = state.turned.iter().position(|(told, _)| *told == id);
         if let Some(early) = early {
             state.turned.swap_remove(early);
+        }
+        let filed = Filed {
+            waiter: Arc::clone(waiter),
+            turned: false,
+        };
+        let before = state.tickets.insert(id, filed);
+        if early.is_some() || before.is_some_and(|before| before.turned) {
             waiter.turned();
         }
-        state.tickets.insert(id, Arc::clone(waiter));
     }
 
     /// The ticket of number `id` ended at its host, filed here or given
@@ -821,11 +831,7 @@ impl Link {
     /// let go last, and keeps no turn told of one ([`State::turn`]): such
     /// a turn crossed the word that ended its ticket.
     pub(crate) fn lets_go(&self, id: u64) {
-        let mut state = self.shared.state.lock();
-        state.tickets.remove(&id);
-        state.turned.retain(|(told, _)| *told != id);
-        state.gone.push_front(id);
-        state.gone.truncate(TURNS);
+        self.shared.lets_go(id);
     }
 
     /// The keeper's word of one event its watch laid ([`Keys`]): the row
@@ -861,7 +867,17 @@ impl Link {
         }
     }
 
-    /// Gives back the leases of a decision its host could not read.
+    /// Whether a request of the host waits on the ticket of number `id`:
+    /// the link holds a waiter under it. A queue's ticket that none waits
+    /// on is given up by name where its answer is not placed: it bears no
+    /// lease, and would keep its place in the controller's order, and its
+    /// turn's room, until that file's own pass.
+    pub(crate) fn waited_on(&self, id: u64) -> bool {
+        self.shared.waited_on(id)
+    }
+
+    /// Gives back the leases of a decision its host could not read, and
+    /// the ticket of a queue that no request of the host waits on.
     pub(crate) fn release_late(&self, decision: Decision) {
         self.shared.release(decision);
     }
@@ -975,12 +991,23 @@ struct State {
     unpaged: bool,
     // Who waits for the turn of each ticket the controller's answers
     // queued this host's requests under, by the ticket's number.
-    tickets: FxHashMap<u64, Arc<Waiter>>,
+    tickets: FxHashMap<u64, Filed>,
     // The turns told of tickets nobody waits on yet, each with the
     // instant it was told.
     turned: Vec<(u64, Instant)>,
     // The tickets the host let go last, the newest first.
     gone: VecDeque<u64>,
+}
+
+/// A ticket on the link's file: who waits for its turn, and whether a
+/// word was told of it behind that waiter's end: its turn
+/// ([`State::turn`]), or a session that stood ([`State::asks_again`]).
+/// The next waiter filed under the number is told that word
+/// ([`Link::holds`]).
+#[derive(Debug)]
+struct Filed {
+    waiter: Arc<Waiter>,
+    turned: bool,
 }
 
 /// Where a keyed request, or a keyed side of a pair, was sent last: the
@@ -1366,12 +1393,17 @@ impl State {
     /// ticket the host let go is kept for nobody ([`Link::lets_go`]): the
     /// turns kept are those of answers still on their way.
     ///
+    /// Where the waiter on file ended already, the turn is kept on the
+    /// ticket's own entry, whatever the link keeps of other tickets. Its
+    /// host asks again by then, and the answer of that ask files the next
+    /// waiter behind this word.
+    ///
     /// `false` where the link keeps [`TURNS`] turns already. The turn is
     /// not kept then, and the reader ends its session for it
     /// ([`Shared::read_session`]).
     fn turn(&mut self, id: u64, now: Instant) -> bool {
-        if let Some(waiter) = self.tickets.get(&id) {
-            waiter.turned();
+        if let Some(filed) = self.tickets.get_mut(&id) {
+            filed.turned |= !filed.waiter.turned();
             return true;
         }
         if self.gone.contains(&id) {
@@ -1385,6 +1417,27 @@ impl State {
             self.turned.push((id, now));
         }
         room
+    }
+
+    /// A session stands: the waiter of each ticket on file is told, as at
+    /// a turn, the lowest number first. Its host asks again with the
+    /// ticket, once a session. A controller that took the lead holds no
+    /// such ticket until it is asked so, and would tell no turn of it. One
+    /// that kept the ticket answers it as it stands there.
+    ///
+    /// Where the waiter on file ended already, its host is between two
+    /// waits: the answer of its ask is not placed yet. The word is kept
+    /// on the ticket's own entry, as a turn's is ([`Self::turn`]), and
+    /// the waiter filed behind that answer is told it ([`Link::holds`]).
+    /// So its host asks again on this session at once, whatever retry
+    /// time a refusal named: the ask it made went out ahead of the
+    /// session. One that went out on it is made once more.
+    fn asks_again(&mut self) {
+        let mut held: Vec<_> = self.tickets.iter_mut().collect();
+        held.sort_unstable_by_key(|(id, _)| **id);
+        for (_, filed) in held {
+            filed.turned |= !filed.waiter.turned();
+        }
     }
 
     /// Whether the session `session` is seated or stands.
@@ -1808,7 +1861,9 @@ impl Shared {
     /// here with its credit, and its two readers start. The reports that
     /// waited are queued first, in their order. A queue whose stream is
     /// gone takes none of them: they keep their place for the session
-    /// after. None where the session was let go meanwhile.
+    /// after. Each ticket the link holds a waiter for is asked again
+    /// ([`State::asks_again`]). None where the session was let go
+    /// meanwhile.
     fn start(
         self: &Arc<Self>,
         session: u64,
@@ -1848,6 +1903,7 @@ impl Shared {
             state.welcome = Arc::new(welcome);
             state.open = Some(open);
             state.ended = None;
+            state.asks_again();
             (state.stopped.clone(), line)
         };
         // The line's buffer is freed outside the lock.
@@ -2400,6 +2456,36 @@ impl Shared {
             });
             self.report(frame);
         }
+        // A queue bears no lease: its ticket is given up by name where no
+        // request of this host waits on it ([`Link::waited_on`]). A ticket
+        // on file here is its request's still, which asks again with it.
+        // The link lets the ticket go, as where its host gives one up: a
+        // turn that crosses the word takes no place among the turns kept.
+        if let Some(decision::Outcome::Queue(queue)) = &decision.outcome {
+            let ticket = queue.ticket;
+            if ticket != 0 && !self.waited_on(ticket) {
+                self.lets_go(ticket);
+                self.report(gateway_frame::Frame::Released(Released {
+                    what: Some(released::What::Ticket(ticket)),
+                    reason: released::Reason::LateDecision.into(),
+                    side: Side::Unspecified.into(),
+                }));
+            }
+        }
+    }
+
+    fn waited_on(&self, id: u64) -> bool {
+        self.state.lock().tickets.contains_key(&id)
+    }
+
+    /// [`Link::lets_go`], for the link's own reader too: it gives up the
+    /// ticket of a late queue ([`Self::release`]).
+    fn lets_go(&self, id: u64) {
+        let mut state = self.state.lock();
+        state.tickets.remove(&id);
+        state.turned.retain(|(told, _)| *told != id);
+        state.gone.push_front(id);
+        state.gone.truncate(TURNS);
     }
 }
 

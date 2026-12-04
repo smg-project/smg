@@ -15,6 +15,16 @@
 //! host then asks again, and its frame states the ticket. The longest wait
 //! runs here, on the host's clock, from the request's first answer.
 //!
+//! A host asks again with no turn told, too. A session that stands on the
+//! link tells every waiter: a controller that took the lead holds no
+//! ticket of the one before until it is asked so. An ask with no answer
+//! keeps its ticket on file ([`InProcess::asked_kept`]), and its host asks
+//! again behind a pause: a refusal's retry time, or a second where no
+//! time was named. An ask that states a ticket waits for its answer as
+//! long as the ticket has left ([`InProcess::asked_left`]), so a late
+//! answer ends the ticket's wait. A ticket that is answered again waits
+//! again, to the deadline it had.
+//!
 //! A ticket that ends here is given up by name (`Released.ticket`), so its
 //! controller's order moves up at once. So is one that an answer ended. A
 //! controller reads a stated ticket at its hold alone: an answer made
@@ -28,6 +38,7 @@
 //! or states a ticket.
 
 use std::{
+    collections::hash_map::Entry,
     sync::{atomic::AtomicU32, Arc},
     time::{Duration, Instant},
 };
@@ -55,12 +66,27 @@ use crate::{
 /// own hints.
 const HINT: (u16, u16) = (1, 1);
 
-/// A ticket on file: what its host waits on, and the link of the
-/// controller that issued it.
+/// A ticket on file: what its host waits on, the link of the controller
+/// that issued it, and the instant its longest wait passes. Its waiter's
+/// own deadline is that instant, or an earlier one where its host asks
+/// again by the clock ([`InProcess::asked_kept`]).
 #[derive(Debug)]
 struct Held {
     waiter: Arc<Waiter>,
     link: Link,
+    until: Instant,
+}
+
+/// A waiter whose wait ends at `deadline` at the latest, for a ticket
+/// issued a request of the seed `seed` under `terms`.
+fn waiter_until(deadline: Instant, seed: u64, terms: Terms) -> Arc<Waiter> {
+    Arc::new(Waiter {
+        end: AtomicU32::new(0),
+        wake: Notify::new(),
+        deadline,
+        seed,
+        terms,
+    })
 }
 
 /// The tickets a controller issued this host's requests, by number, and
@@ -82,10 +108,10 @@ const fn asked(id: u64) -> bool {
     id != 0 && id & LeaseId::OWN == 0
 }
 
-/// Gives up the ticket of number `id` over `link`, which this host never
-/// filed: by name, as abandoned. The link remembers the ticket as let go,
-/// so a turn that crosses the word takes no place among the turns it
-/// keeps ([`Link::lets_go`]).
+/// Gives up the ticket of number `id` over `link`, which no request of
+/// this host waits on: by name, as abandoned. The link remembers the
+/// ticket as let go, so a turn that crosses the word takes no place among
+/// the turns it keeps ([`Link::lets_go`]).
 fn gone(link: &Link, id: u64) {
     link.lets_go(id);
     link.queue_frame(wire::ticket_released(id, ReleaseReason::Abandoned));
@@ -97,10 +123,16 @@ impl InProcess {
     ///
     /// A host that holds requests is answered the ticket
     /// ([`Unplaced::Held`]), filed here with the link's reader told of it.
-    /// The ticket waits what the queue states is left, from this call. One
-    /// answered again keeps its file and its wait. A number that takes the
-    /// place of the ticket the request stated waits no longer than that
-    /// one had left: a request's wait runs from its first answer.
+    /// The ticket waits what the queue states is left, from this call. A
+    /// number that takes the place of the ticket the request stated waits
+    /// no longer than that one had left: a request's wait runs from its
+    /// first answer.
+    ///
+    /// A ticket answered again keeps its file and its longest wait, and
+    /// waits again: its host is handed a new waiter where the one on file
+    /// ended at a turn, or was to end by the clock for an ask
+    /// ([`Self::asked_kept`]). One that still waits for its turn keeps
+    /// its waiter.
     ///
     /// A host that holds none says so at each ask, and a controller that
     /// reads the word issues it no ticket. A ticket it is answered all
@@ -154,24 +186,84 @@ impl InProcess {
         let first = stated.and_then(|stated| {
             let held = file.held.remove(&stated.id)?;
             held.link.lets_go(stated.id);
-            Some(held.waiter.deadline)
+            Some(held.until)
         });
-        file.held.entry(id).or_insert_with(|| {
-            let left = Instant::now() + Duration::from_micros(queue.max_wait_micros.into());
-            let waiter = Arc::new(Waiter {
-                end: AtomicU32::new(0),
-                wake: Notify::new(),
-                deadline: first.map_or(left, |first| first.min(left)),
-                seed,
-                terms,
-            });
-            link.holds(id, &waiter);
-            let link = link.clone();
-            Held { waiter, link }
-        });
+        match file.held.entry(id) {
+            // Answered again: a waiter that ended, or that was to end by
+            // the clock, gives way to a new one, to the same deadline.
+            Entry::Occupied(mut on_file) => {
+                let held = on_file.get_mut();
+                if held.waiter.read().is_some() || held.waiter.deadline < held.until {
+                    held.waiter = waiter_until(held.until, seed, terms);
+                    held.link.holds(id, &held.waiter);
+                }
+            }
+            Entry::Vacant(free) => {
+                let left = Instant::now() + Duration::from_micros(queue.max_wait_micros.into());
+                let until = first.map_or(left, |first| first.min(left));
+                let waiter = waiter_until(until, seed, terms);
+                link.holds(id, &waiter);
+                let link = link.clone();
+                free.insert(Held {
+                    waiter,
+                    link,
+                    until,
+                });
+            }
+        }
         Unplaced::Held(Ticket {
             id,
             max_wait_micros: queue.max_wait_micros,
+        })
+    }
+
+    /// Keeps the ticket of number `id` on file, where the ask that stated
+    /// it had no answer: its controller may hold it still, and its host
+    /// asks again with it. The answer is the ticket with the wait it has
+    /// left, for a host that waits on it again ([`InProcess::turn`]). Its
+    /// longest wait runs on, from the request's first answer.
+    ///
+    /// That wait ends as a turn does where a session stands on the
+    /// ticket's link, and `pause` behind this call: the refusal's retry
+    /// time, or the pause of an ask that named none. With no `pause` the
+    /// ask found no session, and the wait ends at the next one: at once
+    /// where one stands by now, which told the waiters it found. A turn
+    /// that the link kept for the ticket ends it at once too
+    /// ([`Link::holds`]): one told since the wait before this one ended.
+    ///
+    /// `None` for a ticket that is on file no more, for one of the
+    /// engine's own file, and behind the close: the host's engine decides
+    /// such a request.
+    pub(in crate::engine::in_process) fn asked_kept(
+        &self,
+        id: u64,
+        pause: Option<Duration>,
+    ) -> Option<Ticket> {
+        if !asked(id) {
+            return None;
+        }
+        let now = Instant::now();
+        let (waiter, link, left) = {
+            let mut file = self.tickets.asked.file.lock();
+            if file.closed {
+                return None;
+            }
+            let held = file.held.get_mut(&id)?;
+            let again = pause.and_then(|pause| now.checked_add(pause));
+            let ends = again.map_or(held.until, |again| again.min(held.until));
+            held.waiter = waiter_until(ends, held.waiter.seed, held.waiter.terms);
+            held.link.holds(id, &held.waiter);
+            let left = held.until.saturating_duration_since(now);
+            (Arc::clone(&held.waiter), held.link.clone(), left)
+        };
+        // The ask found no session. One that stood since told the
+        // waiters it found, and not this one.
+        if pause.is_none() && link.stands() {
+            waiter.turned();
+        }
+        Some(Ticket {
+            id,
+            max_wait_micros: u32::try_from(left.as_micros()).unwrap_or(u32::MAX),
         })
     }
 
@@ -225,6 +317,15 @@ impl InProcess {
         }
     }
 
+    /// The wait the ticket of number `id` has left on this host's clock,
+    /// where it is on file here: the ask that states it waits no shorter
+    /// ([`InProcess::place_asked`]). The file is read by the number alone,
+    /// whatever bit it bears.
+    pub(in crate::engine::in_process) fn asked_left(&self, id: u64) -> Option<Duration> {
+        let until = self.tickets.asked.file.lock().held.get(&id)?.until;
+        Some(until.saturating_duration_since(Instant::now()))
+    }
+
     /// What the host of the ticket of number `id` waits on, where a
     /// controller issued it and it is on file.
     pub(in crate::engine::in_process) fn asked_waiter(&self, id: u64) -> Option<Arc<Waiter>> {
@@ -238,11 +339,13 @@ impl InProcess {
     /// The end of [`InProcess::turn`] for a ticket a controller issued,
     /// whose host's wait on `waiter` ended as `ended`. `None` for a ticket
     /// of the engine's own file. At its turn the ticket stays on file: the
-    /// ask that follows states it, and that ask's answer ends it. Where
-    /// its longest wait passes it is given up by name, and so it is where
-    /// the wait is dropped: the guard of that wait gives it up. The close
-    /// gave it up already: it leaves the file where its host reads that
-    /// end.
+    /// ask that follows states it, and that ask's answer ends it. A wait
+    /// that ended by the clock ahead of the ticket's longest one ended
+    /// for an ask ([`Self::asked_kept`]): it reads as a turn, and its
+    /// waiter is told so. Where its longest wait passes it is given up by
+    /// name, and so it is where the wait is dropped: the guard of that
+    /// wait gives it up. The close gave it up already: it leaves the file
+    /// where its host reads that end.
     pub(super) fn asked_turned(&self, id: u64, waiter: &Waiter, ended: Wait) -> Option<Turn> {
         if !asked(id) {
             return None;
@@ -254,6 +357,17 @@ impl InProcess {
                 Turn::Closed { retry_after_secs }
             }
             Wait::Late => {
+                // A wait that ended ahead of the ticket's longest one
+                // ended for an ask.
+                let again = {
+                    let file = self.tickets.asked.file.lock();
+                    let on_file = file.held.get(&id);
+                    on_file.is_some_and(|held| waiter.deadline < held.until)
+                };
+                if again {
+                    waiter.turned();
+                    return Some(Turn::Now);
+                }
                 self.asked_ended(id, Some(ReleaseReason::Abandoned));
                 Turn::Waited {
                     retry_after_secs: waiter.hint(),
@@ -291,12 +405,13 @@ impl InProcess {
 
     /// The upkeep's pass over the tickets a controller issued. One that
     /// nobody waited on leaves the file a lease's dispatch deadline behind
-    /// its longest wait. Its controller's own pass ends it by the same
-    /// bound, so no word is said of it.
+    /// its longest wait, whatever its waiter's own deadline. Its
+    /// controller's own pass ends it by the same bound, so no word is
+    /// said of it.
     pub(in crate::engine::in_process) fn asked_swept(&self, now: Instant) {
         let mut file = self.tickets.asked.file.lock();
         file.held.retain(|&id, held| {
-            let stale = now.saturating_duration_since(held.waiter.deadline) >= DISPATCH_TTL;
+            let stale = now.saturating_duration_since(held.until) >= DISPATCH_TTL;
             if stale {
                 held.link.lets_go(id);
             }

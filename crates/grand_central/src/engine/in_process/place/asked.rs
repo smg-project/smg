@@ -122,7 +122,9 @@ static MINTED: AtomicU64 = AtomicU64::new(0);
 /// Its holder places the request by it between two awaits
 /// ([`Self::place`]), which takes the value whole: an answer is neither
 /// copied nor cloned. One dropped unplaced gives the answer's lease up, as
-/// a guard dropped with a report owed does ([`DecisionGuard`]).
+/// a guard dropped with a report owed does ([`DecisionGuard`]). A queue
+/// bears no lease: one dropped unplaced gives the queue's ticket up by
+/// name, where no request of the host waits on that ticket already.
 ///
 /// The value stands in one of four states, and [`Self::place`] is the one
 /// mapping of all four. Two readers say what a host may need of them
@@ -155,6 +157,53 @@ pub struct Asked<'k, G> {
     /// where the host's own engine decides, and numbers it for a placement
     /// the answer made.
     named: Box<[u8]>,
+    /// Whether the host's wait lets the call ask at all. Under a wait of
+    /// zero nothing is asked, so a request that states a ticket has no
+    /// ask to make again ([`asks_again`]).
+    asks: bool,
+    /// The ticket of the answer's queue, until the second half takes it
+    /// ([`Unfiled`]): none for any other answer.
+    unfiled: Option<Unfiled>,
+}
+
+/// The ticket of a queue that an asker read and has not placed yet
+/// ([`Asked::place`]). A queue bears no lease, so its ticket would keep
+/// its place in the controller's order with no request on it. Dropped
+/// before the second half took the queue, it gives the ticket up by name,
+/// as abandoned, and the link lets the ticket go ([`Link::lets_go`]): a
+/// turn that crosses the word takes no place among the turns it keeps. A
+/// ticket that a request of the host waits on already is said no word of
+/// ([`Link::waited_on`]): that request's own hold ends it.
+struct Unfiled {
+    link: Link,
+    ticket: u64,
+}
+
+impl Unfiled {
+    /// The ticket of `decision`, where it is a queue under a number a
+    /// controller mints: never 0, and never under the bit of a host's own
+    /// ids. The link is cloned for such an answer alone.
+    fn of(link: &Link, decision: &Decision) -> Option<Self> {
+        match decision {
+            Decision::Queue(queue) if queue.ticket != 0 && queue.ticket & LeaseId::OWN == 0 => {
+                Some(Self {
+                    link: link.clone(),
+                    ticket: queue.ticket,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Drop for Unfiled {
+    fn drop(&mut self) {
+        if self.ticket != 0 && !self.link.waited_on(self.ticket) {
+            self.link.lets_go(self.ticket);
+            let gone = wire::ticket_released(self.ticket, ReleaseReason::Abandoned);
+            self.link.queue_frame(gone);
+        }
+    }
 }
 
 /// A controller's answer as [`Asked`] holds it: the decision, and where
@@ -201,7 +250,14 @@ impl InProcess {
     ///
     /// The future this call answers holds the frame and nothing of
     /// `request`: it is [`Send`] where the request is not. It sends the
-    /// frame over `link` and waits for the answer, `wait` at most.
+    /// frame over `link` and waits for the answer, `wait` at most. One
+    /// request waits longer: a request that states a ticket on this
+    /// engine's file of its controller's tickets waits as long as that
+    /// ticket has left, where `wait` is shorter and not zero, and its
+    /// frame states that wait. An answer that comes behind an ask's wait
+    /// is not taken, and a turn's pick would be lost with it. A pick
+    /// that comes more than its lease's dispatch deadline behind its ask
+    /// is not placed all the same ([`Asked::place`]).
     ///
     /// A single request, a pair's and an encode request's are asked. A
     /// pair is asked at its prefill. Where its request asks its decode
@@ -249,6 +305,8 @@ impl InProcess {
     /// Why a request has no answer is kept in the value the future
     /// answers, as the link said it ([`Asked::unavailable`]): the ask's
     /// own cause, or the one that kept its frame from leaving. A request
+    /// that states a ticket its controller issued keeps the ticket where
+    /// it has no answer, and asks again ([`Asked::place`]). A request
     /// the call does not ask by its own rule states none, whatever the
     /// link's state. So an encode request with items whose frame cannot
     /// leave is read for one thing more, under a document that names a
@@ -318,22 +376,36 @@ impl InProcess {
         // The handle counts its lease's span from the instant the ask
         // leaves: read here, for a request that is asked and for no other.
         let names = Names::Stated(profile);
-        let ask = frame(self, link, objects, request, wait, None, names);
+        // An ask that states its controller's ticket waits as long as the
+        // ticket has left: an answer behind a shorter wait is not taken.
+        // A wait of zero asks nothing, whatever the request states.
+        let waits = match request.ticket {
+            Some(ticket) if !wait.is_zero() => {
+                let left = self.asked_left(ticket.id);
+                left.map_or(wait, |left| left.max(wait))
+            }
+            _ => wait,
+        };
+        let ask = frame(self, link, objects, request, waits, None, names);
         let ask = ask.map(|frame| (frame, Instant::now()));
         let named = Box::<[u8]>::from(profile);
+        // Whether the host's wait lets the call ask at all, read here: the
+        // future keeps the one wait it asks with, and this word.
+        let asks = !wait.is_zero();
         async move {
             let answer = match ask {
                 Ok((frame, now)) => {
                     // Where an encode request's items go is kept as told:
                     // it is read against the items stated again.
                     let mut beside = None;
-                    let held = DecisionGuard::answered(link, frame, now, wait, |told, _| {
+                    let held = DecisionGuard::answered(link, frame, now, waits, |told, _| {
                         beside = told.cloned();
                         Ok(())
                     });
-                    // Why there is no answer changes nothing of the
-                    // placing: the host's engine decides the request. The
-                    // cause is kept as the link said it, for its holder.
+                    // Why there is no answer changes the placing of a
+                    // request that states a ticket, and of no other: the
+                    // host's engine decides any other. The cause is kept
+                    // as the link said it, for its holder too.
                     match held.await {
                         Ok(held) => Ok((Box::new(held), beside)),
                         Err(cause) => Err(Some(cause)),
@@ -341,12 +413,22 @@ impl InProcess {
                 }
                 Err(unasked) => Err(unasked),
             };
+            // A queue's ticket is read off the answer where it lies, in
+            // its box and behind the wait: the answer moves once, as an
+            // answer with no ticket to read does, and the future keeps
+            // nothing for the ticket across its wait.
+            let unfiled = match &answer {
+                Ok((held, _)) => Unfiled::of(link, held.decision()),
+                Err(_) => None,
+            };
             Asked {
                 engine: self,
                 objects,
                 link,
                 answer,
                 named,
+                asks,
+                unfiled,
             }
         }
     }
@@ -373,6 +455,43 @@ fn own<'a>(
         engine.place(request)
     } else {
         engine.place_overriding(request, named)
+    }
+}
+
+/// The pause before a request that keeps its ticket asks again, where its
+/// ask had no answer and no time was named ([`asks_again`]). It is long
+/// against an answer's budget: the wait a host gives an ask is no pace,
+/// and a controller that decides nothing for a time is asked once in
+/// this pause by each request it holds. It is short against a turn's
+/// deadline: a turn whose ask met such a refusal is asked for four times
+/// more before its controller ends it.
+const ASK_PAUSE: Duration = Duration::from_secs(1);
+
+/// When a request that keeps its ticket asks again, where its ask had no
+/// answer for `cause`. `asks` says whether its host's wait lets it ask.
+/// `None` for a cause no later ask mends: a frame that cannot leave, a
+/// request the call asks of no controller, and a wait of zero, under
+/// which nothing is sent, whether a session stands or none. `Some(None)`
+/// where no session stood for a host whose wait lets it ask: the next
+/// session's start is the word. Else the pause behind which the host
+/// asks: a refusal's retry time where it names one, and [`ASK_PAUSE`]
+/// where it names none or where nothing was sent. An answer that is late
+/// came behind all the wait the ticket had left
+/// ([`InProcess::place_asked`]): that ticket's wait ends it, whatever the
+/// pause.
+fn asks_again(cause: Option<&DecisionUnavailable>, asks: bool) -> Option<Option<Duration>> {
+    match cause? {
+        // The link names no session ahead of the wait's own test: a host
+        // whose wait is zero asks at no later session either.
+        DecisionUnavailable::Ended => asks.then_some(None),
+        DecisionUnavailable::Busy(busy) if busy.retry_after_micros > 0 => {
+            Some(Some(Duration::from_micros(busy.retry_after_micros.into())))
+        }
+        DecisionUnavailable::Busy(_)
+        | DecisionUnavailable::NoCredit
+        | DecisionUnavailable::Late
+        | DecisionUnavailable::InFlight => asks.then_some(Some(ASK_PAUSE)),
+        DecisionUnavailable::Unsent(_) => None,
     }
 }
 
@@ -1299,10 +1418,23 @@ impl<G: Generation> Asked<'_, G> {
     /// under its own document over the same lists, in three cases and no
     /// other: the controller gave no answer, the answer's lease is past
     /// its dispatch deadline at this call, or none of the answer's targets
-    /// holds. In the second and the third the answer's lease is given up
-    /// first: as abandoned where its deadline passed, which is the
-    /// controller's own word for a lease whose dispatch nobody named in
-    /// time, and as a commit that failed where no target holds.
+    /// holds. One request is not decided so in the first: a request that
+    /// states a ticket its controller issued keeps it
+    /// ([`Unplaced::Held`], with the wait the ticket has left), and its
+    /// host waits on it and asks again ([`InProcess::turn`]). That wait
+    /// ends as a turn does where a session stands on the link, behind
+    /// the retry time a `Busy` answer named, or a second on where no
+    /// time was named: nothing was sent, or the refusal named none.
+    /// An ask whose answer is late waited as long as its ticket had left:
+    /// the ticket's own wait ends it. Its engine decides such a request
+    /// where a later ask would not leave either, and behind its close:
+    /// the ticket is then given up by name. A queue that is given up for
+    /// an encode request's tables gives its ticket up by name too, and
+    /// the ticket that the request stated ends with it.
+    /// In the second and the third the answer's lease
+    /// is given up first: as abandoned where its deadline passed, which
+    /// is the controller's own word for a lease whose dispatch nobody
+    /// named in time, and as a commit that failed where no target holds.
     /// [`Self::place_saying`] is this call with a word for those two
     /// beside its answer ([`GivenUp`]). No target
     /// holds for an encode request stated again with items beside facts or
@@ -1361,8 +1493,9 @@ impl<G: Generation> Asked<'_, G> {
     /// # Errors
     ///
     /// [`Unplaced`]: the controller's shed, under its reason, or its queue,
-    /// which are the request's answer; or what [`InProcess::place`] answers
-    /// where the host's engine decided.
+    /// which are the request's answer; the ticket a request keeps where
+    /// its ask had no answer; or what [`InProcess::place`] answers where
+    /// the host's engine decided.
     pub fn place<'a>(self, request: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
         self.placed(request, &mut None)
     }
@@ -1412,13 +1545,22 @@ impl<G: Generation> Asked<'_, G> {
             link,
             answer,
             named,
+            asks,
+            mut unfiled,
         } = self;
         let (mut held, beside) = match answer {
             Ok(answered) => answered,
             Err(cause) => {
-                // Its controller may still hold the ticket the request
-                // states: with no answer it is given up by name.
                 if let Some(stated) = request.ticket {
+                    // Its controller may still hold the ticket the request
+                    // states: the request keeps it, and asks again.
+                    let again = asks_again(cause.as_ref(), asks);
+                    let kept = again.and_then(|pause| engine.asked_kept(stated.id, pause));
+                    if let Some(kept) = kept {
+                        return Err(Unplaced::Held(kept));
+                    }
+                    // A ticket that no later ask would mend is given up
+                    // by name, and so is one behind the close.
                     engine.asked_ended(stated.id, Some(ReleaseReason::Abandoned));
                 }
                 return match cause {
@@ -1462,8 +1604,15 @@ impl<G: Generation> Asked<'_, G> {
             (Err(unplaced), _) => {
                 return Err(match held.decision() {
                     // The controller holds the request: a host that holds
-                    // requests keeps it on the ticket.
-                    Decision::Queue(queue) => engine.asked_held(link, request, queue),
+                    // requests keeps it on the ticket. The file takes the
+                    // queue's ticket from here: it files it, or gives it
+                    // up.
+                    Decision::Queue(queue) => {
+                        if let Some(taken) = &mut unfiled {
+                            taken.ticket = 0;
+                        }
+                        engine.asked_held(link, request, queue)
+                    }
                     _ => unplaced,
                 });
             }
@@ -1487,8 +1636,12 @@ impl<G: Generation> Asked<'_, G> {
             }
             // A queue is given up here where the host's own engine declines
             // its request. Its ticket is given up by name, and the ticket
-            // the request stated ends with it: nobody waits on either.
+            // the request stated ends with it: nobody waits on either. The
+            // file says that word, so the queue's own guard says none.
             if let Decision::Queue(queue) = held.decision() {
+                if let Some(taken) = &mut unfiled {
+                    taken.ticket = 0;
+                }
                 engine.asked_declined(link, request.ticket, queue);
             }
             *gave_up = picks.then_some(GivenUp::NoTargetHeld);

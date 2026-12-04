@@ -571,8 +571,9 @@ message Scored {
 }
 
 // The controller will not reach this decide in budget, or has no decision
-// for it: the gateway decides locally at once. Never a decision: no lease,
-// no trace; never seen in the embedded mode.
+// for it: the gateway decides locally at once, or asks again for a request
+// that states a ticket (DecideRequest.ticket in grand_central.proto). Never
+// a decision: no lease, no trace; never seen in the embedded mode.
 message Busy {
   enum Reason {
     REASON_UNSPECIFIED = 0;
