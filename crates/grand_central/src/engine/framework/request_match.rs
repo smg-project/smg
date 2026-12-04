@@ -243,7 +243,9 @@ impl ByModel {
 
     /// The binding a request resolves to ([`Engine::entry_of`]), by this
     /// table. Out of line, as the lookup of a model alone is
-    /// ([`Self::entry`]).
+    /// ([`Self::entry`]): the one frame a decision's lookup pays for the
+    /// table, since the table's own answer is read in it
+    /// ([`Self::find_of`]).
     #[inline(never)]
     fn entry_of<'a>(
         &self,
@@ -258,6 +260,11 @@ impl ByModel {
     /// The place of the binding a request resolves to: the table's own
     /// answer where it holds one, and the request's on a miss
     /// ([`Self::taker`]).
+    ///
+    /// Read inside each caller: every one stands out of line itself or
+    /// inside a function that does, so a lookup pays that one frame for
+    /// the table and none for this answer. The miss stays a call.
+    #[inline(always)]
     fn find_of(&self, bindings: &[Entry], facts: &RequestFacts<'_>, phase: Phase) -> Option<usize> {
         self.find_or(bindings, facts.model, phase, || {
             self.taker(bindings, facts, phase)
@@ -1086,17 +1093,45 @@ impl Engine {
         }
     }
 
+    /// The place a lent word states where no binding takes a request's
+    /// facts: the one past the engine's last binding. The lookup's miss
+    /// is an answer too, and a decision that is lent it runs no lookup
+    /// to find it again.
+    ///
+    /// No type states the convention, so it has one maker and one
+    /// reader. The table's arm of [`Self::lend_of`] alone states this
+    /// place, by this function. [`Self::resolve_lent`] alone reads a
+    /// lent place that may be this one, and reads it by `get`: this one
+    /// names no binding there, and the decision is declined by the
+    /// binding, as behind its own lookup's miss. A pair's pass states its
+    /// word for a binding alone (`Engine::pair_labels_lent`): the reader
+    /// of the prefill's word meets a binding's place and no other
+    /// ([`Self::prefill_entry_of`]). Nothing indexes by a lent place.
+    #[inline(always)]
+    fn place_of_no_binding(&self) -> usize {
+        self.bindings.len()
+    }
+
     /// The binding the request of `facts` resolves to at `phase`
-    /// ([`Self::entry_of`]), and its place where the engine holds a table
-    /// of its bindings ([`ByModel`]), as it does under every document that
-    /// states a request field. `phase` is the request's own for a single
-    /// request, and the prefill's for a pair and an encode request.
+    /// ([`Self::entry_of`]), and the place to lend its decision where the
+    /// engine holds a table of its bindings ([`ByModel`]), as it does
+    /// under every document that states a request field. `phase` is the
+    /// request's own for a single request, and the prefill's for a pair
+    /// and an encode request. That place is the binding's, or the one
+    /// past the last binding where none takes the facts
+    /// ([`Self::place_of_no_binding`]): under a table the lookup lends
+    /// its answer in every case.
     ///
     /// The labels' road states that place for the decision it makes next
     /// ([`Self::lend_binding`]): the decision is spared the table's
     /// lookup, and the bindings' walk behind a miss. Under a document the
     /// engine walks there is no place to state: the walk of a few bindings
     /// is the whole lookup, and nothing reads a word there.
+    ///
+    /// The ask of a place ahead of a request reads the binding and hands
+    /// the place on (`Engine::drawn_profile_of`): that function holds
+    /// this lookup, so no frame stands between it and the table, and the
+    /// decision its call asks behind it is lent what it found.
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(super) fn lend_of(
@@ -1109,7 +1144,8 @@ impl Engine {
         match &self.by_model {
             Some(by_model) => {
                 let at = by_model.find_of(&self.bindings, facts, phase);
-                (at.and_then(|at| self.bindings.get(at)), at)
+                let lent = at.unwrap_or_else(|| self.place_of_no_binding());
+                (at.and_then(|at| self.bindings.get(at)), Some(lent))
             }
             None => {
                 let mut bindings = self.bindings.iter();
@@ -1121,10 +1157,13 @@ impl Engine {
     }
 
     /// [`Self::resolve_of`] at the request's own phase, for a decision the
-    /// labels' road may have lent its binding (`Engine::lend_binding`):
-    /// the binding is taken by the place the calling thread's word states,
-    /// and no lookup runs. Every other request's binding is found as
-    /// [`Self::resolve_of`] finds it.
+    /// labels' road or its call's ask ahead may have lent its binding
+    /// (`Engine::lend_binding`): the binding is taken by the place the
+    /// calling thread's word states, and no lookup runs. The place is
+    /// read by `get`: the one past the last binding names none
+    /// ([`Self::place_of_no_binding`]), and the decision is declined by
+    /// the binding, as behind a lookup that finds none. Every other
+    /// request's binding is found as [`Self::resolve_of`] finds it.
     ///
     /// The word is read under the engine's table of its bindings
     /// ([`ByModel`]), where the lookup branches already, and nowhere else:
@@ -1135,7 +1174,8 @@ impl Engine {
     ///
     /// The word stands for the very facts it was stated for, under the
     /// engine that stated it (`Engine::lent_place`). A debug build holds
-    /// the place it states to the one the lookup finds for those facts.
+    /// the place it states to the lookup's own answer for those facts in
+    /// the word's form, a miss included.
     #[inline(always)]
     pub(super) fn resolve_lent(&self, facts: &RequestFacts<'_>) -> Option<(&Entry, u16, &Profile)> {
         let phase = facts.phase;
@@ -1150,9 +1190,11 @@ impl Engine {
                 match lent {
                     Some(at) => {
                         debug_assert_eq!(
-                            by_model.find_of(&self.bindings, facts, phase),
-                            Some(at),
-                            "a request is lent the binding its own lookup finds"
+                            by_model
+                                .find_of(&self.bindings, facts, phase)
+                                .unwrap_or_else(|| self.place_of_no_binding()),
+                            at,
+                            "a request is lent what its own lookup answers"
                         );
                         #[cfg(all(test, feature = "in-process"))]
                         super::binding_labels::resolved(true);

@@ -60,10 +60,7 @@ use crate::engine::{
     decision_engine::{DecideOutcome, DecisionRefused, Request},
     demands::{Demands, UnmetDemand},
     explain::shadow::Shadowed,
-    framework::{
-        admission::{DECODES, FIRST},
-        EncodeItems, EncodePlaced, EncodePool, EncoderFacts, PairPools,
-    },
+    framework::{EncodeItems, EncodePlaced, EncodePool, EncoderFacts, PairPools},
     in_process::lists::LentList,
     records::{with_shadow::Lends, HeldCells, Live, PoolRecords},
     view::{AffinityFacts, Constraints, Phase, RequestFacts, Session, SessionCountedUnder},
@@ -292,7 +289,8 @@ impl EncodeLists<'_> {
         // The decision below asks no admission, and declines no request
         // ahead of its pass: the ask stands here.
         if engine.document.admits {
-            let refused = asked_of_its_admission(engine, self, request, None, loads, None, now);
+            let asked = (&items, false);
+            let refused = asked_of_its_admission(engine, self, request, asked, loads, None, now);
             if let Some(refused) = refused {
                 placed.clear();
                 return refused;
@@ -1046,7 +1044,7 @@ impl Loaded<'_, '_> {
                 // The ask reads a copy: the decision's own items are
                 // lent to no call, and stay where the pass keeps them.
                 let copy = items;
-                let asked = Some(&copy);
+                let asked = (&copy, true);
                 let refused = asked_of_its_admission(self, lists, request, asked, loads, None, now);
                 if let Some(refused) = refused {
                     placed.clear();
@@ -1324,25 +1322,26 @@ fn held_from_a_later_decode(request: &Request<'_>, items: &EncodeItems<'_>) -> b
 }
 
 /// What an encode request is asked of its admission ahead of its decision,
-/// at its call's first ask: what a pair is asked there, over the lists of
-/// its prefills and of its decodes. A request with an item is a request of
-/// its binding's admission as its pair is. Every entry of an encode
-/// request makes this call ahead of its decision: the one that issues a
-/// lease ([`decided`]), the one that issues none
-/// ([`Loaded::decide_encode_without_lease`]) and the lists' own
-/// ([`EncodeLists::decide`]). So a request is charged and judged once by
-/// whichever call decides it.
+/// at its call's first ask: what a pair is asked there, over its three
+/// lists. A request with an item is a request of its binding's admission
+/// as its pair is. Every entry of an encode request makes this call ahead
+/// of its decision: the one that issues a lease ([`decided`]), the one
+/// that issues none ([`Loaded::decide_encode_without_lease`]) and the
+/// lists' own ([`EncodeLists::decide`]). So a request is charged and
+/// judged once by whichever call decides it.
 ///
 /// Two requests are asked nothing here. One is a request that these lists
 /// leave to its pair ([`left_to_its_pair`]): the pair's own decision asks
-/// it. The other is a request that its entry's decision declines ahead of
-/// its pass, for its wires or for the later decode ([`on_its_wires`],
+/// it, over its two lists, and the encoders' list is asked its word here
+/// ([`admitted::encoders_asked_over`](super::admitted::encoders_asked_over)).
+/// The other is a request that its entry's decision declines ahead of its
+/// pass, for its wires or for the later decode ([`on_its_wires`],
 /// [`held_from_a_later_decode`]). Such a request is its host's to place,
 /// and is neither charged nor judged, as a pair declined for its wires is
-/// not ([`admitted::pair`](super::admitted::pair)). `declined_by` are the
-/// request's items at an entry whose decision makes those two tests
-/// ([`decide`]), and none at the lists' own decision, which declines
-/// nobody so.
+/// not ([`admitted::pair`](super::admitted::pair)). `items` are the
+/// request's own, and `declines` says that its entry's decision makes
+/// those two tests ([`decide`]): the lists' own decision declines nobody
+/// so.
 ///
 /// A request whose binding is of another plan is asked all the same. The
 /// ask reads the admission by the request's model and phase, whatever
@@ -1353,6 +1352,22 @@ fn held_from_a_later_decode(request: &Request<'_>, items: &EncodeItems<'_>) -> b
 /// ([`BINDING`](crate::engine::decision::BINDING)). A limit in `enforce`
 /// with no room answers it the limits' shed ahead of that decline.
 ///
+/// A request that goes on is asked in the one body of a pair's ask at an
+/// entry that issues no lease
+/// ([`admitted::unleased`](super::admitted::unleased)): the limits, then
+/// the judge, then the step. One with an item is asked over its three
+/// lists. One with no item needs no encoder, so their pool is off its
+/// road: it is asked over its pair's two lists, with the encoders' list
+/// asked its word beside, as the placing call has three lists with no
+/// item. So a request with no item counts the same by every entry.
+///
+/// The encoders' list is asked under a document a line of which reads
+/// their pool
+/// ([`InForce::lines_encoders`](super::document::InForce::lines_encoders)).
+/// Under any other every request is asked over its pair's two lists, and
+/// no list of the encoders is asked: such a document pays one test of
+/// that word here.
+///
 /// The limits come first
 /// ([`admitted::charge`](super::admitted::charge)). The answer is the shed
 /// of a request that a limit in `enforce` refuses, and its judge is not
@@ -1360,9 +1375,10 @@ fn held_from_a_later_decode(request: &Request<'_>, items: &EncodeItems<'_>) -> b
 ///
 /// Then the judge ([`admitted::judge`](super::admitted::judge)). Under
 /// `log-only` the request is judged and counted, and is decided at once
-/// whatever the answer. Its lines read the pools of its pair's two sides.
-/// No line reads its encoders' pool: the validator refuses a line of the
-/// `encode` side.
+/// whatever the answer. Its lines read the pools of its pair's two sides
+/// and of its encoders: the third list is asked its word here as the
+/// pair's two are. A line of the encoders only gates. No count takes an
+/// encoder's send, so the request adds no part to it.
 ///
 /// An admission that keeps a booking under `log-only`, one at a `share`
 /// under 1, is not judged by that call: the judge answers its lines, for
@@ -1394,40 +1410,58 @@ fn asked_of_its_admission(
     own: Loaded<'_, '_>,
     lists: &EncodeLists<'_>,
     request: &Request<'_>,
-    declined_by: Option<&EncodeItems<'_>>,
+    (items, declines): (&EncodeItems<'_>, bool),
     loads: Option<&Arc<LoadSnapshot>>,
     late: Option<&super::place::Made<'_, '_>>,
     now: Instant,
 ) -> Option<Decision> {
     let cx = &request.constraints;
-    if !super::place::first_ask(late) || left_to_its_pair(cx) {
+    if !super::place::first_ask(late) {
+        return None;
+    }
+    let facts = &request.facts;
+    // The encoders' list, under a document a line of which reads their
+    // pool. Under any other no list of theirs is asked.
+    let lined = own.document.lines_encoders;
+    let encoders = lined.then(|| own.members_of(lists.encoders));
+    let place = (facts.model, facts.phase);
+    if left_to_its_pair(cx) {
+        // The pair's own decision asks its two lists alone: the encoders'
+        // list is asked its word here, by the snapshot this request reads.
+        if let Some(encoders) = encoders {
+            super::admitted::encoders_asked_over(own, encoders, place, loads, now);
+        }
         return None;
     }
     let (prefill, decode) = lists.asked(own);
-    if let Some(items) = declined_by {
+    if declines {
         let stated = !cx.wire_modes.is_empty();
         let off_wires = stated && !on_its_wires(own, lists, (prefill, decode), items, cx).0;
         if off_wires || held_from_a_later_decode(request, items) {
             return None;
         }
     }
-    let (facts, on) = (&request.facts, FIRST | DECODES);
-    if own.document.charges {
-        let stated = super::place::body_tokens(late);
-        // No asker's word: this road issues no ticket.
-        let refused = super::admitted::charge(own, facts, stated, on, late, None, now);
-        if refused.is_some() {
-            return refused;
+    // Neither ask hands an asker's word: this road issues no ticket.
+    match encoders {
+        // The third list is the encoders': a line reads their pool, and
+        // the list is asked its word here as the pair's two are.
+        Some(encoders) if !items.keys.is_empty() => {
+            let three = [prefill, decode, encoders];
+            super::admitted::unleased(own, facts, &three, late, None, loads, now)
+        }
+        // No item, so no encoder: their pool is off this request's road.
+        // Their list is asked its word, and the request is judged over its
+        // pair's two, as the placing call has three lists with no item. A
+        // document no line of which reads their pool has every request
+        // judged so, with no list of theirs asked.
+        asked => {
+            if let Some(encoders) = asked {
+                super::admitted::encoders_asked_over(own, encoders, place, loads, now);
+            }
+            let pair = [prefill, decode];
+            super::admitted::unleased(own, facts, &pair, late, None, loads, now)
         }
     }
-    let lines = super::admitted::judge(own, facts, &[prefill, decode], loads, now);
-    if let Some(lines) = lines.filter(|lines| !lines.hold().enforce) {
-        // The booking ends at this value's drop.
-        drop(super::hold::step(
-            own, lines, facts, on, None, None, now, true,
-        ));
-    }
-    None
 }
 
 /// One decision of an encode request by `own`, the engine of a gateway's
@@ -1480,7 +1514,7 @@ pub(super) fn decided<'p>(
         // The ask reads a copy: the decision's own items are lent to no
         // call, and stay where the pass keeps them.
         let copy = items;
-        let asked = Some(&copy);
+        let asked = (&copy, true);
         let refused = asked_of_its_admission(own, lists, request, asked, loads, late, now);
         if let Some(refused) = refused {
             // Answered as a pair's refusal is: no lease, and no encoder.

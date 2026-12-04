@@ -28,7 +28,8 @@ Decision 6 of that design lets a gateway decide by itself when its controller is
 [A request's size](#a-requests-size) proposes a term by which a line sizes a request at the tokens its worker must compute.
 [One fact, three readers](#one-fact-three-readers) makes that estimate a fact of the request, which a match can read.
 [Two labelled pools](#two-labelled-pools) notes what a spec states of two pools today, and [A word for lines](#a-word-for-lines) proposes a word in the place of `lines`.
-No build has any of the seven, and this page removes, renames and changes no flag.
+Six of these parts are new, and the section on two pools is a note of main.
+No build has any of the six, and this page removes, renames and changes no flag.
 
 ## What the step does
 
@@ -141,27 +142,35 @@ There a send to a holder counts the prompt left to prefill, and that profile's s
 **The proposal: a term of a line, `sent.uncached_tokens`.**
 
 - A line that reads it counts a send at its tokens less what the picked worker holds.
-  That is the credit's own rule, with its two bounds: never under the mean prefill of the profile's `least-load`, never over the whole prompt.
-  A profile with no `least-load` takes that parameter's default.
+  That is the credit's own rule, with its two bounds: never under the floor, never over the whole prompt.
+
+- The floor is the mean prefill of `least-load` in the profile that the side's first binding names, or that parameter's default.
 
 - On such a line a request's part is one request and its estimated uncached tokens.
   The estimate is its prompt's tokens, less the deepest holding that its binding names among the workers it can go to.
   It keeps the same two bounds.
 
-- So the rule of a part holds on both terms: a request adds to a line what its send adds.
+- The rule of a part, that a request adds to a line what its send adds, holds whole on `sent.tokens`.
+  On the new term it holds where the pick is the deepest holder.
+  Where the pick holds less, the send counts more than the booking: [A send against its booking](#the-pressure-lines).
 
 - A line that reads `sent.tokens` stays whole at both ends.
   No spec that main takes changes.
 
+- The term is a line's alone: a stage's rule that writes it is refused, by the name as written.
+  A profile reads the prompt left to prefill under `sent.tokens` where it writes the credit.
+  So the term is the one name of a line that `has-room` does not take.
+
 - The count exists in the engine: a profile that credits keeps it.
-  A line reads that count where the tally's two settings agree, and has the engine keep it elsewhere.
+  A line reads that count where the count's three settings agree, the floor among them, and has the engine keep it elsewhere.
 
 - A profile that names no holders states no holding.
   Its sends count whole on either term, and its requests are sized whole.
 
-**The estimate is a lower bound of the work.**
+**Within the read depth, the estimate is a lower bound of the work at the pick.**
 The deepest holder need not be the pick: a load scorer, the spill rule or the KV gate can choose another worker.
 The send then counts by what the picked worker holds.
+Past the read depth the estimate reads high instead: what lies deeper counts as uncached.
 The request's end is counted by its worker's own numbers, which [a limit](rate-limit.md) reads.
 
 **Where the estimate is taken, and how deep it reads.**
@@ -187,8 +196,10 @@ The request's end is counted by its worker's own numbers, which [a limit](rate-l
 - A spec that sizes long warm prompts raises the depth.
   At the bound a block of 16 tokens reads 131,040 tokens deep, and a larger block reads deeper.
 
-- A spec that reads the estimate at the default depth gets one WARN at its start.
+- A spec that reads the estimate at a depth of 256 hashes, written or left to the default, gets one WARN at its start.
   Nothing else says that its long warm prompts read as nearly whole.
+
+- The WARN says the depth in blocks: a block's size in tokens may be learned only at run time.
 
 **Where no estimate is to be had, the size is the whole prompt.**
 
@@ -238,14 +249,14 @@ It names the request's holders behind them, and the profile's stages take the na
 
 | # | What is new | Recommended |
 |---|---|---|
-| 1 | A term of a line, `sent.uncached_tokens`: a send counts at the prompt left to prefill. | Yes: decision 46. |
+| 1 | A term of a line, `sent.uncached_tokens`: a send counts at the prompt left to prefill. A stage's rule refuses the term. | Yes: decision 46. |
 | 2 | A request's part on such a line: one request and its estimated uncached tokens. | Yes: decision 47. |
 | 3 | The place of a binding's naming of holders: ahead of the lines, for a held band's request on such a line. | Yes: decision 48. |
 | 4 | A fact of the request that the engine takes itself: its estimated uncached tokens. No rule of a profile reads it. | Yes: decision 50. |
 | 5 | A field of a match, `match.uncached_tokens`: a range from `min` to `max`. | Yes, and built first: decision 51. |
 | 6 | One criterion of fit for every order, and a meaning for `best-fit`. | Yes, defined and not built yet: decisions 52 and 53. |
 | 7 | Two words of a spec in the place of two: [A word for lines](#a-word-for-lines). | Yes, in one piece: decisions 54 and 55. |
-| 8 | One WARN at a spec's start, where it reads the estimate and leaves `view.max_block_hashes` at its default. | Yes: decision 56. |
+| 8 | One WARN at a spec's start, where it reads the estimate at a depth of 256 hashes, written or left to the default. | Yes: decision 56. |
 | 9 | No flag, no series, no field of the wire and no protocol number. The size and the match change no spec that main takes. | |
 
 ## The pressure lines
@@ -267,10 +278,11 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
 
 - **Under `epd`.**
   A line names `prefill` or `decode` and reads that pool, as a pair's line does.
-  No line reads the encoders' pool yet, and no admission holds a request there: the validator refuses both.
+  A line may name `encode` too, and reads the encoders' pool.
+  No admission holds a request there yet: the validator refuses `enforce` beside a line.
 
 - **An encode request.**
-  It is judged as its pair is: once, at its call's first decision, over those two pools, with an item or with none.
+  It is judged as its pair is: once, at its call's first decision, with an item or with none.
   Its part is its prefill's send.
   No tally takes an encoder's send, so an item adds nothing.
 
@@ -278,6 +290,23 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
   The engine declines it under `binding`.
   Its binding's admission is asked first: limits charge it, `log-only` lines count it, and no hold takes it.
   A limit under `enforce` with no room sheds it under `admission-limit` instead.
+
+- **The encoders' line.**
+  A line of the `encode` side reads what the encoders report, and only gates.
+  Its sum names no `sent.` term, and no request books a part on it.
+  Every request of the held bands reads it, with an item or with none.
+
+- **Who staffs it.**
+  It counts the encoders that a request's host lends with its pair's lists.
+  Until a request lends them it counts no worker, and stands crossed.
+  An SMG gateway and the standalone service lend them only with a request that states an item.
+
+- **Behind each new list of the encoders it stands crossed again**, until the next such request.
+  Every request of the held bands counts `would-hold` through those stretches.
+
+- **A model with no encoder keeps it crossed.**
+  A request with no item then counts `would-hold`: it needs no encoder, so no decision sheds it.
+  One with an item passes, and its decision finds it no encoder.
 
 - **The sums.**
   A line's *use* is `used` summed over the pool's workers.
@@ -448,7 +477,7 @@ It also refuses these:
 | `view.max_report_age_ms`, `signals.NAME.max_age_ms` | Left unset while a line reads a `load.` name, or that signal. |
 | `bindings[N].admission` | A name that the spec does not list. |
 | `bindings[N].admission` | A line's side that the binding's plan does not have, a pair's line that names none, and an admission under `enforce` on an `epd` binding. |
-| `admissions.NAME.lines[N].pool` | `encode`, in an admission that is on: no line reads the encoders' pool. |
+| `admissions.NAME.lines[N].used` | A `sent.` term in a line of the `encode` side, in an admission that is on: no tally takes an encoder's send. |
 | `bindings[N].admission`, the later binding's | A word of the three below that two bindings state apart. |
 
 **One name is one hold, and its bindings agree.**
@@ -923,7 +952,7 @@ No release holds either word, and the wire carries neither.
 - **The kept shed name `admission-limit` stays.**
   A client's door reads it as a value, and an older door reads any other name as `controller`.
 
-What each rename touches on main, by a count of every place:
+What each rename touches on main, by a count of every place when this section was written:
 
 | Kind | `lines` | `limits` |
 |---|---|---|
@@ -934,14 +963,17 @@ What each rename touches on main, by a count of every place:
 | The log events | 4 | 3 |
 | The names inside the crate | About 100 | About 20 |
 | The key in a spec's own text, in the cases and on the pages | 49 | 52 |
-| The pages | About 220 places of the word | 27 places of the key: "a limit" stays |
+| The pages | About 220 places of the word: 136 on this page, and 86 on ten others beside a word of the step | 27 places of the key: "a limit" stays |
 
 - The piece is a marked break of main.
   A spec that writes an old key is refused by a text that names the new one.
 
 - A dashboard that reads the four series reads four new names.
 
+- A host that links the library and writes one of those public names does not build until it takes the new one.
+
 - No field of the wire moves, and no protocol number.
+  A pushed spec carries its keys as text, so a gateway of the other build refuses a push that writes the other word.
 
 ## Under a controller
 
@@ -1552,9 +1584,14 @@ Decisions 46 to 56 are the size's, the fit's and the word's.
     `sent.tokens` stays whole, and no spec that main takes changes.
     The other road, a `sent.tokens` that follows its profile's credit, is a marked break.
 
+    A stage's rule refuses the term: it is a line's alone, the one name of a line that `has-room` does not take.
+    A profile reads the prompt left to prefill under `sent.tokens` where it writes the credit, so the term there would be a second name for one count.
+    The other road takes the term in a stage's rule too, as that second name.
+
 47. A request's part on a line that reads the term: one request and its estimated uncached tokens.
     Recommended: yes.
-    A request then adds to a line what its send adds, on both terms.
+    A request then adds to a line what its send adds, where the pick is the deepest holder.
+    A send to a worker that holds less counts more than its booking.
 
 48. The place of a binding's naming of holders: ahead of the lines, for a held band's request on such a line.
     Recommended: yes, with its rows lent to the profile's stages as they are.
@@ -1587,15 +1624,17 @@ Decisions 46 to 56 are the size's, the fit's and the word's.
     Recommended: yes, in the same piece, as that section says.
     The kept shed name `admission-limit` stays.
 
-56. A WARN where a spec reads the estimate at the default read depth.
-    Recommended: yes, once at the spec's start.
+56. A WARN where a spec reads the estimate at a read depth of 256 hashes, written or left to the default.
+    Recommended: yes, once at the spec's start, with the depth said in blocks.
     At 256 blocks a long warm prompt reads as nearly whole, and nothing else says so.
+
+    The cost: a spec whose blocks are large reads the WARN too, where 256 of them read deep enough.
 
 ## Build order
 
 Each piece lands alone.
 The crate comes first, log-only before enforce, and the wire late.
-Pieces 8 to 10 are proposed with their sections.
+Pieces 8 to 14 are proposed with their sections.
 
 1. **The section's shape.**
    On main: pull request #9834.
@@ -1671,4 +1710,4 @@ Pieces 8 to 10 are proposed with their sections.
   They are the gateway's.
 
 - `Engine::decide`, the call of a host that writes its own rows: it issues no ticket.
-  And under the `epd` plan, a hold and a line that reads the encoders' pool.
+  And a hold under the `epd` plan.

@@ -460,8 +460,10 @@ pub(crate) struct PoolMembers {
     /// The model of the list's first request under a document that turns
     /// an admission on, and that model's pressure lines where a binding of
     /// it names one ([`Self::lines`]): a word for each pool of a plan the
-    /// list may stand in, since one list may be both of a pair's.
-    lines: [OnceLock<(Box<str>, admitted::LinesWord)>; 2],
+    /// list may stand in, since one list may be both of a pair's. The
+    /// third is the word of a list that stands as the encoders of the plan
+    /// `epd`.
+    lines: [OnceLock<(Box<str>, admitted::LinesWord)>; super::framework::admission::POOLS],
 }
 
 /// A word every pick over a pool writes, on cache lines of its own: what
@@ -1940,8 +1942,8 @@ impl Loaded<'_, '_> {
     /// two lists the host lends. It is asked under a document one of
     /// whose admissions keeps a booking, and answers for a band one of
     /// them may hold. Every other request goes on, and so does one that
-    /// hands an encode request's three lists: no line reads that plan's
-    /// pools.
+    /// hands an encode request's three lists: no admission holds a
+    /// request under that plan.
     ///
     /// Out of line and cold: a pair under a document that keeps no
     /// booking pays one test of the document's byte for it.
@@ -2143,6 +2145,27 @@ impl Loaded<'_, '_> {
             return signals::decide(self, request, members, maker, late, asker, loads, now, said);
         }
         self.decide_with_loads(request, members, maker, late, loads, now, said)
+    }
+
+    /// States the place `at` as the calling thread's word over the facts
+    /// of `request`, a made request whose call found its binding ahead of
+    /// the making ([`Made::lent`]): the decision made next takes its
+    /// binding by that word
+    /// ([`Engine::lend_binding`](crate::engine::Engine::lend_binding)).
+    /// The word ends where what this answers is dropped, behind that
+    /// decision ([`Self::placed_or`]). So the labels' road lends the place
+    /// its own lookup found ([`binding_labels::decide`]).
+    ///
+    /// Cold and out of line: a request that is lent no place runs none of
+    /// it. The decision itself keeps its one caller, whether a word is
+    /// stated or not: called from a second place, a build left a part of
+    /// it out of line under every request the call makes, 27 instructions
+    /// on each, counted with Callgrind.
+    #[cold]
+    #[inline(never)]
+    #[must_use = "the word stands until this ends"]
+    fn lend_made(self, at: usize, request: &Request<'_>) -> impl Drop {
+        self.document.spec.engine().lend_binding(&request.facts, at)
     }
 
     /// [`Self::decide_made`] behind its choice of the snapshot: the
@@ -2399,6 +2422,12 @@ impl Loaded<'_, '_> {
     /// plain: `late` says so, and its one pick is among those workers
     /// ([`Made::held`]).
     ///
+    /// A request whose caller asked its pick ahead may be lent the place
+    /// that ask's lookup found for its binding ([`Made::lent`]). The word
+    /// is read where no pick is asked here, stated behind the request's
+    /// making ([`Self::lend_made`]) and ended behind its decision, which
+    /// runs no lookup of its own.
+    ///
     /// A plain request the engine's own call states (`late`) is not made
     /// where its place's whole decision reads no fact of it beside its
     /// seed and the instant ([`Self::decide_bare`]). Nor is it made where
@@ -2425,6 +2454,9 @@ impl Loaded<'_, '_> {
         let mut picked = None;
         // The cell the pick asked, with the value it gave.
         let mut asked = None;
+        // The place the call's ask ahead of the request lent its decision:
+        // read where the request asks no pick here.
+        let mut lent_at = None;
         // The place one pick decides, with the list's value it was picked
         // over and what its request states.
         let found = match (plain(), maker.workers()) {
@@ -2495,15 +2527,21 @@ impl Loaded<'_, '_> {
             // workers its route's rule takes, and is plain but for their
             // places ([`Made::held`]): its pick is among those workers. A
             // host's own maker hands no such request.
-            (None, WorkerLists::Single(lent)) => match late.and_then(Made::held) {
-                Some((plain, places)) if plain.phase == Phase::Single => {
-                    let members = self.members_of(lent);
-                    asked = Some((lent.cell, members));
-                    let pick = single::alone_among(self, maker.model(), plain, members, places);
-                    pick.map(|pick| (pick, members, plain))
+            (None, WorkerLists::Single(lent)) => {
+                // A request whose pick its caller asked ahead of this pass
+                // comes here, and it alone is lent a place.
+                lent_at = late.and_then(Made::lent);
+                match late.and_then(Made::held) {
+                    Some((plain, places)) if plain.phase == Phase::Single => {
+                        let members = self.members_of(lent);
+                        asked = Some((lent.cell, members));
+                        let model = maker.model();
+                        let pick = single::alone_among(self, model, plain, members, places);
+                        pick.map(|pick| (pick, members, plain))
+                    }
+                    _ => None,
                 }
-                _ => None,
-            },
+            }
             _ => None,
         };
         if let Some((pick, members, plain)) = found {
@@ -2570,8 +2608,13 @@ impl Loaded<'_, '_> {
                     _ => self.members_of(lent),
                 };
                 let mut said = None;
+                // A request whose call ran the engine's lookup ahead of the
+                // making is lent what that lookup answered: the word is
+                // stated over the facts made, and ends behind the decision.
+                let lending = lent_at.map(|at| self.lend_made(at, &request));
                 let decision =
                     self.decide_made(maker, late, NoAsker, &mut request, members, now, &mut said);
+                drop(lending);
                 // What a shadow said is counted behind the lease's issue.
                 if let Some(said) = said {
                     let decided = with_shadow::issued(self, decision, &request, now, said);

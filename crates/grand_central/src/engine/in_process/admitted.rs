@@ -52,6 +52,20 @@
 //! of another model over the same list is not judged: a gateway's list is
 //! one model's.
 //!
+//! **The encoders' list.** A line of the plan `epd` may read the encoders'
+//! pool. Under a document that writes such a line, a request that lends
+//! three lists has the third asked its word too, once a list, with an
+//! item or with none: an encode request's ask hands the judge its three
+//! lists, and the placing call asks the third ahead of the pair's road
+//! for three lists with no item ([`encoders_asked`]). A request with an
+//! item that its encode lists leave to its pair has the third asked at
+//! that entry ([`encoders_asked_over`]). So has an encode request with no
+//! item at an entry of its own: it is judged over its pair's two lists,
+//! as by the placing call. A host's own maker that lends a pair's two
+//! lists asks no encoders' list. Under a document that writes no such
+//! line no list of the encoders is asked
+//! ([`InForce::lines_encoders`](super::document::InForce::lines_encoders)).
+//!
 //! **What restates the lines.** Each load snapshot the engine's task takes
 //! of its host's channel ([`InProcess::admitted_loads`]), each send, by
 //! its dispatch's word ([`Engine::admit`]), and the upkeep, once a second
@@ -78,7 +92,7 @@ use super::{
 use crate::engine::{
     decision::{Decision, Shed, ShedReason, Trace, ADMISSION_LIMIT},
     framework::{
-        admission::{AdmissionCount, AdmissionLineUse, Lines, DECODES, FIRST},
+        admission::{AdmissionCount, AdmissionLineUse, Lines, DECODES, ENCODERS, FIRST},
         limits,
     },
     view::{Phase, RequestFacts, WireModes},
@@ -89,6 +103,50 @@ use crate::engine::{
 /// take names the admission. `None` where no binding of the model names
 /// one that is on.
 pub(super) type LinesWord = Option<(Arc<Lines>, bool)>;
+
+/// Has `members`, the encoders' list of a request of `model` that lends
+/// three lists and states no item, asked its word of the model's
+/// admission, once a list ([`PoolMembers::lines`]). The pair's road, which
+/// decides such a request, asks the pair's two lists alone. So a line that
+/// reads the encoders' pool counts the list's workers from the first
+/// request that lends the list, whichever road that request takes. Each
+/// worker is read its report of the snapshot the engine keeps at hand,
+/// which the placing call's requests read. The list is asked by the phase
+/// of a pair's first decision, as the pair's road asks its own two.
+///
+/// A list that was asked reads its cell here, and no report and no clock.
+/// Out of line and cold: a document that turns no admission on runs none
+/// of it.
+#[cold]
+#[inline(never)]
+pub(super) fn encoders_asked(own: Loaded<'_, '_>, members: &PoolMembers, model: &str) {
+    let word = members.lines.get(Lines::ENCODERS);
+    if word.is_some_and(|word| word.get().is_some()) {
+        return;
+    }
+    let newest = own.document.reads_loads.then(|| own.loads.newest());
+    let read = super::task::LoadsRead::Kept(newest);
+    let place = (model, Phase::Prefill);
+    encoders_asked_over(own, members, place, read.snapshot(), Instant::now());
+}
+
+/// [`encoders_asked`] at an entry that holds the snapshot its request
+/// reads: a request with an item that its encode lists leave to its pair
+/// ([`super::encode`]). Each worker of the list is read its report of
+/// `loads`, under the model and the phase of `place`, as the lists of a
+/// request's judge are ([`held_by`]).
+#[cold]
+#[inline(never)]
+pub(super) fn encoders_asked_over(
+    own: Loaded<'_, '_>,
+    members: &PoolMembers,
+    place: (&str, Phase),
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+) {
+    let loads = loads.map(|loads| &**loads);
+    let _word = members.lines(own, place, Lines::ENCODERS, loads, now);
+}
 
 impl PoolMembers {
     /// The lines of the admission that the bindings of `model` at `phase`
@@ -131,7 +189,8 @@ impl PoolMembers {
 
 /// Judges the request `facts` state against its admission's lines, ahead
 /// of its decision: `pools` are the lists of its plan's pools, a single
-/// request's one or a pair's prefills and decodes. One step judges every
+/// request's one, a pair's prefills and decodes, or an encode request's
+/// three with its encoders last. One step judges every
 /// request an admission holds ([`hold::step`]). An admission that keeps
 /// no booking, one under `log-only` at the whole `share`, has its request
 /// judged and counted here, by the booking's own rule with nothing
@@ -149,8 +208,9 @@ impl PoolMembers {
 /// admission on runs none of it, and the decision it stands in keeps its
 /// own registers on the road that does not call it.
 ///
-/// Built once for each count of lists, a single request's one and a
-/// pair's two. As one function over a list of any length it walked a
+/// Built once for each count of lists: a single request's one, a pair's
+/// two and an encode request's three. As one function over a list of any
+/// length it walked a
 /// single request's one list by a loop's count: 57 instructions a single
 /// request of an admission that is on, counted with Callgrind.
 #[cold]
@@ -166,8 +226,7 @@ pub(super) fn judge<'m, const N: usize>(
     if lines.hold().keeps() {
         return Some(lines);
     }
-    // One list is a single request's pool, two are a pair's sides.
-    let booked_on = if N > 1 { FIRST | DECODES } else { FIRST };
+    let booked_on = road::<N>();
     // The step of an admission that keeps no booking books none: its
     // answer is counted, and the request goes on to its decision. Each
     // caller asks the judge at its call's first ask alone, and such a
@@ -177,6 +236,19 @@ pub(super) fn judge<'m, const N: usize>(
         own, lines, facts, booked_on, None, None, now, false,
     ));
     None
+}
+
+/// The pools of the road of a request that lends `N` lists, as the
+/// admission's step reads them ([`hold::step`]). One list is a single
+/// request's pool, and two are a pair's sides. A third is the encoders':
+/// their pool is of the request's road, and the step books no part on a
+/// line of theirs.
+const fn road<const N: usize>() -> u8 {
+    match N {
+        1 => FIRST,
+        2 => FIRST | DECODES,
+        _ => FIRST | DECODES | ENCODERS,
+    }
 }
 
 /// The lines of the admission that holds the request `facts` state, over
@@ -266,7 +338,8 @@ pub(super) fn pair(
 ) -> Option<Decision> {
     if first_ask(late) {
         // The body's lines are the hold's to ask, behind this call.
-        return judged(own, facts, lists, wires, late, None, loads, now).0;
+        let sides = pair_sides(own, lists, wires)?;
+        return judged(own, facts, &sides, late, None, loads, now).0;
     }
     None
 }
@@ -437,57 +510,92 @@ pub(super) fn pair_unleased(
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
 ) -> Option<Decision> {
-    // An entry here is handed no call's request. A pair that a limit
-    // refuses comes with no lines.
-    let (refused, lines) = judged(own, facts, lists, wires, None, asker, loads, now);
-    if let Some(lines) = lines.filter(|lines| !lines.hold().enforce) {
-        // The booking ends at this value's drop. The step is handed no
-        // asker's word: under `log-only` it takes no ticket back.
-        let on = FIRST | DECODES;
-        drop(hold::step(own, lines, facts, on, None, None, now, true));
-    }
-    refused
+    // An entry here is handed no call's request.
+    let sides = pair_sides(own, lists, wires)?;
+    unleased(own, facts, &sides, None, asker, loads, now)
 }
 
-/// The body of a pair's two judges ([`pair`], [`pair_unleased`]), in line
-/// at each. Unless its decision declines the pair for its `wires`, the
-/// pair is charged in its admission's limits ([`charge`]) and then judged
-/// over its two lists ([`judge`]). The limits come first: this body
-/// stands ahead of the pair's decision and of its hold, and a pair that
-/// a limit in `enforce` refuses leaves it with its shed, not judged.
-/// `late` is the pair's request as the engine's own call made it, and
-/// `asker` what a controller says of the ask where one decides the pair
-/// ([`Asker`]): the limits' step reads the ticket of the ask off it. The
-/// answer is that shed, where a limit refuses, and the judge's own: the
-/// lines of an admission that keeps a booking.
+/// A pair's two lists as its judges read them, the prefills' first.
+/// `None` for a pair that its decision declines for its `wires`: its
+/// lists are dialed on a wire the request does not state.
 #[inline(always)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "what a pair's judge takes at its two entries, and a controller's word of the ask"
-)]
-fn judged<'m>(
+fn pair_sides<'m>(
     own: Loaded<'_, '_>,
-    facts: &RequestFacts<'_>,
     lists: &PairLists<'m>,
     wires: WireModes,
+) -> Option<[&'m PoolMembers; 2]> {
+    let sides = [own.members_of(lists.prefill), own.members_of(lists.decode)];
+    let dialed = sides[0].wires().union(sides[1].wires());
+    (wires.is_empty() || wires.contains(dialed)).then_some(sides)
+}
+
+/// The body of the asks that stand ahead of a decision over more lists
+/// than one, in line at each: a pair's two judges ([`pair`],
+/// [`pair_unleased`]), over its two lists, and an encode request's ask,
+/// over its three ([`unleased`]). The request is charged in its
+/// admission's limits ([`charge`]) and then judged over `pools`
+/// ([`judge`]). The limits come first: this body stands ahead of the
+/// request's decision and of its hold, and a request that a limit in
+/// `enforce` refuses leaves it with its shed, not judged. `late` is the
+/// request as the engine's own call made it, and `asker` what a
+/// controller says of the ask where one decides a pair ([`Asker`]): the
+/// limits' step reads the ticket of the ask off it. The answer is that
+/// shed, where a limit refuses, and the judge's own: the lines of an
+/// admission that keeps a booking.
+#[inline(always)]
+fn judged<'m, const N: usize>(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    pools: &[&'m PoolMembers; N],
     late: Option<&Made<'_, '_>>,
     asker: Option<&Asker>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
 ) -> (Option<Decision>, Option<&'m Arc<Lines>>) {
-    let sides = [own.members_of(lists.prefill), own.members_of(lists.decode)];
-    let dialed = sides[0].wires().union(sides[1].wires());
-    if !wires.is_empty() && !wires.contains(dialed) {
-        return (None, None);
-    }
     if own.document.charges {
-        let (stated, pools) = (super::place::body_tokens(late), FIRST | DECODES);
-        let refused = charge(own, facts, stated, pools, late, asker, now);
+        let (stated, on) = (super::place::body_tokens(late), FIRST | DECODES);
+        let refused = charge(own, facts, stated, on, late, asker, now);
         if refused.is_some() {
             return (refused, None);
         }
     }
-    (None, judge(own, facts, &sides, loads, now))
+    (None, judge(own, facts, pools, loads, now))
+}
+
+/// The ask of a request at an entry that issues no lease whose word would
+/// end a booking, over `pools`: a pair's two lists ([`pair_unleased`]) or
+/// an encode request's three ([`super::encode`]). One body for both, in
+/// line at each. The request is charged and judged ([`judged`]). One
+/// whose admission keeps a booking under `log-only` then takes the step
+/// ([`hold::step`]), and its booking ends at once: it is counted against
+/// the room that the kept bookings leave, and no part of it stays booked.
+/// Lines under `enforce` take no step here.
+///
+/// `asker` is what a controller says of the ask ([`Asker`]): the limits'
+/// step reads the ticket it states and its gateway ([`charge`]). An
+/// encode request's ask hands none: its road issues no ticket. The step
+/// is handed no asker's word: under `log-only` it takes no ticket back.
+/// It reads the pools of the request's own road ([`road`]).
+///
+/// The answer is the shed of a request that a limit in `enforce` refuses.
+/// Such a request is not judged, and takes no step.
+#[inline(always)]
+pub(super) fn unleased<const N: usize>(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    pools: &[&PoolMembers; N],
+    late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+) -> Option<Decision> {
+    let (refused, lines) = judged(own, facts, pools, late, asker, loads, now);
+    if let Some(lines) = lines.filter(|lines| !lines.hold().enforce) {
+        // The booking ends at this value's drop.
+        let road = road::<N>();
+        drop(hold::step(own, lines, facts, road, None, None, now, true));
+    }
+    refused
 }
 
 impl InProcess {

@@ -484,6 +484,22 @@ A limit is a budget for a minute:
 
 - Each line reads a side of that binding's plan, and a pair's line names its side.
 
+- A line of the `encode` side reads what the encoders of an `epd` binding report, and names no `sent.` term.
+
+- Such a line only gates: no request adds a part to it.
+
+- Every request of the bands the admission holds reads it, with an item or with none.
+
+- It counts the encoders that a request's host lends with its pair's lists.
+  Until a request lends them it counts no worker, and stands crossed.
+
+- An SMG gateway and the standalone service lend the encoders only with a request that states an item.
+  Behind each new list of the encoders the line stands crossed again, until the next such request.
+
+- A model with no encoder keeps such a line crossed.
+  Its requests with no item then count `would-hold`.
+  One with an item passes, and its decision finds it no encoder.
+
 - Where the bindings that name it list `match.labels`, a line counts the workers of its side that carry the labels.
   No report or send of another worker moves it.
 
@@ -519,8 +535,8 @@ An admission that is on is refused as not in this build in these cases:
 - A binding of the `epd` plan that names it, where it has a line under `mode: enforce`.
   No admission holds an encode request yet.
 
-- A line that reads the `encode` pool.
-  Under `epd` a line reads the `prefill` pool or the `decode` pool.
+- A line of the `encode` pool whose `used` names a `sent.` term.
+  No count takes an encoder's send.
 
 - Two bindings that name it whose profiles of one side state another `sent_ttl_ms` or `sent_report_delay_ms`, where it has a line.
 
