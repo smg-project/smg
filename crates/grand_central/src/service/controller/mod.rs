@@ -483,7 +483,9 @@ impl Controller {
     /// client's frame states, and the controller derives none.
     /// One whose `pd-pair` binding names a shadow for a side is served as
     /// well: the pair's first decision asks each such side's shadow, and
-    /// what the two said is counted once the pair's leases are filed.
+    /// what the two said is counted once the pair's leases are filed. The
+    /// pair's decode call asks the decode side's shadow beside the decode
+    /// decided again, and its word is counted once that side is issued.
     pub async fn bind_with(config: Config, catalog: StageRegistry) -> Result<Self, Error> {
         config.validate()?;
         tls::install_crypto_provider();

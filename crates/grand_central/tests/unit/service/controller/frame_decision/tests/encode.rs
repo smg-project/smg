@@ -12,11 +12,12 @@ use std::{
 use smg_worker::load::state::LoadSnapshot;
 
 use super::{
-    a_frame_under_the_second_files_watch, file, holder, leaving::inside_removal, pairs_of, shed_of,
-    staged, stock_pair_plan, taken_at, ByReports, Checked, FrameBuffers, Part, GATEWAY, OTHER,
+    a_frame_under_the_second_files_watch, file, holder, leased_call, leaving::inside_removal,
+    pair::shadow_kinds, pairs_of, shed_of, staged, stock_pair_plan, taken_at, ByReports, Checked,
+    FrameBuffers, Part, GATEWAY, OTHER,
 };
 use crate::{
-    document::spec::PolicySpec,
+    document::spec::{AppliedSpec, PolicySpec},
     engine::{
         decision::{Decision, ShedReason, Targets, SUBSET_HINT, WIRES},
         decision_slot::DecisionSlot,
@@ -37,7 +38,7 @@ use crate::{
     },
     stages::{lifecycle::Lifecycle, pickers::target_of, registry::StageRegistry},
     store::{GatewayId, LeaseState, LookOutcome, MemoryStore},
-    tracking::lease::Side,
+    tracking::lease::{Dispatch, Side},
     worker_host::{Members, Objects},
 };
 
@@ -426,6 +427,77 @@ fn an_encode_requests_pick_is_filed_its_pairs_leases_and_none_for_an_encoder() {
     let chosen = sides.decode.map(|side| (side.state, side.target));
     assert_eq!(chosen, Some((LeaseState::Chosen, d)));
     assert_eq!(booked(), [2, 1, 0], "a chosen side books nothing");
+}
+
+/// The encode plan's document of this build's own stages as generation 1,
+/// with a twin of the decodes' profile named as the decode side's shadow.
+fn shadowed_encode_plan() -> AppliedSpec {
+    let document = r#"{
+      "apiVersion": "smg.policy/v1",
+      "generation": 1,
+      "profiles": {
+        "encoders": { "filter": ["healthy"], "pick": "random" },
+        "prefills": { "filter": ["healthy"], "pick": "random" },
+        "decodes": { "filter": ["healthy"], "pick": "random" },
+        "next": { "filter": ["healthy"], "pick": "random" }
+      },
+      "bindings": [
+        { "plan": "epd",
+          "profiles": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" },
+          "shadow": { "decode": "next" } }
+      ]
+    }"#;
+    let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");
+    staged(&document, &StageRegistry::builtin())
+}
+
+/// A decode call behind an encode request is a pair's decode call. Under a
+/// binding that names a shadow for the decode side, the request's first
+/// decision asks no side's shadow through a controller, and its filing
+/// counts none. Its decode call asks the decode side's shadow beside the
+/// decode decided again, and the side's issue counts that word.
+#[test]
+fn a_decode_call_behind_an_encode_request_counts_its_decode_shadow() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(shadowed_encode_plan())
+        .expect("above the unbound start");
+    let p = member(&store, &objects, "p0", Role::Prefill, PUSHING);
+    let d = member(&store, &objects, "d0", Role::Decode, PUSHING);
+    member(&store, &objects, "e0", Role::Encode, PUSHING);
+    MemoryStore::set_term(&store, 1);
+    let now = Instant::now();
+    // The request's frame states the later decode: its decode side is
+    // filed chosen.
+    let mut frame = encode_frame(1, 1);
+    frame.decode_later = true;
+    let request = Checked::new(frame).expect("a frame the record holds");
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let filed = store.deciding(|world| {
+        let decided = decide_encode(&store, world, &objects, &taken, &mut frames, &loads, &own);
+        let (decision, booked) = decided.expect("the engine decides");
+        issue_pair(&store, world, &taken, 1, &decision, booked)
+    });
+    let (prefill, _) = filed.expect("the store's own term").expect("a pick");
+    assert_eq!(shadow_kinds(&store), [[0; 4]; 3], "the first decision");
+    let sent = Dispatch {
+        side: Side::Prefill,
+        target_index: 0,
+        since_decision_micros: 0,
+    };
+    assert!(MemoryStore::dispatched(
+        &store, GATEWAY, prefill.id, sent, now
+    ));
+    // The call's frame carries no item and names the request's lease.
+    let mut call = encode_frame(2, 0);
+    (call.encode, call.decode_of) = (None, Some(prefill.id.0));
+    let (again, issued) = leased_call(&store, &objects, call, now);
+    assert_eq!(pairs_of(&again), [(p, d)]);
+    assert!(issued.is_some(), "a pick's issue");
+    assert_eq!(shadow_kinds(&store), [[0; 4], [0; 4], [1, 0, 0, 0]]);
 }
 
 /// A frame with items is never decided without them. Under a plan with no
