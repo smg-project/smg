@@ -774,7 +774,7 @@ impl WorkerSelectionStage {
                     // stands behind the wait. A request an admission holds
                     // waits for its turn here, whoever decides, and is
                     // asked again with its ticket.
-                    let mut hold = placement::RequestHold::default();
+                    let mut hold = self.policy_registry.callers().hold();
                     loop {
                         let selected = self.select_regular(
                             model_id,
@@ -792,7 +792,7 @@ impl WorkerSelectionStage {
                             caller,
                             own,
                             answer.take(),
-                            Some(&hold),
+                            hold.as_ref(),
                         );
                         let Some(turn) = placement::turn(hold) else {
                             break selected;
@@ -812,7 +812,7 @@ impl WorkerSelectionStage {
                         let turned = Box::pin(async {
                             let (hold, accepted) = held_turn(turn, accepted).await?;
                             let placement::Decider::Controller(asking) = &decider else {
-                                return Ok((hold, accepted, None));
+                                return Ok((Some(hold), accepted, None));
                             };
                             let ask = asking.ask(
                                 &self.worker_registry,
@@ -830,7 +830,7 @@ impl WorkerSelectionStage {
                             if let Some(refused) = expired {
                                 return Err(refused);
                             }
-                            Ok((hold, accepted, Some(answer)))
+                            Ok((Some(hold), accepted, Some(answer)))
                         });
                         (hold, accepted, answer) = turned.await?;
                     }
@@ -884,7 +884,7 @@ impl WorkerSelectionStage {
                             ),
                         )
                         .await;
-                    let Some(turn) = placement::turn(hold) else {
+                    let Some(turn) = placement::turn(Some(hold)) else {
                         break admitted?;
                     };
                     drop(admitted);
@@ -967,7 +967,7 @@ impl WorkerSelectionStage {
                         ),
                     );
                     let admitted = admitting.await;
-                    let Some(turn) = placement::turn(hold) else {
+                    let Some(turn) = placement::turn(Some(hold)) else {
                         break admitted?;
                     };
                     drop(admitted);
@@ -1673,14 +1673,15 @@ impl WorkerSelectionStage {
         (own.0.is_some() && wire.is_none()).then(|| own.decider(&self.policy_registry))
     }
 
-    /// Whether a pair's selection is lent its request's hold: where the
-    /// gateway runs an engine, whoever decides. A ticket this stage waits
-    /// on is the gateway's own engine's, where it decides the pair. A
-    /// gateway that started no engine reads the registry's engine and no
-    /// more.
+    /// Whether a pair's selection is lent its request's hold: under a
+    /// spec that can hold a request (`Callers::can_hold`), whoever
+    /// decides. A ticket this stage waits on is the gateway's own
+    /// engine's, where it decides the pair. The pair's hold stays a plain
+    /// value, made for every pair: the stage's future keeps it across the
+    /// prefill admission, where an optional hold is a word larger.
     #[inline]
     fn lends_a_pair_hold(&self) -> bool {
-        self.policy_registry.engine().is_some()
+        self.policy_registry.callers().can_hold()
     }
 
     /// The ask of a pair's two workers where a controller decides

@@ -283,9 +283,10 @@ pub mod bench_support {
         /// the request ([`OwnPlacer::decider`]). It places by the gateway's
         /// own placer where no controller does: a bench's registry is under
         /// none. The gRPC stage reads a snapshot itself and places over it
-        /// by the same placer. Under an engine each router lends its hold
-        /// for an admission of the spec ([`RequestHold`]) and reads it
-        /// behind the answer: a bench's request waits for no turn.
+        /// by the same placer. Under a spec that can hold a request each
+        /// router makes its hold for an admission of the spec
+        /// ([`RequestHold`]), lends it and reads it behind the answer: a
+        /// bench's request waits for no turn.
         ///
         /// So the bench tells its two routes apart by their pools alone, and
         /// no cell counts a test of the bench's own.
@@ -308,9 +309,9 @@ pub mod bench_support {
                 Decider::Here(own) => own,
                 Decider::Controller(_) => return None,
             };
-            let hold = RequestHold::default();
+            let hold = policies.callers().hold();
             let inputs = PlacementInputs {
-                hold: Some(&hold),
+                hold: hold.as_ref(),
                 ..inputs
             };
             let placed = own.select_single(registry, policies, model, pool, None, inputs, stated);
@@ -690,13 +691,14 @@ pub mod bench_support {
         let pairs = registry
             .get_routing_snapshot(model)
             .pd_pairs(PdWire::Grpc, policies.pd_pairing_mode());
-        // The route's hold for an admission of the spec, as a pair route
-        // makes it for every pair, lends it where an engine stands and
-        // reads it behind the answer: a bench's pair waits for no turn.
+        // The route's hold for an admission of the spec, as the gRPC
+        // stage's pair mode makes it for every pair, lends it under a spec
+        // that can hold a pair and reads it behind the answer: a bench's
+        // pair waits for no turn.
         let hold = RequestHold::default();
         let inputs = PlacementInputs {
             tokens,
-            hold: policies.engine().map(|_| &hold),
+            hold: policies.callers().can_hold().then_some(&hold),
             ..Default::default()
         };
         let pair = select_pair(
@@ -710,7 +712,7 @@ pub mod bench_support {
             Stated::nothing,
             answer,
         );
-        if turn(hold).is_some() {
+        if turn(Some(hold)).is_some() {
             return None;
         }
         let pair = pair.ok()?;

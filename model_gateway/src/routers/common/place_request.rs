@@ -32,7 +32,7 @@ use smg_grand_central::{
     document::AppliedSpec,
     engine::{
         fingerprint, worker_id, FixedFacts, HashSeeds, HeaderRead, InProcess, PlaceRequest,
-        PromptEntry, TextKey, TokenKey, WorkerId, WorkerLists, WorkerRule,
+        PromptEntry, RequestHold, TextKey, TokenKey, WorkerId, WorkerLists, WorkerRule,
     },
 };
 use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType};
@@ -99,11 +99,42 @@ impl Callers {
     /// label puts in force, and behind each spec this gateway's controller
     /// pushes. The three answers are stored as one word.
     pub(crate) fn read_spec(&self, spec: &AppliedSpec) {
+        self.asked.store(Self::word_of(spec), Ordering::Release);
+    }
+
+    /// Takes what `spec` asks into the word AHEAD of the swap that puts it
+    /// in force, beside what the spec in force asks. A request that meets
+    /// the next spec's first hold then finds the hold its route made
+    /// ([`Self::hold`]). [`Self::read_spec`] behind the swap stores the new
+    /// spec's own word.
+    pub(crate) fn read_ahead(&self, spec: &AppliedSpec) {
+        self.asked.fetch_or(Self::word_of(spec), Ordering::Release);
+    }
+
+    /// The three answers of `spec` as one word.
+    fn word_of(spec: &AppliedSpec) -> u8 {
         let (tenants, bands) = spec.engine().asks_of_callers();
         let tenants = if tenants { Self::TENANTS } else { 0 };
         let bands = if bands { Self::BANDS } else { 0 };
         let sizes = if spec.limits_tokens() { Self::SIZES } else { 0 };
-        self.asked.store(tenants | bands | sizes, Ordering::Release);
+        tenants | bands | sizes
+    }
+
+    /// Whether a route lends its request a hold: under a spec in force
+    /// that reads a request's band ([`Self::BANDS`]), the specs an
+    /// admission can be on in. A request that no admission can hold pays
+    /// this one test of the word for its hold.
+    #[inline]
+    pub(crate) fn can_hold(&self) -> bool {
+        self.asked.load(Ordering::Relaxed) & Self::BANDS != 0
+    }
+
+    /// The hold a route makes for one request: one where a spec can hold
+    /// it ([`Self::can_hold`]), and none under every other. Its route then
+    /// lends none, asks of none whether it waits, and drops none.
+    #[inline]
+    pub(crate) fn hold(&self) -> Option<RequestHold> {
+        self.can_hold().then(RequestHold::default)
     }
 
     /// Takes the priority scheduler's word of each tenant's highest class,

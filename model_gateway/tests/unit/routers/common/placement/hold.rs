@@ -18,7 +18,7 @@ use super::{
 use crate::{
     config::types::{PolicyConfig, RouterConfig},
     middleware::shutdown_notice::SERVER_SHUTTING_DOWN_CODE,
-    routers::common::retry::is_retryable_response,
+    routers::common::{place_request::Callers, retry::is_retryable_response},
 };
 
 /// The pool of the single cases' one worker.
@@ -130,7 +130,7 @@ fn held_behind(registry: &WorkerRegistry, policies: &PolicyRegistry) -> (Placed,
     let hold = RequestHold::default();
     assert!(ask(registry, policies, Some(&hold)).is_err());
     assert!(hold.waits(), "the line is full: the request takes a ticket");
-    (first, turn(hold).expect("the request waits"))
+    (first, turn(Some(hold)).expect("the request waits"))
 }
 
 /// The status, the code and the retry hint of a refusal of the spec, which
@@ -168,7 +168,37 @@ async fn a_held_request_waits_for_its_turn_and_is_placed_with_its_ticket() {
     assert!((1..=60_000_000).contains(&left), "{left}");
     let placed = ask(&registry, &policies, Some(&hold));
     assert!(placed.is_ok(), "the request is placed at its turn");
-    assert!(turn(hold).is_none(), "a placed request waits no more");
+    assert!(turn(Some(hold)).is_none(), "a placed request waits no more");
+}
+
+/// A route makes its request's hold under a spec that can hold a request
+/// alone ([`Callers::hold`]). Under a spec with no admission the word says
+/// none, and the turn of no hold is no wait. The word takes a spec's
+/// admission ahead of the swap that puts it in force
+/// ([`Callers::read_ahead`]), beside what the spec in force asks. The read
+/// behind a swap stores the spec in force's own word.
+#[test]
+fn a_route_makes_a_hold_under_a_spec_that_can_hold_alone() {
+    let config = RouterConfig::default();
+    let applied = |document: &PolicySpec| {
+        let spec = config.hosted_policy(document, &config.stage_table(None));
+        spec.expect("the gateway's table takes the spec")
+    };
+    let plain = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+        "bindings":[{"match":{"model":"*"},"profile":"p"}]}"#;
+    let plain: PolicySpec = serde_json::from_str(plain).expect("a policy spec");
+    let holds = holding_spec(60_000, false);
+    let callers = Callers::default();
+    callers.read_spec(&applied(&plain));
+    assert!(callers.hold().is_none(), "no admission is on");
+    assert!(turn(callers.hold()).is_none(), "no hold waits");
+    callers.read_ahead(&applied(&holds));
+    assert!(callers.hold().is_some(), "the next spec holds");
+    callers.read_spec(&applied(&plain));
+    assert!(callers.hold().is_none(), "the spec in force holds nothing");
+    callers.read_spec(&applied(&holds));
+    assert!(callers.hold().is_some(), "an admission is on");
 }
 
 /// A pair that an admission holds waits as a single request does. Its ask
@@ -195,7 +225,7 @@ async fn a_held_pair_waits_for_its_turn_and_is_placed_with_its_ticket() {
     let unjudged = matches!(failure.verdict, PlacementFailure::Unavailable);
     assert!(unjudged, "{failure:?}");
     assert_eq!(failure.role, WorkerRole::Single);
-    let wait = turn(hold).expect("the pair waits");
+    let wait = turn(Some(hold)).expect("the pair waits");
     drop(first);
     let hold = wait.await.expect("the turn comes");
     assert!(ask(Some(&hold)).is_ok(), "the pair is placed at its turn");

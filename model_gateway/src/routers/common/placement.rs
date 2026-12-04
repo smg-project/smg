@@ -196,7 +196,8 @@ pub(crate) struct PlacementInputs<'a> {
     /// The route's hold for the request ([`RequestHold`]): where Grand
     /// Central's admission step leaves a ticket for the route, and the
     /// turn the request holds on a later ask. A route that waits lends one
-    /// under an engine, whoever decides. `None` for every other
+    /// under a spec that can hold a request (`Callers::can_hold`), whoever
+    /// decides. `None` for every other
     /// request: a ticket issued to one is given up where the answer is
     /// read.
     pub hold: Option<&'a RequestHold>,
@@ -2103,11 +2104,13 @@ pub(crate) type Turning = Pin<Box<dyn Future<Output = Result<RequestHold, Respon
 /// What a route does behind an ask it lent `hold` to, its request's hold
 /// for an admission of the policy spec ([`RequestHold`]): the one way a
 /// gateway route holds a request on an admission's ticket. A route that
-/// can wait makes an empty hold, lends it with the request's inputs
-/// ([`PlacementInputs::hold`]) under an engine, whoever decides, and
-/// asks here behind each ask whether the request waits.
+/// can wait makes an empty hold under a spec that can hold a request
+/// (`Callers::hold`), lends it with the request's inputs
+/// ([`PlacementInputs::hold`]), whoever decides, and asks here behind
+/// each ask whether the request waits.
 ///
-/// `None` where the admission step held nothing: the route goes on with
+/// `None` where the route made no hold, and where the admission step
+/// held nothing: the route goes on with
 /// the ask's own answer. Else the wait for the ticket's turn, which the
 /// route awaits in its own frame: it is boxed, built for such a request
 /// alone. At the turn it answers the hold of the next ask, which states
@@ -2125,7 +2128,8 @@ pub(crate) type Turning = Pin<Box<dyn Future<Output = Result<RequestHold, Respon
 /// In line at each route: one test of the hold where no admission held
 /// the request, and no call. The wait is built out of line ([`turning`]).
 #[inline]
-pub(crate) fn turn(hold: RequestHold) -> Option<Turning> {
+pub(crate) fn turn(hold: Option<RequestHold>) -> Option<Turning> {
+    let hold = hold?;
     if !hold.waits() {
         return None;
     }

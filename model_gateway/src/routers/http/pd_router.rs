@@ -3052,11 +3052,10 @@ impl PDRouter {
         // admission asks the engine as the pair arrives, and a held pair
         // leaves it there, ahead of its queue. A pair that had its turn
         // takes its slot like any pair.
-        let lends = own.0.is_some();
-        let mut hold = placement::RequestHold::default();
+        let mut hold = self.policy_registry.callers().hold();
         let ((prefill, decode), prefill_ahead) = loop {
             let inputs = PlacementInputs {
-                hold: lends.then_some(&hold),
+                hold: hold.as_ref(),
                 ..inputs
             };
             let ask = match &decider {
@@ -3097,9 +3096,8 @@ impl PDRouter {
                 break acquired.map_err(|error| Box::new(PdSelectionFailure::from(error)))?;
             };
             drop(acquired);
-            hold = turn
-                .await
-                .map_err(|refusal| Box::new(PdSelectionFailure::Refused(refusal)))?;
+            let turned = turn.await;
+            hold = Some(turned.map_err(|refusal| Box::new(PdSelectionFailure::Refused(refusal)))?);
         };
         // Each side's load is held ahead of its send: a dispatch shape says
         // the send where that side goes out, and what a side's answer owes
@@ -4141,7 +4139,7 @@ impl RouterTrait for PDRouter {
         // turn here, as a typed request does on the single route, and is
         // asked again with its ticket. The wait keeps the request alone:
         // the ask's answer and the routing text are dropped ahead of it.
-        let mut hold = placement::RequestHold::default();
+        let mut hold = self.policy_registry.callers().hold();
         let (placed, body) = loop {
             let (request_text, kept) =
                 Self::count_tokens_routing_text(body, self.policies_need_request_text());
@@ -4160,7 +4158,7 @@ impl RouterTrait for PDRouter {
                     cache_namespace: None,
                     candidate_filter: None,
                     tried: &[],
-                    hold: Some(&hold),
+                    hold: hold.as_ref(),
                     asked_again: false,
                 },
                 placement::stating(
@@ -4173,7 +4171,7 @@ impl RouterTrait for PDRouter {
             if let Some(turn) = placement::turn(hold) {
                 drop((selected, request_text));
                 (hold, body) = match turn.await {
-                    Ok(hold) => (hold, kept),
+                    Ok(hold) => (Some(hold), kept),
                     Err(refusal) => return refusal,
                 };
                 continue;

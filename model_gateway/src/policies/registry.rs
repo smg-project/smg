@@ -1157,6 +1157,9 @@ impl PolicyRegistry {
         let shed = RouterConfig::shed_word_of(&document);
         let trees = &self.lent_trees;
         let followed = super::labels::trees_under(trees, workers, document, &spec);
+        // Said ahead of the swap: a request that meets the new spec's first
+        // hold finds the hold its route made (`Callers::read_ahead`).
+        self.callers.read_ahead(&spec);
         if let Err(stale) = engine.apply(spec) {
             super::labels::trees_back(trees, followed);
             return Err(stale);
