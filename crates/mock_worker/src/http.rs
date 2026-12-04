@@ -1257,9 +1257,9 @@ fn scripted_logprobs(
     answer: &Answer,
     pieces: &[String],
     logprobs: &[f32],
-    top: usize,
+    top: &mut script::TopTable<String>,
 ) -> Value {
-    let mut alternatives = answer.top_pieces(pieces, logprobs, top).into_iter();
+    let mut alternatives = answer.top_pieces_in(top, pieces, logprobs).into_iter();
     match endpoint {
         Endpoint::Chat => json!({
             "content": pieces.iter().zip(logprobs).map(|(piece, logprob)| json!({
@@ -1369,7 +1369,13 @@ async fn scripted_response(
                 (want_logprobs, &answer.output_text, &answer.logprobs)
             {
                 if pieces.len() == logprobs.len() {
-                    choice["logprobs"] = scripted_logprobs(endpoint, answer, pieces, logprobs, top);
+                    choice["logprobs"] = scripted_logprobs(
+                        endpoint,
+                        answer,
+                        pieces,
+                        logprobs,
+                        &mut script::TopTable::new(top),
+                    );
                 }
             }
             choice
@@ -1412,13 +1418,13 @@ fn scripted_frames(
         answer: Answer,
         frames: std::collections::VecDeque<script::Frame>,
         started: bool,
+        top: script::TopTable<String>,
     }
     struct Scripted {
         endpoint: Endpoint,
         model: String,
         choices: std::collections::VecDeque<Choice>,
         want_logprobs: bool,
-        top: usize,
         usage: Option<Value>,
         ended: bool,
     }
@@ -1430,6 +1436,7 @@ fn scripted_frames(
             frames: answer.text_frames().into(),
             answer,
             started: false,
+            top: script::TopTable::new(top),
         })
         .collect();
     let init = Scripted {
@@ -1437,7 +1444,6 @@ fn scripted_frames(
         model,
         choices,
         want_logprobs,
-        top,
         usage,
         ended: false,
     };
@@ -1508,7 +1514,7 @@ fn scripted_frames(
                 &choice.answer,
                 &frame.pieces,
                 &frame.logprobs,
-                st.top,
+                &mut choice.top,
             );
         }
         choice.started = true;
