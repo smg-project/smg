@@ -337,15 +337,18 @@ impl WordArena {
         if table == NONE {
             return Claim::Full;
         }
-        let slots = self.table_slots(table);
+        let header = self.word(table).load(Ordering::Relaxed);
+        let (slots, claimed) = (header as u32 as usize, (header >> 32) as usize);
         if slots == 0 || !slots.is_power_of_two() {
             return Claim::Full;
         }
-        // The largest table cannot grow, so it takes live entries only up to the three-quarters
-        // load every table is rebuilt at: a claim past that is left to the locked path, which
-        // declines it, and a probe for an absent child still ends at an empty slot.
-        let at_cap =
-            slots == self.largest_table_slots() && (self.table_live(table) + 1) * 4 > slots * 3;
+        // A table takes live entries up to the three-quarters load every table is built and
+        // rebuilt at, and claimed slots (live and tombstoned: a claim never takes a tombstone
+        // back) up to seven eighths. A claim past either is left to the locked path, which
+        // rebuilds the table from its live entries, or declines the claim where the largest
+        // table holds its cap of live entries. So a probe for an absent child always ends at
+        // an empty slot, and the eighth between the two loads spaces two rebuilds of one size.
+        let at_load = (self.table_live(table) + 1) * 4 > slots * 3 || (claimed + 1) * 8 > slots * 7;
         let words = self.words(table + 2, 2 * slots);
         let mask = slots - 1;
         let mut index = key as usize & mask;
@@ -357,7 +360,7 @@ impl WordArena {
             };
             let mut head = head_word.load(Ordering::Acquire);
             if head == 0 {
-                if at_cap {
+                if at_load {
                     return Claim::Full;
                 }
                 match head_word.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire) {

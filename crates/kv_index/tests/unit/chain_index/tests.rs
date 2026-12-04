@@ -366,6 +366,63 @@ fn the_arena_caps_a_table_and_an_array_at_one_chunk() {
     assert!(!arena.array_fits(capacity_for(815_560)));
 }
 
+/// A child table takes live children only up to the three-quarters load it is built at, at
+/// every size: a run whose children reach a power of two has grown its table first, so a
+/// lookup of a child it does not hold ends at an empty slot.
+#[test]
+fn a_child_table_holds_its_children_at_three_quarters_load_at_every_size() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("id");
+    let mut mw = ChainBlockMap::default();
+    let mut stored = 0;
+    for children in [4, 64, 1024] {
+        while stored < children {
+            index
+                .apply_stored(w, &blocks_of(&[content(8, stored)]), None, &mut mw)
+                .expect("a first block");
+            stored += 1;
+        }
+        let table = index.slab.run(ROOT).children.load(Ordering::Acquire);
+        let slots = index.arena.table_slots(table);
+        assert_eq!(index.arena.table_live(table), children);
+        assert!(
+            children * 4 <= slots * 3,
+            "{children} children in {slots} slots"
+        );
+    }
+}
+
+/// Removals and stores at a steady child count leave tombstones that a claim never takes
+/// back: the table is rebuilt from its live entries before its claimed slots pass seven
+/// eighths of it, so a lookup of a child it does not hold still ends at an empty slot.
+#[test]
+fn a_child_table_is_rebuilt_before_its_tombstones_fill_it() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("id");
+    let mut mw = ChainBlockMap::default();
+    let first = |i: usize| blocks_of(&[content(9, i)]);
+    for i in 0..40 {
+        index
+            .apply_stored(w, &first(i), None, &mut mw)
+            .expect("a first block");
+    }
+    for i in 40..200 {
+        index.apply_removed(w, &[first(i - 40)[0].seq_hash], &mut mw);
+        index
+            .apply_stored(w, &first(i), None, &mut mw)
+            .expect("a first block");
+        let table = index.slab.run(ROOT).children.load(Ordering::Acquire);
+        let slots = index.arena.table_slots(table);
+        let live = index.arena.table_live(table);
+        let claimed = live + index.arena.table_dead(table);
+        assert_eq!(live, 40);
+        assert!(
+            claimed * 8 <= slots * 7,
+            "{claimed} of {slots} slots claimed after store {i}"
+        );
+    }
+}
+
 /// With the arena's cap lowered to 64 words a run's child table stops at 16 slots and takes
 /// twelve live children, three-quarters of it: a chain of two blocks and twelve more sharing
 /// its first block fit under it (the first chain's second block is the run's own, the others
