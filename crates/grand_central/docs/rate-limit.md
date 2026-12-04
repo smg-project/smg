@@ -157,7 +157,7 @@ All tenants together may send thirty million tokens a minute: that limit is only
 - **Tokens at the decision.**
   A limit charges the body's own size, as its host states it.
   A request that states none is charged one request and no token.
-  On main the gRPC routes report a lease's tokens, and under a limit of tokens so do four HTTP routes.
+  On main the gRPC routes report a lease's tokens, and under a limit of tokens so do the HTTP routes that piece 4 names.
   Until a limit trues up by them, a budget of tokens is a budget of prompt tokens.
 
 - **Tokens at the end.**
@@ -449,7 +449,8 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
    A lease's end states its tokens in and out.
    Built over gRPC: a generation, one its reader stopped, embeddings and classify.
    Built over HTTP under a limit of tokens: an answer with usage on chat completions, completions, responses and messages.
-   No other HTTP route states any.
+   A whole `/generate` answer states them too, each prompt counted once however many samples it gets.
+   A `/generate` stream states none, and no other HTTP route states any.
 
 5. **The list's shape.**
    Built: the fields, their checks and the schema, with the admission page's rows turned.

@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, OnceLock,
+        Arc,
     },
     time::Instant,
 };
@@ -106,7 +106,8 @@ use crate::{
         },
         http::router::{
             convert_reqwest_error, read_body_capped, send_with_stale_conn_retry, stated_of_body,
-            worker_answered, worker_body_too_large, BodyReadError, RerankResponseSpec, Router,
+            worker_answered, worker_body_too_large, BodyReadError, BodyTokens, RerankResponseSpec,
+            Router,
         },
         prefill_queue_full, prefill_queue_timeout, RouterTrait, PD_PREFILL_QUEUE_FULL,
         PD_PREFILL_QUEUE_TIMEOUT,
@@ -419,6 +420,10 @@ struct PDRequestContext<'a> {
     /// The request's caller, as its route resolved it. An attempt states
     /// it to Grand Central alone, where the engine decides the pair.
     caller: Option<&'a TenantRequestMeta>,
+    /// How many answers each of the request's prompts gets
+    /// ([`TenantCharge::samples_per_prompt`]): the decode's whole
+    /// `/generate` answer is counted by it for its request's end.
+    samples: u32,
 }
 
 /// What the decode side of a KV connector attempt states, read off the body
@@ -879,6 +884,7 @@ impl PDRouter {
             model_id,
             headers: headers.cloned(),
             caller: Some(caller),
+            samples: body.samples_per_prompt(),
         };
         self.execute_dual_dispatch(headers, tenant_meta, body, routing, context)
             .await
@@ -929,16 +935,19 @@ impl PDRouter {
         // The estimate reads the body, not the routing text: a text-reading
         // policy routes a completions batch on its first prompt alone
         // (`PdRoute::routing_inputs`), and the tenant is charged for them all.
-        let (reservation, denial) = tenant_rate_limit::reserve(
-            tenant_rate_limit::estimate(
-                self.rate_limit_manager.as_deref(),
-                tenant_meta,
-                &original_request,
-                None,
-            ),
-            model,
-        )
-        .await;
+        let estimate = tenant_rate_limit::estimate(
+            self.rate_limit_manager.as_deref(),
+            tenant_meta,
+            &original_request,
+            None,
+        );
+        // The body's own size in tokens, where the route hands the tenant
+        // rate limiter a tenant to charge: what each attempt's placement
+        // states under a limit of tokens (`stated_of_body`), the limiter's
+        // own estimate where it made one. A route that charges no tenant
+        // holds none.
+        let sized = tenant_meta.map(|_| BodyTokens::of(estimate.as_ref()));
+        let (reservation, denial) = tenant_rate_limit::reserve(estimate, model).await;
 
         // The lease owns the parsed request and its routing derivatives for
         // the dispatch phase; its release point encodes the retry policy.
@@ -954,11 +963,8 @@ impl PDRouter {
         // The engines of the pairs the request's failed attempts were sent
         // to: a retry steps off them (`PlacementInputs::tried`).
         let tried = parking_lot::Mutex::new(Vec::new());
-        // The cell of the body's own size in tokens, where the route hands
-        // the tenant rate limiter a tenant to charge: under a limit of
-        // tokens the first attempt's placement fills it, and a retry's reads
-        // it (`stated_of_body`). A route that charges no tenant holds none.
-        let sized = tenant_meta.map(|_| OnceLock::new());
+        // The request's attempts share its size: a retry's placement reads
+        // what the first attempt's stated.
         let sized = sized.as_ref();
 
         let response = if let Some(denied) = denial {
@@ -1061,8 +1067,8 @@ impl PDRouter {
     /// per-side bodies, dispatch, and record per-attempt worker outcomes.
     /// A retry selects around the workers the request's `ledger` closed the
     /// retry window on, and the attempt's answer is settled on that ledger
-    /// ([`Self::settle_attempt`]). `sized` is the request's cell of its
-    /// body's own size, which its attempts share ([`stated_of_body`]).
+    /// ([`Self::settle_attempt`]). `sized` is the request's body's own
+    /// size, which its attempts share ([`stated_of_body`]).
     #[expect(
         clippy::too_many_arguments,
         reason = "an attempt carries the state its request's attempts share"
@@ -1075,7 +1081,7 @@ impl PDRouter {
         context: PDRequestContext<'_>,
         ledger: &AttemptLedger,
         tried: &parking_lot::Mutex<Vec<String>>,
-        sized: Option<&OnceLock<u32>>,
+        sized: Option<&BodyTokens>,
     ) -> Response {
         // Admission may queue the request, so the selection inputs are copied
         // out of the lease's synchronous view first.
@@ -2880,7 +2886,8 @@ impl PDRouter {
             let stated = |decode_body: &[u8]| {
                 if status.is_success() {
                     let callers = self.policy_registry.callers();
-                    usage::read_whole(context.route, decode_body, None, &end, callers);
+                    let samples = Some(context.samples);
+                    usage::read_whole(context.route, decode_body, None, &end, callers, samples);
                 }
             };
             let mut response = if context.return_logprob {
@@ -9330,6 +9337,7 @@ mod tests {
             model_id: UNKNOWN_MODEL_ID,
             headers: None,
             caller: None,
+            samples: 1,
         };
         let request = DropProbeRequest {
             text: "hello".to_string(),
@@ -9425,6 +9433,7 @@ mod tests {
                     model_id: UNKNOWN_MODEL_ID,
                     headers: None,
                     caller: None,
+                    samples: 1,
                 };
                 let mut outcome = PrefillOutcome::FromStatus;
                 let ledger = AttemptLedger::default();
@@ -9527,6 +9536,7 @@ mod tests {
                             model_id: UNKNOWN_MODEL_ID,
                             headers: None,
                             caller: None,
+                            samples: 1,
                         },
                         prefill,
                         guards,
@@ -9611,6 +9621,7 @@ mod tests {
                     model_id: UNKNOWN_MODEL_ID,
                     headers: None,
                     caller: None,
+                    samples: 1,
                 };
                 {
                     let mut outcome = PrefillOutcome::FromStatus;
@@ -10847,6 +10858,7 @@ mod tests {
             model_id: UNKNOWN_MODEL_ID,
             headers: None,
             caller: Some(caller),
+            samples: 1,
         };
         let (request, walks) = WalkedRequest::of("one two three");
         let routing = RoutingDerivatives::default();
@@ -10913,6 +10925,24 @@ mod tests {
         let attempts = arrivals.lock().unwrap().len();
         assert_eq!(attempts, router.retry_config.max_retries as usize);
         assert_eq!(walked, (1, refusing), "tried again, and sized once");
+    }
+
+    /// A pair under the tenant rate limiter and under a limit of tokens is
+    /// walked once: the limiter's estimate, made before any dispatch, is
+    /// the size its placement states. Under a spec with no such limit the
+    /// limiter's walk is its only one too.
+    #[tokio::test]
+    async fn a_pair_under_the_limiter_is_walked_once_under_a_limit_of_tokens() {
+        use crate::routers::http::router::body_sizes::a_limiter;
+
+        let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let (mut router, _heard) = heard_pair_router(Sends::BothAtOnce).await;
+        router.rate_limit_manager = Some(a_limiter());
+        let walked = walks_of_one_pair(&router, Some(&caller), &caller).await;
+        assert_eq!(walked, (1, StatusCode::OK), "no limit of tokens");
+        limiting_tokens_on(&router.policy_registry);
+        let walked = walks_of_one_pair(&router, Some(&caller), &caller).await;
+        assert_eq!(walked, (1, StatusCode::OK), "a limit of tokens");
     }
 
     /// Both sides at once: the engine hears the prefill's dispatch and the
@@ -11117,6 +11147,45 @@ mod tests {
                 "streamed={streamed} limited={limited}"
             );
         }
+    }
+
+    /// Under a spec that limits tokens a pair states the tokens of its
+    /// decode's whole `/generate` answer on the decode's end, read by the
+    /// tenant rate limiter's reader: a prompt of two samples is counted
+    /// once.
+    #[tokio::test]
+    async fn the_engine_hears_a_pairs_generate_tokens_on_its_decodes_end() {
+        const SAMPLES: &str = r#"[{"meta_info":{"prompt_tokens":7,"completion_tokens":9}},{"meta_info":{"prompt_tokens":7,"completion_tokens":4}}]"#;
+        let router = single_attempt_router();
+        let heard = hearing_pair_sides_on(&router.policy_registry);
+        limiting_tokens_on(&router.policy_registry);
+        register_pd_pair(
+            &router,
+            healthy_stub(Shape::Parallel, PdSide::Prefill).await,
+            spawn_recording_stub(SAMPLES).await.0,
+        );
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let request: GenerateRequest = serde_json::from_value(json!({
+            "text": "a prompt",
+            "sampling_params": {"n": 2},
+        }))
+        .expect("a generate request");
+
+        let response = router
+            .route_generate(None, &tenant, request, UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            ends_heard_at(&heard, 2).await,
+            [
+                "completed Decode Ok 200 in 7 out 13",
+                "completed Prefill Ok 200"
+            ]
+        );
     }
 
     /// Each side of a pair is told its own answer where its route records

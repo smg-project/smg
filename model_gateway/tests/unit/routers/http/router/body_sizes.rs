@@ -1,19 +1,24 @@
 //! The cases of a body's own size on this router's routes, under a limit
 //! of tokens: what a route states of a body it holds ([`stated_of_body`]),
 //! that the typed route's call sizes the body where Grand Central decides,
-//! once a request however often it is placed, that a route which charges
-//! no tenant states no size, and that the streamed relay hands back a
-//! request whose body it would not read. No spec that validates states
-//! such a limit in an admission that is on yet, so each case sets the
-//! callers' word by hand ([`limiting_tokens_on`]).
+//! once a request however often it is placed, that a request under the
+//! tenant rate limiter states the limiter's estimate and is not walked
+//! again, that a route which charges no tenant states no size, and that
+//! the streamed relay hands back a request whose body it would not read.
+//! No spec that validates states such a limit in an admission that is on
+//! yet, so each case sets the callers' word by hand
+//! ([`limiting_tokens_on`]).
 
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc, OnceLock,
+    Arc,
 };
 
 use axum::http::HeaderValue;
-use openai_protocol::{generate::GenerateRequest, model_card::ModelCard};
+use openai_protocol::{
+    chat::ChatCompletionRequest, completion::CompletionRequest, generate::GenerateRequest,
+    model_card::ModelCard,
+};
 use serde_json::json;
 use smg_worker::test_support::no_health_check;
 
@@ -24,7 +29,7 @@ use super::{
     *,
 };
 use crate::{
-    config::types::PolicyConfig,
+    config::types::{PolicyConfig, RouterConfig},
     routers::{
         common::{
             place_request::callers::{callers_engine_on, limiting_tokens_on},
@@ -87,6 +92,22 @@ fn a_caller() -> TenantRequestMeta {
     TenantRequestMeta::new(TenantKey::new("test-tenant"))
 }
 
+/// A tenant rate limiter over the in-memory backend, with room for every
+/// request of a case. Made inside a runtime: the limiter starts its sweep
+/// of idle buckets there.
+pub(crate) fn a_limiter() -> Arc<RateLimitManager> {
+    let dir = tempfile::tempdir().expect("a folder");
+    let path = dir.path().join("rate_limit.yaml");
+    let budgets = "default_policy:\n  tokens_per_minute: 1000000\n  requests_per_minute: 1000\n";
+    std::fs::write(&path, budgets).expect("the budgets, written");
+    let config = RouterConfig::builder()
+        .tenant_rate_limit_enabled(true)
+        .tenant_rate_limit_config(Some(path.to_string_lossy().into_owned()))
+        .build_unchecked();
+    let limiter = RateLimitManager::from_config(&config).expect("budgets that validate");
+    limiter.expect("a limiter that is on")
+}
+
 /// A router over one worker a URL of `upstreams`, each serving [`MODEL`],
 /// each request tried `tries` times.
 fn router_over(upstreams: &[&str], tries: u32) -> Router {
@@ -125,14 +146,26 @@ async fn walks_of_one_request(
     (walks.load(Ordering::SeqCst), status)
 }
 
+/// The size a route holds for `request` under `limiter`: the limiter's
+/// estimate, made with the routing `text` where routing extracted one.
+fn charged_size<T: TenantCharge>(
+    limiter: &RateLimitManager,
+    tenant: &TenantRequestMeta,
+    request: &T,
+    text: Option<&str>,
+) -> BodyTokens {
+    let estimate = tenant_rate_limit::estimate(Some(limiter), Some(tenant), request, text);
+    BodyTokens::of(estimate.as_ref())
+}
+
 /// What a request's first placement states of its body on a route that
-/// charges a tenant: the request's cell is new.
+/// charges a tenant, with no limiter: nobody sized the body yet.
 fn stated_first<T: TenantCharge>(
     callers: &Callers,
     request: &T,
     headers: Option<&HeaderMap>,
 ) -> placement::Stated {
-    stated_of_body(callers, request, Some(&OnceLock::new()), headers, None)
+    stated_of_body(callers, request, Some(&BodyTokens::of(None)), headers, None)
 }
 
 /// What a route states of a body it holds: its output limit, and under a
@@ -169,7 +202,7 @@ fn a_route_states_the_limiters_estimate_of_its_body_under_a_limit_of_tokens_alon
     assert_eq!(text.estimated_input_tokens(None), 6);
     assert_eq!(stated_first(callers, &text, None).body_tokens, 6);
     // A request's cell is filled by its first placement and read by the rest.
-    let sized = OnceLock::new();
+    let sized = BodyTokens::of(None);
     for _placement in 0..2 {
         let stated = stated_of_body(callers, &walked, Some(&sized), None, None);
         assert_eq!(stated.body_tokens, 3);
@@ -202,6 +235,64 @@ async fn the_typed_route_sizes_a_body_under_a_limit_of_tokens_alone() {
     assert_eq!(walked, (0, StatusCode::OK), "no limit of tokens");
     limiting_tokens_on(&router.policy_registry);
     let walked = walks_of_one_request(&router, charged, &caller).await;
+    assert_eq!(walked, (1, StatusCode::OK), "a limit of tokens");
+}
+
+/// A request under the tenant rate limiter states the limiter's own
+/// estimate of its body, and the route walks the body no second time. The
+/// limiter's estimate is the body's own, whether routing handed it the
+/// routing text or not: a chat whose part is no text is counted from its
+/// body, and a prompt of ids at its own count.
+#[tokio::test]
+async fn a_request_the_limiter_charged_states_the_limiters_estimate() {
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let callers = policies.callers();
+    limiting_tokens_on(&policies);
+    let (limiter, tenant) = (a_limiter(), a_caller());
+
+    let (walked, walks) = WalkedRequest::of("one two three");
+    let sized = charged_size(&limiter, &tenant, &walked, None);
+    assert_eq!(walks.load(Ordering::SeqCst), 1, "the limiter's walk");
+    for _placement in 0..2 {
+        let stated = stated_of_body(callers, &walked, Some(&sized), None, None);
+        assert_eq!(stated.body_tokens, 3);
+    }
+    assert_eq!(walks.load(Ordering::SeqCst), 1, "no second walk");
+
+    let chat: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": MODEL,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "what is in this picture"},
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+        ]}],
+    }))
+    .expect("a chat body");
+    for text in [None, Some(chat.routing_text())] {
+        let sized = charged_size(&limiter, &tenant, &chat, text.as_deref());
+        assert_eq!(sized.of_body(&chat), chat.estimated_input_tokens(None));
+    }
+    let ids: CompletionRequest =
+        serde_json::from_value(json!({"model": MODEL, "prompt": [1, 2, 3, 4]})).expect("a body");
+    for text in [None, Some(ids.routing_text())] {
+        let sized = charged_size(&limiter, &tenant, &ids, text.as_deref());
+        assert_eq!(sized.of_body(&ids), 4);
+    }
+}
+
+/// A request under the tenant rate limiter and under a limit of tokens is
+/// walked once: the limiter's estimate, made before any dispatch, is the
+/// size its placement states. Under a spec with no such limit the
+/// limiter's walk is its only one too.
+#[tokio::test]
+async fn a_request_under_the_limiter_is_walked_once_under_a_limit_of_tokens() {
+    let caller = a_caller();
+    let mut router = router_over_one_worker().await;
+    router.rate_limit_manager = Some(a_limiter());
+    let _said = callers_engine_on(&router.policy_registry);
+    let walked = walks_of_one_request(&router, Some(&caller), &caller).await;
+    assert_eq!(walked, (1, StatusCode::OK), "no limit of tokens");
+    limiting_tokens_on(&router.policy_registry);
+    let walked = walks_of_one_request(&router, Some(&caller), &caller).await;
     assert_eq!(walked, (1, StatusCode::OK), "a limit of tokens");
 }
 

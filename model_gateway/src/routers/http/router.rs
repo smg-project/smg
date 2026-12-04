@@ -121,7 +121,7 @@ use crate::{
             request_stream::{CappedBodyStream, StreamProgress},
             stream_failure::{cause, head_success_recorded, RelaySource},
             stream_relay::{relay_streaming_body, ChunkMode, Relay},
-            tenant_rate_limit::{self, TenantCharge, TenantReservation},
+            tenant_rate_limit::{self, TenantCharge, TenantEstimate, TenantReservation},
             usage::{self, InterruptedUsage, StreamUsageObserver, TenantUsageTarget},
         },
         BodyPolicy, RouterTrait,
@@ -148,6 +148,10 @@ struct StreamRelayMode {
     rechunk: Option<RechunkPolicy>,
     /// Optional per-tenant usage observer target for selected SSE responses.
     usage: Option<TenantUsageTarget>,
+    /// How many answers each prompt of the request gets, where the route
+    /// read its request: a whole `/generate` answer is counted by it for
+    /// its request's end ([`usage::read_whole`]).
+    samples: Option<u32>,
 }
 
 /// One dispatch attempt of a typed request: the inputs every stage of
@@ -179,13 +183,16 @@ struct TypedAttempt<'a, T> {
     /// Per-tenant usage metric target when `--tenant-token-metrics-enabled`
     /// is set for an authenticated tenant on a covered route.
     usage_target: Option<&'a TenantUsageTarget>,
-    /// The cell of the body's own size in tokens, where the route hands the
-    /// tenant rate limiter a tenant to charge. Under a limit of tokens the
-    /// request's first placement fills it, and each later one reads it, a
-    /// retry's and the placing of a controller's answer too
-    /// ([`Self::stated_of`]). None on a route that charges no tenant: such
-    /// a request states no size.
-    body_tokens: Option<OnceLock<u32>>,
+    /// The body's own size in tokens, where the route hands the tenant rate
+    /// limiter a tenant to charge: what each placement of the request
+    /// states under a limit of tokens, a retry's and the placing of a
+    /// controller's answer too ([`Self::stated_of`]). None on a route that
+    /// charges no tenant: such a request states no size.
+    body_tokens: Option<BodyTokens>,
+    /// How many answers each of the request's prompts gets
+    /// ([`TenantCharge::samples_per_prompt`]), read before the lease took
+    /// the request.
+    samples: u32,
 }
 
 impl<T: TenantCharge> TypedAttempt<'_, T> {
@@ -738,6 +745,7 @@ impl Router {
     {
         let start = Instant::now();
         let is_stream = typed_req.is_stream();
+        let samples = typed_req.samples_per_prompt();
         let routing = self.routing_derivatives(headers, &typed_req);
         // Resolve once, here, so every registry, policy and metrics lookup
         // below is keyed by the canonical model ID. Only `get_by_model`
@@ -777,6 +785,9 @@ impl Router {
                 route,
                 outcome.endpoint,
             );
+            // The limiter's estimate sizes the body for the placements too:
+            // a request under the limiter is walked once.
+            let body_tokens = tenant_meta.map(|_| BodyTokens::of(estimate.as_ref()));
             let (reservation, denial) = tenant_rate_limit::reserve(estimate, model_id).await;
             // The state the attempts share; `TypedAttempt` names each piece.
             let tried = parking_lot::Mutex::new(Vec::new());
@@ -792,7 +803,8 @@ impl Router {
                 ledger: &ledger,
                 tried: &tried,
                 usage_target: usage_target.as_ref(),
-                body_tokens: tenant_meta.map(|_| OnceLock::new()),
+                body_tokens,
+                samples,
             };
 
             let mut response = if let Some(denied) = denial {
@@ -1366,6 +1378,7 @@ impl Router {
             is_stream,
             rechunk,
             usage: attempt.usage_target.cloned(),
+            samples: Some(attempt.samples),
         }
     }
 
@@ -2247,6 +2260,7 @@ impl Router {
             is_stream,
             rechunk,
             usage,
+            samples,
         } = mode;
         let status = res.status();
 
@@ -2330,6 +2344,7 @@ impl Router {
                             usage.as_ref(),
                             &placement::RequestEnd::of(&load_guard),
                             self.policy_registry.callers(),
+                            samples,
                         );
                     }
                     let mut response = Response::new(Body::from(body));
@@ -2457,6 +2472,8 @@ impl Router {
                 is_stream,
                 rechunk: None,
                 usage,
+                // The request went unread: nobody knows its samples.
+                samples: None,
             },
             source,
             load_guard,
@@ -2570,23 +2587,20 @@ impl Router {
 /// The size is the tenant rate limiter's own estimate of the body
 /// ([`TenantCharge::estimated_input_tokens`]): every token id it states,
 /// else 1.3 tokens a word of its text. The gateway walks a body one way,
-/// so a spec's limit and the limiter count one number. No routing text is
-/// handed on: the estimate reads the body, which a caller's tokens header
-/// does not stand for. Under a spec with no such limit the body is not
-/// walked. A request under the limiter and under such a limit is walked
-/// once for each.
+/// so a spec's limit and the limiter count one number. Under a spec with
+/// no such limit the body is not walked.
 ///
-/// `sized` is the request's own cell, which its attempts share: the first
-/// call under the limit fills it, and each later call of that request
-/// reads it, so a request is estimated once however often it is placed.
-/// A route that hands the limiter no tenant holds no cell and states no
-/// size: the limiter charges such a route nothing, and its requests take
-/// the estimate's defaults, which nothing asks for.
+/// `sized` is the request's own size, which its attempts share
+/// ([`BodyTokens`]): a request is walked once however often it is placed,
+/// and a request under the limiter is not walked again here. A route that
+/// hands the limiter no tenant holds none and states no size: the limiter
+/// charges such a route nothing, and its requests take the estimate's
+/// defaults, which nothing asks for.
 #[inline]
 pub(super) fn stated_of_body<T: TenantCharge>(
     callers: &Callers,
     request: &T,
-    sized: Option<&OnceLock<u32>>,
+    sized: Option<&BodyTokens>,
     headers: Option<&HeaderMap>,
     caller: Option<&TenantRequestMeta>,
 ) -> placement::Stated {
@@ -2594,9 +2608,40 @@ pub(super) fn stated_of_body<T: TenantCharge>(
     let Some(sized) = sized else {
         return callers.states(limit, headers, caller);
     };
-    callers.states_sized(limit, headers, caller, || {
-        *sized.get_or_init(|| request.estimated_input_tokens(None))
-    })
+    callers.states_sized(limit, headers, caller, || sized.of_body(request))
+}
+
+/// A request's own size in tokens for its placements under a limit of
+/// tokens ([`stated_of_body`]), on a route that hands the tenant rate
+/// limiter a tenant to charge.
+pub(super) enum BodyTokens {
+    /// The limiter's own estimate of the body, made before any dispatch: a
+    /// request under the limiter is walked once for the two.
+    Charged(u32),
+    /// No limiter estimated the body. The request's first placement under
+    /// the limit walks it and fills the cell, and each later one reads it.
+    /// No routing text is handed on: the estimate reads the body, which a
+    /// caller's tokens header does not stand for.
+    Walked(OnceLock<u32>),
+}
+
+impl BodyTokens {
+    /// The size of a request the limiter made `estimate` of, or of one
+    /// outside the limiter.
+    pub(super) fn of(estimate: Option<&TenantEstimate<'_>>) -> Self {
+        match estimate {
+            Some(estimate) => Self::Charged(estimate.estimated_input_tokens),
+            None => Self::Walked(OnceLock::new()),
+        }
+    }
+
+    /// The size of `request`'s body, walked here at most once.
+    fn of_body<T: TenantCharge>(&self, request: &T) -> u32 {
+        match self {
+            Self::Charged(tokens) => *tokens,
+            Self::Walked(cell) => *cell.get_or_init(|| request.estimated_input_tokens(None)),
+        }
+    }
 }
 
 /// Why a capped read of a worker body ended before the body was whole.
@@ -5473,6 +5518,7 @@ mod tests {
             tried: &tried,
             usage_target: None,
             body_tokens: None,
+            samples: 1,
         };
         let site = "Router::route_typed_request";
         let select = || {
@@ -8187,6 +8233,7 @@ mod tests {
                     is_stream: true,
                     rechunk: None,
                     usage: None,
+                    samples: None,
                 },
                 RelaySource::new("m", "/v1/chat/completions", Arc::clone(&worker)),
                 WorkerLoadGuard::with_key(Arc::clone(&worker), None),
@@ -9546,9 +9593,7 @@ mod tests {
     /// tokens on the end the engine hears, where it carries a `usage` this
     /// router reads: read off a whole body, and off a stream's frames ahead
     /// of the stream's end. Under a spec with no such limit the answer is
-    /// not read for its end, which states none. A `/generate` answer
-    /// carries its counts in a shape of its own and states none under
-    /// either: zero stays the word for a count nobody stated.
+    /// not read for its end, which states none.
     #[tokio::test]
     async fn the_engine_hears_the_tokens_of_an_answer_this_router_reads() {
         const WHOLE: &str = r#"{"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":9}}"#;
@@ -9600,23 +9645,48 @@ mod tests {
                 "streamed={streamed} limited={limited}"
             );
         }
+    }
 
-        // The native route's answer is not read: its end states none.
-        let (url, _captured) = spawn_capture_stub("application/json", WHOLE).await;
-        let router = streaming_router(
-            PolicyConfig::RoundRobin,
-            1024 * 1024,
-            vec![plain_worker(&url)],
-        );
-        let heard = hearing_engine_on(&router.policy_registry);
-        limiting_tokens_on(&router.policy_registry);
-        let response = generate(&router, "a prompt").await;
-        assert_eq!(response.status(), StatusCode::OK);
-        drop(response);
-        assert_eq!(
-            heard_of(&heard),
-            ["issued", "dispatched Single", "completed Ok 200"]
-        );
+    /// Under a spec that limits tokens, a typed `/generate` request's whole
+    /// answer states its tokens on the end the engine hears. It carries its
+    /// counts in a shape of its own, an entry a sample: the tenant rate
+    /// limiter's reader reads them, and a prompt of two samples is counted
+    /// once. An answer in another shape states none: zero stays the word
+    /// for a count nobody stated.
+    #[tokio::test]
+    async fn the_engine_hears_the_tokens_of_a_whole_generate_answer() {
+        const SAMPLES: &str = r#"[{"meta_info":{"prompt_tokens":7,"completion_tokens":9}},{"meta_info":{"prompt_tokens":7,"completion_tokens":4}}]"#;
+        const OTHER: &str = r#"{"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":9}}"#;
+        for (body, completed) in [
+            (SAMPLES, "completed Ok 200 in 7 out 13"),
+            (OTHER, "completed Ok 200"),
+        ] {
+            let (url, _captured) = spawn_capture_stub("application/json", body).await;
+            let router = streaming_router(
+                PolicyConfig::RoundRobin,
+                1024 * 1024,
+                vec![plain_worker(&url)],
+            );
+            let heard = hearing_engine_on(&router.policy_registry);
+            limiting_tokens_on(&router.policy_registry);
+            let request: GenerateRequest = serde_json::from_value(json!({
+                "text": "a prompt",
+                "sampling_params": {"n": 2},
+            }))
+            .unwrap();
+
+            let response = router
+                .route_typed_request(None, None, request, "/generate", UNKNOWN_MODEL_ID)
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            drop(response);
+
+            assert_eq!(
+                heard_of(&heard),
+                ["issued", "dispatched Single", completed],
+                "{body}"
+            );
+        }
     }
 
     /// A typed request states its body's output limit to Grand Central:
