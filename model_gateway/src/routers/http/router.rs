@@ -15,7 +15,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures_util::{
     future::{BoxFuture, Either},
     stream, Stream, StreamExt,
@@ -2687,22 +2687,42 @@ pub(super) async fn read_body_capped<S>(mut stream: S, limit: usize) -> Result<B
 where
     S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin,
 {
-    let (mut first, mut buf) = (Bytes::new(), BytesMut::new());
-    while let Some(chunk) = stream.next().await {
+    let mut first = Bytes::new();
+    let second = loop {
+        let Some(chunk) = stream.next().await else {
+            // A body of one chunk is handed back as it came, without a copy.
+            return Ok(first);
+        };
         let chunk = chunk.map_err(BodyReadError::Transport)?;
-        if (first.len() + buf.len()).saturating_add(chunk.len()) > limit {
+        if first.len().saturating_add(chunk.len()) > limit {
             return Err(BodyReadError::TooLarge);
         }
-        if first.is_empty() && buf.is_empty() {
-            // A body of one chunk is handed back as it came, without a copy.
+        if first.is_empty() {
             first = chunk;
         } else if !chunk.is_empty() {
-            buf.reserve(first.len() + chunk.len());
-            buf.extend_from_slice(&std::mem::take(&mut first));
-            buf.extend_from_slice(&chunk);
+            break chunk;
+        }
+    };
+    // From the second chunk on, the chunks are held as they came and copied
+    // once, at the end, into one buffer of the body's length: no buffer grows
+    // on the way, and none ends with room left over.
+    let mut len = first.len() + second.len();
+    let mut chunks = vec![first, second];
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(BodyReadError::Transport)?;
+        len = len.saturating_add(chunk.len());
+        if len > limit {
+            return Err(BodyReadError::TooLarge);
+        }
+        if !chunk.is_empty() {
+            chunks.push(chunk);
         }
     }
-    Ok(if buf.is_empty() { first } else { buf.freeze() })
+    let mut body = Vec::with_capacity(len);
+    for chunk in &chunks {
+        body.extend_from_slice(chunk);
+    }
+    Ok(body.into())
 }
 
 /// The 502 for a body of `worker` above `limit` bytes, under its own code.
@@ -6155,6 +6175,21 @@ mod tests {
             "call_upstream_timeout"
         );
         assert!(!is_retryable_response(&response));
+    }
+
+    /// A body that comes in several chunks ends in one buffer of its own
+    /// length, with no room left over from the reads that built it.
+    #[tokio::test]
+    async fn a_body_of_several_chunks_is_held_in_a_buffer_of_its_length() {
+        let chunks = [16 << 10, 16 << 10, 1].map(|n| Ok(Bytes::from(vec![7u8; n])));
+        let Ok(body) = read_body_capped(stream::iter(chunks), 1 << 20).await else {
+            panic!("a body under the limit is read whole");
+        };
+        assert_eq!(body.len(), (32 << 10) + 1);
+        let Ok(held) = body.try_into_mut() else {
+            panic!("the body has one owner");
+        };
+        assert_eq!(held.capacity(), (32 << 10) + 1);
     }
 
     fn least_load_policy() -> PolicyConfig {
