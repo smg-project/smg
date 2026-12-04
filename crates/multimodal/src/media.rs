@@ -6829,10 +6829,11 @@ fn read_image_header(
     // and the orientation tag. Where that part does not read, the whole file
     // is read and its answer stands, a refusal too.
     let header = header_part(bytes).and_then(|part| header_of(part).ok());
-    let ((stored_width, stored_height), orientation, color, coefficient_bytes) = match header {
-        Some(header) => header,
-        None => header_of(bytes)?,
-    };
+    let ((stored_width, stored_height), orientation, color, coefficient_bytes, charged) =
+        match header {
+            Some(header) => header,
+            None => header_of(bytes)?,
+        };
     let (width, height) = if orientation_swaps_axes(orientation) {
         (stored_height, stored_width)
     } else {
@@ -6847,19 +6848,28 @@ fn read_image_header(
         };
         // Native JPEG can emit RGB from a grayscale header.
         let bytes_per_pixel = usize::from(color.bytes_per_pixel()).max(3);
-        let source_bytes = pixel_bytes(width, height, bytes_per_pixel);
+        // The pixels of the frame the decode reads ([`ImageHeader`]).
+        let source_bytes = pixel_bytes(charged.0, charged.1, bytes_per_pixel);
         let flatten = color.has_alpha() && transparency != TransparencyPolicy::KeepAlpha;
-        let resize_bytes = resized.map_or(0, |(w, h)| {
-            let rgb = flatten || matches!(color, image::ColorType::Rgb8 | image::ColorType::Rgb16);
-            // The RGB fast path filters one f32 RGB row at a time. The
-            // generic resize holds a vertically filtered RGBA32F image.
-            let scratch = if rgb {
-                pixel_bytes(width, 1, 12)
-            } else {
-                pixel_bytes(width, h, 16)
-            };
-            pixel_bytes(w, h, if flatten { 3 } else { bytes_per_pixel }).saturating_add(scratch)
-        });
+        let (charged_width, charged_height) = if orientation_swaps_axes(orientation) {
+            (charged.1, charged.0)
+        } else {
+            charged
+        };
+        let resize_bytes = max_long_side_pixel
+            .and_then(|cap| capped_dimensions(charged_width, charged_height, cap))
+            .map_or(0, |(w, h)| {
+                let rgb =
+                    flatten || matches!(color, image::ColorType::Rgb8 | image::ColorType::Rgb16);
+                // The RGB fast path filters one f32 RGB row at a time. The
+                // generic resize holds a vertically filtered RGBA32F image.
+                let scratch = if rgb {
+                    pixel_bytes(charged_width, 1, 12)
+                } else {
+                    pixel_bytes(charged_width, h, 16)
+                };
+                pixel_bytes(w, h, if flatten { 3 } else { bytes_per_pixel }).saturating_add(scratch)
+            });
         let orientation_bytes = if orientation == image::metadata::Orientation::NoTransforms {
             0
         } else {
@@ -6886,7 +6896,7 @@ fn read_image_header(
         // JPEG, the most that any frame of its stored size holds stands for
         // them: the frame is decoded before it is turned.
         let coefficient_bytes = coefficient_bytes
-            .unwrap_or_else(|| JpegFrame::most_coefficient_bytes(stored_width, stored_height));
+            .unwrap_or_else(|| JpegFrame::most_coefficient_bytes(charged.0, charged.1));
         reserve_input_bytes(
             reserve,
             source_bytes.saturating_add(resize_bytes.max(transform_bytes).max(coefficient_bytes)),
@@ -6910,13 +6920,16 @@ pub(crate) fn encoded_image_size(
 }
 
 /// The dimensions, orientation tag and pixel color type read by the image
-/// decoder, and what its decode holds beside the pixels: a JPEG's
-/// coefficients, `None` for a JPEG whose frame the walk did not read.
+/// decoder, what its decode holds beside the pixels (a JPEG's coefficients,
+/// `None` for a JPEG whose frame the walk did not read), and the stored sides
+/// the input charge reads: the dimensions, or the frame the JPEG decode reads
+/// where that frame holds more pixels.
 type ImageHeader = (
     (u32, u32),
     image::metadata::Orientation,
     image::ColorType,
     Option<usize>,
+    (u32, u32),
 );
 
 /// The [`ImageHeader`] of an encoded image.
@@ -6946,7 +6959,7 @@ fn header_of(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
         ..
     }) = walked
     {
-        return Ok((size, orientation, color, coefficient_bytes));
+        return Ok((size, orientation, color, coefficient_bytes, size));
     }
     let mut decoder = reader.into_decoder()?;
     // The decoder has parsed a JPEG's header by now; its own orientation call
@@ -6955,11 +6968,28 @@ fn header_of(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
         .map(|header| header.orientation)
         .or_else(|| decoder.orientation().ok())
         .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let size = decoder.dimensions();
+    // The JPEG decode reads the frame that libjpeg-turbo finds by the
+    // segment lengths, which need not be the frame this decoder reports: the
+    // charge reads whichever of the two holds more pixels.
+    let pixels = |(width, height): (u32, u32)| u64::from(width) * u64::from(height);
+    let charged = jpeg
+        .then(|| crate::jpeg_turbo::frame_header(bytes))
+        .flatten()
+        .and_then(|frame| {
+            Some((
+                u32::try_from(frame.width).ok()?,
+                u32::try_from(frame.height).ok()?,
+            ))
+        })
+        .filter(|&frame| pixels(frame) > pixels(size))
+        .unwrap_or(size);
     Ok((
-        decoder.dimensions(),
+        size,
         orientation,
         decoder.color_type(),
         coefficient_bytes,
+        charged,
     ))
 }
 

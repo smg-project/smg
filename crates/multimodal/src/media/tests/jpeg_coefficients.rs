@@ -29,12 +29,17 @@ fn header(sof: u8, parts: u8) -> Vec<u8> {
 }
 
 fn charged(bytes: &[u8]) -> usize {
+    charged_capped(bytes, None)
+}
+
+/// [`charged`] with a cap on the long side.
+fn charged_capped(bytes: &[u8], cap: Option<u32>) -> usize {
     let total = AtomicUsize::new(0);
     let reserve: &ByteReservation<'_> = &|charge| {
         total.fetch_add(charge, Ordering::Relaxed);
         Ok(())
     };
-    read_image_header(bytes, None, TransparencyPolicy::KeepAlpha, Some(reserve)).expect("header");
+    read_image_header(bytes, cap, TransparencyPolicy::KeepAlpha, Some(reserve)).expect("header");
     total.load(Ordering::Relaxed)
 }
 
@@ -66,6 +71,49 @@ fn a_jpeg_the_walk_reads_no_frame_of_charges_the_most_a_frame_of_its_size_holds(
     // Four components at the largest factors: 8 by 9 blocks each, the rows
     // padded to whole groups of three.
     assert_eq!(charged(&bytes), PIXELS + 4 * 8 * 9 * 128);
+}
+
+/// Where the walk reads no frame, the decoder can report a frame other than
+/// the one libjpeg-turbo decodes by the segment lengths: here an 8 by 8 frame
+/// inside a comment behind an `APP0` of length 6, before the 64 by 64 frame of
+/// [`header`]. The charge reads the frame the decode reads; the planned size
+/// stays the decoder's.
+#[test]
+fn a_jpeg_charges_the_frame_its_decode_reads_where_the_decoder_reports_another() {
+    let mut inner = header(0xC0, 3);
+    inner[8] = 0x08;
+    inner[10] = 0x08;
+    inner.drain(..2);
+    let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x06, b'J', b'F', b'I', b'F'];
+    bytes.extend_from_slice(&[0xFF, 0xFE, 0x00, 2 + inner.len() as u8]);
+    bytes.extend_from_slice(&inner);
+    bytes.extend_from_slice(&header(0xC0, 3)[2..]);
+    assert_eq!(walked_jpeg_header(&bytes), None);
+    assert_eq!(header_of(&bytes).expect("header").0, (8, 8));
+    assert_eq!(charged(&bytes), PIXELS + 4 * 8 * 9 * 128);
+}
+
+/// Under a cap on the long side the charge reads the same frame: here the
+/// decoder reports an 8 by 8 frame of one component and the decode reads the
+/// 64 by 64 frame of [`header`].
+#[test]
+fn a_capped_jpeg_charges_the_frame_its_decode_reads() {
+    let inner = [
+        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xDA,
+        0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00,
+    ];
+    let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x06, b'J', b'F', b'I', b'F'];
+    bytes.extend_from_slice(&[0xFF, 0xFE, 0x00, 2 + inner.len() as u8]);
+    bytes.extend_from_slice(&inner);
+    bytes.extend_from_slice(&header(0xC0, 3)[2..]);
+    assert_eq!(walked_jpeg_header(&bytes), None);
+    let (size, _, color, _, _) = header_of(&bytes).expect("header");
+    assert_eq!((size, color), ((8, 8), image::ColorType::L8));
+    // The output and the scratch of the resize of the 64 by 64 frame.
+    assert_eq!(
+        charged_capped(&bytes, Some(40)),
+        PIXELS + 40 * 40 * 3 + 64 * 40 * 16
+    );
 }
 
 /// Where the walk reads no frame of a narrow image, the charge still covers

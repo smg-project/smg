@@ -514,10 +514,10 @@ pub fn is_jpeg(bytes: &[u8]) -> bool {
 
 /// What a JPEG's frame header says: the dimensions and the component count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FrameHeader {
-    width: i32,
-    height: i32,
-    components: u8,
+pub(crate) struct FrameHeader {
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+    pub(crate) components: u8,
 }
 
 /// The first marker segment of `bytes` whose marker `wanted` accepts: the
@@ -593,7 +593,7 @@ fn is_frame_header(marker: u8) -> bool {
 /// a frame whose dimensions agree with the call's (`fallback_frame`). `None`
 /// when the scan or the end of the image comes before a frame header, or a
 /// segment is cut short.
-fn frame_header(bytes: &[u8]) -> Option<FrameHeader> {
+pub(crate) fn frame_header(bytes: &[u8]) -> Option<FrameHeader> {
     let (_, payload, _) = segment(bytes, is_frame_header)?;
     let (&[_precision, h0, h1, w0, w1, components], _) = payload.split_first_chunk::<6>()?;
     let (height, width) = (u16::from_be_bytes([h0, h1]), u16::from_be_bytes([w0, w1]));

@@ -363,7 +363,7 @@ fn read(bytes: &[u8]) -> HeaderRead {
 /// tag exchanges them: the answer before a JPEG's decoder was handed the part
 /// before the first scan.
 fn read_of_the_whole(bytes: &[u8]) -> HeaderRead {
-    let ((width, height), orientation, _, _) =
+    let ((width, height), orientation, _, _, _) =
         header_of(bytes).map_err(|error| error.to_string())?;
     Ok(if orientation_swaps_axes(orientation) {
         (height, width, orientation)
@@ -700,7 +700,7 @@ fn the_header_walk_states_the_size_the_decoder_reads_and_none_it_refuses() {
     let (mut walked, mut decoded) = (0_usize, 0_usize);
     let mut check = |bytes: &[u8], what: &str| {
         let read = header_of(bytes)
-            .map(|(size, orientation, color, _)| (size, orientation, color))
+            .map(|(size, orientation, color, _, _)| (size, orientation, color))
             .map_err(|error| error.to_string());
         assert_eq!(read, header_by_the_decoder(bytes), "{what}");
         match size(bytes) {
