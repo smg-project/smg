@@ -77,11 +77,13 @@ impl overlap::CacheIndexes for SideTrees {
 /// A pair's request whose host names its entry in a token tree, its
 /// prompt's token ids behind a marker of `marker` ids, where `named`,
 /// and sends it to the pick's first target, where `sends`. It keeps the
-/// pages it was asked its entry by.
+/// pages it was asked its entry by. Where `unit` is above zero its ids
+/// are no token ids, and a page of them stands for that many tokens.
 struct Entered<'a> {
     asks: Asks<'a>,
     tokens: &'a [u32],
     marker: usize,
+    unit: u32,
     named: bool,
     sends: bool,
     asked: Mutex<Vec<usize>>,
@@ -98,10 +100,9 @@ impl RequestMaker for Entered<'_> {
 
     fn token_key(&self, page: usize) -> Option<TokenKey<'_>> {
         self.asked.lock().push(page);
-        self.named.then_some(TokenKey {
-            tokens: Cow::Borrowed(self.tokens),
-            marker: self.marker,
-        })
+        let mut key = TokenKey::of(Cow::Borrowed(self.tokens), self.marker);
+        key.page_tokens = self.unit;
+        self.named.then_some(key)
     }
 
     fn sends_to(&self, _: &Target) -> bool {
@@ -204,6 +205,7 @@ impl Lent {
             asks,
             tokens,
             marker: 0,
+            unit: 0,
             named: true,
             sends: true,
             asked: Mutex::default(),
@@ -328,6 +330,37 @@ fn a_sides_match_is_counted_behind_its_keys_marker() {
     let first = stated(&keyed(4), 1);
     assert_eq!((first.blocks, first.of), (0, 4), "nobody was sent it");
     let next = stated(&keyed(8), 2);
+    assert_eq!((next.blocks, next.of), (4, 8));
+}
+
+/// A side's match is counted by the unit its key states
+/// ([`TokenKey::page_tokens`]): a host whose trees hold one page of two
+/// ids a block states the block's sixteen tokens a page. A prompt sent as
+/// four blocks behind a marker of one page is held as four blocks of its
+/// next turn's eight, and the pick states so. With no unit the same eight
+/// ids would be eight tokens, and no block.
+#[test]
+fn a_sides_match_is_counted_by_the_unit_its_key_states() {
+    let lent = Lent::of([Some(2); 2]);
+    let spec = lent.host.engine.spec();
+    // One page of a partition, then a page a block.
+    let paged = |blocks: u32| -> Vec<u32> { (9_000..9_002 + 2 * blocks).collect() };
+    let stated = |blocks: u32, seed| {
+        // The request is hashed and sized by its prompt alone.
+        let (prompt, seeds) = (tokens(1_000, blocks), HashSeeds::PLAIN);
+        let hashes = PromptHashes::under_document(&spec, Some(16), Some(&prompt), None, seeds);
+        let marked = |maker: &mut Entered<'_>| (maker.marker, maker.unit) = (2, 16);
+        let overlap = |host: &Host, maker: &Entered<'_>| {
+            let decided = host.engine.decide_without_lease(maker, Instant::now());
+            let pick = *decided.expect("a decision").0.pick().expect("a pick");
+            pick.overlap()
+        };
+        lent.asked_of(&hashes, &paged(blocks), seed, marked, overlap)
+            .0
+    };
+    let first = stated(4, 1);
+    assert_eq!((first.blocks, first.of), (0, 4), "nobody was sent it");
+    let next = stated(8, 2);
     assert_eq!((next.blocks, next.of), (4, 8));
 }
 

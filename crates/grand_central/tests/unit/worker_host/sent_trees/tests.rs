@@ -96,9 +96,10 @@ fn a_tree_is_held_to_its_own_models_index_entry() {
     filled(&m);
     filled(&n);
     let second = Duration::from_secs(1);
-    // The model `m` is held to four ids every second. The model `n` reads
-    // the default entry: 120 seconds.
-    let spec = sized(4, 1);
+    // The model `m` is held to 32 tokens every second: two pages at the
+    // document's sixteen tokens a block, four ids. The model `n` reads the
+    // default entry: 120 seconds.
+    let spec = sized(32, 1);
     assert!(trees.due(&spec, before).is_none(), "inside the cadence");
     trees
         .due(&spec, made + second)
@@ -108,7 +109,7 @@ fn a_tree_is_held_to_its_own_models_index_entry() {
     assert!(trees.due(&spec, made + second).is_none(), "met this second");
     // A later document halves the entry: the tree that stands is held to
     // it at its next pass, and it is the same tree.
-    let halved = sized(2, 1);
+    let halved = sized(16, 1);
     trees
         .due(&halved, made + 2 * second)
         .expect("the next")
@@ -118,10 +119,45 @@ fn a_tree_is_held_to_its_own_models_index_entry() {
     assert!(Arc::ptr_eq(&m, &trees.token_tree("m")));
     // The other model's cadence comes at 120 seconds.
     trees
-        .due(&sized(4, 1), made + 120 * second)
+        .due(&sized(32, 1), made + 120 * second)
         .expect("both")
         .run();
     assert_eq!(n.total_token_size(), 8, "under its entry's size");
+}
+
+/// The size counts tokens, and a page of the tree is one block of the
+/// document's size, whatever size a request stated: a tree is held to
+/// `max_size` divided by that size, in pages, and to one page at least.
+/// The engine's own record of sent prefixes is held by the same rule
+/// under a tree index, over the size its workers registered. So one
+/// `max_size` holds twice the pages under blocks half as long.
+#[test]
+fn a_trees_size_is_its_bound_in_tokens_over_the_documents_block_size() {
+    let spec = |max_size: u64, block: u32| {
+        document(|document| {
+            document.view.block_size = Some(block);
+            let entry = document.index.entry("m".into()).or_default();
+            (entry.max_size, entry.sweep_s) = (max_size, 1);
+        })
+    };
+    // What a pass under `max_size` and blocks of `block` tokens leaves of
+    // five pages: two prompts of two pages, then one of one page.
+    let left = |max_size: u64, block: u32| {
+        let trees = SentTrees::default();
+        let m = trees.token_tree("m");
+        let made = Instant::now();
+        filled(&m);
+        m.insert_tokens(&[9, 10], A);
+        let pass = trees.due(&spec(max_size, block), made + Duration::from_secs(1));
+        pass.expect("a cadence past").run();
+        m.total_token_size()
+    };
+    assert_eq!(left(80, 16), 10, "five blocks of sixteen");
+    assert_eq!(left(79, 16), 6, "four pages: the oldest prompt leaves");
+    assert_eq!(left(40, 8), 10, "five blocks of eight");
+    assert_eq!(left(32, 16), 2, "two pages: the two oldest leave");
+    assert_eq!(left(1, 16), 2, "one page at least");
+    assert_eq!(left(u64::MAX, 1), 10);
 }
 
 /// An entry whose cadence is the longest starts no pass, at a tick later

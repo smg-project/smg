@@ -46,16 +46,15 @@ fn hashed_as(
 }
 
 /// The ids one worker holds of the case's frame in the replica's tree: the
-/// one page of the frame's partition, and its eight blocks as sixteen ids
+/// one page of the frame's partition, and its eight blocks as one page
 /// each.
-const ENTRY: usize = SentTrees::PAGE + 8 * 16;
+const ENTRY: usize = SentTrees::PAGE + 8 * SentTrees::PAGE;
 
 /// Under a tree index, on workers that publish no cache events, a served
 /// request lands where its prefix was sent: the replica's tree names the
-/// worker, and the engine's record takes no entry. The frame states no
-/// block size, so its eight blocks stand in the tree as sixteen ids each,
-/// the document's size, behind the one page of its partition, once for the
-/// one worker.
+/// worker, and the engine's record takes no entry. The frame's eight
+/// blocks stand in the tree as one page each, behind the one page of its
+/// partition, once for the one worker.
 #[tokio::test]
 async fn a_served_request_under_a_tree_index_lands_where_its_prefix_was_sent() {
     let (mut bed, trees) = tree_bed();
@@ -165,26 +164,24 @@ async fn a_replica_that_leads_again_reads_the_tree_it_wrote_before() {
     assert_eq!((again.term, picked(&again)), (2, sent));
 }
 
-/// An entry holds a bounded count of ids, whatever block size a frame
-/// states. A frame whose one block is longer than the bound names no
-/// entry: its request is decided as one no tree holds, by load, and the
-/// tree takes nothing. A frame of long blocks under the bound names the
-/// leading whole blocks that fit, here one, and lands where it was sent.
+/// A block is one page of the tree whatever size its frame states, so no
+/// block is too long to name and none too short. A frame of one-token
+/// blocks, one of long blocks, and one whose blocks' tokens together pass
+/// what 32 bits hold each land where their prefix was sent, and the tree
+/// holds one page a block of each. The engine reads the last frame's match
+/// and its size as the most 32 bits hold.
 #[tokio::test]
-async fn a_frame_that_states_a_large_block_names_what_fits_under_the_bound() {
+async fn a_frame_names_every_block_whatever_block_size_it_states() {
     let sized = |size: u32| move |id, seed| hashed_as(id, seed, |facts| facts.block_size = size);
-    let (mut bed, trees) = tree_bed();
-    let past = sized(200_000);
-    let sent = picked(&bed.ask(past(1, 100)).await);
-    let next = picked(&bed.ask(past(2, 101)).await);
-    assert_ne!(next, sent, "the lease on file books the first worker");
-    assert_eq!(trees.token_tree(MODEL).total_token_size(), 0);
-    let (mut bed, trees) = tree_bed();
-    let long = sized(100_000);
-    let sent = picked(&bed.ask(long(1, 100)).await);
-    assert_eq!(picked(&bed.ask(long(2, 101)).await), sent);
-    let held = trees.token_tree(MODEL).total_token_size();
-    assert_eq!(held, SentTrees::PAGE + 100_000);
+    for size in [1, 200_000, 3_000_000_000] {
+        let (mut bed, trees) = tree_bed();
+        let framed = sized(size);
+        let sent = picked(&bed.ask(framed(1, 100)).await);
+        let next = picked(&bed.ask(framed(2, 101)).await);
+        assert_eq!(next, sent, "blocks of {size}");
+        let held = trees.token_tree(MODEL).total_token_size();
+        assert_eq!(held, ENTRY, "blocks of {size}");
+    }
 }
 
 /// A tree's entry is a prediction made at the decision, as the record's is

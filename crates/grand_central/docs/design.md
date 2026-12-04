@@ -1131,6 +1131,7 @@ The engine decides inside the lent tree's one walk, as classic does, and the wal
   The gateway lends its string trees, and names a request's entry there by classic's own key.
 
 - **[built]** A decision inside a lent tree reads the match by its own two numbers: its size and the request's, in the tree's unit, tokens or characters, a partition's marker in neither.
+  A host whose ids are no token ids states how many tokens one page of its tree stands for (`TokenKey::page_tokens`), and the engine counts both numbers by it.
   The built-in prefix stage divides them as classic does, with nothing rounded to a block.
   Where the share is over the stage's threshold every worker of the match is a holder, though the match is under one block.
   The held prefix's price counts the match's whole blocks, as classic's does.
@@ -1240,9 +1241,9 @@ Its worker host keeps one token tree a model (`SentTrees`) and lends the model's
 No token id crosses the contract (section 11), so the tree is keyed by block hashes.
 A frame of token blocks names its entry by the block hashes it carries, as deep as the decision reads them.
 Each block stands as its hash.
-The tree's page is two ids, the hash's two halves, and every page that begins inside a block holds that block's hash.
-So a block holds as many ids as it has tokens, to within one, and a match is whole hashes.
-The engine reads the match as a count of tokens, as it reads a gateway's tree, and asks for the tree by the rules above.
+The tree's page is two ids, the hash's two halves, and a block is one page, whatever its size.
+So a match is whole hashes, and the request's key states the block's size as the tokens one page stands for (`TokenKey::page_tokens`).
+The engine counts each page of the match as that many tokens: it reads the match as a count of tokens, as it reads a gateway's tree, and asks for the tree by the rules above.
 So under a tree index a served single request of token blocks can be decided inside the tree, where the model's index holds no block and its profile reads sent prefixes and names the holders' rows, as the preset does.
 A pair's side is lent no tree: the controller's engine can read its hash table there, and the index of cache events that its worker host keeps (section 10.1).
 Under a hash index no tree is asked for, and the hash table can name a single request's holders.
@@ -1250,7 +1251,9 @@ One page leads an entry: the request's cache partition, as the two halves of its
 A frame's block hashes leave a partition's extra key out, so that page parts two partitions that carry the same hashes, and the engine takes it off a match's length.
 
 The controller keeps the tree as a host must.
-It holds each model's tree to that model's `index` entry: `max_size`, in ids summed over the workers, met every `sweep_s` seconds.
+It holds each model's tree to that model's `index` entry: `max_size`, in tokens summed over the workers, met every `sweep_s` seconds.
+A page counts there as one block of the spec's size: the tree is held to `max_size` divided by that size, in pages, and to one page at least.
+The hash table is held by the same rule under a tree index, over the block size its model's workers registered where they registered one.
 Between two passes a tree grows past it, and at the longest `sweep_s` no pass starts: that tree is held to no size, as a gateway's is.
 It takes a worker that left out of every tree, by the worker's address.
 Both run on the tick of its presence sweep, on a thread that may block: no decision runs either.
@@ -1259,9 +1262,9 @@ A replica that stops leading keeps its trees, and one that leads again reads wha
 
 What it does not do.
 A prompt is matched by its hashed head alone, 256 blocks by default: two prompts alike that far tie.
-An entry holds 131,072 ids of blocks at most: a frame whose blocks are longer than that together names its leading blocks, and one whose block alone is longer names none.
+A frame can state a block so long that its blocks' tokens together pass 4,294,967,295: its match and its size are each read as that most.
+A frame that states another block size than the spec's is counted at the spec's by the size's pass.
 A frame hashed by windows of text names no entry, with or without an index, and is named no holder: the engine reads a text request's match in characters, and a gateway decides such a request in its string tree.
-A block of one token names no entry.
 A frame that names its worker writes no entry.
 An entry is written at the decision, for the answer's first target: an answer that does not leave has written it, and a gateway that sends to a later target leaves the tree naming the first.
 A replica's trees are its own: one that takes the lead holds nothing of what the leader before it sent.
@@ -4582,7 +4585,7 @@ gateway                                           controller (leader)
   The prompt crosses as hashes of its blocks, not as token ids or text.
   A route's own rule for a worker crosses as the ids of the workers the gateway excludes.
   So a controller matches a prompt by whole blocks.
-  The stock controller's own tree of section 4.5 is keyed by those block hashes **[built]**: each block stands as its hash, and the contract carries nothing more for it.
+  The stock controller's own tree of section 4.5 is keyed by those block hashes **[built]**: each block stands as its hash, one page of the tree, and the contract carries nothing more for it.
   The contract's own form is still open: it may yet hold token ids, or a word for a shorter key of a block.
   The controller's own design settles which.
 

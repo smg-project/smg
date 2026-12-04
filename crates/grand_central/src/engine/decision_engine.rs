@@ -295,7 +295,7 @@ pub trait RequestMaker {
     /// ([`TokenKey`]): `None` from a host that names the prompt no entry,
     /// and from a maker that does not say. A host that holds no token id
     /// of the prompt can still name one, by ids of its own making
-    /// ([`TokenKey::tokens`]). `page` is the tree's page in tokens, which
+    /// ([`TokenKey::tokens`]). `page` is the tree's page in ids, which
     /// the marker of a cache partition fills whole.
     ///
     /// Under a hash index it is the request's entry in the placement map
@@ -498,6 +498,8 @@ impl Plain {
 /// host lends ([`CacheIndexes::placement_map`]), asked for at a page of one
 /// token. The marker is then two ids, which are hashed ahead of each head,
 /// or none: an entry with a marker of any other length names nobody.
+/// The map is keyed by token ids, so an entry that states a unit for its
+/// pages ([`TokenKey::page_tokens`]) names nobody there either.
 ///
 /// It is never a field of a request's facts: no stage, trace or kept
 /// sample holds a client's tokens. Its `Debug` prints sizes alone.
@@ -509,16 +511,30 @@ pub struct TokenKey<'a> {
     /// The ids the tree is matched and written by, or the placement map
     /// read and written by: the prompt's token ids, behind the partition's
     /// marker where the request has one. A host that holds no token id of
-    /// the prompt can name it by ids of its own making. The engine counts a
-    /// match of these ids as that many tokens, so the host lays them a
-    /// block at a time: a match then holds the whole blocks two prompts
-    /// share from their start, and no block more. The crate's controller
-    /// writes each block's hash over the block's ids, behind one page of
-    /// the partition's seed that it states as the marker.
+    /// the prompt can name it by ids of its own making, and says how many
+    /// tokens a page of them stands for ([`Self::page_tokens`]). The
+    /// crate's controller writes each block's hash as one page, behind one
+    /// page of the partition's seed that it states as the marker, and
+    /// states the block's size as the unit. A match then holds the whole
+    /// blocks two prompts share from their start, and no block more.
     pub tokens: Cow<'a, [u32]>,
     /// How many of the leading ids are the marker and no part of the
     /// prompt: a match's length has them taken off. Zero with no partition.
     pub marker: usize,
+    /// How many tokens one page of the lent tree stands for, for a host
+    /// whose ids are no token ids. Zero says that an id is a token.
+    ///
+    /// Under a unit the engine counts a match by the tree's whole pages
+    /// behind the marker, each as this many tokens, and the entry's size
+    /// by the same rule: the pages its ids fill, less the marker's. The
+    /// marker is then a whole number of pages: one that ends inside a page
+    /// takes that page off with it. A last page the entry's ids do not
+    /// fill is no page: the tree holds none of it. A count past what 32
+    /// bits hold is read as the most they hold.
+    ///
+    /// A placement map has no page, and its boundaries count token ids: an
+    /// entry that states a unit names nobody there.
+    pub page_tokens: u32,
 }
 
 #[cfg(feature = "in-process")]
@@ -527,12 +543,18 @@ impl<'a> TokenKey<'a> {
     /// silence would change an answer with no word, as a marker left out would
     /// move a match's length, and a later field with a true neutral value
     /// joins by assignment. A host with no partition states the marker zero.
+    /// The unit of a page is such a later field ([`Self::page_tokens`]):
+    /// zero from here, an id a token.
     /// It checks nothing. Code outside this crate starts here: the record
     /// gains fields, so no literal of it builds there.
     #[inline]
     #[must_use]
     pub const fn of(tokens: Cow<'a, [u32]>, marker: usize) -> Self {
-        Self { tokens, marker }
+        Self {
+            tokens,
+            marker,
+            page_tokens: 0,
+        }
     }
 }
 
@@ -542,6 +564,7 @@ impl fmt::Debug for TokenKey<'_> {
         f.debug_struct("TokenKey")
             .field("tokens", &self.tokens.len())
             .field("marker", &self.marker)
+            .field("page_tokens", &self.page_tokens)
             .finish()
     }
 }
