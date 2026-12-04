@@ -298,7 +298,7 @@ impl EncodeLists<'_> {
             |_| true,
             |_| true,
             SessionCountedUnder::default,
-            None,
+            (),
         )
     }
 
@@ -468,11 +468,12 @@ impl EncodeLists<'_> {
     /// decision, which holds no maker, the key's own text ([`Self::decide`]).
     ///
     /// `room` is what an entry lends for its pair's side shadows
-    /// ([`Room`]). Each side's shadow is then asked right behind the
+    /// ([`Lent`]). Each side's shadow is then asked right behind the
     /// engine's pass, under the constraints the pass decided its pair
     /// under, which the pass's own buffers keep ([`sides_under`]). The pass
     /// is handed nothing for it. What each said is left in the room. An
-    /// entry that lends none asks none, and pays one test of its room.
+    /// entry that lends none hands `()`: its decision is an instance of
+    /// this function that holds no line of the asking.
     ///
     /// The shadows are held against the pass's answer. Where a key finds no
     /// encoder behind its pair's pick, that answer is the key's shed, and
@@ -507,7 +508,7 @@ impl EncodeLists<'_> {
         sends_to: impl Fn(&Target) -> bool,
         sends_to_encoder: impl Fn(u32) -> bool,
         counted: impl FnOnce() -> SessionCountedUnder,
-        mut room: Option<Room<'_, '_>>,
+        mut room: impl Lent,
     ) -> Decision {
         let (spec, clock) = (&engine.document.spec, &engine.clock);
         // The engine as its pair's side shadows take it: the name stands
@@ -807,16 +808,13 @@ impl EncodeLists<'_> {
                 // constraints the pass decided its pair under and on the
                 // scratch as that decision left it. What each said is left
                 // in the room. A pass that decided no pair asks none.
-                if let Some((said, lends)) = room.as_mut() {
+                room.asked(|lends| {
                     let sides = (prefill_cx, decode_cx);
-                    let asked = scratch.beside_encode_pair(sides, |cx, decode_cx, scratch| {
-                        let (request, sides) = ((facts, *lends), (cx, decode_cx));
+                    scratch.beside_encode_pair(sides, |cx, decode_cx, scratch| {
+                        let (request, sides) = ((facts, lends), (cx, decode_cx));
                         sides_under(loaded, request, sides, &pool, pools, &decision, scratch)
-                    });
-                    if let Some(asked) = asked {
-                        **said = asked;
-                    }
-                }
+                    })
+                });
                 decision
             };
             // Behind the pick, each side's record keeps where the prompt
@@ -995,8 +993,18 @@ impl Loaded<'_, '_> {
             let token_key = |page| maker.token_key(page);
             let counted = || maker.session_counted_under();
             decide(
-                self, lists, request, items, loads, placed, now, token_key, sends_to, encoder,
-                counted, None,
+                self,
+                lists,
+                request,
+                items,
+                loads,
+                placed,
+                now,
+                token_key,
+                sends_to,
+                encoder,
+                counted,
+                (),
             )
         })
     }
@@ -1017,8 +1025,6 @@ impl Loaded<'_, '_> {
             let encoder = |place| maker.sends_to_encoder(place);
             let token_key = |page| maker.token_key(page);
             let counted = || maker.session_counted_under();
-            let spec = &self.document.spec;
-            let lends = |shadow| maker.shadow_ring(spec, shadow);
             let decided = decided(
                 self,
                 lists,
@@ -1031,7 +1037,7 @@ impl Loaded<'_, '_> {
                 sends_to,
                 encoder,
                 counted,
-                &lends,
+                maker,
             );
             (decided, later)
         })
@@ -1067,6 +1073,36 @@ impl Loaded<'_, '_> {
             placed.clear();
         }
         decided
+    }
+}
+
+/// What an entry lends its decision for its pair's side shadows: a room
+/// ([`Room`]), or `()` from an entry that asks none. The two are types,
+/// so each is decided by an instance of the decision's function of its
+/// own ([`EncodeLists::decide_over`]), and the one lent nothing holds no
+/// line of the asking.
+///
+/// A room that the one function tested behind its pass kept the pair's
+/// pools at hand across the pass for every request, the ones of a
+/// document that names no shadow among them.
+pub(super) trait Lent {
+    /// Asks `ask` with what the request lends a side's shadow, and leaves
+    /// in the room what it says the sides said. An entry that lent no
+    /// room asks nothing.
+    fn asked(&mut self, ask: impl FnOnce(Lends<'_>) -> Option<SidesSaid>);
+}
+
+impl Lent for () {
+    #[inline]
+    fn asked(&mut self, _: impl FnOnce(Lends<'_>) -> Option<SidesSaid>) {}
+}
+
+impl Lent for Room<'_, '_> {
+    #[inline]
+    fn asked(&mut self, ask: impl FnOnce(Lends<'_>) -> Option<SidesSaid>) {
+        if let Some(said) = ask(self.1) {
+            *self.0 = said;
+        }
     }
 }
 
@@ -1126,7 +1162,7 @@ pub(super) fn decide<'p>(
     sends_to: impl Fn(&Target) -> bool,
     sends_to_encoder: impl Fn(u32) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
-    room: Option<Room<'_, '_>>,
+    room: impl Lent,
 ) -> Decision {
     // The engine's own value of each of the pair's lists, asked of the
     // list's cell once. The encoders' is asked where it is read: here
@@ -1211,13 +1247,14 @@ pub(super) fn decide<'p>(
 ///
 /// Under a document that names a shadow, the decision is lent room for
 /// what each side's shadow of its pair says beside it ([`SidesSaid`]),
-/// with what the request lends such a shadow (`lends`), and each word is
+/// with what the request's `maker` lends such a shadow, and each word is
 /// counted under its side ahead of the issue ([`count_sides`]), as beside
 /// a pair's first decision ([`super::pair::decided`]). A document that
-/// names none pays the test of that word here, the hand-on of what the
-/// request lends, and one test of the room behind the pass, and no call.
-/// The pass itself writes its word of the pair for every request: one
-/// byte pair at its start and one where it decides the pair.
+/// names none pays the test of that word here: its decision is lent
+/// nothing ([`Lent`]) and holds no line of the asking, and no lender is
+/// made of its maker. The pass itself writes its word of the pair for
+/// every request: one byte pair at its start and one where it decides
+/// the pair.
 #[expect(
     clippy::too_many_arguments,
     reason = "an encode request's inputs, and where its caller sends it"
@@ -1234,28 +1271,47 @@ pub(super) fn decided<'p>(
     sends_to: impl Fn(&Target) -> bool,
     sends_to_encoder: impl Fn(u32) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
-    lends: Lends<'_>,
+    maker: &impl LendsLists,
 ) -> DecideOutcome {
-    let shadowed = own.document.any_shadow;
-    let mut said: SidesSaid = [None; 2];
-    let room = shadowed.then_some((&mut said, lends));
-    let decision = decide(
-        own,
-        lists,
-        request,
-        items,
-        loads,
-        placed,
-        now,
-        token_key,
-        sends_to,
-        sends_to_encoder,
-        counted,
-        room,
-    );
-    if shadowed {
+    let decision = if own.document.any_shadow {
+        let mut said: SidesSaid = [None; 2];
+        // What the request lends a side's shadow is made a lender here: a
+        // document that names no shadow makes none.
+        let spec = &own.document.spec;
+        let lends = |shadow| maker.shadow_ring(spec, shadow);
+        let room: Room<'_, '_> = (&mut said, &lends);
+        let decision = decide(
+            own,
+            lists,
+            request,
+            items,
+            loads,
+            placed,
+            now,
+            token_key,
+            sends_to,
+            sends_to_encoder,
+            counted,
+            room,
+        );
         count_sides(own, said, false);
-    }
+        decision
+    } else {
+        decide(
+            own,
+            lists,
+            request,
+            items,
+            loads,
+            placed,
+            now,
+            token_key,
+            sends_to,
+            sends_to_encoder,
+            counted,
+            (),
+        )
+    };
     // An encode request's pair always takes its lease.
     issued(own, request, decision, None, now, true)
 }

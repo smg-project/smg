@@ -365,7 +365,7 @@ impl Host {
                     |_| true,
                     noted,
                     SessionCountedUnder::default,
-                    None,
+                    (),
                 )
             }
         };
