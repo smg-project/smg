@@ -135,8 +135,8 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 - A binding that matches on a fact of the request, beside these things.
   The fields are `match.prompt_tokens`, `match.tenant`, `match.priority` and `match.header`.
   A document that states one is refused where a binding of it states a target source in its routing key, or a shadow whose profile reads who holds a prompt.
-  Such a document holds one profile that reads a hash ring, by a prompt's heads (`consistent-hash` with `prefix_tokens`).
-  A second one is refused at its own path, and so is one whose ring places by the routing key.
+  Such a document holds one profile that reads a hash ring (`consistent-hash`), by a prompt's heads or by the routing key.
+  A second one is refused at its own path.
   Such a document holds one profile that reads who holds a prompt (`prefix-affinity`, `warmup-slice`) for a model's requests, or several that read the same rows.
   A second one that reads rows of its own is taken by a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), an SMG gateway among them: that host keeps a table of holders for each.
   The standalone service refuses it at the later of the two bindings.
@@ -185,7 +185,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 
 - A decode profile chosen by a fact of the request beside a canary.
   The bindings that can take one model's requests state one plan.
-  Under `pd-pair` or `epd` they state one `overload` block and one set of labels.
+  Under `pd-pair` or `epd` they state one `overload` block, and under `epd` one set of labels.
   Two `pd-pair` bindings one of which names a canary state one decode profile.
   The canaries of `pd-pair` bindings name one decode profile too: a canary that leaves its decode side out names its binding's own, and so does a binding that names no canary.
   One that differs is refused by that field's path, with the binding it differs from.
@@ -197,23 +197,20 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The stock controller says both: its clients' frames state the two facts.
   An SMG gateway says both, with its priority scheduler on or off.
 
-- A pair's shadows beside a side its sessions rule or its picker's assignment places.
-  A served controller asks each side's shadow at a pair's first decision and at an encode request's, and counts it behind the filing of the pair's leases.
-  At a decode call it asks the decode side's shadow beside the decode decided again, and counts it behind that side's issue.
-
 - An admission that is on in the standalone service, and an admission's hold in an SMG gateway under a controller.
   A document lists its admissions under `admissions`, and a binding names one: `admission: NAME`.
   An admission states pressure lines, rate limits or both.
   An SMG gateway and a host that links the library run one that is on.
   Under `mode: log-only` the engine judges and counts, and holds no request.
-  Under `log-only` a judged request books no part of a line ahead of its send.
+  Under `log-only` at the whole `share` a judged request books no part of a line ahead of its send.
+  At a `share` under 1 a request that passes keeps its part booked until its send.
   Under `enforce` it holds a request, where the host says it holds requests.
   An SMG gateway says so where it follows no controller: its routes keep a held request, with no byte sent, until its turn.
   Under a controller it refuses `enforce` by the mode's path, at its start and in a pushed spec.
   No load report reaches such a gateway, and no gateway reads a controller's turn yet.
   The standalone service refuses one that is on by its path.
   Every build refuses the plan `epd` beside one.
-  Beside a line it refuses a `share` under 1 with `log-only` and a `rule_placed: untold` sessions rule.
+  Beside a line it refuses a `rule_placed: untold` sessions rule.
   An SMG gateway and a host that links the library run a limit of one that is on, each request once at its first decision: a limit in `enforce` refuses a request over its budget, and one in `log-only` counts it.
   The standalone service refuses a limit that is on.
   No limit counts a response's tokens yet.
@@ -241,8 +238,14 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   A canary stands beside a `shadow` on its binding.
   A canary stands in a document that matches on a fact of the request, on a `single` binding and on a `pd-pair` binding.
 
-- A canary profile that would read cached-block rows or a hash ring place of its own.
+- A canary profile that would read cached-block rows of its own.
   A copy of `cache_aware`'s stages with one plugin stage is such a profile behind `cache_aware`.
+
+- A canary profile with a hash ring place of its own, on a side of a `pd-pair` or an `epd` binding or in a document that matches on a fact of the request.
+  So is one under a host that lends its ring and makes its own requests: such a host states a request one list of places, by the word of its binding's own profile.
+  The validator refuses each by the canary's path.
+  A `single` binding's canary takes such a profile under a host that lends no ring, and under one that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), as an SMG gateway does.
+  A request the canary takes then stands on the lent ring by the canary profile's place, and every other request by the binding's own.
 
 - The record of sent prefixes on a standby.
   A standby starts with an empty record.
@@ -313,7 +316,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   A prefill-decode pair with `manual` on one side beside a side the sticky override places would need one.
   The routing settings refuse that pair, and the refusal names three ways out: `manual` on both sides, `consistent_hashing` in the manual side's place, or the override off.
 
-- A gateway that asks a standalone controller for an encode request that names its worker or carries no item.
+- A gateway that asks a standalone controller for an encode request with an item that names its worker.
   Its regular HTTP router asks for a single request, typed or streamed through, for a multipart transcription and for a realtime session's set-up.
   Its HTTP pair router asks for a pair, and for the pair's decode again behind its prefill.
   Its gRPC routes ask for a single request's first attempt and retry.

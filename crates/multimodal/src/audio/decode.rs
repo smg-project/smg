@@ -108,14 +108,14 @@ async fn decode_audio_with_symphonia_blocking(
 /// size refusal, told apart from a decode failure by its code.
 fn audio_decode(error: TransformError) -> MediaConnectorError {
     match error {
-        TransformError::DecodedTooLarge { bytes, limit, knob } => {
-            MediaConnectorError::DecodedTooLarge {
-                media: "audio",
-                bytes,
-                limit,
-                knob,
-            }
-        }
+        TransformError::DecodedTooLarge {
+            bytes, limit, knob, ..
+        } => MediaConnectorError::DecodedTooLarge {
+            media: "audio",
+            bytes,
+            limit,
+            knob,
+        },
         other => MediaConnectorError::AudioDecode(other.to_string()),
     }
 }
@@ -315,14 +315,25 @@ fn ensure_decoded_sample_limit(
     ensure_decoded_byte_limit(decoded_bytes, max_decoded_bytes)
 }
 
-fn ensure_decoded_byte_limit(
+pub(super) fn ensure_decoded_byte_limit(
     decoded_bytes: usize,
     max_decoded_bytes: usize,
 ) -> Result<(), TransformError> {
-    if decoded_bytes > max_decoded_bytes {
+    ensure_audio_byte_limit("decoded", decoded_bytes, max_decoded_bytes)
+}
+
+/// Refuses `bytes` of audio over `max_bytes`, naming the `stage` it
+/// measured (`"decoded"` or `"resampled"`).
+pub(super) fn ensure_audio_byte_limit(
+    stage: &'static str,
+    bytes: usize,
+    max_bytes: usize,
+) -> Result<(), TransformError> {
+    if bytes > max_bytes {
         return Err(TransformError::DecodedTooLarge {
-            bytes: decoded_bytes,
-            limit: max_decoded_bytes,
+            stage,
+            bytes,
+            limit: max_bytes,
             knob: "SMG_AUDIO_MAX_DECODED_BYTES",
         });
     }
@@ -536,7 +547,7 @@ fn audio_process_timeout() -> Duration {
     })
 }
 
-fn audio_max_decoded_bytes() -> usize {
+pub(super) fn audio_max_decoded_bytes() -> usize {
     *AUDIO_MAX_DECODED_BYTES.get_or_init(|| {
         std::env::var("SMG_AUDIO_MAX_DECODED_BYTES")
             .ok()

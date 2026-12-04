@@ -55,7 +55,7 @@
 use std::{
     collections::BTreeSet,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc, Weak,
     },
     time::{Duration, Instant},
@@ -258,8 +258,11 @@ struct Row {
     /// What the latest session's `Hello` said: the protocol version the
     /// session speaks, and the gateway's zone, empty where it stated none
     /// or one over [`ZONE_MAX`] bytes. Zero and empty from a `Welcome`
-    /// until the session's word ([`SessionPlace::said`]).
-    protocol: u32,
+    /// until the session's word ([`SessionPlace::said`]). The version is
+    /// one word that the row shares with each presence a decide stream
+    /// holds: written under the table's lock, and read there under none
+    /// ([`Presence::speaks`]).
+    protocol: Arc<AtomicU32>,
     zone: String,
     /// This row's entry in [`Table::deadlines`].
     deadline: Option<Instant>,
@@ -393,22 +396,37 @@ impl Drop for SessionPlace {
     }
 }
 
-/// A gateway's presence as a decide stream holds it.
+/// A gateway's presence as a decide stream holds it: its end, and the
+/// row's word of the protocol version the gateway's standing session
+/// speaks.
 #[derive(Clone)]
-pub(crate) struct Presence(watch::Receiver<()>);
+pub(crate) struct Presence {
+    end: watch::Receiver<()>,
+    speaks: Arc<AtomicU32>,
+}
 
 impl Presence {
     /// Whether the presence ended: one load, where a poll of
     /// [`Presence::ended`] takes the watch's lock.
     pub(crate) fn is_ended(&self) -> bool {
-        self.0.is_closed()
+        self.end.is_closed()
     }
 
     /// Resolves when the presence ended.
     pub(crate) async fn ended(&mut self) {
         // No value is ever sent: the row holds the sender and goes with
         // the presence.
-        while self.0.changed().await.is_ok() {}
+        while self.end.changed().await.is_ok() {}
+    }
+
+    /// The protocol version the gateway's standing session speaks, as
+    /// its `Hello` said it: `0` from that session's `Welcome` until the
+    /// word. A decide stream reads off it whether its gateway takes
+    /// tickets, at each frame's receipt. One load, under no lock: a
+    /// session that replaces another writes the row's word, and every
+    /// stream of the gateway reads that word at its next frame.
+    pub(crate) fn speaks(&self) -> u32 {
+        self.speaks.load(Ordering::Acquire)
     }
 }
 
@@ -561,7 +579,7 @@ impl Gateways {
             next_end: None,
             answered: None,
             accepted: 0,
-            protocol: 0,
+            protocol: Arc::default(),
             zone: String::new(),
             deadline: None,
             left_at: None,
@@ -581,7 +599,7 @@ impl Gateways {
         // itself: nothing the session before it said stands.
         row.answered = None;
         row.accepted = 0;
-        row.protocol = 0;
+        row.protocol.store(0, Ordering::Release);
         row.zone.clear();
         row.superseded = Arc::new(Replaced::default());
         let superseded = Arc::clone(&row.superseded);
@@ -602,7 +620,10 @@ impl Gateways {
         let mut table = self.table.lock();
         self.observe(&mut table, self.fence.leader_term(now), now);
         let row = table.rows.get(&gateway)?;
-        (!self.over(row, now)).then(|| Presence(row.ended.subscribe()))
+        (!self.over(row, now)).then(|| Presence {
+            end: row.ended.subscribe(),
+            speaks: Arc::clone(&row.protocol),
+        })
     }
 
     /// The subject of `gateway` where the table holds its row: the name an
@@ -848,7 +869,7 @@ impl Gateways {
         let Some(row) = Self::standing(&mut table, gateway, session) else {
             return;
         };
-        row.protocol = protocol;
+        row.protocol.store(protocol, Ordering::Release);
         row.zone.clear();
         if zone.len() <= ZONE_MAX {
             row.zone.push_str(zone);
@@ -876,7 +897,7 @@ impl Gateways {
             subject: row.subject.clone(),
             accepted: row.accepted,
             gone: row.gone,
-            protocol: row.protocol,
+            protocol: row.protocol.load(Ordering::Acquire),
             zone: row.zone.clone(),
         })
         .collect()
@@ -1012,6 +1033,13 @@ impl Gateways {
     fn end(&self, gone: Vec<(GatewayId, Row)>) {
         let gateways: Vec<GatewayId> = gone.iter().map(|(gateway, _)| *gateway).collect();
         let leases = self.store.drop_gateways(&gateways);
+        // The tickets each gateway held go with it, in the engine's file.
+        self.store.with_snapshot(|world| {
+            let front = world.front();
+            for &gateway in &gateways {
+                front.let_go(gateway);
+            }
+        });
         for ((_, row), leases) in gone.iter().zip(leases) {
             info!(
                 gateway = %row.subject,

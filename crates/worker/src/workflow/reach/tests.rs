@@ -8,10 +8,12 @@ use std::{
     },
 };
 
+use http::{header::LOCATION, StatusCode};
 use tonic::service::Routes;
 
 use super::*;
 use crate::{
+    connection::client_factory::worker_client_builder,
     test_support::{RefusedAddress, ScriptedAnswers, ScriptedConnector},
     worker::HttpPoolConfig,
     workflow::host::{
@@ -138,6 +140,30 @@ async fn either_grpc_header_marks_an_answer_and_no_other_does() {
         let reached = try_http_reachable(&address, 1, &client).await;
         assert_eq!(reached.is_err(), grpc, "{name}: {value}");
     }
+}
+
+/// A health route that answers every request with `status`, and a
+/// `Location` where `status` is a redirect.
+fn health_answering(status: StatusCode) -> axum::Router {
+    axum::Router::new().fallback(move || async move { (status, [(LOCATION, "/elsewhere")]) })
+}
+
+/// A worker client follows no redirect, so a health route that answers with
+/// one has given no health answer: the probe fails on it, as on any answer
+/// but a 2xx, and passes on a 2xx.
+#[tokio::test]
+async fn a_redirect_answer_of_the_health_route_is_not_reachable() {
+    let client = worker_client_builder().build().expect("a worker client");
+    let redirecting = serve(health_answering(StatusCode::TEMPORARY_REDIRECT)).await;
+    let healthy = serve(health_answering(StatusCode::OK)).await;
+
+    let err = try_http_reachable(&redirecting, 5, &client)
+        .await
+        .expect_err("a redirect is no health answer");
+    assert!(err.contains("307"), "{err}");
+    try_http_reachable(&healthy, 5, &client)
+        .await
+        .expect("a 2xx is a health answer");
 }
 
 #[test]

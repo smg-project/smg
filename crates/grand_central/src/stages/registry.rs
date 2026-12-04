@@ -460,6 +460,10 @@ pub struct StageRegistry {
     /// rows (`Self::reading_holders_by_profile`, in a build with the
     /// `in-process` feature).
     reads_holders_by_profile: bool,
+    /// Whether the host's requests state a canary profile's own places on
+    /// a lent ring (`Self::stating_canary_places`, in a build with the
+    /// `in-process` feature).
+    states_canary_places: bool,
     /// Whether the host's load reports restate an admission's lines. The
     /// standalone controller's do not yet: its store runs the engine's
     /// upkeep and no task of the engine, and that task alone tells the
@@ -472,6 +476,10 @@ pub struct StageRegistry {
     /// change that builds it. So a limit of an admission that is on is in
     /// no build of that host.
     counts_limits: bool,
+    /// Whether the host reads an admission's `share`. The standalone
+    /// controller reads none: it keeps one room for every gateway, so
+    /// each hold of its engine is built at the whole share.
+    reads_share: bool,
     /// The host's own judge of a document, where it handed one
     /// ([`Self::judged_by`]).
     judge: Option<Judge>,
@@ -571,8 +579,10 @@ impl StageRegistry {
             holds_requests: false,
             follows_first_decisions: false,
             reads_holders_by_profile: false,
+            states_canary_places: false,
             restates_lines: true,
             counts_limits: true,
+            reads_share: true,
             judge: None,
             callers: None,
             asks_singles_at_the_single_phase: false,
@@ -980,7 +990,7 @@ impl StageRegistry {
     /// (`RequestMaker`).
     ///
     /// The word is a sum. It says each word those calls keep with nothing
-    /// more asked of their host, and today that is three:
+    /// more asked of their host, and today that is four:
     ///
     /// - [`Self::keying_by_binding`]. Each call makes the request itself,
     ///   and reads its key off the binding that takes it.
@@ -990,6 +1000,9 @@ impl StageRegistry {
     ///   first decision.
     /// - `Self::reading_holders_by_profile`. Each call names a request who
     ///   holds its prompt from the rows of the profile that decides it.
+    /// - `Self::stating_canary_places`. Each call makes the request itself,
+    ///   and states a request its binding's canary takes the canary
+    ///   profile's own places on a ring the host lends.
     ///
     /// A word joins the sum only where the placing calls keep it by
     /// themselves, and a case through `InProcess::place` shows that they
@@ -1009,6 +1022,7 @@ impl StageRegistry {
         self.keying_by_binding()
             .following_first_decisions()
             .reading_holders_by_profile()
+            .stating_canary_places()
     }
 
     /// The catalog of a host that reads who holds a prompt by the rows of
@@ -1033,6 +1047,34 @@ impl StageRegistry {
     /// rows.
     pub(crate) fn reads_holders_by_profile(&self) -> bool {
         self.reads_holders_by_profile
+    }
+
+    /// The catalog of a host whose requests state a canary profile's own
+    /// places on a lent ring. The placing calls make each request
+    /// themselves and ask its binding's canary of the made request: one
+    /// the canary takes is stated the canary profile's places in the place
+    /// of the binding's own, where that profile reads a hash ring by a
+    /// place of its own. So their sum says the word
+    /// ([`Self::asking_by_placing_calls`]), and no host says it by itself:
+    /// a host with a maker of its own states a request one list of places,
+    /// by the word of its binding's own profile.
+    ///
+    /// The validator takes over this catalog a canary whose profile reads
+    /// a hash ring by a place of its own, on a binding of one profile. It
+    /// takes it too over a catalog that lends no ring
+    /// ([`Self::lending_rings`]), where each ring stage places by its own
+    /// ring. Over a lender that does not say this word it refuses the
+    /// canary as not in this build, by its path.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn stating_canary_places(mut self) -> Self {
+        self.states_canary_places = true;
+        self
+    }
+
+    /// Whether the host's requests state a canary profile's own places on
+    /// a lent ring.
+    pub(crate) fn states_canary_places(&self) -> bool {
+        self.states_canary_places
     }
 
     /// The catalog of a host that hands a pair's decode decided again the
@@ -1104,6 +1146,22 @@ impl StageRegistry {
     /// Whether the host counts an admission's limits.
     pub(crate) fn counts_limits(&self) -> bool {
         self.counts_limits
+    }
+
+    /// The catalog of a host that reads no admission's `share`, as the
+    /// standalone controller reads none: it keeps one room for every
+    /// gateway. The validator builds each hold through it at the whole
+    /// share, whatever the document states.
+    #[cfg(any(feature = "controller", all(test, feature = "in-process")))]
+    pub(crate) fn reading_no_share(mut self) -> Self {
+        self.reads_share = false;
+        self
+    }
+
+    /// Whether the host reads an admission's `share`.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn reads_share(&self) -> bool {
+        self.reads_share
     }
 
     /// Adds a filter under `name`: a document names it as it names a
@@ -1418,8 +1476,10 @@ impl fmt::Debug for StageRegistry {
             .field("holds_requests", &self.holds_requests)
             .field("follows_first_decisions", &self.follows_first_decisions)
             .field("reads_holders_by_profile", &self.reads_holders_by_profile)
+            .field("states_canary_places", &self.states_canary_places)
             .field("restates_lines", &self.restates_lines)
             .field("counts_limits", &self.counts_limits)
+            .field("reads_share", &self.reads_share)
             .field("judged", &self.judge.is_some())
             .field("resolves_callers", &self.callers.is_some())
             .field(

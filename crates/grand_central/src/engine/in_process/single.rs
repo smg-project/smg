@@ -215,17 +215,17 @@ pub(super) enum Ahead {
 /// pick is built here.
 /// Under a document that takes no word on a lease the place is the whole
 /// answer. Under one whose session table alone takes a word it is the whole
-/// answer where its worker reads ready a second time ([`still_ready`]): the
-/// table has no word for a pick made under a binding that states no rule,
-/// or for a request that states no key of its rule, as a whole pass's
-/// lease has it ([`issued`]). Any other pick is noted ([`noted`]).
+/// answer too, on the pick's one read of its worker: the table has no word
+/// for a pick made under a binding that states no rule, or for a request
+/// that states no key of its rule, as a whole pass's lease has it
+/// ([`issued`]). Any other pick is noted ([`noted`]).
 pub(super) fn alone(
     own: Loaded<'_, '_>,
     maker: &(impl RequestMaker + ?Sized),
     plain: Plain,
     members: &PoolMembers,
 ) -> Ahead {
-    alone_by(own, maker.model(), plain, members, |spec, by_client| {
+    alone_by(own, maker.model(), plain, members, |spec, _, by_client| {
         maker.states_session_key(spec) || (by_client && maker.states_client_key(spec))
     })
 }
@@ -233,19 +233,23 @@ pub(super) fn alone(
 /// [`alone`] by what a request states, for a caller that holds no maker of
 /// it: its `model`, and `states_key`, whether it states a key of its
 /// place's. The word is asked at the three kinds of place that ask a key and
-/// nowhere else, with the document and with whether a client's value
-/// counts behind a session's key (a ring's place). [`alone`] answers it by
-/// its maker. The call that picks a place ahead of its own maker
-/// ([`super::place`]) answers yes, so a request of such a place is handed
-/// to its decision: that call picks under a document none of whose places
-/// asks a key.
+/// nowhere else, with the document, the place of the request's binding in
+/// it where the list keeps one ([`PoolMembers::alone_at`]) and whether a
+/// client's value counts behind a session's key (a ring's place). [`alone`]
+/// answers it by its maker. The call that picks a place ahead of its own
+/// maker ([`super::place`]) answers yes under a document none of whose
+/// places asks a key, so a request of such a place is handed to its
+/// decision. Under a document that has a key asked first it answers by the
+/// sources of the binding at that place, with no second lookup of the
+/// model's binding, and by the model where it is handed no place. It keeps
+/// what it derived for the request's making.
 #[inline]
 pub(super) fn alone_by(
     own: Loaded<'_, '_>,
     model: &str,
     plain: Plain,
     members: &PoolMembers,
-    states_key: impl FnOnce(&AppliedSpec, bool) -> bool,
+    states_key: impl FnOnce(&AppliedSpec, Option<u32>, bool) -> bool,
 ) -> Ahead {
     debug_assert_eq!(plain.phase, Phase::Single, "a single request's");
     // The whole pass declines such a list by name.
@@ -253,7 +257,8 @@ pub(super) fn alone_by(
         return Ahead::Made;
     }
     let spec = &own.document.spec;
-    let Some((profile, asks)) = members.alone(spec, model) else {
+    let (word, at) = members.alone_at(spec, model);
+    let Some((profile, asks)) = word else {
         return Ahead::Made;
     };
     let eligible = |state: RoutingState| state.eligible();
@@ -265,7 +270,7 @@ pub(super) fn alone_by(
         // key is the rule's: the maker says which this is. Both places end
         // in one call of the pick.
         AloneAsks::Nothing | AloneAsks::SessionKeyByPicker => {
-            if asks == AloneAsks::SessionKeyByPicker && states_key(spec, false) {
+            if asks == AloneAsks::SessionKeyByPicker && states_key(spec, at, false) {
                 return Ahead::Made;
             }
             let Some(position) = own.pick_ahead(profile, members, eligible) else {
@@ -285,7 +290,7 @@ pub(super) fn alone_by(
         // Both places end in one call of the draws. Two calls of them
         // stand out of line, 19 instructions a pick.
         AloneAsks::SessionKey | AloneAsks::RingKey => {
-            if states_key(spec, asks == AloneAsks::RingKey) {
+            if states_key(spec, at, asks == AloneAsks::RingKey) {
                 return Ahead::Made;
             }
             let Some(position) = own.pick_assigned(members, eligible) else {
@@ -323,7 +328,8 @@ pub(super) fn alone_by(
 /// a labelled place, as before, and the entry of such a host holds none of
 /// this. The call that picks a place ahead of its own maker
 /// ([`super::place`]) asks none of it either: it picks under a document
-/// whose every single place one pick decides, and a labelled place is none
+/// whose every single place one pick decides, for every request or for
+/// one that states no key, and a labelled place is none
 /// ([`Engine::singles_alone`](crate::engine::Engine::singles_alone)).
 ///
 /// The rotation takes the cut's turn ([`Loaded::pick_cut`]): one step of the
@@ -475,26 +481,6 @@ pub(super) fn alone_among(
         profile: profile.0,
         generation: spec.generation(),
     })
-}
-
-/// Whether the worker at the place `pick` names reads ready now
-/// ([`super::place::ready`]): the second read of it, behind the one that
-/// found it eligible, as a noted pick's target has at its walk. Behind a
-/// pick that read no worker, over a list every worker of which publishes
-/// its state available, it is the first read. Under a
-/// document whose session table alone takes a word on a lease a place is
-/// the whole answer where this holds. A pick whose worker turned not
-/// ready between the two reads is noted ([`noted`]) and takes its lease,
-/// and the walk of its target reads that worker once more.
-///
-/// Out of line: no decision of a document that takes no word runs it.
-#[cold]
-#[inline(never)]
-pub(super) fn still_ready(pick: AlonePick, members: &PoolMembers) -> bool {
-    members
-        .workers()
-        .get(pick.place as usize)
-        .is_some_and(|worker| super::place::ready(worker.as_ref()))
 }
 
 /// The short path's pick under a document that takes a word on a lease,

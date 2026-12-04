@@ -233,6 +233,23 @@ fn the_sweep_takes_the_due_deadlines_and_a_standing_row_has_none() {
     assert_eq!(gateways.deadlines(), 0);
 }
 
+/// A gateway the sweep lets go takes the tickets it held with it, in the
+/// engine's file: the list of its turns goes there, and another gateway's
+/// stands.
+#[test]
+fn the_sweep_drops_the_tickets_of_a_gateway_it_lets_go() {
+    let (_elector, store, gateways, t0) = leading(GRACE);
+    let gone = welcomed(&gateways, A, "gateway-a", TERM, t0);
+    let _stands = welcomed(&gateways, B, "gateway-b", TERM, t0);
+    let turns = |gateway| store.with_snapshot(|world| world.front().turned_of(gateway));
+    turns(A).tell(1);
+    turns(B).tell(2);
+    gone.end(t0);
+    assert_eq!(gateways.sweep(t0 + GRACE), 1);
+    assert!(turns(A).take().is_empty(), "its list went with it");
+    assert_eq!(turns(B).take(), [2], "another gateway's stands");
+}
+
 #[tokio::test]
 async fn past_the_grace_period_the_sweep_lets_the_gateway_go_and_no_other() {
     let (_elector, store, gateways, t0) = leading(GRACE);

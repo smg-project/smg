@@ -25,7 +25,8 @@
 //! ([`LineRule::by_signals`]): no event of its own.
 //!
 //! A request of a band the admission holds is judged against the lines
-//! ([`Lines::judge`]): one read of the latch, then each line's use and
+//! ([`Lines::book`], or [`Lines::fits`] under an admission that keeps no
+//! booking): one read of the latch, then each line's use and
 //! limit, as one restate left the two. No request walks a pool, and a
 //! request outside those bands reads nothing. Under `log-only` the engine
 //! counts what it would hold and holds no request. Under `enforce` it
@@ -56,13 +57,13 @@
 //! holds to the rule:
 //!
 //! - *A send is counted.* The use rises, and nothing else moves.
-//! - *A part is booked* ([`Lines::book`]), under `enforce`. It is tried
-//!   first, and a part that is tried is in no line's use: it holds back
-//!   the other bookings, and marks no line. A part that holds is booked
-//!   ahead of the end of its try: the use rises there, and nothing else
-//!   moves. A line it finds at its limit is marked as a judgment marks
-//!   it. A booked part's send is counted first, and the part leaves
-//!   behind it.
+//! - *A part is booked* ([`Lines::book`]), under an admission that keeps
+//!   a booking ([`Hold::keeps`]). It is tried first, and a part that is
+//!   tried is in no line's use: it holds back the other bookings, and
+//!   marks no line. A part that holds is booked ahead of the end of its
+//!   try: the use rises there, and nothing else moves. A line it finds
+//!   at its limit is marked as a judgment marks it. A booked part's send
+//!   is counted first, and the part leaves behind it.
 //! - *A worker's part is restated*, by a report or by the upkeep. A
 //!   worker joins the sums or leaves them there too, as it turns ready
 //!   or its report grows stale. What the workers hold and their limit
@@ -74,7 +75,7 @@
 //!   moves: the entry keeps its parts until its new object is restated.
 //! - *A line crosses, or its pool empties.* The sums move first, and the
 //!   pass sets the latch behind them. A request between the two finds
-//!   the line at its limit and does not fit it ([`Lines::fits`]). Where
+//!   the line at its limit and does not fit it ([`Lines::book`]). Where
 //!   the line counts a worker, the request marks it crossed and closes
 //!   the latch itself: its mark only tightens. A pass writes neither
 //!   word over a mark that set a line's flag behind its read
@@ -161,7 +162,7 @@ pub(crate) mod edges;
 pub(crate) use booked::{Hold, DECODES, FIRST};
 
 /// The bit of a model's latch that says a line is crossed
-/// ([`Lines::judge`]).
+/// ([`Lines::book`]).
 const CROSSED: u32 = 1;
 /// The bit of a model's latch that says a ticket of the admission waits
 /// for the model ([`Lines::waits`]): a request of a held band that reads
@@ -454,10 +455,12 @@ fn between() {
 /// How the engine judged a request of a held band.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Judged {
-    /// It fits every line, and no line is crossed.
+    /// It fits every line, and no line is crossed. In either mode a
+    /// request at a pool that holds no worker passes too.
     Passed,
-    /// A line is crossed, or the request does not fit one. Under
-    /// `log-only` it is counted and placed.
+    /// A line is crossed, or the request does not fit one, and each of
+    /// its pools holds a worker. Under `log-only` it is counted and
+    /// placed.
     WouldHold,
     /// Under `enforce`: it took a ticket.
     Held,
@@ -587,8 +590,9 @@ pub(crate) struct Lines {
     /// restate.
     since: [Sums; 2],
     /// The parts booked on each pool's lines and not yet ended: a request
-    /// an admission under `enforce` passed, from its decision until its
-    /// send is counted or it is given up ([`Lines::book`]).
+    /// its admission passed, from its judgment until its send is counted
+    /// or it is given up ([`Lines::book`]). An admission that keeps no
+    /// booking books none ([`Hold::keeps`]).
     booked: [Sums; 2],
     /// The parts that requests are trying to book on each pool's lines:
     /// each from its try until it stands booked or is taken back
@@ -678,59 +682,8 @@ impl Lines {
         self.bands.0 <= priority && priority <= self.bands.1
     }
 
-    /// Whether a request that adds `part` fits every line: each stands
-    /// under its limit and stays at or under it with the part. A part over
-    /// a line's whole limit fits where that line stands at or under its
-    /// reopen mark, and under its limit. A line is crossed from the moment
-    /// its use reaches its limit, ahead of the latch its pass sets: a
-    /// request that finds it there does not fit it. Where the line counts
-    /// a worker the request marks it crossed, so the next request reads
-    /// the latch alone. A pool that a restate left with nobody has no room
-    /// either, and no request marks it: that crossing is its pass's word,
-    /// and its first counted worker ends it.
-    pub(crate) fn fits(&self, part: Part) -> bool {
-        let mut fits = true;
-        for (rule, sums) in self.rules.iter().zip(&self.sums) {
-            let ((used, limit), asked) = (self.used(rule, sums), rule.asked(part));
-            let full = used >= limit;
-            // The mark is a counted line's: its limit is above zero. A mark
-            // stored behind an empty line's first worker would hold that
-            // line to its reopen mark.
-            if full && limit > 0.0 && !sums.crossed.swap(true, Relaxed) {
-                // The close releases the mark: a pass whose open writes
-                // over this close reads the flag set behind it.
-                self.latch.fetch_or(CROSSED, Release);
-            }
-            fits &= !full
-                && if asked > limit {
-                    used <= rule.reopen * limit
-                } else {
-                    used + asked <= limit
-                };
-        }
-        fits
-    }
-
-    /// Judges the request `facts` state, where its band is held and it is
-    /// its call's first decision: it passes while no line is crossed and
-    /// it fits every line. The answer is counted. `None` for a request
-    /// the admission does not hold, which reads one compare of its band.
-    pub(crate) fn judge(&self, facts: &RequestFacts<'_>) -> Option<Judged> {
-        if !self.holds(facts.priority) || facts.attempt != 0 {
-            return None;
-        }
-        let open = self.latch.load(Relaxed) == 0 && self.fits(Part::of(facts));
-        let judged = if open {
-            Judged::Passed
-        } else {
-            Judged::WouldHold
-        };
-        self.counts.count(facts.priority, judged);
-        Some(judged)
-    }
-
-    /// Counts `judged` for a request of the band `priority`: the answer an
-    /// admission that holds requests gave it.
+    /// Counts `judged` for a request of the band `priority`: the answer
+    /// its admission's step gave it.
     pub(crate) fn count(&self, priority: i32, judged: Judged) {
         self.counts.count(priority, judged);
     }
@@ -750,7 +703,7 @@ impl Lines {
     /// it counts no worker, from the moment its use reaches its limit,
     /// and until its use is at or under its reopen mark. Every restate
     /// ends here. A request may mark a line while this pass runs
-    /// ([`Self::fits`]), and the pass writes neither word over a mark
+    /// ([`Self::book`]), and the pass writes neither word over a mark
     /// that set its flag. It stores a line's flag only where its own
     /// word differs from the flag it read: where the two agree it stores
     /// nothing, so a mark laid behind that read stands. Behind its open
@@ -1054,14 +1007,6 @@ impl Admitted {
         let limited = self.limited_of_binding.get(at as usize).copied();
         let limited = limited.flatten().and_then(|at| self.limited.get(at));
         limited.map_or(&[], |limited| &limited.limits)
-    }
-
-    /// The name of the admission the binding at `at` names, where that
-    /// one is on and states a limit: the name a ticket of its hold bears.
-    pub(crate) fn limited_name_of(&self, at: u32) -> Option<&str> {
-        let limited = self.limited_of_binding.get(at as usize).copied();
-        let limited = limited.flatten().and_then(|at| self.limited.get(at));
-        limited.map(|limited| &*limited.name)
     }
 
     /// Whether the binding at `at` names an admission that is on: one that
@@ -1722,14 +1667,16 @@ pub(crate) struct TicketCounts<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AdmissionResult {
-    /// It fit every line, and no line was crossed. Under `enforce` it is
-    /// a request's first answer: one that passed at once, its part
-    /// booked, and one at a pool with no worker, which passes with
-    /// nothing booked and is shed with no endpoint. A request that passes
-    /// at its ticket's turn was counted once, as [`Self::Held`].
+    /// It fit every line, and no line was crossed. In either mode a
+    /// request at a pool with no worker counts here too: it passes with
+    /// nothing booked and is shed with no endpoint. Under `enforce` this
+    /// is a request's first answer, one that passed at once with its
+    /// part booked: a request that passes at its ticket's turn was
+    /// counted once, as [`Self::Held`].
     Passed,
-    /// A line was crossed, or the request did not fit one. Under
-    /// `log-only` the request was placed all the same.
+    /// A line was crossed, or the request did not fit one, and each of
+    /// its pools held a worker. Under `log-only` the request was placed
+    /// all the same.
     WouldHold,
     /// Under `enforce`: the request took a ticket.
     Held,

@@ -43,6 +43,7 @@ from smg_grpc_servicer import mm_shm
 from smg_grpc_servicer.engine_status import grpc_code_for_http_status
 from smg_grpc_servicer.health_probe import await_probe
 from smg_grpc_servicer.mm_rdma import RdmaPixelPuller
+from smg_grpc_servicer.redact import redact_secrets
 from smg_grpc_servicer.tokenizer_bundle import tokenizer_bundle, tokenizer_chunks
 from smg_grpc_servicer.tokenspeed.config_view import EngineConfigView
 from smg_grpc_servicer.tokenspeed.health_servicer import TokenSpeedHealthServicer
@@ -56,7 +57,6 @@ from smg_grpc_servicer.tokenspeed.loads import (
     load_record,
     running_window,
 )
-from smg_grpc_servicer.tokenspeed.redact import redact_secrets
 
 from ..constrained_decoding import (
     grammar_backend_entry,

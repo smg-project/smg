@@ -55,6 +55,17 @@
 //! for the encode side too, which then decides each item's encoder of an
 //! encode request the canary takes ([`Canary::encode_of`]). The validator
 //! refuses every other, by the canary's path.
+//!
+//! **A ring place of its own.** The canary profile of a binding of one
+//! profile may read a hash ring by another place than the binding's own
+//! profile states on it, or beside an own profile that reads no ring.
+//! Where no ring is lent, each ring stage places by its own ring. Under a
+//! lender whose requests the engine's own call makes, a request the canary
+//! takes states the canary profile's places in the place of the binding's
+//! own ([`Canary::ring_of_its_own`]): one list a request, the deciding
+//! profile's. A lender with a maker of its own states one list for both
+//! profiles, and the validator refuses the canary through it. It refuses
+//! it beside a request match and on a pair's side too.
 
 use super::{
     live_sides, placed_by, side_reads_another_column, slot, Engine, HeadPlaces, HeaderAsked, Marks,
@@ -77,7 +88,8 @@ use crate::{
 };
 
 /// What a canary profile may not read, as the validator prints each ahead
-/// of "is not in this build": rows of its own, and a ring by its own place.
+/// of "is not in this build": rows of its own, and a ring by a place of
+/// its own where no request states that place.
 const ROWS_OF_ITS_OWN: &str = "a canary profile that reads affinity rows of its own";
 const RING_OF_ITS_OWN: &str = "a canary profile that reads a hash ring by a place of its own";
 
@@ -131,12 +143,35 @@ pub(crate) struct Canary {
     /// less the rows named for the binding's own profile
     /// ([`ShadowRows::Unnamed`]), which would turn its pick to a draw.
     pub(super) unnamed: bool,
+    /// Whether the canary profile reads a hash ring by another place than
+    /// the binding's own profile states on it ([`Engine::rings_apart`]). A
+    /// request the canary takes is then stated that profile's places on a
+    /// ring its caller lends ([`Self::ring_of_its_own`]). Never under a
+    /// pair's canary.
+    ring_apart: bool,
 }
 
 impl Canary {
     /// The canary profile's place among the engine's profiles.
     pub(super) fn at(&self) -> usize {
         usize::from(self.profile)
+    }
+
+    /// The canary profile's position, where that profile reads a hash ring
+    /// by a place of its own: another place than the binding's own profile
+    /// states on a lent ring, or a place beside an own profile that reads
+    /// no ring. `None` under every other canary, whose profile reads what
+    /// the binding's own is stated.
+    ///
+    /// A host whose requests the engine's own call makes asks it of a
+    /// request the canary takes, where it asks the canary
+    /// ([`Self::takes`]): the request then states this profile's places in
+    /// the place of the binding's own, asked of the ring's lender as a
+    /// shadow profile's are. The canary is asked once, of the made
+    /// request, so the places stated are the deciding profile's.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn ring_of_its_own(&self) -> Option<u16> {
+        self.ring_apart.then_some(self.profile)
     }
 
     /// The profiles that decide the two sides of a pair the canary takes:
@@ -243,12 +278,22 @@ impl Engine {
     ///
     /// Where rows are named, both profiles hold a naming to one test and
     /// both stand under the key's mark or neither does, as a shadow inside
-    /// a lent placement map ([`Self::shadow_held_alike`]). And it reads a
-    /// hash ring only by the place the binding's own profile states on
-    /// it, as a shadow reads a lent ring ([`Self::unlent`]): a binding
-    /// whose own profile reads no ring states no place. The needs of its
+    /// a lent placement map ([`Self::shadow_held_alike`]). The needs of its
     /// stages join the needs of the binding's place ([`Self::needs_for`]),
     /// and so does a request's headers where the canary asks one.
+    ///
+    /// A canary profile may read a hash ring by a place of its own
+    /// ([`Self::rings_apart`]). `places_apart` says whether a request the
+    /// canary takes is placed by that profile's own word. It is the host's
+    /// word, which the validator reads off the catalog. Either no ring is
+    /// lent, and each ring stage places by its own ring. Or what makes the
+    /// host's requests states the canary profile's places for a request
+    /// the canary takes ([`Canary::ring_of_its_own`]). Under any other host
+    /// a request states one list of places, the binding's own profile's,
+    /// and such a canary is refused. It is refused under a document that
+    /// matches by a fact of the request too, whatever the host: what
+    /// answers there for a model's place on a lent ring answers for a
+    /// binding's own profile ([`Self::ring_profiles`]).
     ///
     /// # Errors
     ///
@@ -260,6 +305,7 @@ impl Engine {
         at: usize,
         profile: u16,
         share: CanaryBy,
+        places_apart: bool,
     ) -> Result<(), &'static str> {
         let entry = self.bindings.get(at);
         debug_assert!(
@@ -292,7 +338,8 @@ impl Engine {
             ShadowRows::Same if !unheld && (!named || alike) => false,
             _ => return Err(ROWS_OF_ITS_OWN),
         };
-        if self.rings_apart(live, second) {
+        let ring_apart = self.rings_apart(live, second);
+        if ring_apart && (!places_apart || self.matches_requests()) {
             return Err(RING_OF_ITS_OWN);
         }
         let declared = binding
@@ -318,10 +365,26 @@ impl Engine {
                 by: share,
                 placing,
                 unnamed,
+                ring_apart,
             });
             self.seat_flags |= CANARIES;
         }
         Ok(())
+    }
+
+    /// Whether a canary of the generation reads a hash ring by a place of
+    /// its own ([`Canary::ring_of_its_own`]). A request such a canary takes
+    /// is stated other places than the binding's own profile's, or none,
+    /// so the generation's word that a lent ring keys every request it
+    /// places is read with this one
+    /// ([`AppliedSpec::hashes_keyed_on_rings_alone`](crate::document::AppliedSpec::hashes_keyed_on_rings_alone)).
+    /// Asked once, where a document is put in force.
+    pub(crate) fn canary_places_apart(&self) -> bool {
+        let mut canaries = self
+            .bindings
+            .iter()
+            .filter_map(|entry| entry.canary.as_ref());
+        canaries.any(|canary| canary.ring_apart)
     }
 
     /// Whether the profile at `second` reads a hash ring by another place
@@ -510,6 +573,7 @@ impl Engine {
                 by: share,
                 placing: Assignment::Delegate,
                 unnamed: false,
+                ring_apart: false,
             });
             self.seat_flags |= PAIR_CANARIES;
         }

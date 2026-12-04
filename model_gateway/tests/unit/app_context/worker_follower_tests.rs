@@ -80,7 +80,11 @@ use crate::{
     routers::{
         common::{
             pair_index::PdWire,
-            placement::{self, select_pair, PlacementFailure, PlacementInputs, Stated},
+            placement::{
+                self,
+                hold::{holding_spec, holding_spec_by},
+                select_pair, PlacementFailure, PlacementInputs, Stated,
+            },
             snapshot::{RoutingPool, WorkerRegistryExt},
         },
         grpc::backend_client::BasicWorkerBuilder,
@@ -1715,6 +1719,17 @@ async fn placing(app: &AppContext) -> Placing {
 /// [`placing`] for a request that states `stated`: `None` where nobody
 /// places it.
 async fn placing_stating(app: &AppContext, stated: Stated) -> Option<Placing> {
+    let (placed, by_controller) = placed_stating(app, stated).await?;
+    Some(Placing {
+        by_controller,
+        tells_end: placed.tells_end(),
+        url: placed.worker().url().to_owned(),
+    })
+}
+
+/// The placement behind [`placing_stating`], kept, and whether the
+/// controller's answer made it. A placement that is kept keeps its lease.
+async fn placed_stating(app: &AppContext, stated: Stated) -> Option<(placement::Placed, bool)> {
     let (workers, policies) = (&app.worker_registry, &app.policy_registry);
     let (pool, inputs) = (RoutingPool::HttpRegular, PlacementInputs::default());
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
@@ -1740,11 +1755,8 @@ async fn placing_stating(app: &AppContext, stated: Stated) -> Option<Placing> {
     let mut selections = counted
         .lines()
         .filter(|line| line.starts_with("smg_worker_selection_total{"));
-    Some(Placing {
-        by_controller: selections.any(|line| line.contains("policy=\"controller\"")),
-        tells_end: placed.tells_end(),
-        url: placed.worker().url().to_owned(),
-    })
+    let by_controller = selections.any(|line| line.contains("policy=\"controller\""));
+    Some((placed, by_controller))
 }
 
 /// Whether the controller's answer places one request of [`MODEL`]
@@ -2354,6 +2366,109 @@ async fn a_transcription_whose_audio_is_held_goes_where_the_controller_decides()
         PUSHED[1],
     ))
     .await;
+}
+
+/// A gateway under a controller's address that nobody serves, with `spec`
+/// in force as a spec its controller pushed. The start refuses `enforce`
+/// under a controller's address, so the case puts the spec in force by
+/// hand: checked over the table of the same settings with no address, and
+/// handed to the registry's own door for a push
+/// ([`PolicyRegistry::put_pushed`]) under the engine's next number. The
+/// keeper dials and waits, so every ask of the controller finds no answer
+/// and the gateway's own engine decides the request.
+pub(crate) async fn gateway_no_controller_answers(
+    settings: RouterConfig,
+    mut spec: PolicySpec,
+) -> Arc<AppContext> {
+    let config = RouterConfig {
+        grand_central: true,
+        grand_central_address: Some("127.0.0.1:1".to_owned()),
+        ..settings.clone()
+    };
+    let app = AppContext::from_config(config, 60, None, None).await;
+    let app = Arc::new(app.expect("the gateway starts"));
+    let (policies, workers) = (&app.policy_registry, &app.worker_registry);
+    let engine = policies.engine().expect("the gateway's own engine");
+    spec.generation = in_force(&app).0 + 1;
+    let checked = settings.hosted_policy(&spec, &settings.stage_table(None));
+    let checked = checked.expect("a gateway under no controller takes the spec");
+    let put = policies.put_pushed(engine, workers, spec, checked);
+    assert!(put.is_ok(), "the engine's next number");
+    app
+}
+
+/// With no answer of its controller, a request of a held band is the
+/// gateway's own engine's, and its route lends that engine the request's
+/// hold. No load report reaches a gateway under a controller, so a line
+/// that reads one stands crossed there. The request of `kind` takes a
+/// ticket of the gateway's own, whose turn never comes: it waits its whole
+/// wait in its route, is answered the hold's 429, and its worker is sent
+/// nothing.
+async fn a_request_no_controller_answers_waits_its_whole_wait(kind: Sent) {
+    // No body is kept for a retry, so a request with a length streams.
+    let settings = RouterConfig {
+        max_buffered_request_bytes: 0,
+        ..RouterConfig::default()
+    };
+    let spec = holding_spec_by(true, 300, false);
+    let app = gateway_no_controller_answers(settings, spec).await;
+    let (url, sent) = counting_worker().await;
+    hold_here(&app, &url);
+    let router = Router::new(&app).await.expect("the HTTP router");
+    let asked = Instant::now();
+    let answered = kind.through(&router).await;
+    assert_eq!(answered, StatusCode::TOO_MANY_REQUESTS);
+    let waited = asked.elapsed();
+    assert!(waited >= Duration::from_millis(300), "{waited:?}");
+    let reached = sent.load(Ordering::SeqCst);
+    assert_eq!(reached, 0, "a held request is sent nowhere");
+}
+
+#[tokio::test]
+async fn a_typed_request_no_controller_answers_waits_its_whole_wait() {
+    let kind = Sent::Named;
+    Box::pin(a_request_no_controller_answers_waits_its_whole_wait(kind)).await;
+}
+
+#[tokio::test]
+async fn a_streamed_request_no_controller_answers_waits_its_whole_wait() {
+    let kind = Sent::Streamed;
+    Box::pin(a_request_no_controller_answers_waits_its_whole_wait(kind)).await;
+}
+
+#[tokio::test]
+async fn a_transcription_no_controller_answers_waits_its_whole_wait() {
+    let kind = Sent::Transcription;
+    Box::pin(a_request_no_controller_answers_waits_its_whole_wait(kind)).await;
+}
+
+/// Under a line of sends alone the gateway's own engine holds a request by
+/// itself where its controller gives no answer, and the route asks again
+/// at the turn. A placement ahead keeps the worker's one send. The request
+/// takes a ticket of the gateway's own and waits in its route, and no byte
+/// of it reaches the worker. Once the placement ahead is let go the turn
+/// comes: the route asks its controller again, which answers nothing
+/// again, the gateway's own engine places the request with its ticket, and
+/// the worker answers it.
+#[tokio::test]
+async fn a_request_held_under_a_controllers_address_is_placed_at_its_turn() {
+    let spec = holding_spec(60_000, false);
+    let app = gateway_no_controller_answers(RouterConfig::default(), spec).await;
+    let (url, sent) = counting_worker().await;
+    hold_here(&app, &url);
+    let router = Router::new(&app).await.expect("the HTTP router");
+    let ahead = placed_stating(&app, Stated::nothing()).await;
+    let (ahead, by_controller) = ahead.expect("the line has room");
+    assert!(!by_controller, "nobody answers the ask");
+    let mut held = Box::pin(generate(&router));
+    let waits = tokio::time::timeout(Duration::from_millis(300), &mut held).await;
+    assert!(waits.is_err(), "the request waits for its turn");
+    let reached = sent.load(Ordering::SeqCst);
+    assert_eq!(reached, 0, "a held request is sent nowhere");
+    drop(ahead);
+    let answered = tokio::time::timeout(WITHIN, held).await;
+    assert_eq!(answered.ok(), Some(StatusCode::OK));
+    assert_eq!(sent.load(Ordering::SeqCst), 1);
 }
 
 /// A controller's shed is the request's answer. The controller holds a

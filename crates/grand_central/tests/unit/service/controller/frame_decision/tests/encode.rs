@@ -889,6 +889,7 @@ fn an_encode_request_is_decided_over_rows_that_state_demand_facts_as_over_rows_t
         host_pipeline: true,
         window: 16,
         decoding: 3,
+        realtime: true,
     };
     let (pairs, encoders) = answers(stated);
     assert_eq!(

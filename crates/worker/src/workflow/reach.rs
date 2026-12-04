@@ -137,6 +137,13 @@ pub(super) async fn http_reachable_with(
         .await
         .and_then(reqwest::Response::error_for_status)
         .map_err(|e| format!("Health check failed: {}", e.without_url()))?;
+    // The client follows no redirect: a redirect answer is no health answer.
+    if !answer.status().is_success() {
+        return Err(format!(
+            "Health check failed: HTTP status {}",
+            answer.status()
+        ));
+    }
     if answers_grpc(answer.headers()) {
         return Err(GRPC_ANSWER.to_string());
     }

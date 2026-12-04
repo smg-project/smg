@@ -314,6 +314,7 @@ fn a_rows_context_window_reads_back_as_the_row_states_it() {
             host_pipeline: true,
             window: 8_192,
             decoding: 3,
+            realtime: true,
         },
         ..at("grpc://stated:9000")
     };

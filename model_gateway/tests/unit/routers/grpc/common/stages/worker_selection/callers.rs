@@ -2,8 +2,13 @@
 //! selection: a first selection off the request's input, and a retry off
 //! the meta and the headers the build kept. The spec in force gives one
 //! tenant a profile of its own, and the bands over `default` another.
+//!
+//! The last case holds a shape a binding of one profile takes beside a
+//! match: a hash ring by the routing key. Its spec is checked by the
+//! gateway's own check over its own table, and requests are placed under it.
 
 use openai_protocol::model_card::ModelCard;
+use smg_grand_central::document::PolicySpec;
 use smg_worker::{identity::basic::ConnectionMode, test_support::no_health_check};
 
 use super::{
@@ -13,10 +18,14 @@ use super::{
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::routers::common::place_request::callers::{callers_spec_behind, unmatched_engine_on};
 use crate::{
+    config::{types::PolicyConfig, RouterConfig},
     middleware::TenantRequestMeta,
     routers::{
-        common::place_request::callers::{
-            asking, callers_engine_on, leasing_callers_engine_on, Said, OWN_TENANT,
+        common::{
+            place_request::callers::{
+                asking, callers_engine_on, leasing_callers_engine_on, Said, OWN_TENANT,
+            },
+            placement::tests::engine_on,
         },
         grpc::backend_client::BasicWorkerBuilder,
     },
@@ -168,4 +177,85 @@ async fn a_retry_behind_a_pushed_spec_is_decided_by_the_binding_its_caller_names
         stage.reselect(&mut retry, &plan).await.expect("a retry");
         assert_eq!(said_since(&said), [profile], "{tenant} {class:?}");
     }
+}
+
+/// [`workers_stage`] under a spec whose long prompts are placed on a hash
+/// ring by the routing key. A prompt of eight token ids or more goes by the
+/// profile `ring`, keyed by the header `x-talk`. Every other request takes
+/// the workers in turn, keyed by `x-chat`. The spec is checked as a gateway
+/// checks the one it hosts (`RouterConfig::hosted_policy`), over the
+/// gateway's own table: the check takes a ring by the routing key beside a
+/// match, and a key for each binding.
+fn ring_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
+    let (stage, registry) = workers_stage();
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"headers":["x-talk","x-chat"]},
+        "profiles":{
+            "ring":{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"},
+            "turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "bindings":[
+            {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"ring",
+             "routing_key":{"sources":[{"header":"x-talk"}]}},
+            {"match":{"model":"*"},"profile":"turns",
+             "routing_key":{"sources":[{"header":"x-chat"}]}}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
+    let config = RouterConfig {
+        policy: PolicyConfig::RoundRobin,
+        connection_mode: ConnectionMode::Grpc,
+        ..RouterConfig::default()
+    };
+    let table = config.stage_table(None);
+    let spec = config
+        .hosted_policy(&document, &table)
+        .unwrap_or_else(|refused| panic!("the gateway's own check takes the spec: {refused}"));
+    engine_on(&stage.policy_registry, spec);
+    (stage, registry)
+}
+
+/// The worker one request of `tokens` token ids is placed on, where it
+/// carries `key` under the header `name`.
+async fn placed_on(
+    (stage, registry): &(WorkerSelectionStage, Arc<WorkerRegistry>),
+    tokens: usize,
+    name: &'static str,
+    key: &str,
+) -> String {
+    let mut ctx = prepared_ctx(Arc::clone(registry), None);
+    ctx.state.preparation = Some(PreparationOutput::Generate {
+        original_text: None,
+        token_ids: vec![7; tokens],
+    });
+    let mut headers = HeaderMap::new();
+    headers.insert(name, key.parse().expect("a header value"));
+    ctx.input.headers = Some(headers);
+    stage.execute(&mut ctx).await.expect("a selection");
+    match ctx.state.workers.as_ref().expect("a selection") {
+        WorkerSelection::Single { worker } => worker.url().to_string(),
+        WorkerSelection::Disaggregated { .. } => panic!("a single request"),
+    }
+}
+
+/// A long prompt's routing key keeps one worker on the ring the gateway
+/// lends: each turn of one key is placed on the worker its first turn took,
+/// and eight keys go to both workers. A short prompt takes the workers in
+/// turn, whatever its key says.
+#[tokio::test]
+async fn a_long_prompts_key_keeps_one_worker_on_the_lent_ring() {
+    let ring = ring_stage();
+    let mut owners = Vec::new();
+    for key in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+        let first = placed_on(&ring, 8, "x-talk", key).await;
+        for turn in 1..=3 {
+            let again = placed_on(&ring, 8, "x-talk", key).await;
+            assert_eq!(again, first, "the key {key}, turn {turn}");
+        }
+        owners.push(first);
+    }
+    owners.sort_unstable();
+    owners.dedup();
+    assert_eq!(owners.len(), 2, "eight keys go to both workers");
+
+    let first = placed_on(&ring, 7, "x-chat", "a").await;
+    let second = placed_on(&ring, 7, "x-chat", "a").await;
+    assert_ne!(first, second, "a short prompt takes the workers in turn");
 }

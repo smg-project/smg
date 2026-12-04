@@ -17,24 +17,25 @@ use crate::{
         Admission, AppliedSpec, BindingAdmission, DecodePick, FilterSpec, Override, PolicySpec,
     },
     engine::{
-        decision::{ShedReason, Targets, ADMISSION, ADMISSION_CLOSED},
+        decision::{Decision, ShedReason, Targets, ADMISSION, ADMISSION_CLOSED},
         decision_engine::{DecisionRefused, HeldDecision, HeldDecode},
         framework::{
-            admission::{booked::tests::booked, edges::tests::logged, AdmissionResult},
+            admission::{booked::tests::booked, edges::tests::logged, AdmissionResult, FIRST},
             Picker, TieBand,
         },
         in_process::{
             lists::PublishedList,
             single::tests::{decided, request as stated, Asks},
             task::tests::{url, MODEL},
-            InProcess, WorkerLists,
+            Asker, InProcess, WorkerLists,
         },
-        view::{Candidate, RequestFacts},
+        view::{Candidate, Phase, RequestFacts},
         DecisionEngine, PairAdmission, PairLists, PartnerClasses, PlaceRequest, Prompt, Ticket,
         Turn, Unplaced,
     },
     stages::{pickers::push_drawn, registry::StageRegistry, Lifecycle},
-    tracking::lease::{Dispatch, EventSet, Lease, Outcome, ReleaseReason, Said, Side},
+    store::GatewayId,
+    tracking::lease::{Dispatch, EventSet, Lease, LeaseId, Outcome, ReleaseReason, Said, Side},
 };
 
 mod limits;
@@ -77,6 +78,47 @@ fn validated(document: &PolicySpec) -> AppliedSpec {
 /// host holds it: for the life of the process.
 fn hosted(document: &PolicySpec) -> &'static InProcess {
     Box::leak(Box::new(InProcess::new(validated(document))))
+}
+
+/// `document` under the generation `number`, whose first binding names
+/// the admission `batch`: on, under `log-only`, holding every band under
+/// zero, with `lines` and the part `share` of each line's room.
+fn logging(mut document: PolicySpec, number: u64, lines: Value, share: f64) -> PolicySpec {
+    let written = json!({
+        "enabled": true,
+        "share": share,
+        "lines": lines,
+        "queue_timeout_ms": 1000,
+        "queue_size": 8,
+        "retry_after_s": { "min": 1, "max": 2 },
+    });
+    let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
+    document.generation = number;
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document
+}
+
+/// The engine of `document` under a host that states each request's
+/// priority band and does not say that it holds requests, as that host
+/// holds it: for the life of the process.
+fn log_hosted(document: &PolicySpec) -> &'static InProcess {
+    let catalog = StageRegistry::builtin().stating_priorities();
+    let applied = AppliedSpec::validate_in(document, &catalog, &[]);
+    let applied = applied.expect("the document validates");
+    Box::leak(Box::new(InProcess::new(applied)))
+}
+
+/// The engine of `document` under a host that states each request's
+/// priority band and reads no `share`, as a controller does, as that
+/// host holds it: for the life of the process.
+fn served(document: &PolicySpec) -> &'static InProcess {
+    let catalog = StageRegistry::builtin()
+        .stating_priorities()
+        .reading_no_share();
+    let applied = AppliedSpec::validate_in(document, &catalog, &[]);
+    let applied = applied.expect("the document validates");
+    Box::leak(Box::new(InProcess::new(applied)))
 }
 
 fn pool(workers: usize) -> Arc<[Arc<dyn Worker>]> {
@@ -181,6 +223,102 @@ fn an_unbooked_requests_words_count_its_send_and_end_no_booking() {
     assert_eq!(held(engine), (vec![2.0], 1), "its end moves no booking");
     drop(booked);
     assert_eq!(held(engine), (vec![1.0], 0), "the send stays counted");
+}
+
+/// Under `log-only` at a `share` under 1 a request of a held band that
+/// passes books its part as under `enforce`, in a host that does not say
+/// it holds requests. Requests that arrive together are judged against
+/// the room the others left, and this host uses its share of that room:
+/// the count says what `enforce` would hold. No request waits: one that
+/// does not pass is counted `would-hold` and placed at once with no part
+/// booked, and its send reaches the line as ever. A send and a release
+/// end a booking.
+#[test]
+fn a_log_only_admission_at_a_share_under_one_books_a_pass_to_its_send() {
+    // Four workers of two sends each: the line's limit is eight, and this
+    // host's half of its room is four.
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let engine = log_hosted(&logging(stock("round_robin"), 1, lines, 0.5));
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = || {
+        let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        engine.place(&request).expect("a placement")
+    };
+    let mut first = place();
+    let second = place();
+    let passed = [place(), place()];
+    let mut over = place();
+    let also_over = place();
+    assert_eq!(counted(engine, AdmissionResult::Passed), 4, "its half");
+    assert_eq!(counted(engine, AdmissionResult::WouldHold), 2);
+    assert_eq!(
+        held(engine),
+        (vec![4.0], 4),
+        "each pass is in the line ahead of its send, and no other request"
+    );
+    first.sent(Side::Single);
+    assert_eq!(held(engine), (vec![4.0], 3), "a send is read once");
+    over.sent(Side::Single);
+    assert_eq!(held(engine), (vec![5.0], 3), "read at its send alone");
+    drop(second);
+    assert_eq!(held(engine), (vec![4.0], 2), "given up ahead of its send");
+    // Two sends and two bookings fill this host's half: the next request
+    // does not pass until a booking ends.
+    let third_over = place();
+    assert_eq!(counted(engine, AdmissionResult::WouldHold), 3);
+    drop(passed);
+    let fits = place();
+    assert_eq!(counted(engine, AdmissionResult::Passed), 5);
+    assert_eq!(held(engine), (vec![3.0], 1));
+    drop((first, over, also_over, third_over, fits));
+    assert_eq!(held(engine), (vec![2.0], 0), "the two sends");
+}
+
+/// Under `log-only` at the whole share a pass books nothing: requests
+/// that arrive together are each judged against the same room, so the
+/// count reads low under a burst. The document hears no word of a lease
+/// for a booking, and a send reaches the line as ever.
+#[test]
+fn a_log_only_admission_at_the_whole_share_books_nothing_behind_its_judgment() {
+    // Two workers of two sends each: the line's limit is four.
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let engine = log_hosted(&logging(stock("round_robin"), 1, lines, 1.0));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = || {
+        let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        engine.place(&request).expect("a placement")
+    };
+    let mut burst: Vec<_> = (0..6).map(|_| place()).collect();
+    assert_eq!(
+        counted(engine, AdmissionResult::Passed),
+        6,
+        "each against the same room"
+    );
+    assert_eq!(
+        held(engine),
+        (vec![0.0], 0),
+        "no part outlives its judgment"
+    );
+    let document = engine.in_force();
+    let admitted = document
+        .spec
+        .engine()
+        .admitted()
+        .expect("an admission is on");
+    assert!(!admitted.holds(), "no word of a lease ends a booking");
+    for placed in burst.iter_mut().take(4) {
+        placed.sent(Side::Single);
+    }
+    assert_eq!(held(engine), (vec![4.0], 0));
+    let late = place();
+    assert_eq!(
+        counted(engine, AdmissionResult::WouldHold),
+        1,
+        "at its limit"
+    );
+    drop((burst, late));
 }
 
 /// A request of a held band with no room takes a ticket, and the
@@ -345,6 +483,81 @@ async fn the_close_ends_a_ticket_and_declines_what_would_wait() {
     drop(fits);
 }
 
+/// A controller states what the step reads of a gateway's ask, at the
+/// entry that issues no lease. A request with no room takes a ticket
+/// whose number bears the term's word. Asked again with that ticket while
+/// it waits, it is answered the same ticket, and the hold is counted
+/// once. The ask of a gateway that holds no request is shed under the
+/// admission's name, as at the cap. At its turn the ask that states the
+/// ticket passes on the turn's booking, and is not counted again.
+#[test]
+fn a_controllers_ask_states_its_ticket_its_term_and_whether_its_gateway_holds() {
+    // Two workers of one send each: the line's limit is two.
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let engine = hosted(&holding(stock("round_robin"), 1, lines, 8));
+    let members = PublishedList::new(pool(2));
+    let term = 3 << LeaseId::MINTED_UNDER;
+    let ask = |seed: u64, ticket: Option<u64>, holds: bool| {
+        let asker = Asker {
+            ticket,
+            wait_left: None,
+            minted_under: term,
+            holds,
+            gateway: GatewayId(7),
+        };
+        let mut asks = Asks::of(stated(), Some(&members));
+        asks.request.facts.priority = -100;
+        asks.request.facts.seed = seed;
+        let document = engine.in_force();
+        let front = engine.under(&document);
+        let decided = front.decide_without_lease_beside(&asks, Some(&asker), Instant::now(), None);
+        decided.expect("a decision").0
+    };
+    let fitted: Vec<_> = (0..2)
+        .map(|_| {
+            let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
+            engine.place(&request).expect("room")
+        })
+        .collect();
+
+    let waits = ask(1, None, true);
+    let Decision::Queue(queue) = &waits else {
+        panic!("the line is full: {waits:?}");
+    };
+    let ticket = queue.ticket;
+    assert_eq!(ticket, term | 1, "the term over the file's count");
+    let again = ask(1, Some(ticket), true);
+    let Decision::Queue(queue) = &again else {
+        panic!("the ticket still waits: {again:?}");
+    };
+    assert_eq!(queue.ticket, ticket, "the same ticket");
+    assert!(queue.max_wait_micros <= 1_000_000);
+    assert_eq!(counted(engine, AdmissionResult::Held), 1);
+
+    let unheld = ask(2, None, false);
+    let Decision::Shed(shed) = &unheld else {
+        panic!("its gateway holds no request: {unheld:?}");
+    };
+    assert_eq!(
+        (shed.reason, shed.emptied_by),
+        (ShedReason::FlowLimit, ADMISSION)
+    );
+    assert!((1..=2).contains(&shed.retry_after_secs));
+    assert_eq!(counted(engine, AdmissionResult::Full), 1);
+    assert_eq!(counted(engine, AdmissionResult::Held), 1);
+
+    drop(fitted);
+    engine.sweep(Instant::now());
+    assert_eq!(held(engine).0, [1.0], "the turn books the ticket's part");
+    let turned = ask(1, Some(ticket), true);
+    assert!(turned.pick().is_some(), "its turn came: {turned:?}");
+    assert_eq!(
+        counted(engine, AdmissionResult::Passed),
+        2,
+        "the two placed: a turn is not counted again"
+    );
+}
+
 /// The admission of a pair's caller in these cases: every worker is
 /// admitted.
 #[derive(Debug)]
@@ -393,10 +606,10 @@ impl Sides {
         }
     }
 
-    /// One request of the band -100 over the two lists, which asks its
-    /// decode again where `later`.
-    fn request(&self, later: bool) -> PlaceRequest<'_> {
-        let lists = PairLists {
+    /// The two lists as a pair's caller hands them: every worker is
+    /// admitted, and its host holds neither side to places.
+    fn lists(&self) -> PairLists<'_> {
+        PairLists {
             prefill: self.published[0].lent(),
             decode: self.published[1].lent(),
             classes: &self.classes,
@@ -407,10 +620,15 @@ impl Sides {
             prefill_held: &[],
             decode_stalled: &[],
             decode_held: &[],
-        };
+        }
+    }
+
+    /// One request of the band -100 over the two lists, which asks its
+    /// decode again where `later`.
+    fn request(&self, later: bool) -> PlaceRequest<'_> {
         PlaceRequest {
             decode_again: later,
-            ..request(-100, 0, None, WorkerLists::Pair(lists))
+            ..request(-100, 0, None, WorkerLists::Pair(self.lists()))
         }
     }
 }
@@ -461,6 +679,119 @@ fn a_pair_books_its_prefill_to_its_send_and_its_decode_to_its_issue() {
     assert_eq!(counted(engine, AdmissionResult::Held), 1);
     assert_eq!(held(engine), (vec![4.0, 5.0], 3), "a held pair books none");
     drop((first, fitted));
+}
+
+/// A pair of a held band under `log-only` at a `share` under 1 takes the
+/// road of a pair whose admission holds requests. It is judged once, and
+/// a pass books its part on both pools under its lease, as under
+/// `enforce`. A pair with no room in this host's share of a pool is
+/// counted `would-hold` and placed at once, with no part booked.
+#[test]
+fn a_pair_under_log_only_at_a_share_under_one_books_as_under_enforce() {
+    // Two prefills of four sends each, and two decodes of eight: this
+    // host's half of the prefills' room is four.
+    let lines = json!([
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 8 },
+    ]);
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let engine = log_hosted(&logging(presets, 1, lines, 0.5));
+    let sides = Sides::two();
+    let place = || engine.place(&sides.request(false)).expect("a placement");
+    let mut first = place();
+    assert_eq!(counted(engine, AdmissionResult::Passed), 1, "judged once");
+    assert_eq!(
+        held(engine),
+        (vec![1.0, 1.0], 1),
+        "the prefill books, and the decode is a send"
+    );
+    first.sent(Side::Prefill);
+    assert_eq!(held(engine), (vec![1.0, 1.0], 0), "the prefill is a send");
+
+    // Three more pairs fill this host's half of the prefills' room, and
+    // the next does not pass: its decode is a send at its issue, and its
+    // prefill is in no line ahead of its send.
+    let fitted: Vec<_> = (0..3).map(|_| place()).collect();
+    assert_eq!(held(engine), (vec![4.0, 4.0], 3));
+    let over = place();
+    assert_eq!(counted(engine, AdmissionResult::Passed), 4);
+    assert_eq!(counted(engine, AdmissionResult::WouldHold), 1);
+    assert_eq!(held(engine), (vec![4.0, 5.0], 3), "it books none");
+    drop((first, fitted, over));
+}
+
+/// The decision of the request of seed `seed` that a controller asks
+/// `engine` for over `lists`, a single request's one list or a pair's
+/// two: a request of the held band, from a gateway that holds requests
+/// and states no ticket. The entry that issues no lease decides it, with
+/// the controller's word of the ask.
+fn asked(engine: &InProcess, lists: WorkerLists<'_>, seed: u64) -> Decision {
+    let asker = Asker {
+        ticket: None,
+        wait_left: None,
+        minted_under: 3 << LeaseId::MINTED_UNDER,
+        holds: true,
+        gateway: GatewayId(7),
+    };
+    let mut request = stated();
+    request.facts.priority = -100;
+    request.facts.seed = seed;
+    if matches!(lists, WorkerLists::Pair(_)) {
+        request.facts.phase = Phase::Prefill;
+    }
+    let asks = Asks {
+        members: lists,
+        ..Asks::of(request, None)
+    };
+    let document = engine.in_force();
+    let front = engine.under(&document);
+    let decided = front.decide_without_lease_beside(&asks, Some(&asker), Instant::now(), None);
+    decided.expect("a decision").0
+}
+
+/// A controller reads no `share`: its engine is built at the whole one.
+/// So at its deciding call a single request under `log-only` is counted
+/// once and keeps no booking, whatever share the spec states. A part
+/// that stayed booked at the half would leave the fifth ask no room.
+#[test]
+fn a_controllers_single_under_log_only_is_counted_once_and_keeps_no_booking() {
+    // Four workers of two sends each: the line's limit is eight, and a
+    // half of its room is four.
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let engine = served(&logging(stock("round_robin"), 1, lines, 0.5));
+    let members = PublishedList::new(pool(4));
+    for seed in 1..=6 {
+        let decided = asked(engine, WorkerLists::Single(members.lent()), seed);
+        assert!(decided.pick().is_some(), "no pick: {decided:?}");
+    }
+    assert_eq!(counted(engine, AdmissionResult::Passed), 6, "each once");
+    assert_eq!(counted(engine, AdmissionResult::WouldHold), 0);
+    assert_eq!(held(engine), (vec![0.0], 0), "nothing stays booked");
+}
+
+/// At a controller's deciding call a pair under `log-only` is counted
+/// once, by the judge of the entry, and keeps no booking, whatever share
+/// the spec states. The hold behind that entry answers for an admission
+/// that keeps a booking, and a controller's keeps one under `enforce`
+/// alone.
+#[test]
+fn a_controllers_pair_under_log_only_is_counted_once_and_keeps_no_booking() {
+    // Two prefills of four sends each, and two decodes of eight: a half
+    // of the prefills' room is four.
+    let lines = json!([
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 8 },
+    ]);
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let engine = served(&logging(presets, 1, lines, 0.5));
+    let sides = Sides::two();
+    for seed in 1..=6 {
+        let decided = asked(engine, WorkerLists::Pair(sides.lists()), seed);
+        assert!(decided.pick().is_some(), "no pick: {decided:?}");
+    }
+    assert_eq!(counted(engine, AdmissionResult::Passed), 6, "each once");
+    assert_eq!(counted(engine, AdmissionResult::WouldHold), 0);
+    assert_eq!(held(engine), (vec![0.0, 0.0], 0), "nothing stays booked");
 }
 
 /// A pair that sends its decode later books the decodes' part while the
@@ -806,27 +1137,59 @@ fn a_request_that_names_its_profile_is_held_by_its_bindings_admission() {
 
 /// A new request of a held band at a pool with no worker passes with
 /// nothing booked and takes no ticket: it is shed with no endpoint. It is
-/// counted as passed, where `log-only` counts `would-hold`.
+/// counted as passed, under `log-only` too, at either share.
 #[test]
 fn a_request_at_a_pool_with_no_worker_passes_with_nothing_booked() {
-    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
-    let engine = hosted(&holding(stock("round_robin"), 1, lines, 8));
-    let members = PublishedList::new(pool(0));
-    let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
-    let answer = engine.place(&request).map(|_| ());
-    assert!(
-        matches!(
-            answer,
-            Err(Unplaced::Shed {
-                reason: ShedReason::NoEndpoints,
-                ..
-            })
-        ),
-        "shed with no endpoint: {answer:?}"
-    );
-    assert_eq!(counted(engine, AdmissionResult::Passed), 1);
-    assert_eq!(counted(engine, AdmissionResult::Held), 0);
-    assert_eq!(held(engine), (vec![0.0], 0), "nothing is booked");
+    let lines = || json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let engines = [
+        hosted(&holding(stock("round_robin"), 1, lines(), 8)),
+        log_hosted(&logging(stock("round_robin"), 1, lines(), 0.5)),
+        log_hosted(&logging(stock("round_robin"), 1, lines(), 1.0)),
+    ];
+    for engine in engines {
+        let members = PublishedList::new(pool(0));
+        let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        let answer = engine.place(&request).map(|_| ());
+        assert!(
+            matches!(
+                answer,
+                Err(Unplaced::Shed {
+                    reason: ShedReason::NoEndpoints,
+                    ..
+                })
+            ),
+            "shed with no endpoint: {answer:?}"
+        );
+        assert_eq!(counted(engine, AdmissionResult::Passed), 1);
+        assert_eq!(counted(engine, AdmissionResult::Held), 0);
+        assert_eq!(counted(engine, AdmissionResult::WouldHold), 0);
+        assert_eq!(held(engine), (vec![0.0], 0), "nothing is booked");
+    }
+}
+
+/// The step holds its caller's word of the admission to the lines' own:
+/// a caller that says an admission keeps a booking which keeps none is
+/// stopped, in a build that checks its debug words. The cases run in one.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "the caller read the lines' word")]
+fn the_step_holds_its_callers_word_to_the_lines_own() {
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let engine = log_hosted(&logging(stock("round_robin"), 1, lines, 1.0));
+    let document = engine.in_force();
+    let admitted = document.spec.engine().admitted();
+    let lines = admitted.expect("an admission is on").lines(0, MODEL);
+    let lines = lines.expect("the admission's lines for the model");
+    let facts = RequestFacts {
+        model: MODEL,
+        priority: -100,
+        ..RequestFacts::default()
+    };
+    let own = engine.under(&document);
+    let now = Instant::now();
+    drop(super::step(
+        own, &lines, &facts, FIRST, None, None, now, true,
+    ));
 }
 
 /// A ticket that waits across a pushed spec keeps its place under the

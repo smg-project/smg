@@ -524,6 +524,9 @@ A queue that a controller answers still reads `Unplaced::Queued`.
 A ticket that is on file no more has its turn at once, and giving it up twice is safe.
 A ticket handed back with a request of another model is given up, and that request is judged as a new one.
 
+A ticket handed back before its turn is answered `Unplaced::Held` again, with the wait it has left.
+Handed back under another admission before its turn, it is given up, and its request is judged as a new one.
+
 A turn has the bound a lease has for its dispatch, five seconds.
 A request placed later than that finds its ticket ended: it is judged as a new one and may wait again, for the wait its first ticket was told.
 A request whose admission a later spec renamed or replaced passes at its turn with nothing booked.
@@ -935,7 +938,7 @@ These calls belong to a host's own code, not to a spec.
 
 - The host hands the name to `InProcess::place_overriding`, beside the request.
   It reads the name where its client states it.
-  The engine reads no header for it.
+  The placing calls read no header for it.
 
 - Under a binding that says `override: allowed`, the named profile decides the request.
   Under any other binding the call places the request as `InProcess::place` does.
@@ -957,6 +960,9 @@ These calls belong to a host's own code, not to a spec.
 
 - `InProcess::takes_profile_names` says whether a binding of the spec in force says `override: allowed`: one load.
   A host reads its client's name only where it answers true.
+
+- `InProcess::named_profile` reads the name for a host, from the header the host names, where that word is true.
+  A value over 256 bytes, the longest a frame carries, is handed on as the name of no profile, so the host's engine and its controller answer alike.
 
 **A pair's canary.**
 

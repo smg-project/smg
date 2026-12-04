@@ -63,6 +63,10 @@ pub(crate) fn demand_facts(
         host_pipeline: *host_pipeline,
         window: *window,
         decoding,
+        // No field of the block states it: a row's labels do, and its
+        // worker's object answers for them where a host states its rows'
+        // fixed facts.
+        realtime: false,
     })
 }
 

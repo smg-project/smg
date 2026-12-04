@@ -7,9 +7,12 @@ use std::time::Instant;
 use smg_worker::{identity::basic::ConnectionMode, model_card::ModelCard};
 
 use super::*;
-use crate::engine::{
-    decision::ShedReason,
-    in_process::place::{Prompt, Unplaced},
+use crate::{
+    document::spec::Bounds,
+    engine::{
+        decision::ShedReason,
+        in_process::place::{Prompt, Unplaced},
+    },
 };
 
 /// `document` with its first binding held to the workers that carry
@@ -209,9 +212,9 @@ fn a_worker_registered_again_without_the_label_leaves_the_line_at_the_next_pass(
 
 /// A list none of whose workers carries the labels is a pool with no
 /// worker, as a list that stands empty is, and not a pool whose workers
-/// are not counted. Its line has no room: a request of a held band is
-/// counted as one the admission would hold, ahead of the shed that its
-/// binding's labels make.
+/// are not counted. Its line has no room, and a request of a held band
+/// passes with nothing booked, as at any pool with no worker: it is
+/// counted as passed, ahead of the shed that its binding's labels make.
 #[test]
 fn a_cut_that_keeps_no_worker_is_a_pool_with_no_worker() {
     let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
@@ -226,7 +229,7 @@ fn a_cut_that_keeps_no_worker_is_a_pool_with_no_worker() {
     };
     assert_eq!(engine.place(&request).err(), Some(shed));
     assert_eq!(lines_of(engine), [(0.0, 0.0, 0)]);
-    assert_eq!(counted(engine, Some(-100)), (0, 1), "no worker, no room");
+    assert_eq!(counted(engine, Some(-100)), (1, 0), "no worker: it passes");
     let spec = engine.spec();
     let admitted = spec.engine().admitted().expect("an admission is on");
     let lines = admitted.lines(0, MODEL).expect("the admission's lines");
@@ -297,4 +300,97 @@ fn a_pairs_lines_count_the_workers_of_each_side_that_carry_the_labels() {
     assert_eq!(counted(engine, Some(-100)), (2, 1), "both lines are full");
     assert_eq!(lines_of(engine), [(3.0, 2.0, 2), (3.0, 2.0, 1)]);
     drop((first, third));
+}
+
+/// The pair twin of [`long_held`]: the stock pair of two rotations, stated
+/// by two bindings. The first asks a prompt of eight tokens or more, holds
+/// its workers to `tier=gold` and names the admission `batch`, with
+/// `lines`. The second takes every other pair: it lists no label and names
+/// no admission.
+fn long_held_pairs(lines: Value) -> PolicySpec {
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let mut document = gold(admitting(presets, 1, lines));
+    let mut rest = document.bindings[0].clone();
+    rest.matcher.labels.clear();
+    rest.admission = None;
+    document.bindings[0].matcher.prompt_tokens = Some(Bounds {
+        min: Some(8),
+        max: None,
+    });
+    document.bindings.push(rest);
+    document
+}
+
+/// A fact of the request chooses a pair's labels beside an admission too,
+/// where one of the model's two pair bindings names the admission and the
+/// other names none. A short pair is the second binding's: it is judged by
+/// nobody and takes each worker of its two lists in its turn, and its send
+/// to a worker of the cut is in that side's line. A long pair is the
+/// labelled binding's: it is judged over the labelled cut of each side,
+/// and held to it.
+#[test]
+fn a_pair_of_a_binding_that_names_no_admission_goes_by_its_own_labels() {
+    let lines = json!([
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+    ]);
+    let engine = holding(&long_held_pairs(lines));
+    // The prefill at 0 carries the label, and the decode at 1.
+    let prefills = tiered_side("prefill", WorkerType::Prefill, &[true, false]);
+    let decodes = tiered_side("decode", WorkerType::Decode, &[false, true]);
+    let published = [&prefills, &decodes].map(|list| PublishedList::new(Arc::clone(list)));
+    let classes = PartnerClasses::number(2, [&[0_u32, 1][..]; 2]);
+    let place = |list: &[Arc<dyn Worker>], worker: &Arc<dyn Worker>| {
+        let mut listed = list.iter();
+        listed.position(|listed| Arc::ptr_eq(listed, worker))
+    };
+    let sent = |tokens: &'static [u32]| {
+        let lists = PairLists {
+            prefill: published[0].lent(),
+            decode: published[1].lent(),
+            classes: &classes,
+            admission: &Open,
+            prefill_places: None,
+            decode_places: None,
+            prefill_stalled: &[],
+            prefill_held: &[],
+            decode_stalled: &[],
+            decode_held: &[],
+        };
+        let prompt = Prompt {
+            tokens: Some(tokens),
+            ..Prompt::NONE
+        };
+        let request = PlaceRequest {
+            prompt,
+            ..request(-100, 0, WorkerLists::Pair(lists))
+        };
+        let mut placement = engine.place(&request).expect("a placement");
+        placement.sent(Side::Prefill);
+        placement.sent(Side::Decode);
+        let decode = placement.decode.as_ref();
+        let pair = (
+            place(&prefills, &placement.worker),
+            decode.and_then(|decode| place(&decodes, decode)),
+        );
+        (pair, placement)
+    };
+    // Two short pairs take one turn round each list: one send a side goes
+    // to the worker that carries the label.
+    let short: Vec<_> = (0..2).map(|_| sent(&[7; 7])).collect();
+    for side in [0, 1] {
+        let of_side = |pair: &(Option<usize>, Option<usize>)| [pair.0, pair.1][side];
+        let mut took: Vec<_> = short.iter().map(|(pair, _)| of_side(pair)).collect();
+        took.sort_unstable();
+        assert_eq!(took, [Some(0), Some(1)], "side {side}");
+    }
+    assert_eq!(counted(engine, Some(-100)), (0, 0), "judged by nobody");
+    assert_eq!(lines_of(engine), [(1.0, 4.0, 1), (1.0, 4.0, 1)]);
+    // A long pair is the labelled binding's: it is judged against the
+    // lines the short ones moved, and held to the cut of each side.
+    let long = sent(&[7; 8]);
+    assert_eq!(long.0, (Some(0), Some(1)));
+    assert_eq!(counted(engine, Some(-100)), (1, 0));
+    assert_eq!(lines_of(engine), [(2.0, 4.0, 1), (2.0, 4.0, 1)]);
+    drop((short, long));
 }

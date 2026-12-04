@@ -1,9 +1,9 @@
-"""Credential redaction for TokenSpeed server args before they leave the engine.
+"""Credential redaction for the server args a servicer reports in ``GetServerInfo``.
 
-Both servicer launchers (Python and Rust) serialize ``dataclasses.asdict(server_args)``
-into ``GetServerInfo``. The in-engine RL control key (``rl_control_api_key``) and tokens
-such as ``hf_token`` must never reach the gateway, so both run the serialized form through
-:func:`redact_secrets`.
+A servicer that reports its engine's server args whole runs their serialized form
+through :func:`redact_secrets` in both launchers (Python and Rust). A credential among
+them, such as the in-engine RL control key (``rl_control_api_key``) or a token such as
+``hf_token``, must never reach the gateway.
 """
 
 from __future__ import annotations

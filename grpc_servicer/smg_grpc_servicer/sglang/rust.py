@@ -67,6 +67,7 @@ from smg_grpc_servicer.constrained_decoding import (
 )
 from smg_grpc_servicer.mm_item_limits import MM_ITEM_LIMITS_KEY, sglang_item_limits
 from smg_grpc_servicer.pd_pairing import pairing_protocol_from_env
+from smg_grpc_servicer.redact import redact_secrets
 
 # The lifecycle's defaults and the switch's choices, re-exported: this
 # launcher's own documented values.
@@ -89,6 +90,7 @@ from smg_grpc_servicer.rust_lifecycle import (  # noqa: F401
     servicer_switch,
 )
 from smg_grpc_servicer.sglang import METRICS_HOST_ENV, METRICS_PORT_ENV
+from smg_grpc_servicer.sglang.compat import redact_engine_secrets
 from smg_grpc_servicer.sglang.config_view import EngineConfigView
 from smg_grpc_servicer.sglang.lora import PreloadedLoras
 from smg_grpc_servicer.sglang.model_artifacts import (
@@ -222,9 +224,9 @@ def model_facts(server_args: Any, model_config: Any | None = None) -> dict[str, 
 
 def server_facts(server_args: Any, model_config: Any | None = None) -> dict[str, Any]:
     """``SglangGrpcServer`` keyword arguments for ``GetServerInfo`` and
-    ``GetLoads``: the server args as the Router's label source (with the
-    operator's pairing protocol, as the Python servicer adds it), the
-    admission window and the data-parallel width."""
+    ``GetLoads``: the server args, less their credentials, as the Router's
+    label source (with the operator's pairing protocol, as the Python servicer
+    adds it), the admission window and the data-parallel width."""
     try:
         import msgspec
 
@@ -239,7 +241,7 @@ def server_facts(server_args: Any, model_config: Any | None = None) -> dict[str,
         args_dict = dataclasses.asdict(server_args)
     else:
         args_dict = dict(getattr(server_args, "__dict__", {}))
-    args_dict = _json_safe(args_dict)
+    args_dict = redact_secrets(_json_safe(redact_engine_secrets(args_dict)))
     if model_config is not None:
         from smg_grpc_servicer.sglang.mm_defaults import encoder_dtype
 

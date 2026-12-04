@@ -32,8 +32,8 @@ const LOCAL_OWNED_BY: &[&str] = &["sglang", "vllm", "trtllm", "nvidia"];
 
 /// Fetch `/v1/models` and check the `owned_by` field of the first model.
 /// Returns `Some("sglang")`, `Some("vllm")`, etc. if recognized as a local
-/// backend, or `None` if the response is missing, not parsable, or the
-/// `owned_by` value does not match a known local backend.
+/// backend, or `None` if the response is missing, a redirect, not parsable,
+/// or the `owned_by` value does not match a known local backend.
 async fn probe_models_owned_by(
     url: &str,
     timeout_secs: u64,
@@ -49,7 +49,9 @@ async fn probe_models_owned_by(
         req = req.bearer_auth(key);
     }
     let resp = req.send().await.ok()?;
-    if resp.status().is_server_error() {
+    // The client follows no redirect: a redirect answer lists no model.
+    let status = resp.status();
+    if status.is_server_error() || status.is_redirection() {
         return None;
     }
     let body: serde_json::Value = resp.json().await.ok()?;

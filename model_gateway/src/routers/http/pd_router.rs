@@ -2883,11 +2883,13 @@ impl PDRouter {
             // Non-streaming response
             // Under a spec that limits tokens, the decode's whole body
             // states the answer's tokens on the decode's end, ahead of the
-            // report below. A pair states them on that end alone.
+            // report below. A pair states them on that end alone. The route
+            // makes the reader's test first, on the handle it holds for
+            // that report.
             let end = RequestEnd::of(&decode_guard);
             let stated = |decode_body: &[u8]| {
-                if status.is_success() {
-                    let callers = self.policy_registry.callers();
+                let callers = self.policy_registry.callers();
+                if status.is_success() && usage::end_takes(&end, callers) {
                     let samples = Some(context.samples);
                     usage::read_whole(context.route, decode_body, None, &end, callers, samples);
                 }
@@ -3044,28 +3046,28 @@ impl PDRouter {
         } else {
             inputs
         };
-        let ask = match &decider {
-            placement::Decider::Controller(asking) => {
-                self.ask_pd_pair(asking, model_id, inputs, stated())
-            }
-            placement::Decider::Here(_) => None,
-        };
-        let mut asked = match ask {
-            Some(ask) => Some(ask.await),
-            None => None,
-        };
-        // Where the gateway's own engine decides, a pair an admission of
-        // the spec holds waits for its turn here and is asked again with
-        // its ticket. The hold comes first: the prefill admission asks the
-        // engine as the pair arrives, and a held pair leaves it there,
-        // ahead of its queue. A pair that had its turn takes its slot like
-        // any pair.
-        let lends = own.0.is_some() && matches!(decider, placement::Decider::Here(_));
+        // A pair an admission of the spec holds waits for its turn here,
+        // whoever decides, and is asked again with its ticket: a controller
+        // is asked at each round. The hold comes first: the prefill
+        // admission asks the engine as the pair arrives, and a held pair
+        // leaves it there, ahead of its queue. A pair that had its turn
+        // takes its slot like any pair.
+        let lends = own.0.is_some();
         let mut hold = placement::RequestHold::default();
         let ((prefill, decode), prefill_ahead) = loop {
             let inputs = PlacementInputs {
                 hold: lends.then_some(&hold),
                 ..inputs
+            };
+            let ask = match &decider {
+                placement::Decider::Controller(asking) => {
+                    self.ask_pd_pair(asking, model_id, inputs, stated())
+                }
+                placement::Decider::Here(_) => None,
+            };
+            let mut asked = match ask {
+                Some(ask) => Some(ask.await),
+                None => None,
             };
             let mut ran = false;
             let acquired = acquire_prefill(
@@ -3358,10 +3360,13 @@ impl PDRouter {
         let hook = Self::decode_chunk_hook(prefill_logprobs, return_logprob);
         // The relay tells the decode's end through the handle of its guard,
         // asked here ahead of the guard's move. Under a spec that limits
-        // tokens the stream is scanned for that end's tokens.
+        // tokens the stream is scanned for that end's tokens. The route
+        // makes the reader's test first, on the handle it just made.
         let end = RequestEnd::of(&decode_guard);
         let callers = self.policy_registry.callers();
-        let usage = usage::StreamUsageObserver::for_readers(None, source.route(), &end, callers);
+        let usage = usage::end_takes(&end, callers)
+            .then(|| usage::StreamUsageObserver::for_readers(None, source.route(), &end, callers))
+            .flatten();
         relay_streaming_body(
             stream,
             Relay {
@@ -13758,7 +13763,7 @@ mod stated_id;
 #[path = "../../../tests/unit/routers/http/pd_router/kv_params_splice.rs"]
 mod kv_params_splice;
 
-// A token count that an admission of the policy spec holds.
+// A token count and a pair that an admission of the policy spec holds.
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/pd_router/holds.rs"]
 mod holds;

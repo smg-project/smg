@@ -177,8 +177,8 @@ impl<M: RequestMaker> Maker for M {}
 /// which decides a request whose binding lists no label as it stands, with
 /// its cells where its profile reads a signal. A request that a limit of
 /// its admission refuses is shed ahead of both, and decided no further
-/// ([`admitted::charge`]). A request that an
-/// admission holds under `enforce` is answered or decided by the hold
+/// ([`admitted::charge`]). A request held by an
+/// admission that keeps a booking is answered or decided by the hold
 /// ([`hold::single`]), behind the judge's answer. So the decision every
 /// other request takes holds no instruction of an admission. A document of
 /// signals alone pays the one test it paid, of the word that says either
@@ -194,19 +194,22 @@ impl<M: RequestMaker> Maker for M {}
 /// signal pays the labels' test, this function's first.
 ///
 /// `maker` is the request's own, taken as a trait object, so this function
-/// is compiled once ([`Maker`]). `late` is handed on with it
-/// ([`Loaded::decide_into`]).
+/// is compiled once for each kind of asker ([`Maker`]). `late` is handed
+/// on with it ([`Loaded::decide_into`]). `asker` is for the hold alone: a
+/// controller's word of the ask ([`hold::Asker`]), or a host's own value
+/// of no size ([`hold::NoAsker`]), for which its call passes no word.
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "what the decision of a request with no cells takes, and the word its shadow said"
+    reason = "what the decision of a request with no cells takes, its host's word of the hold, and the word its shadow said"
 )]
-pub(super) fn decide<'a>(
+pub(super) fn decide<'a, 'k>(
     own: Loaded<'_, '_>,
     request: &mut Request<'a>,
     members: &'a PoolMembers,
     maker: &dyn Maker,
     late: Option<&Made<'_, '_>>,
+    asker: impl Into<Option<&'k hold::Asker>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
     said: &mut Option<Shadowed>,
@@ -225,12 +228,15 @@ pub(super) fn decide<'a>(
                     return refused;
                 }
             }
-            // An admission that holds requests answers a request of a
+            // An admission that keeps a booking answers a request of a
             // band it holds, and decides one that passes
             // ([`hold::single`]).
             let judged = admitted::judge(own, &request.facts, &[members], loads, now);
             if let Some(lines) = judged {
-                return hold::single(own, lines, request, members, maker, late, loads, now, said);
+                let asker = asker.into();
+                return hold::single(
+                    own, lines, request, members, maker, late, asker, loads, now, said,
+                );
             }
         }
         return binding_labels::decide(own, request, members, maker, late, loads, now, said);

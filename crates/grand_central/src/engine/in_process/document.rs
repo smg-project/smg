@@ -73,8 +73,8 @@ pub(super) enum PairBeside {
     /// counted.
     Shadows,
     /// The document turns an admission on, and none of its admissions
-    /// holds requests (`mode: log-only`): a pair's first decision is
-    /// judged ahead of it, out of line
+    /// keeps a booking (`mode: log-only` at the whole `share`): a pair's
+    /// first decision is judged ahead of it, out of line
     /// ([`admitted::pair`](super::admitted::pair)), and the pair is then
     /// decided as any pair is. The sides' shadows are asked where a
     /// binding names one.
@@ -84,6 +84,13 @@ pub(super) enum PairBeside {
     /// does the decode call of a pair that booked its part. Every pair's
     /// first decision is judged as under [`Self::Judges`]. The sides'
     /// shadows are asked where a binding names one.
+    ///
+    /// An admission under `log-only` at a `share` under 1 keeps a booking
+    /// as one that holds requests does
+    /// ([`Hold::keeps`](crate::engine::framework::admission::Hold::keeps)),
+    /// and its document takes this word too. What this module says of a
+    /// document that holds requests, on the road of a pair and on the
+    /// road of a lease's words, it says of such a document as well.
     Holds,
 }
 
@@ -114,10 +121,9 @@ pub(in crate::engine) struct InForce {
     /// Under a sessions rule beside which no stage and no count of sends
     /// takes a word on a lease, such a pick of a whole pass costs its
     /// request no lease either ([`super::single::issued`]), and a place one
-    /// pick decided is its request's whole answer where its worker reads
-    /// ready a second time ([`super::single::still_ready`]). Where it does
-    /// not, the pick is noted and takes its lease. A decision asks it by the
-    /// table's word of its pick ([`Self::hears_leases_of`]).
+    /// pick decided is its request's whole answer, with no second read of
+    /// its worker. A decision asks it by the table's word of its pick
+    /// ([`Self::hears_leases_of`]).
     hears_beside_table: EventSet,
     /// Whether a place one pick decided may not be the whole of what the
     /// document asks of its request: a stage, a count of sends or the
@@ -126,7 +132,6 @@ pub(in crate::engine) struct InForce {
     /// once, here: a place tests this word once, and under a document that
     /// asks neither it is the whole answer behind that test. Under one whose
     /// table alone takes a word, a place is the whole answer all the same
-    /// where its worker reads ready a second time
     /// ([`Self::hears_beside_table`]).
     pub(super) leases_or_samples: bool,
     /// Whether a count of sends is all that takes a word of a lease under
@@ -230,7 +235,7 @@ pub(in crate::engine) struct InForce {
     /// read once, here: a pair's decision pays one test of this word for
     /// a shadow and for an admission.
     pub(super) pair_beside: PairBeside,
-    /// The bands that the document's admissions which hold requests hold,
+    /// The bands that the document's admissions which keep a booking hold,
     /// as one range, both ends inclusive
     /// ([`Admitted::held_bands`](crate::engine::framework::admission::Admitted::held_bands)):
     /// an empty range where none does. Read behind [`Self::pair_beside`]
@@ -388,6 +393,22 @@ pub(super) enum SingleFirst {
     /// target source ([`AppliedSpec::names_target`]), and the request's
     /// number is read ahead of a decision.
     Target,
+    /// Whether the request states a key of its place's sessions rule,
+    /// ahead of the request's maker. One pick decides every single place
+    /// the document names for a request that states none
+    /// ([`Engine::singles_alone_unkeyed`](crate::engine::Engine::singles_alone_unkeyed)),
+    /// the session table alone takes a word of a lease
+    /// ([`InForce::hears_beside_table`]), and the document keeps no sample.
+    /// The table has no word for a request that states no key, so its pick
+    /// is the whole of what the document asks of it, and nothing of it is
+    /// built. A request that states a key is its rule's: it is made with
+    /// the key that test derived, and decided. A request that is not plain,
+    /// or that states a route's rule, is asked a decision.
+    ///
+    /// It stands between the two words beside it: the call's out-of-line
+    /// arm reads the three by one comparison with the middle one
+    /// (`place::first_ahead`).
+    Key,
     /// The request's place by its picker's draw of two rows, ahead of the
     /// request's maker: that draw decides every single place the document
     /// names ([`Engine::singles_drawn`](crate::engine::Engine::singles_drawn)),
@@ -511,6 +532,11 @@ impl InForce {
             SingleFirst::Place
         } else if draws && (engine.singles_drawn() || drawn_by_request) {
             SingleFirst::Drawn
+        } else if !samples
+            && !hears_beside_table.intersects(EventSet::LEASE)
+            && engine.singles_alone_unkeyed()
+        {
+            SingleFirst::Key
         } else {
             SingleFirst::Decision
         };
@@ -792,11 +818,11 @@ impl InForce {
             || (keyed && self.hears.intersects(EventSet::LEASE))
     }
 
-    /// Whether an admission of the document that holds requests may hold
+    /// Whether an admission of the document that keeps a booking may hold
     /// a request of the band `priority`: the band lies in the one range
     /// over those admissions' bands. A request of a band outside it is
     /// held by none of them, and is decided as under a document that
-    /// holds nothing.
+    /// keeps none.
     #[inline]
     pub(super) const fn holds_band(&self, priority: i32) -> bool {
         self.held_bands.0 <= priority && priority <= self.held_bands.1

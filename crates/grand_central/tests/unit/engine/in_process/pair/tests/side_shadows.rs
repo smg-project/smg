@@ -809,21 +809,25 @@ pub(super) fn sticky(document: &mut PolicySpec) {
 }
 
 /// Beside a side its binding's sessions rule placed, the side's shadow is
-/// not asked: a shadow's run is put to no sessions rule and to no picker's
-/// assignment, and its bare profile beside a key's pin would say nothing
-/// true of the profile. So a keyed pair under a rule counts each named
-/// side as skipped: the key's first pair, and the next behind it. The
-/// host's request states a key. Its decode decided again is the rule's
-/// too, and counts its shadow as skipped.
+/// put to the rule too, from what its live side read of the key: its
+/// bare profile beside a key's pin would say nothing true of the profile.
+/// The key's first pair finds no pin, and each side's shadow places by
+/// its own stages, another worker than its live side's. The next pair of
+/// the key follows the pins the first one claimed, and each shadow
+/// follows them as its live side does. The host's request states a key.
+/// Its decode decided again is the rule's too: the call follows the key's
+/// pin, and so does its shadow. A shadow that follows a pin asks its
+/// picker nothing, as its live side asks none.
 #[test]
-fn a_keyed_pair_under_a_sessions_rule_counts_each_side_as_skipped() {
+fn a_keyed_pair_under_a_sessions_rule_counts_each_side_by_its_shadows_word() {
     let next = [Some(Rule::Place(1)); 2];
     let (host, seen) = shadowing((2, 2), [Rule::Place(0); 2], next, sticky);
-    for pairs in 1..=2 {
-        assert_eq!(host.picked(&paired(&host).decision), (0, 0));
-        assert_eq!(side_kinds(&host), [[0, 0, 0, pairs]; 2]);
-    }
-    assert_eq!(seen.asks(), [0, 0]);
+    assert_eq!(host.picked(&paired(&host).decision), (0, 0));
+    assert_eq!(side_kinds(&host), [[0, 1, 0, 0]; 2], "no pin to follow");
+    assert_eq!(seen.asks(), [1, 1], "each shadow's own picker places");
+    assert_eq!(host.picked(&paired(&host).decision), (0, 0));
+    assert_eq!(side_kinds(&host), [[1, 1, 0, 0]; 2], "the key's pins");
+    assert_eq!(seen.asks(), [1, 1], "a pin is followed with no picker");
 
     let classes = every(2, 2);
     let (asks, now) = (host.asks(&classes, true), Instant::now());
@@ -831,7 +835,7 @@ fn a_keyed_pair_under_a_sessions_rule_counts_each_side_as_skipped() {
     let held = target_at(&first.decision, 0);
     let again = decode_again(&host, &asks, (&first, &held), now);
     assert!(again.lease.is_some(), "the call issues the decode");
-    assert_eq!((again_kinds(&host), seen.asks()), ([0, 0, 0, 1], [0, 0]));
+    assert_eq!((again_kinds(&host), seen.asks()), ([1, 0, 0, 0], [1, 1]));
 }
 
 /// A request with no key under a sessions rule is placed by its sides'
@@ -1626,10 +1630,14 @@ fn a_veto_beside_a_side_whose_shadow_shows_its_rows_is_written_into_them() {
             asked[0] + asked[1],
             "{preset}: {said:?}"
         );
-        // Under `manual` the picker's assignment places each side, and a
-        // side so placed has no shadow decision yet: none is asked.
-        let none_asked = asked[0] + asked[1] == 0;
-        assert_eq!(none_asked, preset == "manual", "{preset}: {said:?}");
+        // No preset leaves both sides unasked. Under `manual` the
+        // picker's assignment places each side, and each side's shadow
+        // is placed by it too, under its own scope: every decision asks
+        // both.
+        assert!(asked[0] + asked[1] > 0, "{preset}: {said:?}");
+        if preset == "manual" {
+            assert_eq!(asked, [16, 16], "{preset}: {said:?}");
+        }
         for (rows, _, stalled) in &handed {
             assert!([2, 3].contains(rows), "{preset}");
             assert_eq!(stalled, &[0], "{preset}: the veto is in the rows");

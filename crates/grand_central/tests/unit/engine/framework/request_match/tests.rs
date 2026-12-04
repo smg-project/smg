@@ -776,20 +776,16 @@ fn lacks_in(document: &PolicySpec, catalog: &StageRegistry) -> Option<(String, &
 }
 
 /// A document that matches by a fact of the request holds one profile
-/// that reads a hash ring, where the ring places by a request's heads
-/// (`consistent-hash` with `prefix_tokens`), bound or not. A second in the
-/// names' order is refused by its own path, and so is one that places by
-/// the routing key's own text, each in its own words. The one profile
-/// stands beside one that reads who holds a prompt. A document that states
-/// no request field takes every one of them.
+/// that reads a hash ring, bound or not: one whose ring places by a
+/// request's heads (`consistent-hash` with `prefix_tokens`), or one whose
+/// ring places by the routing key's own text. A second in the names' order
+/// is refused by its own path, whichever of the two forms each has. The
+/// one profile stands beside one that reads who holds a prompt. A document
+/// that states no request field takes every one of them.
 #[test]
-fn one_profile_that_reads_a_ring_by_heads_stands_beside_a_request_match() {
+fn one_profile_that_reads_a_ring_stands_beside_a_request_match() {
     const SECOND: &str =
         "a second profile that reads a hash ring in a document that matches by a fact of the request";
-    const BY_KEY: &str = concat!(
-        "a hash ring that places by the routing key in a document that matches by a fact of ",
-        "the request"
-    );
     let stock = StageRegistry::builtin();
     let lacks = |bindings: &str, profiles: &[(&str, &str)]| {
         lacks_in(&with_presets(bindings, profiles), &stock)
@@ -803,17 +799,30 @@ fn one_profile_that_reads_a_ring_by_heads_stands_beside_a_request_match() {
     let second = Some(("profiles.zone".to_owned(), SECOND));
     assert_eq!(lacks(sized, &[by_heads, ("zone", "prefix_hash")]), second);
     assert_eq!(lacks(&bound, &[by_heads, ("zone", "prefix_hash")]), second);
-    // One that places by the routing key's text: alone, behind the one by
-    // heads and ahead of it. It counts for no second.
-    let plain = |name: &str| Some((format!("profiles.{name}"), BY_KEY));
-    assert_eq!(
-        lacks(sized, &[("ring", "consistent_hashing")]),
-        plain("ring")
-    );
+    // One that places by the routing key's text is the one too, bound or
+    // not: over the stock catalog, over one that keys a request by the
+    // request's own binding, and over one that lends its ring.
+    let by_key = ("ring", "consistent_hashing");
+    let others = [
+        StageRegistry::builtin().keying_by_binding(),
+        StageRegistry::builtin().lending_rings(),
+    ];
+    for bindings in [sized, bound.as_str()] {
+        assert_eq!(lacks(bindings, &[by_key]), None, "{bindings}");
+        let document = with_presets(bindings, &[by_key]);
+        for catalog in &others {
+            assert_eq!(lacks_in(&document, catalog), None, "{bindings}");
+        }
+    }
+    // Beside the one by heads it is the second, behind it and ahead of
+    // it, and so is a second of its own form.
+    let second_at = |name: &str| Some((format!("profiles.{name}"), SECOND));
     let behind = [by_heads, ("zone", "consistent_hashing")];
-    assert_eq!(lacks(&bound, &behind), plain("zone"));
+    assert_eq!(lacks(&bound, &behind), second_at("zone"));
     let ahead = [("key", "consistent_hashing"), by_heads];
-    assert_eq!(lacks(&bound, &ahead), plain("key"));
+    assert_eq!(lacks(&bound, &ahead), second_at("ring"));
+    let twice = [by_key, ("zone", "consistent_hashing")];
+    assert_eq!(lacks(&bound, &twice), second_at("zone"));
     // A shadow's profile counts: the one may be a binding's shadow, and a
     // second beside it is refused.
     let shadowed = format!(r#"{},"shadow":"ring"}}"#, &sized[..sized.len() - 1]);
@@ -952,6 +961,44 @@ fn a_matched_model_is_stated_the_heads_of_its_one_ring_profile() {
     // A document that holds no profile that reads a ring.
     let none = engine_of(&sized("ahead-*", "first", "second"));
     assert!(none.states_head_places("ahead-1", Phase::Single).is_none());
+}
+
+/// The one profile that reads a ring beside a request match may place by
+/// the routing key's own text. Then the model's answer is the word of the
+/// key's place: a host states every request of the model where its key
+/// stands on the lent ring, whichever binding names the profile and
+/// whichever takes a request, and no head's place. A matched model none of
+/// whose bindings reads the ring is stated neither.
+#[test]
+fn a_matched_model_is_stated_the_key_place_of_its_one_ring_profile() {
+    let sized = |model: &str, long: &str, rest: &str| {
+        format!(
+            r#"{{"match":{{"model":"{model}","prompt_tokens":{{"min":4096}}}},"profile":"{long}"}},
+               {{"match":{{"model":"{model}"}},"profile":"{rest}"}}"#
+        )
+    };
+    let bindings = [
+        sized("ahead-*", "ring", "second"),
+        sized("behind-*", "second", "ring"),
+        sized("other-*", "first", "third"),
+        r#"{"match":{"model":"*"},"profile":"ring"}"#.to_owned(),
+    ];
+    let document = with_presets(&bindings.join(","), &[("ring", "consistent_hashing")]);
+    let engine = document.validate().expect("the document validates");
+    for (model, keyed) in [
+        ("ahead-1", true),
+        ("behind-1", true),
+        ("other-1", false),
+        ("whole-1", true),
+    ] {
+        assert_eq!(
+            engine.states_key_place(model, Phase::Single),
+            keyed,
+            "{model}"
+        );
+        let rule = engine.states_head_places(model, Phase::Single);
+        assert!(rule.is_none(), "{model}");
+    }
 }
 
 /// Over the catalog of a host that lends its ring, the one profile that
