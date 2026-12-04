@@ -69,6 +69,18 @@ A host's registration and removal steps write rows at a membership door, `worker
 - A patch of a row's labels moves no word of it.
   The row keeps its bit under a label that says another, until the worker's next registration states the label's word.
 
+- It reads whether the worker processes media by reference, and whether by the gateway's own pipeline, by the worker crate's rule for a worker (`smg_worker::labels::accepts_media_refs` and `runs_gateway_pipeline`).
+  The standing row has no word in either.
+
+- That rule reads the worker's runtime, its wire and its `mm_processor` label.
+  A gateway's own selection reads a worker by the same rule, which its own file states: the rule stands in two places.
+
+- A registration by the `RegisterWorker` call states those two itself, among its demand facts (`WorkerSpec.demand_facts`).
+  A block it states is the row's, whole, and one it leaves out keeps the row's.
+
+- A patch of a row's labels moves neither word.
+  The row keeps both under a label that says others, until the worker's next registration.
+
 - The steps of [Running worker jobs over a local store](#running-worker-jobs-over-a-local-store) call the door.
   A controller built with the `discovery` feature runs them for the workers its discovery finds.
 
@@ -236,6 +248,9 @@ A job's earlier steps have refusals of their own.
 - So is whether a found worker takes images.
   A standing rank fails the later attempt where its row's word is not its label's, and an `Upsert` job lays the ranks then.
 
+- So are a found worker's two words on media by reference.
+  A standing rank fails the later attempt where its row's words are not the worker's own, and an `Upsert` job lays the ranks then.
+
 - An `Upsert` write takes away the engine's standing rows that the job's workers do not state.
   Another maker's row among them refuses the write, and nothing is written.
 
@@ -251,6 +266,8 @@ A job's earlier steps have refusals of their own.
   The widest can move by a card's own change, or by a label that a card reads its window from.
 
 - So is one whose `supports_vision` label moves whether the worker takes images: to `false`, or away from it.
+
+- So is one whose `mm_processor` label moves whether the worker processes media by reference, or by which pipeline.
 
 - One that changes the role, the wire or the models is the URL's next life, and the worker takes a new id.
 

@@ -438,6 +438,13 @@ The stock image holds neither command, so the provider cannot start there: run i
 
 - A registration whose label moves that word writes the row in place, as one that moves the window does.
 
+- A found worker's row states whether the worker processes media by reference, and whether by the gateway's own pipeline.
+  The controller reads both of the worker's runtime, its wire and its `mm_processor` label, as a gateway's own selection reads them.
+
+- A worker under no such label processes none, and neither does one that is not dialed over gRPC.
+
+- A registration whose label moves either word writes the row in place too.
+
 ### What a pass does not register
 
 - A worker that requires mTLS is not registered by a controller that was started with no [client identity](#the-client-identity): every probe of it fails.
