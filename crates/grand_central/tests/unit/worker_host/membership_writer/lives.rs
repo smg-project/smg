@@ -1,5 +1,6 @@
 //! The write of one row: a found worker registered under its maker, a
-//! label written in place, and a changed fact that starts another life.
+//! label and a demand fact written in place, and a changed role that
+//! starts another life.
 //! Equal facts over a checked row that is not draining write nothing. A
 //! registrant that did not make a row is refused its registration, its
 //! drain and its removal there.
@@ -96,12 +97,12 @@ fn a_changed_label_is_written_in_place_and_a_changed_role_is_another_life() {
     assert_eq!((row.facts.role, row.revision), (Role::Decode, 1));
 }
 
-/// A refresh that changes the runtime a worker states starts another
-/// life. The row that stated the old number is gone when the write is
-/// answered. The new life is handed the old one's status: the worker's
-/// checks are on, and none runs between the two.
+/// A registration that changes the runtime a worker states is written in
+/// place. The worker keeps its id, and the row states the new number
+/// when the write is answered. The row keeps its status, its maker and
+/// the instant it was admitted at, and its revision steps.
 #[test]
-fn a_changed_demand_fact_is_another_life() {
+fn a_changed_demand_fact_is_written_in_place() {
     let (store, door) = door();
     let maker = Registrant::provider("pool", "first").expect("a maker");
     let stating = |runtime| WorkerFacts {
@@ -113,7 +114,7 @@ fn a_changed_demand_fact_is_another_life() {
     };
     door.found_one(&maker, URL, &|_| stating(7))
         .expect("registered");
-    // Its checks are on: a check's word makes the first life ready.
+    // Its checks are on: a check's word makes the row ready.
     let pending = store.by_key(URL).expect("the registered row");
     store
         .set_status(pending.id, WorkerStatus::Ready, pending.revision)
@@ -121,23 +122,19 @@ fn a_changed_demand_fact_is_another_life() {
     let old = store.by_key(URL).expect("the ready row");
 
     let wrote = door.found_one(&maker, URL, &|_| stating(9));
-    let row = store.by_key(URL).expect("the replaced row");
+    assert_eq!(wrote, Ok(MembershipWriteOutcome::InPlace(old.id)));
+    let row = store.by_key(URL).expect("the row that stands");
+    assert_eq!(row.status, WorkerStatus::Ready, "the row's own");
+    let mut facts = old.facts.clone();
+    facts.demand_facts.runtime = 9;
     assert_eq!(
-        wrote,
-        Ok(MembershipWriteOutcome::Another {
-            old: old.id,
-            new: row.id
-        })
-    );
-    assert_eq!(store.row(old.id), None);
-    assert_eq!(
-        row.facts.demand_facts,
-        DemandFacts {
-            runtime: 9,
-            ..DemandFacts::default()
+        row,
+        WorkerRow {
+            facts,
+            revision: old.revision + 1,
+            ..old
         }
     );
-    assert_eq!(row.status, WorkerStatus::Ready, "handed on by the store");
 }
 
 #[test]

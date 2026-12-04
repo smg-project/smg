@@ -224,6 +224,32 @@ async fn a_word_given_before_the_replicas_stops_a_debug_build() {
     );
 }
 
+/// The pass of the replica's trees of sent prefixes rides the service's
+/// sweep. The shared state hands that sweep the trees its holder of
+/// worker objects was handed: the ones a row that leaves is told to, and
+/// the ones the engine is lent. A sweep that kept none, or others, would
+/// leave a worker that left in the trees its decisions read.
+#[tokio::test]
+async fn the_services_sweep_keeps_the_trees_its_holder_tells() {
+    let elector = Elector::alone(IDENTITY, PATIENT).expect("the settings are in order");
+    let (_standing, stood) = watch::channel(ElectionObservation::default());
+    let journaled = journaled_from(&LeasePlace::Process, 0);
+    let (store, feed, objects, loads) = bed::followed(journaled);
+    let shared = Shared::new(
+        ID.to_owned(),
+        ADDRESS.to_owned(),
+        &elector,
+        bed::unserved(stood),
+        (store, feed, Arc::clone(&objects), loads),
+        (Arc::new(StageRegistry::builtin()), &LeasePlace::Process),
+        1,
+    )
+    .expect("the decider starts");
+    let told = objects.sent_trees().expect("the holder keeps trees");
+    let kept = shared.gateways.kept_trees().expect("the sweep keeps trees");
+    assert!(Arc::ptr_eq(kept, &told));
+}
+
 /// The service's own calls object writes the worker objects its
 /// decisions read: the one holder the service is built with. Workers
 /// registered through that object are named by a decision over the
@@ -1034,26 +1060,32 @@ impl Follows {
         Arc::new(Self { lead, lag })
     }
 
-    /// The leader's address that `refused` names; empty where it names
-    /// nobody. `refused` reads as the refusal of a watch by a replica that
-    /// does not lead and is not synced: `UNAVAILABLE` and that refusal's
-    /// words. Its details say both again beside one `NotLeader`.
+    /// The leader's address that `refused` names ([`holder`]). `refused`
+    /// reads as the refusal of a watch by a replica that does not lead and
+    /// is not synced: `UNAVAILABLE` and that refusal's words.
     pub(in crate::service::controller) fn named_by(refused: &tonic::Status) -> String {
         assert_eq!(
             (refused.code(), refused.message()),
             (Code::Unavailable, super::NOT_SYNCED)
         );
-        let details = RpcStatus::decode(refused.details()).expect("a google.rpc.Status");
-        assert_eq!(
-            (details.code, details.message.as_str()),
-            (Code::Unavailable as i32, super::NOT_SYNCED)
-        );
-        let [detail] = details.details.as_slice() else {
-            panic!("one detail: {details:?}");
-        };
-        let named = proto::NotLeader::decode(detail.value.as_slice()).expect("a NotLeader");
-        named.leader_address
+        holder(refused)
     }
+}
+
+/// The leader's address that the one `NotLeader` of `refused` names; empty
+/// where it names nobody. The details say the refusal's code and words
+/// again beside it.
+fn holder(refused: &tonic::Status) -> String {
+    let details = RpcStatus::decode(refused.details()).expect("a google.rpc.Status");
+    assert_eq!(
+        (details.code, details.message.as_str()),
+        (refused.code() as i32, refused.message())
+    );
+    let [detail] = details.details.as_slice() else {
+        panic!("one detail: {details:?}");
+    };
+    let named = proto::NotLeader::decode(detail.value.as_slice()).expect("a NotLeader");
+    named.leader_address
 }
 
 /// A standby serves the watch while it is synced with its leader's log:

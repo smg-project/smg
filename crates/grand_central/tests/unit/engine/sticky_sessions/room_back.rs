@@ -4,7 +4,9 @@
 //! where its request read no later than that instant: the newest read that
 //! dated a key a walk took out, or a read a full table kept no row of. A
 //! life may have begun behind such a read. Under a TTL every key stays to
-//! its end at each instant a clock reaches.
+//! its end at each instant a clock reaches. An entry a claim made is no
+//! such life: it gives its room back at that claim's withdrawal, where
+//! the claim's decision alone read it.
 
 use super::*;
 
@@ -23,7 +25,7 @@ fn a_withdrawn_claims_key_gives_its_room_back_under_no_ttl() {
     let table = SessionTable::new(0);
     let pins = table.lookup(s(1), 10, &NO_TTL);
     assert_eq!(
-        table.claim(s(1), pins, WorkerId(1), 10),
+        table.claim(s(1), pins, WorkerId(1), 10, &NO_TTL),
         Claim::Made(WorkerId(1))
     );
     assert_eq!(table.len(), 1);
@@ -33,7 +35,7 @@ fn a_withdrawn_claims_key_gives_its_room_back_under_no_ttl() {
 
     let pins = table.lookup(s(2), 20, &RULE);
     assert_eq!(
-        table.claim(s(2), pins, WorkerId(2), 20),
+        table.claim(s(2), pins, WorkerId(2), 20, &RULE),
         Claim::Made(WorkerId(2))
     );
     table.move_claim(s(2), WorkerId(2), WorkerId(0), 20);
@@ -53,7 +55,7 @@ fn a_key_no_worker_was_named_for_gives_its_room_back_under_no_ttl() {
 
     let pins = table.lookup(s(2), 20, &NO_TTL);
     assert_eq!(
-        table.claim(s(2), pins, WorkerId(2), 20),
+        table.claim(s(2), pins, WorkerId(2), 20, &NO_TTL),
         Claim::Made(WorkerId(2))
     );
     table.unplaced(s(2), pins, 20);
@@ -77,7 +79,7 @@ fn a_request_sent_behind_a_withdrawn_claim_pins_its_key_under_no_ttl() {
         let table = SessionTable::new(0);
         let pins = table.lookup(s(1), 10, &NO_TTL);
         assert_eq!(
-            table.claim(s(1), pins, WorkerId(1), 10),
+            table.claim(s(1), pins, WorkerId(1), 10, &NO_TTL),
             Claim::Made(WorkerId(1))
         );
         assert_eq!(
@@ -95,6 +97,253 @@ fn a_request_sent_behind_a_withdrawn_claim_pins_its_key_under_no_ttl() {
     }
 }
 
+/// A claim call that finds pins its decision did not read marks the
+/// life: a second call read it. The call here states no instant, so it
+/// lowers no date and the dates do not tell it. The key stays behind the
+/// withdrawal of the claim the call followed, and the call's dispatch
+/// pins the key.
+#[test]
+fn a_claim_call_at_no_instant_keeps_the_key_it_followed_under_no_ttl() {
+    let table = SessionTable::new(0);
+    let pins = table.lookup(s(1), 10, &NO_TTL);
+    assert_eq!(
+        table.claim(s(1), pins, WorkerId(1), 10, &NO_TTL),
+        Claim::Made(WorkerId(1))
+    );
+    assert_eq!(
+        table.claim(s(1), [WorkerId(0); 2], WorkerId(2), 0, &NO_TTL),
+        Claim::Standing(WorkerId(1), [WorkerId(1), WorkerId(0)]),
+        "the second call follows the claim"
+    );
+    table.move_claim(s(1), WorkerId(1), WorkerId(0), 10);
+    assert_eq!(table.len(), 1, "the key the second call read stays");
+    table.dispatched(s(1), SessionVerdict::Pinned, WorkerId(1), 0);
+    assert_eq!(
+        table.lookup(s(1), 30, &NO_TTL),
+        [WorkerId(1), WorkerId(0)],
+        "the key follows the worker its second request was sent to"
+    );
+}
+
+/// A claim makes its key's entry behind a read that a full table kept no
+/// row of, and every target then refuses its commit. The claim's decision
+/// alone read the entry: the key gives its room back. The table's one
+/// instant stands at that decision's own, and is not asked of an entry no
+/// read began.
+#[test]
+fn a_withdrawn_claim_gives_back_the_room_of_the_entry_it_made_under_no_ttl() {
+    let table = SessionTable::new(0);
+    table.lookup(s(2), 5, &NO_TTL);
+    table.dispatched(s(2), SessionVerdict::Pinned, WorkerId(9), 5);
+    // The count stands for the keys no test inserts: the table is full.
+    table.held.keys.store(KEYS, Ordering::Relaxed);
+    let read = table.lookup(s(1), 10, &NO_TTL);
+    assert_eq!(table.pins(s(1)), None, "a full table keeps no row");
+    // The forgotten worker's key leaves, and room is back.
+    table.forget_workers(&[WorkerId(9)]);
+    let held = table.len();
+    assert_eq!(
+        table.claim(s(1), read, WorkerId(1), 10, &NO_TTL),
+        Claim::Made(WorkerId(1))
+    );
+    assert_eq!(table.len(), held + 1, "the claim made the key's entry");
+    table.move_claim(s(1), WorkerId(1), WorkerId(0), 10);
+    assert_eq!(table.len(), held, "the key of the withdrawn claim left");
+    assert_eq!(table.pins(s(1)), None);
+}
+
+/// The entry a claim made stays where another request read it between
+/// the claim and its withdrawal, at a later instant or at an older one.
+/// That request followed the claim's pin, and its dispatch behind the
+/// withdrawal writes the pin a later read finds.
+#[test]
+fn a_request_that_read_a_claims_entry_keeps_it_behind_the_withdrawal_under_no_ttl() {
+    let pinned = [WorkerId(1), WorkerId(0)];
+    for other in [20, 5] {
+        let table = SessionTable::new(0);
+        assert_eq!(
+            table.claim(s(1), [WorkerId(0); 2], WorkerId(1), 10, &NO_TTL),
+            Claim::Made(WorkerId(1))
+        );
+        assert_eq!(
+            table.lookup(s(1), other, &NO_TTL),
+            pinned,
+            "the request of {other} follows the claim"
+        );
+        table.move_claim(s(1), WorkerId(1), WorkerId(0), 10);
+        assert_eq!(table.len(), 1, "the entry a request of {other} read stays");
+        table.dispatched(s(1), SessionVerdict::Pinned, WorkerId(1), other);
+        assert_eq!(
+            table.lookup(s(1), 30, &NO_TTL),
+            pinned,
+            "the key follows the worker the request of {other} was sent to"
+        );
+    }
+}
+
+/// The entry a claim made stays where a second call read it at the
+/// claim's own instant: a read, or a claim call that follows the claim.
+#[test]
+fn a_second_call_at_a_claims_instant_keeps_the_entry_it_made_under_no_ttl() {
+    let pinned = [WorkerId(1), WorkerId(0)];
+    for reads in [true, false] {
+        let table = SessionTable::new(0);
+        assert_eq!(
+            table.claim(s(1), [WorkerId(0); 2], WorkerId(1), 10, &NO_TTL),
+            Claim::Made(WorkerId(1))
+        );
+        if reads {
+            assert_eq!(table.lookup(s(1), 10, &NO_TTL), pinned);
+        } else {
+            assert_eq!(
+                table.claim(s(1), [WorkerId(0); 2], WorkerId(2), 10, &NO_TTL),
+                Claim::Standing(WorkerId(1), pinned)
+            );
+        }
+        table.move_claim(s(1), WorkerId(1), WorkerId(0), 10);
+        assert_eq!(table.len(), 1, "a second call read the entry: {reads}");
+    }
+}
+
+/// A claim call that takes no claim makes its key's entry too, where the
+/// key left the table under the call's decision. The worker of the pin
+/// that decision read was forgotten. No call of that decision gives the
+/// entry back. Where its request is never sent, the entry stays with no
+/// pin until a request of the key is sent. A later request claims its
+/// worker there, and its refused claim leaves the entry too.
+#[test]
+fn an_entry_a_claim_call_took_no_claim_on_stays_unsent_under_no_ttl() {
+    let none = [WorkerId(0); 2];
+    let table = SessionTable::new(0);
+    table.lookup(s(1), 5, &NO_TTL);
+    table.dispatched(s(1), SessionVerdict::Pinned, WorkerId(9), 5);
+    let read = table.lookup(s(1), 10, &NO_TTL);
+    table.forget_workers(&[WorkerId(9)]);
+    assert_eq!(table.len(), 0, "the key of the forgotten worker left");
+    assert_eq!(
+        table.claim(s(1), read, WorkerId(2), 10, &NO_TTL),
+        Claim::Standing(WorkerId(2), none),
+        "the call names its own pick and takes no claim"
+    );
+    // Every target refuses the commit. A pick that claimed nothing takes
+    // nothing back, and a decision that read a pin gives nothing back.
+    table.move_claim(s(1), WorkerId(2), WorkerId(0), 10);
+    table.unplaced(s(1), read, 10);
+    assert_eq!(table.held(s(1)), Some((none, SessionExpiry::Never)));
+    let pins = table.lookup(s(1), 20, &NO_TTL);
+    assert_eq!(
+        table.claim(s(1), pins, WorkerId(3), 20, &NO_TTL),
+        Claim::Made(WorkerId(3))
+    );
+    table.move_claim(s(1), WorkerId(3), WorkerId(0), 20);
+    assert_eq!(table.held(s(1)), Some((none, SessionExpiry::Never)));
+}
+
+/// A request that states no instant reads a key behind its first
+/// request's claim, and follows the claim. Its read lowers the life's
+/// oldest date to none, as in an entry no read began, so the life says
+/// that a second call read it. The key stays behind the withdrawal of
+/// that claim, and the follower's dispatch pins it.
+#[test]
+fn a_request_at_no_instant_keeps_the_key_it_followed_under_no_ttl() {
+    let pinned = [WorkerId(1), WorkerId(0)];
+    let table = SessionTable::new(0);
+    let pins = table.lookup(s(1), 10, &NO_TTL);
+    assert_eq!(
+        table.claim(s(1), pins, WorkerId(1), 10, &NO_TTL),
+        Claim::Made(WorkerId(1))
+    );
+    assert_eq!(
+        table.lookup(s(1), 0, &NO_TTL),
+        pinned,
+        "the request at no instant follows the claim"
+    );
+    table.move_claim(s(1), WorkerId(1), WorkerId(0), 10);
+    assert_eq!(table.len(), 1, "the key its follower read stays");
+    table.dispatched(s(1), SessionVerdict::Pinned, WorkerId(1), 0);
+    assert_eq!(
+        table.lookup(s(1), 30, &NO_TTL),
+        pinned,
+        "the key follows the worker its follower was sent to"
+    );
+}
+
+/// An entry a claim made stays behind that claim's withdrawal where a
+/// second request read it, and no later request gives it back. The
+/// second request followed the claim's pin and is sent late. A third
+/// request reads the entry empty and is its newest reader. Its own claim
+/// is refused, or it names no worker: the entry stays, and the second
+/// request's dispatch writes the pin a later read finds.
+#[test]
+fn a_later_request_leaves_an_entry_that_outlasted_its_claim_under_no_ttl() {
+    let (none, pinned) = ([WorkerId(0); 2], [WorkerId(1), WorkerId(0)]);
+    for claims in [true, false] {
+        let table = SessionTable::new(0);
+        assert_eq!(
+            table.claim(s(1), none, WorkerId(1), 10, &NO_TTL),
+            Claim::Made(WorkerId(1))
+        );
+        assert_eq!(table.lookup(s(1), 20, &NO_TTL), pinned);
+        table.move_claim(s(1), WorkerId(1), WorkerId(0), 10);
+        let read = table.lookup(s(1), 30, &NO_TTL);
+        assert_eq!(read, none, "the third request reads no pin");
+        if claims {
+            assert_eq!(
+                table.claim(s(1), read, WorkerId(1), 30, &NO_TTL),
+                Claim::Made(WorkerId(1))
+            );
+            table.move_claim(s(1), WorkerId(1), WorkerId(0), 30);
+        } else {
+            table.unplaced(s(1), read, 30);
+        }
+        assert_eq!(
+            table.len(),
+            1,
+            "the entry stays, the third claims: {claims}"
+        );
+        table.dispatched(s(1), SessionVerdict::Pinned, WorkerId(1), 20);
+        assert_eq!(
+            table.lookup(s(1), 40, &NO_TTL),
+            pinned,
+            "the key follows the worker its second request was sent to"
+        );
+    }
+}
+
+/// An entry a claim made holds a pin once a dispatch confirmed the claim.
+/// A second request follows that pin and is sent late. A third finds the
+/// pin's worker down and claims another, and a walk forgets the first
+/// worker under that claim. Every target then refuses the third request.
+/// The dates do not tell the second request, so the walk marked the
+/// entry: it stays, and the second request's dispatch writes the pin a
+/// later read finds.
+#[test]
+fn a_walk_under_a_later_claim_keeps_an_entry_a_claim_made_under_no_ttl() {
+    let (none, first) = ([WorkerId(0); 2], [WorkerId(1), WorkerId(0)]);
+    let table = SessionTable::new(0);
+    assert_eq!(
+        table.claim(s(1), none, WorkerId(1), 10, &NO_TTL),
+        Claim::Made(WorkerId(1))
+    );
+    table.dispatched(s(1), SessionVerdict::Claimed(WorkerId(1)), WorkerId(1), 10);
+    assert_eq!(table.lookup(s(1), 20, &NO_TTL), first, "the second follows");
+    let read = table.lookup(s(1), 30, &NO_TTL);
+    assert_eq!(
+        table.claim(s(1), read, WorkerId(2), 30, &NO_TTL),
+        Claim::Made(WorkerId(2))
+    );
+    table.forget_workers(&[WorkerId(1)]);
+    assert_eq!(table.pins(s(1)), Some([WorkerId(2), WorkerId(0)]));
+    table.move_claim(s(1), WorkerId(2), WorkerId(0), 30);
+    assert_eq!(table.len(), 1, "the entry the second request read stays");
+    table.dispatched(s(1), SessionVerdict::Pinned, WorkerId(3), 20);
+    assert_eq!(
+        table.lookup(s(1), 40, &NO_TTL),
+        [WorkerId(3), WorkerId(0)],
+        "the key follows the worker its second request was sent to"
+    );
+}
+
 /// A key a second request read stays where that request names no
 /// worker: the first request's claim and dispatch pin the key. The
 /// second request reads at a later instant, or at the first one's own.
@@ -105,8 +354,9 @@ fn a_claim_behind_another_decisions_end_pins_its_key_under_no_ttl() {
         let pins = table.lookup(s(1), 10, &NO_TTL);
         let read = table.lookup(s(1), second, &NO_TTL);
         table.unplaced(s(1), read, second);
+        assert_eq!(table.pins(s(1)), Some([WorkerId(0); 2]), "the key stays");
         assert_eq!(
-            table.claim(s(1), pins, WorkerId(1), 10),
+            table.claim(s(1), pins, WorkerId(1), 10, &NO_TTL),
             Claim::Made(WorkerId(1))
         );
         table.dispatched(s(1), SessionVerdict::Claimed(WorkerId(1)), WorkerId(1), 10);
@@ -128,7 +378,7 @@ fn a_decode_call_behind_its_pairs_withdrawn_claim_pins_its_key_under_no_ttl() {
         let table = SessionTable::new(0);
         let pins = table.lookup(s(1), 10, &NO_TTL);
         assert_eq!(
-            table.claim(s(1), pins, WorkerId(1), 10),
+            table.claim(s(1), pins, WorkerId(1), 10, &NO_TTL),
             Claim::Made(WorkerId(1))
         );
         assert_eq!(
@@ -164,11 +414,11 @@ fn a_request_that_follows_a_claim_on_a_key_made_again_pins_its_key_under_no_ttl(
     assert_eq!(table.len(), 0, "the key of the forgotten worker left");
     let pins = table.lookup(s(1), 10, &NO_TTL);
     assert_eq!(
-        table.claim(s(1), pins, WorkerId(1), 10),
+        table.claim(s(1), pins, WorkerId(1), 10, &NO_TTL),
         Claim::Made(WorkerId(1))
     );
     assert_eq!(
-        table.claim(s(1), read, WorkerId(2), 10),
+        table.claim(s(1), read, WorkerId(2), 10, &NO_TTL),
         Claim::Standing(WorkerId(1), [WorkerId(1), WorkerId(0)]),
         "the request that read the forgotten pin follows the claim"
     );
@@ -194,8 +444,9 @@ fn a_claim_on_a_key_made_again_stands_behind_another_requests_end_under_no_ttl()
     table.forget_workers(&[WorkerId(9)]);
     let pins = table.lookup(s(1), 10, &NO_TTL);
     table.unplaced(s(1), read, 10);
+    assert_eq!(table.pins(s(1)), Some([WorkerId(0); 2]), "the key stays");
     assert_eq!(
-        table.claim(s(1), pins, WorkerId(1), 10),
+        table.claim(s(1), pins, WorkerId(1), 10, &NO_TTL),
         Claim::Made(WorkerId(1))
     );
     table.dispatched(s(1), SessionVerdict::Claimed(WorkerId(1)), WorkerId(1), 10);
@@ -218,15 +469,16 @@ fn a_request_that_names_no_worker_leaves_a_life_begun_since_its_read_under_no_tt
     let read = table.lookup(s(1), 10, &NO_TTL);
     let other = table.lookup(s(1), 11, &NO_TTL);
     assert_eq!(
-        table.claim(s(1), other, WorkerId(9), 11),
+        table.claim(s(1), other, WorkerId(9), 11, &NO_TTL),
         Claim::Made(WorkerId(9))
     );
     table.forget_workers(&[WorkerId(9)]);
     assert_eq!(table.len(), 0, "the key of the forgotten worker left");
     let pins = table.lookup(s(1), 10, &NO_TTL);
     table.unplaced(s(1), read, 10);
+    assert_eq!(table.pins(s(1)), Some([WorkerId(0); 2]), "the key stays");
     assert_eq!(
-        table.claim(s(1), pins, WorkerId(1), 10),
+        table.claim(s(1), pins, WorkerId(1), 10, &NO_TTL),
         Claim::Made(WorkerId(1))
     );
     table.dispatched(s(1), SessionVerdict::Claimed(WorkerId(1)), WorkerId(1), 10);
@@ -245,7 +497,7 @@ fn a_request_that_names_no_worker_leaves_a_life_begun_since_a_pin_left_under_no_
     let read = table.lookup(s(1), 10, &NO_TTL);
     let other = table.lookup(s(1), 11, &NO_TTL);
     assert_eq!(
-        table.claim(s(1), other, WorkerId(9), 11),
+        table.claim(s(1), other, WorkerId(9), 11, &NO_TTL),
         Claim::Made(WorkerId(9))
     );
     table.dispatched(s(1), SessionVerdict::Claimed(WorkerId(9)), WorkerId(9), 11);
@@ -253,8 +505,9 @@ fn a_request_that_names_no_worker_leaves_a_life_begun_since_a_pin_left_under_no_
     assert_eq!(table.len(), 0, "the key of the forgotten worker left");
     let pins = table.lookup(s(1), 10, &NO_TTL);
     table.unplaced(s(1), read, 10);
+    assert_eq!(table.pins(s(1)), Some([WorkerId(0); 2]), "the key stays");
     assert_eq!(
-        table.claim(s(1), pins, WorkerId(1), 10),
+        table.claim(s(1), pins, WorkerId(1), 10, &NO_TTL),
         Claim::Made(WorkerId(1))
     );
     table.dispatched(s(1), SessionVerdict::Claimed(WorkerId(1)), WorkerId(1), 10);
@@ -274,19 +527,20 @@ fn a_withdrawn_claim_leaves_a_life_begun_since_its_read_under_no_ttl() {
     let read = table.lookup(s(1), 10, &NO_TTL);
     let other = table.lookup(s(1), 11, &NO_TTL);
     assert_eq!(
-        table.claim(s(1), other, WorkerId(9), 11),
+        table.claim(s(1), other, WorkerId(9), 11, &NO_TTL),
         Claim::Made(WorkerId(9))
     );
     table.dispatched(s(1), SessionVerdict::Claimed(WorkerId(9)), WorkerId(9), 11);
     table.forget_workers(&[WorkerId(9)]);
     let pins = table.lookup(s(1), 10, &NO_TTL);
     assert_eq!(
-        table.claim(s(1), read, WorkerId(2), 10),
+        table.claim(s(1), read, WorkerId(2), 10, &NO_TTL),
         Claim::Made(WorkerId(2))
     );
     table.move_claim(s(1), WorkerId(2), WorkerId(0), 10);
+    assert_eq!(table.pins(s(1)), Some([WorkerId(0); 2]), "the key stays");
     assert_eq!(
-        table.claim(s(1), pins, WorkerId(1), 10),
+        table.claim(s(1), pins, WorkerId(1), 10, &NO_TTL),
         Claim::Made(WorkerId(1))
     );
     table.dispatched(s(1), SessionVerdict::Claimed(WorkerId(1)), WorkerId(1), 10);
@@ -307,7 +561,7 @@ fn a_read_a_full_table_refused_leaves_a_life_begun_since_under_no_ttl() {
     table.lookup(s(2), 5, &NO_TTL);
     table.dispatched(s(2), SessionVerdict::Pinned, WorkerId(9), 5);
     // The count stands for the keys no test inserts: the table is full.
-    table.held.0.store(KEYS, Ordering::Relaxed);
+    table.held.keys.store(KEYS, Ordering::Relaxed);
     let read = table.lookup(s(1), 10, &NO_TTL);
     assert_eq!(read, [WorkerId(0); 2]);
     assert_eq!(
@@ -319,8 +573,9 @@ fn a_read_a_full_table_refused_leaves_a_life_begun_since_under_no_ttl() {
     table.forget_workers(&[WorkerId(9)]);
     let pins = table.lookup(s(1), 10, &NO_TTL);
     table.unplaced(s(1), read, 10);
+    assert_eq!(table.pins(s(1)), Some([WorkerId(0); 2]), "the key stays");
     assert_eq!(
-        table.claim(s(1), pins, WorkerId(1), 10),
+        table.claim(s(1), pins, WorkerId(1), 10, &NO_TTL),
         Claim::Made(WorkerId(1))
     );
     table.dispatched(s(1), SessionVerdict::Claimed(WorkerId(1)), WorkerId(1), 10);

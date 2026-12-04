@@ -33,12 +33,28 @@
 //! the engine's own lookup finds: where a request's draw is asked
 //! ([`Engine::drawn_by_request`]) and where it is decided
 //! ([`Engine::decide_by_request`]). A canary decides for its own binding
-//! alone.
+//! alone. Where a binding of the model names a shadow, that decision keeps
+//! the place of the binding it found
+//! ([`Engine::decide_keeping_by_request`]): the binding's shadow reads the
+//! same find.
+//!
+//! A pair's canary decides for its own binding alone too, at the pair's
+//! first decision. A decode decided again follows its pair for the
+//! canary's word, and reads the canary of the binding its own request
+//! finds. The document's check holds a model's pair bindings to one
+//! decode profile for such a pair, and a binding that names no canary to
+//! its own. The engine's two entries that hold no pair ask the canary of
+//! the binding their call's request finds.
 //!
 //! **What this build decides.** A canary of a binding of one profile whose
 //! canary profile decides over what a decision of the binding's own
-//! profile is handed ([`Engine::decides_a_share`]). The validator refuses
-//! every other, by the canary's path.
+//! profile is handed ([`Engine::decides_a_share`]). And a canary of a
+//! binding of a plan of several sides, a side at a time by the same test:
+//! it decides the binding's pairs, an encode request's pair among them
+//! ([`Engine::decides_a_pairs_share`]). Under `epd` it may name a profile
+//! for the encode side too, which then decides each item's encoder of an
+//! encode request the canary takes ([`Canary::encode_of`]). The validator
+//! refuses every other, by the canary's path.
 
 use super::{
     live_sides, placed_by, side_reads_another_column, slot, Engine, HeadPlaces, HeaderAsked, Marks,
@@ -74,8 +90,8 @@ pub(super) const OWN: u8 = 0;
 pub(super) const TAKEN: u8 = 1;
 /// The canary is asked of the request where the decision finds its
 /// binding, and decides the request it takes
-/// ([`Engine::decide_by_request`]).
-#[cfg(feature = "in-process")]
+/// ([`Engine::decide_by_request`]). The entries' body names the word for
+/// its keeping form ([`Engine::decide_keeping_by_request`]).
 pub(super) const ASKED: u8 = 2;
 
 /// The requests a canary decides, by the one form its document writes.
@@ -101,6 +117,11 @@ pub(crate) struct Canary {
     /// pair the canary takes, by the same rule. `None` under a binding of
     /// one profile.
     pub(super) decode: Option<u16>,
+    /// Of an `epd` binding, the profile that decides each item's encoder
+    /// of an encode request the canary takes ([`Self::encode_of`]). `None`
+    /// where the canary names none: the binding's own encode profile
+    /// decides every request's items.
+    pub(super) encode: Option<u16>,
     /// The requests of the binding it decides.
     by: CanaryBy,
     /// The assignment that places a request the canary decides
@@ -154,6 +175,19 @@ impl Canary {
             CanaryBy::Tenants(tenants) => tenants.iter().any(|tenant| tenant.is(facts.tenant)),
             CanaryBy::Header(header) => header.carried_by(facts),
         }
+    }
+
+    /// The profile that decides each item's encoder of the encode request
+    /// of `facts`: the one the canary names for the encode side, where it
+    /// takes the request ([`Self::takes`]). `None` for a request it leaves,
+    /// and under a canary that names none, which is asked nothing here.
+    ///
+    /// The facts are the request's own, the ones its pair's decision asks
+    /// the canary by ([`Engine::decide_pair`]). So an encode request is
+    /// the canary's on its three sides or on none.
+    #[inline]
+    pub(super) fn encode_of(&self, facts: &RequestFacts<'_>) -> Option<u16> {
+        self.encode.filter(|_| self.takes(facts))
     }
 
     /// Whether the canary decides a decode decided again at one of the
@@ -280,6 +314,7 @@ impl Engine {
             entry.canary = Some(Canary {
                 profile,
                 decode: None,
+                encode: None,
                 by: share,
                 placing,
                 unnamed,
@@ -305,8 +340,10 @@ impl Engine {
         reads(second) && (!reads(live) || cut || marks(second).ring_apart(marks(live)))
     }
 
-    /// Makes the profiles at `sides` the canary of the `pd-pair` binding
-    /// at `at`: the prefill side's and the decode side's, each `None`
+    /// Makes the profiles at `sides` the canary of the binding of a plan
+    /// of several sides at `at`, a `pd-pair` binding or an `epd` one: the
+    /// prefill side's, the decode side's and, under `epd`, the encode
+    /// side's, each `None`
     /// where the canary leaves that side to the binding's own profile. It
     /// decides the pairs of the binding that `share` names
     /// ([`Canary::takes`]), asked once, at a pair's first decision
@@ -315,6 +352,35 @@ impl Engine {
     /// two decode entries hold none and ask again
     /// ([`Self::decide_decode_held`]). The validator calls it, as it calls
     /// [`Self::decides_a_share`] for a binding of one profile.
+    ///
+    /// An encode request's pair is such a pair: its pass decides it by the
+    /// pair's own decision ([`Self::decide_encode_pair`]), which asks the
+    /// canary of the request, and its decode decided again follows as a
+    /// pair's does. Where the canary names a profile for the encode side,
+    /// that profile decides each item's encoder of a request the canary
+    /// takes. The pass asks the canary at its start for it, by the facts
+    /// its pair's decision asks by ([`Canary::encode_of`]): an encode
+    /// request is so asked twice, by one test, and falls on one side.
+    /// Where the canary names none, each item's encoder runs the binding's
+    /// own encode profile, whichever profile decides the pair.
+    ///
+    /// The encode side's profile is held to the tests of the pair's two
+    /// sides, against the binding's own encode profile. It reads the
+    /// encoders' affinity column by that profile's ruling, or none
+    /// ([`super::reads_another_column`]), and a hash ring by that profile's
+    /// place alone. The pass states each key its place on a lent ring by the
+    /// deciding profile's own word, so the ring's test holds more than the
+    /// pass needs: one rule stands for the three sides. Its needs join the
+    /// encode phase's. One that shows its rows to a plugin is declined by
+    /// the pass for a request with items, as the binding's own is.
+    ///
+    /// The binding's word that an encode request's rows rest
+    /// ([`super::Entry::stands`]) holds that profile to the encode side's
+    /// rule: no scorer, under a picker that reads no count. The profiles'
+    /// own words were read with the bindings' own encode sides
+    /// ([`rest_under`]), and a profile of one scorer says yes as a pair's
+    /// side. So a document that stood whole stands whole no more where
+    /// this profile holds a scorer, and its bindings answer.
     ///
     /// A side's canary profile decides over what the binding's own profile
     /// of that side is handed, by the tests of a binding of one profile, a
@@ -334,18 +400,19 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// The side, `0` the prefill's and `1` the decode's, with what this
-    /// build does not decide of its profile, as the validator prints it
-    /// behind that side's path. The engine is left as it was.
+    /// The side, `0` the prefill's, `1` the decode's and `2` the encode's,
+    /// with what this build does not decide of its profile, as the
+    /// validator prints it behind that side's path. The engine is left as
+    /// it was.
     pub(crate) fn decides_a_pairs_share(
         &mut self,
         at: usize,
-        sides: [Option<u16>; 2],
+        sides: [Option<u16>; 3],
         share: CanaryBy,
     ) -> Result<(), (usize, &'static str)> {
         let entry = self.bindings.get(at);
         debug_assert!(
-            entry.is_some_and(|entry| entry.binding.plan == Plan::PdPair),
+            entry.is_some_and(|entry| entry.binding.plan != Plan::Single),
             "binding {at} is not a built binding of a prefill and a decode"
         );
         let Some(binding) = entry.map(|entry| &entry.binding) else {
@@ -369,8 +436,30 @@ impl Engine {
             }
             placed |= own.by_assignment();
         }
+        // The encode side's, under `epd`: held to the same two tests,
+        // against the binding's own encode profile.
+        let own_encode = match binding.plan {
+            Plan::Epd { encode } => Some(encode),
+            Plan::Single | Plan::PdPair => None,
+        };
+        debug_assert!(
+            sides[2].is_none() || own_encode.is_some(),
+            "binding {at} is not a built binding with an encode side"
+        );
+        let encode = sides[2].filter(|_| own_encode.is_some());
+        if let (Some(second), Some(live)) = (encode, own_encode) {
+            let (needs, named) = (&self.profile_needs, &self.named_by);
+            if super::reads_another_column(live, second, named, needs) {
+                return Err((2, ROWS_OF_ITS_OWN));
+            }
+            if self.rings_apart(usize::from(live), usize::from(second)) {
+                return Err((2, RING_OF_ITS_OWN));
+            }
+        }
         let decided = [sides[0].unwrap_or(lives[0]), sides[1].unwrap_or(lives[1])];
-        for (phase, profile) in [Phase::Prefill, Phase::Decode].into_iter().zip(decided) {
+        let phases = [Phase::Prefill, Phase::Decode].into_iter().zip(decided);
+        let encodes = encode.map(|second| (Phase::Encode, second));
+        for (phase, profile) in phases.chain(encodes) {
             let needs = self.profile_needs.get(usize::from(profile));
             let mut needs = needs.copied().unwrap_or_default();
             needs.headers |= matches!(share, CanaryBy::Header(_));
@@ -389,6 +478,20 @@ impl Engine {
             let placing = placed_by(declared, decided.iter().any(assigned));
             rest_under(&self.reads_no_count, decided.map(usize::from), [placing])
         };
+        // The canary's encode profile joins the word of a request the
+        // encode side lays its pass for, by the encode side's rule: no
+        // scorer, under a picker that reads no count. A profile's own word
+        // says yes to one scorer that reads no count where no binding runs
+        // the profile as its own encode side. An encode side rests under
+        // no scorer: the pass holds a key of a prepared input to the
+        // encoders under a load bound of its own, which reads their
+        // requests in flight.
+        #[cfg(feature = "in-process")]
+        let encode_rests = encode.map(usize::from).is_none_or(|at| {
+            let profile = self.profiles.get(at);
+            let unscored = profile.is_some_and(|profile| profile.scorers.is_empty());
+            unscored && self.reads_no_count.get(at) == Some(&true)
+        });
         if let Some(entry) = self.bindings.get_mut(at) {
             entry.sides_placed |= placed;
             // The binding's words of its own pair were written of its own
@@ -397,11 +500,13 @@ impl Engine {
             #[cfg(feature = "in-process")]
             {
                 entry.pair_drawn = DrawnPair::No;
-                entry.stands = entry.stands.map(|stands| stands && rests);
+                let [pair, laid] = entry.stands;
+                entry.stands = [pair && rests, laid && rests && encode_rests];
             }
             entry.canary = Some(Canary {
                 profile: decided[0],
                 decode: Some(decided[1]),
+                encode,
                 by: share,
                 placing: Assignment::Delegate,
                 unnamed: false,
@@ -413,20 +518,30 @@ impl Engine {
         // binding's rest away it is read again: under a document every
         // pair of which stood no pair is asked its binding, and a pair of
         // this one would rest on the others' word. A document that stands
-        // whole says so of every profile, the canary's among them.
+        // whole says so of every profile as a pair's side, the canary's
+        // among them. Of an encode side it says so of the bindings' own
+        // encode profiles alone: where the canary's encode profile does
+        // not rest there, the document stands whole no more and its
+        // bindings answer, each pair's own word standing as it was read.
         #[cfg(feature = "in-process")]
-        if !self.rows_stand && !rests {
-            let pairs = self.bindings.iter();
-            let pairs = pairs.filter(|entry| entry.binding.plan != Plan::Single);
-            let some = pairs.fold([false; 2], |some, entry| {
-                [some[0] | entry.stands[0], some[1] | entry.stands[1]]
-            });
-            // This binding no longer stands: the pairs differ, or none does.
-            self.some_stand = some;
-            self.by_binding = match some {
-                [false, false] => ByBinding::None,
-                _ => ByBinding::Asked,
-            };
+        {
+            self.rows_stand &= encode_rests;
+            if !self.rows_stand && !(rests && encode_rests) {
+                let pairs = self.bindings.iter();
+                let pairs = pairs.filter(|entry| entry.binding.plan != Plan::Single);
+                let (some, every) = pairs.fold(([false; 2], true), |(some, every), entry| {
+                    let [pair, laid] = entry.stands;
+                    ([some[0] | pair, some[1] | laid], every && pair)
+                });
+                // Every pair stands as it did, or the pairs differ, or none
+                // stands.
+                self.some_stand = some;
+                self.by_binding = match some {
+                    [false, false] => ByBinding::None,
+                    _ if every => ByBinding::Pairs,
+                    _ => ByBinding::Asked,
+                };
+            }
         }
         // So was its word of the pairs asked by their draws, of each kind:
         // it is read again less this binding's.
@@ -473,18 +588,25 @@ impl Engine {
         canary.filter(|canary| canary.decode.is_none())
     }
 
-    /// The profile, by position, that runs the decode side of a pair the
-    /// canary of the pair binding of `model` decides: `None` where that
-    /// binding names no canary. A host labels the decode side of such a
-    /// pair by it ([`DecodePlacing::under_canary`](crate::engine::DecodePlacing::under_canary)).
+    /// The profile, by position, that runs the decode side of a pair a
+    /// canary of the pair bindings of `model` decides: the canary's decode
+    /// profile of the first binding the model's requests can take
+    /// ([`Self::pair_first_taker`]), and `None` where that binding names no
+    /// canary. A label names a model and no request, so it finds no binding
+    /// of its own. A document's check holds those bindings to one decode
+    /// profile for such a pair, and a binding that names no canary to its
+    /// own: the first of them answers for a pair any of them took. A host
+    /// labels the decode side of such a pair by it
+    /// ([`DecodePlacing::under_canary`](crate::engine::DecodePlacing::under_canary)).
     #[cfg(feature = "in-process")]
     pub(crate) fn canary_decode(&self, model: &str) -> Option<u16> {
-        Some(self.pair_entry(model)?.canary.as_ref()?.sides()[1])
+        Some(self.pair_first_taker(model)?.canary.as_ref()?.sides()[1])
     }
 
     /// `needs` with the needs of the profile of `canary`, a binding's: a
     /// decision of the binding's place may be that profile's, and under a
-    /// pair's canary either side's. A canary by a header reads the
+    /// pair's canary any side's: the encode side's too, where an `epd`
+    /// binding's canary names one. A canary by a header reads the
     /// request's headers too. One test under a binding that names none.
     #[inline]
     pub(super) fn with_canary_needs(&self, canary: Option<&Canary>, needs: Needs) -> Needs {
@@ -493,8 +615,8 @@ impl Engine {
         };
         let of = |at: usize| self.profile_needs.get(at).copied().unwrap_or_default();
         let mut needs = needs.or(of(canary.at()));
-        if let Some(decode) = canary.decode {
-            needs = needs.or(of(usize::from(decode)));
+        for side in [canary.decode, canary.encode].into_iter().flatten() {
+            needs = needs.or(of(usize::from(side)));
         }
         needs.headers |= matches!(canary.by, CanaryBy::Header(_));
         needs
@@ -512,7 +634,9 @@ impl Engine {
     ///
     /// `phase` is the place's. A pair's canary holds a second profile,
     /// its decode side's, which is shown the decodes alone: its scope
-    /// joins the word of the decode's phase and of no other.
+    /// joins the word of the decode's phase and of no other. An `epd`
+    /// binding's canary may hold a third, its encode side's, by the same
+    /// rule at the encode's phase.
     #[inline]
     pub(super) fn with_canary_reads(
         &self,
@@ -526,21 +650,26 @@ impl Engine {
         let of = |at: usize| self.marks.get(at).copied().unwrap_or_default();
         let own = of(canary.at());
         let marks = marks.with_scope_of(own).with_reports_of(own);
-        // A pair's canary holds a profile a side, and either may show its
-        // rows ([`Self::decides_a_pairs_share`]): the decode's adds its
-        // word of a late report, and its scope at the decode's phase.
-        let decode = canary.decode.map(|decode| of(usize::from(decode)));
-        (
-            self.with_canary_needs(Some(canary), needs),
-            decode.map_or(marks, |decode| {
-                let marks = marks.with_reports_of(decode);
-                if phase == Phase::Decode {
-                    marks.with_scope_of(decode)
-                } else {
-                    marks
-                }
-            }),
-        )
+        // A pair's canary holds a profile a side, and each may show its
+        // rows ([`Self::decides_a_pairs_share`]): the decode's and the
+        // encode's each add their word of a late report, and their scope
+        // at their own phase.
+        let sides = [
+            (canary.decode, Phase::Decode),
+            (canary.encode, Phase::Encode),
+        ];
+        let marks = sides.into_iter().fold(marks, |marks, (side, shown_at)| {
+            let Some(side) = side.map(|side| of(usize::from(side))) else {
+                return marks;
+            };
+            let marks = marks.with_reports_of(side);
+            if phase == shown_at {
+                marks.with_scope_of(side)
+            } else {
+                marks
+            }
+        });
+        (self.with_canary_needs(Some(canary), needs), marks)
     }
 
     /// [`Self::decide`] for a request its binding's canary decides
@@ -608,5 +737,36 @@ impl Engine {
         scratch: &mut Scratch,
     ) -> Decision {
         self.decide_as::<false, ASKED>(facts, pool, candidates, cx, scratch)
+    }
+
+    /// [`Self::decide_by_request`] for a request whose own binding's shadow
+    /// may be asked behind it: a binding the model's requests can take
+    /// names a shadow ([`Self::SHADOW_BY_REQUEST`]). It makes the same
+    /// decision, as the keeping entry makes its own
+    /// ([`Self::decide_keeping`]): under a sessions rule the scratch keeps
+    /// what the decision learned of the request's key.
+    ///
+    /// The scratch keeps one thing more: the place of the binding this
+    /// decision's lookup found, where that binding's own profile decided.
+    /// The request's shadow is asked of that place
+    /// ([`Self::shadow_found`], [`Self::shadow_kept`]), so the binding is
+    /// found once a request, and its canary and its shadow read that one
+    /// find. No place is kept where the canary took the request, where no
+    /// binding took it, and where the decision answered ahead of its
+    /// lookup: a place an earlier decision left is forgotten first.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn decide_keeping_by_request(
+        &self,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        candidates: &[Candidate],
+        cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+    ) -> Decision {
+        // No reading and no place yet: what an earlier decision left is no
+        // word of this request.
+        scratch.sessions_found.forget();
+        scratch.found = None;
+        self.decide_as::<true, ASKED>(facts, pool, candidates, cx, scratch)
     }
 }

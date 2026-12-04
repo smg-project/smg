@@ -3098,6 +3098,8 @@ pub async fn startup_with(
     let admin_handle_clone = admin_handle.clone();
     let admin_stop = admin_handle.clone();
     let inflight_tracker = app_context.inflight_tracker.clone();
+    // The gateway's own engine, whose admission step the shutdown closes.
+    let engine = app_context.policy_registry.engine();
     let budget = ShutdownBudget::from_grace_secs(
         config.shutdown_grace_period_secs,
         config.shutdown_settle_secs,
@@ -3111,6 +3113,14 @@ pub async fn startup_with(
     )]
     let shutdown = spawn(async move {
         shutdown_signal().await;
+        // The shutdown's first act: the engine closes the admission step of
+        // its policy spec. A request that waits on a ticket is answered the
+        // shutdown's 503 now, and none is held from here on, so no held
+        // request stands in the drain's way. With no engine nothing is
+        // closed, and the shutdown below runs as it did.
+        if let Some(engine) = engine {
+            engine.close_admission();
+        }
         // The mesh hears of the stop first: `Leaving` goes to the live
         // members during the settle window (the broadcast is bounded by 3 s,
         // then a second for propagation, then the gossip loop stops), so

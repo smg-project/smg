@@ -41,6 +41,7 @@ use crate::{
     worker_host::{Members, Objects},
 };
 
+mod canary;
 mod sessions;
 
 /// [`member_of`] for [`ENCODED`].

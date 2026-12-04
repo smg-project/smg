@@ -1271,6 +1271,74 @@ fn a_pairs_canary_profile_that_shows_its_rows_is_taken_and_its_place_says_so() {
     assert_eq!(said("prefill", Some("decode")), [false, true]);
 }
 
+/// An `epd` binding's canary names a profile a side, its encode side's
+/// among them, and each is held to its side as a pair's canary profile is:
+/// the encode side's against the binding's own encode profile. One that
+/// reads another column than its side's pool carries and one that reads a
+/// hash ring by a place of its own are each refused by that side's path.
+/// One that shows its rows to a plugin is taken, and the binding's places
+/// say so as a pair's do: the prefill side's at every phase, the decode
+/// side's at the decode's alone, and the encode side's at the encode's
+/// alone. A profile that does none of the three is taken on any side, and
+/// leaves the word unsaid.
+#[test]
+fn an_epd_bindings_canary_profile_is_held_to_its_side_as_a_pairs_is() {
+    let (stages, ..) = shown_stages();
+    let stages = stages.following_first_decisions();
+    // What the validator answers where the canary names the profile of the
+    // preset `of` for `side`, with the stage that shows its rows or less
+    // it: the refusal, or the word at the prefill's phase, the decode's
+    // and the encode's.
+    let answer = |side: &str, of: &str, shows: bool| {
+        let own = "least_load";
+        let document = PolicySpec::epd_presets(own, own, own);
+        let mut document = document.expect("the epd presets");
+        let other = PolicySpec::preset(of).expect("a built-in preset");
+        document.view = other.view.clone();
+        document.index = other.index.clone();
+        let next = other.profiles.into_values().next();
+        let mut next = next.expect("the preset's profile");
+        if shows {
+            next.filter.push("shown".into());
+        }
+        document.profiles.insert("zz-next".into(), next);
+        let share = serde_json::json!({ "profiles": { side: "zz-next" }, "percent": 5 });
+        document.bindings[0].canary = serde_json::from_value(share).ok();
+        assert!(document.bindings[0].canary.is_some());
+        document.generation = 1;
+        match AppliedSpec::validate_in(&document, &stages, &[]) {
+            Err(SpecError::NotInBuild { path, what }) => Err((path, what)),
+            Ok(spec) => {
+                let said = |phase| spec.engine().reads_for(MODEL, phase).1;
+                Ok([Phase::Prefill, Phase::Decode, Phase::Encode].map(said))
+            }
+            Err(other) => panic!("refused as {other:?}"),
+        }
+    };
+    for (side, shown) in [
+        ("prefill", [true, true, true]),
+        ("decode", [false, true, false]),
+        ("encode", [false, false, true]),
+    ] {
+        let path = format!("bindings[0].canary.profiles.{side}");
+        for (of, what) in [
+            (
+                "cache_aware",
+                "a canary profile that reads affinity rows of its own",
+            ),
+            (
+                "consistent_hashing",
+                "a canary profile that reads a hash ring by a place of its own",
+            ),
+        ] {
+            let refused = Err((path.clone(), what));
+            assert_eq!(answer(side, of, false), refused, "{side}, {of}");
+        }
+        assert_eq!(answer(side, "least_load", true), Ok(shown), "{side}");
+        assert_eq!(answer(side, "least_load", false), Ok([false; 3]), "{side}");
+    }
+}
+
 /// Under a document that matches by a fact of the request, a request is
 /// named its holders by its binding's own profile. A canary profile that
 /// reads who holds a prompt would decide over no column there, behind an

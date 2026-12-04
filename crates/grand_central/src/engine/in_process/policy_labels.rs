@@ -24,9 +24,8 @@
 //! while the model is served: the model's next first registration decides
 //! anew.
 //!
-//! The table writes no log line, as nothing of the engine in a host's
-//! process does. The host says a refusal and a spec in force in its own
-//! words, where the table calls it ([`PolicyLabelHost`]).
+//! The table writes no log line. The host says a refusal and a spec in
+//! force in its own words, where the table calls it ([`PolicyLabelHost`]).
 
 use std::{collections::BTreeMap, fmt};
 

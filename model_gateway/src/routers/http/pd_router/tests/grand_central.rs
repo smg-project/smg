@@ -46,6 +46,18 @@ fn pair_router_with(
     decode: DecodePick,
     canary: Option<(&str, Value)>,
 ) -> (PDRouter, WorkerMonitor) {
+    pair_router_beside(stages, decode, canary, false)
+}
+
+/// [`pair_router_with`], and where `beside_a_match` is set, under a
+/// document that matches on a fact of the request: a binding of the long
+/// prompts stands ahead of that binding and names the same canary.
+fn pair_router_beside(
+    stages: &StageRegistry,
+    decode: DecodePick,
+    canary: Option<(&str, Value)>,
+    beside_a_match: bool,
+) -> (PDRouter, WorkerMonitor) {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
     let mut document = document.expect("the pair presets");
     document.generation = 1;
@@ -58,6 +70,12 @@ fn pair_router_with(
         canary["profiles"] = json!({"decode": name});
         let canary = serde_json::from_value(canary).expect("a canary");
         document.bindings[0].canary = Some(canary);
+    }
+    if beside_a_match {
+        let mut long = document.bindings[0].clone();
+        let sized = json!({"min": 4096});
+        long.matcher.prompt_tokens = serde_json::from_value(sized).expect("a size's bounds");
+        document.bindings.insert(0, long);
     }
     document.plans.pd_pair.decode = decode;
     pair_router_started(&pair_config(document, false), stages)
@@ -689,6 +707,23 @@ async fn a_pairs_canary_by_tenants_takes_its_tenants_pairs_and_no_others() {
     let asked = |word: &&String| word.ends_with("is asked");
     assert!(!said.iter().any(|word| word == "scored"), "{said:?}");
     assert_eq!(said.iter().filter(asked).count(), 1, "{said:?}");
+}
+
+/// A gateway's start takes a canary on a pair's binding in a document that
+/// matches on a fact of the request. A binding of the long prompts stands
+/// ahead of the chat's own, and each names the one canary of every pair.
+/// The chat's pair is its binding's canary's at both of its decisions, as
+/// under a model's one pair binding: the scorer that its decode profile
+/// alone names is asked at the pair's first decision, and again behind the
+/// prefill's answer.
+#[tokio::test]
+async fn a_pairs_canary_beside_a_match_is_the_canarys_at_both_decisions() {
+    let started = |stages: StageRegistry| {
+        let stages = RouterConfig::hosted_stages(Some(stages));
+        let every = json!({"percent": 100});
+        pair_router_beside(&stages, DecodePick::AfterPrefill, Some((NEXT, every)), true)
+    };
+    assert_eq!(said_of_one_chat(started).await, DECIDED_TWICE);
 }
 
 // ---- the ask keeps the shape the two sides were built for ----------------------------------

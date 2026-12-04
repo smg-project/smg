@@ -106,6 +106,26 @@ impl InProcess {
         let document = self.in_force();
         self.under(&document).count_shadow(said);
     }
+
+    /// [`Loaded::decide_without_lease_beside`] under the document in force,
+    /// for a case of an engine by itself.
+    pub(crate) fn decide_without_lease_beside(
+        &self,
+        maker: &impl LendsLists,
+        now: Instant,
+        sides: Option<&mut [Option<Shadowed>; 2]>,
+    ) -> Result<(Decision, Option<Shadowed>), DecisionRefused> {
+        let document = self.in_force();
+        self.under(&document)
+            .decide_without_lease_beside(maker, now, sides)
+    }
+
+    /// [`Loaded::count_sides`] under the document in force, for a case of
+    /// an engine by itself.
+    pub(crate) fn count_sides(&self, said: [Option<Shadowed>; 2]) {
+        let document = self.in_force();
+        self.under(&document).count_sides(said);
+    }
 }
 
 impl InForce {
@@ -518,6 +538,40 @@ fn the_two_words_a_host_reads_by_one_load_turn_where_a_document_is_put_in_force(
     let refused = engine.apply(worded(4, Pairing::Off, 0));
     assert!(refused.is_err(), "a number not above the standing one");
     assert_eq!(said(&engine), (Pairing::Strict, true), "what stood");
+}
+
+/// The fourth word a host reads by that load: whether a binding of the
+/// document in force lets a request name its profile
+/// ([`InProcess::takes_profile_names`]). An engine says it as the document
+/// it was made with says it, and it turns each way where a document is put
+/// in force, which a spec a controller pushed is too. A refused apply
+/// leaves the word.
+#[test]
+fn the_word_on_profile_names_turns_where_a_document_is_put_in_force() {
+    use crate::{document::spec::Override, stages::registry::StageRegistry};
+
+    let catalog = StageRegistry::builtin().naming_profiles();
+    let worded = |number: u64, allowed: bool| {
+        let mut document = PolicySpec::preset("random").expect("a built-in preset");
+        document.generation = number;
+        if allowed {
+            document.bindings[0].profile_override = Override::Allowed;
+        }
+        let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+        spec.expect("the document validates")
+    };
+    let engine = InProcess::new(worded(1, false));
+    assert!(!engine.takes_profile_names(), "as it was made");
+    for (number, allowed) in [(2, true), (3, false), (4, true)] {
+        let applied = engine.apply(worded(number, allowed));
+        applied.expect("a number above the standing one");
+        assert_eq!(engine.takes_profile_names(), allowed, "document {number}");
+    }
+    let refused = engine.apply(worded(4, false));
+    assert!(refused.is_err(), "a number not above the standing one");
+    assert!(engine.takes_profile_names(), "what stood");
+    let made = InProcess::new(worded(1, true));
+    assert!(made.takes_profile_names(), "made under the word");
 }
 
 /// Whether some decision of one of a request's phases places by a ring

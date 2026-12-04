@@ -397,10 +397,10 @@ pub(crate) struct RoutingSnapshot {
     pub routing_text: Option<String>,
     /// The body's `rid`, kept at first selection where a retry reads it: the
     /// sticky key derives from it again. It stands in the derived key's
-    /// place, so the dispatch context keeps its size class. The pair stage
-    /// of a gateway under a controller keeps it too where no key derives
-    /// from it, for the frame of a decode asked again behind its prefill:
-    /// a pair's retry drops that one, and neither of its calls states it.
+    /// place, so the dispatch context keeps its size class. A pair's stage
+    /// of a gateway that runs an engine keeps it too where no key derives
+    /// from it, for the call of a decode asked again behind its prefill: a
+    /// pair's retry drops that one, and neither of its calls states it.
     pub rid: Option<String>,
     /// The request's cache namespace, derived once at first selection.
     pub cache_namespace: Option<CacheNamespace>,
@@ -2105,14 +2105,18 @@ impl ExecutionResult {
     /// meets stands, and the worker's 200 is told once every stream ended well.
     /// A batch of pairs shares it among its decode streams. An embedding is its
     /// answers, in hand and all good. The worker's 200 is told here, the status
-    /// the circuit breaker sampled for them. An embedding of no answer tells
-    /// nothing: the breaker took no sample of it.
+    /// the circuit breaker sampled for them, behind their prompt counts summed:
+    /// an embedding has no output, and a classification's answers are the same
+    /// message. An embedding of no answer tells nothing: the breaker took no
+    /// sample of it.
     pub(crate) fn report_through(&mut self, end: RequestEnd) {
         match self {
             Self::Single { stream, .. } => stream.report_through(end),
             Self::PrefillDecode { decode, .. } => decode.report_through(end),
             Self::Embedding { responses } => {
                 if !responses.is_empty() {
+                    let prompts = responses.iter().map(ProtoEmbedComplete::prompt_tokens);
+                    end.add_tokens(prompts.fold(0, u32::saturating_add), 0);
                     end.report(200, || true);
                 }
             }

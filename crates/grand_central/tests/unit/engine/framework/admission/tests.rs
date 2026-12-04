@@ -17,7 +17,8 @@ use smg_worker::{
 };
 
 use super::{
-    AdmissionCount, AdmissionResult, Admitted, Judged, LineRule, Lines, Part, Sums, BETWEEN,
+    AdmissionCount, AdmissionResult, Admitted, Hold, Judged, LineRule, Lines, Part, Sums,
+    TicketEnd, BETWEEN, ENDS, FIRST,
 };
 use crate::{
     engine::{
@@ -32,10 +33,22 @@ use crate::{
     },
 };
 
+mod limited;
+mod signals;
+
 const MODEL: &str = "model-a";
 const QUEUED: CostTerm = CostTerm::Load(LoadField::Queued);
 /// The age past which a report is stale in these cases.
 const MAX_AGE: Duration = Duration::from_secs(15);
+/// The words of an admission that counts and holds nothing (`mode:
+/// log-only`): it issues no ticket, so it states no ticket's terms.
+const LOG_ONLY: Hold = Hold {
+    enforce: false,
+    share: 1.0,
+    queue_timeout_ms: 0,
+    queue_size: 0,
+    retry_after_s: (0, 0),
+};
 
 /// A line of the plan's one pool over `terms`, each worker holding
 /// `capacity`.
@@ -47,6 +60,8 @@ fn line(terms: &[(CostTerm, f64)], capacity: f64, sent: Option<&Arc<DispatchCred
         bound: capacity,
         reopen: 0.5,
         sent: sent.cloned(),
+        signals: Box::default(),
+        capacity: None,
     }
 }
 
@@ -68,7 +83,7 @@ fn list(from: usize, workers: usize) -> Arc<[Arc<dyn Worker>]> {
 fn room(rules: Vec<LineRule>, workers: usize) -> Room {
     let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
     let mut admitted = Admitted::new(1, max_age);
-    admitted.admit("batch", (i32::MIN, -1), rules, [0]);
+    admitted.admit("batch", (i32::MIN, -1), rules, LOG_ONLY, [0]);
     let lines = admitted.lines(0, MODEL).expect("the admission is on");
     let workers = list(0, workers);
     let ids = workers.iter().map(|worker| worker_id(&**worker)).collect();
@@ -105,15 +120,15 @@ impl Room {
 
     /// The room's list is asked first, under `loads`, at `now`.
     fn staffed(&self, loads: &LoadSnapshot, now: Instant) {
-        let (lines, workers) = (&self.lines, &self.workers);
-        self.admitted.staffed(
-            lines,
-            0,
-            (workers, &self.ids),
-            Some(loads),
-            &self.clock,
-            now,
-        );
+        self.staffed_among(None, loads, now);
+    }
+
+    /// The room's list is asked first, under bindings that hold their
+    /// workers to labels: the workers at the places of `cut` carry them.
+    fn staffed_among(&self, cut: Option<&[u32]>, loads: &LoadSnapshot, now: Instant) {
+        let list = (&self.workers, &*self.ids, cut);
+        let (admitted, clock) = (&self.admitted, &self.clock);
+        admitted.staffed(&self.lines, 0, list, Some(loads), clock, now);
     }
 
     /// The first line as a reader is told it: its use, its limit and the
@@ -430,12 +445,96 @@ fn a_later_engine_goes_on_from_the_counts_of_a_name_that_stands() {
     assert_eq!(passed(&later.admitted), [("batch".to_owned(), 2)]);
     // A name that left starts at zero where it comes back.
     let mut other = Admitted::new(1, 0);
-    other.admit("other", (i32::MIN, -1), rules(), [0]);
+    other.admit("other", (i32::MIN, -1), rules(), LOG_ONLY, [0]);
     other.succeed(&later.admitted);
     let mut back = Admitted::new(1, 0);
-    back.admit("batch", (i32::MIN, -1), rules(), [0]);
+    back.admit("batch", (i32::MIN, -1), rules(), LOG_ONLY, [0]);
     back.succeed(&other);
     assert_eq!(passed(&back), [("batch".to_owned(), 0)]);
+}
+
+/// An admission's tickets as a scrape reads them. Each end is counted
+/// under the ticket's band, and its wait in the first bucket whose bound
+/// it does not pass: a wait at a bound is under it, and one past the last
+/// bound is behind them all. A band the range can hold is told at zero. A
+/// band it cannot hold is told once a ticket of it was counted, so the
+/// waits told are as many as the ends told. A later engine that keeps the
+/// name reads the same cells.
+#[test]
+fn an_admissions_tickets_are_told_by_band_and_by_end_with_their_waits() {
+    let rules = || vec![line(&[(QUEUED, 1.0)], 2.0, None)];
+    let standing = room(rules(), 1);
+    let told = |admitted: &Admitted| {
+        let mut told = Vec::new();
+        admitted.tickets(|tickets| {
+            let name = tickets.admission.to_owned();
+            told.push((name, tickets.ended, tickets.waits, tickets.waited_micros));
+        });
+        told
+    };
+    let zero = [0; ENDS];
+    let held = [
+        None,
+        None,
+        None,
+        Some((Some(-100), zero)),
+        Some((None, zero)),
+    ];
+    assert_eq!(
+        told(&standing.admitted),
+        [("batch".to_owned(), held, [0; 13], 0)],
+        "each band the range holds, at zero, under log-only too"
+    );
+
+    let lines = &standing.lines;
+    let ended = |band, end, micros| lines.ended(band, end, Duration::from_micros(micros));
+    ended(-100, TicketEnd::Turn, 10_000);
+    ended(-100, TicketEnd::Waited, 30_000_000);
+    ended(-50, TicketEnd::Client, 10_001);
+    ended(0, TicketEnd::Abandoned, 7_200_000_000);
+    ended(0, TicketEnd::Closed, 0);
+    ended(0, TicketEnd::Closed, 50_000);
+    let counted = [
+        None,
+        None,
+        Some((Some(0), [0, 0, 2, 0, 1])),
+        Some((Some(-100), [1, 1, 0, 0, 0])),
+        Some((None, [0, 0, 0, 1, 0])),
+    ];
+    let waits = [2, 2, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    let sum = 10_000 + 30_000_000 + 10_001 + 7_200_000_000 + 50_000;
+    let all = [("batch".to_owned(), counted, waits, sum)];
+    assert_eq!(told(&standing.admitted), all);
+    let ends: u64 = counted.iter().flatten().flat_map(|(_, ends)| ends).sum();
+    assert_eq!(ends, waits.iter().sum::<u64>(), "one wait an end");
+
+    let later = room(rules(), 1);
+    later.admitted.succeed(&standing.admitted);
+    assert_eq!(told(&later.admitted), all, "the name stands");
+}
+
+/// A ticket that a document holds no more is counted under its
+/// admission's name, where an admission of that name is on: under
+/// `log-only` too, since a name keeps its counts through a push that ends
+/// a hold. A name no admission bears counts nothing.
+#[test]
+fn a_ticket_the_document_holds_no_more_counts_under_its_admissions_name() {
+    let room = room(vec![line(&[(QUEUED, 1.0)], 2.0, None)], 1);
+    let waited = Duration::from_secs(2);
+    let (batch, other) = ("batch", "other");
+    room.admitted
+        .ticket_ended(batch, -100, TicketEnd::Turn, waited);
+    room.admitted
+        .ticket_ended(other, -100, TicketEnd::Turn, waited);
+    let mut told = Vec::new();
+    room.admitted.tickets(|tickets| {
+        let name = tickets.admission.to_owned();
+        told.push((name, tickets.ended[3], tickets.waits, tickets.waited_micros));
+    });
+    // Two seconds stand under the bound of five.
+    let waits = [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+    let turn = Some((Some(-100), [1, 0, 0, 0, 0]));
+    assert_eq!(told, [(batch.to_owned(), turn, waits, 2_000_000)]);
 }
 
 /// A worker that registers again at its address is a new object under the
@@ -456,7 +555,7 @@ fn a_worker_registered_again_at_its_address_is_counted_by_its_new_object() {
     admitted.staffed(
         lines,
         0,
-        (&again, &room.ids),
+        (&again, &room.ids, None),
         Some(&loads),
         &room.clock,
         start,
@@ -485,7 +584,7 @@ fn a_list_asked_behind_its_successor_holds_its_object_only_while_it_stands() {
     admitted.staffed(
         lines,
         0,
-        (&left, &room.ids),
+        (&left, &room.ids, None),
         Some(&loads),
         &room.clock,
         start,
@@ -499,6 +598,100 @@ fn a_list_asked_behind_its_successor_holds_its_object_only_while_it_stands() {
         (2.0, 10.0, 1),
         "the object of the list that stands"
     );
+}
+
+/// Where the bindings of a line's admission hold their workers to labels,
+/// a list's first ask enters the workers of its cut and no other: the
+/// line sums and counts those. A report and a send of another worker of
+/// the list move nothing.
+#[test]
+fn a_list_asked_under_a_cut_enters_the_workers_of_the_cut_alone() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)];
+    let room = room(vec![line(&terms, 4.0, Some(&tally))], 3);
+    let start = Instant::now();
+    // The first and the third worker carry the labels.
+    let loads = room.loads(&[(0, 1), (1, 3), (2, 2)], start);
+    room.staffed_among(Some(&[0, 2]), &loads, start);
+    assert_eq!(room.first(), (3.0, 8.0, 2), "the two of the cut");
+    let later = start + Duration::from_secs(1);
+    room.send(&tally, 1, 100, later);
+    let next = room.loads_each(&[(0, 1, start), (1, 9, later), (2, 2, start)]);
+    room.admitted.reported(&next, &room.clock, later);
+    assert_eq!(room.first(), (3.0, 8.0, 2), "the second moves nothing");
+    room.send(&tally, 2, 100, later);
+    assert_eq!(room.first().0, 4.0, "a send to a worker of the cut");
+    // The upkeep keeps the pool: the cut's two, while the list stands.
+    room.admitted.swept(&room.clock, later);
+    assert_eq!(room.first(), (4.0, 8.0, 2));
+}
+
+/// Under a cut a standing list keeps each member's place in it beside the
+/// member's key. The pass behind a fallen list gives an entry the object
+/// at that place: its own worker's, and not the object that stands at the
+/// member's place among the cut.
+#[test]
+fn an_entry_takes_the_object_at_its_members_place_in_a_list_under_a_cut() {
+    let mut room = room(vec![line(&[(QUEUED, 1.0)], 10.0, None)], 3);
+    let start = Instant::now();
+    // The second worker stands outside the cut, and reports a depth that
+    // no member does.
+    let loads = room.loads(&[(0, 1), (1, 7), (2, 2)], start);
+    let cut = Some(&[0, 2][..]);
+    // The objects that left, in the list a request holds, and the list of
+    // those that took their addresses, asked first.
+    let left = std::mem::replace(&mut room.workers, list(0, 3));
+    for worker in left.iter() {
+        worker.set_status(WorkerStatus::NotReady);
+    }
+    room.staffed_among(cut, &loads, start);
+    assert_eq!(room.first(), (3.0, 20.0, 2));
+    let (admitted, lines, clock) = (&room.admitted, &room.lines, &room.clock);
+    let behind = (&left, &*room.ids, cut);
+    admitted.staffed(lines, 0, behind, Some(&loads), clock, start);
+    assert_eq!(room.first().2, 0, "the list asked last, while it stands");
+    drop(left);
+    admitted.swept(clock, start);
+    admitted.reported(&loads, clock, start);
+    assert_eq!(room.first(), (3.0, 20.0, 2), "each member's own object");
+}
+
+/// A standing list names the workers of its cut, and no other object it
+/// holds. A list of another model may still hold the object that left,
+/// outside its own cut: that list keeps no entry on the object. The pass
+/// behind the fall of the list asked last gives the entry the object that
+/// a standing list counts.
+#[test]
+fn a_list_that_holds_an_object_outside_its_cut_keeps_no_entry_on_it() {
+    let mut room = room(vec![line(&[(QUEUED, 1.0)], 10.0, None)], 2);
+    let start = Instant::now();
+    let loads = room.loads(&[(0, 2), (1, 5)], start);
+    // Another model's lines, under labels that the second worker carries
+    // alone: that model's list holds the first worker outside its cut.
+    let other = room.admitted.lines(0, "model-b").expect("the admission");
+    let both = Arc::clone(&room.workers);
+    let beside = (&both, &*room.ids, Some(&[1][..]));
+    let (admitted, clock) = (&room.admitted, &room.clock);
+    admitted.staffed(&other, 0, beside, Some(&loads), clock, start);
+    // The first worker registers again. Its model's next list holds the
+    // new object and is asked first. The list of the object that left is
+    // asked behind it, and falls.
+    let left: Arc<[Arc<dyn Worker>]> = room.workers[..1].iter().cloned().collect();
+    left[0].set_status(WorkerStatus::NotReady);
+    room.workers = list(0, 1);
+    room.ids.truncate(1);
+    room.staffed(&loads, start);
+    assert_eq!(room.first(), (2.0, 10.0, 1));
+    let (admitted, lines, clock) = (&room.admitted, &room.lines, &room.clock);
+    let behind = (&left, &*room.ids, None);
+    admitted.staffed(lines, 0, behind, Some(&loads), clock, start);
+    assert_eq!(room.first().2, 0, "the list asked last, while it stands");
+    drop(left);
+    admitted.swept(clock, start);
+    admitted.reported(&loads, clock, start);
+    // The other model's list stands, and holds the object that left.
+    assert_eq!(both.len(), 2);
+    assert_eq!(room.first(), (2.0, 10.0, 1), "the object a list counts");
 }
 
 /// A restate takes a member's sends out of its pool's sum behind their new
@@ -692,8 +885,9 @@ fn a_judgment_between_two_lines_writes_reads_them_one_restate_apart() {
     assert_eq!(room.lines.judge(&request(-100)), held, "14 and 7, over 20");
     // The next report lowers the first line to 7 and raises the second to
     // its limit of 20: the request fits the first then, and not the
-    // second. A request is judged inside each line's write, and at each
-    // line's read as the latch is set.
+    // second. A request is judged inside each line's write, at each
+    // line's read as the latch is set, and at the log's read of the
+    // second line, whose crossing the restate says.
     let judged = Rc::new(RefCell::new(Vec::new()));
     let (lines, inside) = (Arc::clone(&room.lines), Rc::clone(&judged));
     between(move || inside.borrow_mut().push(lines.judge(&request(-100))));
@@ -703,7 +897,7 @@ fn a_judgment_between_two_lines_writes_reads_them_one_restate_apart() {
     drop(BETWEEN.with(RefCell::take));
     // Inside the first line's write both lines read as they stood. Inside
     // the second's the first reads 7, and the second reads 12 still.
-    assert_eq!(*judged.borrow(), [held, passed, held, held]);
+    assert_eq!(*judged.borrow(), [held, passed, held, held, held]);
     assert_eq!(room.lines.judge(&request(-100)), held, "the second, at 20");
 }
 
@@ -858,4 +1052,224 @@ fn a_pools_first_worker_ends_the_crossing_of_an_empty_pool() {
     let fresh = room.loads(&[(0, 3)], stale);
     room.admitted.reported(&fresh, &room.clock, stale);
     assert_eq!(judged(), Some(Judged::Passed), "under its limit again");
+}
+
+/// A part is booked by the rule the judge of `log-only` fits it by
+/// ([`Lines::fits`]). A request that finds a line at its limit books
+/// nothing, though it adds nothing to that line, and it marks the line
+/// crossed for the requests behind it. No part stays on the lines.
+#[test]
+fn a_request_that_finds_a_line_at_its_limit_books_nothing() {
+    let room = room(vec![line(&[(QUEUED, 1.0)], 4.0, None)], 1);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 1)], start), start);
+    let part = Part::of(&request(-100));
+    assert!(room.lines.book(part, FIRST), "under its limit");
+    room.lines.unbook(part, FIRST);
+    // The worker's part reaches its capacity, as its restate writes it,
+    // and no pass has set the latch yet.
+    room.lines.sums[0].restated(&mut Some((1.0, 4.0)), Some((4.0, 4.0)));
+    assert_eq!(room.lines.latch.load(Relaxed), 0, "the latch is the pass's");
+    assert!(!room.lines.book(part, FIRST), "the line is at its limit");
+    assert_ne!(room.lines.latch.load(Relaxed), 0, "marked for the next");
+    assert_eq!(room.first(), (4.0, 4.0, 1), "nothing stays booked");
+}
+
+/// A line that counts no worker has no room. A pool's last worker leaves,
+/// and a request that books ahead of the pass's latch finds the line with
+/// nobody: it books nothing there, on a line that prices its send and on
+/// one that does not. It makes no mark, as a judgment makes none: an empty
+/// line's crossing is its pass's word, which the line's first counted
+/// worker ends.
+#[test]
+fn a_request_that_finds_its_pool_emptied_books_nothing() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let lines = vec![
+        line(&[(QUEUED, 1.0)], 4.0, None),
+        line(&[(CostTerm::SentRequests, 1.0)], 4.0, Some(&tally)),
+    ];
+    let room = room(lines, 1);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 1)], start), start);
+    let part = Part::of(&request(-100));
+    assert!(room.lines.book(part, FIRST), "under both limits");
+    room.lines.unbook(part, FIRST);
+    // The worker's part leaves both lines' sums, as its restates write
+    // it, and no pass has set the latch yet.
+    room.lines.sums[0].restated(&mut Some((1.0, 4.0)), None);
+    room.lines.sums[1].restated(&mut Some((0.0, 4.0)), None);
+    assert_eq!(room.lines.latch.load(Relaxed), 0, "the latch is the pass's");
+    assert!(!room.lines.book(part, FIRST), "nobody is counted");
+    assert_eq!(room.lines.latch.load(Relaxed), 0, "and so is the mark");
+    let mut used = Vec::new();
+    room.admitted.uses(|line| used.push(line.used));
+    assert_eq!(used, [0.0, 0.0], "nothing stays booked on either line");
+}
+
+/// A removal lowers a line's use and its limit, by two writes. A part
+/// booked between the two is judged by the sums that stood ahead of the
+/// removal, as a judgment is: the lowered use under the limit that stood
+/// would book a part the pool holds neither ahead of the removal nor
+/// behind it. No part stays on the lines.
+#[test]
+fn a_booking_inside_a_removal_reads_the_sums_that_stood() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    // A request adds 7 to the line.
+    let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 7.0)];
+    let room = room(vec![line(&terms, 10.0, Some(&tally))], 2);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 5), (1, 9)], start), start);
+    assert_eq!(room.first(), (14.0, 20.0, 2));
+    let part = Part::of(&request(-100));
+    assert!(!room.lines.book(part, FIRST), "14 and 7, over 20");
+    // The second worker leaves. A part is booked inside each restate of
+    // the pass, and at the read that sets its latch.
+    room.workers[1].set_status(WorkerStatus::NotReady);
+    let booked = Rc::new(RefCell::new(Vec::new()));
+    let (lines, inside) = (Arc::clone(&room.lines), Rc::clone(&booked));
+    between(move || inside.borrow_mut().push(lines.book(part, FIRST)));
+    room.admitted.swept(&room.clock, start);
+    drop(BETWEEN.with(RefCell::take));
+    assert_eq!(*booked.borrow(), [false; 3], "no use under another's limit");
+    assert_eq!(room.first(), (5.0, 10.0, 1), "nothing stays booked");
+    assert!(!room.lines.book(part, FIRST), "5 and 7, over 10");
+}
+
+/// A part is tried ahead of its judgment, and a part that is tried is in
+/// no line's use. A request that books while another's part is tried is
+/// held back by that part, and finds no line at its limit by it: it marks
+/// none. Neither part fits here and each is taken back, so the line
+/// stands open under what its workers hold. Read as booked, the first
+/// part would cross the line for the second: 14 and 7 and 7 of 20.
+#[test]
+fn a_part_that_is_tried_holds_back_a_booking_and_marks_no_line() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    // A request adds 7 to the line.
+    let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 7.0)];
+    let room = room(vec![line(&terms, 10.0, Some(&tally))], 2);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 5), (1, 9)], start), start);
+    assert_eq!(room.first(), (14.0, 20.0, 2));
+    assert_eq!(room.lines.latch.load(Relaxed), 0, "14 of 20");
+    let part = Part::of(&request(-100));
+    // A second request books inside the first one's judgment.
+    let booked = Rc::new(RefCell::new(Vec::new()));
+    let (lines, inside) = (Arc::clone(&room.lines), Rc::clone(&booked));
+    between(move || inside.borrow_mut().push(lines.book(part, FIRST)));
+    assert!(!room.lines.book(part, FIRST), "14 and 7, over 20");
+    drop(BETWEEN.with(RefCell::take));
+    assert_eq!(*booked.borrow(), [false], "held back by the part tried");
+    assert_eq!(room.lines.latch.load(Relaxed), 0, "no line at its limit");
+    assert_eq!(room.first(), (14.0, 20.0, 2), "no part stays");
+}
+
+/// No pass reads a part that is tried. A pass inside a booking's
+/// judgment finds the line under its limit, by what its workers hold, and
+/// leaves the latch open. Read as booked, a part that is taken back the
+/// next instant would cross the line for that pass: 14 and 7 of 20.
+#[test]
+fn a_pass_reads_no_part_that_is_tried() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    // A request adds 7 to the line.
+    let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 7.0)];
+    let room = room(vec![line(&terms, 10.0, Some(&tally))], 2);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 5), (1, 9)], start), start);
+    assert_eq!(room.first(), (14.0, 20.0, 2));
+    let part = Part::of(&request(-100));
+    let lines = Arc::clone(&room.lines);
+    between(move || lines.latched());
+    assert!(!room.lines.book(part, FIRST), "14 and 7, over 20");
+    drop(BETWEEN.with(RefCell::take));
+    assert_eq!(room.lines.latch.load(Relaxed), 0, "the pass read 14 of 20");
+    assert_eq!(room.first(), (14.0, 20.0, 2), "no part stays");
+}
+
+/// A pool between two lists of its host is no pool with no worker. The
+/// list that was asked falls, the pass finds no list of the pool, and the
+/// lines count nobody. The pool keeps the count its last list left, and
+/// says once a pass that no list stands. A list that stands empty is the
+/// pool with no worker.
+#[test]
+fn a_pool_between_two_lists_keeps_its_count_and_says_so_once_a_pass() {
+    let mut room = room(vec![line(&[(QUEUED, 1.0)], 4.0, None)], 2);
+    let start = Instant::now();
+    assert!(
+        !room.lines.unstaffed() && !room.lines.unlisted(),
+        "not asked"
+    );
+    room.staffed(&room.loads(&[(0, 1), (1, 1)], start), start);
+    assert_eq!(room.first(), (2.0, 8.0, 2));
+    assert!(!room.lines.unstaffed() && !room.lines.unlisted());
+
+    // The host holds the next list, and no request asked it yet.
+    let next = list(2, 2);
+    drop(std::mem::replace(&mut room.workers, Arc::clone(&next)));
+    room.admitted.swept(&room.clock, start);
+    assert_eq!(room.first(), (0.0, 0.0, 0), "the lines count nobody");
+    assert!(!room.lines.unstaffed(), "no pool with no worker");
+    assert!(room.lines.unlisted(), "no list stands");
+    assert!(!room.lines.unlisted(), "said once");
+    room.admitted.swept(&room.clock, start);
+    assert!(room.lines.unlisted(), "and again by the next pass");
+
+    // The next list is asked: its workers stand in the pool.
+    room.ids = next.iter().map(|worker| worker_id(&**worker)).collect();
+    room.staffed(&room.loads(&[(0, 1), (1, 1)], start), start);
+    assert_eq!(room.first(), (2.0, 8.0, 2));
+    assert!(!room.lines.unstaffed() && !room.lines.unlisted());
+
+    // A list that stands empty: the pool holds no worker at all.
+    let empty = list(4, 0);
+    drop(std::mem::replace(&mut room.workers, Arc::clone(&empty)));
+    drop(next);
+    room.ids.clear();
+    room.staffed(&room.loads(&[], start), start);
+    assert!(room.lines.unstaffed(), "its list stands empty");
+    assert!(!room.lines.unlisted());
+
+    // That list falls too. The pool holds no worker still, by the count
+    // its last list left, whether the word that none stands was taken.
+    drop(empty);
+    drop(std::mem::replace(&mut room.workers, list(6, 2)));
+    room.admitted.swept(&room.clock, start);
+    assert!(room.lines.unstaffed(), "the last list stood empty");
+    assert!(room.lines.unlisted(), "and no list stands");
+    assert!(room.lines.unstaffed(), "the word taken, the count stays");
+}
+
+/// Lines no request asked count no worker: a ticket that waits across a
+/// pushed document stands on such lines. A whole pass says of them what it
+/// says of a pool between two lists, once: one ticket's turn has a list
+/// asked. The word ends where a list is asked. A pool never asked beside
+/// one that was says none: no request of its model asks it.
+#[test]
+fn lines_no_request_asked_say_once_a_pass_that_no_list_stands() {
+    let room = room(vec![line(&[(QUEUED, 1.0)], 4.0, None)], 2);
+    let start = Instant::now();
+    assert!(!room.lines.unlisted(), "no pass ran");
+    room.admitted.swept(&room.clock, start);
+    assert!(!room.lines.unstaffed(), "no pool with no worker");
+    assert!(room.lines.unlisted(), "no list was asked");
+    assert!(!room.lines.unlisted(), "said once");
+    room.admitted.swept(&room.clock, start);
+    assert!(room.lines.unlisted(), "and again by the next pass");
+
+    // The list is asked: its workers stand in the pool.
+    room.admitted.swept(&room.clock, start);
+    room.staffed(&room.loads(&[(0, 1), (1, 1)], start), start);
+    assert_eq!(room.first(), (2.0, 8.0, 2));
+    assert!(!room.lines.unstaffed() && !room.lines.unlisted());
+
+    // A second line reads the other pool, which no request asks.
+    let other = LineRule {
+        pool: 1,
+        ..line(&[(QUEUED, 1.0)], 4.0, None)
+    };
+    let room = self::room(vec![line(&[(QUEUED, 1.0)], 4.0, None), other], 2);
+    room.admitted.swept(&room.clock, start);
+    room.staffed(&room.loads(&[(0, 1), (1, 1)], start), start);
+    assert!(!room.lines.unlisted(), "the word of lines not asked ended");
+    room.admitted.swept(&room.clock, start);
+    assert!(!room.lines.unlisted(), "the pool never asked says none");
 }

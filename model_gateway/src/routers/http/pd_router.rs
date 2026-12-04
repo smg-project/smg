@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::Instant,
 };
@@ -49,6 +49,7 @@ use super::{
     stream_failure::{cause, head_success_recorded, RelaySource},
     stream_relay::{relay_streaming_body, ChunkHook, ChunkMode, ChunkStep, Relay},
     tenant_rate_limit::{self, TenantCharge},
+    usage,
 };
 use crate::{
     app_context::AppContext,
@@ -104,8 +105,8 @@ use crate::{
             route_to_endpoint,
         },
         http::router::{
-            convert_reqwest_error, read_body_capped, send_with_stale_conn_retry, worker_answered,
-            worker_body_too_large, BodyReadError, RerankResponseSpec, Router,
+            convert_reqwest_error, read_body_capped, send_with_stale_conn_retry, stated_of_body,
+            worker_answered, worker_body_too_large, BodyReadError, RerankResponseSpec, Router,
         },
         prefill_queue_full, prefill_queue_timeout, RouterTrait, PD_PREFILL_QUEUE_FULL,
         PD_PREFILL_QUEUE_TIMEOUT,
@@ -335,6 +336,10 @@ enum PdSelectionFailure {
     /// Grand Central refused the pair's decision: the placement's
     /// ready-made 500.
     DecisionFailed(Response),
+    /// The policy spec in force refused the pair, by a limit or by an
+    /// admission's hold: the placement's ready-made answer, and a wait's
+    /// ([`placement::turn`]).
+    Refused(Response),
     /// The pre-existing string: no workers configured, all unhealthy or
     /// circuit-broken, or the policy declined.
     Unavailable(String),
@@ -693,6 +698,8 @@ impl PDRouter {
             PdSelectionFailure::NoPlanBound(refusal) => refusal,
             // The engine's own line says why it refused the decision.
             PdSelectionFailure::DecisionFailed(refusal) => refusal,
+            // The policy spec in force refused the pair: a limit, or a hold.
+            PdSelectionFailure::Refused(refusal) => refusal,
             PdSelectionFailure::Incompatible(error) => {
                 error!("Failed to select PD pair error={}", error);
                 error::service_unavailable("no_compatible_pd_pair", error)
@@ -947,6 +954,12 @@ impl PDRouter {
         // The engines of the pairs the request's failed attempts were sent
         // to: a retry steps off them (`PlacementInputs::tried`).
         let tried = parking_lot::Mutex::new(Vec::new());
+        // The cell of the body's own size in tokens, where the route hands
+        // the tenant rate limiter a tenant to charge: under a limit of
+        // tokens the first attempt's placement fills it, and a retry's reads
+        // it (`stated_of_body`). A route that charges no tenant holds none.
+        let sized = tenant_meta.map(|_| OnceLock::new());
+        let sized = sized.as_ref();
 
         let response = if let Some(denied) = denial {
             denied
@@ -954,7 +967,7 @@ impl PDRouter {
             // Retries disabled: one dispatch; the lease frees the parsed
             // request as soon as its serialized sides exist.
             let res = self
-                .execute_dual_dispatch_attempt(0, headers, &lease, context, &ledger, &tried)
+                .execute_dual_dispatch_attempt(0, headers, &lease, context, &ledger, &tried, sized)
                 .await;
             // Mirror the retry executor's exhaustion accounting for a
             // retryable response that gets no retry.
@@ -974,7 +987,7 @@ impl PDRouter {
                         let context = context.clone();
                         async move {
                             self.execute_dual_dispatch_attempt(
-                                attempt, headers, lease, context, ledger, tried,
+                                attempt, headers, lease, context, ledger, tried, sized,
                             )
                             .await
                         }
@@ -1048,8 +1061,13 @@ impl PDRouter {
     /// per-side bodies, dispatch, and record per-attempt worker outcomes.
     /// A retry selects around the workers the request's `ledger` closed the
     /// retry window on, and the attempt's answer is settled on that ledger
-    /// ([`Self::settle_attempt`]).
-    async fn execute_dual_dispatch_attempt<T: Serialize + GenerationRequest>(
+    /// ([`Self::settle_attempt`]). `sized` is the request's cell of its
+    /// body's own size, which its attempts share ([`stated_of_body`]).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "an attempt carries the state its request's attempts share"
+    )]
+    async fn execute_dual_dispatch_attempt<T: Serialize + TenantCharge>(
         &self,
         attempt: u32,
         headers: Option<&HeaderMap>,
@@ -1057,6 +1075,7 @@ impl PDRouter {
         context: PDRequestContext<'_>,
         ledger: &AttemptLedger,
         tried: &parking_lot::Mutex<Vec<String>>,
+        sized: Option<&OnceLock<u32>>,
     ) -> Response {
         // Admission may queue the request, so the selection inputs are copied
         // out of the lease's synchronous view first.
@@ -1100,19 +1119,21 @@ impl PDRouter {
                     cache_namespace,
                     candidate_filter,
                     tried: &tried_before,
+                    hold: None,
                 },
                 sticky_key,
                 // The body's output limit and the request's caller, for
-                // Grand Central alone. The selection may wait for admission,
-                // so what rides with it is references: the body is read
-                // where the engine decides and nowhere else, and the caller
-                // there under a spec that asks it. This is the pair route's
-                // one statement of its caller.
+                // Grand Central alone, and under a limit of tokens the
+                // body's own size. The selection may wait for admission, so
+                // what rides with it is references: the body is read where
+                // the engine decides and nowhere else, and the caller there
+                // under a spec that asks it. This is the pair route's one
+                // statement of its caller. The size is estimated once a
+                // request: a retry's placement reads the first attempt's.
                 move || {
-                    let stated = lease.with_view(|view| {
-                        placement::Stated::of_limit(view.request.max_output_tokens())
-                    });
-                    policies.callers().states(stated, headers, caller)
+                    lease.with_view(|view| {
+                        stated_of_body(policies.callers(), view.request, sized, headers, caller)
+                    })
                 },
                 // The body's own id, read where an engine stands and
                 // nowhere else: one request has one id, on the link to a
@@ -1373,6 +1394,7 @@ impl PDRouter {
                     cache_namespace,
                     candidate_filter: Some(&keeps_the_shape),
                     tried: &tried_before,
+                    hold: None,
                 };
                 let pairs = || self.pd_pairs(model_id);
                 let noted = |(moved, guard): DecodeMoved| {
@@ -2851,6 +2873,16 @@ impl PDRouter {
             )
         } else {
             // Non-streaming response
+            // Under a spec that limits tokens, the decode's whole body
+            // states the answer's tokens on the decode's end, ahead of the
+            // report below. A pair states them on that end alone.
+            let end = RequestEnd::of(&decode_guard);
+            let stated = |decode_body: &[u8]| {
+                if status.is_success() {
+                    let callers = self.policy_registry.callers();
+                    usage::read_whole(context.route, decode_body, None, &end, callers);
+                }
+            };
             let mut response = if context.return_logprob {
                 self.process_non_streaming_response(
                     decode_response,
@@ -2858,6 +2890,7 @@ impl PDRouter {
                     status,
                     context.return_logprob,
                     prefill_body,
+                    stated,
                 )
                 .await
             } else {
@@ -2868,6 +2901,7 @@ impl PDRouter {
                 match read_body_capped(decode_response.bytes_stream(), self.max_payload_size).await
                 {
                     Ok(decode_body) => {
+                        stated(&decode_body);
                         let mut response = Response::new(Body::from(decode_body));
                         *response.status_mut() = status;
                         *response.headers_mut() = response_headers;
@@ -2911,8 +2945,7 @@ impl PDRouter {
             // worker. A status of 500 and over is the route's own, made of
             // a body it gave up. A body over the limit is the worker's
             // answer still, and one whose read failed is not.
-            RequestEnd::of(&decode_guard)
-                .report(response.status().as_u16(), || worker_answered(&response));
+            end.report(response.status().as_u16(), || worker_answered(&response));
             if let Some(ledger) = outcome_ledger {
                 Self::record_sequential_side(
                     ledger,
@@ -3012,26 +3045,46 @@ impl PDRouter {
             Some(ask) => Some(ask.await),
             None => None,
         };
-        let ((prefill, decode), prefill_ahead) = acquire_prefill(
-            self.prefill_admission.as_deref(),
-            sticky_key,
-            |(prefill, _): &(Placed, Placed)| prefill,
-            // The controller's answer is placed once, by the selection's
-            // first call, which takes it out of its slot: the admission
-            // makes that call as the pair arrives, so a controller's
-            // refusal is the pair's answer there, ahead of any queue. A
-            // selection asked again behind a wait for a slot finds the
-            // slot empty and is the gateway's own.
-            |capacity| self.select_pd_pair(model_id, inputs, capacity, &stated, asked.take()),
-            // The prefill's worker goes on behind its load, and what its
-            // answer owes its send goes with that load.
-            |(prefill, decode)| {
-                let (prefill, unsent) = prefill.unsent();
-                ((prefill, decode), unsent)
-            },
-        )
-        .await
-        .map_err(|error| Box::new(PdSelectionFailure::from(error)))?;
+        // Where the gateway's own engine decides, a pair an admission of
+        // the spec holds waits for its turn here and is asked again with
+        // its ticket. The hold comes first: the prefill admission asks the
+        // engine as the pair arrives, and a held pair leaves it there,
+        // ahead of its queue. A pair that had its turn takes its slot like
+        // any pair.
+        let lends = own.0.is_some() && matches!(decider, placement::Decider::Here(_));
+        let mut hold = placement::RequestHold::default();
+        let ((prefill, decode), prefill_ahead) = loop {
+            let inputs = PlacementInputs {
+                hold: lends.then_some(&hold),
+                ..inputs
+            };
+            let acquired = acquire_prefill(
+                self.prefill_admission.as_deref(),
+                sticky_key,
+                |(prefill, _): &(Placed, Placed)| prefill,
+                // The controller's answer is placed once, by the selection's
+                // first call, which takes it out of its slot: the admission
+                // makes that call as the pair arrives, so a controller's
+                // refusal is the pair's answer there, ahead of any queue. A
+                // selection asked again behind a wait for a slot finds the
+                // slot empty and is the gateway's own.
+                |capacity| self.select_pd_pair(model_id, inputs, capacity, &stated, asked.take()),
+                // The prefill's worker goes on behind its load, and what its
+                // answer owes its send goes with that load.
+                |(prefill, decode)| {
+                    let (prefill, unsent) = prefill.unsent();
+                    ((prefill, decode), unsent)
+                },
+            )
+            .await;
+            let Some(turn) = placement::turn(hold) else {
+                break acquired.map_err(|error| Box::new(PdSelectionFailure::from(error)))?;
+            };
+            drop(acquired);
+            hold = turn
+                .await
+                .map_err(|refusal| Box::new(PdSelectionFailure::Refused(refusal)))?;
+        };
         // Each side's load is held ahead of its send: a dispatch shape says
         // the send where that side goes out, and what a side's answer owes
         // its send stays with its load until then.
@@ -3223,6 +3276,7 @@ impl PDRouter {
             PlacementFailure::DecisionFailed(refusal) => {
                 PdSelectionFailure::DecisionFailed(refusal)
             }
+            PlacementFailure::Refused(refusal) => PdSelectionFailure::Refused(refusal),
             PlacementFailure::NoCandidates => PdSelectionFailure::Unavailable(format!(
                 "No {role} workers available. Please check if {role} servers are configured and healthy."
             )),
@@ -3263,10 +3317,6 @@ impl PDRouter {
     /// accounted to `source` and, when the head was SSE, ended with the typed
     /// error event, as the regular relay ends one.
     #[expect(clippy::too_many_arguments)]
-    #[expect(
-        clippy::unused_self,
-        reason = "method on PDRouter for consistent API; may use self in future"
-    )]
     fn create_streaming_response(
         &self,
         stream: impl futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
@@ -3292,19 +3342,23 @@ impl PDRouter {
         response_headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
 
         let hook = Self::decode_chunk_hook(prefill_logprobs, return_logprob);
+        // The relay tells the decode's end through the handle of its guard,
+        // asked here ahead of the guard's move. Under a spec that limits
+        // tokens the stream is scanned for that end's tokens.
+        let end = RequestEnd::of(&decode_guard);
+        let callers = self.policy_registry.callers();
+        let usage = usage::StreamUsageObserver::for_readers(None, source.route(), &end, callers);
         relay_streaming_body(
             stream,
             Relay {
                 status,
                 upstream_sse,
                 source,
-                // The relay tells the decode's end through the handle of
-                // its guard, asked here ahead of the guard's move.
-                end: RequestEnd::of(&decode_guard),
+                end,
                 guard: decode_guard,
                 headers: response_headers,
                 mode: ChunkMode::Hook(hook),
-                usage: None,
+                usage,
             },
         )
     }
@@ -3322,7 +3376,9 @@ impl PDRouter {
         response
     }
 
-    // Helper to process non-streaming decode response with logprob merging
+    // Helper to process non-streaming decode response with logprob merging.
+    // `stated` is handed the decode's whole body once it is read: its route
+    // reads the answer's usage there, ahead of any merge.
     async fn process_non_streaming_response(
         &self,
         res: reqwest::Response,
@@ -3330,6 +3386,7 @@ impl PDRouter {
         status: StatusCode,
         return_logprob: bool,
         prefill_body: Option<Bytes>,
+        stated: impl FnOnce(&[u8]),
     ) -> Response {
         let response = read_body_capped(res.bytes_stream(), self.max_payload_size).await;
         let decode_body = match response {
@@ -3359,6 +3416,7 @@ impl PDRouter {
                 return answer;
             }
         };
+        stated(&decode_body);
 
         if !return_logprob {
             return Self::non_stream_pd_json_response(status, decode_body);
@@ -3878,7 +3936,8 @@ impl RouterTrait for PDRouter {
             Err(failure) => match Self::pair_failure(*failure) {
                 PdSelectionFailure::Shed(refusal)
                 | PdSelectionFailure::NoPlanBound(refusal)
-                | PdSelectionFailure::DecisionFailed(refusal) => {
+                | PdSelectionFailure::DecisionFailed(refusal)
+                | PdSelectionFailure::Refused(refusal) => {
                     return refusal;
                 }
                 PdSelectionFailure::Incompatible(e) => {
@@ -4042,7 +4101,7 @@ impl RouterTrait for PDRouter {
         &self,
         headers: Option<&HeaderMap>,
         tenant_meta: &TenantRequestMeta,
-        body: CountMessageTokensRequest,
+        mut body: CountMessageTokensRequest,
         model_id: &str,
     ) -> Response {
         // Counting generates nothing, so it takes one prefill worker (which
@@ -4058,10 +4117,16 @@ impl RouterTrait for PDRouter {
         // text, when a policy reads any, is owned by the selection's block and
         // dropped at its end, before the first await: neither its slot nor
         // its buffer rides in the task across the round trip.
-        let (placed, body) = {
-            let (request_text, body) =
+        //
+        // A count that an admission of the policy spec holds waits for its
+        // turn here, as a typed request does on the single route, and is
+        // asked again with its ticket. The wait keeps the request alone:
+        // the ask's answer and the routing text are dropped ahead of it.
+        let mut hold = placement::RequestHold::default();
+        let (placed, body) = loop {
+            let (request_text, kept) =
                 Self::count_tokens_routing_text(body, self.policies_need_request_text());
-            let placed = match placement::select_single(
+            let selected = placement::select_single(
                 &self.worker_registry,
                 &self.policy_registry,
                 model_id,
@@ -4076,6 +4141,7 @@ impl RouterTrait for PDRouter {
                     cache_namespace: None,
                     candidate_filter: None,
                     tried: &[],
+                    hold: Some(&hold),
                 },
                 placement::stating(
                     &self.policy_registry,
@@ -4083,7 +4149,16 @@ impl RouterTrait for PDRouter {
                     Some(tenant_meta),
                     placement::Stated::nothing,
                 ),
-            ) {
+            );
+            if let Some(turn) = placement::turn(hold) {
+                drop((selected, request_text));
+                (hold, body) = match turn.await {
+                    Ok(hold) => (hold, kept),
+                    Err(refusal) => return refusal,
+                };
+                continue;
+            }
+            let placed = match selected {
                 Ok(placed) => placed,
                 Err(miss) => {
                     // A miss that says nothing keeps the answer below and
@@ -4103,7 +4178,8 @@ impl RouterTrait for PDRouter {
                     return match judged {
                         Some(
                             PlacementFailure::NoPlanBound(refusal)
-                            | PlacementFailure::DecisionFailed(refusal),
+                            | PlacementFailure::DecisionFailed(refusal)
+                            | PlacementFailure::Refused(refusal),
                         ) => self.report_refusal(
                             "PDRouter::route_messages_count_tokens",
                             model_id,
@@ -4116,7 +4192,7 @@ impl RouterTrait for PDRouter {
                     };
                 }
             };
-            (placed, body)
+            break (placed, kept);
         };
         let worker = placed.worker();
 
@@ -4314,7 +4390,9 @@ mod tests {
         observability::logging::test_support::{test_subscriber, RefusalLineCounter},
         routers::{
             common::{
-                place_request::callers::{asking, callers_engine_on, OWN_TENANT},
+                place_request::callers::{
+                    asking, callers_engine_on, limiting_tokens_on, OWN_TENANT,
+                },
                 placement::tests::{
                     engine_on, hearing_engine_on, hearing_pair_sides_on, hearing_pairs_on, Heard,
                     Refusing,
@@ -5675,7 +5753,9 @@ mod tests {
             }
             PdSelectionFailure::Shed(_) => panic!("an empty fleet is not an overload shed"),
             PdSelectionFailure::NoPlanBound(_) => panic!("a classic gateway runs no policy spec"),
-            PdSelectionFailure::DecisionFailed(_) | PdSelectionFailure::ShedUnder(..) => {
+            PdSelectionFailure::DecisionFailed(_)
+            | PdSelectionFailure::Refused(_)
+            | PdSelectionFailure::ShedUnder(..) => {
                 panic!("a classic gateway has no engine to refuse or to shed")
             }
             PdSelectionFailure::Incompatible(_) => {
@@ -6565,6 +6645,82 @@ mod tests {
             assert_eq!(prefill_body["routed_dp_rank"], json!(3));
             assert_eq!(decode_body["disagg_prefill_dp_rank"], json!(3));
             assert_eq!(decode_body.get("routed_dp_rank"), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_grouped_prefill_pins_only_a_rank_its_bootstrap_room_can_reach() {
+        use std::time::Duration;
+
+        use openai_protocol::worker::{ConnectionMode, WorkerGroupKey, WorkerSpec, WorkerStatus};
+        use smg_worker::{load::monitor::poll_group_once_for_test, test_support::LoadReaders};
+
+        use crate::{policies::MinimumTokensPolicy, routers::common::snapshot::WorkerMonitor};
+
+        // The least-loaded row (rank 7) is stale. Rank 3 has a higher load
+        // but is within the four-rank engine's reported width.
+        const LOADS: &str = r#"{"loads":[
+            {"dp_rank":7,"num_used_tokens":0,"max_total_num_tokens":1024},
+            {"dp_rank":3,"num_used_tokens":80,"max_total_num_tokens":1024}]}"#;
+        for (width, expected) in [(Some(4), Some(3)), (None, None)] {
+            let (url, prefill_seen) = spawn_recording_stub(LOADS).await;
+            let (decode_url, decode_seen) = spawn_recording_stub("{}").await;
+            let router = create_test_pd_router();
+            let mut spec = WorkerSpec::new(url);
+            spec.worker_type = WorkerType::Prefill;
+            spec.runtime_type = RuntimeType::Sglang;
+            spec.dp_size = width;
+            let prefill = BasicWorkerBuilder::from_spec(spec).build();
+            let group = WorkerGroupKey {
+                model_id: prefill.model_id().to_owned(),
+                worker_type: WorkerType::Prefill,
+                connection_mode: ConnectionMode::Http,
+            };
+            prefill.set_status(WorkerStatus::Ready);
+            router
+                .worker_registry
+                .register_or_replace(Arc::new(prefill));
+            router
+                .worker_registry
+                .register_or_replace(Arc::from(create_test_worker(
+                    decode_url,
+                    WorkerType::Decode,
+                    true,
+                )));
+            let monitor = Arc::new(WorkerMonitor::new(
+                Arc::clone(&router.worker_registry),
+                Arc::new(LoadReaders::Aware),
+                1,
+                false,
+                false,
+            ));
+            poll_group_once_for_test(&monitor, &group, Duration::from_secs(10), Instant::now())
+                .await;
+            router
+                .policy_registry
+                .set_dp_rank_policy(Arc::new(MinimumTokensPolicy::new(Some(Arc::clone(
+                    &monitor.worker_load_manager,
+                )))));
+            taken(&prefill_seen);
+
+            let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+            let request = serde_json::from_value(json!({"input_ids": [[1, 2], [3, 4]]})).unwrap();
+            let response = router
+                .route_generate(None, &tenant, request, UNKNOWN_MODEL_ID)
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let p = &taken(&prefill_seen)[0].1;
+            let d = &taken(&decode_seen)[0].1;
+            assert_eq!(p["bootstrap_room"], d["bootstrap_room"]);
+            assert_eq!(p["routed_dp_rank"].as_u64(), expected);
+            assert_eq!(d["disagg_prefill_dp_rank"].as_u64(), expected);
+            if let (Some(width), Some(rank)) = (width, expected) {
+                let rooms = p["bootstrap_room"].as_array().unwrap();
+                assert_eq!(rooms.len(), 2);
+                assert!(rooms
+                    .iter()
+                    .all(|room| room.as_u64().unwrap() % width as u64 == rank));
+            }
         }
     }
 
@@ -10748,6 +10904,93 @@ mod tests {
         heard.clone()
     }
 
+    /// The walks of a body the pair route places, and its answer's status.
+    /// The route states `caller` and hands the tenant rate limiter `tenant`:
+    /// the caller on most routes, nobody on a rerank's. The engine reads the
+    /// stated size nowhere yet, so the request counts its own walks.
+    async fn walks_of_one_pair(
+        router: &PDRouter,
+        tenant: Option<&TenantRequestMeta>,
+        caller: &TenantRequestMeta,
+    ) -> (usize, StatusCode) {
+        use crate::routers::http::router::body_sizes::WalkedRequest;
+
+        let context = PDRequestContext {
+            route: "/generate",
+            batch_size: None,
+            is_stream: false,
+            return_logprob: false,
+            model_id: UNKNOWN_MODEL_ID,
+            headers: None,
+            caller: Some(caller),
+        };
+        let (request, walks) = WalkedRequest::of("one two three");
+        let routing = RoutingDerivatives::default();
+        let answer = router.execute_dual_dispatch(None, tenant, request, routing, context);
+        let status = answer.await.status();
+        (walks.load(Ordering::SeqCst), status)
+    }
+
+    /// The pair route sizes a request's body where Grand Central decides
+    /// under a limit of tokens, and under no other spec. A classic pair
+    /// never makes the route's call: it walks no body, whatever the
+    /// callers' word says. No spec that validates states such a limit in
+    /// an admission that is on yet, so the word is set by hand.
+    #[tokio::test]
+    async fn the_pair_route_sizes_a_body_under_a_limit_of_tokens_alone() {
+        let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let charged = Some(&caller);
+        let classic = single_attempt_router();
+        register_pd_pair(
+            &classic,
+            healthy_stub(Shape::Parallel, PdSide::Prefill).await,
+            healthy_stub(Shape::Parallel, PdSide::Decode).await,
+        );
+        limiting_tokens_on(&classic.policy_registry);
+        let walked = walks_of_one_pair(&classic, charged, &caller).await;
+        assert_eq!(walked, (0, StatusCode::OK), "classic");
+
+        let (router, _heard) = heard_pair_router(Sends::BothAtOnce).await;
+        let walked = walks_of_one_pair(&router, charged, &caller).await;
+        assert_eq!(walked, (0, StatusCode::OK), "no limit of tokens");
+        limiting_tokens_on(&router.policy_registry);
+        let walked = walks_of_one_pair(&router, charged, &caller).await;
+        assert_eq!(walked, (1, StatusCode::OK), "a limit of tokens");
+    }
+
+    /// A pair whose route hands the tenant rate limiter no tenant states no
+    /// size under a limit of tokens: it is placed with its caller stated and
+    /// its body unwalked, as a rerank's is.
+    #[tokio::test]
+    async fn a_pair_that_charges_no_tenant_walks_no_body_under_a_limit_of_tokens() {
+        let (router, _heard) = heard_pair_router(Sends::BothAtOnce).await;
+        limiting_tokens_on(&router.policy_registry);
+        let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let walked = walks_of_one_pair(&router, None, &caller).await;
+        assert_eq!(walked, (0, StatusCode::OK));
+    }
+
+    /// A pair the route tries again is placed again and sized once under a
+    /// limit of tokens: each retry's placement reads the size that the
+    /// first attempt's left in the request's cell.
+    #[tokio::test]
+    async fn a_retried_pair_is_sized_once_under_a_limit_of_tokens() {
+        let refusing = StatusCode::SERVICE_UNAVAILABLE;
+        let prefill_url = healthy_stub(Shape::Parallel, PdSide::Prefill).await;
+        let (decode_url, arrivals) = refusing_stub(refusing).await;
+        let router = quick_retry_router();
+        let _heard = hearing_pairs_on(&router.policy_registry, false);
+        register_pd_pair(&router, prefill_url, decode_url);
+        limiting_tokens_on(&router.policy_registry);
+        let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+        let walked = walks_of_one_pair(&router, Some(&caller), &caller).await;
+
+        let attempts = arrivals.lock().unwrap().len();
+        assert_eq!(attempts, router.retry_config.max_retries as usize);
+        assert_eq!(walked, (1, refusing), "tried again, and sized once");
+    }
+
     /// Both sides at once: the engine hears the prefill's dispatch and the
     /// decode's where the two requests go out, then each side's end where
     /// its guard is dropped, the prefill's at its answer and the decode's
@@ -10894,6 +11137,60 @@ mod tests {
                 ends_heard_at(&heard, 2).await,
                 [decode_end, "completed Prefill Ok 200"],
                 "cut={cut}"
+            );
+        }
+    }
+
+    /// Under a spec that limits tokens a pair states its answer's tokens on
+    /// its decode's end alone. They are read off the decode's whole body,
+    /// and off the frames of its stream ahead of the stream's end. The
+    /// prefill's end states none. Under a spec with no such limit the
+    /// decode's answer is not read for its end, which states none either.
+    #[tokio::test]
+    async fn the_engine_hears_a_pairs_tokens_on_its_decodes_end_alone() {
+        const WHOLE: &str = r#"{"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":9}}"#;
+        const STREAMED: &[&str] = &[
+            "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":9}}\n\n",
+            "data: [DONE]\n\n",
+        ];
+        for (streamed, limited) in [(false, false), (true, false), (false, true), (true, true)] {
+            let router = single_attempt_router();
+            let heard = hearing_pair_sides_on(&router.policy_registry);
+            if limited {
+                limiting_tokens_on(&router.policy_registry);
+            }
+            let response = if streamed {
+                let decode_url =
+                    spawn_cut_stub("/v1/chat/completions", "text/event-stream", STREAMED, false)
+                        .await;
+                register_fragile_pair(&router, decode_url).await;
+                stream_chat_through(&router).await
+            } else {
+                register_pd_pair(
+                    &router,
+                    healthy_stub(Shape::Parallel, PdSide::Prefill).await,
+                    spawn_recording_stub(WHOLE).await.0,
+                );
+                chat_through(&router, false).await
+            };
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "streamed={streamed} limited={limited}"
+            );
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let decode_end = if limited {
+                "completed Decode Ok 200 in 7 out 9"
+            } else {
+                "completed Decode Ok 200"
+            };
+            assert_eq!(
+                ends_heard_at(&heard, 2).await,
+                [decode_end, "completed Prefill Ok 200"],
+                "streamed={streamed} limited={limited}"
             );
         }
     }
@@ -13383,3 +13680,8 @@ mod stated_id;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/pd_router/kv_params_splice.rs"]
 mod kv_params_splice;
+
+// A token count that an admission of the policy spec holds.
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/pd_router/holds.rs"]
+mod holds;

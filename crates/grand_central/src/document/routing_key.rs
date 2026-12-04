@@ -22,6 +22,12 @@
 //! is read apart ([`KeySources::target`]), by the one call that places a
 //! request in process.
 //!
+//! A sessions rule can have a request that brings no key issued one
+//! (`issue_session_id`). The id is one more source, read behind the
+//! binding's own under a name no request header bears
+//! ([`ISSUED_SESSION`]). A host that issues ids answers that name, and a
+//! request that brings a key is never asked it.
+//!
 //! [`RequestFacts::client_key`]: crate::engine::RequestFacts::client_key
 //! [`RequestFacts::ring_positions`]: crate::engine::RequestFacts::ring_positions
 //! [`RequestFacts::session_key`]: crate::engine::RequestFacts::session_key
@@ -32,6 +38,38 @@ use crate::{
     names::intern,
     policies::consistent_hashing::LentRing,
 };
+
+/// The first part of the name an issued session id is asked under: the
+/// one source of a key that is no request header and not the request's
+/// own id. The whole name is this part, a colon and the name of the header
+/// the id comes back under: `:session:x-session-id`. A header's name holds
+/// no colon, so no request bears such a name and no document can write it.
+///
+/// A binding whose sessions rule says `issue_session_id` reads it behind
+/// its own sources ([`KeySources::issues`]). The value is a key as the
+/// header the id comes back under would hand it. So the request that
+/// brings the id back keys as the one that was issued it. The key's source
+/// reads so: [`KeySource::Header`] of the whole name.
+pub const ISSUED_SESSION: &str = ":session";
+
+/// The header an issued id comes back under, as the name `asked` says it:
+/// what stands behind [`ISSUED_SESSION`] and its colon. `None` for a
+/// name of any other form, a request header's among them.
+#[cfg(feature = "in-process")]
+pub(crate) fn issued_under(asked: &str) -> Option<&str> {
+    asked.strip_prefix(ISSUED_SESSION)?.strip_prefix(':')
+}
+
+/// Whether `name` is an issued id's source and no request header: it
+/// begins with [`ISSUED_SESSION`]. Every test of a source's name asks it
+/// here, by that first part alone.
+fn is_issued(name: &str) -> bool {
+    name.starts_with(ISSUED_SESSION)
+}
+
+/// The bytes of an id the engine's own issuer draws: the header an issued
+/// id comes back under takes that many.
+pub(crate) const ISSUED_BYTES: usize = 32;
 
 /// The sources a binding's requests take their routing key from, as a host
 /// reads them ([`AppliedSpec::key_sources_for`]): in order, and the first
@@ -255,11 +293,63 @@ impl KeySources {
     /// its sessions rule where the rule names them. `None` where the
     /// binding names neither: its requests carry no key.
     pub(crate) fn of_binding(binding: &BindingSpec, view: &ViewSpec) -> Option<Self> {
-        match (&binding.routing_key, &binding.sessions) {
-            (Some(block), _) => Some(Self::of_block(block, view)),
-            (None, Some(rule)) if !rule.sticky_header.is_empty() => Some(Self::of_rule(rule)),
-            _ => None,
-        }
+        let sources = match (&binding.routing_key, &binding.sessions) {
+            (Some(block), _) => Self::of_block(block, view),
+            (None, Some(rule)) if !rule.sticky_header.is_empty() => Self::of_rule(rule),
+            _ => return None,
+        };
+        let rule = binding.sessions.as_ref();
+        let issues = rule.is_some_and(|rule| rule.issue_session_id);
+        Some(if issues { sources.issuing() } else { sources })
+    }
+
+    /// These sources with the issued id's behind them. Its name says the
+    /// header the id comes back under ([`ISSUED_SESSION`]): so the value
+    /// that answers the name learns that header from the ask itself, of
+    /// the binding and the spec that decide. The source takes the bytes
+    /// that header takes, and its key leaves in the clear where that
+    /// header's does. Its name is no header's, so it keeps no parsed form
+    /// and is asked by its text. Sources with no such header stay as they
+    /// are: the validator refuses the rule over them.
+    fn issuing(mut self) -> Self {
+        let Some(under) = self.returned() else {
+            return self;
+        };
+        let name = under.header.unwrap_or_default();
+        let issued = Source {
+            header: Some(intern(&format!("{ISSUED_SESSION}:{name}"))),
+            kept: KeptName::default(),
+            ..under.clone()
+        };
+        let mut sources = std::mem::take(&mut self.sources).into_vec();
+        sources.push(issued);
+        self.sources = sources.into();
+        self
+    }
+
+    /// The source an issued id comes back under: the first header that
+    /// hands a session's key and takes an id's bytes. The target's header
+    /// is passed over where it hands a session's key too: a request names
+    /// a worker by the number under it ([`Self::target`]), and an id is no
+    /// number.
+    fn returned(&self) -> Option<&Source> {
+        let target = self.target.as_deref();
+        let mut session = self.sources.iter().filter(|source| !source.client);
+        session.find(|source| {
+            let takes = |name| !is_issued(name) && Some(name) != target;
+            source.header.is_some_and(takes) && source.max_bytes >= ISSUED_BYTES
+        })
+    }
+
+    /// The header a request brings an issued id back under, where the
+    /// binding's rule issues one. It is the first header these sources
+    /// read a session's key from that takes an id's thirty-two bytes and
+    /// is not the target's. A host hands the id out under it. `None`
+    /// where the rule issues none.
+    pub fn issues(&self) -> Option<&str> {
+        let last = self.sources.last()?;
+        let issues = last.header.is_some_and(is_issued);
+        self.returned().filter(|_| issues)?.header
     }
 
     fn of_block(block: &RoutingKeySpec, view: &ViewSpec) -> Self {
@@ -319,9 +409,11 @@ impl KeySources {
     }
 
     /// The headers these sources read, in order: what a host keeps of a
-    /// request for [`Self::derive`].
+    /// request for [`Self::derive`]. An issued id's name is no header and
+    /// is not among them.
     pub fn headers(&self) -> impl Iterator<Item = &str> {
-        self.sources.iter().filter_map(|source| source.header)
+        let named = self.sources.iter().filter_map(|source| source.header);
+        named.filter(|name| !is_issued(name))
     }
 
     /// Whether a source is the request's own id: a host that reads it keeps
@@ -340,6 +432,10 @@ impl KeySources {
     /// and retry suffixes leave the key ([`strip_lineage`]): a header is
     /// measured as sent, and the request's id without them. `None` where no
     /// source holds a value: the request carries no key.
+    ///
+    /// Under a rule that issues a session id `header` is asked the issued
+    /// id's name too, behind every other source ([`ISSUED_SESSION`]). A
+    /// reader that issues none answers nothing under it.
     pub fn derive<'a>(
         &self,
         header: impl Fn(&str) -> Option<&'a [u8]>,

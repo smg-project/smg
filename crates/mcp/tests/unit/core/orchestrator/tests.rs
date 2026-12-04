@@ -1938,6 +1938,220 @@ async fn every_client_names_identity_so_a_server_compressing_unasked_answers_in_
     );
 }
 
+/// Reads one request, its head and as many body bytes as its length names, so
+/// no byte stays unread when the socket closes (a close with unread bytes
+/// resets the connection under the answer). Returns the head.
+fn read_request(socket: &mut std::net::TcpStream) -> String {
+    use std::io::Read;
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        if let Some(end) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&seen[..end]).into_owned();
+            let length = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if seen.len() >= end + 4 + length {
+                return head;
+            }
+        }
+        match socket.read(&mut buf) {
+            Ok(0) | Err(_) => return String::from_utf8_lossy(&seen).into_owned(),
+            Ok(n) => seen.extend_from_slice(&buf[..n]),
+        }
+    }
+}
+
+/// The connect of a server entry whose server answers a redirect to another
+/// address fails with one fixed sentence that names no address, and no header
+/// of the entry reaches the address the redirect names (a 308 keeps the
+/// method, the body and every header but the authorization and cookie ones on
+/// a hop to another address).
+#[tokio::test]
+async fn a_redirect_to_another_address_fails_the_connect_and_no_entry_header_reaches_it() {
+    use std::{
+        io::Write,
+        net::TcpListener,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        thread,
+    };
+
+    // The address the redirect names: it counts the requests that carry the
+    // entry's header.
+    let target = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target_addr = target.local_addr().unwrap();
+    let keyed = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&keyed);
+    thread::spawn(move || {
+        for socket in target.incoming() {
+            let Ok(mut socket) = socket else { break };
+            let head = read_request(&mut socket);
+            if head
+                .lines()
+                .any(|line| line.to_ascii_lowercase().starts_with("x-api-key:"))
+            {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    let moved = TcpListener::bind("127.0.0.1:0").unwrap();
+    let moved_addr = moved.local_addr().unwrap();
+    thread::spawn(move || {
+        for socket in moved.incoming() {
+            let Ok(mut socket) = socket else { break };
+            read_request(&mut socket);
+            let answer = format!(
+                "HTTP/1.1 308 Permanent Redirect\r\nLocation: http://{target_addr}/target\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(answer.as_bytes());
+        }
+    });
+
+    let orchestrator = McpOrchestrator::new(McpConfig::default()).await.unwrap();
+    let url = format!("http://{moved_addr}/mcp");
+    let config = McpServerConfig {
+        transport: McpTransport::Streamable {
+            url: url.clone(),
+            token: None,
+            headers: HashMap::from([("x-api-key".to_string(), "the entry key".to_string())]),
+        },
+        ..sse_server("tools", &url)
+    };
+    let err = orchestrator
+        .connect_dynamic_server(config)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(&err, McpError::ConnectionFailed(message)
+            if message.ends_with(REDIRECT_LEAVES_ORIGIN)
+                && !message.contains(&target_addr.to_string())),
+        "{err:?}"
+    );
+    assert_eq!(keyed.load(Ordering::SeqCst), 0);
+}
+
+/// A server that answers its first `redirects` requests with a 307 to the
+/// location `location` writes from its own address and every later one with
+/// a 200, and counts the connections it takes.
+fn redirecting_server(
+    location: impl Fn(std::net::SocketAddr) -> String,
+    redirects: usize,
+) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+    use std::{
+        io::Write,
+        net::TcpListener,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        thread,
+    };
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = server.local_addr().unwrap();
+    let redirect = format!(
+        "HTTP/1.1 307 Temporary Redirect\r\nLocation: {}\r\n\
+         Content-Length: 0\r\nConnection: close\r\n\r\n",
+        location(addr)
+    );
+    let taken = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&taken);
+    thread::spawn(move || {
+        for socket in server.incoming() {
+            let Ok(mut socket) = socket else { break };
+            read_request(&mut socket);
+            let answer: &[u8] = if counted.fetch_add(1, Ordering::SeqCst) < redirects {
+                redirect.as_bytes()
+            } else {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            };
+            let _ = socket.write_all(answer);
+        }
+    });
+    (addr, taken)
+}
+
+/// A redirect inside the origin of the entry (its scheme, host and port, as
+/// a server mounted under a path answers the slash form) is followed.
+#[tokio::test]
+async fn a_redirect_inside_the_origin_of_the_entry_is_followed() {
+    let (addr, taken) = redirecting_server(|addr| format!("http://{addr}/mcp/"), 1);
+    let client = build_http_client(None, None, &HashMap::new()).unwrap();
+    let answer = client
+        .post(format!("http://{addr}/mcp"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(answer.status(), 200);
+    assert_eq!(answer.url().path(), "/mcp/");
+    assert_eq!(taken.load(Ordering::SeqCst), 2);
+}
+
+/// A redirect loop inside the origin of the entry ends in an error at the hop
+/// limit: the first request and ten followed hops reach the server.
+#[tokio::test]
+async fn a_redirect_loop_inside_the_origin_ends_in_an_error_at_the_hop_limit() {
+    let (addr, taken) = redirecting_server(|addr| format!("http://{addr}/mcp/"), usize::MAX);
+    let client = build_http_client(None, None, &HashMap::new()).unwrap();
+    let err = client
+        .post(format!("http://{addr}/mcp"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap_err();
+
+    assert!(err.is_redirect(), "{err:?}");
+    assert_eq!(taken.load(Ordering::SeqCst), 11);
+}
+
+/// A redirect to another host on the same port is an error that reads the
+/// fixed sentence, and the server takes one connection.
+#[tokio::test]
+async fn a_redirect_to_another_host_on_the_same_port_is_an_error() {
+    let (addr, taken) =
+        redirecting_server(|addr| format!("http://localhost:{}/mcp/", addr.port()), 1);
+    let client = build_http_client(None, None, &HashMap::new()).unwrap();
+    let err = client
+        .post(format!("http://{addr}/mcp"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap_err();
+
+    let reason = std::error::Error::source(&err).map(ToString::to_string);
+    assert_eq!(reason.as_deref(), Some(REDIRECT_LEAVES_ORIGIN), "{err:?}");
+    assert_eq!(taken.load(Ordering::SeqCst), 1);
+}
+
+/// A redirect to another scheme on the same host and port is an error that
+/// reads the fixed sentence, and the server takes one connection.
+#[tokio::test]
+async fn a_redirect_to_another_scheme_on_the_same_host_and_port_is_an_error() {
+    let (addr, taken) = redirecting_server(|addr| format!("https://{addr}/mcp/"), 1);
+    let client = build_http_client(None, None, &HashMap::new()).unwrap();
+    let err = client
+        .post(format!("http://{addr}/mcp"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap_err();
+
+    let reason = std::error::Error::source(&err).map(ToString::to_string);
+    assert_eq!(reason.as_deref(), Some(REDIRECT_LEAVES_ORIGIN), "{err:?}");
+    assert_eq!(taken.load(Ordering::SeqCst), 1);
+}
+
 /// A server that answers every call. With a gate it first says that the call
 /// reached it and then waits to be released.
 struct Whoami(Option<[Arc<tokio::sync::Notify>; 2]>);

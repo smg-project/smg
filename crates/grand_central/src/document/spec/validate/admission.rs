@@ -7,10 +7,12 @@
 //! runs one that is on, and says what of it this build lacks where it
 //! builds the lines ([`admitted_of`](super::lines::admitted_of)). A build
 //! without that engine runs none: one that is on is refused there by
-//! name, behind every check of shape. So is one under a host that says
-//! `keying_by_binding`, until a gateway reads an admission
-//! ([`Host::keys_by_binding`]). No build counts a limit yet: one that is
-//! on and states a limit is refused at its `limits`.
+//! name, behind every check of shape. So is one whose host says its load
+//! reports restate no line, as the standalone controller's do not yet
+//! ([`Host::restates_lines`]). That engine counts a limit of one that is
+//! on, in a host that counts limits ([`Host::counts_limits`]). Elsewhere
+//! the limit is refused at its `limits`. Every build refuses a limit in
+//! `enforce`, at its `mode`.
 
 use std::{collections::BTreeMap, fmt};
 
@@ -31,8 +33,9 @@ use crate::{
 };
 
 /// What a build lacks under an admission that is on. Without the engine
-/// over worker lists no engine keeps its lines. With it, a host that says
-/// `keying_by_binding` keeps the refusal ([`Host::keys_by_binding`]).
+/// over worker lists no engine keeps its lines. With it, a host whose
+/// load reports restate no line keeps the refusal
+/// ([`Host::restates_lines`]).
 const ADMISSION_ON: &str = "an admission that is on";
 
 /// What this build lacks under a host that states no priority band: every
@@ -56,9 +59,15 @@ const UNSET: &str = "unset";
 /// What the retry range is held to: both of its ends are written.
 const BOTH_ENDS: &str = "a range with both min and max";
 
-/// What this build lacks under an admission that is on and states a limit:
-/// no engine counts a limit yet.
+/// What a build lacks under an admission that is on and states a limit.
+/// Without the engine over worker lists no engine counts a limit. With
+/// it, a host that counts none keeps the refusal
+/// ([`Host::counts_limits`]).
 const LIMIT_ON: &str = "a limit of an admission that is on";
+
+/// What this build lacks under a limit in `enforce`: a limit counts what
+/// it would refuse, and no engine refuses a request by one yet.
+const LIMIT_IN_ENFORCE: &str = "a limit in `enforce`";
 
 /// What this build lacks under a host that states no request's tenant: a
 /// limit by tenant would count nobody there.
@@ -96,23 +105,30 @@ pub(super) struct Host {
     pub(super) states_bands: bool,
     /// Whether the host holds a request on a ticket until its turn.
     pub(super) holds_requests: bool,
-    /// Whether the host says `keying_by_binding`. The word stands in for
-    /// the two hosts this crate ships with, a gateway and the standalone
-    /// service: both say it, and a host on the engine's own entries need
-    /// not. Such a host keeps the refusal of an admission that is on
-    /// until a gateway reads one, the design's next piece: no answer of
-    /// either moves before the counts are shown through it. A host of
-    /// its own that says the word waits with them.
-    pub(super) keys_by_binding: bool,
+    /// Whether the host's load reports restate an admission's lines
+    /// (`StageRegistry::restates_lines`). Where they do not, a line reads
+    /// a report at a list's first ask and none behind it, and a send is
+    /// ended by no report: the admission would misjudge. Such a host
+    /// keeps the refusal of an admission that is on. The standalone
+    /// controller is one, until its store tells the lines a report.
+    pub(super) restates_lines: bool,
     /// Whether the host states each request's tenant.
     pub(super) states_tenants: bool,
+    /// Whether the host counts an admission's limits
+    /// (`StageRegistry::counts_limits`): a limit's counters are one
+    /// host's, each budget by the admission's `share`. A controller's
+    /// count is one counter for every gateway, charged at the ask it
+    /// decides, and it stands with the change that builds it. Until then
+    /// the standalone controller keeps the refusal of a limit that is on.
+    pub(super) counts_limits: bool,
 }
 
 /// Checks the admissions `spec` lists: their count, each name, which is
 /// written as a signal's, and each field by its path. `signals` are the
 /// document's, resolved. An admission that is on is noted in `deferred`
-/// by what `host` says, then by a limit that no build counts, and last by
-/// the lack of a build without the engine over worker lists.
+/// by what `host` says, then by a limit in `enforce`, then by a limit
+/// where the host or the build counts none, and last by the lack of a
+/// build without the engine over worker lists.
 pub(super) fn check_admissions(
     spec: &PolicySpec,
     signals: &[SignalColumn],
@@ -151,10 +167,16 @@ pub(super) fn check_admissions(
             let path = format!("{}.limits[{index}].by", at.0);
             deferred.note(path, BY_TENANT_WITH_NO_TENANT);
         }
-        if !admission.limits.is_empty() {
+        let enforced = |limit: &AdmissionLimit| limit.mode == AdmissionMode::Enforce;
+        if let Some(index) = admission.limits.iter().position(enforced) {
+            let path = format!("{}.limits[{index}].mode", at.0);
+            deferred.note(path, LIMIT_IN_ENFORCE);
+        }
+        let counted = cfg!(feature = "in-process") && host.counts_limits;
+        if !admission.limits.is_empty() && !counted {
             deferred.note(at.field("limits"), LIMIT_ON);
         }
-        if cfg!(not(feature = "in-process")) || host.keys_by_binding {
+        if cfg!(not(feature = "in-process")) || !host.restates_lines {
             deferred.note(at.field("enabled"), ADMISSION_ON);
         }
     }

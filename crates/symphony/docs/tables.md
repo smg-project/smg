@@ -448,6 +448,14 @@ What this table says beyond the DSML one:
   `<tool_call>` and after `</invoke>`), `invoke` one call's arguments, read by the XML assembler
   (`tagged::xml`); a second invoke before the first closed ends the first,
   and the block's close ends an invoke still open.
+- **A block's closer behind the separator, outside a block, is dropped.** `</invoke>` or
+  `</tool_call>` with the separator right before it, in the content before, between or after
+  blocks, is the template's markup the model left there: dropped with the separator, the text
+  around it kept (`Hello ]<]minimax[>[</invoke>world` reads `Hello world`), and nothing counted.
+  Without the separator right before it the closer is the answer's text, a marker out of place,
+  and inside the thought it is the thought's text. A request that shows call markup (no tools,
+  `tool_choice: none`) keeps the closer as the model wrote it. The other markers out of place
+  keep that rule, `</mm:think>` after text among them.
 
 ## Step 3 (`steptml`)
 

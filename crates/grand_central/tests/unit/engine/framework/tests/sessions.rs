@@ -906,6 +906,194 @@ fn a_draw_for_a_key_a_full_table_gave_no_room_says_no_verdict_and_writes_nothing
     );
 }
 
+/// What [`PassesBeside`] stages: the engine's table and the instant of a
+/// pass of the table's host.
+type StagedPass = (Arc<SessionTable>, u64);
+
+/// [`FirstKept`], with a pass of the table's host run where the picker is
+/// asked. That is behind the decision's read of its key and ahead of its
+/// claim: a host's timer fires there on another thread. It is staged
+/// once.
+#[derive(Debug)]
+struct PassesBeside(FirstKept, Arc<Mutex<Option<StagedPass>>>);
+
+impl Lifecycle for PassesBeside {}
+
+impl Picker for PassesBeside {
+    fn name(&self) -> &'static str {
+        "passes-beside"
+    }
+
+    fn pick(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        scores: &[f32],
+        band: TieBand,
+        out: &mut Targets,
+    ) {
+        if let Some((table, at)) = self.1.lock().expect("the staged pass").take() {
+            table.sweep_due(at);
+        }
+        self.0.pick(facts, candidates, kept, scores, band, out);
+    }
+}
+
+/// The whole decision of `key` at `now`, sent to its first target as a
+/// host commits it: that target and the pick's verdict.
+fn sent_keyed(engine: &Engine, pool: &[Candidate], key: u64, now: u64) -> (Target, SessionVerdict) {
+    let decision = decide_keyed(engine, pool, key, now);
+    let pick = decision.pick().expect("a pick");
+    let target = *pick.targets.first().expect("a target");
+    let lease = Lease {
+        session: session(key),
+        session_verdict: pick.session_verdict,
+        issued_micros: now,
+        ..Lease::default()
+    };
+    engine.on_dispatched(&lease, &target, Side::Single, 0);
+    (target, pick.session_verdict)
+}
+
+/// A key whose entry its decision's claim makes keeps its pin for the
+/// rule's idle time. The key's next request follows the pin, and a
+/// request past the entry's end is placed afresh. The claim makes the
+/// entry where the decision's read met a full table and room came back
+/// under the decision. Here the host's pass takes an ended key out
+/// between the read and the claim. A gateway's sticky map keeps the
+/// entry its selection wrote for a whole idle time.
+#[test]
+fn a_key_whose_claim_makes_its_entry_keeps_its_pin_for_its_idle_time() {
+    let staged = Arc::new(Mutex::new(None));
+    let picker = PassesBeside(FirstKept, Arc::clone(&staged));
+    let (engine, _) = probed(Box::new(picker), Some(ENDING));
+    let table = engine.sessions();
+    // The host sweeps on a timer of its own: a key's read runs no sweep.
+    table.sweep_due(0);
+    let mut pool = [candidate(0, 0), candidate(1, 0)];
+    // Key 40 takes the last room at 10, and ends at 1 100.
+    table.one_room_left();
+    let (_, last) = sent_keyed(&engine, &pool, 40, 10);
+    assert!(matches!(last, SessionVerdict::Claimed(_)), "{last:?}");
+    let full = table.len();
+    // Key 41 is read at 1 150 and finds the table full. The host's pass
+    // fires under its decision and takes key 40 out, so the claim finds
+    // room and makes the key's entry. Worker 0 is down: worker 1 is
+    // claimed.
+    pool[0].health.healthy = false;
+    let pass = (Arc::clone(&engine.sessions), 1_150);
+    *staged.lock().expect("the staged pass") = Some(pass);
+    let (first, verdict) = sent_keyed(&engine, &pool, 41, 1_150);
+    assert_eq!(first.position, 1);
+    assert_eq!(verdict, SessionVerdict::Claimed(first.id));
+    assert_eq!(table.len(), full, "key 40 left, and key 41 took its room");
+    // The claim gave the entry its end by the decision's own rule: the
+    // rule's first sweep at or after 2 150. No read has renewed it yet.
+    let ends = table.held(session(41)).map(|(_, ends)| ends);
+    assert_eq!(ends, Some(SessionExpiry::At(2_200)));
+    // Worker 0 is up again, and the first survivor: the key's next
+    // request follows its pin all the same.
+    pool[0].health.healthy = true;
+    let (next, verdict) = sent_keyed(&engine, &pool, 41, 1_160);
+    assert_eq!((next.position, verdict), (1, SessionVerdict::Pinned));
+    // The entry ends at 2 200, its rule's first sweep at or after 2 160:
+    // a request past that end is placed afresh.
+    let (afresh, _) = sent_keyed(&engine, &pool, 41, 3_300);
+    assert_eq!(afresh.position, 0, "a new life");
+}
+
+/// The draw that claims keeps such a pin as the whole decision does. Its
+/// claim makes the key's entry behind a read that met a full table. The
+/// key's next request is the whole decision's: a draw answers none for a
+/// key that holds a pin. The engine hands no draw to a picker that takes
+/// no turn, so the case makes the draw itself.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_draw_whose_claim_makes_its_keys_entry_keeps_the_pin_for_its_idle_time() {
+    let staged = Arc::new(Mutex::new(None));
+    let profile = Profile {
+        picker: Box::new(PassesBeside(FirstKept, Arc::clone(&staged))),
+        ..round_robin_profile()
+    };
+    let engine = session_engine_of(profile, ENDING);
+    let table = engine.sessions();
+    // The host sweeps on a timer of its own: a key's read runs no sweep.
+    table.sweep_due(0);
+    let word = AtomicU64::new(3);
+    let pool = PoolFacts {
+        word: Some(&word),
+        ..PoolFacts::default()
+    };
+    // The draw of `key` at `now` over `fixed`, sent to its first target:
+    // that target's position and the pick's verdict. None where the draw
+    // leaves the request to the whole decision.
+    let draw = |fixed: &[Candidate], key: u64, now: u64| {
+        let facts = RequestFacts {
+            session_key: Identity::hashed(key),
+            now_micros: now,
+            ..request(0)
+        };
+        assert!(engine.drawn_for(&facts, &pool, fixed.len()).is_none());
+        let (entry, index, _) = engine
+            .resolve(facts.model, facts.phase)
+            .expect("the binding");
+        let drawn = Drawn {
+            index,
+            vetoed: entry.vetoed,
+            claims: true,
+        };
+        let mut rows = vec![Candidate::default(); fixed.len()];
+        let decision = engine.decide_claimed(
+            drawn,
+            &facts,
+            &pool,
+            fixed,
+            &mut rows,
+            &mut |head: &Candidate, row: &mut Candidate| *row = *head,
+            &Constraints::default(),
+            &mut Scratch::new(),
+        )?;
+        let pick = *decision.pick().expect("the draw places the key");
+        let target = *pick.targets.first().expect("a target");
+        let lease = Lease {
+            session: facts.session(),
+            session_verdict: pick.session_verdict,
+            issued_micros: now,
+            ..Lease::default()
+        };
+        engine.on_dispatched(&lease, &target, Side::Single, 0);
+        Some((target.position, pick.session_verdict))
+    };
+    // Key 40 takes the last room at 10, and ends at 1 100.
+    let mut fixed = pool_of(4, |_| false);
+    table.one_room_left();
+    let last = draw(&fixed, 40, 10).map(|(_, verdict)| verdict);
+    assert!(matches!(last, Some(SessionVerdict::Claimed(_))), "{last:?}");
+    // Key 41 is read at 1 150 and finds the table full. The host's pass
+    // fires under its draw and takes key 40 out, so the claim finds room
+    // and makes the key's entry. Worker 0 is down: worker 1 is claimed.
+    fixed[0].health.healthy = false;
+    let pass = (Arc::clone(&engine.sessions), 1_150);
+    *staged.lock().expect("the staged pass") = Some(pass);
+    let claimed = SessionVerdict::Claimed(fixed[1].id);
+    assert_eq!(draw(&fixed, 41, 1_150), Some((1, claimed)));
+    // Worker 0 is up again. The key holds a pin: the draw answers none,
+    // and the whole decision follows the pin.
+    fixed[0].health.healthy = true;
+    assert_eq!(
+        draw(&fixed, 41, 1_160),
+        None,
+        "a pin is the whole decision's"
+    );
+    // The draw's claim gave the entry its end by the draw's own rule: the
+    // rule's first sweep at or after 2 150. No read has renewed it yet.
+    let ends = table.held(session(41)).map(|(_, ends)| ends);
+    assert_eq!(ends, Some(SessionExpiry::At(2_200)));
+    let (next, verdict) = sent_keyed(&engine, &fixed, 41, 1_160);
+    assert_eq!((next.position, verdict), (1, SessionVerdict::Pinned));
+}
+
 #[test]
 fn a_keyed_request_under_a_binding_without_a_sessions_rule_pins_nothing() {
     let engine = Engine::new(

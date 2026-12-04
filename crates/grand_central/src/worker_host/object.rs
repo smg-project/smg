@@ -15,7 +15,7 @@ use smg_worker::{
 use super::found::{KV_CONNECTOR_LABEL, KV_ENGINE_ID_LABEL};
 use crate::{
     engine::view::{Role, WireModes},
-    store::{HealthPolicy, Overload, WorkerFacts, WorkerRow, WorkerStatus},
+    store::{HealthPolicy, HttpVersion, Overload, WorkerFacts, WorkerRow, WorkerStatus},
 };
 
 /// The worker object of `row`: every fact of the row a collector or the
@@ -58,6 +58,8 @@ pub(super) fn builder(row: &WorkerRow, aliases: &HashMap<String, String>) -> Bas
         overload: _,
         drain_settle_secs,
         demand_facts: _,
+        // The holder hands the object its HTTP client by it.
+        http_version: _,
     } = &row.facts;
     let mut spec = WorkerSpec::new(key.clone());
     spec.labels = labels
@@ -258,6 +260,16 @@ fn wire(modes: WireModes) -> ConnectionMode {
 /// speaks is HTTP ([`wire`]).
 pub(super) fn dials_http(row: &WorkerRow) -> bool {
     wire(row.facts.wire_modes) == ConnectionMode::Http
+}
+
+/// Whether `row` states that its worker answered HTTP/2 by prior knowledge
+/// on a clear-text URL its object dials over HTTP. A host whose own clients
+/// are built for HTTP/2 upstreams dials such a worker so. Under `https://`
+/// the handshake picks the version, whatever the row states.
+pub(super) fn answers_http2(row: &WorkerRow) -> bool {
+    row.facts.http_version == HttpVersion::Http2
+        && dials_http(row)
+        && !row.facts.key.starts_with("https://")
 }
 
 /// The object's health checks under the row's policy, with the row's drain

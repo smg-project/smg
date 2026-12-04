@@ -120,7 +120,10 @@ impl Engine {
     /// by that limit, and no call changes it after: an engine made in code
     /// ([`Engine::new`]) checks none. The build's pickers are its stage
     /// table's, and the engine is told so here
-    /// ([`Engine::made_by_a_catalog`]): one made in code is not.
+    /// ([`Engine::made_by_a_catalog`]): one made in code is not. Its
+    /// scorers are that table's too: the profiles whose scorers a single
+    /// request's place leaves unasked are said here
+    /// ([`Engine::leave_unasked`]).
     pub(crate) fn built(
         build: EngineBuilder,
         bindings: Vec<Binding>,
@@ -132,6 +135,7 @@ impl Engine {
         engine.sent_credits = build.sent_credits;
         engine.count_sends();
         engine.made_by_a_catalog();
+        engine.leave_unasked(&build.sent_of);
         #[cfg(feature = "in-process")]
         {
             engine.sent_of = build.sent_of;

@@ -1,0 +1,227 @@
+//! The cases of a frame whose request names its profile
+//! (`DecideRequest.named_profile`), under a spec a stock controller takes:
+//! the catalog a controller serves says that it hands the engine the name.
+
+use super::*;
+use crate::{engine::decision::PROFILE_OVERRIDE, service::controller::Controller};
+
+/// A spec of two profiles under the generation `number`, its one binding
+/// written as `binding` says, as a controller's store applies it. `first`
+/// takes the first worker its filters keep, and `turns` the next worker in
+/// rotation.
+fn served_spec(binding: &str, number: u64) -> AppliedSpec {
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":{number},
+            "profiles":{{
+              "first":{{"filter":["healthy"],"pick":"passthrough"}},
+              "turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
+            "bindings":[{binding}]}}"#
+    );
+    let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
+    staged(
+        &document,
+        &Controller::served_catalog(StageRegistry::builtin()),
+    )
+}
+
+/// The frame of [`MODEL`] under `id` whose request names `name`.
+fn naming(id: u8, name: &[u8]) -> proto::DecideRequest {
+    proto::DecideRequest {
+        named_profile: name.to_vec(),
+        ..frame_for(MODEL, id, u64::from(id))
+    }
+}
+
+/// A stock controller takes a spec whose binding says `override: allowed`,
+/// and decides a frame by the profile its request names: the rotation's
+/// turns over the fleet's three single workers, where the binding's own
+/// profile takes one worker each time. A frame that names none, or the
+/// binding's own profile, is decided by that profile. A name the binding
+/// cannot take declines the frame under the engine's name for it. Under a
+/// next spec whose binding is locked, a name is ignored.
+#[test]
+fn a_frame_is_decided_by_the_profile_its_request_names() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    fleet(&store, &objects);
+    let allowed = served_spec(r#"{"profile":"first","override":"allowed"}"#, 1);
+    store.apply(allowed).expect("above the unbound start");
+    let now = Instant::now();
+    let decided = |id: u8, name: &[u8]| {
+        let frame = naming(id, name);
+        served(&store, &objects, frame, GATEWAY, (now, now), None)
+    };
+    let (mut turned, mut own) = (BTreeSet::new(), BTreeSet::new());
+    for id in 1..=8 {
+        turned.extend(first(&decided(id, b"turns")));
+        own.extend(first(&decided(id, b"")));
+        own.extend(first(&decided(id, b"first")));
+    }
+    assert_eq!(turned.len(), 3, "the named profile takes turns");
+    assert_eq!(own.len(), 1, "the binding's own profile takes one worker");
+    let cannot: [&[u8]; 3] = [b"nobody", b"Turns", &[0xff]];
+    for name in cannot {
+        let declined = Some((ShedReason::PolicyDeclined, PROFILE_OVERRIDE));
+        assert_eq!(shed_of(&decided(9, name)), declined, "{name:?}");
+    }
+
+    let locked = served_spec(r#"{"profile":"first"}"#, 2);
+    store.apply(locked).expect("the next generation");
+    let mut ignored = BTreeSet::new();
+    for id in 10..=17 {
+        ignored.extend(first(&decided(id, b"turns")));
+        ignored.extend(first(&decided(id, b"nobody")));
+    }
+    assert_eq!(ignored.len(), 1, "a locked binding's own profile decides");
+}
+
+/// The spec of [`served_spec`]'s two profiles under one pair binding that
+/// runs `own` on both sides and lets a request name its profile, as a
+/// controller's store applies it.
+fn served_pair_spec(own: &str) -> AppliedSpec {
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{{
+              "first":{{"filter":["healthy"],"pick":"passthrough"}},
+              "turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
+            "bindings":[
+              {{"match":{{"phase":["prefill","decode"]}},"plan":"pd-pair",
+               "profiles":{{"prefill":"{own}","decode":"{own}"}},"override":"allowed"}},
+              {{"profile":"first"}}]}}"#
+    );
+    let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
+    staged(
+        &document,
+        &Controller::served_catalog(StageRegistry::builtin()),
+    )
+}
+
+/// A pair's two frames are decided by the profile their request names: its
+/// first frame, and the decode call that states the name again.
+///
+/// The controller's binding runs `turns` on both sides, and the gateway's
+/// runs `first`. A gateway states its binding's own profile as any other
+/// name, on both frames, so both are decided by `first`: one decode each
+/// time. A frame that states no name, or the controller's own, is decided
+/// by `turns` over the fleet's three. So a decode call that stated none
+/// would be decided by another profile than its pair's first frame.
+///
+/// A name the binding cannot take declines either frame under the engine's
+/// name for it.
+#[test]
+fn a_pairs_frames_are_decided_by_the_profile_their_request_names() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(served_pair_spec("turns"))
+        .expect("above the unbound start");
+    let prefill = side_member(&store, &objects, "p0", Role::Prefill, None);
+    for n in 0..3 {
+        side_member(&store, &objects, &format!("d{n}"), Role::Decode, None);
+    }
+    let now = Instant::now();
+    let unread = Arc::new(LoadSnapshot::default());
+    let pair = |n: u8, name: &[u8]| {
+        let frame = proto::DecideRequest {
+            named_profile: name.to_vec(),
+            ..at_prefill(n, WireModes::NONE, None)
+        };
+        served_pair(&store, &objects, frame, GATEWAY, now)
+    };
+    // The decode call behind the pair's prefill, which was sent.
+    let call = |n: u8, name: &[u8]| {
+        let frame = proto::DecideRequest {
+            named_profile: name.to_vec(),
+            ..at_call(n, LeaseId(1), WireModes::NONE, None)
+        };
+        let (asked, given) = ((GATEWAY, now), (&unread, None));
+        served_call(&store, &objects, frame, asked, (prefill, None), given)
+    };
+    let decode = |decision: &Decision| pairs_of(decision).first().map(|&(_, decode)| decode);
+    let (mut named, mut own) = (BTreeSet::new(), BTreeSet::new());
+    let (mut called, mut called_own) = (BTreeSet::new(), BTreeSet::new());
+    for n in 1..=8 {
+        named.extend(decode(&pair(n, b"first")));
+        own.extend(decode(&pair(n, b"")));
+        own.extend(decode(&pair(n, b"turns")));
+        called.extend(decode(&call(n, b"first")));
+        called_own.extend(decode(&call(n, b"")));
+        called_own.extend(decode(&call(n, b"turns")));
+    }
+    assert_eq!(named.len(), 1, "a pair's decode under the named profile");
+    assert_eq!(own.len(), 3, "a pair's decodes under the binding's own");
+    assert_eq!(called.len(), 1, "a call's decode under the named profile");
+    assert_eq!(
+        called_own.len(),
+        3,
+        "a call's decodes under the binding's own"
+    );
+    let declined = Some((ShedReason::PolicyDeclined, PROFILE_OVERRIDE));
+    assert_eq!(
+        shed_of(&pair(9, b"nobody")),
+        declined,
+        "a pair's first frame"
+    );
+    assert_eq!(shed_of(&call(9, b"nobody")), declined, "a decode call");
+}
+
+/// The spec of [`served_spec`]'s two profiles under two bindings of every
+/// model. The first asks a fact of the request, the header `x-tier` with
+/// the value `gold`, and lets a request name its profile. The second takes
+/// the rest and is locked.
+fn served_matching_spec() -> AppliedSpec {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"headers":["x-tier"]},
+        "profiles":{
+          "first":{"filter":["healthy"],"pick":"passthrough"},
+          "turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},
+           "profile":"first","override":"allowed"},
+          {"match":{"model":"*"},"profile":"first"}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    staged(
+        &document,
+        &Controller::served_catalog(StageRegistry::builtin()),
+    )
+}
+
+/// No one binding answers for a model whose first binding asks a fact of
+/// the request: the binding of a frame that names a profile is found by
+/// the request the frame makes. A frame that carries the header the first
+/// binding asks is decided by the profile it names, and declined under a
+/// name that binding cannot take. A frame that carries another value, or
+/// no such header, falls to the locked binding, which ignores its name.
+#[test]
+fn a_named_frames_binding_is_found_by_the_fact_its_match_reads() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    fleet(&store, &objects);
+    store
+        .apply(served_matching_spec())
+        .expect("above the unbound start");
+    let now = Instant::now();
+    // A frame names a header by its place in the view: `x-tier` is at 0.
+    let decided = |id: u8, headers: &[(u32, &str)], profile: &[u8]| {
+        let mut frame = naming(id, profile);
+        let facts = frame.facts.as_mut().expect("the case's frame has facts");
+        facts.headers = headers
+            .iter()
+            .map(|&(place, value)| proto::Header {
+                name: place,
+                value: value.to_owned(),
+            })
+            .collect();
+        served(&store, &objects, frame, GATEWAY, (now, now), None)
+    };
+    let (mut turned, mut rest) = (BTreeSet::new(), BTreeSet::new());
+    for id in 1..=8 {
+        turned.extend(first(&decided(id, &[(0, "gold")], b"turns")));
+        rest.extend(first(&decided(id, &[], b"turns")));
+        rest.extend(first(&decided(id, &[(0, "bronze")], b"nobody")));
+    }
+    assert_eq!(turned.len(), 3, "the name decides under the binding found");
+    assert_eq!(rest.len(), 1, "the locked binding ignores a name");
+    let declined = Some((ShedReason::PolicyDeclined, PROFILE_OVERRIDE));
+    assert_eq!(shed_of(&decided(9, &[(0, "gold")], b"nobody")), declined);
+}

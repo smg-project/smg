@@ -19,6 +19,7 @@ use crate::{
     },
     store::{GatewayId, LeaseRecord, LeaseState, MemoryStore, PickRecord},
     tracking::lease::{Lease, LeaseId},
+    worker_host::SentTrees,
 };
 
 impl SessionPlace {
@@ -30,6 +31,11 @@ impl SessionPlace {
 }
 
 impl Gateways {
+    /// The trees whose pass the table's sweep runs, where it keeps any.
+    pub(in crate::service::controller) fn kept_trees(&self) -> Option<&Arc<SentTrees>> {
+        self.trees.as_ref()
+    }
+
     /// The ceiling of rows.
     pub(in crate::service::controller) fn ceiling(&self) -> usize {
         self.ceiling
@@ -808,6 +814,46 @@ async fn the_sweeps_task_ends_the_absence_of_a_key_that_stays_away() {
         left.elapsed() >= Duration::from_secs(1),
         "the pin left inside the absence's time"
     );
+    stop.send_replace(true);
+    timeout(Duration::from_secs(20), task.join_next())
+        .await
+        .expect("the task ends within 20 s of its stop")
+        .expect("one task")
+        .expect("it ended by itself");
+}
+
+/// The pass of the replica's trees of sent prefixes rides the sweeps'
+/// task: a worker that left is taken out of a tree by the task's own tick,
+/// on a thread that may block, and by nothing else here.
+#[tokio::test]
+async fn the_sweeps_task_runs_the_pass_of_the_replicas_trees() {
+    let (elector, store, _gateways, _t0) = leading(Duration::from_millis(60));
+    let trees = Arc::new(SentTrees::default());
+    let gateways = Gateways::new(
+        Duration::from_millis(60),
+        1_024,
+        elector.fence(),
+        Arc::clone(&store),
+    );
+    let gateways = Arc::new(gateways.keeping(Some(Arc::clone(&trees))));
+    let tree = trees.token_tree("m");
+    let (left, stays) = ("http://a:8000", "http://b:8000");
+    tree.insert_tokens(&[1, 2, 3, 4], left);
+    tree.insert_tokens(&[1, 2, 5, 6], stays);
+    trees.left(left);
+    assert_eq!(tree.tenant_token_size(&left.into()), 4, "no tick yet");
+    let (stop, stopped) = watch::channel(false);
+    let mut task = JoinSet::new();
+    task.spawn(async move { gateways.run(stopped).await });
+    let since = Instant::now();
+    while tree.tenant_token_size(&left.into()) != 0 {
+        assert!(
+            since.elapsed() < Duration::from_secs(20),
+            "the task ran no pass in 20 s"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(tree.tenant_token_size(&stays.into()), 4);
     stop.send_replace(true);
     timeout(Duration::from_secs(20), task.join_next())
         .await

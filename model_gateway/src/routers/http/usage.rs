@@ -1,6 +1,12 @@
 //! Worker-reported token usage extraction and per-tenant Prometheus metric
 //! recording for the HTTP router across buffered JSON and streamed SSE
 //! responses on `/v1/chat/completions`, `/v1/responses`, and `/v1/messages`.
+//!
+//! The same reading states an answer's tokens on its request's end
+//! ([`RequestEnd::add_tokens`]), under a spec that limits tokens and under
+//! no other ([`end_reads`]): on those three routes and on
+//! `/v1/completions`, for the regular router and for the disaggregated
+//! router's decode side. One scan of an answer feeds both readers.
 
 use std::sync::Arc;
 
@@ -9,7 +15,10 @@ use openai_protocol::event_types::ResponseEvent;
 use serde::Deserialize;
 use serde_json::{value::RawValue, Map, Value};
 
-use crate::observability::metrics::{metrics_labels, Metrics};
+use crate::{
+    observability::metrics::{metrics_labels, Metrics},
+    routers::common::{place_request::Callers, placement::RequestEnd},
+};
 
 #[derive(Deserialize)]
 struct UsageOnly<'a> {
@@ -20,6 +29,9 @@ struct UsageOnly<'a> {
 pub(crate) const CHAT_COMPLETIONS_ROUTE: &str = "/v1/chat/completions";
 pub(crate) const RESPONSES_ROUTE: &str = "/v1/responses";
 pub(crate) const MESSAGES_ROUTE: &str = "/v1/messages";
+/// Its answers carry chat's `usage`. It is read for a request's end alone:
+/// the tenant metrics do not cover it.
+const COMPLETIONS_ROUTE: &str = "/v1/completions";
 
 /// Bound buffered SSE line/event bytes so an oversized frame cannot bloat
 /// memory while passive usage sniffing runs on a stream.
@@ -33,6 +45,25 @@ pub(crate) fn is_usage_route(route: &str) -> bool {
     )
 }
 
+/// Whether the usage of an answer to `route` is read here: the tenant
+/// metrics' three routes and `/v1/completions`. A request's end takes its
+/// tokens on these four. The metrics' own routes stay [`is_usage_route`]'s.
+fn reads_usage(route: &str) -> bool {
+    is_usage_route(route) || route == COMPLETIONS_ROUTE
+}
+
+/// Whether the request's `end` takes the tokens of an answer to `route`:
+/// where a stage hears that end, the spec in force limits tokens
+/// ([`Callers::limits_tokens`]) and the route's usage is read here. A limit
+/// of tokens is what asks for an answer's own counts, so under every other
+/// spec no answer is read for its end. The handle is tested first: a
+/// request the classic policies placed pays that one test. Laid by force
+/// into its two callers, which are laid by force into their routes.
+#[inline(always)]
+fn end_reads(route: &str, end: &RequestEnd, callers: &Callers) -> bool {
+    !end.is_empty() && callers.limits_tokens() && reads_usage(route)
+}
+
 /// Normalized worker-reported token counts for a single response.
 ///
 /// `cached_tokens` and `cache_write_tokens` are subsets of `input_tokens`,
@@ -44,6 +75,15 @@ pub(crate) struct ReportedUsage {
     pub(crate) output_tokens: u64,
     pub(crate) cached_tokens: Option<u64>,
     pub(crate) cache_write_tokens: Option<u64>,
+}
+
+impl ReportedUsage {
+    /// States the prompt's tokens and the output's on a request's end, each
+    /// saturating at `u32::MAX`. The cached tokens are part of the prompt's.
+    fn state(&self, end: &RequestEnd) {
+        let count = |tokens: u64| u32::try_from(tokens).unwrap_or(u32::MAX);
+        end.add_tokens(count(self.input_tokens), count(self.output_tokens));
+    }
 }
 
 /// Final token-usage accounting verdict for a selected HTTP response.
@@ -80,14 +120,6 @@ impl TenantUsageTarget {
 
     pub(crate) fn route(&self) -> &'static str {
         self.route
-    }
-
-    pub(crate) fn record_buffered(&self, body: &[u8]) {
-        let outcome = match extract_buffered_usage(self.route, body) {
-            Some(reported) => UsageOutcome::Reported(reported),
-            None => UsageOutcome::Unreported,
-        };
-        self.record(outcome);
     }
 
     pub(crate) fn record(&self, outcome: UsageOutcome) {
@@ -136,9 +168,54 @@ impl InterruptedUsage {
     }
 }
 
+/// A whole answer's usage, read once for both of its readers. The tenant
+/// metrics record it for `target`, where the route holds one, as they did
+/// before a request's end read it. The request's `end` takes the answer's
+/// tokens under a spec that limits tokens ([`end_reads`]): they are stated
+/// ahead of the end's report.
+///
+/// With neither reader the body is not read. A request the classic policies
+/// placed, with no target, pays the test of its empty handle: both tests
+/// stand in the route, laid there by force, and the reading is a call
+/// behind them.
+#[inline(always)]
+pub(crate) fn read_whole(
+    route: &str,
+    body: &[u8],
+    target: Option<&TenantUsageTarget>,
+    end: &RequestEnd,
+    callers: &Callers,
+) {
+    let stated = end_reads(route, end, callers);
+    if target.is_some() || stated {
+        read_for(route, body, target, end, stated);
+    }
+}
+
+/// [`read_whole`]'s reading: for a `target`, for an `end` that is `stated`
+/// the answer's tokens, or for both. Out of line: an answer nobody reads
+/// never comes here.
+#[inline(never)]
+fn read_for(
+    route: &str,
+    body: &[u8],
+    target: Option<&TenantUsageTarget>,
+    end: &RequestEnd,
+    stated: bool,
+) {
+    // A target reads by its own route, as it always did.
+    let reported = extract_buffered_usage(target.map_or(route, |target| target.route), body);
+    if let (true, Some(usage)) = (stated, reported) {
+        usage.state(end);
+    }
+    if let Some(target) = target {
+        target.record(reported.map_or(UsageOutcome::Unreported, UsageOutcome::Reported));
+    }
+}
+
 /// Extract worker-reported usage from a buffered JSON response body.
 pub(crate) fn extract_buffered_usage(route: &str, body: &[u8]) -> Option<ReportedUsage> {
-    if !is_usage_route(route) {
+    if !reads_usage(route) {
         return None;
     }
 
@@ -150,7 +227,7 @@ pub(crate) fn extract_buffered_usage(route: &str, body: &[u8]) -> Option<Reporte
 fn parse_route_usage(route: &str, usage: &Value) -> Option<ReportedUsage> {
     let map = usage.as_object()?;
     match route {
-        CHAT_COMPLETIONS_ROUTE => parse_openai_usage(
+        CHAT_COMPLETIONS_ROUTE | COMPLETIONS_ROUTE => parse_openai_usage(
             map,
             "prompt_tokens",
             "completion_tokens",
@@ -279,7 +356,7 @@ impl MessagesStreamState {
         }
     }
 
-    fn finish(self) -> Option<ReportedUsage> {
+    fn finish(&self) -> Option<ReportedUsage> {
         if self.invalid || !self.saw_start || !(self.saw_delta || self.saw_stop) {
             return None;
         }
@@ -354,18 +431,21 @@ impl SseUsageTracker {
         self.push_line_bytes(rest);
     }
 
+    /// The usage the events fed so far report: what a stream that ends
+    /// cleanly here is recorded with ([`Self::finish_clean`]).
+    fn reported(&self) -> Option<ReportedUsage> {
+        match self.route {
+            MESSAGES_ROUTE => self.messages.finish(),
+            CHAT_COMPLETIONS_ROUTE | COMPLETIONS_ROUTE | RESPONSES_ROUTE => self.latest,
+            _ => None,
+        }
+    }
+
     /// The outcome of a stream that ended cleanly. A trailing line or event
     /// without its terminating blank line is discarded, as SSE requires.
     pub(crate) fn finish_clean(self) -> UsageOutcome {
-        let reported = match self.route {
-            MESSAGES_ROUTE => self.messages.finish(),
-            CHAT_COMPLETIONS_ROUTE | RESPONSES_ROUTE => self.latest,
-            _ => None,
-        };
-        match reported {
-            Some(usage) => UsageOutcome::Reported(usage),
-            None => UsageOutcome::Unreported,
-        }
+        self.reported()
+            .map_or(UsageOutcome::Unreported, UsageOutcome::Reported)
     }
 
     fn push_line_bytes(&mut self, bytes: &[u8]) {
@@ -465,7 +545,8 @@ impl SseUsageTracker {
         }
         let has_usage = memchr::memmem::find(data, b"usage").is_some();
         match route {
-            CHAT_COMPLETIONS_ROUTE => {
+            // A completions stream carries chat's frame of `usage`.
+            CHAT_COMPLETIONS_ROUTE | COMPLETIONS_ROUTE => {
                 if !has_usage {
                     return;
                 }
@@ -569,28 +650,93 @@ impl SseUsageTracker {
     }
 }
 
-/// Streaming usage observer owned by `stream_relay::Relay`.
+/// Streaming usage observer owned by `stream_relay::Relay`: one scan of a
+/// stream for whoever reads its usage. The tenant metrics record it for
+/// `target`, where the route holds one. The request's end takes the tokens
+/// the stream reports, under a spec that limits tokens ([`Self::state`]).
 pub(crate) struct StreamUsageObserver {
-    target: TenantUsageTarget,
+    target: Option<TenantUsageTarget>,
     tracker: SseUsageTracker,
+    /// Whether the request's end takes the stream's tokens ([`end_reads`]).
+    states: bool,
 }
 
 impl StreamUsageObserver {
     pub(crate) fn new(target: TenantUsageTarget) -> Self {
         let tracker = SseUsageTracker::new(target.route());
-        Self { target, tracker }
+        Self {
+            target: Some(target),
+            tracker,
+            states: false,
+        }
+    }
+
+    /// The observer of a stream to `route` for its readers: the tenant
+    /// metrics' `target`, where the route holds one, and the request's
+    /// `end`, where it takes the stream's tokens ([`end_reads`]). `None`
+    /// where neither reads: the stream is then not scanned, and a classic
+    /// request's stream pays the test of its empty handle. Both tests stand
+    /// in the route, laid there by force, and the observer is made behind
+    /// them.
+    #[inline(always)]
+    pub(crate) fn for_readers(
+        target: Option<TenantUsageTarget>,
+        route: &'static str,
+        end: &RequestEnd,
+        callers: &Callers,
+    ) -> Option<Self> {
+        let states = end_reads(route, end, callers);
+        if target.is_none() && !states {
+            return None;
+        }
+        Some(Self::reading(target, route, states))
+    }
+
+    /// [`Self::for_readers`]'s observer: for a `target`, for an end that
+    /// takes the stream's tokens (`states`), or for both. Out of line: a
+    /// stream nobody reads never comes here.
+    #[inline(never)]
+    fn reading(target: Option<TenantUsageTarget>, route: &'static str, states: bool) -> Self {
+        match target {
+            Some(target) => Self {
+                states,
+                ..Self::new(target)
+            },
+            None => Self {
+                target: None,
+                tracker: SseUsageTracker::new(route),
+                states,
+            },
+        }
     }
 
     pub(crate) fn feed(&mut self, chunk: &[u8]) {
         self.tracker.feed(chunk);
     }
 
+    /// States the tokens the stream's events reported on its request's
+    /// `end`, ahead of that end's good report. Nothing where the end takes
+    /// none, and nothing for a stream that reported no usage: zero stays
+    /// the word for a count nobody stated.
+    pub(crate) fn state(&self, end: &RequestEnd) {
+        if !self.states {
+            return;
+        }
+        if let Some(usage) = self.tracker.reported() {
+            usage.state(end);
+        }
+    }
+
     pub(crate) fn finish_clean(self) {
-        self.target.record(self.tracker.finish_clean());
+        if let Some(target) = self.target {
+            target.record(self.tracker.finish_clean());
+        }
     }
 
     pub(crate) fn finish_interrupted(self) {
-        self.target.record(UsageOutcome::Interrupted);
+        if let Some(target) = self.target {
+            target.record(UsageOutcome::Interrupted);
+        }
     }
 }
 

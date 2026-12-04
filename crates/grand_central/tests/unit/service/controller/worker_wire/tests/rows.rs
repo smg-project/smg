@@ -2,6 +2,7 @@
 //! its reader holds, reads past or refuses.
 
 use super::*;
+use crate::store::HttpVersion;
 
 #[test]
 fn the_wires_row_tells_every_fact_of_the_stores_row() {
@@ -193,6 +194,42 @@ fn a_row_tells_whether_its_worker_takes_images_and_one_that_tells_none_reads_as_
     let bytes = told_blind.encode_to_vec();
     let again = proto::WorkerRow::decode(bytes.as_slice()).expect("a row");
     assert_eq!(read(&again), Ok(false));
+}
+
+/// The wire's row tells the HTTP version its worker answered, and its
+/// reader holds it. A row that states none tells no byte of the field, so
+/// it is the row a build before the field told. Such a row reads as none
+/// found, and so does a number this build does not know.
+#[test]
+fn a_row_tells_its_workers_http_version_and_an_unknown_number_reads_as_none_found() {
+    let stating = |http_version| WorkerRow {
+        facts: WorkerFacts {
+            http_version,
+            ..full().facts
+        },
+        ..full()
+    };
+    let read = |told: &proto::WorkerRow| {
+        let read = told_row(told, Instant::now());
+        read.map(|row| row.facts.http_version)
+    };
+    for version in [
+        HttpVersion::Unknown,
+        HttpVersion::Http11,
+        HttpVersion::Http2,
+    ] {
+        assert_eq!(read(&row(&stating(version))), Ok(version));
+    }
+    // The version is three bytes of the row that states one, and none of
+    // the row that states none.
+    let silent = row(&stating(HttpVersion::Unknown));
+    let told = row(&stating(HttpVersion::Http2));
+    assert_eq!(told.encoded_len() - silent.encoded_len(), 3);
+    let past = proto::WorkerRow {
+        http_version: 9,
+        ..told
+    };
+    assert_eq!(read(&past), Ok(HttpVersion::Unknown));
 }
 
 /// The wire's row tells its worker's end of the encode handoff, and its

@@ -194,7 +194,15 @@ pub struct Outcome {
     pub status: u16,
     pub class: TransportClass,
     pub ttft_micros: u32,
+    /// The tokens the answer took of its request, as the reader of that
+    /// answer stated them: a host through its handle on the request's end
+    /// (`RequestEnd::add_tokens`, with the feature `in-process`), or by
+    /// writing the field. Zero where none was stated: a reader of the
+    /// outcome corrects nothing by a zero. On a failed end the count is a
+    /// lower bound: what the request's readers stated ahead of the failure.
+    /// So is it on a good end one of whose several readers stated no part.
     pub tokens_in: u32,
+    /// The tokens the answer gave, stated and read as [`Self::tokens_in`].
     pub tokens_out: u32,
     /// Microseconds the dispatch took, saturating at `u32::MAX`, never wrapping.
     pub duration_micros: u32,

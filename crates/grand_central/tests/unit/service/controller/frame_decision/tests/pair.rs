@@ -4,6 +4,11 @@
 //! the document's pairing there too, and one a controller's pair classes.
 
 use super::*;
+use crate::{
+    document::spec::ShadowSpec,
+    engine::explain::shadow::{ShadowSide, ShadowsRead},
+    store::LeaseRefused,
+};
 
 /// A pair at its prefill is decided over its model's two lists, and each
 /// side's list is the asking gateway's to take by that side's own places
@@ -815,4 +820,177 @@ fn a_served_pairs_prefill_sent_to_a_holder_counts_the_prompt_left_to_prefill() {
     assert_eq!(held, (256, 512), "its prefill holds the head: {second:?}");
     assert_eq!(tokens(prefill), 4_096 + 4_096, "the half left");
     assert_eq!(tokens(decode), 4_096 + 8_192, "a decode counts whole");
+}
+
+/// The stock pair of the presets `live`, the prefills' then the decodes',
+/// as generation 1 with this build's own stages. A twin of the `random`
+/// preset's profile is named as each side's shadow.
+fn shadowed_pair(live: [&str; 2]) -> AppliedSpec {
+    let [prefill, decode] = live;
+    let mut document = PolicySpec::pair_presets(prefill, decode).expect("presets of this build");
+    document.generation = 1;
+    let next = PolicySpec::preset("random").expect("a preset of this build");
+    let next = next.profiles.into_values().next();
+    let next = next.expect("the preset's profile");
+    document.profiles.insert("next".into(), next);
+    let sides = ["prefill", "decode"].map(|side| (side.to_owned(), "next".to_owned()));
+    document.bindings[0].shadow = Some(ShadowSpec::Sides(sides.into_iter().collect()));
+    staged(&document, &StageRegistry::builtin())
+}
+
+/// The counts of the shadows of each side of the first binding's pairs as
+/// the store's scrape reads them (`MemoryStore::shadow_growth`), the
+/// prefill's then the decode's: agreed, another target, another outcome,
+/// skipped. No other table counts in a case here: not the singles', nor
+/// the one of a decode decided again.
+fn side_kinds(store: &MemoryStore) -> [[u64; 4]; 2] {
+    let mut kinds = [[0; 4]; 2];
+    store.shadow_growth(&mut ShadowsRead::default(), |count, _| {
+        let side = match count.side {
+            ShadowSide::Prefill => 0,
+            ShadowSide::Decode => 1,
+            other => return assert_eq!(count.count, 0, "{other:?} counts none"),
+        };
+        assert_eq!(count.binding, 0, "the one binding's");
+        kinds[side][count.kind.index()] = count.count;
+    });
+    kinds
+}
+
+/// The store's word on the filing of a pair's answer: the prefill side's
+/// lease, then the decode side's where it was issued, and none for a shed.
+type Filed = Result<Option<(Lease, Option<Lease>)>, LeaseRefused>;
+
+/// One frame of [`GATEWAY`]'s decided and its answer filed under `term`,
+/// as a deciding thread does both under one load of the world: the
+/// decision, and the store's word on its filing. The load monitor
+/// published nothing.
+fn filed_pair(
+    store: &MemoryStore,
+    objects: &Objects<Members>,
+    frame: proto::DecideRequest,
+    term: u64,
+    now: Instant,
+) -> (Decision, Filed) {
+    let request = Checked::new(frame).expect("a frame the record holds");
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let unread = Arc::new(LoadSnapshot::default());
+    store.deciding(|world| {
+        let decided = decide_pair(store, world, objects, &taken, &mut frames, &unread, &own);
+        let (decision, booked) = decided.expect("the engine decides");
+        let filed = issue_pair(store, world, &taken, term, &decision, booked);
+        (decision, filed)
+    })
+}
+
+/// A pair's frame decided under a document whose pair binding names a
+/// shadow for each side has each side decided once more by it, behind the
+/// live pair. What the two said is counted where a single's shadow is:
+/// behind a filing that stands, each word under its side, and behind a
+/// shed, which files none. The decision alone counts nothing, and neither
+/// does a decision whose filing the store refuses.
+///
+/// Over one worker a side each shadow agrees with its live side. Beside a
+/// pair its profiles shed no side is asked, and each is said as skipped.
+#[test]
+fn a_served_pairs_side_shadows_are_counted_behind_its_filing_and_a_shed() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(shadowed_pair(["random", "random"]))
+        .expect("above the unbound start");
+    MemoryStore::set_term(&store, 1);
+    let prefill = side_member(&store, &objects, "p0", Role::Prefill, None);
+    let decode = side_member(&store, &objects, "d0", Role::Decode, None);
+    let now = Instant::now();
+    let frame = |n| at_prefill(n, WireModes::NONE, None);
+    // The decision alone: its words wait for a filing.
+    let alone = served_pair(&store, &objects, frame(1), GATEWAY, now);
+    assert_eq!(pairs_of(&alone), [(prefill, decode)]);
+    assert_eq!(side_kinds(&store), [[0; 4]; 2]);
+    // The store stands under term 1 and refuses a filing under another.
+    let (decision, refused) = filed_pair(&store, &objects, frame(2), 2, now);
+    assert_eq!(pairs_of(&decision), [(prefill, decode)]);
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(side_kinds(&store), [[0; 4]; 2]);
+    // A filing that stands counts each side's word once.
+    let (_, filed) = filed_pair(&store, &objects, frame(3), 1, now);
+    assert!(matches!(filed, Ok(Some(_))), "{filed:?}");
+    assert_eq!(side_kinds(&store), [[1, 0, 0, 0]; 2]);
+    // The gateway vetoes the one decode, and the pair's profiles shed.
+    store.gateway_veto(GATEWAY, decode, Some(now + Duration::from_secs(60)));
+    let (shed, filed) = filed_pair(&store, &objects, frame(4), 1, now);
+    assert!(matches!(shed, Decision::Shed(_)), "{shed:?}");
+    assert!(matches!(filed, Ok(None)), "{filed:?}");
+    assert_eq!(side_kinds(&store), [[1, 0, 0, 1]; 2]);
+}
+
+/// A pair's frame that names its worker lends the same room, whichever
+/// way it goes to its answer: the engine's decision is asked its sides'
+/// shadows, and the filing counts them. Under a pair no side of which
+/// reads the number, the frame is decided as one that names no worker.
+/// Under two hash rings the decision is held to the pair the number
+/// reaches. Under a ring on the decode's side alone the number names the
+/// decode.
+#[test]
+fn a_served_pair_that_names_its_worker_has_its_side_shadows_counted_too() {
+    let ring = "consistent_hashing";
+    for live in [["random", "random"], [ring, ring], ["round_robin", ring]] {
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        store
+            .apply(shadowed_pair(live))
+            .expect("above the unbound start");
+        MemoryStore::set_term(&store, 1);
+        let prefill = side_member(&store, &objects, "p0", Role::Prefill, None);
+        let decode = side_member(&store, &objects, "d0", Role::Decode, None);
+        let mut frame = at_prefill(1, WireModes::NONE, None);
+        frame.named_worker = Some(0);
+        let (decision, filed) = filed_pair(&store, &objects, frame, 1, Instant::now());
+        assert_eq!(pairs_of(&decision), [(prefill, decode)], "{live:?}");
+        assert!(matches!(filed, Ok(Some(_))), "{live:?}: {filed:?}");
+        assert_eq!(side_kinds(&store), [[1, 0, 0, 0]; 2], "{live:?}");
+    }
+}
+
+/// Under a document that names no shadow a pair's frame is decided and
+/// filed as before, and the store's scrape is told no count.
+#[test]
+fn a_served_pair_under_a_document_that_names_no_shadow_counts_none() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(stock_pair_plan())
+        .expect("above the unbound start");
+    MemoryStore::set_term(&store, 1);
+    let prefill = side_member(&store, &objects, "p0", Role::Prefill, None);
+    let decode = side_member(&store, &objects, "d0", Role::Decode, None);
+    let frame = at_prefill(1, WireModes::NONE, None);
+    let (decision, filed) = filed_pair(&store, &objects, frame, 1, Instant::now());
+    assert_eq!(pairs_of(&decision), [(prefill, decode)]);
+    assert!(matches!(filed, Ok(Some(_))), "{filed:?}");
+    let mut told = 0;
+    store.shadow_growth(&mut ShadowsRead::default(), |_, _| told += 1);
+    assert_eq!(told, 0, "no binding names a shadow");
+}
+
+/// A pair with a list that holds no worker is answered ahead of the pair's
+/// decision: no side's shadow is asked, and none is counted. A host's own
+/// process hands such a pair to its profiles, which shed it, and counts
+/// each named side as skipped.
+#[test]
+fn a_served_pair_with_a_list_that_holds_no_worker_counts_no_side() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(shadowed_pair(["random", "random"]))
+        .expect("above the unbound start");
+    MemoryStore::set_term(&store, 1);
+    side_member(&store, &objects, "p0", Role::Prefill, None);
+    let frame = at_prefill(1, WireModes::NONE, None);
+    let (shed, filed) = filed_pair(&store, &objects, frame, 1, Instant::now());
+    assert!(matches!(shed, Decision::Shed(_)), "{shed:?}");
+    assert!(matches!(filed, Ok(None)), "{filed:?}");
+    assert_eq!(side_kinds(&store), [[0; 4]; 2]);
 }

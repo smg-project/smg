@@ -6,7 +6,7 @@
 use smg_worker::connection::http_client::WorkerHttpClientSettings;
 
 use super::*;
-use crate::engine::WireModes;
+use crate::{engine::WireModes, store::HttpVersion};
 
 const KEY_A: &str = "key-a";
 
@@ -18,10 +18,15 @@ fn found_by_discovery(key: &str) -> Registrant {
 /// A client cache of a host that names no CA, and `identity` as its client
 /// certificate and key.
 fn clients_with(identity: Option<&[u8]>) -> Arc<WorkerHttpClientCache> {
+    clients_built(identity, false)
+}
+
+/// [`clients_with`], built for HTTP/2 upstreams where `upstream_http2`.
+fn clients_built(identity: Option<&[u8]>, upstream_http2: bool) -> Arc<WorkerHttpClientCache> {
     Arc::new(WorkerHttpClientCache::new(WorkerHttpClientSettings {
         client_identity: identity.map(<[u8]>::to_vec),
         ca_certificates: Vec::new(),
-        upstream_http2: false,
+        upstream_http2,
         request_timeout_secs: 30,
         pool_idle_timeout_secs: 0,
     }))
@@ -219,4 +224,56 @@ fn a_row_laid_again_takes_the_same_client_of_the_hosts() {
         .expect("the client outlived its first object");
     assert!(Arc::ptr_eq(&held(), &kept));
     assert!(holds_client_of(replica.objects.registry(), A, &clients));
+}
+
+/// A row states the HTTP version its worker answered, and a host dials by
+/// it under its own switch. Where the host's clients are built for HTTP/2
+/// upstreams, the object of a row that states HTTP/2 on a clear-text URL
+/// takes their prior-knowledge client and says so. A row that states
+/// HTTP/1.1, one that states none and one under `https://` take the
+/// client of HTTP/1.1, and a gRPC row takes none. Where the host's clients
+/// are not built so, every row is dialed as a row that states none.
+#[test]
+fn a_row_that_states_http2_is_dialed_so_under_its_hosts_own_switch() {
+    const TLS: &str = "https://tls:8000";
+    let answered = |key, http_version| WorkerFacts {
+        http_version,
+        ..facts(key, 1)
+    };
+    let rows = [
+        answered(A, HttpVersion::Http2),
+        answered(B, HttpVersion::Http11),
+        answered(C, HttpVersion::Unknown),
+        answered(TLS, HttpVersion::Http2),
+        WorkerFacts {
+            wire_modes: WireModes::GRPC,
+            ..answered(D, HttpVersion::Http2)
+        },
+    ];
+    for switch in [true, false] {
+        let clients = clients_built(None, switch);
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        let objects = Objects::new(Arc::clone(&registry)).with_http_clients(Arc::clone(&clients));
+        let store = MemoryStore::new();
+        for stated in rows.clone() {
+            objects.upsert(&store, stated, Registrant::Control);
+        }
+        // Whether the object at `url` holds the host's prior-knowledge
+        // client, or its client of HTTP/1.1: `None` where it holds none.
+        let speaks_http2 = |url: &str| {
+            let object = registry.get_by_url(url).expect("an object");
+            let held = object.http_client_handle_if_initialized()?;
+            let of = |http2| clients.get(&HttpPoolConfig::default(), http2);
+            let http2 = Arc::ptr_eq(&held, &of(true).expect("a client"));
+            let http1 = Arc::ptr_eq(&held, &of(false).expect("a client"));
+            assert!(http2 != http1, "{url}: one client of the host's");
+            assert_eq!(object.http2(), http2, "{url}: the object's own word");
+            Some(http2)
+        };
+        assert_eq!(speaks_http2(A), Some(switch), "switch {switch}");
+        for other in [B, C, TLS] {
+            assert_eq!(speaks_http2(other), Some(false), "{other}, switch {switch}");
+        }
+        assert_eq!(speaks_http2(D), None, "a gRPC row, switch {switch}");
+    }
 }

@@ -3,15 +3,13 @@
 
 use serde_json::{json, Value};
 
-use super::{
-    ENFORCE, ON_BESIDE_LABELS, ON_BESIDE_UNTOLD, ON_UNDER_EPD, SECOND_TALLY, SHARE_UNDER_ONE,
-    SIGNAL_IN_A_LINE,
-};
+use super::{ON_BESIDE_UNTOLD, ON_UNDER_EPD, SECOND_TALLY, SHARE_UNDER_ONE};
 use crate::{
     document::spec::{
         AcrossRanks, Admission, AdmissionMode, AppliedSpec, BindingAdmission, PolicySpec,
         SignalSpec, SpecError,
     },
+    engine::framework::{limits::Answer, ADMISSIONS},
     stages::registry::StageRegistry,
 };
 
@@ -102,27 +100,41 @@ fn an_admission_that_is_off_or_unnamed_builds_nothing() {
     }
 }
 
-/// What this build does not run of an admission that is on is refused by
-/// its path, as a thing that is not in this build: `enforce`, under a host
-/// that holds requests too, a line that reads a signal in its sum or as
-/// its capacity, the plan `epd`, a binding that lists labels, a sessions
-/// rule that keeps its picks from the profile, and two bindings whose
-/// profiles keep two counts of sends on one side.
+/// An admission in `enforce` is built under a host that holds requests:
+/// the engine keeps the words of its hold, and says that it holds. A
+/// `share` under 1 is built with it: the step that holds requests reads
+/// one. Under `log-only` the engine holds nothing.
 #[test]
-fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
+fn an_admission_in_enforce_is_built_under_a_host_that_holds_requests() {
     let on = admitting(single(), sends());
-    let mut enforce = on.clone();
+    let logged = validated(&on).expect("under log-only");
+    let admitted = logged.engine().admitted();
+    assert!(admitted.is_some_and(|admitted| !admitted.holds()));
+    let mut enforce = on;
     for admission in enforce.admissions.values_mut() {
         admission.mode = AdmissionMode::Enforce;
+        admission.share = 0.5;
     }
     let holds = StageRegistry::builtin()
         .stating_priorities()
         .holding_requests();
-    let refused = AppliedSpec::validate_in(&enforce, &holds, &[]).map(|_| ());
-    let path = "admissions.batch.mode".to_owned();
-    let what = ENFORCE;
-    assert_eq!(refused, Err(SpecError::NotInBuild { path, what }));
+    let held = AppliedSpec::validate_in(&enforce, &holds, &[]).expect("the host holds requests");
+    let admitted = held.engine().admitted();
+    assert!(admitted.is_some_and(|admitted| admitted.holds()));
+}
 
+/// A line that names a signal, in its sum or as its capacity, is built
+/// under a host whose load reports restate the lines, as an SMG gateway's
+/// do. No stage of the document reads a signal, so it asks its host no
+/// cells beside a decision's rows: a line's values come with the load
+/// reports, which the document asks already. So does a document whose
+/// line names signals alone: the shape check holds every admission with
+/// lines to one line that counts the engine's own sends, and that line
+/// asks the reports. A host whose reports restate no line, as the
+/// standalone service's, answers such a document as it answers one whose
+/// lines name none.
+#[test]
+fn a_line_that_names_a_signal_is_built_where_the_reports_restate_the_lines() {
     let declare = |mut document: PolicySpec| {
         let held = SignalSpec {
             unit: "tokens".into(),
@@ -132,18 +144,39 @@ fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
         document.signals.insert("held".into(), held);
         document
     };
+    // What the standalone service is answered: its reports restate no line.
+    let unfed = |document: &PolicySpec| {
+        let catalog = StageRegistry::builtin()
+            .stating_priorities()
+            .without_restated_lines();
+        AppliedSpec::validate_in(document, &catalog, &[]).err()
+    };
+    let plain = unfed(&admitting(single(), sends()));
+    assert!(plain.is_some(), "that host runs no admission");
     let summed = json!([{ "used": { "sent.requests": 1, "signal.held": 1 }, "capacity": 4 }]);
-    let at = "admissions.batch.lines[0].used".to_owned();
-    assert_eq!(
-        lacks(&declare(admitting(single(), summed))),
-        (at, SIGNAL_IN_A_LINE)
-    );
     let bounded = json!([{ "used": { "sent.requests": 1 }, "capacity": "signal.held" }]);
-    let at = "admissions.batch.lines[0].capacity".to_owned();
-    assert_eq!(
-        lacks(&declare(admitting(single(), bounded))),
-        (at, SIGNAL_IN_A_LINE)
-    );
+    let alone = json!([
+        { "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "used": { "signal.held": 1 }, "capacity": "signal.held" },
+    ]);
+    for lines in [summed, bounded, alone] {
+        let document = declare(admitting(single(), lines));
+        let built = validated(&document).expect("in this build");
+        assert!(built.engine().admitted().is_some());
+        let needs = built.needs();
+        assert!(needs.loads && !needs.signal_cells);
+        assert_eq!(unfed(&document), plain);
+    }
+}
+
+/// What this build does not run of an admission that is on is refused by
+/// its path, as a thing that is not in this build: the plan `epd`, a
+/// binding that lists labels, a sessions rule that keeps its picks from
+/// the profile, and two bindings whose profiles keep two counts of sends
+/// on one side.
+#[test]
+fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
+    let on = admitting(single(), sends());
 
     let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
     let sides = json!([
@@ -157,8 +190,8 @@ fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
     );
 
     // A share under 1 is a part of the room between a host's own sends
-    // and what the reports state: no line of this build keeps the two
-    // apart, so the field would be read by nothing: it is refused.
+    // and what the reports state. The judge of `log-only` reads none, so
+    // the field would be read by nothing there: it is refused.
     let mut shared = on.clone();
     for admission in shared.admissions.values_mut() {
         admission.share = 0.5;
@@ -168,13 +201,13 @@ fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
         ("admissions.batch.share".to_owned(), SHARE_UNDER_ONE)
     );
 
+    // A binding that lists labels keeps its admission: the lines count the
+    // workers that the labels keep.
     let mut labelled = on;
     labelled.view.labels = vec!["tier=gold".to_owned()];
     labelled.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
-    assert_eq!(
-        lacks(&labelled),
-        ("bindings[0].admission".to_owned(), ON_BESIDE_LABELS)
-    );
+    let built = validated(&labelled).expect("in this build");
+    assert!(built.engine().admitted().is_some());
 
     // No count takes the send of a pick that a sessions rule keeps from
     // its profile, so a line that counts sends would read none of them.
@@ -219,4 +252,112 @@ fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
         profile.sent_ttl_ms = Some(9_000);
     }
     assert!(validated(&two).is_ok());
+}
+
+/// `document` under the generation 1, whose first binding names the
+/// admission `batch`: on, with no line, under `limits` and the share
+/// `share`.
+fn limiting(mut document: PolicySpec, limits: Value, share: f64) -> PolicySpec {
+    let written = json!({ "enabled": true, "limits": limits, "share": share });
+    let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
+    document.generation = 1;
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document
+}
+
+/// An admission that states limits and no line is turned on with its
+/// limits alone. The engine keeps them and no line, so the document asks
+/// its host no report and no band, and the engine leases no send for a
+/// line. The admission's `share` scales each budget: what a line lacks
+/// under a share is noted of no admission without a line. Nor is a
+/// sessions rule that keeps its picks from the profile: a limit counts no
+/// send. A limit of tokens asks each request's size, and a limit by tenant
+/// each request's tenant.
+#[test]
+fn an_admission_with_no_line_is_turned_on_with_its_limits_alone() {
+    let requests = json!([{ "by": "admission", "requests_per_minute": 8 }]);
+    let counted = validated(&limiting(single(), requests, 0.5)).expect("in this build");
+    let engine = counted.engine();
+    let admitted = engine.admitted().expect("an admission is on");
+    assert!(admitted.has_limits() && !admitted.has_lines());
+    assert!(
+        admitted.named_at(0),
+        "the binding names an admission that is on"
+    );
+    assert_eq!(
+        admitted.of_binding(0),
+        None,
+        "and none that holds a request"
+    );
+    assert_eq!(
+        engine.seat_flags() & ADMISSIONS,
+        0,
+        "no line: no lease and no count out of line"
+    );
+    assert!(!counted.needs().loads && !counted.needs().prompt_size);
+    assert_eq!(engine.asks_of_callers(), (false, false));
+    let limit = &admitted.limits_of(0)[0];
+    let passed = |_: &u32| limit.charge(0, 0, 0) == Answer::Passed;
+    assert_eq!(
+        (0..8).filter(passed).count(),
+        4,
+        "half of eight requests a minute"
+    );
+
+    // The default key is the tenant: its host states each request's.
+    let tokens = json!([{ "tokens_per_minute": 1000 }]);
+    let catalog = StageRegistry::builtin().stating_tenants();
+    let sized = AppliedSpec::validate_in(&limiting(single(), tokens, 1.0), &catalog, &[]);
+    let sized = sized.expect("in this build");
+    assert!(
+        sized.needs().prompt_size,
+        "a limit of tokens charges each request's size"
+    );
+    assert_eq!(
+        sized.engine().asks_of_callers(),
+        (true, false),
+        "a limit by tenant reads each request's tenant"
+    );
+
+    // A sessions rule that keeps its picks from the profile is a line's
+    // lack: no count takes such a pick's send, and a limit counts none.
+    let requests = json!([{ "by": "admission", "requests_per_minute": 8 }]);
+    let mut kept = limiting(single(), requests, 1.0);
+    let rule = json!({ "sticky_header": "x-session-id", "rule_placed": "untold" });
+    kept.view.headers = vec!["x-session-id".to_owned()];
+    kept.bindings[0].sessions = Some(serde_json::from_value(rule).expect("a well-formed rule"));
+    assert!(validated(&kept).is_ok(), "no line: no count of sends");
+}
+
+/// An admission of lines and limits is turned on with both: the engine
+/// keeps its lines as before, and its limits beside them. A limit under
+/// the plan `epd` is noted as a line is: no decision of that plan charges
+/// one yet.
+#[test]
+fn an_admission_of_lines_and_limits_is_turned_on_with_both() {
+    let mut both = admitting(single(), sends());
+    let limits = json!([{ "by": "admission", "requests_per_minute": 8 }]);
+    for admission in both.admissions.values_mut() {
+        admission.limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
+    }
+    let counted = validated(&both).expect("in this build");
+    let engine = counted.engine();
+    let admitted = engine.admitted().expect("an admission is on");
+    assert!(admitted.has_limits() && admitted.has_lines());
+    assert_eq!(admitted.of_binding(0), Some(0));
+    assert_eq!(admitted.limits_of(0).len(), 1);
+    assert_ne!(engine.seat_flags() & ADMISSIONS, 0);
+    assert_eq!(
+        engine.asks_of_callers(),
+        (false, true),
+        "the lines read the band"
+    );
+
+    let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
+    let three_sided = limiting(presets.expect("presets"), limits, 1.0);
+    assert_eq!(
+        lacks(&three_sided),
+        ("bindings[0].admission".to_owned(), ON_UNDER_EPD)
+    );
 }

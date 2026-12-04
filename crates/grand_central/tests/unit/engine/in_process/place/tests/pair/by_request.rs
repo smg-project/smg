@@ -153,8 +153,8 @@ fn a_pair_is_placed_by_the_binding_its_caller_names() {
 }
 
 /// A pair's request that names a profile is placed as one that names none,
-/// under a document whose pair bindings ask a fact of the request. A pair's
-/// binding cannot say `override: allowed` there, so the binding that takes
+/// under a document whose pair bindings ask a fact of the request. No
+/// pair's binding says `override: allowed` here, so the binding that takes
 /// the request ignores the name, whatever another binding says. Here a
 /// binding of one profile, of another model, says the word. The call finds
 /// the pair's binding by the request, and the pair is placed by the binding
@@ -316,6 +316,136 @@ fn a_decode_decided_again_no_binding_takes_runs_under_the_models_first_pair_bind
     assert_eq!(placement.decode_again(&sized(SHORT)), Ok(()));
     assert_eq!(lists.places(&placement), (0, 1));
     named.decrement_load();
+}
+
+/// [`sized_pairs`] with a decode profile of its own on the long prompts'
+/// binding: `turned`, a copy of the prefill's round robin. Every other
+/// request picks its decode by `decode`, the fewest requests.
+fn sized_decodes() -> PolicySpec {
+    let mut document = sized_pairs();
+    let turned = document.profiles["prefill"].clone();
+    document.profiles.insert("turned".to_owned(), turned);
+    document.bindings[0]
+        .profiles
+        .insert("decode".to_owned(), "turned".to_owned());
+    document
+}
+
+/// A fact of the request chooses a pair's decode profile. The placement
+/// names the decode profile of the binding its request takes, by its
+/// label: no one binding answers for the model, so the call finds the
+/// label by the request. A decode decided again runs the decode profile of
+/// the binding its call's request takes. Here two long prompts' pairs are
+/// asked again with a short prompt while the first decode holds a request:
+/// each call takes the other decode, by the fewest requests, where a
+/// rotation would take each decode once. The placement keeps the label of
+/// its first decision.
+#[test]
+fn a_fact_of_the_request_chooses_a_pairs_decode_profile() {
+    let engine = hosted(engine_of(&sized_decodes()));
+    let lists = Lists::of(1, 2);
+    let classes = lists.every();
+    let sized = |tokens: &'static [u32]| {
+        let pair = lists.under(&classes, &Open);
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
+        request.prompt.tokens = Some(tokens);
+        request.decode_again = true;
+        request
+    };
+    for (tokens, prefill, decode) in [(LONG, "long", "turned"), (SHORT, "prefill", "decode")] {
+        let placement = engine.place(&sized(tokens)).expect("a placement");
+        let labels = (placement.profile, placement.decode_profile);
+        assert_eq!(labels, (prefill, Some(decode)));
+    }
+    let loaded = &lists.decodes[0];
+    for turn in 0..2 {
+        let mut placement = engine.place(&sized(LONG)).expect("a placement");
+        placement.sent(Side::Prefill);
+        loaded.increment_load();
+        assert_eq!(placement.decode_again(&sized(SHORT)), Ok(()), "{turn}");
+        assert_eq!(lists.places(&placement), (0, 1), "{turn}");
+        assert_eq!(placement.decode_profile, Some("turned"), "{turn}");
+        loaded.decrement_load();
+    }
+}
+
+/// A pair's binding beside a match on the request lets a request name its
+/// profile. Here the long prompts' binding says `override: allowed` and
+/// the other is locked. A long prompt that names `decode` is decided by
+/// that profile on both sides, under its own binding. A short prompt's
+/// name is ignored, and a long prompt that names none is decided by its
+/// binding's own profiles.
+#[test]
+fn a_pairs_binding_beside_a_match_takes_a_name() {
+    let mut document = sized_pairs();
+    document.bindings[0].profile_override = serde_json::from_str(r#""allowed""#).expect("the word");
+    let catalog = StageRegistry::builtin().naming_profiles();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let engine = hosted(InProcess::new(spec.expect("the document validates")));
+    let lists = Lists::of(2, 2);
+    let classes = lists.every();
+    for (tokens, id, name, labels, binding) in [
+        (LONG, "named", Some(&b"decode"[..]), ("decode", "decode"), 0),
+        (LONG, "plain", None, ("long", "decode"), 0),
+        (
+            SHORT,
+            "locked",
+            Some(&b"decode"[..]),
+            ("prefill", "decode"),
+            1,
+        ),
+    ] {
+        let pair = lists.under(&classes, &Open);
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
+        request.prompt.tokens = Some(tokens);
+        request.request_id = Some(id);
+        let placement = match name {
+            Some(name) => engine.place_overriding(&request, name),
+            None => engine.place(&request),
+        };
+        let placement = placement.expect("a placement");
+        let named = (placement.profile, placement.decode_profile);
+        assert_eq!(named, (labels.0, Some(labels.1)), "{id}");
+        let record = engine.explained(id.as_bytes());
+        let record = record.expect("the decision is kept");
+        assert_eq!(record.binding, Some(binding), "{id}");
+    }
+}
+
+/// A pair that named its profile beside a match on the request is decided
+/// by that profile at its decode decided again too. The call finds its
+/// request's binding by the request, as the first call did, and decides
+/// under the document held for the name. Here the long prompts' binding
+/// says `override: allowed` and picks its own decodes in turns
+/// ([`sized_decodes`]). Two long pairs name `decode`, the fewest requests,
+/// and each is asked again while the first decode holds a request: each
+/// call takes the other decode, where the binding's own rotation would
+/// take each decode once.
+#[test]
+fn a_named_pairs_decode_decided_again_beside_a_match_goes_by_its_name() {
+    let mut document = sized_decodes();
+    document.bindings[0].profile_override = serde_json::from_str(r#""allowed""#).expect("the word");
+    let catalog = StageRegistry::builtin().naming_profiles();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let engine = hosted(InProcess::new(spec.expect("the document validates")));
+    let lists = Lists::of(1, 2);
+    let classes = lists.every();
+    let loaded = &lists.decodes[0];
+    for turn in 0..2 {
+        let pair = lists.under(&classes, &Open);
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
+        request.prompt.tokens = Some(LONG);
+        request.decode_again = true;
+        let placement = engine.place_overriding(&request, b"decode");
+        let mut placement = placement.expect("a placement");
+        let labels = (placement.profile, placement.decode_profile);
+        assert_eq!(labels, ("decode", Some("decode")), "{turn}");
+        placement.sent(Side::Prefill);
+        loaded.increment_load();
+        assert_eq!(placement.decode_again(&request), Ok(()), "{turn}");
+        assert_eq!(lists.places(&placement), (0, 1), "{turn}");
+        loaded.decrement_load();
+    }
 }
 
 /// The header that holds a session's key, with the one session of the cases

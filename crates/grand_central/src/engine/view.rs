@@ -1152,8 +1152,8 @@ pub struct RequestFacts<'a> {
     /// The cache namespace folded into a seed (salt, adapter, extra key).
     pub namespace_seed: u64,
     pub tenant: Identity<'a>,
-    /// Priority as a signed band; `0` without a scheduler; negative is
-    /// sheddable.
+    /// Priority as a signed band; `0` where the request's host states
+    /// none; negative is sheddable.
     pub priority: i32,
     pub streaming: bool,
     pub max_output_tokens: u32,
@@ -1544,12 +1544,13 @@ pub struct Constraints<'a> {
     /// session of protocol 2 or later, the placing call's
     /// (`InProcess::place_asked`) and a handle's own ask
     /// (`DecisionGuard::asked`): the controller issues the prefill alone.
-    /// Over a session of protocol 1 the frame states none, and the
-    /// controller issues both sides at the first ask. The decode is asked
-    /// again over the link by a call that waits: the placing call's two
-    /// halves (`Placement::decode_asked`, then `decode_placed`), or a
-    /// handle's own call (`DecisionGuard::asked_decode`). The engine's own
-    /// call on a linked handle answers that the side was not chosen.
+    /// Over a session welcomed on a version the hello did not offer the
+    /// frame states none, and the controller issues both sides at the
+    /// first ask. The decode is asked again over the link by a call that
+    /// waits: the placing call's two halves (`Placement::decode_asked`,
+    /// then `decode_placed`), or a handle's own call
+    /// (`DecisionGuard::asked_decode`). The engine's own call on a linked
+    /// handle answers that the side was not chosen.
     pub decode_later: bool,
     /// The host counts this request on the decode its pair's first
     /// decision named while it asks that decode again: one of that
@@ -1647,6 +1648,12 @@ pub struct Constraints<'a> {
     /// no row the pair's decision is shed under `target-worker`, and asks
     /// the partners of no other prefill.
     ///
+    /// Under a binding that lists labels the engine's own door holds the
+    /// side to the decodes that carry them, and the number goes on
+    /// counting the places its host lent, whatever their labels. A number
+    /// that reaches a decode the labels leave out is shed under
+    /// `target-worker` too.
+    ///
     /// It is the count the gateway's own pair selection makes only where
     /// the host states, as the decode side's places, the decodes that
     /// selection counts: the ones the request can be sent to. So a number
@@ -1667,6 +1674,31 @@ pub struct Constraints<'a> {
     /// a controller states it for a pair's frame whose decode side alone
     /// reads the number the frame names its worker by.
     pub target_worker: Option<u32>,
+    /// Whether a decode's number counts ([`Self::target_worker`]) more
+    /// places than the side may take: the places the decision's scratch
+    /// keeps for the count
+    /// ([`Scratch::count_among`](crate::engine::Scratch::count_among)),
+    /// ascending, each once, with every place of [`Self::places`] among
+    /// them. The number then counts the rows at those places that the
+    /// side's classes keep, and reaches a row only at a place the side may
+    /// take: at any other the pair's decision is shed under
+    /// `target-worker`. Nothing else reads them. The side's set, the
+    /// classes with an open partner and the pair's default for a pool its
+    /// vetoes refuse read the side's own places. `false`: the number
+    /// counts those.
+    ///
+    /// Private to the crate. Its one writer is the door of a pair whose
+    /// binding lists labels: the labels cut the side's places, and the
+    /// number goes on counting the places the pair's host lent that meet
+    /// the request's demand, as it counts them under any binding. The
+    /// door writes the places to the scratch it hands the decision, and
+    /// says so here.
+    ///
+    /// The places stand in the scratch and not here. As a list of this
+    /// record they made it two words longer, and every pair's decision
+    /// paid the copy of each side's record. The word fits where the
+    /// record's last field ended.
+    pub(crate) counted: bool,
 }
 
 impl Constraints<'_> {

@@ -2,9 +2,11 @@
 //! their binding. They hold the session verdict each side's lease keeps, the
 //! claims a decision makes for a key, and where each claim leaves. They also
 //! hold two counts the leases on file keep on each side's worker: the keys
-//! it carries, and a key's requests under a rule's cap.
+//! it carries, and a key's requests under a rule's cap. One case holds that
+//! a controller refuses a rule that issues a session id.
 
 use super::*;
+use crate::{document::spec::SpecError, service::controller::Controller};
 
 /// A served pair under a sessions rule keeps a session verdict a side on
 /// file. The first request of a key claims a worker on each side. The
@@ -1104,5 +1106,37 @@ fn a_served_decode_calls_dispatch_keeps_the_decode_a_later_request_followed() {
             lifecycle::released(&store, &hand, &word).expect("the frame reads");
             assert_eq!(pins_of(&store, key), alone(d1), "sent nowhere");
         }
+    }
+}
+
+/// A controller issues no session id: a decision takes the key its
+/// client's frame states, and no frame asks an id. So it takes the word
+/// off whatever catalog it is handed. It refuses a rule that says
+/// `issue_session_id` by its path, in the words of a host that issues
+/// none.
+#[test]
+fn a_controller_refuses_a_rule_that_issues_a_session_id_over_any_catalog() {
+    let spec: PolicySpec = serde_json::from_str(
+        r#"{
+          "apiVersion": "smg.policy/v1",
+          "view": { "headers": ["x-session-id"] },
+          "profiles": { "live": { "pick": "random" } },
+          "bindings": [
+            { "match": { "model": "*" }, "profile": "live",
+              "sessions": { "sticky_header": "x-session-id", "issue_session_id": true } }
+          ]
+        }"#,
+    )
+    .expect("a policy document");
+    let says = StageRegistry::builtin().issuing_session_ids();
+    assert!(spec.validate_in(&says, &[]).is_ok());
+    for handed in [StageRegistry::builtin(), says] {
+        let served = Controller::served_catalog(handed);
+        let refused = match spec.validate_in(&served, &[]) {
+            Err(SpecError::NotInBuild { path, what }) => (path, what),
+            other => panic!("not refused as lacking: {:?}", other.err()),
+        };
+        let at = "bindings[0].sessions.issue_session_id".to_owned();
+        assert_eq!(refused, (at, "issuing a session id"));
     }
 }

@@ -1200,8 +1200,13 @@ pub struct SessionsSpec {
     #[serde(default = "default_inflight_cap")]
     #[schemars(range(min = 1))]
     pub inflight_cap: u16,
-    /// Issue a session id to a request that carries none (default false;
-    /// not in this build: set, it is refused by name).
+    /// Whether a request that brings no key is issued a session id
+    /// (default false). The id is the request's key. The request that
+    /// brings it back, in a header the binding reads its key from, follows
+    /// the pin. The word runs in a host that issues ids, and any other
+    /// refuses it. It is refused too where no header of the key takes an
+    /// id's 32 bytes, and beside a `ttl_s` of `4294967295`: the pin of an
+    /// id that never comes back would never leave.
     #[serde(default)]
     pub issue_session_id: bool,
     /// Which pin leads once both of a key's pins are routable (default
@@ -1567,8 +1572,9 @@ pub enum LimitBy {
 }
 
 /// One limit of an admission's `limits`: a budget for a minute, in
-/// requests, in tokens or in both. The validator holds its shape. No build
-/// counts a limit yet: an admission that is on and states one is refused.
+/// requests, in tokens or in both. The validator holds its shape. The
+/// engine over worker lists counts a limit of an admission that is on,
+/// and refuses no request by one yet: `enforce` is refused.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -1622,9 +1628,9 @@ pub struct Admission {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("maxItems" = MAX_ADMISSION_LINES))]
     pub lines: Vec<AdmissionLine>,
-    /// The longest a ticket waits, from its request's first decision, in
-    /// milliseconds: from 1 to 3599999. An admission with a line that
-    /// leaves it out is refused, and so is one with no line that writes it.
+    /// The longest a ticket waits, from its issue, in milliseconds: from 1
+    /// to 3599999. An admission with a line that leaves it out is refused,
+    /// and so is one with no line that writes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS))]
     pub queue_timeout_ms: Option<u32>,
@@ -1640,8 +1646,9 @@ pub struct Admission {
     /// with no line that writes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_s: Option<Bounds<u16>>,
-    /// The part of a line's room one host may use, where several hosts
-    /// decide alone: above 0, at most 1 (default 1).
+    /// The part of a line's room and of a limit's budget one host may
+    /// use, where several hosts decide alone: above 0, at most 1 (default
+    /// 1).
     #[serde(
         default = "Admission::whole_share",
         skip_serializing_if = "Admission::is_whole_share"
@@ -1649,8 +1656,7 @@ pub struct Admission {
     #[schemars(extend("exclusiveMinimum" = 0, "maximum" = 1))]
     pub share: f64,
     /// The limits: at most 4, each a budget for a minute. A key with
-    /// nothing under it, and an empty list, read as the key left out. No
-    /// build counts a limit yet.
+    /// nothing under it, and an empty list, read as the key left out.
     #[serde(
         default,
         deserialize_with = "listed_or_nothing",

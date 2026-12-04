@@ -639,12 +639,12 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
             |_| None,
             |_| true,
             SessionCountedUnder::default,
+            None,
         );
         let outcome = super::super::decided(
             leasing.engine.loaded(),
             &leased.1,
             &mut leased.0,
-            None,
             None,
             now,
             |_| None,
@@ -652,7 +652,10 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
             |_| true,
             SessionCountedUnder::default,
             &|_| None,
+            false,
             None,
+            (),
+            &|(), outcome| outcome,
         );
         assert!(outcome.lease.is_some(), "the leasing form issues its pick");
         assert_eq!(alone.picked(&decision), leasing.picked(&outcome.decision));
@@ -671,12 +674,12 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         |_| None,
         |_| true,
         SessionCountedUnder::default,
+        None,
     );
     let outcome = super::super::decided(
         leasing.engine.loaded(),
         &leased.1,
         &mut leased.0,
-        None,
         None,
         now,
         |_| None,
@@ -684,7 +687,10 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         |_| true,
         SessionCountedUnder::default,
         &|_| None,
+        false,
         None,
+        (),
+        &|(), outcome| outcome,
     );
     assert_eq!(alone.picked(&first), leasing.picked(&outcome.decision));
     let (ours, theirs) = (target_at(&first, 0), target_at(&outcome.decision, 0));
@@ -713,12 +719,13 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         |_| None,
         |_| true,
         SessionCountedUnder::default,
+        None,
     );
-    let issued = super::super::decided(
+    let issued = decided_again(
         leasing.engine.loaded(),
         &leased.1,
         &mut leased.0,
-        Some((&held, &held)),
+        (&held, &held),
         None,
         call,
         |_| None,
@@ -726,7 +733,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         |_| true,
         SessionCountedUnder::default,
         &|_| None,
-        None,
+        false,
     );
     assert!(issued.lease.is_some(), "the leasing form issues the decode");
     assert_eq!(alone.picked(&again), leasing.picked(&issued.decision));
@@ -744,6 +751,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         |_| None,
         |_| true,
         SessionCountedUnder::default,
+        None,
     ) {
         Decision::Shed(shed) => assert_eq!(
             (shed.reason, shed.emptied_by),
@@ -756,20 +764,40 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
     let mut refused = leasing.asks(&classes, true);
     refused.0.constraints.wire_modes = WireModes::ZMQ;
     for behind in [None, Some((&held, &held))] {
-        let declined = super::super::decided(
-            leasing.engine.loaded(),
-            &refused.1,
-            &mut refused.0,
-            behind,
-            None,
-            call,
-            |_| None,
-            overlap::no_list,
-            |_| true,
-            SessionCountedUnder::default,
-            &|_| None,
-            None,
-        );
+        let own = leasing.engine.loaded();
+        let (lists, request) = (&refused.1, &mut refused.0);
+        let declined = match behind {
+            None => super::super::decided(
+                own,
+                lists,
+                request,
+                None,
+                call,
+                |_| None,
+                overlap::no_list,
+                |_| true,
+                SessionCountedUnder::default,
+                &|_| None,
+                false,
+                None,
+                (),
+                &|(), outcome| outcome,
+            ),
+            Some(held) => decided_again(
+                own,
+                lists,
+                request,
+                held,
+                None,
+                call,
+                |_| None,
+                overlap::no_list,
+                |_| true,
+                SessionCountedUnder::default,
+                &|_| None,
+                false,
+            ),
+        };
         assert!(matches!(&declined.decision, Decision::Shed(shed) if shed.emptied_by == WIRES));
         assert!(declined.lease.is_none());
         assert_eq!(declined.decode_session, Session::NONE);

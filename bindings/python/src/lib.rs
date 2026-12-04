@@ -559,15 +559,19 @@ struct Router {
     control_plane_auth: Option<PyControlPlaneAuthConfig>,
     cors_allowed_origins: Vec<String>,
     debug_headers: bool,
+    decode_dp_aware: bool,
+    decode_engine_count: Option<usize>,
     decode_expected_workers: Option<usize>,
     decode_min_ready_percent: Option<u8>,
     decode_min_ready_workers: Option<usize>,
     decode_policy: Option<PolicyType>,
     decode_selector: HashMap<String, String>,
     decode_urls: Option<Vec<String>>,
+    decode_zmq_engine_count: Option<usize>,
     disable_circuit_breaker: bool,
     disable_health_check: bool,
     disable_load_monitoring: bool,
+    disable_pd_admission: bool,
     disable_retries: bool,
     disable_tokenizer_autoload: bool,
     /// The `discovery` mapping, read by the same rules as
@@ -584,9 +588,12 @@ struct Router {
     enable_rl: bool,
     enable_trace: bool,
     enable_wasm: bool,
+    encode_dp_aware: bool,
+    encode_engine_count: Option<usize>,
     encode_policy: Option<PolicyType>,
     encode_selector: HashMap<String, String>,
     encode_urls: Option<Vec<(String, Option<u16>)>>,
+    engine_count: Option<usize>,
     engine_metrics: bool,
     epd_disaggregation: bool,
     eviction_interval_secs: u64,
@@ -667,6 +674,8 @@ struct Router {
     policy_spec: Option<String>,
     postgres_config: Option<PyPostgresConfig>,
     power_of_two_load_metric: String,
+    prefill_dp_aware: bool,
+    prefill_engine_count: Option<usize>,
     prefill_expected_workers: Option<usize>,
     prefill_max_inflight_requests_per_worker: i32,
     prefill_min_ready_percent: Option<u8>,
@@ -761,7 +770,6 @@ struct Router {
     worker_warmup_share: f32,
     worker_warmup_thin_ratio: f32,
     worker_wedge_secs: u64,
-    /// DP engines per startup ZMQ worker (grouped worker; None/1 = ungrouped).
     zmq_engine_count: Option<usize>,
     /// Seconds any one stage of a ZMQ engine's startup handshake may stay
     /// silent; it alone covers the engine's init between HELLO and READY.
@@ -1439,6 +1447,11 @@ impl Router {
             .connection_mode(self.connection_mode)
             .startup_worker_runtime_type(startup_worker_runtime_type)
             .zmq_engine_count(self.zmq_engine_count)
+            .decode_zmq_engine_count(self.decode_zmq_engine_count)
+            .engine_count(self.engine_count)
+            .prefill_engine_count(self.prefill_engine_count)
+            .decode_engine_count(self.decode_engine_count)
+            .encode_engine_count(self.encode_engine_count)
             .zmq_startup_timeout_secs(self.zmq_startup_timeout_secs)
             .max_payload_size(self.max_payload_size)
             .request_timeout_secs(self.request_timeout_secs)
@@ -1466,6 +1479,7 @@ impl Router {
             .load_monitor_interval_secs(self.load_monitor_interval)
             .load_monitor_interval_ms(self.load_monitor_interval_ms)
             .pd_admission_wait_secs(self.pd_admission_wait_secs)
+            .disable_pd_admission(self.disable_pd_admission)
             .max_concurrent_requests(self.max_concurrent_requests)
             .queue_size(self.queue_size)
             .queue_timeout_secs(self.queue_timeout_secs)
@@ -1565,6 +1579,9 @@ impl Router {
             .maybe_storage_hook_wasm_path(self.storage_hook_wasm_path.as_deref())
             .enable_wasm(self.enable_wasm)
             .dp_aware(self.dp_aware)
+            .prefill_dp_aware(self.prefill_dp_aware)
+            .decode_dp_aware(self.decode_dp_aware)
+            .encode_dp_aware(self.encode_dp_aware)
             .engine_metrics(self.engine_metrics)
             .pd_pairing_mode(pd_pairing_mode)
             .grouped_dp_sticky(grouped_dp_sticky)
@@ -1667,15 +1684,19 @@ impl Router {
         control_plane_auth = None,
         cors_allowed_origins = vec![],
         debug_headers = false,
+        decode_dp_aware = true,
+        decode_engine_count = None,
         decode_expected_workers = None,
         decode_min_ready_percent = None,
         decode_min_ready_workers = None,
         decode_policy = None,
         decode_selector = HashMap::new(),
         decode_urls = None,
+        decode_zmq_engine_count = None,
         disable_circuit_breaker = false,
         disable_health_check = false,
         disable_load_monitoring = false,
+        disable_pd_admission = false,
         disable_retries = false,
         disable_tokenizer_autoload = false,
         discovery = None,
@@ -1688,9 +1709,12 @@ impl Router {
         enable_rl = false,
         enable_trace = false,
         enable_wasm = false,
+        encode_dp_aware = true,
+        encode_engine_count = None,
         encode_policy = None,
         encode_selector = HashMap::new(),
         encode_urls = None,
+        engine_count = None,
         engine_metrics = false,
         epd_disaggregation = false,
         eviction_interval_secs = 120,
@@ -1768,6 +1792,8 @@ impl Router {
         policy_spec = None,
         postgres_config = None,
         power_of_two_load_metric = String::from("expected_wait"),
+        prefill_dp_aware = true,
+        prefill_engine_count = None,
         prefill_expected_workers = None,
         prefill_max_inflight_requests_per_worker = -1,
         prefill_min_ready_percent = None,
@@ -1903,15 +1929,19 @@ impl Router {
         control_plane_auth: Option<PyControlPlaneAuthConfig>,
         cors_allowed_origins: Vec<String>,
         debug_headers: bool,
+        decode_dp_aware: bool,
+        decode_engine_count: Option<usize>,
         decode_expected_workers: Option<usize>,
         decode_min_ready_percent: Option<u8>,
         decode_min_ready_workers: Option<usize>,
         decode_policy: Option<PolicyType>,
         decode_selector: HashMap<String, String>,
         decode_urls: Option<Vec<String>>,
+        decode_zmq_engine_count: Option<usize>,
         disable_circuit_breaker: bool,
         disable_health_check: bool,
         disable_load_monitoring: bool,
+        disable_pd_admission: bool,
         disable_retries: bool,
         disable_tokenizer_autoload: bool,
         discovery: Option<Bound<'_, PyAny>>,
@@ -1924,9 +1954,12 @@ impl Router {
         enable_rl: bool,
         enable_trace: bool,
         enable_wasm: bool,
+        encode_dp_aware: bool,
+        encode_engine_count: Option<usize>,
         encode_policy: Option<PolicyType>,
         encode_selector: HashMap<String, String>,
         encode_urls: Option<Vec<(String, Option<u16>)>>,
+        engine_count: Option<usize>,
         engine_metrics: bool,
         epd_disaggregation: bool,
         eviction_interval_secs: u64,
@@ -2004,6 +2037,8 @@ impl Router {
         policy_spec: Option<String>,
         postgres_config: Option<PyPostgresConfig>,
         power_of_two_load_metric: String,
+        prefill_dp_aware: bool,
+        prefill_engine_count: Option<usize>,
         prefill_expected_workers: Option<usize>,
         prefill_max_inflight_requests_per_worker: i32,
         prefill_min_ready_percent: Option<u8>,
@@ -2195,15 +2230,19 @@ impl Router {
             control_plane_auth,
             cors_allowed_origins,
             debug_headers,
+            decode_dp_aware,
+            decode_engine_count,
             decode_expected_workers,
             decode_min_ready_percent,
             decode_min_ready_workers,
             decode_policy,
             decode_selector,
             decode_urls,
+            decode_zmq_engine_count,
             disable_circuit_breaker,
             disable_health_check,
             disable_load_monitoring,
+            disable_pd_admission,
             disable_retries,
             disable_tokenizer_autoload,
             discovery,
@@ -2216,9 +2255,12 @@ impl Router {
             enable_rl,
             enable_trace,
             enable_wasm,
+            encode_dp_aware,
+            encode_engine_count,
             encode_policy,
             encode_selector,
             encode_urls,
+            engine_count,
             engine_metrics,
             epd_disaggregation,
             eviction_interval_secs,
@@ -2296,6 +2338,8 @@ impl Router {
             policy_spec,
             postgres_config,
             power_of_two_load_metric,
+            prefill_dp_aware,
+            prefill_engine_count,
             prefill_expected_workers,
             prefill_max_inflight_requests_per_worker,
             prefill_min_ready_percent,
