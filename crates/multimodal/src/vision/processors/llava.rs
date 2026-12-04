@@ -451,8 +451,16 @@ impl VisionPreProcessor for LlavaProcessor {
             .map(|img| self.process_one_image(img))
             .collect();
 
-        // Stack into batch
-        let encoder_input = stack_batch(&tensors)?;
+        // Stack into batch. Tensors of different sizes come only from images
+        // whose own size or aspect the processor keeps (the center crop off,
+        // or the pad mode unresized): the request's geometry, which the
+        // reference's stacking refuses alike.
+        let encoder_input = stack_batch(&tensors).map_err(|error| match error {
+            TransformError::InvalidShape { .. } => TransformError::UnsupportedGeometry(format!(
+                "LLaVA images of different processed sizes make no batch: {error}"
+            )),
+            other => other,
+        })?;
 
         // Each image counts the patch grid of the tensor it became.
         let feature_token_counts: Vec<usize> = tensors
@@ -1178,6 +1186,33 @@ mod tests {
         // After expand_to_square: 400x400, then resize to 336x336
         assert_eq!(result.height().unwrap(), 336);
         assert_eq!(result.width().unwrap(), 336);
+    }
+
+    /// With the center crop off, each image keeps the aspect of its resize:
+    /// one image makes its tensor, two of different aspects make no batch,
+    /// which is the request's geometry; a patch size of zero stays a config
+    /// error.
+    #[test]
+    fn images_of_different_sizes_without_the_crop_are_the_requests_geometry() {
+        let mut config = reference_config();
+        config.do_center_crop = Some(false);
+        let processor = LlavaProcessor::new().with_preprocessor_config(&config);
+        let wide = create_test_image(400, 300, Rgb([128, 128, 128]));
+        let tall = create_test_image(300, 400, Rgb([128, 128, 128]));
+        assert!(processor.preprocess(&[&wide]).is_ok());
+        assert!(processor.preprocess(&[&wide, &wide]).is_ok());
+        let result = processor.preprocess(&[&wide, &tall]);
+        assert!(
+            matches!(&result, Err(TransformError::UnsupportedGeometry(_))),
+            "{result:?}"
+        );
+
+        let mut no_patch = processor;
+        no_patch.patch_size = 0;
+        assert!(matches!(
+            no_patch.validate(),
+            Err(TransformError::ShapeError(_))
+        ));
     }
 
     #[test]
