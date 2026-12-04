@@ -26,10 +26,13 @@ use libheif_rs::{
 const FTYP_HEADER_LEN: usize = 16;
 
 /// ISOBMFF `ftyp` major brands handled by this module (HEIF, HEIC, and AVIF).
+#[rustfmt::skip]
 const HEIF_MAJOR_BRANDS: &[[u8; 4]] = &[
     // HEIF
-    *b"mif1", *b"mif2", *b"msf1", *b"jpgs", *b"j2ki", // HEIC
-    *b"heic", *b"heix", *b"hevc", *b"hevx", // AVIF
+    *b"mif1", *b"mif2", *b"msf1", *b"jpgs", *b"j2ki",
+    // HEIC
+    *b"heic", *b"heix", *b"hevc", *b"hevx",
+    // AVIF
     *b"avif", *b"avis",
 ];
 

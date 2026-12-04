@@ -481,9 +481,11 @@ fn heif_feature_enforces_dimension_and_memory_limits() {
             "{label} limit code"
         );
 
-        // Allocation limit larger than the 192 B destination but smaller than libheif's own
-        // padded plane allocation must pass `limits.reserve` and then be refused by `libheif`
-        // `SecurityLimits` (`SecurityLimitExceeded` -> `ImageError::Limits`).
+        // A 200 B budget passes the 192 B `limits.reserve` and leaves 8 B, which
+        // `apply_security_limits` also sets as libheif's pixel cap. libheif's `ispe` size
+        // check (4096 / 64 coded pixels) rejects the decode before any plane is allocated, so
+        // this covers the pixel cap, not the memory-block caps
+        // (`SecurityLimitExceeded` -> `ImageError::Limits`).
         let mut heif_mem_limits = image::Limits::default();
         heif_mem_limits.max_alloc = Some(200);
         let err = heif::decode_into_pool_with_limits(bytes, heif_mem_limits)
