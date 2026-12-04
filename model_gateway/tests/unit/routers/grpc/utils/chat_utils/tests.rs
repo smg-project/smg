@@ -3149,8 +3149,9 @@ fn a_prompt_lent_to_the_blocking_pool_is_not_copied() {
 }
 
 /// A failed encode hands the lent text back beside its error; an encode that
-/// panics takes the text with its task: the call answers the pool's failure
-/// and leaves the text empty.
+/// panics takes the text with its task: the call answers the one fixed text
+/// of a job that panicked, nothing of the panic's own, and leaves the text
+/// empty.
 #[test]
 fn a_failed_encode_hands_the_lent_text_back_and_a_panicked_one_does_not() {
     let encode = |ends| {
@@ -3172,14 +3173,13 @@ fn a_failed_encode_hands_the_lent_text_back_and_a_panicked_one_does_not() {
             ENCODE_OFFLOAD_MIN_BYTES
         )
     );
-    let (error, left) = encode(EncodeEnds::Panicked);
-    assert!(
-        error
-            .as_deref()
-            .is_some_and(|error| error.starts_with("tokenizer task failed")),
-        "{error:?}"
+    assert_eq!(
+        encode(EncodeEnds::Panicked),
+        (
+            Some("tokenizer task failed: the job panicked".to_string()),
+            0
+        )
     );
-    assert_eq!(left, 0);
 }
 
 /// A pool call dropped while its job runs keeps the job's permit until the
@@ -4352,11 +4352,12 @@ fn a_narrowed_request_is_lent_to_the_pool_and_handed_back() {
     );
 }
 
-/// A render that panics ends the task that asked for it with its own panic
-/// on both sides of [`RENDER_OFFLOAD_MIN_BYTES`]: raised on the blocking
-/// pool, it goes on unwinding where a render in place raises it.
+/// A render in place that panics goes on unwinding in the task that asked
+/// for it; one on the blocking pool, from [`RENDER_OFFLOAD_MIN_BYTES`] of
+/// text on, fails with the one fixed text a pooled encode that panics fails
+/// with, nothing of the panic's own.
 #[test]
-fn a_render_that_panics_unwinds_in_the_task_that_asked_on_both_sides_of_the_bound() {
+fn a_render_that_panics_unwinds_in_place_and_answers_an_error_on_the_pool() {
     let _alone = PERMIT_CASES.lock();
     let recorder = Arc::new(RecordsRenders::panicking());
     let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
@@ -4371,7 +4372,7 @@ fn a_render_that_panics_unwinds_in_the_task_that_asked_on_both_sides_of_the_boun
             .enable_all()
             .build()
             .unwrap();
-        let raised = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let answered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut rendered = request_as_rendered(&request);
             runtime
                 .block_on(render_chat_blocking(
@@ -4385,14 +4386,24 @@ fn a_render_that_panics_unwinds_in_the_task_that_asked_on_both_sides_of_the_boun
                     &|| false,
                     || (CallTurns::default, || false),
                 ))
-                .is_ok()
-        }))
-        .unwrap_err();
-        assert_eq!(
-            raised.downcast_ref::<&str>().copied(),
-            Some("the render panics"),
-            "{bytes} bytes of text"
-        );
+                .err()
+                .map(|error| error.to_string())
+        }));
+        if pooled {
+            let error = answered
+                .unwrap_or_else(|_| panic!("{bytes} bytes of text: the panic went on unwinding"));
+            assert_eq!(
+                error.as_deref(),
+                Some("tokenizer task failed: the job panicked"),
+                "{bytes} bytes of text"
+            );
+        } else {
+            assert_eq!(
+                answered.unwrap_err().downcast_ref::<&str>().copied(),
+                Some("the render panics"),
+                "{bytes} bytes of text"
+            );
+        }
         let seen = std::mem::take(&mut *recorder.seen.lock());
         assert_eq!(seen.len(), 1, "{bytes} bytes of text");
         assert_eq!(seen[0] != here, pooled, "{bytes} bytes of text");
