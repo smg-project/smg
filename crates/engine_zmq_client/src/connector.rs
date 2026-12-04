@@ -2251,16 +2251,29 @@ impl<P: EngineProtocol> Dispatcher<P> {
             .kv_transfer
             .filter(|_| inner.kv_transfer_wanted.load(Ordering::Relaxed));
         if batch.load.is_some() || kv_transfer.is_some() {
-            let mut routing = inner.routing.lock();
-            if let Some(load) = batch.load {
-                routing.load.insert(batch.engine_index, load);
-            }
-            if let Some(transfers) = kv_transfer {
-                routing
-                    .kv_transfer
-                    .entry(batch.engine_index)
-                    .or_default()
-                    .merge(*transfers);
+            // A report is kept under the index of an engine this client
+            // holds, so the maps keep one entry a connected rank.
+            let held = inner
+                .engines
+                .iter()
+                .any(|engine| engine.engine_id.engine_index() == Some(batch.engine_index));
+            if held {
+                let mut routing = inner.routing.lock();
+                if let Some(load) = batch.load {
+                    routing.load.insert(batch.engine_index, load);
+                }
+                if let Some(transfers) = kv_transfer {
+                    routing
+                        .kv_transfer
+                        .entry(batch.engine_index)
+                        .or_default()
+                        .merge(*transfers);
+                }
+            } else {
+                trace!(
+                    engine_index = batch.engine_index,
+                    "report for an index no engine holds; dropping"
+                );
             }
         }
         if let Some(event) = batch.wave {
