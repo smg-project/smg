@@ -337,6 +337,53 @@ fn a_refused_rgb_clip_is_answered_without_the_frame_path() {
     }
 }
 
+/// A processor with neither video path of its own: both trait defaults.
+struct NoVideoPath;
+
+impl VisionPreProcessor for NoVideoPath {
+    fn default_mean(&self) -> [f64; 3] {
+        [0.0; 3]
+    }
+    fn default_std(&self) -> [f64; 3] {
+        [1.0; 3]
+    }
+    fn calculate_num_tokens(&self, _: u32, _: u32) -> Result<usize, TransformError> {
+        Ok(1)
+    }
+    fn model_name(&self) -> &'static str {
+        "no-video"
+    }
+    fn preprocess(
+        &self,
+        _: &[&image::DynamicImage],
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        Err(TransformError::ShapeError("images".to_string()))
+    }
+}
+
+#[test]
+fn a_clip_for_a_processor_with_no_video_path_reads_the_frame_path_refusal() {
+    let frame = llm_multimodal::types::DecodedRgbFrame {
+        width: 1,
+        height: 1,
+        offset: 0,
+        len: 3,
+    };
+    let video = VideoClip::new_rgb(
+        llm_multimodal::types::DecodedRgbVideo::new(Bytes::from_static(&[0; 3]), vec![frame]),
+        Bytes::new(),
+        VideoSource::InlineBytes,
+        "video-hash".to_string(),
+    );
+
+    let error = preprocess_clip(&NoVideoPath, &video).expect_err("refused");
+
+    assert_eq!(
+        error.to_string(),
+        "Video preprocessing failed: Shape error: no-video does not support video preprocessing"
+    );
+}
+
 #[test]
 fn decoded_video_sample_fps_overrides_processor_default() {
     let video = VideoClip::new_with_sample_fps(
