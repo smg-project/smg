@@ -20,12 +20,15 @@
 //! object from it.
 //!
 //! Laying the ring hashes 150 texts a worker and sorts the points: the
-//! first decision of a generation that reads the ring pays it, once.
+//! first decision of a generation that reads the ring pays it, once. A
+//! ring laid over the one its host kept of an earlier generation hashes
+//! the workers that joined alone and copies the points of the rest
+//! ([`MembersRing::over`]).
 
 use std::sync::Arc;
 
 use blake3::Hasher;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::identity::basic::Worker;
 
 use crate::{
@@ -39,6 +42,10 @@ const POINTS: u16 = 150;
 /// The workers a walk marks with no allocation: a ring of more marks them
 /// in a list made for the walk.
 const MARKED_IN_PLACE: usize = 256;
+
+/// Where a worker of an earlier ring stands in the ring laid over it, for
+/// a worker that left: no place.
+const GONE: u32 = u32::MAX;
 
 /// Where a text stands on the ring, by the hash of its bytes: the first 8
 /// bytes, read as a little-endian number.
@@ -64,6 +71,54 @@ fn point_of(address: &str, number: u16) -> u64 {
     hashed.update(b"#");
     hashed.update(&digits[from..]);
     position_of(&hashed)
+}
+
+/// The points of `before`, an earlier ring's, whose workers stay: each
+/// under the place `moved` gives its worker, in the ring's order. `moved`
+/// holds a place for each worker that ring names, [`GONE`] for one that
+/// left.
+///
+/// A point stands by its place as it stood. Two points at one place stand
+/// by their workers' places, which may have changed their order: where two
+/// met, the list is sorted again.
+fn carried(before: &[(u64, u32)], moved: &[u32]) -> Vec<(u64, u32)> {
+    let mut points = Vec::with_capacity(before.len());
+    let mut met = false;
+    for &(place, worker) in before {
+        let at = moved[worker as usize];
+        if at == GONE {
+            continue;
+        }
+        met |= points.last().is_some_and(|&(last, _)| last == place);
+        points.push((place, at));
+    }
+    if met {
+        points.sort_unstable();
+    }
+    points
+}
+
+/// `kept` and `joined`, each in the ring's order, as one list in that
+/// order. The kept points that stand between two joined ones are copied
+/// as one run: a ring that few workers joined costs one copy of its
+/// points and no compare a point.
+fn merged(kept: Vec<(u64, u32)>, joined: Vec<(u64, u32)>) -> Box<[(u64, u32)]> {
+    if kept.is_empty() {
+        return joined.into();
+    }
+    if joined.is_empty() {
+        return kept.into();
+    }
+    let mut points = Vec::with_capacity(kept.len() + joined.len());
+    let mut rest = kept.as_slice();
+    for point in joined {
+        let (ahead, behind) = rest.split_at(rest.partition_point(|kept| *kept < point));
+        points.extend_from_slice(ahead);
+        points.push(point);
+        rest = behind;
+    }
+    points.extend_from_slice(rest);
+    points.into()
 }
 
 /// The hash ring over a generation's members ([`Members::ring`]): each
@@ -94,7 +149,17 @@ impl MembersRing {
     /// The ring over the workers of `lists`, a generation's lists: each
     /// worker once, by its address. The first list that holds an address
     /// states its id.
-    pub(super) fn over<'a>(lists: impl Iterator<Item = LentList<'a>>) -> Self {
+    ///
+    /// `before` is a ring the host laid of an earlier generation, where it
+    /// kept one. A worker's points are its address's on every ring, so a
+    /// worker both rings hold keeps the points it had ([`Self::kept_for`]).
+    /// Only a worker that joined is hashed, and its points are laid among
+    /// the kept ones in the ring's order ([`merged`]). The ring is the one
+    /// a lay over no ring gives, point for point.
+    pub(super) fn over<'a>(
+        lists: impl Iterator<Item = LentList<'a>>,
+        before: Option<&Self>,
+    ) -> Self {
         let mut workers: Vec<(Arc<dyn Worker>, WorkerId)> = Vec::new();
         let mut laid = FxHashSet::default();
         for list in lists {
@@ -107,18 +172,52 @@ impl MembersRing {
                 workers.push((Arc::clone(worker), id));
             }
         }
-        let mut points = Vec::with_capacity(workers.len() * usize::from(POINTS));
+        let mut stays = vec![false; workers.len()];
+        let kept = before.map_or_else(Vec::new, |before| before.kept_for(&workers, &mut stays));
+        let joiners = stays.iter().filter(|stays| !**stays).count();
+        let mut joined = Vec::with_capacity(joiners * usize::from(POINTS));
         for (at, (worker, _)) in (0_u32..).zip(&workers) {
+            if stays[at as usize] {
+                continue;
+            }
             let address = worker.url();
-            points.extend((0..POINTS).map(|number| (point_of(address, number), at)));
+            joined.extend((0..POINTS).map(|number| (point_of(address, number), at)));
         }
         // By the place, and at one place by the worker's own: the order
         // two points at one place stand in is this ring's to choose.
-        points.sort_unstable();
+        joined.sort_unstable();
         Self {
-            points: points.into(),
+            points: merged(kept, joined),
             workers: workers.into(),
         }
+    }
+
+    /// The points this ring holds of the workers that stand among
+    /// `workers`, the workers of a ring laid over it: each under its
+    /// worker's place there, in the ring's order. `stays` is told which of
+    /// `workers` they are, place for place.
+    fn kept_for(
+        &self,
+        workers: &[(Arc<dyn Worker>, WorkerId)],
+        stays: &mut [bool],
+    ) -> Vec<(u64, u32)> {
+        let places: FxHashMap<&str, u32> = (0_u32..)
+            .zip(workers)
+            .map(|(at, (worker, _))| (worker.url(), at))
+            .collect();
+        // Where each worker of this ring stands among them.
+        let place_of = |worker: &Arc<dyn Worker>| places.get(worker.url()).copied();
+        let moved: Vec<u32> = self
+            .workers
+            .iter()
+            .map(|(worker, _)| place_of(worker).unwrap_or(GONE))
+            .collect();
+        for &at in &moved {
+            if let Some(stays) = stays.get_mut(at as usize) {
+                *stays = true;
+            }
+        }
+        carried(&self.points, &moved)
     }
 
     /// The walk both of the trait's walks make: the ring's workers
