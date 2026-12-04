@@ -28,7 +28,6 @@ async fn removing_a_models_last_worker_releases_its_tokenizer() {
             .round_robin_policy()
             .build_unchecked(),
         Arc::new(WorkerRegistry::new()),
-        None,
     );
     for url in ["http://w1:8000", "http://w2:8000"] {
         let worker: Arc<dyn Worker> = Arc::new(
@@ -175,7 +174,6 @@ async fn a_failed_policy_cleanup_does_not_keep_the_departed_models_tokenizer() {
             .round_robin_policy()
             .build_unchecked(),
         Arc::new(WorkerRegistry::new()),
-        None,
     );
     for url in ["http://w1:8000", "http://w2:8000"] {
         let worker: Arc<dyn Worker> = Arc::new(

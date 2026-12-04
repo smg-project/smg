@@ -227,6 +227,27 @@ pub fn message<'a, 'd: 'a>(
     choice: u32,
     events: impl IntoIterator<Item = &'a Event<'d>>,
 ) -> ChatChoice {
+    let mut choice = parsed(choice, events);
+    if choice
+        .message
+        .content
+        .as_ref()
+        .is_some_and(|text| text.trim().is_empty())
+    {
+        choice.message.content = None;
+    }
+    choice
+}
+
+/// The content, thought and calls before the chat wire policy omits blank content.
+/// The parse endpoints return the literal remaining text, including whitespace.
+pub fn parsed_message<'a, 'd: 'a>(
+    events: impl IntoIterator<Item = &'a Event<'d>>,
+) -> ChatCompletionMessage {
+    parsed(0, events).message
+}
+
+fn parsed<'a, 'd: 'a>(choice: u32, events: impl IntoIterator<Item = &'a Event<'d>>) -> ChatChoice {
     let folded = fold(events);
     let calls: Vec<ToolCall> = folded
         .calls
@@ -244,7 +265,7 @@ pub fn message<'a, 'd: 'a>(
         index: choice,
         message: ChatCompletionMessage {
             role: "assistant".to_string(),
-            content: (!folded.content.trim().is_empty()).then_some(folded.content),
+            content: (!folded.content.is_empty()).then_some(folded.content),
             refusal: None,
             annotations: Vec::new(),
             tool_calls: (!calls.is_empty()).then_some(calls),

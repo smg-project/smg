@@ -8,7 +8,7 @@ use futures::{stream, Stream, StreamExt as _};
 use http_body::Frame;
 use http_body_util::StreamBody;
 use openai_protocol::{
-    chat::ChatCompletionRequest, model_card::ModelCard, worker::HealthCheckConfig,
+    chat::ChatCompletionRequest, profile::ProviderProfile, worker::HealthCheckConfig,
 };
 use prost::Message as ProstMessage;
 use smg_grpc_client::{
@@ -24,15 +24,19 @@ use smg_worker::{
 };
 use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
 use tonic::codec::Codec;
-use tool_parser::types::ToolCallItem;
 
 pub(super) use super::super::character_tokenizer::CharacterTokenizer;
 use super::super::*;
 use crate::routers::{
-    common::{snapshot::WorkerRegistry, sse::SseReceiver},
+    common::sse::SseReceiver,
     grpc::{
-        backend_client::BasicWorkerBuilder, regular::processor::ResponseProcessor,
+        backend_client::BasicWorkerBuilder,
+        regular::{
+            processor::ResponseProcessor,
+            symphony::{Asks, Assignment},
+        },
         test_engine::mock_engine,
+        testing::output_assignment,
     },
 };
 
@@ -220,32 +224,40 @@ async fn mock_client() -> (VllmEngineClient, JoinHandle<()>) {
     (client, server)
 }
 
-/// A streaming processor over fresh parser factories and `resolver`.
-fn streaming_processor(resolver: utils::ParserResolver) -> StreamingProcessor {
-    StreamingProcessor::new(
-        ToolParserFactory::new(),
-        ReasoningParserFactory::new(),
-        resolver,
-        "vllm",
+pub(super) fn processor() -> StreamingProcessor {
+    StreamingProcessor::new("vllm")
+}
+
+fn chat_with_format(
+    request: &ChatCompletionRequest,
+    tool: Option<&str>,
+    reasoning: Option<&str>,
+    prompt: &str,
+    forced: bool,
+) -> ChatResponseSpec {
+    let assignment = output_assignment(Asks::Chat(request), tool, reasoning, prompt, forced);
+    ChatResponseSpec::for_request(
+        request,
+        ProviderProfile::for_model(&request.model),
+        assignment,
     )
 }
 
-/// The unary (non-streaming) processor over fresh parser factories and
-/// `resolver`.
-fn unary_processor(resolver: utils::ParserResolver) -> ResponseProcessor {
-    ResponseProcessor::new(
-        ToolParserFactory::new(),
-        ReasoningParserFactory::new(),
-        resolver,
-    )
-}
-
-pub(super) fn processor(with_tools: bool) -> StreamingProcessor {
-    streaming_processor(utils::ParserResolver::with_flags(
-        Arc::new(WorkerRegistry::new()),
-        with_tools.then(|| "json".to_string()),
-        Some("qwen3".to_string()),
-    ))
+fn messages_with_format(
+    request: &messages::CreateMessageRequest,
+    tool: Option<&str>,
+    reasoning: Option<&str>,
+    prompt: &str,
+) -> MessagesResponseSpec {
+    let mut spec = MessagesResponseSpec::from(request);
+    spec.symphony = output_assignment(
+        Asks::for_messages(request, false),
+        tool,
+        reasoning,
+        prompt,
+        false,
+    );
+    spec
 }
 
 pub(super) fn dispatch() -> context::DispatchMetadata {
@@ -311,7 +323,7 @@ async fn byte_fallback_completion_sse_keeps_tail_and_exact_usage() {
                 "stream_options":{"include_usage":true}}),
         )
         .unwrap();
-        let response = Arc::new(processor(false))
+        let response = Arc::new(processor())
             .process_completion_streaming_response(
                 context::ExecutionResult::Single {
                     stream,
@@ -379,7 +391,7 @@ async fn completion_events(
     let (stream, server) = scripted_stream(frames, "0").await;
     let request: openai_protocol::completion::CompletionRequest =
         serde_json::from_value(request).unwrap();
-    let response = Arc::new(processor(false))
+    let response = Arc::new(processor())
         .process_completion_streaming_response(
             context::ExecutionResult::Single {
                 stream,
@@ -506,7 +518,7 @@ async fn byte_fallback_generate_mid_run_stop_reports_gateway_stop() {
         llm_tokenizer::StopSequenceConfig::default().with_stop_sequence("tt"),
         true,
     );
-    let processor = unary_processor(utils::ParserResolver::disabled());
+    let processor = ResponseProcessor::new();
     let responses = processor
         .process_non_streaming_generate_response(
             context::ExecutionResult::Single {
@@ -546,7 +558,7 @@ async fn byte_fallback_generate_stop_token_keeps_the_engine_matched_stop() {
         llm_tokenizer::StopSequenceConfig::default().with_stop_token(3),
         true,
     );
-    let processor = unary_processor(utils::ParserResolver::disabled());
+    let processor = ResponseProcessor::new();
     let responses = processor
         .process_non_streaming_generate_response(
             context::ExecutionResult::Single {
@@ -584,7 +596,7 @@ async fn byte_fallback_generate_eof_reports_gateway_stop() {
         llm_tokenizer::StopSequenceConfig::default().with_stop_sequence("�"),
         true,
     );
-    let processor = unary_processor(utils::ParserResolver::disabled());
+    let processor = ResponseProcessor::new();
     let responses = processor
         .process_non_streaming_generate_response(
             context::ExecutionResult::Single {
@@ -626,8 +638,17 @@ fn chat_spec_with(with_tools: bool, tool_choice: Option<Value>) -> ChatResponseS
     if let Some(tool_choice) = tool_choice {
         request["tool_choice"] = tool_choice;
     }
-    ChatResponseSpec::from(
-        &serde_json::from_value::<ChatCompletionRequest>(request).expect("chat request"),
+    let request = serde_json::from_value::<ChatCompletionRequest>(request).expect("chat request");
+    let forced = request
+        .tool_choice
+        .as_ref()
+        .is_some_and(|choice| choice.forces_call());
+    chat_with_format(
+        &request,
+        with_tools.then_some("json"),
+        Some("qwen3"),
+        "",
+        forced,
     )
 }
 
@@ -646,13 +667,12 @@ pub(super) async fn collect_events(mut rx: SseReceiver) -> Vec<Value> {
 }
 
 /// A Messages answer to `frames` over a scripted stream, under `spec` and
-/// `resolver`: the SSE events of the streaming path, or the content blocks
+/// its assigned format: the SSE events of the streaming path, or the content blocks
 /// of the unary one, as JSON values. The streaming path's events are
 /// collected beside the processor (the SSE channel is bounded).
 async fn messages_answer(
     frames: Vec<proto::GenerateResponse>,
     spec: MessagesResponseSpec,
-    resolver: utils::ParserResolver,
     metadata: context::DispatchMetadata,
     tokenizer: Arc<dyn Tokenizer>,
     streaming: bool,
@@ -665,7 +685,7 @@ async fn messages_answer(
             reason = "fixture collector is joined before assertions"
         )]
         let collector = tokio::spawn(collect_events(rx));
-        let result = streaming_processor(resolver)
+        let result = StreamingProcessor::new("vllm")
             .process_messages_streaming_chunks(
                 stream,
                 metadata,
@@ -682,7 +702,7 @@ async fn messages_answer(
         events
     } else {
         let mut decoder = utils::create_stop_decoder(&tokenizer, None, None, false, false, false);
-        let (response, _) = unary_processor(resolver)
+        let (response, _) = ResponseProcessor::new()
             .process_non_streaming_messages_response(
                 context::ExecutionResult::Single {
                     stream,
@@ -690,7 +710,6 @@ async fn messages_answer(
                 },
                 spec,
                 metadata,
-                tokenizer,
                 &mut decoder,
             )
             .await
@@ -720,18 +739,17 @@ async fn chat_events(
     with_tools: bool,
     grpc_status: &'static str,
 ) -> (Result<(), utils::StreamFailure>, Vec<Value>) {
-    chat_events_with_spec(responses, with_tools, chat_spec(with_tools), grpc_status).await
+    chat_events_with_spec(responses, chat_spec(with_tools), grpc_status).await
 }
 
 async fn chat_events_with_spec(
     responses: Vec<proto::GenerateResponse>,
-    with_tools: bool,
     spec: ChatResponseSpec,
     grpc_status: &'static str,
 ) -> (Result<(), utils::StreamFailure>, Vec<Value>) {
     let (stream, server) = scripted_stream(responses, grpc_status).await;
     let (tx, rx) = sse_channel();
-    let result = processor(with_tools)
+    let result = processor()
         .process_streaming_chunks(
             stream,
             dispatch(),
@@ -791,9 +809,9 @@ async fn byte_fallback_chat_eof_emits_exact_text_before_finish() {
         let (stream, server) = scripted_stream(byte_fallback_eof_frames(ids), "0").await;
         let (tx, rx) = sse_channel();
         let mut spec = chat_spec(false);
-        spec.separate_reasoning = false;
+
         spec.expected_choices = 1;
-        let result = processor(false)
+        let result = processor()
             .process_streaming_chunks(
                 stream,
                 dispatch(),
@@ -830,7 +848,7 @@ async fn byte_fallback_messages_eof_emits_exact_text_before_block_stop() {
         let (stream, server) = scripted_stream(byte_fallback_eof_frames(ids), "0").await;
         let (tx, rx) = sse_channel();
         let spec = messages_spec(false);
-        let result = processor(false)
+        let result = processor()
             .process_messages_streaming_chunks(
                 stream,
                 dispatch(),
@@ -918,35 +936,19 @@ fn byte_fallback_reasoning_tokenizer() -> Arc<dyn Tokenizer> {
     Arc::new(llm_tokenizer::HuggingFaceTokenizer::from_file(file.path().to_str().unwrap()).unwrap())
 }
 
-/// The non-streaming processor with the parsers of [`processor`] (the Qwen3
-/// reasoning parser, no tool parser named).
 pub(crate) fn response_processor() -> ResponseProcessor {
-    unary_processor(utils::ParserResolver::with_flags(
-        Arc::new(WorkerRegistry::new()),
-        None,
-        Some("qwen3".to_string()),
-    ))
+    ResponseProcessor::new()
 }
 
 /// The Messages response spec of a plain text turn: thinking on or off, no
 /// tools, no stops. The streaming tests that want nothing else build theirs here.
 pub(crate) fn messages_spec(thinking: bool) -> MessagesResponseSpec {
-    MessagesResponseSpec {
-        prompt_tokens: 0,
-        max_tokens: 4096,
-        context_window: None,
-        thinking_requested: thinking,
-        thinking_text_returned: true,
-        reasoning_in_prefill: false,
-        tool_choice: None,
-        has_tools: false,
-        history_tool_calls_count: 0,
-        chat_tools: Vec::new().into(),
-        stop_sequences: None,
-        symphony: None,
-        first_tool_call_only: false,
-        parser_names: None,
+    let mut body = serde_json::json!({"model":"eof-test","messages":[],"max_tokens":4096});
+    if thinking {
+        body["thinking"] = serde_json::json!({"type":"enabled", "budget_tokens":1024});
     }
+    let request = serde_json::from_value(body).expect("messages request");
+    messages_with_format(&request, None, Some("qwen3"), "")
 }
 
 #[tokio::test]
@@ -957,9 +959,9 @@ async fn byte_fallback_chat_transport_eof_preserves_text_without_finish() {
             let (stream, server) = scripted_stream(byte_fallback_chunks(&ids), status).await;
             let (tx, rx) = sse_channel();
             let mut spec = chat_spec(false);
-            spec.separate_reasoning = false;
+
             spec.expected_choices = 1;
-            let result = processor(false)
+            let result = processor()
                 .process_streaming_chunks(
                     stream,
                     dispatch(),
@@ -1003,9 +1005,9 @@ async fn byte_fallback_chat_transport_eof_reports_local_stop_without_input_usage
             let (stream, server) = scripted_stream(byte_fallback_chunks(&ids), status).await;
             let (tx, rx) = sse_channel();
             let mut spec = chat_spec(false);
-            spec.separate_reasoning = false;
+
             spec.expected_choices = 1;
-            let result = processor(false)
+            let result = processor()
                 .process_streaming_chunks(
                     stream,
                     dispatch(),
@@ -1049,7 +1051,7 @@ async fn byte_fallback_messages_transport_eof_preserves_text_without_input_usage
     for ids in [vec![1], vec![1, 2]] {
         let (stream, server) = scripted_stream(byte_fallback_chunks(&ids), "0").await;
         let (tx, rx) = sse_channel();
-        let result = processor(false)
+        let result = processor()
             .process_messages_streaming_chunks(
                 stream,
                 dispatch(),
@@ -1089,7 +1091,7 @@ async fn byte_fallback_messages_transport_eof_reports_local_stop_with_the_chunk_
     assert_eq!(tokenizer.decode(&ids, true).unwrap(), "é");
     let (stream, server) = scripted_stream(byte_fallback_chunks(&ids), "0").await;
     let (tx, rx) = sse_channel();
-    let result = processor(false)
+    let result = processor()
         .process_messages_streaming_chunks(
             stream,
             dispatch(),
@@ -1133,7 +1135,7 @@ async fn byte_fallback_completion_transport_eof_preserves_text_without_complete(
     for ids in [vec![1], vec![1, 2]] {
         let (stream, server) = scripted_stream(byte_fallback_chunks(&ids), "0").await;
         let (tx, rx) = sse_channel();
-        let result = processor(false)
+        let result = processor()
             .process_completion_streaming_chunks(
                 stream,
                 dispatch(),
@@ -1180,7 +1182,7 @@ async fn byte_fallback_completion_transport_eof_reports_local_stop_without_compl
         for status in ["0", "13"] {
             let (stream, server) = scripted_stream(byte_fallback_chunks(&ids), status).await;
             let (tx, rx) = sse_channel();
-            let result = processor(false)
+            let result = processor()
                 .process_completion_streaming_chunks(
                     stream,
                     dispatch(),
@@ -1239,7 +1241,7 @@ async fn byte_fallback_messages_complete_counts_held_thinking_tokens() {
     frames.push(last);
     let (stream, server) = scripted_stream(frames, "0").await;
     let (tx, rx) = sse_channel();
-    let result = processor(false)
+    let result = processor()
         .process_messages_streaming_chunks(
             stream,
             dispatch(),
@@ -1301,11 +1303,6 @@ async fn byte_fallback_unary_valid_reasoning_counts_original_tokens() {
                 "eof-test",
                 &tokenizer,
                 &mut decoder,
-                0,
-                true,
-                false,
-                Some("qwen3"),
-                None,
             )
             .await
             .unwrap();
@@ -1324,7 +1321,6 @@ async fn byte_fallback_unary_valid_reasoning_counts_original_tokens() {
                 },
                 messages_spec(true),
                 dispatch(),
-                tokenizer.clone(),
                 &mut decoder,
             )
             .await
@@ -1360,7 +1356,7 @@ async fn non_byte_fallback_held_stop_keeps_original_reasoning_accounting() {
         finish_reason: "length".into(),
         ..Default::default()
     }));
-    let processor = unary_processor(utils::ParserResolver::disabled());
+    let processor = ResponseProcessor::new();
     let (choice, reasoning_tokens) = processor
         .process_single_choice(
             "test-request",
@@ -1370,11 +1366,6 @@ async fn non_byte_fallback_held_stop_keeps_original_reasoning_accounting() {
             "eof-test",
             &tokenizer,
             &mut decoder,
-            0,
-            true,
-            false,
-            Some("qwen3"),
-            None,
         )
         .await
         .unwrap();
@@ -1402,7 +1393,7 @@ async fn byte_fallback_unary_malformed_tail_retains_canonical_reasoning() {
         ];
         let canonical = tokenizer.decode(&ids, true).unwrap();
         assert_eq!(canonical, "<think>ab</think>���");
-        let processor = unary_processor(utils::ParserResolver::disabled());
+        let processor = ResponseProcessor::new();
         let complete = ProtoGenerateComplete::Vllm(Box::new(proto::GenerateComplete {
             output_ids: ids.to_vec(),
             finish_reason: "length".into(),
@@ -1418,11 +1409,6 @@ async fn byte_fallback_unary_malformed_tail_retains_canonical_reasoning() {
                 "eof-test",
                 &tokenizer,
                 &mut decoder,
-                0,
-                true,
-                false,
-                Some("qwen3"),
-                None,
             )
             .await
             .unwrap();
@@ -1454,7 +1440,7 @@ async fn chat_role_chunk_goes_out_on_the_first_engine_output() {
         reason = "bounded test fixture; the task ends with the stream"
     )]
     let task = tokio::spawn(async move {
-        let result = processor(false)
+        let result = processor()
             .process_streaming_chunks(
                 stream,
                 dispatch(),
@@ -1563,7 +1549,6 @@ async fn the_rendered_prompt_rides_the_first_opening_chunk_alone() {
             complete(1, "stop"),
             complete(0, "stop"),
         ],
-        false,
         spec,
         "0",
     )
@@ -1624,7 +1609,7 @@ async fn the_first_tokens_frame_behind_the_prompts_is_pending_before_the_burst_i
         ]);
         let (stream, server) = scripted_stream(script, "0").await;
         let (tx, rx) = driven_channel();
-        let processor = processor(false);
+        let processor = processor();
         let mut spec = chat_spec(false);
         spec.prompt_text = Some("user: hi\nassistant: ".to_string());
         let reading = async move {
@@ -1710,7 +1695,7 @@ async fn chat_lone_complete_role_chunk_reports_the_completes_usage() {
         &serde_json::from_value::<ChatCompletionRequest>(request).expect("chat request"),
     );
     let (result, events) =
-        chat_events_with_spec(vec![complete_with_prompt(0, "stop", 7)], false, spec, "0").await;
+        chat_events_with_spec(vec![complete_with_prompt(0, "stop", 7)], spec, "0").await;
     assert!(result.is_ok(), "{result:?}");
     let role_chunk = events
         .iter()
@@ -1826,7 +1811,7 @@ async fn chat_stream_opens_a_forced_tool_call_with_a_null_content() {
             complete(0, "stop"),
         ];
         let spec = chat_spec_with(true, Some(tool_choice.clone()));
-        let (result, events) = chat_events_with_spec(frames, true, spec, "0").await;
+        let (result, events) = chat_events_with_spec(frames, spec, "0").await;
         assert!(result.is_ok(), "{result:?}");
         let first = &events[0]["choices"][0];
         assert_eq!(first["index"], 0, "{events:?}");
@@ -1852,9 +1837,9 @@ async fn chat_empty_decoder_eof_does_not_invent_a_forced_tool_call() {
             true,
             Some(serde_json::json!({"type":"function", "function":{"name":"lookup"}})),
         );
-        spec.separate_reasoning = false;
+
         spec.expected_choices = 1;
-        let result = processor(true)
+        let result = processor()
             .process_streaming_chunks(
                 stream,
                 dispatch(),
@@ -1922,11 +1907,17 @@ async fn kimi_k3_cut_inside_the_closing_structure_keeps_the_markers_out_of_conte
     ];
     for (cut, finish) in [(6, "length"), (8, "length"), (9, "stop")] {
         let text: String = tokens[..cut].concat();
-        let resolver = || {
-            utils::ParserResolver::with_flags(
-                Arc::new(WorkerRegistry::new()),
-                Some("kimi_k3".to_string()),
-                Some("kimi_k3".to_string()),
+        let spec = || {
+            let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+                "model":"eof-test","messages":[],"separate_reasoning":true
+            }))
+            .unwrap();
+            chat_with_format(
+                &request,
+                Some("kimi_k3"),
+                Some("kimi_k3"),
+                "<|open|>response<|sep|>",
+                false,
             )
         };
         // Streamed, a chunk per token.
@@ -1934,14 +1925,14 @@ async fn kimi_k3_cut_inside_the_closing_structure_keeps_the_markers_out_of_conte
         frames.push(complete(0, finish));
         let (stream, server) = scripted_stream(frames, "0").await;
         let (tx, rx) = sse_channel();
-        let processor = streaming_processor(resolver());
+        let processor = StreamingProcessor::new("vllm");
         let result = processor
             .process_streaming_chunks(
                 stream,
                 dispatch(),
                 Arc::new(CharacterTokenizer::default()),
                 (None, None, false, false, false),
-                chat_spec(false),
+                spec(),
                 &tx,
                 None,
             )
@@ -1970,13 +1961,13 @@ async fn kimi_k3_cut_inside_the_closing_structure_keeps_the_markers_out_of_conte
         let (stream, server) = scripted_stream(vec![chunk(0, &text), last], "0").await;
         let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
         let mut decoder = utils::create_stop_decoder(&tokenizer, None, None, false, false, false);
-        let (response, _) = unary_processor(resolver())
+        let (response, _) = ResponseProcessor::new()
             .process_non_streaming_chat_response(
                 context::ExecutionResult::Single {
                     stream,
                     dispatch_start: Instant::now(),
                 },
-                chat_spec(false),
+                spec(),
                 dispatch(),
                 tokenizer,
                 &mut decoder,
@@ -2101,7 +2092,7 @@ async fn chat_stream_carries_a_held_chunks_logprobs_on_an_empty_delta() {
         logprob_carriers(&events),
         [
             ("empty", "<think>".to_string()),
-            ("content", "why</think>ok".to_string()),
+            ("reasoning", "why</think>ok".to_string()),
         ],
         "{events:?}"
     );
@@ -2118,18 +2109,17 @@ async fn chat_stream_keeps_logprobs_on_tool_call_deltas() {
     ];
     let (stream, server) = scripted_stream(frames, "0").await;
     let (tx, rx) = sse_channel();
-    let processor = streaming_processor(utils::ParserResolver::with_flags(
-        Arc::new(WorkerRegistry::new()),
-        Some("qwen".to_string()),
-        Some("qwen3".to_string()),
-    ));
+    let processor = StreamingProcessor::new("vllm");
     let result = processor
         .process_streaming_chunks(
             stream,
             dispatch(),
             Arc::new(CharacterTokenizer::default()),
             (None, None, false, false, false),
-            chat_spec(true),
+            chat_with_format(&serde_json::from_value(serde_json::json!({
+                "model":"eof-test","messages":[],"separate_reasoning":true,
+                "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]
+            })).unwrap(), Some("qwen"), Some("qwen3"), "", false),
             &tx,
             None,
         )
@@ -2230,24 +2220,20 @@ async fn chat_unary_logprobs_of_a_tool_call_answer_cover_every_generated_token()
     let (stream, server) = scripted_stream(vec![last], "0").await;
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
     let mut decoder = utils::create_stop_decoder(&tokenizer, None, None, false, false, false);
-    let (response, _) = unary_processor(utils::ParserResolver::with_flags(
-        Arc::new(WorkerRegistry::new()),
-        Some("json".to_string()),
-        Some("qwen3".to_string()),
-    ))
-    .process_non_streaming_chat_response(
-        context::ExecutionResult::Single {
-            stream,
-            dispatch_start: Instant::now(),
-        },
-        chat_spec(true),
-        dispatch(),
-        tokenizer,
-        &mut decoder,
-        false,
-    )
-    .await
-    .unwrap_or_else(|response| panic!("{}", response.status()));
+    let (response, _) = ResponseProcessor::new()
+        .process_non_streaming_chat_response(
+            context::ExecutionResult::Single {
+                stream,
+                dispatch_start: Instant::now(),
+            },
+            chat_spec(true),
+            dispatch(),
+            tokenizer,
+            &mut decoder,
+            false,
+        )
+        .await
+        .unwrap_or_else(|response| panic!("{}", response.status()));
     server.abort();
     let choice = &serde_json::to_value(response).unwrap()["choices"][0];
     assert_eq!(choice["message"]["reasoning_content"], "why", "{choice}");
@@ -2285,7 +2271,7 @@ async fn chat_usage_chunk_excludes_unbilled_prompt_tokens() {
             &serde_json::from_value::<ChatCompletionRequest>(request).expect("chat request"),
         );
         spec.unbilled_prompt_tokens = unbilled;
-        let result = processor(false)
+        let result = processor()
             .process_streaming_chunks(
                 stream,
                 dispatch(),
@@ -2359,10 +2345,14 @@ async fn chat_usage_counts_the_tokens_the_reasoning_parser_split_off() {
             "separate_reasoning": true,
             "stream_options": {"include_usage": true, "continuous_usage_stats": true}
         });
-        let spec = ChatResponseSpec::from(
-            &serde_json::from_value::<ChatCompletionRequest>(request).expect("chat request"),
+        let spec = chat_with_format(
+            &serde_json::from_value(request).unwrap(),
+            None,
+            Some("qwen3"),
+            "",
+            false,
         );
-        let result = processor(false)
+        let result = processor()
             .process_streaming_chunks(
                 stream,
                 dispatch(),
@@ -2408,7 +2398,7 @@ async fn messages_eof_emits_thinking_tail_before_block_stop() {
         let (stream, server) = scripted_stream(responses, "0").await;
         let (tx, rx) = sse_channel();
         let spec = messages_spec(true);
-        let result = processor(false)
+        let result = processor()
             .process_messages_streaming_chunks(
                 stream,
                 dispatch(),
@@ -2493,17 +2483,13 @@ async fn messages_stream_stop_reason_follows_what_the_engine_matched() {
             context_window: None,
             thinking_requested: false,
             thinking_text_returned: true,
-            reasoning_in_prefill: false,
-            tool_choice: None,
             has_tools: false,
-            history_tool_calls_count: 0,
             chat_tools: Vec::new().into(),
             stop_sequences: Some(StringOrArray::Array(vec!["###".to_string()])),
-            symphony: None,
+            symphony: Assignment::plain(),
             first_tool_call_only: false,
-            parser_names: None,
         };
-        let result = processor(false)
+        let result = processor()
             .process_messages_streaming_chunks(
                 stream,
                 dispatch(),
@@ -2534,20 +2520,13 @@ async fn messages_stream_stop_reason_follows_what_the_engine_matched() {
 /// reports a call's name before its arguments: the type of each content block
 /// and the stop reason.
 async fn qwen_xml_messages(text: &str, finish: &str, stream: bool) -> (Vec<String>, String) {
-    let resolver = || {
-        utils::ParserResolver::with_flags(
-            Arc::new(WorkerRegistry::new()),
-            Some("qwen_xml".to_string()),
-            None,
-        )
-    };
     let request = serde_json::from_value::<messages::CreateMessageRequest>(serde_json::json!({
         "model": "eof-test", "max_tokens": 16,
         "messages": [{"role": "user", "content": "weather?"}],
         "tools": [{"name": "lookup", "input_schema": {"type": "object", "properties": {}}}]
     }))
     .expect("messages request");
-    let spec = MessagesResponseSpec::from(&request);
+    let spec = messages_with_format(&request, Some("qwen_xml"), None, "");
     let mut last = complete(0, finish);
     if let Some(GenerationEvent::Complete(complete)) = &mut last.response {
         complete.output_ids = text.chars().map(u32::from).collect();
@@ -2558,7 +2537,7 @@ async fn qwen_xml_messages(text: &str, finish: &str, stream: bool) -> (Vec<Strin
     let (grpc_stream, server) = scripted_stream(vec![chunk(0, text), last], "0").await;
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
     let read = if stream {
-        let processor = streaming_processor(resolver());
+        let processor = StreamingProcessor::new("vllm");
         let (tx, rx) = sse_channel();
         let result = processor
             .process_messages_streaming_chunks(
@@ -2583,7 +2562,7 @@ async fn qwen_xml_messages(text: &str, finish: &str, stream: bool) -> (Vec<Strin
         let stop_reason = &delta.unwrap()["delta"]["stop_reason"];
         (blocks, stop_reason.as_str().unwrap().to_string())
     } else {
-        let processor = unary_processor(resolver());
+        let processor = ResponseProcessor::new();
         let mut decoder = utils::create_stop_decoder(&tokenizer, None, None, false, false, false);
         let (message, _) = processor
             .process_non_streaming_messages_response(
@@ -2593,7 +2572,6 @@ async fn qwen_xml_messages(text: &str, finish: &str, stream: bool) -> (Vec<Strin
                 },
                 spec,
                 dispatch(),
-                tokenizer,
                 &mut decoder,
             )
             .await
@@ -2653,9 +2631,9 @@ async fn deepseek_usage_rides_on_the_last_finish_chunk() {
                 "stream_options": options, "separate_reasoning": true
             }))
             .unwrap();
-            let mut spec = ChatResponseSpec::from(&req);
+            let mut spec = chat_with_format(&req, None, Some("qwen3"), "", false);
             spec.unbilled_prompt_tokens = unbilled;
-            let result = processor(false)
+            let result = processor()
                 .process_streaming_chunks(
                     stream,
                     dispatch(),
@@ -2722,7 +2700,7 @@ async fn deepseek_does_not_emit_aggregate_usage_without_complete_frames() {
             "stream_options": {"include_usage": true}
         }))
         .unwrap();
-        let result = processor(false)
+        let result = processor()
             .process_streaming_chunks(
                 stream,
                 dispatch(),
@@ -2747,106 +2725,14 @@ async fn deepseek_does_not_emit_aggregate_usage_without_complete_frames() {
     }
 }
 
-/// Reasoning for every chunk but "text"; `is_in_reasoning` reports `.0`.
-struct ReasoningButText(bool);
-
-impl ReasoningParser for ReasoningButText {
-    fn detect_and_parse_reasoning(
-        &mut self,
-        text: &str,
-    ) -> Result<ParserResult, reasoning_parser::ParseError> {
-        Ok(ParserResult::normal(text.to_string()))
-    }
-
-    fn parse_reasoning_streaming_incremental(
-        &mut self,
-        text: &str,
-    ) -> Result<ParserResult, reasoning_parser::ParseError> {
-        Ok(match text {
-            "text" => ParserResult::normal(text.to_string()),
-            _ => ParserResult::reasoning(text.to_string()),
-        })
-    }
-
-    fn reset(&mut self) {}
-
-    fn model_type(&self) -> &str {
-        "reasoning-but-text"
-    }
-
-    fn is_in_reasoning(&self) -> bool {
-        self.0
-    }
-
-    fn mark_reasoning_started(&mut self) {}
-
-    fn mark_think_start_stripped(&mut self) {}
-}
-
-/// Returns the chunk as normal text and reports one whole `lookup` call on
-/// its first parse.
-#[derive(Default)]
-struct CallFirst {
-    called: bool,
-}
-
-#[async_trait::async_trait]
-impl ToolParser for CallFirst {
-    async fn parse_complete(
-        &self,
-        output: &str,
-    ) -> tool_parser::errors::ParserResult<(String, Vec<tool_parser::ToolCall>)> {
-        Ok((output.to_string(), Vec::new()))
-    }
-
-    async fn parse_incremental(
-        &mut self,
-        chunk: &str,
-        _tools: &[Tool],
-    ) -> tool_parser::errors::ParserResult<StreamingParseResult> {
-        let calls = (!std::mem::replace(&mut self.called, true)).then(|| ToolCallItem {
-            tool_index: 0,
-            name: Some("lookup".to_string()),
-            parameters: "{}".to_string(),
-        });
-        Ok(StreamingParseResult {
-            normal_text: chunk.to_string(),
-            calls: calls.into_iter().collect(),
-        })
-    }
-
-    fn has_tool_markers(&self, _text: &str) -> bool {
-        false
-    }
-}
-
-/// A processor with the stub parsers above.
-fn stub_processor(in_reasoning: bool) -> StreamingProcessor {
-    let reasoning = ReasoningParserFactory::new();
-    reasoning
-        .registry()
-        .register_parser("reasoning-but-text", move || {
-            Box::new(ReasoningButText(in_reasoning))
-        });
-    let tools = ToolParserFactory::new();
-    tools
-        .registry()
-        .register_parser("call-first", || Box::new(CallFirst::default()));
-    let resolver = utils::ParserResolver::with_flags(
-        Arc::new(WorkerRegistry::new()),
-        Some("call-first".to_string()),
-        Some("reasoning-but-text".to_string()),
-    );
-    StreamingProcessor::new(tools, reasoning, resolver, "vllm")
-}
-
 /// The content block starts and stops from `messages_blocks_and_inputs`.
 async fn messages_blocks(
-    processor: StreamingProcessor,
+    formats: (&str, &str),
     tool_choice: Option<messages::ToolChoice>,
     texts: &[&str],
+    schema_after: Option<&str>,
 ) -> Vec<String> {
-    messages_blocks_and_inputs(processor, tool_choice, texts)
+    messages_blocks_and_inputs(formats, tool_choice, texts, schema_after)
         .await
         .0
 }
@@ -2857,26 +2743,29 @@ async fn messages_blocks(
 /// block starts only when none is open, and every delta goes to the open
 /// block and matches its type.
 async fn messages_blocks_and_inputs(
-    processor: StreamingProcessor,
+    formats: (&str, &str),
     tool_choice: Option<messages::ToolChoice>,
     texts: &[&str],
+    schema_after: Option<&str>,
 ) -> (Vec<String>, Vec<Value>) {
-    let spec = MessagesResponseSpec {
-        prompt_tokens: 0,
-        max_tokens: 4096,
-        context_window: None,
-        thinking_requested: true,
-        thinking_text_returned: true,
-        reasoning_in_prefill: false,
-        tool_choice,
-        has_tools: true,
-        history_tool_calls_count: 0,
-        chat_tools: chat_spec(true).tools.unwrap(),
-        stop_sequences: None,
-        symphony: None,
-        first_tool_call_only: false,
-        parser_names: None,
-    };
+    let mut body = serde_json::json!({
+        "model":"eof-test","messages":[],"max_tokens":4096,
+        "thinking":{"type":"enabled","budget_tokens":1024},
+        "tools":[{"name":"lookup","input_schema":{"type":"object","properties":{}}}]
+    });
+    if let Some(choice) = tool_choice {
+        body["tool_choice"] = serde_json::to_value(choice).unwrap();
+    }
+    let request = serde_json::from_value(body).expect("messages request");
+    let mut spec = MessagesResponseSpec::from(&request);
+    spec.symphony = output_assignment(
+        Asks::for_messages(&request, false),
+        Some(formats.0),
+        Some(formats.1),
+        schema_after.unwrap_or_default(),
+        schema_after.is_some(),
+    );
+    let processor = StreamingProcessor::new("vllm");
     let mut frames: Vec<_> = texts.iter().map(|text| chunk(0, text)).collect();
     frames.push(complete(0, "stop"));
     let (stream, server) = scripted_stream(frames, "0").await;
@@ -2940,61 +2829,6 @@ async fn messages_blocks_and_inputs(
     (blocks, inputs)
 }
 
-#[tokio::test]
-async fn messages_blocks_do_not_overlap_when_reasoning_calls_and_text_alternate() {
-    // Reasoning, then a call with no text between; text; reasoning again.
-    assert_eq!(
-        messages_blocks(stub_processor(false), None, &["a", "text", "b"]).await,
-        [
-            "start 0 \"thinking\"",
-            "stop 0",
-            "start 1 \"tool_use\"",
-            "stop 1",
-            "start 2 \"text\"",
-            "stop 2",
-            "start 3 \"thinking\"",
-            "stop 3",
-        ]
-    );
-    // Text the reasoning parser returns while it stays in reasoning. Such text
-    // skips the tool parser and follows the chunk's reasoning, so a chunk like
-    // `</think>answer<think>more` still comes out in the wrong order; only the
-    // block boundaries are checked here.
-    assert_eq!(
-        messages_blocks(stub_processor(true), None, &["a", "text", "b"]).await,
-        [
-            "start 0 \"thinking\"",
-            "stop 0",
-            "start 1 \"text\"",
-            "stop 1",
-            "start 2 \"thinking\"",
-            "stop 2",
-        ]
-    );
-    // Reasoning right after a call.
-    assert_eq!(
-        messages_blocks(stub_processor(false), None, &["a", "b"]).await,
-        [
-            "start 0 \"thinking\"",
-            "stop 0",
-            "start 1 \"tool_use\"",
-            "stop 1",
-            "start 2 \"thinking\"",
-            "stop 2",
-        ]
-    );
-}
-
-/// A processor with the registered parsers `tool` and `reasoning`.
-pub(super) fn named_processor(tool: &str, reasoning: &str) -> StreamingProcessor {
-    streaming_processor(utils::ParserResolver::with_flags(
-        Arc::new(WorkerRegistry::new()),
-        Some(tool.to_string()),
-        Some(reasoning.to_string()),
-    ))
-}
-
-/// The tool-call deltas of choice 0 across `events`, in stream order.
 fn delta_tool_calls(events: &[Value]) -> Vec<&Value> {
     events
         .iter()
@@ -3007,20 +2841,39 @@ fn delta_tool_calls(events: &[Value]) -> Vec<&Value> {
         .collect()
 }
 
+/// A streamed function call has one start and any number of argument deltas.
+fn assert_lookup_argument(events: &[Value], input: Value) {
+    let calls = delta_tool_calls(events);
+    assert!(!calls.is_empty(), "{events:?}");
+    assert!(calls.iter().all(|call| call["index"] == 0));
+    let starts: Vec<_> = calls
+        .iter()
+        .filter(|call| call["function"]["name"].is_string())
+        .collect();
+    assert_eq!(starts.len(), 1, "{events:?}");
+    assert_eq!(starts[0]["function"]["name"], "lookup");
+    assert!(starts[0]["id"].as_str().is_some_and(|id| !id.is_empty()));
+    let arguments: String = calls
+        .iter()
+        .filter_map(|call| call["function"]["arguments"].as_str())
+        .collect();
+    assert_eq!(serde_json::from_str::<Value>(&arguments).unwrap(), input);
+}
+
 /// Streams `output` through the qwen tool and reasoning parsers with the
 /// reasoning already in the prefill, for a chat request that offers the
 /// `lookup` tool under `tool_choice`: the SSE events of the stream, which
 /// must end without an error.
 async fn prefilled_reasoning_tool_events(tool_choice: Value, output: &str) -> Vec<Value> {
-    let request = serde_json::from_value(serde_json::json!({
+    let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
         "model":"test-model", "messages":[], "separate_reasoning":true,
         "tool_choice":tool_choice,
         "tools":[{"type":"function","function":{"name":"lookup",
             "parameters":{"type":"object","properties":{"q":{"type":"string"}}}}}]
     }))
     .unwrap();
-    let mut spec = ChatResponseSpec::from(&request);
-    spec.reasoning_in_prefill = true;
+    let forced = matches!(&request.tool_choice, Some(choice) if choice.forces_call());
+    let spec = chat_with_format(&request, Some("qwen_xml"), Some("qwen3"), "<think>", forced);
     let mut frames: Vec<_> = output.chars().map(|ch| chunk(0, &ch.to_string())).collect();
     frames.push(complete(0, "stop"));
     let (stream, server) = scripted_stream(frames, "0").await;
@@ -3030,7 +2883,7 @@ async fn prefilled_reasoning_tool_events(tool_choice: Value, output: &str) -> Ve
         reason = "fixture collector is joined before assertions"
     )]
     let collector = tokio::spawn(collect_events(rx));
-    let result = named_processor("qwen_coder", "qwen3")
+    let result = StreamingProcessor::new("vllm")
         .process_streaming_chunks(
             stream,
             dispatch(),
@@ -3119,31 +2972,6 @@ fn gemma4_prompt_outputs() -> [(&'static str, &'static str, &'static str, &'stat
     ]
 }
 
-/// The gemma4 twins' parser resolver (the gemma4 tool parser, `configured`
-/// as the reasoning parser) and the reasoning-in-prefill state the rendered
-/// `prompt` implies for `model`.
-fn gemma4_resolver_and_prefill(
-    model: &str,
-    configured: Option<&str>,
-    prompt: &str,
-) -> (utils::ParserResolver, bool) {
-    let resolver = utils::ParserResolver::with_flags(
-        Arc::new(WorkerRegistry::new()),
-        Some("gemma4".to_string()),
-        configured.map(str::to_string),
-    );
-    let reasoning_in_prefill = utils::rendered_prompt_reasoning_in_prefill(
-        &ReasoningParserFactory::new(),
-        resolver.reasoning_parser(model).as_deref(),
-        model,
-        prompt,
-    )
-    .unwrap_or(false);
-    (resolver, reasoning_in_prefill)
-}
-
-/// The engine frames of `output`: one chunk per character when `streaming`,
-/// then, either way, the complete frame carrying the output as its ids.
 fn gemma4_frames(output: &str, streaming: bool) -> Vec<proto::GenerateResponse> {
     let mut final_frame = complete(0, "stop");
     if let Some(GenerationEvent::Complete(complete)) = &mut final_frame.response {
@@ -3161,7 +2989,7 @@ fn gemma4_frames(output: &str, streaming: bool) -> Vec<proto::GenerateResponse> 
 #[tokio::test]
 async fn gemma4_rendered_prompt_state_controls_chat_responses() {
     let model = "google/gemma-4-serve";
-    for configured in [Some("gemma4"), None, Some("unknown-parser")] {
+    for configured in [Some("gemma4"), None] {
         for (prompt, output, reasoning, content) in gemma4_prompt_outputs() {
             for streaming in [false, true] {
                 let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
@@ -3171,10 +2999,7 @@ async fn gemma4_rendered_prompt_state_controls_chat_responses() {
                         "parameters":{"type":"object","properties":{"q":{"type":"string"}}}}}]
                 }))
                 .unwrap();
-                let (resolver, reasoning_in_prefill) =
-                    gemma4_resolver_and_prefill(model, configured, prompt);
-                let mut spec = ChatResponseSpec::from(&request);
-                spec.reasoning_in_prefill = reasoning_in_prefill;
+                let spec = chat_with_format(&request, Some("gemma4"), configured, prompt, false);
                 let (stream, server) = scripted_stream(gemma4_frames(output, streaming), "0").await;
                 let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
                 let mut metadata = dispatch();
@@ -3186,7 +3011,7 @@ async fn gemma4_rendered_prompt_state_controls_chat_responses() {
                         reason = "fixture collector is joined before assertions"
                     )]
                     let collector = tokio::spawn(collect_events(rx));
-                    let result = streaming_processor(resolver)
+                    let result = StreamingProcessor::new("vllm")
                         .process_streaming_chunks(
                             stream,
                             metadata,
@@ -3203,22 +3028,15 @@ async fn gemma4_rendered_prompt_state_controls_chat_responses() {
                     assert!(result.is_ok(), "{result:?}");
                     assert_eq!(chat_text(&events, 0, "reasoning_content"), reasoning);
                     assert_eq!(chat_text(&events, 0, "content"), content);
-                    let calls = delta_tool_calls(&events);
-                    assert_eq!(calls.len(), usize::from(content.is_empty()), "{events:?}");
-                    if let Some(call) = calls.first() {
-                        assert_eq!(call["function"]["name"], "lookup");
-                        assert_eq!(
-                            serde_json::from_str::<Value>(
-                                call["function"]["arguments"].as_str().unwrap()
-                            )
-                            .unwrap(),
-                            serde_json::json!({"q":"Paris"})
-                        );
+                    if content.is_empty() {
+                        assert_lookup_argument(&events, serde_json::json!({"q":"Paris"}));
+                    } else {
+                        assert!(delta_tool_calls(&events).is_empty());
                     }
                 } else {
                     let mut decoder =
                         utils::create_stop_decoder(&tokenizer, None, None, false, false, false);
-                    let (response, _) = unary_processor(resolver)
+                    let (response, _) = ResponseProcessor::new()
                         .process_non_streaming_chat_response(
                             context::ExecutionResult::Single {
                                 stream,
@@ -3260,7 +3078,7 @@ async fn gemma4_rendered_prompt_state_controls_chat_responses() {
 #[tokio::test]
 async fn gemma4_rendered_prompt_state_controls_messages_responses() {
     let model = "google/gemma-4-serve";
-    for configured in [Some("gemma4"), None, Some("unknown-parser")] {
+    for configured in [Some("gemma4"), None] {
         for (prompt, output, reasoning, content) in gemma4_prompt_outputs() {
             for streaming in [false, true] {
                 let request: messages::CreateMessageRequest = serde_json::from_value(serde_json::json!({
@@ -3268,16 +3086,12 @@ async fn gemma4_rendered_prompt_state_controls_messages_responses() {
                     "thinking":{"type":"enabled", "budget_tokens":1024},
                     "tools":[{"name":"lookup", "input_schema":{"type":"object","properties":{"q":{"type":"string"}}}}]
                 })).unwrap();
-                let (resolver, reasoning_in_prefill) =
-                    gemma4_resolver_and_prefill(model, configured, prompt);
-                let mut spec = MessagesResponseSpec::from(&request);
-                spec.reasoning_in_prefill = reasoning_in_prefill;
+                let spec = messages_with_format(&request, Some("gemma4"), configured, prompt);
                 let mut metadata = dispatch();
                 metadata.model = model.to_string();
                 let answer = messages_answer(
                     gemma4_frames(output, streaming),
                     spec,
-                    resolver,
                     metadata,
                     Arc::new(CharacterTokenizer::default()),
                     streaming,
@@ -3331,13 +3145,18 @@ plan<|tool_call>call:lookup{q:<|"|>Paris<|"|>}<tool_call|>"#;
         serde_json::json!("required"),
         serde_json::json!({"type":"function", "function":{"name":"lookup"}}),
     ] {
-        let mut spec = chat_spec(true);
-        spec.tool_choice = Some(serde_json::from_value(tool_choice).unwrap());
+        let request = serde_json::from_value(serde_json::json!({
+            "model":"eof-test", "messages":[], "separate_reasoning":true,
+            "tool_choice":tool_choice, "tools":[{"type":"function","function":{"name":"lookup",
+                "parameters":{"type":"object","properties":{}}}}]
+        }))
+        .unwrap();
+        let spec = chat_with_format(&request, Some("gemma4"), Some("gemma4"), "", false);
         let mut frames: Vec<_> = output.chars().map(|ch| chunk(0, &ch.to_string())).collect();
         frames.push(complete(0, "stop"));
         let (stream, server) = scripted_stream(frames, "0").await;
         let (tx, rx) = sse_channel();
-        let result = named_processor("gemma4", "gemma4")
+        let result = StreamingProcessor::new("vllm")
             .process_streaming_chunks(
                 stream,
                 dispatch(),
@@ -3354,15 +3173,7 @@ plan<|tool_call>call:lookup{q:<|"|>Paris<|"|>}<tool_call|>"#;
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(chat_text(&events, 0, "reasoning_content"), "plan");
         assert_eq!(chat_text(&events, 0, "content"), "");
-        let calls = delta_tool_calls(&events);
-        assert_eq!(calls.len(), 1, "{events:?}");
-        assert_eq!(calls[0]["function"]["name"], "lookup");
-        assert!(calls[0]["id"].as_str().is_some_and(|id| !id.is_empty()));
-        assert_eq!(
-            serde_json::from_str::<Value>(calls[0]["function"]["arguments"].as_str().unwrap())
-                .unwrap(),
-            serde_json::json!({"q":"Paris"})
-        );
+        assert_lookup_argument(&events, serde_json::json!({"q":"Paris"}));
         assert!(events
             .iter()
             .any(|event| event["choices"][0]["finish_reason"] == "tool_calls"));
@@ -3381,12 +3192,13 @@ async fn gemma4_messages_stream_native_required_and_named_keep_block_order() {
         },
     ] {
         let (blocks, inputs) = messages_blocks_and_inputs(
-            named_processor("gemma4", "gemma4"),
+            ("gemma4", "gemma4"),
             Some(choice),
             &[
                 "<|channel>thought\nplan",
                 r#"<|tool_call>call:lookup{q:<|"|>Paris<|"|>}<tool_call|>"#,
             ],
+            None,
         )
         .await;
         assert_eq!(
@@ -3421,11 +3233,7 @@ plan<|tool_call>call:lookup{q:<|"|>Paris<|"|>}<tool_call|>"#;
             complete.output_ids = output.chars().map(u32::from).collect();
         }
         let (stream, server) = scripted_stream(vec![final_frame], "0").await;
-        let processor = unary_processor(utils::ParserResolver::with_flags(
-            Arc::new(WorkerRegistry::new()),
-            Some("gemma4".to_string()),
-            Some("gemma4".to_string()),
-        ));
+        let processor = ResponseProcessor::new();
         let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
         let mut decoder = utils::create_stop_decoder(&tokenizer, None, None, false, false, false);
         let result = processor
@@ -3434,9 +3242,8 @@ plan<|tool_call>call:lookup{q:<|"|>Paris<|"|>}<tool_call|>"#;
                     stream,
                     dispatch_start: Instant::now(),
                 },
-                MessagesResponseSpec::from(&request),
+                messages_with_format(&request, Some("gemma4"), Some("gemma4"), ""),
                 dispatch(),
-                tokenizer,
                 &mut decoder,
             )
             .await
@@ -3468,9 +3275,10 @@ async fn messages_blocks_do_not_overlap_with_deepseek_parsers() {
     };
     assert_eq!(
         messages_blocks(
-            named_processor("deepseek", "deepseek_r1"),
+            ("deepseek", "deepseek_r1"),
             Some(tool),
             &["plan", "</think>", "{}"],
+            Some("<think>"),
         )
         .await,
         [
@@ -3483,7 +3291,7 @@ async fn messages_blocks_do_not_overlap_with_deepseek_parsers() {
     // A reasoning parser that enters reasoning again after text.
     assert_eq!(
         messages_blocks(
-            named_processor("deepseek_v41", "deepseek_v41"),
+            ("deepseek_v41", "deepseek_v41"),
             None,
             &[
                 "<think>plan",
@@ -3494,6 +3302,7 @@ async fn messages_blocks_do_not_overlap_with_deepseek_parsers() {
                 "</think>",
                 "done"
             ],
+            None,
         )
         .await,
         [
@@ -3507,21 +3316,22 @@ async fn messages_blocks_do_not_overlap_with_deepseek_parsers() {
             "stop 3",
         ]
     );
-    // Reasoning again while the tool parser holds text that it releases at
-    // the end of the stream.
+    // A brace between two thoughts is literal content. It keeps its place
+    // before the second thinking block, even when the following chunk opens it.
     assert_eq!(
         messages_blocks(
-            named_processor("json", "deepseek_v41"),
+            ("json", "deepseek_v41"),
             None,
             &["<think>plan", "</think>", "{", "<think>", "more"],
+            None,
         )
         .await,
         [
             "start 0 \"thinking\"",
             "stop 0",
-            "start 1 \"thinking\"",
+            "start 1 \"text\"",
             "stop 1",
-            "start 2 \"text\"",
+            "start 2 \"thinking\"",
             "stop 2",
         ]
     );
@@ -3532,13 +3342,14 @@ async fn messages_tool_arguments_precede_text_in_the_same_chunk() {
     // With multi-token chunks, qwen_xml returns the arguments that finish a
     // call together with the text after the call.
     let (blocks, inputs) = messages_blocks_and_inputs(
-        named_processor("qwen_xml", "qwen3"),
+        ("qwen_xml", "qwen3"),
         None,
         &[
             "<tool_call>\n<function=lookup>\n<parameter=q>\n1",
-            "\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=lookup>\n",
+            "\n</parameter>\n</function>\n</tool_call>Done.\n<tool_call>\n<function=lookup>\n",
             "<parameter=q>\n2\n</parameter>\n</function>\n</tool_call>",
         ],
+        None,
     )
     .await;
     assert_eq!(
@@ -3567,13 +3378,13 @@ async fn messages_tool_arguments_precede_text_in_the_same_chunk() {
         (
             [
                 "<tool_call>\n<function=lookup>\n<parameter=a>\nx\n</parameter>\n",
-                "<parameter=b>\ny\n</parameter>\n</function>\n</tool_call>\n",
+                "<parameter=b>\ny\n</parameter>\n</function>\n</tool_call>\nDone.",
             ],
             serde_json::json!({"a": "x", "b": "y"}),
         ),
     ] {
         let (blocks, inputs) =
-            messages_blocks_and_inputs(named_processor("qwen_xml", "qwen3"), None, &texts).await;
+            messages_blocks_and_inputs(("qwen_xml", "qwen3"), None, &texts, None).await;
         assert_eq!(
             blocks,
             [
@@ -3588,33 +3399,31 @@ async fn messages_tool_arguments_precede_text_in_the_same_chunk() {
 }
 
 #[tokio::test]
-async fn messages_tool_arguments_need_an_open_block() {
-    // Reasoning that starts only after the specific tool's block stops that
-    // block; the arguments after it have no block to go to and are dropped.
+async fn messages_keep_reasoning_and_function_arguments_in_separate_blocks() {
     let tool = messages::ToolChoice::Tool {
         name: "lookup".to_string(),
         disable_parallel_tool_use: None,
     };
     let (blocks, inputs) = messages_blocks_and_inputs(
-        named_processor("qwen", "qwen3"),
+        ("qwen", "qwen3"),
         Some(tool),
         &["<thi", "nk>plan", "</think>", "{}"],
+        Some(""),
     )
     .await;
     assert_eq!(
         blocks,
         [
-            "start 0 \"tool_use\"",
+            "start 0 \"thinking\"",
             "stop 0",
-            "start 1 \"thinking\"",
-            "stop 1",
+            "start 1 \"tool_use\"",
+            "stop 1"
         ]
     );
     assert_eq!(inputs, [serde_json::json!({})]);
-    // Until qwen3 strips a `<think>`, it takes the first one anywhere as the
-    // start of reasoning, so one inside an argument stops the call's block.
-    // The rest of the arguments are dropped, in the middle of the stream and
-    // at its end, where qwen_xml releases the closing brace.
+
+    // A thinking marker inside a tool parameter belongs to the argument.
+    // Splitting the marker across chunks leaves the open tool block intact.
     for (texts, input) in [
         (
             [
@@ -3622,28 +3431,20 @@ async fn messages_tool_arguments_need_an_open_block() {
                 "<think>x</think> B\n</parameter>\n",
                 "</function>\n</tool_call>",
             ],
-            serde_json::json!({}),
+            serde_json::json!({"q": "A <think>x</think> B"}),
         ),
         (
             [
                 "<tool_call>\n<function=lookup>\n<parameter=q>\nA\n</parameter>\n",
-                "<parameter=r>\nB ",
-                "<think>x",
+                "<parameter=r>\nB <thi",
+                "nk>x\n</parameter>\n</function>\n</tool_call>",
             ],
-            serde_json::json!("{\"q\": \"A\""),
+            serde_json::json!({"q":"A", "r":"B <think>x"}),
         ),
     ] {
         let (blocks, inputs) =
-            messages_blocks_and_inputs(named_processor("qwen_xml", "qwen3"), None, &texts).await;
-        assert_eq!(
-            blocks,
-            [
-                "start 0 \"tool_use\"",
-                "stop 0",
-                "start 1 \"thinking\"",
-                "stop 1",
-            ]
-        );
+            messages_blocks_and_inputs(("qwen_xml", "qwen3"), None, &texts, None).await;
+        assert_eq!(blocks, ["start 0 \"tool_use\"", "stop 0"]);
         assert_eq!(inputs, [input]);
     }
 }
@@ -3675,7 +3476,7 @@ fn connection_lost() -> tonic::Status {
 async fn messages_stream_cut_keeps_upstream_failure_and_does_not_finish_decoding() {
     let (stream, server) = cut_stream(vec![chunk(0, "Hel")], connection_lost()).await;
     let (tx, rx) = sse_channel();
-    let result = processor(false)
+    let result = processor()
         .process_messages_streaming_chunks(
             stream,
             dispatch(),
@@ -3724,7 +3525,7 @@ fn breaker_worker() -> Arc<dyn Worker> {
 async fn chat_stream_cut_by_the_engine_is_an_upstream_failure_with_the_tokens_so_far() {
     let (stream, server) = cut_stream(vec![chunk(0, "Hel")], connection_lost()).await;
     let (tx, rx) = sse_channel();
-    let result = processor(false)
+    let result = processor()
         .process_streaming_chunks(
             stream,
             dispatch(),
@@ -3768,7 +3569,7 @@ async fn frames_of_a_chat_stream_cut_with(status: tonic::Status) -> (Vec<String>
     };
     let source =
         utils::StreamSource::new(Some(&selection), &dispatch(), metrics_labels::ENDPOINT_CHAT);
-    let response = Arc::new(processor(false))
+    let response = Arc::new(processor())
         .process_streaming_response(
             context::ExecutionResult::Single {
                 stream,
@@ -3862,7 +3663,7 @@ async fn the_load_guards_of_a_chat_stream_go_with_its_body() {
         assert_eq!(worker.load(), 1, "the dispatch loaded the worker");
         let source =
             utils::StreamSource::new(Some(&selection), &dispatch(), metrics_labels::ENDPOINT_CHAT);
-        let response = Arc::new(processor(false))
+        let response = Arc::new(processor())
             .process_streaming_response(
                 context::ExecutionResult::Single {
                     stream,
@@ -3920,7 +3721,7 @@ async fn the_load_guards_of_a_completion_stream_refused_before_its_first_frame_g
             results: Vec::new(),
         }],
     };
-    let response = Arc::new(processor(false))
+    let response = Arc::new(processor())
         .process_completion_streaming_response(
             nested,
             CompletionResponseSpec::new(&request, Vec::new()),
@@ -3961,14 +3762,6 @@ const TWO_JSON_CALLS: [&str; 2] = [
     ", {\"name\": \"lookup\", \"parameters\": {\"q\": 2}}]",
 ];
 
-fn qwen_resolver() -> utils::ParserResolver {
-    utils::ParserResolver::with_flags(
-        Arc::new(WorkerRegistry::new()),
-        Some("qwen".to_string()),
-        None,
-    )
-}
-
 /// `parallel_tool_calls: false` streams the first of the calls a model
 /// writes; unset or true, all of them.
 #[tokio::test]
@@ -3989,14 +3782,14 @@ async fn chat_stream_with_parallel_tool_calls_false_has_the_first_call() {
         ];
         let (stream, server) = scripted_stream(frames, "0").await;
         let (tx, rx) = sse_channel();
-        let processor = streaming_processor(qwen_resolver());
+        let processor = StreamingProcessor::new("vllm");
         let result = processor
             .process_streaming_chunks(
                 stream,
                 dispatch(),
                 Arc::new(CharacterTokenizer::default()),
                 (None, None, false, false, false),
-                ChatResponseSpec::from(&request),
+                chat_with_format(&request, Some("qwen"), None, "", false),
                 &tx,
                 None,
             )
@@ -4014,7 +3807,11 @@ async fn chat_stream_with_parallel_tool_calls_false_has_the_first_call() {
             arguments[index].push_str(call["function"]["arguments"].as_str().unwrap_or(""));
         }
         assert_eq!(arguments.len(), calls, "{parallel:?}: {events:?}");
-        assert_eq!(arguments[0], "{\"q\":1}", "{parallel:?}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&arguments[0]).unwrap(),
+            serde_json::json!({"q":1}),
+            "{parallel:?}"
+        );
         let finish = events
             .iter()
             .find_map(|event| event["choices"][0]["finish_reason"].as_str());
@@ -4031,7 +3828,10 @@ async fn messages_tool_inputs(tool_choice: &Value, texts: &[&str], stream: bool)
         "tools": [{"name": "lookup", "input_schema": {"type": "object", "properties": {}}}]
     }))
     .expect("messages request");
-    let spec = MessagesResponseSpec::from(&request);
+    let mut spec = MessagesResponseSpec::from(&request);
+    let asks = Asks::for_messages(&request, false);
+    let forced = asks.choice().is_some_and(|choice| choice.forces_call());
+    spec.symphony = output_assignment(asks, Some("qwen"), None, "", forced);
     let mut last = complete(0, "stop");
     if let Some(GenerationEvent::Complete(complete)) = &mut last.response {
         complete.output_ids = texts.concat().chars().map(u32::from).collect();
@@ -4041,7 +3841,6 @@ async fn messages_tool_inputs(tool_choice: &Value, texts: &[&str], stream: bool)
     let answer = messages_answer(
         frames,
         spec,
-        qwen_resolver(),
         dispatch(),
         Arc::new(CharacterTokenizer::default()),
         stream,
@@ -4108,130 +3907,6 @@ async fn messages_with_parallel_tool_use_disabled_have_the_first_call() {
     }
 }
 
-/// The response stages read the parser names the spec carries (the request's
-/// resolution, handed on by request building) in place of a resolution of
-/// their own. Under a resolver whose one card names the `qwen3` reasoning
-/// parser for the model and whose flags name none, on the chat and Messages
-/// paths, streaming and not: a spec carrying `qwen3` splits the thought (the
-/// carried names are read); a spec carrying an empty resolution leaves the
-/// output whole (the carried resolution wins, the cards are not walked
-/// again); a spec carrying none splits it (the fallback resolves from the
-/// cards as before).
-#[tokio::test]
-async fn the_response_reads_the_parser_names_the_spec_carries() {
-    let output = "<think>why</think>answer";
-    let registry = Arc::new(WorkerRegistry::new());
-    registry.register(Arc::new(
-        BasicWorkerBuilder::new("http://w1:8000")
-            .model(ModelCard::new("eof-test").with_reasoning_parser("qwen3"))
-            .build(),
-    ));
-    let resolver = || utils::ParserResolver::with_flags(Arc::clone(&registry), None, None);
-    let carried = utils::Names {
-        table: None,
-        tool: None,
-        reasoning: Some("qwen3".to_string()),
-    };
-    for (names, reasoning, content) in [
-        (Some(carried), "why", "answer"),
-        (Some(utils::Names::default()), "", output),
-        (None, "why", "answer"),
-    ] {
-        for streaming in [false, true] {
-            let frames = || {
-                if streaming {
-                    vec![chunk(0, output), complete(0, "stop")]
-                } else {
-                    gemma4_frames(output, false)
-                }
-            };
-            let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
-
-            let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
-                "model": "eof-test", "messages": [], "separate_reasoning": true
-            }))
-            .unwrap();
-            let mut spec = ChatResponseSpec::from(&request);
-            spec.parser_names = names.clone();
-            let (stream, server) = scripted_stream(frames(), "0").await;
-            if streaming {
-                let (tx, rx) = sse_channel();
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "fixture collector is joined before assertions"
-                )]
-                let collector = tokio::spawn(collect_events(rx));
-                let result = streaming_processor(resolver())
-                    .process_streaming_chunks(
-                        stream,
-                        dispatch(),
-                        Arc::clone(&tokenizer),
-                        (None, None, false, false, false),
-                        spec,
-                        &tx,
-                        None,
-                    )
-                    .await;
-                drop(tx);
-                let events = collector.await.unwrap();
-                server.abort();
-                assert!(result.is_ok(), "{result:?}");
-                assert_eq!(chat_text(&events, 0, "reasoning_content"), reasoning);
-                assert_eq!(chat_text(&events, 0, "content"), content);
-            } else {
-                let mut decoder =
-                    utils::create_stop_decoder(&tokenizer, None, None, false, false, false);
-                let (response, _) = unary_processor(resolver())
-                    .process_non_streaming_chat_response(
-                        context::ExecutionResult::Single {
-                            stream,
-                            dispatch_start: Instant::now(),
-                        },
-                        spec,
-                        dispatch(),
-                        Arc::clone(&tokenizer),
-                        &mut decoder,
-                        false,
-                    )
-                    .await
-                    .unwrap_or_else(|error| panic!("{}", error.status()));
-                server.abort();
-                let message = &response.choices[0].message;
-                assert_eq!(
-                    message.reasoning_content.as_deref().unwrap_or_default(),
-                    reasoning
-                );
-                assert_eq!(message.content.as_deref().unwrap_or_default(), content);
-            }
-
-            let request: messages::CreateMessageRequest =
-                serde_json::from_value(serde_json::json!({
-                    "model": "eof-test", "max_tokens": 64, "messages": [],
-                    "thinking": {"type": "enabled", "budget_tokens": 1024}
-                }))
-                .unwrap();
-            let mut spec = MessagesResponseSpec::from(&request);
-            spec.parser_names = names.clone();
-            let answer = messages_answer(
-                frames(),
-                spec,
-                resolver(),
-                dispatch(),
-                Arc::clone(&tokenizer),
-                streaming,
-            )
-            .await;
-            let (thinking, text) = thinking_and_text(&answer, streaming);
-            assert_eq!(thinking, reasoning);
-            assert_eq!(text, content);
-        }
-    }
-}
-
-/// A `logprobs` completion under the stop `zz` whose second chunk is the one
-/// token `z`: the stop decoder holds its text, and the chunk goes out all the
-/// same with an empty text and its one scored position (the held text is
-/// flushed later without logprobs, so a dropped chunk loses that position).
 #[tokio::test]
 async fn completion_logprobs_go_out_with_a_chunk_whose_text_is_held() {
     let (wire, events) = completion_events(
@@ -4331,15 +4006,8 @@ async fn chat_json_mode_preserves_literals_in_streaming_and_complete_responses()
             "separate_reasoning": true, "stream": true, "n": 2
         }))
         .unwrap();
-        let spec = ChatResponseSpec::from(&request);
-        assert!(spec.json_mode);
-        let resolver = || {
-            utils::ParserResolver::with_flags(
-                Arc::new(WorkerRegistry::new()),
-                None,
-                Some("inkling".to_string()),
-            )
-        };
+        let spec = chat_with_format(&request, Some("inkling"), Some("inkling"), "", false);
+        assert!(spec.symphony.json_answer);
         let (stream, server) = scripted_stream(
             vec![
                 chunk(
@@ -4356,7 +4024,7 @@ async fn chat_json_mode_preserves_literals_in_streaming_and_complete_responses()
         .await;
         let (tx, rx) = sse_channel();
         let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
-        let result = streaming_processor(resolver())
+        let result = StreamingProcessor::new("vllm")
             .process_streaming_chunks(
                 stream,
                 dispatch(),
@@ -4386,7 +4054,7 @@ async fn chat_json_mode_preserves_literals_in_streaming_and_complete_responses()
             llm_tokenizer::StopSequenceConfig::default(),
             false,
         );
-        let (choice, _) = unary_processor(resolver())
+        let (choice, _) = ResponseProcessor::new()
             .process_single_choice(
                 "test-request",
                 &complete,
@@ -4395,11 +4063,6 @@ async fn chat_json_mode_preserves_literals_in_streaming_and_complete_responses()
                 "eof-test",
                 &tokenizer,
                 &mut decoder,
-                0,
-                true,
-                false,
-                Some("inkling"),
-                None,
             )
             .await
             .unwrap();
@@ -4427,15 +4090,8 @@ async fn chat_json_mode_with_tools_keeps_quoted_tool_markers_as_content() {
         "separate_reasoning": true, "stream": true
     }))
     .unwrap();
-    let spec = ChatResponseSpec::from(&request);
-    assert!(spec.json_mode && spec.tools.is_some());
-    let resolver = || {
-        utils::ParserResolver::with_flags(
-            Arc::new(WorkerRegistry::new()),
-            Some("inkling".to_string()),
-            Some("inkling".to_string()),
-        )
-    };
+    let spec = chat_with_format(&request, Some("inkling"), Some("inkling"), "", false);
+    assert!(spec.symphony.json_answer && spec.tools.is_some());
     let split = framed.find("tool_json").unwrap();
     let (stream, server) = scripted_stream(
         vec![
@@ -4448,7 +4104,7 @@ async fn chat_json_mode_with_tools_keeps_quoted_tool_markers_as_content() {
     .await;
     let (tx, rx) = sse_channel();
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
-    let result = streaming_processor(resolver())
+    let result = StreamingProcessor::new("vllm")
         .process_streaming_chunks(
             stream,
             dispatch(),
@@ -4482,7 +4138,7 @@ async fn chat_json_mode_with_tools_keeps_quoted_tool_markers_as_content() {
         llm_tokenizer::StopSequenceConfig::default(),
         false,
     );
-    let (choice, _) = unary_processor(resolver())
+    let (choice, _) = ResponseProcessor::new()
         .process_single_choice(
             "test-request",
             &complete,
@@ -4491,11 +4147,6 @@ async fn chat_json_mode_with_tools_keeps_quoted_tool_markers_as_content() {
             "eof-test",
             &tokenizer,
             &mut decoder,
-            0,
-            true,
-            true,
-            Some("inkling"),
-            Some("inkling"),
         )
         .await
         .unwrap();

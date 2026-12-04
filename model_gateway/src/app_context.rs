@@ -7,7 +7,6 @@ use dashmap::DashSet;
 use llm_multimodal::MediaConnector;
 use llm_tokenizer::registry::TokenizerRegistry;
 use openai_protocol::profile::ProviderProfile;
-use reasoning_parser::ParserFactory as ReasoningParserFactory;
 use reqwest::Client;
 use smg_data_connector::{
     create_storage, ConversationItemStorage, ConversationStorage, ResponseStorage,
@@ -37,12 +36,11 @@ use smg_worker::{
     workflow::WorkflowHost,
 };
 use tokio::sync::broadcast::error::RecvError;
-use tool_parser::ParserFactory as ToolParserFactory;
 use tracing::{debug, info};
 
 use crate::{
     admin::worker_service::WorkerService,
-    config::{validation::ConfigValidator, ParserChoice, RouterConfig},
+    config::{validation::ConfigValidator, RouterConfig},
     middleware::{scheduler::settings_from_config, AuthConfig, TokenBucket},
     observability::inflight_tracker::InFlightRequestTracker,
     policies::{kv_index::event_monitor::KvEventMonitor, EngineCaches, PolicyRegistry},
@@ -61,7 +59,7 @@ use crate::{
         grpc::{
             backend_client::{BackendConnector, Fronting},
             multimodal::MultimodalConfigRegistry,
-            regular::symphony::{check_names, named_table, names_template, read_by_alias, ByAlias},
+            regular::symphony::{check_names, read_by_alias, ByAlias},
             utils::{Names, ALIASES},
         },
     },
@@ -177,8 +175,6 @@ pub struct AppContext {
     /// under the one resolved setting, so the first router builds it and the
     /// next take it.
     pub(crate) media_connector: OnceLock<Arc<MediaConnector>>,
-    pub reasoning_parser_factory: Option<ReasoningParserFactory>,
-    pub tool_parser_factory: Option<ToolParserFactory>,
     pub worker_registry: Arc<WorkerRegistry>,
     /// The gateway's side of its controller, where the gateway is under one
     /// (`grand_central_address`): the keeper of its one link, whose task
@@ -292,8 +288,6 @@ pub struct AppContextBuilder {
     rate_limiter: Option<Arc<TokenBucket>>,
     rate_limit_manager: Option<Arc<RateLimitManager>>,
     tokenizer_registry: Option<Arc<TokenizerRegistry>>,
-    reasoning_parser_factory: Option<ReasoningParserFactory>,
-    tool_parser_factory: Option<ToolParserFactory>,
     worker_registry: Option<Arc<WorkerRegistry>>,
     worker_follower: Option<Arc<ListFollower>>,
     stated_name: Option<String>,
@@ -501,8 +495,6 @@ impl AppContextBuilder {
             rate_limiter: None,
             rate_limit_manager: None,
             tokenizer_registry: None,
-            reasoning_parser_factory: None,
-            tool_parser_factory: None,
             worker_registry: None,
             worker_follower: None,
             stated_name: None,
@@ -562,19 +554,6 @@ impl AppContextBuilder {
 
     pub fn tokenizer_registry(mut self, tokenizer_registry: Arc<TokenizerRegistry>) -> Self {
         self.tokenizer_registry = Some(tokenizer_registry);
-        self
-    }
-
-    pub fn reasoning_parser_factory(
-        mut self,
-        reasoning_parser_factory: Option<ReasoningParserFactory>,
-    ) -> Self {
-        self.reasoning_parser_factory = reasoning_parser_factory;
-        self
-    }
-
-    pub fn tool_parser_factory(mut self, tool_parser_factory: Option<ToolParserFactory>) -> Self {
-        self.tool_parser_factory = tool_parser_factory;
         self
     }
 
@@ -677,77 +656,32 @@ impl AppContextBuilder {
         let configured_reasoning_parser = router_config.reasoning_parser.clone();
         let configured_tool_parser = router_config.tool_call_parser.clone();
 
-        // The configured parser names are checked against the registries at startup: the
-        // legacy parsers', and Symphony's tables under `--parser symphony`
-        // (`regular::symphony::check_names`). A name whose factory is absent is not checked,
-        // as before.
         let names = Names {
             table: None,
             tool: configured_tool_parser.clone(),
             reasoning: configured_reasoning_parser.clone(),
         };
-        if let Err(why) = check_names(
-            router_config.parser,
-            &names,
-            self.tool_parser_factory.as_ref(),
-            self.reasoning_parser_factory.as_ref(),
-        ) {
-            let listed = |names: Option<Vec<String>>| names.unwrap_or_default().join(", ");
-            let legacy_tool_parsers =
-                listed(self.tool_parser_factory.as_ref().map(|f| f.list_parsers()));
-            let legacy_reasoning_parsers = listed(
-                self.reasoning_parser_factory
-                    .as_ref()
-                    .map(|f| f.list_parsers()),
-            );
+        if let Err(why) = check_names(&names) {
             let symphony_tables: Vec<&str> = symphony::formats::Table::ALL
                 .iter()
                 .map(|table| table.name())
                 .collect();
-            // The other names a table answers to: the legacy names that read a table's format,
-            // and the names no other list has, a launcher's for a family whose table has no
-            // older parser and an engine's exact name for a table.
             let symphony_aliases: Vec<&str> = ALIASES.iter().map(|(alias, _)| *alias).collect();
             tracing::error!(
                 tool_call_parser = ?names.tool,
                 reasoning_parser = ?names.reasoning,
-                legacy_tool_parsers = %legacy_tool_parsers,
-                legacy_reasoning_parsers = %legacy_reasoning_parsers,
-                symphony_tables = %symphony_tables.join(", "),
+                        symphony_tables = %symphony_tables.join(", "),
                 symphony_aliases = %symphony_aliases.join(", "),
                 "Unknown parser name"
             );
             return Err(AppContextBuildError::InvalidConfig(why.into()));
         }
-        // `hf` names no table either, but selects the response template's, so it is not warned
-        // of here.
-        if router_config.parser == ParserChoice::Symphony
-            && names.tool.is_some()
-            && named_table(&names).is_none()
-            && !names_template(&names)
-        {
-            tracing::warn!(
-                tool_call_parser = ?names.tool,
-                reasoning_parser = ?names.reasoning,
-                "The configured tool-call parser name selects no Symphony table, so under \
-                 --parser symphony every model, the registry's included, is read by the legacy \
-                 parsers (a worker's own labels aside); a table's name, a legacy name that reads a table's format (qwen, \
-                 qwen_xml, ...), a launcher's name for a family whose table has no older \
-                 parser (muse), or an engine's exact name for a table (llama4_pythonic), reads \
-                 those models with that table"
-            );
-        }
-        // A served model the registry does not know and no parser name is set for is read,
-        // under Symphony, by the registry's table for a `--model-alias` it is served under,
-        // where neither legacy registry detects a parser by the served name: recorded here,
-        // once, so no request asks the aliases (`regular::symphony::read_by_alias`).
+        // Resolve aliases at startup so requests can look up the recorded table.
         let by_alias = read_by_alias(
             router_config
                 .model_aliases
                 .iter()
                 .map(|(alias, served)| (alias.as_str(), served.as_str())),
-            self.tool_parser_factory.as_ref(),
-            self.reasoning_parser_factory.as_ref(),
         )
         .into();
 
@@ -817,8 +751,6 @@ impl AppContextBuilder {
             media_connector: OnceLock::new(),
             tokenizer_load_failures: Arc::new(TokenizerLoadFailures::new()),
             worker_loaded_tokenizers: Arc::new(DashSet::new()),
-            reasoning_parser_factory: self.reasoning_parser_factory,
-            tool_parser_factory: self.tool_parser_factory,
             worker_registry,
             worker_follower: self.worker_follower,
             stated_name: self.stated_name,
@@ -934,8 +866,6 @@ impl AppContextBuilder {
             .maybe_rate_limiter(&router_config)
             .maybe_rate_limit_manager(&router_config)?
             .with_tokenizer_registry()
-            .with_reasoning_parser_factory()
-            .with_tool_parser_factory()
             .with_worker_registry()
             .with_policy_registry(&router_config)
             .with_storage(&router_config)
@@ -1075,20 +1005,6 @@ impl AppContextBuilder {
             capacity,
             rate_limit_tokens as usize,
         )));
-        self
-    }
-
-    /// Create reasoning parser factory for gRPC mode or IGW mode
-    fn with_reasoning_parser_factory(mut self) -> Self {
-        // Initialize reasoning parser factory
-        self.reasoning_parser_factory = Some(ReasoningParserFactory::new());
-        self
-    }
-
-    /// Create tool parser factory for gRPC mode or IGW mode
-    fn with_tool_parser_factory(mut self) -> Self {
-        // Initialize tool parser factory
-        self.tool_parser_factory = Some(ToolParserFactory::new());
         self
     }
 
@@ -3381,7 +3297,7 @@ pub(crate) mod testing {
 
     use smg_worker::connection::http_client::WorkerHttpClientCache;
 
-    use super::{AppContext, BackendConnector, ToolParserFactory};
+    use super::{AppContext, BackendConnector};
     use crate::{
         admin::worker_service::WorkerService,
         config::RouterConfig,
@@ -3398,15 +3314,13 @@ pub(crate) mod testing {
     /// An `AppContext` over `router_config` and `worker_registry`: in-memory
     /// storage, a generous rate limiter, no gateway, worker monitor or WASM
     /// manager, the policy registry the configuration's policy, routing-key
-    /// override and pairing mode select, the given tool parsers (a parser override is validated
-    /// against them when they are given), and an uninitialized worker job
+    /// override and pairing mode select, and an uninitialized worker job
     /// queue: submitted jobs are accepted and queued but never processed, so a
     /// test observes what a step or a pass submits without spawning workflow
     /// background tasks.
     pub(crate) fn app_context_for_tests(
         router_config: RouterConfig,
         worker_registry: Arc<WorkerRegistry>,
-        tool_parser_factory: Option<ToolParserFactory>,
     ) -> Arc<AppContext> {
         let job_queue = Arc::new(std::sync::OnceLock::new());
 
@@ -3428,8 +3342,6 @@ pub(crate) mod testing {
                 )
                 .with_pd_pairing_mode(router_config.pd_pairing_mode),
             ),
-            reasoning_parser_factory: None,
-            tool_parser_factory,
             gateway: None,
             response_storage: Arc::new(smg_data_connector::MemoryResponseStorage::new()),
             conversation_storage: Arc::new(smg_data_connector::MemoryConversationStorage::new()),
@@ -3479,7 +3391,7 @@ pub(crate) mod testing {
 
         // Note: Using uninitialized queue for tests to avoid spawning background workers
         // Jobs submitted during tests will queue but not be processed
-        app_context_for_tests(router_config, Arc::new(WorkerRegistry::new()), None)
+        app_context_for_tests(router_config, Arc::new(WorkerRegistry::new()))
     }
 
     /// An `AppContext` whose jobs run: a live job queue and workflow engines, so

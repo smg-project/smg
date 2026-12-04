@@ -1362,11 +1362,7 @@ async fn a_second_waiter_under_a_held_key_is_refused_and_the_first_kept() {
 async fn a_second_wait_under_a_freed_key_is_taken_and_answered_with_its_own_outcome() {
     use crate::app_context::testing::app_context_for_tests;
 
-    let context = app_context_for_tests(
-        RouterConfig::default(),
-        Arc::new(WorkerRegistry::new()),
-        None,
-    );
+    let context = app_context_for_tests(RouterConfig::default(), Arc::new(WorkerRegistry::new()));
     let queue = JobQueue::new(
         JobQueueConfig {
             queue_capacity: 1,
@@ -1487,7 +1483,6 @@ async fn a_wait_cancelled_under_a_full_queue_leaves_no_waiter() {
     let context = app_context_for_tests(
         RouterConfig::builder().build_unchecked(),
         Arc::new(WorkerRegistry::new()),
-        None,
     );
     let queue = JobQueue::new(
         JobQueueConfig {
@@ -2321,7 +2316,7 @@ async fn a_registrations_cleanup_removal_is_queued_once_per_url() {
         app_context::testing::app_context_for_tests, routers::common::snapshot::WorkerRegistry,
     };
     let registry = Arc::new(WorkerRegistry::new());
-    let context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry), None);
+    let context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry));
     // A queue that accepts jobs and never runs one: no slot to run one in.
     let queue = JobQueue::new(
         JobQueueConfig {
@@ -2378,7 +2373,7 @@ async fn a_cleanup_behind_a_removal_of_other_workers_keeps_its_own_pins() {
         app_context::testing::app_context_for_tests, routers::common::snapshot::WorkerRegistry,
     };
     let registry = Arc::new(WorkerRegistry::new());
-    let context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry), None);
+    let context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry));
     let queue = JobQueue::new(
         JobQueueConfig {
             max_concurrent_jobs: 0,
@@ -2712,7 +2707,7 @@ async fn a_registration_cancelled_as_its_registry_step_writes_leaves_no_worker_u
     .await;
     let router_config = RouterConfig::default();
     let registry = Arc::new(WorkerRegistry::new());
-    let context = app_context_for_tests(router_config.clone(), Arc::clone(&registry), None);
+    let context = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
     assert!(
         context
             .workflow_engines
@@ -2887,8 +2882,7 @@ async fn only_a_posts_registration_job_ends_the_run_it_stops_waiting_for() {
             worker_startup_delay_secs: delay_secs,
             ..RouterConfig::default()
         };
-        let context =
-            app_context_for_tests(router_config.clone(), Arc::new(WorkerRegistry::new()), None);
+        let context = app_context_for_tests(router_config.clone(), Arc::new(WorkerRegistry::new()));
         assert!(
             context
                 .workflow_engines
@@ -2983,7 +2977,7 @@ fn a_delete_setting(url: &str) -> DeleteSetting {
     };
     let router_config = RouterConfig::default();
     let registry = Arc::new(WorkerRegistry::new());
-    let context = app_context_for_tests(router_config.clone(), Arc::clone(&registry), None);
+    let context = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
     assert!(
         context
             .workflow_engines

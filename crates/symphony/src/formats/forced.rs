@@ -904,8 +904,8 @@ mod tests {
                 assert_eq!(format.name(), table.format().name());
                 let reads_a_thought =
                     (0..format.states()).any(|state| format.emits(state) == Emits::Reasoning);
-                if reads_a_thought {
-                    assert_eq!(table.format().start(), None, "{}", table.name());
+                if let Some(start) = table.format().start() {
+                    assert_eq!(table.format().emits(start), Emits::Reasoning);
                 }
                 let thoughts = thoughts(&format);
                 assert_eq!(
@@ -1112,7 +1112,7 @@ mod tests {
             let without =
                 swept(|table, options| table.format().grammar_for(tools, options).is_none());
             let expected = swept(|table, options| {
-                table.name() == "plain"
+                matches!(table, Table::Plain | Table::Base | Table::DeepSeekR1)
                     || nowhere.contains(&table.name())
                     || (matches!(table.name(), "inkling" | "inkling2")
                         && options.reasoning_open

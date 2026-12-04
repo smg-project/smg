@@ -395,6 +395,12 @@ impl Eq for TurnOpener {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Format {
     name: String,
+    /// A separately selected thought format, whose content feeds this call format.
+    thought_reader: Option<Arc<Format>>,
+    /// A model may write its first header when the caller replayed no prompt.
+    pub(crate) generated_opener: Option<usize>,
+    /// A reason-only selector with explicit delimiters need not infer an opener from a closing tag.
+    infer_open_thought: bool,
     terminals: Vec<Terminal>,
     /// The terminals' texts as the engine's scanner takes them ([`Self::terminal_texts`]), built
     /// once here and shared by every scanner the format makes, so that a request copies nothing.
@@ -556,6 +562,9 @@ impl Format {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
+            thought_reader: None,
+            generated_opener: None,
+            infer_open_thought: true,
             terminals: Vec::new(),
             scanner_markers: Arc::from([]),
             states: Vec::new(),
@@ -1168,6 +1177,7 @@ impl Format {
     /// counts the same whether the request separates reasoning or not.
     #[must_use]
     pub fn without_reasoning(mut self) -> Self {
+        self.thought_reader = None;
         let calls = self.terminals_of_calls();
         let framing = self.message_framing();
         let wrapped = self
@@ -1242,6 +1252,9 @@ impl Format {
     /// (`Self::is_remade`): in the table the call's syntax reads it and says what it is.
     #[must_use]
     pub fn without_calls(mut self) -> Self {
+        if let Some(thought) = self.thought_reader.take() {
+            return Arc::unwrap_or_clone(thought);
+        }
         // The variant reads no call, whatever its table says of a request that declares no tool.
         self.reads_undeclared_calls = false;
         let frame = self.message_frame();
@@ -1387,6 +1400,9 @@ impl Format {
     /// markers dropped, which here are the rows into and out of the call.
     #[must_use]
     pub fn with_forced_call(mut self, written: ForcedCall) -> Self {
+        if let Some(thought) = self.thought_reader.take() {
+            return Arc::unwrap_or_clone(thought).with_forced_call(written);
+        }
         let mut states = vec![State {
             name: "forced".to_string(),
             emits: Emits::Arguments,
@@ -1611,6 +1627,19 @@ impl Format {
     /// not replayed: that end alone stands for it. A caller that keeps the prompt for a later
     /// `Input::Prompt` need keep only this: replayed again, it gives itself.
     pub fn replay<'p>(&self, prompt: &'p str) -> &'p str {
+        let own = self.replay_own(prompt);
+        let thought = self
+            .thought_reader
+            .as_ref()
+            .map_or("", |format| format.replay(prompt));
+        if thought.len() > own.len() {
+            thought
+        } else {
+            own
+        }
+    }
+
+    fn replay_own<'p>(&self, prompt: &'p str) -> &'p str {
         if !self.anchors.is_empty() {
             let from = self.last_anchor(prompt).map_or(prompt.len(), |(at, _)| at);
             return &prompt[from..];
@@ -1905,7 +1934,31 @@ impl Format {
     /// opener: Qwen 3.5's and DeepSeek's templates open the thought there, and a template with
     /// thinking turned off opens and closes it there.
     pub fn reasoning_open(&self, prompt: &str) -> bool {
-        self.emits(self.prompt_state(prompt)) == Emits::Reasoning
+        if let Some(thought) = &self.thought_reader {
+            return thought.reasoning_open(prompt);
+        }
+        let replay = self.replayed(prompt);
+        self.emits(replay.state) == Emits::Reasoning
+            || (replay.at_turn_start
+                && self
+                    .start
+                    .is_some_and(|s| self.emits(s) == Emits::Reasoning))
+    }
+
+    /// A format that starts inside a thought without a written marker needs an
+    /// explicit replay of that state when its answer becomes a forced JSON call.
+    pub fn implicit_thought_opener(&self, prompt: &str) -> Option<&str> {
+        if let Some(thought) = &self.thought_reader {
+            return thought.implicit_thought_opener(prompt);
+        }
+        let start = self.start?;
+        if self.emits(start) != Emits::Reasoning || !self.reasoning_open(prompt) {
+            return None;
+        }
+        self.transitions
+            .iter()
+            .find(|row| row.from == 0 && row.to == start)
+            .map(|row| self.terminal_text(row.on))
     }
 
     /// The prompt to replay in the place of the one a caller does not have, for a whole `text`
@@ -1935,6 +1988,15 @@ impl Format {
     /// is lost there as it is with no prompt at all. A caller that has the prompt replays the
     /// prompt.
     pub fn unprompted(&self, text: &str) -> String {
+        if self
+            .generated_opener
+            .is_some_and(|opener| text.starts_with(self.terminal_text(opener)))
+        {
+            return String::new();
+        }
+        if !self.infer_open_thought {
+            return String::new();
+        }
         let opener = self.turn_opener().unwrap_or_default();
         if let Some(unopened) = &self.unopened {
             let read = |row: &Transition| {
@@ -2031,6 +2093,9 @@ impl Format {
     /// whose every generation prompt ends with the close of the message before the turn and the
     /// turn's opener).
     pub fn thought_closed(&self, prompt: &str) -> bool {
+        if let Some(thought) = &self.thought_reader {
+            return thought.thought_closed(prompt);
+        }
         match self.layout().and_then(|layout| layout.thought.as_ref()) {
             Some(thought) if !thought.after.is_empty() => {
                 !self.close_ends_every_message
@@ -2105,6 +2170,33 @@ impl Format {
                 .any(|row| self.states[row.to].emits == Emits::Arguments)
     }
 
+    pub(crate) fn accepts_written_opener(mut self, terminal: &str) -> Self {
+        self.generated_opener = Some(self.terminal_named(terminal));
+        self
+    }
+
+    pub(crate) fn explicit_thought_markers(mut self) -> Self {
+        self.infer_open_thought = false;
+        self
+    }
+
+    /// Combine independently selected call and thought formats. Normal turns use
+    /// one native format. A mixed pair reads thoughts first and hands its remaining
+    /// text to the call format, while both parsers keep their state across deltas.
+    pub fn with_reasoning_from(self, reasoning: &Format) -> Self {
+        let thought = Arc::new(reasoning.clone().without_calls_as_written());
+        if self.call_syntax().is_none() {
+            return Arc::unwrap_or_clone(thought);
+        }
+        let mut calls = self.without_reasoning();
+        calls.thought_reader = Some(thought);
+        calls
+    }
+
+    pub(crate) fn thought_reader(&self) -> Option<&Arc<Format>> {
+        self.thought_reader.as_ref()
+    }
+
     fn state_named(&self, name: &str) -> usize {
         self.states
             .iter()
@@ -2123,7 +2215,14 @@ impl Format {
     /// table's rows move on, and those it ignores. Whoever learns the table's [`Layout`] from a
     /// rendering reads them to tell a marker from the text the layout writes around it.
     pub fn terminal_texts(&self) -> impl Iterator<Item = &str> {
-        self.terminals.iter().map(|terminal| &*terminal.text)
+        self.terminals
+            .iter()
+            .chain(
+                self.thought_reader
+                    .iter()
+                    .flat_map(|thought| thought.terminals.iter()),
+            )
+            .map(|terminal| &*terminal.text)
     }
 
     /// Whether `tail`, at the end of the output in `state`, is a tag the end cut short: it begins

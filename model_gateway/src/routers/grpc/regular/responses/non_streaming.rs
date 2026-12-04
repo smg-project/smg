@@ -31,12 +31,13 @@ use crate::{
         common::{
             mcp_utils::DEFAULT_MAX_ITERATIONS,
             openai_bridge::{self, ResponseFormat},
+            placement::IssuedHeader,
         },
         error,
         grpc::{
             common::responses::{
                 collect_user_function_names, ensure_mcp_connection, load_history,
-                persist_response_if_needed, streaming::Relayed, NotStored, ResponsesContext,
+                persist_response_if_needed, NotStored, ResponsesContext,
             },
             utils,
         },
@@ -52,15 +53,13 @@ use crate::{
 /// 3. Executes with or without MCP tool loop
 /// 4. Persists to storage
 ///
-/// The answer comes with what its chat completion's answer says in headers
-/// ([`Relayed`]: the parser that read it, which the chat route answers in
-/// `x-smg-parser`, and the session id the request was issued), for the
-/// handler's own response headers.
+/// The handler returns the issued session ID from the chat completion alongside
+/// the Responses body.
 pub(super) async fn route_responses_internal(
     ctx: &ResponsesContext,
     request: Arc<ResponsesRequest>,
     params: ResponsesCallContext,
-) -> Result<(ResponsesResponse, Relayed), Response> {
+) -> Result<(ResponsesResponse, Option<IssuedHeader>), Response> {
     // 1. Load conversation history (as the caller's tenant may see it) and
     //    build modified request
     let tenant = storage_tenant(&params.tenant_request_meta);
@@ -74,7 +73,7 @@ pub(super) async fn route_responses_internal(
     )
     .await?;
 
-    let (responses_response, relayed) = if has_mcp_tools {
+    let (responses_response, issued) = if has_mcp_tools {
         debug!("MCP tools detected, using tool loop");
 
         // Execute with MCP tool loop
@@ -98,7 +97,7 @@ pub(super) async fn route_responses_internal(
     .await
     .map_err(NotStored::into_response)?;
 
-    Ok((responses_response, relayed))
+    Ok((responses_response, issued))
 }
 
 /// Execute request without MCP tool loop (simple pipeline execution)
@@ -107,7 +106,7 @@ async fn execute_without_mcp(
     modified_request: &ResponsesRequest,
     original_request: &ResponsesRequest,
     params: ResponsesCallContext,
-) -> Result<(ResponsesResponse, Relayed), Response> {
+) -> Result<(ResponsesResponse, Option<IssuedHeader>), Response> {
     // Convert ResponsesRequest → ChatCompletionRequest
     let chat_request = conversions::responses_to_chat(modified_request).map_err(|e| {
         warn!(
@@ -119,7 +118,7 @@ async fn execute_without_mcp(
     })?;
 
     // Execute chat pipeline (errors already have proper HTTP status codes)
-    let (chat_response, relayed) = ctx
+    let (chat_response, issued) = ctx
         .pipeline
         .execute_chat_for_responses(
             Arc::new(chat_request),
@@ -137,7 +136,7 @@ async fn execute_without_mcp(
         modified_request.tools.as_deref(),
         params.response_id,
     )
-    .map(|responses_response| (responses_response, relayed))
+    .map(|responses_response| (responses_response, issued))
     .map_err(|e| {
         error!(
             function = "execute_without_mcp",
@@ -159,9 +158,7 @@ async fn execute_without_mcp(
 /// 3. If yes, executes MCP tools and builds resume request
 /// 4. Repeats until no more tool calls or limit reached
 ///
-/// The answer comes with what the completion it is built from says in
-/// headers ([`Relayed`]); the readers of one turn are the same, and so is
-/// the session id its turns are issued.
+/// The answer carries the session ID issued for the turn that produced it.
 ///
 /// Every turn's generation records its dispatch wait (see
 /// `context::dispatch_wait`): the first turn's under the request's entry
@@ -173,7 +170,7 @@ pub(super) async fn execute_tool_loop(
     original_request: &ResponsesRequest,
     params: &ResponsesCallContext,
     mcp_servers: Vec<McpServerBinding>,
-) -> Result<(ResponsesResponse, Relayed), Response> {
+) -> Result<(ResponsesResponse, Option<IssuedHeader>), Response> {
     // The loop is rebuilt on the loaded request: a stored turn's tool calls
     // and outputs stay in front of the calls this loop executes.
     let mut state = ToolLoopState::default();
@@ -246,7 +243,7 @@ pub(super) async fn execute_tool_loop(
             ctx.components.clone(),
             Some(params.tenant_request_meta.clone()),
         );
-        let (chat_response, relayed) = match turn_entered {
+        let (chat_response, issued) = match turn_entered {
             Some(entered) => entered.scope(generation).await,
             None => generation.await,
         }?;
@@ -335,7 +332,7 @@ pub(super) async fn execute_tool_loop(
             );
 
             responses_response.usage = state.usage.map(ResponsesUsage::Modern);
-            return Ok((responses_response, relayed));
+            return Ok((responses_response, issued));
         } else {
             state.iteration += 1;
 
@@ -451,7 +448,7 @@ pub(super) async fn execute_tool_loop(
                     }));
                 }
                 responses_response.usage = state.usage.map(ResponsesUsage::Modern);
-                return Ok((responses_response, relayed));
+                return Ok((responses_response, issued));
             }
 
             state.final_turn = tool_call_limit == Some(McpToolCallLimit::User);

@@ -40,7 +40,7 @@ use crate::{
             sse::{SseEncodeError, SseEncoder, SseReceiver, SseSender},
         },
         error,
-        grpc::{context::LoadGuards, regular::symphony},
+        grpc::context::LoadGuards,
     },
 };
 
@@ -1975,38 +1975,10 @@ impl ResponseStreamEventEmitter {
     }
 }
 
-/// The `x-smg-parser` value of the chat answer a Responses stream relays,
-/// which the stream's own answer carries; `None` where no parser read it.
-pub(crate) type StreamParser = Option<HeaderValue>;
-
-/// What a Responses answer carries of the chat answer it relays: that
-/// answer's [`StreamParser`], and the header of the session id its request
-/// was issued ([`IssuedHeader`]), `None` where it was issued none.
-#[derive(Default)]
-pub(crate) struct Relayed {
-    pub parser: StreamParser,
-    pub issued: Option<IssuedHeader>,
-}
-
-impl Relayed {
-    /// What `answer`, a chat answer of the pipeline, hands a Responses
-    /// answer built of its parts: its parser header, and the issued id's
-    /// header as its extensions keep it.
-    pub(crate) fn of(answer: &Response) -> Self {
-        Self {
-            parser: answer.headers().get(symphony::HEADER).cloned(),
-            issued: answer.extensions().get().cloned(),
-        }
-    }
-}
-
-/// One-shot signal used by streaming `/v1/responses` handlers to avoid
-/// returning HTTP 200 until the first backend request has actually started.
-/// A start brings what the chat answer that opened the stream hands on
-/// ([`Relayed`]), so the Responses answer built at the barrier names its
-/// reader and bears the session id its request was issued.
-pub(crate) type StreamStartupSender = oneshot::Sender<Result<Relayed, Response>>;
-pub(crate) type StreamStartupReceiver = oneshot::Receiver<Result<Relayed, Response>>;
+/// A Responses stream waits for its first backend request to start before
+/// returning HTTP 200. The start carries the header for any issued session ID.
+pub(crate) type StreamStartupSender = oneshot::Sender<Result<Option<IssuedHeader>, Response>>;
+pub(crate) type StreamStartupReceiver = oneshot::Receiver<Result<Option<IssuedHeader>, Response>>;
 
 pub(crate) fn stream_startup_channel() -> (StreamStartupSender, StreamStartupReceiver) {
     oneshot::channel()
@@ -2015,7 +1987,7 @@ pub(crate) fn stream_startup_channel() -> (StreamStartupSender, StreamStartupRec
 #[must_use]
 pub(crate) fn signal_stream_startup(
     startup: &mut Option<StreamStartupSender>,
-    result: Result<Relayed, Response>,
+    result: Result<Option<IssuedHeader>, Response>,
 ) -> bool {
     let Some(startup) = startup.take() else {
         return true;
@@ -2029,7 +2001,7 @@ pub(crate) async fn await_stream_startup(
     rx: SseReceiver,
 ) -> Response {
     match startup.await {
-        Ok(Ok(relayed)) => naming_parser(build_sse_response(rx), relayed),
+        Ok(Ok(issued)) => with_issued_session(build_sse_response(rx), issued),
         Ok(Err(response)) => response,
         Err(_) => error::internal_error(
             "responses_stream_startup_failed",
@@ -2038,16 +2010,12 @@ pub(crate) async fn await_stream_startup(
     }
 }
 
-/// `response` naming the parser that read the chat answer it relays, as the
-/// chat route names it in `x-smg-parser`: a client reading a Responses turn
-/// tells the two readers apart as it does on chat. Unchanged where none did.
-/// It bears the session id that answer's request was issued too, under the
-/// header the chat route writes it under: the client sends it back there.
-pub(crate) fn naming_parser(mut response: Response, relayed: Relayed) -> Response {
-    if let Some(parser) = relayed.parser {
-        response.headers_mut().insert(symphony::HEADER, parser);
-    }
-    if let Some(IssuedHeader(name, value)) = relayed.issued {
+/// Return an issued session ID under the header its placement policy selected.
+pub(crate) fn with_issued_session(
+    mut response: Response,
+    issued: Option<IssuedHeader>,
+) -> Response {
+    if let Some(IssuedHeader(name, value)) = issued {
         response.headers_mut().insert(name, value);
     }
     response

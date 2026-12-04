@@ -848,6 +848,14 @@ impl Format {
     /// a table whose turn ends at a stop token writes nothing after the call. `None` as for
     /// [`Self::grammar`].
     pub fn grammar_for(&self, tools: &[Tool], options: Options) -> Option<Grammar> {
+        // A mixed pair has no single model-defined layout for the thought and the
+        // call. A forced choice can still use the JSON schema after the thought.
+        if self.thought_reader().is_some()
+            && options.reasoning_open
+            && options.start != GrammarStart::AfterReasoning
+        {
+            return None;
+        }
         self.calls_from(tools, options, None)
     }
 
@@ -1319,8 +1327,13 @@ impl Format {
     /// two questions rest on one walk: a caller that asks both asks this and replays the prompt
     /// once.
     pub fn left_inside(&self, prompt: &str) -> Option<Emits> {
+        if let Some(thought) = self.thought_reader() {
+            return thought.left_inside(prompt);
+        }
         let state = self.prompt_state(prompt);
-        if self.emits(state) == Emits::Reasoning {
+        if self.emits(state) == Emits::Reasoning
+            || (self.start().is_some() && self.reasoning_open(prompt))
+        {
             Some(Emits::Reasoning)
         } else if state != 0 && self.answer_state() == Some(state) {
             Some(Emits::Content)

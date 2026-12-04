@@ -17,6 +17,8 @@
 //!
 //! Notes on what this module decides, and on what it leaves open: `docs/engine.md`.
 
+mod channels;
+
 use std::{
     borrow::Cow,
     collections::{HashSet, VecDeque},
@@ -61,6 +63,8 @@ enum Closed {
 #[repr(C)]
 pub struct Engine {
     scanner: Scanner,
+    channels: Option<Box<channels::Channels>>,
+    generated_opener: Option<usize>,
     /// The table, shared with every engine that runs it.
     format: Arc<Format>,
     /// The request's tools, which type a tagged call's values and say which functions a call may
@@ -308,6 +312,12 @@ pub(crate) trait CallAssembler: std::fmt::Debug + Send + Sync {
     /// as before, and a shaped call's envelope reads the word from the declared record it is
     /// fed with, its reader being made where none stands.
     fn start_at_name(&mut self) {}
+
+    /// A call being assembled inside a quoted argument. Some bare lists defer
+    /// their first event until the complete call is known.
+    fn in_argument_literal(&self) -> bool {
+        false
+    }
 
     /// The table's ignored terminal arrived inside the call. Its bytes are the engine's to place
     /// ([`Region`]): dropped where it stands when the assembler holds nothing, else placed where
@@ -578,6 +588,10 @@ impl Engine {
         let at_turn_start = format.start().is_some();
         let mut engine = Self {
             scanner: format.scanner(),
+            channels: format
+                .thought_reader()
+                .map(|thought| channels::Channels::new(thought, ids)),
+            generated_opener: format.generated_opener,
             format,
             declared,
             names: None,
@@ -1044,6 +1058,7 @@ impl Engine {
     /// Text of the state the engine is in: borrowed from the delta when it came whole or the scan
     /// cut it from the delta alone, owned when the engine held, joined or re-scanned it.
     fn text<'d>(&mut self, text: Cow<'d, str>, out: &mut Events<'d>) {
+        self.generated_opener = None;
         if self.json_answer && self.emits() == Emits::Content && self.in_json() {
             if self.format.hands_on_json(self.state) {
                 self.hold_handed(&text);
@@ -1515,6 +1530,15 @@ impl Engine {
     /// a request's schema forces it is the value's text
     /// ([`CallAssembler::markers_are_text`]).
     fn terminal(&mut self, index: usize, out: &mut Events) {
+        if self.generated_opener.take() == Some(index) {
+            out.push(Event::Dropped {
+                text: self
+                    .tokens
+                    .text(self.format.terminal_text(index).to_owned()),
+                why: DropReason::Wrapper,
+            });
+            return;
+        }
         if self.quoted() {
             // Inside a string of the JSON answer: the answer's text, no row and no count, a
             // terminal the table ignores included ([`Self::reads_json_answer`]).
@@ -2005,6 +2029,9 @@ impl Engine {
     /// row. An arguments state is not entered from the prompt: the engine rests where the turn
     /// started.
     fn seed(&mut self, prompt: &str, out: &mut Events) {
+        if !prompt.is_empty() {
+            self.generated_opener = None;
+        }
         let Replay {
             state,
             at_turn_start,
@@ -2117,6 +2144,36 @@ fn header_bytes(moved: Option<Pending>) -> Option<String> {
 
 impl Parser for Engine {
     fn feed<'d>(&mut self, input: Input<'d>, out: &mut Events<'d>) -> Result<(), ParseError> {
+        if let Some(mut channels) = self.channels.take() {
+            let result = channels.feed(self, input, out);
+            self.channels = Some(channels);
+            return result;
+        }
+        self.feed_table(input, out)
+    }
+}
+
+impl Engine {
+    fn feed_text<'d>(&mut self, text: &'d str, out: &mut Events<'d>) {
+        // A delta that is text whole, with no header pending, is taken as the one piece
+        // the scan would make of it, without the scan and the piece.
+        if self.pending.is_none() && self.scanner.reads_as_text(text) {
+            if !text.is_empty() {
+                self.place_text(Cow::Borrowed(text), out);
+            }
+            return;
+        }
+        let scanned = self.scanner.feed(text);
+        // One piece of text (after a held byte, or before one held now) is taken as
+        // [`Self::place`] would take it, without the piece, like a delta read as text.
+        match scanned.whole_text() {
+            Some(whole) if self.pending.is_none() => self.place_text(whole, out),
+            _ => self.run(&scanned, None, out),
+        }
+        self.scanner.reclaim(scanned);
+    }
+
+    fn feed_table<'d>(&mut self, input: Input<'d>, out: &mut Events<'d>) -> Result<(), ParseError> {
         match input {
             Input::Prompt { text, .. } => {
                 if self.stage != Stage::Fresh {
@@ -2134,22 +2191,7 @@ impl Parser for Engine {
                 }
                 self.stage = Stage::Streaming;
                 self.tokens.note(text, spans);
-                // A delta that is text whole, with no header pending, is taken as the one piece
-                // the scan would make of it, without the scan and the piece.
-                if self.pending.is_none() && self.scanner.reads_as_text(text) {
-                    if !text.is_empty() {
-                        self.place_text(Cow::Borrowed(text), out);
-                    }
-                    return Ok(());
-                }
-                let scanned = self.scanner.feed(text);
-                // One piece of text (after a held byte, or before one held now) is taken as
-                // [`Self::place`] would take it, without the piece, like a delta read as text.
-                match scanned.whole_text() {
-                    Some(whole) if self.pending.is_none() => self.place_text(whole, out),
-                    _ => self.run(&scanned, None, out),
-                }
-                self.scanner.reclaim(scanned);
+                self.feed_text(text, out);
                 Ok(())
             }
             Input::End { finish } => {

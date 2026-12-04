@@ -265,6 +265,23 @@ impl Shape {
 }
 
 impl Scanner {
+    /// A quoted value of the arguments member, including when it precedes the
+    /// name. The same incremental scanner handles escapes and nested objects.
+    pub(super) fn in_argument_literal(&self) -> bool {
+        matches!(
+            self.stage,
+            Stage::Value {
+                key: Member::Arguments,
+                shape: Shape::String { .. }
+                    | Shape::Container {
+                        in_string: true,
+                        ..
+                    },
+                ..
+            }
+        )
+    }
+
     /// What the text so far reveals.
     pub fn found(&self) -> &Outline {
         &self.found
