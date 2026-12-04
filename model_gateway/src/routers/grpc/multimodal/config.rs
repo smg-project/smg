@@ -750,7 +750,9 @@ impl MultimodalComponents {
     /// to the shared `MultimodalConfigRegistry` owned by `AppContext`.
     /// `settings` is the resolved flag > env > default bundle. The media
     /// connector is taken from `shared_connector` where one is set there, and
-    /// set there when these components build.
+    /// set there when these components build, so every call that shares one
+    /// `shared_connector` must pass the same `settings`: a connector taken
+    /// from it enforces the settings it was built from.
     pub fn with_shared_connector(
         config_registry: Arc<MultimodalConfigRegistry>,
         image_limit_override: Option<usize>,
@@ -836,7 +838,8 @@ impl MultimodalComponents {
             .transpose()?;
 
         // The next router of the context takes it: set only here, where the
-        // components built, so a router that fails leaves no connector behind.
+        // components built, so a components build that fails leaves no
+        // connector behind.
         let media_connector = Arc::clone(shared_connector.get_or_init(|| media_connector));
         Ok(Self {
             media_connector,
