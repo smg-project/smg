@@ -143,6 +143,7 @@ fn stated_demands(demands: Demands) -> Option<proto::Demands> {
         input_window,
         output_window,
         decoding,
+        realtime,
     } = demands;
     (!demands.is_none()).then(|| proto::Demands {
         runtime,
@@ -157,6 +158,7 @@ fn stated_demands(demands: Demands) -> Option<proto::Demands> {
         input_window,
         output_window,
         decoding: u32::from(decoding),
+        realtime,
     })
 }
 
@@ -280,7 +282,8 @@ const fn behind(demand: UnmetDemand) -> Option<UnmetDemand> {
         UnmetDemand::References => Some(UnmetDemand::Pipeline),
         UnmetDemand::Pipeline => Some(UnmetDemand::Window),
         UnmetDemand::Window => Some(UnmetDemand::Decoding),
-        UnmetDemand::Decoding => None,
+        UnmetDemand::Decoding => Some(UnmetDemand::Realtime),
+        UnmetDemand::Realtime => None,
     }
 }
 

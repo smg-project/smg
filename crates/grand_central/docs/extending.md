@@ -61,7 +61,7 @@ Validation then refuses a spec that names that stage.
 | `decode-vision` | `encode-column` | `encode-scope` | `decode-later` |
 | `encode-items` | `admits` | `budget` | `controller` |
 | `profile-override` | `shadow-frames` | `binding-labels` | `admission` |
-| `admission-closed` | `admission-limit` | | |
+| `admission-closed` | `admission-limit` | `realtime` | |
 
 ### What a host says on its catalog
 

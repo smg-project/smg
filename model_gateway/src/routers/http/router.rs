@@ -545,8 +545,13 @@ impl Router {
     /// alone. This future lies inside the selection's own, which every
     /// set-up polls, with no engine too.
     ///
-    /// The route's rule crosses in no frame: the controller picks among
-    /// every single worker of the model it knows. Where the answer is
+    /// The ask states the route's rule as the set-up's one hard demand, a
+    /// worker that takes a realtime session
+    /// ([`placement::Asking::ask_realtime`]). A controller that reads the
+    /// demand picks among such workers alone, and sheds a model that has
+    /// none under `realtime`. One built before the demand reads none of
+    /// it, and picks among every single worker of the model it knows. So
+    /// the rule holds the answer too. Where the answer is
     /// placed, the first of its targets that advertises the `realtime`
     /// label is taken: the pick, or one of its alternates. An answer none
     /// of whose targets advertises it is given up: the controller hears
@@ -603,7 +608,10 @@ impl Router {
                 own.select_single_uncounted(workers, policies, model_id, pool, inputs, stated, None)
             }
             placement::Decider::Controller(asking) => {
-                let answer = Some(self.ask_worker(&asking, model_id, &inputs, stated()).await);
+                // The ask alone states the set-up's demand: the gateway's
+                // own engine is handed the rule itself, and no demand.
+                let ask = asking.ask_realtime(workers, model_id, pool, &inputs, stated());
+                let answer = Some(ask.await);
                 // Stated again behind the wait, under the spec in force
                 // then, as a typed request is. The placer is the asking's
                 // own: the engine that places is the one that asked.

@@ -458,6 +458,7 @@ fn a_requests_demands_cross_the_wire_part_by_part() {
         input_window: 4_096,
         output_window: 512,
         decoding: 255,
+        realtime: true,
     };
     let stated = proto::Demands {
         runtime: 7,
@@ -466,6 +467,7 @@ fn a_requests_demands_cross_the_wire_part_by_part() {
         input_window: 4_096,
         output_window: 512,
         decoding: 255,
+        realtime: true,
     };
     assert_eq!(read(whole), (Some(stated), whole));
     // One part alone is a demand: it is stated, and comes back alone.
@@ -494,6 +496,10 @@ fn a_requests_demands_cross_the_wire_part_by_part() {
         },
         Demands {
             decoding: 1,
+            ..none
+        },
+        Demands {
+            realtime: true,
             ..none
         },
     ];
@@ -694,6 +700,7 @@ fn a_shed_keeps_a_demands_stage_and_reads_a_documents_stage_as_the_controllers()
         UnmetDemand::Pipeline,
         UnmetDemand::Window,
         UnmetDemand::Decoding,
+        UnmetDemand::Realtime,
     ] {
         assert_eq!(read(demand.stage()), demand.stage(), "{demand:?}");
     }
