@@ -772,10 +772,10 @@ fn under_the_switch_a_special_token_glued_from_parts_reads_as_text() {
 }
 
 /// Under `sanitize_control_tokens` the special tokens a template writes
-/// between the parts of one message keep their ids where those parts spell
-/// a special token together: only the template writes between two parts.
+/// between the parts of one message read as text where those parts spell a
+/// special token together: they stand between the two marks of that token.
 #[test]
-fn under_the_switch_a_token_the_template_writes_between_glued_parts_keeps_its_id() {
+fn under_the_switch_a_token_the_template_writes_between_glued_parts_reads_as_text() {
     let template = "{%- for part in messages[0]['content'] -%}\
                     <s>{{- part['text'] -}}<e>\
                     {%- endfor -%}";
@@ -790,7 +790,7 @@ fn under_the_switch_a_token_the_template_writes_between_glued_parts_keeps_its_id
     assert_eq!(on_text, off_text);
     for token in ["<s>", "<e>"] {
         assert_eq!(count(&off, &off_ids, token), 2);
-        assert_eq!(count(&on, &on_ids, token), 2);
+        assert_eq!(count(&on, &on_ids, token), 1);
     }
 }
 

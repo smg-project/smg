@@ -125,9 +125,19 @@ fn render_with(
         json!({"role": "user", "content": content}),
         json!({"role": "assistant", "content": "x"}),
     ];
+    encoded(checkpoint, &messages, params)
+}
+
+/// `messages` rendered under `params`: the text, its ids, and whether the
+/// prompt encodes from its text.
+fn encoded(
+    checkpoint: &Checkpoint,
+    messages: &[serde_json::Value],
+    params: ChatTemplateParams<'_>,
+) -> (String, Vec<u32>, bool) {
     let tok = &checkpoint.tokenizer;
     let rendered = tok
-        .apply_chat_template_with_encoding(&messages, params, None)
+        .apply_chat_template_with_encoding(messages, params, None)
         .unwrap();
     let from_text = matches!(rendered.encoding, PromptEncoding::FromText);
     let ids = match rendered.encoding {
@@ -437,6 +447,69 @@ fn a_compare_across_trimmed_whitespace_passes_each_mark_once() {
     // A mark and a drop each message, every one of them read.
     assert!(one >= 2 * 64, "{one}");
     assert!(two < 3 * one && four < 3 * two, "{one}, {two}, {four}");
+}
+
+/// [`TRIMS_BEHIND_A_CUT`] where a spelling stands behind the trimmed
+/// whitespace: the moved marks still pair around it, and the `<e>` the
+/// template writes right behind it keeps its id.
+#[test]
+fn a_spelling_behind_trimmed_whitespace_reads_as_text() {
+    let on = checkpoint_of(TRIMS_BEHIND_A_CUT, Some(true), false, true);
+    let off = checkpoint_of(TRIMS_BEHIND_A_CUT, None, false, true);
+    let (text, ids, from_text) = render(&on, "a<k> <e>");
+    let (off_text, off_ids, _) = render(&off, "a<k> <e>");
+    assert_eq!(text, off_text);
+    assert!(!from_text);
+    assert_eq!(specials(&ids) + 1, specials(&off_ids));
+    assert_eq!(ids.iter().filter(|&&id| id == 2).count(), 2);
+}
+
+/// A template that writes the first string where it is `<t>` alone, and
+/// else a `<t>` of its own, a space and what follows the first `<t>`.
+const WRITES_A_TOKEN_AHEAD_OF_A_SPACE: &str =
+    "{% set c = messages[0]['content'] %}{{ c if c == '<t>' else '<t> ' ~ c.split('<t>')[1] }}";
+
+/// No trim leaves whitespace between a mark and the spelling it marks: the
+/// renders part there, and the spelling reads as text.
+#[test]
+fn whitespace_ahead_of_a_close_mark_parts_the_renders() {
+    let on = checkpoint_of(WRITES_A_TOKEN_AHEAD_OF_A_SPACE, Some(true), false, true);
+    let (text, ids, from_text) = render(&on, "<t>");
+    assert_eq!(text, "<t>");
+    assert!(!from_text);
+    assert_eq!(ids, as_text(&on, "<t>"));
+}
+
+/// [`WRITES_A_TOKEN_AHEAD_OF_A_SPACE`] with a space behind the rest it cut.
+const WRITES_A_TOKEN_AHEAD_OF_TWO_SPACES: &str =
+    "{% set c = messages[0]['content'] %}{{ c if c == '<t>' else '<t> ' ~ c.split('<t>')[1] ~ ' ' }}";
+
+/// Whitespace on both sides of a close mark, dropped at once, still stands
+/// between that mark and the spelling it marks: the renders part.
+#[test]
+fn whitespace_on_both_sides_of_a_close_mark_parts_the_renders() {
+    let on = checkpoint_of(WRITES_A_TOKEN_AHEAD_OF_TWO_SPACES, Some(true), false, true);
+    let (text, ids, from_text) = render(&on, "<t>");
+    assert_eq!(text, "<t>");
+    assert!(!from_text);
+    assert_eq!(ids, as_text(&on, "<t>"));
+}
+
+/// A template that joins the strings of the first message and writes what
+/// follows the last `<t>` they spell, between a `<s>` and an `<e>` of its own.
+const JOINS_AND_CUTS: &str = "<s>{{ (messages[0]['content'] | join).split('<t>')[-1] }}<e>";
+
+/// A token neighbouring strings spell together stands whole between its two
+/// marks, so a template that joins the strings meets it whole: a cut at it
+/// leaves the renders alike, and the tokens the template writes keep their
+/// ids.
+#[test]
+fn a_template_that_joins_the_strings_and_cuts_at_a_glued_token_keeps_its_own() {
+    let on = checkpoint_of(JOINS_AND_CUTS, Some(true), false, true);
+    let messages = [json!({"role": "user", "content": ["x<t", ">y"]})];
+    let (text, ids, _) = encoded(&on, &messages, ChatTemplateParams::default());
+    assert_eq!(text, "<s>y<e>");
+    assert_eq!(specials(&ids), 2);
 }
 
 /// [`TEMPLATE`] with every turn written by a macro an output calls.

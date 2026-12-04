@@ -98,39 +98,21 @@ impl Sanitized {
     /// template that cuts the string can leave any of them), between the two
     /// marks of this process, each followed by the number of that spelling
     /// (`next`, counted up for every spelling), and each one neighbouring
-    /// pieces spell together (see [`Self::glued`]) as its share of each
-    /// piece between two marks, each share with a number of its own; the id
-    /// of each such token goes to `spelled`, at the index of each number.
+    /// pieces spell together (see [`Self::glued`])
+    /// from the open mark in its first piece to the close mark in its last,
+    /// with a number of its own; the id of each such token goes to
+    /// `spelled`, at the index of its number.
     pub(super) fn marked(&self, value: &Value, next: &mut usize, spelled: &mut Vec<u32>) -> Value {
         match value {
             Value::String(text) => Value::String(self.marked_text(text, next, spelled)),
             Value::Array(items) => {
                 let mut seams = Vec::new();
                 for glued in self.glued(items) {
-                    // Only the template writes between two pieces: a token
-                    // it writes there stands outside every pair.
-                    let shares = items
-                        .iter()
-                        .enumerate()
-                        .take(glued.close.0 + 1)
-                        .skip(glued.open.0);
-                    for (index, item) in shares {
-                        let start = if index == glued.open.0 {
-                            glued.open.1
-                        } else {
-                            0
-                        };
-                        let end = if index == glued.close.0 {
-                            glued.close.1
-                        } else {
-                            piece(item).map_or(0, str::len)
-                        };
-                        let number = number(*next);
-                        *next += 1;
-                        spelled.push(glued.id);
-                        seams.push((index, start, true, number.clone()));
-                        seams.push((index, end, false, number));
-                    }
+                    let number = number(*next);
+                    *next += 1;
+                    spelled.push(glued.id);
+                    seams.push((glued.open.0, glued.open.1, true, number.clone()));
+                    seams.push((glued.close.0, glued.close.1, false, number));
                 }
                 // In item order, the seams of one item in the order they came.
                 seams.sort_by_key(|seam| seam.0);
@@ -350,8 +332,10 @@ impl Sanitized {
     /// template that trims a string it cut at a spelling meets the mark
     /// first and keeps the whitespace behind it. Each mark moves back by the
     /// whitespace dropped ahead of it, so it keeps its place among the other
-    /// bytes. `None` where the two differ otherwise, or where a special
-    /// token the matcher finds in either holds whitespace.
+    /// bytes. `None` where the two differ otherwise, where a dropped byte
+    /// stands ahead of a close mark or behind an open mark of its run (no
+    /// trim leaves whitespace between a mark and the spelling it marks), or
+    /// where a special token the matcher finds in either holds whitespace.
     fn aligned<'a>(
         &self,
         unmarked: &str,
@@ -374,6 +358,8 @@ impl Sanitized {
         let mut drops: Vec<(usize, usize)> = Vec::new();
         let mut run = 0..0;
         let mut first = 0;
+        // The last close mark and the first open mark of that run.
+        let (mut last_close, mut first_open): (Option<usize>, Option<usize>) = (None, None);
         let (mut i, mut j) = (0, 0);
         while i < u.len() {
             if j < t.len() && u[i] == t[j] {
@@ -403,11 +389,24 @@ impl Sanitized {
                         _ => return None,
                     }
                 }
+                (last_close, first_open) = (None, None);
+                for mark in found[first..].iter().take_while(|mark| mark.at <= end) {
+                    #[cfg(test)]
+                    count_aligned_step();
+                    if mark.open {
+                        first_open.get_or_insert(mark.at);
+                    } else {
+                        last_close = Some(mark.at);
+                    }
+                }
                 run = start..end;
             }
             let mut k = i;
             while k < run.end && !(j < t.len() && u[k] == t[j]) {
                 k += 1;
+            }
+            if last_close.is_some_and(|at| at > i) || first_open.is_some_and(|at| at < k) {
+                return None;
             }
             drops.push((i, k - i));
             i = k;
