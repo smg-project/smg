@@ -12,7 +12,8 @@ use tokio::task::JoinHandle;
 use super::{
     error::{MediaConnectorError, MultiModalError, MultiModalResult},
     media::{
-        FetchSource, FrameSampling, ImageFetchConfig, MediaConnector, MediaSource, VideoFetchConfig,
+        FetchSource, FrameSampling, ImageFetchConfig, MediaConnector, MediaSource,
+        VideoFetchConfig, VideoFrameBounds,
     },
     types::{
         ImageDetail, MediaContentPart, Modality, MultiModalData, MultiModalUUIDs, TrackedMedia,
@@ -285,6 +286,7 @@ pub struct AsyncMultiModalTracker {
     /// keeps the connector default.
     default_video_sample_fps: Option<f64>,
     video_frame_sampling: FrameSampling,
+    video_frame_bounds: VideoFrameBounds,
     /// The policy the fetched image frames decode an alpha channel under (see
     /// [`TransparencyPolicy`]); `KeepAlpha` unless the request's processing
     /// stage set the destination engine's.
@@ -304,6 +306,7 @@ impl AsyncMultiModalTracker {
             first_slot: HashMap::new(),
             default_video_sample_fps: None,
             video_frame_sampling: FrameSampling::default(),
+            video_frame_bounds: VideoFrameBounds::default(),
             image_transparency: TransparencyPolicy::KeepAlpha,
             minimax_image_resize: false,
             minimax_sglang_resize: false,
@@ -362,6 +365,13 @@ impl AsyncMultiModalTracker {
     /// Place sampled video frames the way the model's reference does.
     pub fn with_video_frame_sampling(mut self, sampling: FrameSampling) -> Self {
         self.video_frame_sampling = sampling;
+        self
+    }
+
+    /// Hold a video's sampled frame count to these bounds (the model's
+    /// reference's) instead of the connector's.
+    pub fn with_video_frame_bounds(mut self, bounds: VideoFrameBounds) -> Self {
+        self.video_frame_bounds = bounds;
         self
     }
 
@@ -580,12 +590,20 @@ impl AsyncMultiModalTracker {
         fps: Option<f64>,
         max_long_side_pixel: Option<u32>,
     ) -> MultiModalResult<()> {
-        let mut cfg = video_fetch_config(
-            fps,
-            max_long_side_pixel,
-            self.default_video_sample_fps,
-            self.video_frame_sampling,
-        )?;
+        let VideoFrameBounds {
+            min_frames,
+            max_frames,
+        } = self.video_frame_bounds;
+        let mut cfg = VideoFetchConfig {
+            min_frames,
+            max_frames,
+            ..video_fetch_config(
+                fps,
+                max_long_side_pixel,
+                self.default_video_sample_fps,
+                self.video_frame_sampling,
+            )?
+        };
         let sglang = self.minimax_sglang_resize;
         let aligned = self.minimax_image_resize;
         let key = FetchSettings::video(&cfg, sglang);
@@ -1003,6 +1021,82 @@ mod repeat_tests {
         let connector = MediaConnector::new(http_client_builder(), MediaConnectorConfig::default())
             .expect("default connector");
         AsyncMultiModalTracker::new(Arc::new(connector))
+    }
+
+    /// The model's frame bounds hold the clip's sampled count: 8 s at 8 fps
+    /// sampled at 2 fps under the rounded even rule is 16 frames under the
+    /// connector's bounds, 10 under a cap of 10 and 20 under a floor of 20,
+    /// each its own identity. Runs where ffmpeg and ffprobe are installed,
+    /// skips elsewhere.
+    #[tokio::test]
+    async fn video_frame_bounds_hold_the_sampled_frame_count() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        if !video_tools_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=64x48:rate=8",
+                "-t",
+                "8",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let url = format!(
+            "data:video/mp4;base64,{}",
+            STANDARD.encode(std::fs::read(path).unwrap())
+        );
+        let mut identities = std::collections::HashSet::new();
+        for (bounds, expected) in [
+            (VideoFrameBounds::default(), 16),
+            (
+                VideoFrameBounds {
+                    min_frames: 4,
+                    max_frames: 10,
+                },
+                10,
+            ),
+            (
+                VideoFrameBounds {
+                    min_frames: 20,
+                    max_frames: 768,
+                },
+                20,
+            ),
+        ] {
+            let mut tracker = tracker()
+                .with_video_frame_sampling(FrameSampling::EvenRounded)
+                .with_video_frame_bounds(bounds);
+            tracker
+                .push_part(MediaContentPart::VideoUrl {
+                    url: url.clone().into(),
+                    uuid: None,
+                    fps: None,
+                    max_long_side_pixel: None,
+                })
+                .unwrap();
+            let output = tracker.finalize().await.unwrap();
+            let TrackedMedia::Video(clip) = &output.data[&Modality::Video][0] else {
+                panic!("video expected");
+            };
+            assert_eq!(
+                clip.rgb_video().unwrap().frames.len(),
+                expected,
+                "{bounds:?}"
+            );
+            assert!(identities.insert(clip.hash.clone()), "{bounds:?}");
+        }
     }
 
     /// Workers drain failed siblings; default router processing still returns errors promptly.

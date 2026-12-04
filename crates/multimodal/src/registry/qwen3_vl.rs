@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use crate::{
     encoder_inputs::{ModelSpecificValue, PreprocessedEncoderInputs},
-    media::FrameSampling,
+    media::{FrameSampling, VideoFrameBounds},
     registry::{
         layouts::grid_patch_layouts_for, MediaItemInfo, ModelMetadata, ModelProcessorSpec,
         ModelRegistryError, RegistryResult,
@@ -12,6 +12,9 @@ use crate::{
     types::{EncoderFieldLayouts, Modality, PromptReplacement, TokenId, VideoSamplingInfo},
     vision::{PreProcessorConfig, Qwen3VLProcessor, VisionPreProcessor},
 };
+
+/// The most frames vLLM's video loader for the family hands its processor.
+const LOADER_MAX_FRAMES: usize = 768;
 
 pub(super) struct Qwen3VLVisionSpec;
 
@@ -402,6 +405,28 @@ impl ModelProcessorSpec for Qwen3VLVisionSpec {
         FrameSampling::EvenRounded
     }
 
+    /// The reference video processor's `min_frames` and `max_frames`, 4 and
+    /// 768 unless the config states others; vLLM's loader for the family
+    /// holds the cap to its own 768, and its clamp lets the cap win over a
+    /// floor above it. A floor of 0 reads as 1, the least the connector
+    /// samples: the two differ only on a clip too short for one frame at the
+    /// rate, which vLLM's loader leaves empty and then fails to decode.
+    fn video_frame_bounds(&self, config: &PreProcessorConfig) -> VideoFrameBounds {
+        let defaults = VideoFrameBounds::default();
+        let max_frames = config
+            .get_extra::<usize>("max_frames")
+            .unwrap_or(defaults.max_frames)
+            .min(LOADER_MAX_FRAMES);
+        let min_frames = config
+            .get_extra::<usize>("min_frames")
+            .unwrap_or(defaults.min_frames)
+            .clamp(1, max_frames.max(1));
+        VideoFrameBounds {
+            min_frames,
+            max_frames,
+        }
+    }
+
     fn encoder_field_layouts_for(&self, modality: Modality) -> EncoderFieldLayouts {
         // One layout per modality. A video batch carries `patches_per_video`
         // and `video_grid_thw` and no image tensor at all, so slicing its
@@ -423,10 +448,10 @@ mod tests {
 
     use crate::{
         encoder_inputs::ModelSpecificValue,
-        media::FrameSampling,
+        media::{FrameSampling, VideoFrameBounds},
         registry::{
-            test_helpers::*, MediaItemInfo, ModelMetadata, ModelRegistry, ModelRegistryError,
-            Tokenizer,
+            test_helpers::*, MediaItemInfo, ModelMetadata, ModelProcessorSpec, ModelRegistry,
+            ModelRegistryError, Tokenizer,
         },
         types::{FieldLayout, ImageSize, Modality, TokenId, VideoSamplingInfo},
         vision::PreProcessorConfig,
@@ -769,6 +794,55 @@ mod tests {
                 limit: 1,
                 requested: 2,
             })
+        );
+    }
+
+    /// The video processor config's `min_frames` and `max_frames` bound the
+    /// sampled count, 4 and 768 where it states none; the cap never passes
+    /// the loader's 768, and the floor never passes the cap.
+    #[test]
+    fn qwen3_vl_frame_bounds_follow_the_video_processor_config() {
+        let bounds = |json: &str| {
+            super::Qwen3VLVisionSpec
+                .video_frame_bounds(&PreProcessorConfig::from_json(json).expect("config"))
+        };
+        assert_eq!(bounds("{}"), VideoFrameBounds::default());
+        assert_eq!(
+            bounds(r#"{"min_frames":8,"max_frames":384}"#),
+            VideoFrameBounds {
+                min_frames: 8,
+                max_frames: 384,
+            }
+        );
+        assert_eq!(
+            bounds(r#"{"max_frames":1024}"#),
+            VideoFrameBounds {
+                min_frames: 4,
+                max_frames: 768,
+            }
+        );
+        // The loader's clamp, `min(max(n, min_frames), max_frames)`, takes
+        // the cap where the floor is above it.
+        assert_eq!(
+            bounds(r#"{"max_frames":2}"#),
+            VideoFrameBounds {
+                min_frames: 2,
+                max_frames: 2,
+            }
+        );
+        assert_eq!(
+            bounds(r#"{"min_frames":800,"max_frames":1000}"#),
+            VideoFrameBounds {
+                min_frames: 768,
+                max_frames: 768,
+            }
+        );
+        assert_eq!(
+            bounds(r#"{"min_frames":0}"#),
+            VideoFrameBounds {
+                min_frames: 1,
+                max_frames: 768,
+            }
         );
     }
 

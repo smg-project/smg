@@ -1,5 +1,5 @@
 use crate::{
-    media::{FrameSampling, VideoFetchConfig},
+    media::{FrameSampling, VideoFetchConfig, VideoFrameBounds},
     types::TransparencyPolicy,
 };
 
@@ -112,18 +112,26 @@ pub fn hash_video_with_sampling(
 /// [`hash_video_with_sampling`] for the frames a clip decodes to under `cfg`:
 /// a rate stated for the engine's loader ([`VideoFetchConfig::loader_fps`])
 /// moves the picks of [`FrameSampling::UpTo`], so its 8 bytes join the digest
-/// there. With none stated, and under every other placement, the digest is
-/// the one [`hash_video_with_sampling`] gives.
+/// there. Frame bounds other than the connector's move the picks of the
+/// rules that read them, so they join the digest too. With neither, the
+/// digest is the one [`hash_video_with_sampling`] gives.
 pub(crate) fn hash_video_with_config(raw_bytes: &[u8], cfg: &VideoFetchConfig) -> String {
     const DEFAULT_SAMPLE_FPS: f64 = 2.0;
     let VideoFetchConfig {
+        min_frames,
+        max_frames,
         sample_fps,
         max_long_side_pixel,
         sampling,
         loader_fps,
-        ..
     } = *cfg;
-    if max_long_side_pixel.is_none()
+    let bounds = VideoFrameBounds {
+        min_frames,
+        max_frames,
+    };
+    let default_bounds = bounds == VideoFrameBounds::default();
+    if default_bounds
+        && max_long_side_pixel.is_none()
         && sample_fps == DEFAULT_SAMPLE_FPS
         && sampling == FrameSampling::default()
     {
@@ -185,6 +193,11 @@ pub(crate) fn hash_video_with_config(raw_bytes: &[u8], cfg: &VideoFetchConfig) -
             hasher.update(&(temporal_patch_size as u64).to_le_bytes());
             hasher.update(&(max_frames as u64).to_le_bytes());
         }
+    }
+    if !default_bounds {
+        hasher.update(&[8]);
+        hasher.update(&(bounds.min_frames as u64).to_le_bytes());
+        hasher.update(&(bounds.max_frames as u64).to_le_bytes());
     }
     hasher.finalize().to_hex().to_string()
 }
@@ -284,6 +297,33 @@ mod video_sampling_hash_tests {
             under(FrameSampling::Interval, Some(1.0)),
             under(FrameSampling::Interval, None)
         );
+    }
+
+    /// Frame bounds other than the connector's have a digest of their own;
+    /// the connector's keep the digest a clip had before bounds were a
+    /// setting.
+    #[test]
+    fn frame_bounds_other_than_the_connectors_are_part_of_the_hash() {
+        let under = |sampling, min_frames, max_frames| {
+            hash_video_with_config(
+                CLIP,
+                &VideoFetchConfig {
+                    min_frames,
+                    max_frames,
+                    sampling,
+                    ..VideoFetchConfig::default()
+                },
+            )
+        };
+        for sampling in [FrameSampling::Even, FrameSampling::EvenRounded] {
+            assert_eq!(
+                under(sampling, 4, 768),
+                hash_video_with_sampling(CLIP, 2.0, None, sampling)
+            );
+            assert_ne!(under(sampling, 4, 384), under(sampling, 4, 768));
+            assert_ne!(under(sampling, 8, 768), under(sampling, 4, 768));
+            assert_ne!(under(sampling, 4, 384), under(sampling, 8, 384));
+        }
     }
 
     #[test]

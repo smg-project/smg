@@ -322,13 +322,39 @@ pub struct VideoFetchConfig {
 
 impl Default for VideoFetchConfig {
     fn default() -> Self {
+        let VideoFrameBounds {
+            min_frames,
+            max_frames,
+        } = VideoFrameBounds::default();
         Self {
-            min_frames: 4,
-            max_frames: 768,
+            min_frames,
+            max_frames,
             sample_fps: 2.0,
             max_long_side_pixel: None,
             sampling: FrameSampling::Even,
             loader_fps: None,
+        }
+    }
+}
+
+/// The floor and the cap of a clip's sampled frame count, as
+/// [`VideoFetchConfig`] carries them: read by the even rules
+/// ([`FrameSampling::Even`], [`FrameSampling::EvenRounded`], and
+/// [`FrameSampling::Interval`] on a clip whose rate is unknown, which it
+/// spreads by `Even`), and the floor by [`FrameSampling::SteppedGroups`]; the
+/// other rules carry their own cap or none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoFrameBounds {
+    pub min_frames: usize,
+    pub max_frames: usize,
+}
+
+impl Default for VideoFrameBounds {
+    /// The connector's own bounds, 4 and 768 frames.
+    fn default() -> Self {
+        Self {
+            min_frames: 4,
+            max_frames: 768,
         }
     }
 }

@@ -35,6 +35,7 @@ pub use error::{
 pub use media::{
     init_log_video_decode_timing, missing_video_decoder, FrameSampling, ImageFetchConfig,
     MediaConnector, MediaConnectorConfig, MediaSource, RawMedia, VideoFetchConfig,
+    VideoFrameBounds,
 };
 pub use registry::{
     EncoderInputFormat, MediaItemInfo, MediaPartOrder, ModelMetadata, ModelProcessorSpec,
