@@ -4884,7 +4884,9 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
     let mut sums = plain_f32(out_w * BAND * 4);
     let (sums, _) = sums.as_chunks_mut::<4>();
     let (sums, _) = sums.as_chunks_mut::<BAND>();
-    let mut out = plain_f32(strip * out_w * 3);
+    // The first strip pushes each row by its first tap, so no fill runs
+    // ahead of the rows; a later strip overwrites them in place.
+    let mut out = Vec::with_capacity(strip * out_w * 3);
     // The output rows done, and how many of them the strip holds.
     let (mut written, mut in_strip) = (0, 0);
     for (index, src) in data.chunks(BAND * in_w * 3).enumerate() {
@@ -4934,7 +4936,6 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
             if count != 0 && start + count > held {
                 break;
             }
-            let dst = &mut out[in_strip * row..][..row];
             // The taps' rows run to the window's end and on from its start.
             let first = start % kept;
             let wrapped = (first + count).saturating_sub(kept);
@@ -4943,15 +4944,26 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
                     .chunks_exact(row)
                     .chain(rows[..wrapped * row].chunks_exact(row)),
             );
-            match taps.next() {
-                Some((&weight, src)) => {
-                    for (d, &v) in dst.iter_mut().zip(src) {
-                        *d = weight * v;
-                    }
+            let base = in_strip * row;
+            let first = taps.next();
+            if out.len() == base {
+                match first {
+                    Some((&weight, src)) => out.extend(src.iter().map(|&v| weight * v)),
+                    None => out.resize(base + row, 0.0),
                 }
-                // A strip holds the rows of the strip before.
-                None => dst.fill(0.0),
+            } else {
+                let dst = &mut out[base..][..row];
+                match first {
+                    Some((&weight, src)) => {
+                        for (d, &v) in dst.iter_mut().zip(src) {
+                            *d = weight * v;
+                        }
+                    }
+                    // A strip holds the rows of the strip before.
+                    None => dst.fill(0.0),
+                }
             }
+            let dst = &mut out[base..][..row];
             for (&weight, src) in taps.by_ref().take(torch_aa_plain_until(count)) {
                 for (d, &v) in dst.iter_mut().zip(src) {
                     *d += weight * v;
@@ -8016,6 +8028,35 @@ mod tests {
             assert!(
                 matches!(got, Err(TransformError::ShapeError(_))),
                 "a strip of {strip} rows"
+            );
+        }
+    }
+
+    #[test]
+    fn the_strips_of_a_torch_bicubic_resize_are_the_rows_of_its_whole_output() {
+        let (width, height, out_w, out_h) = (7_u32, 5_u32, 3_u32, 6_u32);
+        let data: Vec<u8> = (0..width * height * 3)
+            .map(|i| u8::try_from(i * 37 % 251).unwrap())
+            .collect();
+        let weights = TorchAaBicubicWeights::new(width, height, out_w, out_h).unwrap();
+        let whole = weights.resize(&data).unwrap();
+        assert_eq!(whole.len(), (out_w * out_h * 3) as usize);
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        for strip in [1, 2, 3, 6] {
+            let mut strips = Vec::new();
+            let last = weights
+                .resize_strips(&data, strip, |done| strips.extend_from_slice(done))
+                .unwrap();
+            assert_eq!(bits(&strips), bits(&whole), "strips of {strip} rows");
+            assert_eq!(
+                last.len(),
+                strip * (out_w * 3) as usize,
+                "strips of {strip} rows"
+            );
+            assert_eq!(
+                bits(&last),
+                bits(&whole[whole.len() - last.len()..]),
+                "the last strip of {strip} rows"
             );
         }
     }
