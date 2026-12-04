@@ -96,3 +96,10 @@ fn opencv_takes_a_client_file_only_in_a_listed_container() {
         assert!(!opencv_takes_client_file(bytes), "{bytes:?}");
     }
 }
+
+/// A DSD stream file keeps its decode by the external decoder, which the
+/// audio decoder's rate bound names as the reader of DSD rates.
+#[test]
+fn a_dsd_stream_file_is_opened_by_its_demuxer() {
+    assert!(CLIENT_FILE_FORMATS.split(',').any(|name| name == "dsf"));
+}

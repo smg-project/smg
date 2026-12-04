@@ -5586,7 +5586,7 @@ impl FfmpegFrameArgs {
 /// The demuxers an ffmpeg or ffprobe run may open a client file with: the
 /// single-file containers the media pipeline takes.
 const CLIENT_FILE_FORMATS: &str =
-    "mov,matroska,avi,ogg,mpeg,mpegts,wav,flac,mp3,aiff,caf,aac,flv,asf,amr,gif";
+    "mov,matroska,avi,ogg,mpeg,mpegts,wav,flac,mp3,aiff,caf,aac,flv,asf,amr,dsf,gif";
 
 /// The options ahead of every client file an ffmpeg or ffprobe run reads:
 /// the file protocol alone and the demuxers of [`CLIENT_FILE_FORMATS`].
