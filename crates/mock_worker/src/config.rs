@@ -114,6 +114,14 @@ pub struct Config {
     /// Context length advertised to the gateway (`max_context_length`,
     /// `max_req_input_len`, `max_model_len`).
     pub context_length: u32,
+    /// Prompt tokens each image, audio or video part of an HTTP chat or
+    /// Messages request adds where the part stands among the tokens of its
+    /// text: what the prefill and the usage of a simulated or scripted answer
+    /// count for the item. The HTTP wires otherwise read a
+    /// prompt by its text alone (the gRPC wires get the prompt with its media
+    /// expanded by the gateway), so none is the default. Set, the HTTP
+    /// generate routes also take a body past axum's 2 MiB default.
+    pub media_tokens_per_item: u32,
     /// Largest gRPC message a worker decodes or encodes, in bytes. A gateway
     /// sends a prompt's token ids as one `Generate`, and a million of them are
     /// a few megabytes; tonic's own default (4 MiB) refuses that, while the
@@ -429,6 +437,7 @@ impl Default for Config {
             admin_port: None,
             drain_timeout: Duration::from_secs(5),
             context_length: 32768,
+            media_tokens_per_item: 0,
             grpc_max_message_bytes: usize::MAX,
             grpc_kv_events: true,
             kv_events_zmq_base_port: None,
@@ -585,6 +594,9 @@ impl Config {
                 }
                 "--context-length" => {
                     cfg.context_length = parse(value(&mut args, &flag)?, &flag)?;
+                }
+                "--media-tokens-per-item" => {
+                    cfg.media_tokens_per_item = parse(value(&mut args, &flag)?, &flag)?;
                 }
                 "--grpc-max-message-bytes" => {
                     cfg.grpc_max_message_bytes = parse(value(&mut args, &flag)?, &flag)?;
@@ -1327,6 +1339,9 @@ pub fn usage() -> String {
        --reserve-full-isl <bool>  admit a prompt only with KV room for all of it beyond its cached\n\
                                 blocks, head-of-line (vLLM's scheduler_reserve_full_isl; default true)\n\
        --context-length <n>     advertised context length (default 32768)\n\
+       --media-tokens-per-item <n>  prompt tokens each image, audio or video part of an HTTP chat\n\
+                                or Messages request adds where it stands; set, the generate\n\
+                                routes take a body past 2 MiB (default 0)\n\
        --kv-events-zmq-base-port <port>  vLLM-wire ZMQ KV-event publishers: worker i publishes\n\
                                 on base+2i (PUB) and replays on base+2i+1 (ROUTER) (default off)\n\
        --kv-events-replay <bool>  serve replay requests on the ROUTER port (default true)\n\
