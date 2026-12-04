@@ -77,6 +77,27 @@ pub(crate) fn asked_decode(decode_of: Option<u64>) -> Result<u64, Refusal> {
     }
 }
 
+/// The ticket a frame's request holds (`DecideRequest.ticket`), `0` where
+/// it holds none. A number of 0 is no ticket's and out of the field's
+/// range. So is a ticket on a frame that asks a lease's decode side
+/// (`decode_of`, as [`asked_decode`] read it): that frame is no request's
+/// first decision, and no admission holds it.
+#[cfg_attr(
+    not(feature = "controller"),
+    expect(
+        dead_code,
+        reason = "a controller's check reads it: no link states a ticket yet"
+    )
+)]
+#[inline(always)]
+pub(crate) fn asked_ticket(ticket: Option<u64>, decode_of: u64) -> Result<u64, Refusal> {
+    match ticket {
+        Some(0) => Err(Refusal::OutOfRange("ticket")),
+        Some(_) if decode_of != 0 => Err(Refusal::OutOfRange("ticket")),
+        asked => Ok(asked.unwrap_or(0)),
+    }
+}
+
 /// What the ranges of a frame's facts read as: its phase, the kind of its
 /// block hashes and its session key's fingerprint (`0` for a key carried
 /// plain, and for none). Refuses by the first field the record cannot

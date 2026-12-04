@@ -58,6 +58,9 @@ mod by_canary;
 mod document;
 pub(super) mod encode;
 mod hold;
+pub(crate) use hold::Asker;
+#[cfg(feature = "controller")]
+pub(crate) use tickets::Turned;
 mod keys;
 mod labels;
 pub(super) mod lent_trees;
@@ -101,8 +104,9 @@ pub use self::document::SpecHandle;
 #[cfg(feature = "controller")]
 pub(crate) use self::place::target as named_worker;
 use self::{
-    document::InForce,
+    document::{InForce, PairBeside},
     encode::EncodeLists,
+    hold::NoAsker,
     lists::{HandedLists, LentList},
     overlap::{Affinity, PoolAffinity},
     place::Made,
@@ -1722,7 +1726,7 @@ impl Loaded<'_, '_> {
         maker: &impl LendsLists,
         now: Instant,
     ) -> Result<(super::decision::Decision, Option<Shadowed>), DecisionRefused> {
-        self.decide_without_lease_beside(maker, now, None)
+        self.decide_without_lease_beside(maker, None, now, None)
     }
 
     /// [`Self::decide_without_lease`], lent `sides` for what a pair's
@@ -1737,6 +1741,22 @@ impl Loaded<'_, '_> {
     /// document that names no shadow, which pays one test of that word.
     /// An entry lent no room is the entry above.
     ///
+    /// The entry is stated `asker` too, by a host that states what the
+    /// admission step reads of the request's asker ([`Asker`]): a
+    /// controller, of each ask of a gateway. The step of a made single
+    /// request reads it, and so does a pair's ([`Self::pair_asked`]). It
+    /// reads the ticket the ask states, the word a new ticket's number is
+    /// minted under, and whether the gateway holds requests. With none the
+    /// asker is a host's own process, which carries no ticket through this
+    /// entry. A pair that step answers leaves the room as it found it: its
+    /// sides' shadows are asked where the pair is decided.
+    ///
+    /// A pair's first decision is judged here, ahead of that step and of
+    /// the pair's decision, under a document that turns an admission on
+    /// ([`pair::judge_first`]). The judge charges the pair's limits, so a
+    /// pair the step answers is charged as one that passes it. A pair that
+    /// a limit in `enforce` refuses is answered its shed, ahead of the step.
+    ///
     /// In line in its callers: the entry lent no room keeps the code it
     /// had.
     ///
@@ -1747,6 +1767,7 @@ impl Loaded<'_, '_> {
     pub(crate) fn decide_without_lease_beside(
         self,
         maker: &impl LendsLists,
+        asker: Option<&Asker>,
         now: Instant,
         sides: Option<&mut [Option<Shadowed>; 2]>,
     ) -> Result<(super::decision::Decision, Option<Shadowed>), DecisionRefused> {
@@ -1763,7 +1784,9 @@ impl Loaded<'_, '_> {
                     // The engine's own value of the list, asked of its
                     // cell.
                     let members = own.members_of(lent);
-                    Ok(own.decide_made(maker, None, &mut request, members, now, &mut said))
+                    let decided =
+                        own.decide_made(maker, None, asker, &mut request, members, now, &mut said);
+                    Ok(decided)
                 }
                 // A pair is decided at its prefill, over its host's two
                 // lists, and so is a request that hands an encode
@@ -1774,6 +1797,33 @@ impl Loaded<'_, '_> {
                 ) => {
                     let read = own.loads_read(maker);
                     let loads = read.snapshot();
+                    // A first decision is judged here where its document
+                    // turns an admission on, and charged its limits: the
+                    // pair's decision holds no judge. The judge stands
+                    // ahead of the hold, as at the engine's own call
+                    // ([`pair::decided`]). One the decision declines for
+                    // its wires is not judged.
+                    let (facts, wires) = (&request.facts, request.constraints.wire_modes);
+                    let refused = pair::judge_first(own, &lists, facts, wires, true, loads, now);
+                    // A pair that a limit of its admission refuses is
+                    // answered that shed: it is neither held nor decided.
+                    if let Some(refused) = refused {
+                        return Ok((refused, None));
+                    }
+                    // A pair of a band an admission holds is that
+                    // admission's to answer first, where the host states
+                    // who asks: a ticket or a refusal is the answer.
+                    let booking = match asker {
+                        Some(asker) if own.document.pair_beside == PairBeside::Holds => {
+                            let lent = maker.workers();
+                            match own.pair_asked(&request.facts, lent, asker, loads, now) {
+                                hold::Step::Go => None,
+                                hold::Step::Answer(decision) => return Ok((decision, None)),
+                                hold::Step::Booked(booking) => Some(booking),
+                            }
+                        }
+                        _ => None,
+                    };
                     let sends_to = |target: &_| maker.sends_to(target);
                     let counted = || maker.session_counted_under();
                     // The room for the sides' shadows is the caller's,
@@ -1785,7 +1835,7 @@ impl Loaded<'_, '_> {
                     let room = sides
                         .filter(|_| own.document.any_shadow)
                         .map(|said| (said, lends));
-                    Ok(pair::decide(
+                    let mut decision = pair::decide(
                         own,
                         &lists,
                         &mut request,
@@ -1796,7 +1846,13 @@ impl Loaded<'_, '_> {
                         sends_to,
                         counted,
                         room,
-                    ))
+                    );
+                    if let Some(booking) = booking {
+                        // Kept under the request's seed: the host moves
+                        // it under the lease it files.
+                        booking.keep_unfiled(own, &mut decision);
+                    }
+                    Ok(decision)
                 }
                 (Phase::Single | Phase::Prefill, _) => Ok(single::over_none(own, &request)),
                 // A request that stands alone and hands no list.
@@ -1807,6 +1863,39 @@ impl Loaded<'_, '_> {
             };
             decision.map(|decision| (decision, said))
         })
+    }
+
+    /// The admission step of a pair whose host states who asks
+    /// ([`Asker`]), ahead of the pair's decision: [`hold::pair`] over the
+    /// two lists the host lends. It is asked under a document one of
+    /// whose admissions keeps a booking, and answers for a band one of
+    /// them may hold. Every other request goes on, and so does one that
+    /// hands an encode request's three lists: no line reads that plan's
+    /// pools.
+    ///
+    /// Out of line and cold: a pair under a document that keeps no
+    /// booking pays one test of the document's byte for it.
+    #[cold]
+    #[inline(never)]
+    fn pair_asked<'m>(
+        self,
+        facts: &super::view::RequestFacts<'_>,
+        lent: WorkerLists<'m>,
+        asker: &Asker,
+        loads: Option<&Arc<LoadSnapshot>>,
+        now: Instant,
+    ) -> hold::Step<'m> {
+        let WorkerLists::Pair(lists) = lent else {
+            return hold::Step::Go;
+        };
+        if !self.document.holds_band(facts.priority) {
+            return hold::Step::Go;
+        }
+        let sides = [
+            self.members_of(lists.prefill),
+            self.members_of(lists.decode),
+        ];
+        hold::pair(self, facts, sides, None, Some(asker), loads, now)
     }
 
     /// A pair's decode decided again behind the prefill of `held`, the
@@ -1950,11 +2039,21 @@ impl Loaded<'_, '_> {
     /// ([`PoolMembers::asks_ahead`]), and one call out of line, which
     /// takes either road. A document none of whose stages reads a signal
     /// and none of whose bindings lists a label pays one test.
+    ///
+    /// `asker` is a controller's word of the ask, which the hold of an
+    /// admission reads on that call's road and no other decision does
+    /// ([`Self::decide_without_lease_beside`]). A host's own call hands a
+    /// value of no size for it ([`NoAsker`]), and so no word.
     #[inline]
-    fn decide_made<'a>(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a made request, its list, its maker and the request its call made, its asker, the instant and the shadow's word"
+    )]
+    fn decide_made<'a, 'k>(
         self,
         maker: &impl RequestMaker,
         late: Option<&Made<'_, '_>>,
+        asker: impl Into<Option<&'k Asker>>,
         request: &mut Request<'a>,
         members: &'a PoolMembers,
         now: Instant,
@@ -1971,7 +2070,7 @@ impl Loaded<'_, '_> {
         let spec = &self.document.spec;
         let (model, phase) = (request.facts.model, request.facts.phase);
         if self.document.asks_ahead && members.asks_ahead(spec, model, phase) {
-            return signals::decide(self, request, members, maker, late, loads, now, said);
+            return signals::decide(self, request, members, maker, late, asker, loads, now, said);
         }
         self.decide_with_loads(request, members, maker, late, loads, now, said)
     }
@@ -2355,7 +2454,8 @@ impl Loaded<'_, '_> {
                     _ => self.members_of(lent),
                 };
                 let mut said = None;
-                let decision = self.decide_made(maker, late, &mut request, members, now, &mut said);
+                let decision =
+                    self.decide_made(maker, late, NoAsker, &mut request, members, now, &mut said);
                 // What a shadow said is counted behind the lease's issue.
                 if let Some(said) = said {
                     let decided = with_shadow::issued(self, decision, &request, now, said);

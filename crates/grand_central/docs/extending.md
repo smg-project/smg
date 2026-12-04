@@ -119,7 +119,8 @@ This holds there in this build:
   Its retry hint is the wait in seconds, and zero says that no retry helps.
 
 - A request that hands a ticket back at the ticket's turn is charged no second time.
-  One that hands back any other ticket is a new arrival to the limits, as it is to the hold.
+  One that hands back any other ticket is a new arrival to the limits.
+  The hold takes it for one too, but answers again a ticket of its own admission that still waits.
 
 - `InProcess::decide_at` and `PairLists::decide` judge and charge at each decision.
   A host that asks one again for the same request states a later attempt, or the request is judged and charged again.

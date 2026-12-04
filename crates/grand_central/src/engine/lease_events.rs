@@ -36,7 +36,7 @@ use std::time::Instant;
 use super::{
     decision::{Decision, Target},
     decision_engine::HeldDecision,
-    framework::{Engine, Issuing, Stated},
+    framework::{admission::booked::Key, Engine, Issuing, Stated},
     view::{Session, WorkerId},
 };
 use crate::tracking::{
@@ -135,7 +135,7 @@ impl Stated for SingleSend<'_, '_> {
     }
 
     #[inline(always)]
-    fn booked(&self) -> Option<u64> {
+    fn booked(&self) -> Option<Key> {
         booked(self.held.decision, self.held.lease)
     }
 }
@@ -161,9 +161,9 @@ impl Stated for PairSend<'_> {
     }
 
     #[inline(always)]
-    fn booked(&self) -> Option<u64> {
+    fn booked(&self) -> Option<Key> {
         let pick = self.decision.pick()?;
-        pick.targets.booked().then_some(self.lease.id.0)
+        pick.targets.booked().then_some(Key::Lease(self.lease.id.0))
     }
 }
 
@@ -336,11 +336,11 @@ pub(crate) const fn pool_of(side: Side) -> u8 {
 /// It takes the two by themselves and not the held decision whole: a
 /// caller on a cold road that hands that value on by its address has it
 /// built in memory on its road in line too.
-pub(crate) fn booked(decision: &Decision, lease: &Lease) -> Option<u64> {
+pub(crate) fn booked(decision: &Decision, lease: &Lease) -> Option<Key> {
     let pick = decision.pick()?;
     pick.targets.booked().then_some(match lease.side {
-        Side::Single => pick.trace.seed,
-        Side::Prefill | Side::Decode | Side::Encode => lease.id.0,
+        Side::Single => Key::Seed(pick.trace.seed),
+        Side::Prefill | Side::Decode | Side::Encode => Key::Lease(lease.id.0),
     })
 }
 

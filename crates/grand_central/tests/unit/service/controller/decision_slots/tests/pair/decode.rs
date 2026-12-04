@@ -1152,7 +1152,7 @@ async fn taken_back_by_hand(store: &MemoryStore, lease: LeaseId) {
 fn issued_by_hand(bed: &Bed, frame: proto::DecideRequest) -> DecodeIssue {
     let request = checked(frame);
     let now = bed.script.taken;
-    let taken = DecisionCall::at(&request, GATEWAY, now, now).expect("budget is left");
+    let taken = DecisionCall::at(&request, GATEWAY, 1, now, now).expect("budget is left");
     let (mut frames, part, mut caught) = (Default::default(), Part::default(), false);
     let lease = request.decode_of().expect("a decode call's frame");
     let Reads { store, objects, .. } = &bed.reads;

@@ -13,8 +13,8 @@
 //! the standalone service refuses one that is on. An admission that
 //! keeps a booking, under `enforce` or under `log-only` at a `share`
 //! under 1, has its answer from the step that holds requests
-//! ([`super::hold`]). At an entry that issues no lease a pair takes that
-//! step under `log-only` alone, and its booking ends there
+//! ([`super::hold`]). At an entry that issues no lease a pair under
+//! `log-only` takes that step in its judge, and its booking ends there
 //! ([`pair_unleased`]). Under `log-only` at the whole share the judge runs
 //! that step's judgment here: it counts the answer and places the
 //! request at once. A document that turns no admission on runs none of
@@ -165,8 +165,11 @@ pub(super) fn judge<'m, const N: usize>(
     // The step of an admission that keeps no booking books none: its
     // answer is counted, and the request goes on to its decision. Each
     // caller asks the judge at its call's first ask alone, and such a
-    // step reads no ticket: it is handed no request of a call.
-    drop(hold::step(own, lines, facts, booked_on, None, now, false));
+    // step reads no ticket: it is handed no request of a call, and no
+    // asker's word.
+    drop(hold::step(
+        own, lines, facts, booked_on, None, None, now, false,
+    ));
     None
 }
 
@@ -296,12 +299,14 @@ pub(super) fn pair(
 /// ([`Tickets::turned_for`](super::tickets::Tickets::turned_for)): the
 /// ticket stands turned, and it is of the request's model and its pools,
 /// whichever admission the document in force names for it. A request that
-/// hands back any other ticket is the new arrival the hold takes it for,
-/// and is judged and charged as one. The file is read here and the hold
-/// takes the ticket behind: a host that hands a ticket back ahead of its
-/// turn may have that request charged twice, where the turn comes between
-/// the two, and two requests that hand one turned ticket back at once
-/// both pass here uncharged.
+/// hands back any other ticket is judged and charged as a new arrival.
+/// The hold takes it for one too, but for a ticket that still waits under
+/// the request's admission, which the hold answers again: that request is
+/// charged once more. The file is read here and the hold takes the ticket
+/// behind: a host that hands a ticket back ahead of its turn may have
+/// that request charged twice, where the turn comes between the two, and
+/// two requests that hand one turned ticket back at once both pass here
+/// uncharged.
 ///
 /// A pair's decode reaches no call of it: the decode asked again is
 /// decided behind the first decision its guard lends, and is judged
@@ -367,9 +372,11 @@ fn limited(retry_after_secs: u16, seed: u64, generation: u64) -> Decision {
 /// [`pair`] at an entry that is handed no call's request and issues no
 /// lease: the lists' own decision ([`PairLists::decide`]) and the one a
 /// deciding thread asks. No call says there that it decides again, so
-/// its pair is judged at each first decision. No hold runs behind such
-/// an entry, and no lease's word would end a booking. So a pair whose
-/// admission keeps a booking under `log-only` takes the step here
+/// its pair is judged at each first decision. The entry issues no lease
+/// whose word would end a booking. A controller asks a hold behind it
+/// ([`hold::pair`]), and its engine keeps a booking under `enforce`
+/// alone: each of its holds is built at the whole share. So a pair
+/// whose admission keeps a booking under `log-only` takes the step here
 /// ([`hold::step`]) and its booking ends at once: the pair is counted
 /// against the room that the kept bookings leave, and no part of it
 /// stays booked. A pair whose admission holds requests is the hold's, at
@@ -393,9 +400,10 @@ pub(super) fn pair_unleased(
     // refuses comes with no lines.
     let (refused, lines) = judged(own, facts, lists, wires, None, loads, now);
     if let Some(lines) = lines.filter(|lines| !lines.hold().enforce) {
-        // The booking ends at this value's drop.
+        // The booking ends at this value's drop. The step is handed no
+        // asker's word: under `log-only` it takes no ticket back.
         let on = FIRST | DECODES;
-        drop(hold::step(own, lines, facts, on, None, now, true));
+        drop(hold::step(own, lines, facts, on, None, None, now, true));
     }
     refused
 }

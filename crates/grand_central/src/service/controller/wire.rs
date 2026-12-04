@@ -63,7 +63,8 @@ use super::gateways::SpecAnswer;
 // of those files. One change turns every reader to the home, and this line
 // leaves with it.
 pub(crate) use crate::service::protocol::frame_ranges::{
-    asked_decode, ranges, stated_demands, stated_items, Refusal, MAX_FRAME, MAX_REQUEST_ID,
+    asked_decode, asked_ticket, ranges, stated_demands, stated_items, Refusal, MAX_FRAME,
+    MAX_REQUEST_ID,
 };
 use crate::{
     document::{
@@ -126,6 +127,10 @@ const ITEMS: u8 = 1 << 4;
 /// (`DecideRequest.named_profile`).
 const PROFILE: u8 = 1 << 5;
 
+/// The bit for a frame whose request holds a ticket
+/// (`DecideRequest.ticket`).
+const TICKET: u8 = 1 << 6;
+
 /// A `DecideRequest` the engine's record holds whole.
 #[derive(Debug)]
 pub(crate) struct Checked {
@@ -139,9 +144,15 @@ pub(crate) struct Checked {
     /// none.
     session_key: u64,
     /// What the frame says that few frames say, a bit a word ([`TEXT`],
-    /// [`AGAIN`], [`DECODE_LATER`], [`DECODE_OF`], [`ITEMS`], [`PROFILE`]):
-    /// `0` for a frame that says none, so a decider reads them by one test.
+    /// [`AGAIN`], [`DECODE_LATER`], [`DECODE_OF`], [`ITEMS`], [`PROFILE`],
+    /// [`TICKET`]): `0` for a frame that says none, so a decider reads
+    /// them by one test.
     rare: u8,
+    /// Whether the frame's gateway takes no ticket. No field of a frame
+    /// says it: the frame's stream does, by the protocol its gateway's
+    /// session speaks ([`Self::say_no_ticket`]). It is no rare word: every
+    /// frame of an older session bears it.
+    no_ticket: bool,
     /// The number the frame's request names its worker by
     /// (`DecideRequest.named_worker`), as it came; `None` for a frame that
     /// names no worker.
@@ -152,6 +163,9 @@ pub(crate) struct Checked {
     /// The lease whose decode side the frame asks; `0` for a frame that
     /// asks none.
     decode_of: u64,
+    /// The ticket the frame's request holds; `0` for a frame that holds
+    /// none.
+    ticket: u64,
     /// The items of an encode request (`DecideRequest.encode`); `None` for
     /// every other frame. Boxed: every other frame's record grows by one
     /// pointer, and holds no room for a list few frames carry.
@@ -195,6 +209,7 @@ impl Checked {
         // its `decode_later` is not read.
         let phase = if decode_of == 0 { phase } else { Phase::Decode };
         let later = request.decode_later && decode_of == 0;
+        let ticket = asked_ticket(request.ticket, decode_of)?;
         // An encode request's items are read on a frame of the encode
         // phase, which is its pair's one request: it is read at the
         // prefill phase, where its pair is decided. A frame of another
@@ -228,7 +243,8 @@ impl Checked {
             | (u8::from(later) * DECODE_LATER)
             | (u8::from(decode_of != 0) * DECODE_OF)
             | (u8::from(items.is_some()) * ITEMS)
-            | (u8::from(!named_profile.is_empty()) * PROFILE);
+            | (u8::from(!named_profile.is_empty()) * PROFILE)
+            | (u8::from(ticket != 0) * TICKET);
         Ok(Self {
             id: request.request_id,
             facts,
@@ -237,15 +253,25 @@ impl Checked {
             hash_kind,
             session_key,
             rare,
+            no_ticket: false,
             // Kept as the frame states it, whatever the frame's phase: the
             // decision of a frame over one list reads it, under a spec
             // whose binding names a target source, and no other does.
             named: request.named_worker,
             demands,
             decode_of,
+            ticket,
             items,
             named_profile,
         })
+    }
+
+    /// Says that the frame's gateway takes no ticket: its stream says so
+    /// of each frame it takes over a session of an older protocol. A
+    /// ticket such a frame states is not read.
+    pub(crate) const fn say_no_ticket(&mut self) {
+        self.rare &= !TICKET;
+        self.no_ticket = true;
     }
 
     /// The model the request is for: its deciders' key.
@@ -270,8 +296,9 @@ impl Checked {
 
     /// Whether the frame says a word few frames say: it carried its prompt
     /// as text, its gateway asks its request again, its pair's decode comes
-    /// later, or it asks a lease's decode side. A decider asks this of
-    /// every request, once, and which word it is of those that say one.
+    /// later, it asks a lease's decode side, or its request holds a
+    /// ticket. A decider asks this of every request, once, and which word
+    /// it is of those that say one.
     pub(crate) const fn says_more(&self) -> bool {
         self.rare != 0
     }
@@ -299,6 +326,21 @@ impl Checked {
     /// (`DecideRequest.decode_of`); `None` for a frame that asks none.
     pub(crate) fn decode_of(&self) -> Option<LeaseId> {
         (self.rare & DECODE_OF != 0).then_some(LeaseId(self.decode_of))
+    }
+
+    /// The ticket the frame's request holds (`DecideRequest.ticket`): an
+    /// earlier answer queued the request under it, and the frame asks that
+    /// request again. `None` for a frame that states none, and for one of
+    /// a gateway whose session takes no ticket.
+    pub(crate) fn ticket(&self) -> Option<u64> {
+        (self.rare & TICKET != 0).then_some(self.ticket)
+    }
+
+    /// Whether the frame's gateway holds requests: its session takes a
+    /// ticket ([`Self::say_no_ticket`]). A controller issues no ticket
+    /// over a session that takes none.
+    pub(crate) const fn takes_tickets(&self) -> bool {
+        !self.no_ticket
     }
 
     /// Whether the frame is an encode request: it carried the request's
@@ -828,9 +870,25 @@ pub(crate) enum Decided {
         /// Where an encode request's pick puts its items; `None` for
         /// every other answer.
         encode: Option<ItemsPlaced>,
+        /// The ticket the decision minted ([`minted`]). Where the answer
+        /// does not leave, that ticket is given up.
+        minted: Option<u64>,
     },
     /// An answer that carries no list: a `Busy`.
     Frame(proto::DecideAnswer),
+}
+
+/// The ticket `decision` minted for a frame that stated `stated`: a queue
+/// answer's number that is not the frame's own. Its gateway learns the
+/// number from that answer alone. Where the answer does not leave, nobody
+/// holds the ticket: it is given up, or it would keep its place to its
+/// turn. A ticket the frame stated stands: its gateway holds it from an
+/// earlier answer.
+pub(crate) fn minted(decision: &Decision, stated: Option<u64>) -> Option<u64> {
+    match decision {
+        Decision::Queue(queue) if stated != Some(queue.ticket) => Some(queue.ticket),
+        _ => None,
+    }
 }
 
 /// The answer that carries `decision`, made under `term`, with the lease
