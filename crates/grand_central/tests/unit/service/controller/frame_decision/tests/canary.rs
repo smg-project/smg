@@ -2,7 +2,9 @@
 //! `single` binding's canary decides its requests here as it does in a
 //! host's own process: by the key or the seed a frame carries, by the
 //! tenant it states, or by a header of the frame. So in a spec that matches
-//! by a request, for the frames of its own binding. A `pd-pair` binding's
+//! by a request, for the frames of its own binding. A canary profile that
+//! places by a hash ring walks its own ring, whatever the binding's own
+//! profile reads: a controller lends no ring. A `pd-pair` binding's
 //! canary decides a pair at its first decision, and the pair's decode call
 //! follows the word the file of leases keeps of it. So an `epd` binding's,
 //! whose pair is an encode request's.
@@ -239,6 +241,92 @@ fn a_controllers_catalog_says_no_word_of_a_caller_or_of_a_lone_requests_phase() 
     ] {
         assert_eq!(answered(bindings), None, "{bindings}");
     }
+}
+
+/// A canary profile with a hash ring place of its own at a controller,
+/// which lends no ring: the canary profile's ring stage places a frame on
+/// its own ring, by the key the frame carries. The document is the
+/// `consistent_hashing` preset's with the `random` preset's profile as its
+/// binding's own, and the ring profile as the binding's canary for the
+/// frames that carry a header. A keyed frame the canary takes goes to the
+/// worker the preset itself sends that key to, at every seed, and the keys
+/// spread over the fleet. A frame the canary leaves is the binding's own
+/// profile's.
+#[test]
+fn a_canary_with_a_ring_of_its_own_sends_a_keyed_frame_to_its_rings_owner_at_a_controller() {
+    /// A store under a spec over the fleet, with its objects and the
+    /// fleet's single workers.
+    type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>, Vec<WorkerId>);
+    let preset = |name: &str| PolicySpec::preset(name).expect("a preset of this build");
+    let mut plain = preset("consistent_hashing");
+    plain.generation = 1;
+    let mut document = plain.clone();
+    let ring = document.profiles.clone().into_values().next();
+    let own = preset("random").profiles.into_values().next();
+    document.profiles.clear();
+    document
+        .profiles
+        .insert("live".into(), own.expect("the preset's profile"));
+    document
+        .profiles
+        .insert("next".into(), ring.expect("the ring preset's profile"));
+    // The view lists the canary's header last: a frame names it by that
+    // place.
+    document.view.headers.push("x-canary".to_owned());
+    let place = u32::try_from(document.view.headers.len() - 1).expect("a short view");
+    let by = serde_json::json!({
+        "profile": "next",
+        "header": { "name": "x-canary", "values": ["on"] }
+    });
+    let binding = &mut document.bindings[0];
+    binding.profile = Some("live".into());
+    binding.canary = serde_json::from_value(by).ok();
+    assert!(binding.canary.is_some(), "a canary of this build");
+    // The catalog a controller validates a document over lends no ring.
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let under = |document: &PolicySpec| -> Bed {
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        let (singles, _) = fleet(&store, &objects);
+        store
+            .apply(staged(document, &catalog))
+            .expect("above the unbound start");
+        (store, objects, singles)
+    };
+    let (canarys, plains) = (under(&document), under(&plain));
+    let now = Instant::now();
+    // The profile a frame is decided under, and which of the fleet's
+    // single workers its decision names first.
+    let decided = |(store, objects, singles): &Bed, frame: proto::DecideRequest| {
+        let decision = served(store, objects, frame, GATEWAY, (now, now), None);
+        let named = first(&decision).expect("a pick over a free pool");
+        let named = singles.iter().position(|&single| single == named);
+        let named = named.expect("a worker of the fleet's singles");
+        (decision.trace().made_under(), named)
+    };
+    let carrying = |mut frame: proto::DecideRequest| {
+        let facts = frame.facts.as_mut().expect("the case's frame has facts");
+        facts.headers = vec![proto::Header {
+            name: place,
+            value: "on".to_owned(),
+        }];
+        frame
+    };
+    let mut owners = BTreeSet::new();
+    for key in 1..=32 {
+        let frame = |seed: u64| keyed(frame_for(MODEL, 1, seed), key);
+        // The preset's own decision of the key: its ring's owner.
+        let (_, owner) = decided(&plains, frame(1));
+        for seed in [1, 2, 3] {
+            let taken = decided(&canarys, carrying(frame(seed)));
+            assert_eq!(taken, (Some(NEXT), owner), "key {key} at seed {seed}");
+        }
+        // The same key without the header is the binding's own profile's.
+        let (left, _) = decided(&canarys, frame(1));
+        assert_eq!(left, Some(LIVE), "key {key}");
+        owners.insert(owner);
+    }
+    assert!(owners.len() > 1, "32 keys on one of three: {owners:?}");
 }
 
 /// A canary's decision is a live one at a controller: the lease of its

@@ -2117,7 +2117,16 @@ impl Loaded<'_, '_> {
                 // request the canary decides asks no shadow: a shadow's
                 // answer is held against the binding's own profile's.
                 Second::Canary(canary, _) if canary.takes(&request.facts) => {
-                    return by_canary::decide(self, request, members, maker, late, loads, now);
+                    // A canary profile that reads a ring by a place of
+                    // its own is stated that profile's places, where this
+                    // engine's call made the request: one test here, and
+                    // the statement stands out of line.
+                    return match canary.ring_of_its_own().zip(late) {
+                        None => by_canary::decide(self, request, members, maker, late, loads, now),
+                        Some((profile, made)) => by_canary::decide_apart(
+                            self, profile, made, request, members, maker, loads, now,
+                        ),
+                    };
                 }
                 Second::Shadow(Some(binding)) | Second::Canary(_, Some(binding)) => {
                     let (decision, shadow) = with_shadow::decide(

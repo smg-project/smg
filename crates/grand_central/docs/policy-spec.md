@@ -2032,7 +2032,16 @@ It decides over what the binding's own profile is handed:
 - It reads the cached-block rows named for the binding's profile, or none.
   So `least_load` can be a canary behind `cache_aware`, and `cache_aware` cannot be one behind `least_load`.
 
-- It reads a hash ring only by the place the binding's profile states on it.
+- On a `single` binding it can read a hash ring by a place of its own.
+  That is another ring form than the binding's profile, another `prefix_tokens`, or a ring behind a profile that reads none.
+
+- A request such a canary takes is placed by the canary profile's place, and every other request by the binding's profile.
+  An SMG gateway and the standalone service take such a canary.
+
+- A spec that names such a canary pays one cost: each request's prompt blocks are hashed when the request is made, also where the gateway's ring places it.
+
+- On a side of `pd-pair` or `epd` it reads a hash ring only by the place the binding's profile states on it.
+  The same holds in a spec that matches on a fact of the request.
 
 - It can hold a plugin stage.
   A plugin that the canary's profile alone names is asked for the requests the canary decides and for no other.
@@ -2174,7 +2183,10 @@ The validator refuses each of these by its own path:
 | `canary` | A canary on an `epd` binding in a spec that matches on a fact of the request. |
 | `canary.profiles.decode` | A pair's canary whose decode profile differs from that of another `pd-pair` binding the model's requests can take, in a spec that matches on a fact of the request. |
 | `canary` | A canary under `pd-pair` or `epd` over a catalog that does not say `following_first_decisions`. An SMG gateway and the standalone service say it. |
-| `canary.profile`, `canary.profiles.<side>` | A profile that would read cached-block rows or a hash ring place of its own. |
+| `canary.profile`, `canary.profiles.<side>` | A profile that would read cached-block rows of its own. |
+| `canary.profiles.<side>` | A profile with a hash ring place of its own, on a side of `pd-pair` or `epd`. |
+| `canary.profile` | A profile with a hash ring place of its own, in a spec that matches on a fact of the request. |
+| `canary.profile` | A profile with a hash ring place of its own, under a host that lends its ring and makes its own requests. An SMG gateway is no such host. |
 
 **Limits.**
 

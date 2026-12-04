@@ -421,6 +421,89 @@ async fn the_start_takes_one_ring_profile_beside_a_match() {
     }
 }
 
+/// The gateway lends the engine its hash ring and says the sum of the
+/// placing calls, whose requests state a canary profile's own places. So
+/// the start takes a canary profile that reads the ring behind a binding's
+/// own profile that reads none, over the stock table and over a host's
+/// own. The canary takes the requests that carry a header, and places a
+/// prompt by its heads: on the model's filled ring such a request keeps
+/// one worker, placed again and again. A request without the header is
+/// the binding's own profile's, whose random pick spreads it over the
+/// workers.
+#[tokio::test]
+async fn the_start_takes_a_canary_profile_with_a_ring_place_of_its_own() {
+    const BY: &str = "x-canary";
+    let document: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": { "headers": [BY] },
+        "profiles": {
+            "default": { "pick": "random" },
+            "ring": {
+                "score": [{ "consistent-hash": { "prefix_tokens": 256 } }],
+                "pick": "best",
+            },
+        },
+        "bindings": [{
+            "match": { "model": "*" },
+            "profile": "default",
+            "canary": { "profile": "ring", "header": { "name": BY, "values": ["on"] } },
+        }],
+    }))
+    .expect("a policy spec");
+    for host in tables() {
+        let config = RouterConfig {
+            grand_central: true,
+            policy_spec: Some(document.clone()),
+            ..RouterConfig::default()
+        };
+        let app = build_app_context(&ServerConfig::minimal(config), host)
+            .await
+            .expect("the gateway's requests state a canary profile's places");
+        register_workers(&app);
+        // A model's ring follows a registration by one fill of the task
+        // that keeps the rings: until then a head reaches no worker.
+        let filled = async {
+            while !app
+                .policy_registry
+                .hash_rings_are_current(&app.worker_registry)
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let filled = tokio::time::timeout(Duration::from_secs(10), filled).await;
+        assert!(filled.is_ok(), "the rings follow the registration");
+        let mut taken = HeaderMap::new();
+        taken.insert(BY, HeaderValue::from_static("on"));
+        let left = HeaderMap::new();
+        let long = [7_u32; 256];
+        let placed = |headers: &HeaderMap| {
+            let inputs = PlacementInputs {
+                tokens: Some(&long),
+                headers: Some(headers),
+                ..PlacementInputs::default()
+            };
+            let placed = select_single(
+                &app.worker_registry,
+                &app.policy_registry,
+                MODEL,
+                RoutingPool::HttpRegular,
+                None,
+                inputs,
+                Stated::nothing,
+            )
+            .expect("a worker takes the request");
+            placed.worker().url().to_owned()
+        };
+        let kept = placed(&taken);
+        assert!((0..32).all(|_| placed(&taken) == kept), "the canary's");
+        assert!(
+            (0..64).any(|_| placed(&left) != placed(&left)),
+            "the binding's own"
+        );
+    }
+}
+
 /// The catalog says the gateway states a band with its priority scheduler
 /// on or off. The start takes a spec that matches by a band either way,
 /// over either table, and the engine is told a request's band under the
