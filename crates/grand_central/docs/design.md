@@ -320,7 +320,7 @@ A pair's first decision finds its binding by the request's facts, as a single re
 So does an encode request's decision, which places its items and its pair under that one binding.
 
 The document's check holds the bindings one model's requests can take to one plan.
-Under a plan of several sides it holds them to one overload block and one set of labels too, and a pair's canaries to one decode profile.
+Under a plan of several sides it holds them to one overload block too, under the `epd` plan to one set of labels, and a pair's canaries to one decode profile.
 A binding that differs is refused by the differing field's path, with the binding it differs from.
 
 Under either plan the decode profiles of two bindings that name no canary may differ.
@@ -334,7 +334,12 @@ Under the `epd` plan the encode profiles of two bindings may differ too.
 An encode request's pass places each item by the encode profile of its request's own binding.
 What a host feeds the model's encoders ahead of a request is answered for all of them, as for the decode side.
 
-So the first of those bindings answers what is asked of a pair's model alone: whether a phase is a side of a pair, and the labels a pair's sides are held to.
+Under the `pd-pair` plan the labels of two such bindings may differ too.
+Each of a pair's decisions holds its sides to the labels of its request's own binding.
+A decode decided after its prefill is held to the labels of the binding that its own request takes, and to the first's where none takes it.
+The bindings of one admission that is on state the same labels all the same.
+
+So the first of those bindings answers what is asked of a pair's model alone: whether a phase is a side of a pair, and the labels an encode request's lists are held to.
 A pair's decode side is labelled by the decode profile of the binding its request takes.
 A decode decided after its prefill finds the binding its request takes, as the pair's first decision does.
 Where none of them takes that request, the first decides: the prefill has run.
@@ -5135,8 +5140,9 @@ It is bounded by the tree's size bound and the time between two eviction passes.
 ### What is missing, part by part
 
 - Bindings by a fact of the request: its prompt size, tenant, priority or a header (`match.prompt_tokens`, `match.tenant`, `match.priority`, `match.header`): built where one profile of the document at most reads a hash ring, by a prompt's heads or by the routing key, no shadow names a profile that reads who holds a prompt, no routing key names a target source, and the profiles that read who holds a prompt for one model's requests are named the same rows, or read rows of their own in a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), which keeps a table of holders for each;
-  built under the `pd-pair` plan and the `epd` plan too, by any of those fields in a host's own process and through a served controller, where the bindings one model's requests can take state one plan, one overload block and one set of labels, and no side of the plan reads who holds a prompt or a hash ring;
+  built under the `pd-pair` plan and the `epd` plan too, by any of those fields in a host's own process and through a served controller, where the bindings one model's requests can take state one plan and one overload block, under the `epd` plan one set of labels too, and no side of the plan reads who holds a prompt or a hash ring;
   two bindings of either plan that name no canary may name a decode profile each, two `epd` bindings may name an encode profile each, an `epd` binding may say `override: allowed`, and a `pd-pair` binding may say it in a document whose `pd-pair` bindings name no canary;
+  two `pd-pair` bindings may list labels of their own, and each of a pair's decisions holds its sides to the labels of its request's own binding;
   a `pd-pair` binding's `canary` stands there, where those bindings name one decode profile of their own and one for a canary's pairs, a binding that names no canary its own;
   not built: a routing key or a shadow on a binding of such a plan there, a `canary` on an `epd` binding there, `override: allowed` on a `pd-pair` binding beside a pair's canary, and a decode profile chosen by the request beside a canary;
   a document that states such a field beside one of those is refused as not in this build, by the path of what stands beside it;

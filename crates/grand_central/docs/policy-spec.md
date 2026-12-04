@@ -957,10 +957,11 @@ Both pick their decode by `decode`.
   That binding's `profiles.encode` places each item, and its pair is picked under it.
 
 - The bindings that can take one model's requests state the same plan.
-  Under `pd-pair` and `epd` they also state the same `overload` block and list the same `match.labels`.
+  Under `pd-pair` and `epd` they also state the same `overload` block.
+  Under `epd` they list the same `match.labels` too.
 
-- So such bindings differ in what `match` asks of a request, in their profiles and in `sessions`, and `pd-pair` bindings in their canaries.
-  No fact of a request chooses an `overload` block or labels yet.
+- So such bindings differ in what `match` asks of a request, in their profiles and in `sessions`, and `pd-pair` bindings in their labels and their canaries.
+  No fact of a request chooses an `overload` block or an `epd` binding's labels yet.
 
 - A fact of a request can choose a pair's decode profile under either plan, between two bindings that name no canary.
   Two `pd-pair` bindings name the same `profiles.decode` where one of them names a `canary`.
@@ -968,6 +969,13 @@ Both pick their decode by `decode`.
 - A decode picked after its prefill runs the decode profile of the binding its call's request takes, under the spec then in force.
   Where no binding takes that request, the first binding that names the model decides it.
   Its decode profile may then differ from the first decision's.
+
+- Under `pd-pair` a fact of a request can choose the labels a pair is held to.
+  Each of a pair's decisions holds its sides to the labels of the binding its request takes.
+  The bindings of one admission that take one model's requests still list the same `match.labels`.
+
+- A decode picked after its prefill is held to the labels of the binding its call's request takes.
+  Where no binding takes that request, it is held to the labels of the first binding that names the model.
 
 - An SMG gateway states an encode request's prompt size, its headers and its caller.
   So a binding under `epd` matches on any of the four fields there.
@@ -988,7 +996,7 @@ In this build such a spec is refused where it holds one of these:
 | Two bindings that can take one model's requests, under two plans. | `bindings[N].plan`, the later binding's |
 | Two such `pd-pair` bindings with two decode profiles, one of which names a `canary`. | `bindings[N].profiles.decode`, the later binding's |
 | Two such bindings with two `overload` blocks. | `bindings[N].overload`, the later binding's |
-| Two such bindings with two sets of `match.labels`. | `bindings[N].match.labels`, the later binding's |
+| Two such `epd` bindings with two sets of `match.labels`. | `bindings[N].match.labels`, the later binding's |
 | Two such `pd-pair` bindings that name two decode profiles for a canary's pairs. | `bindings[N].canary.profiles.decode`, the later binding's |
 
 Each refusal of two bindings also names the earlier binding, the one the field differs from.
