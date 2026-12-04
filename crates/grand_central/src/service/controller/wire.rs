@@ -98,6 +98,10 @@ pub(crate) const MAX_ENTRY_IDS: usize = 1 << 17;
 /// one page of its cache partition ([`Checked::entry_ids`]).
 pub(crate) const ENTRY_MARKER_IDS: usize = crate::worker_host::SentTrees::PAGE;
 
+/// The pages [`Checked::entry_ids`] lays at a step: the pages of one block
+/// of sixteen tokens.
+const ENTRY_RUN: usize = 8;
+
 /// A hash as one page of a controller's tree of sent prefixes
 /// ([`SentTrees::PAGE`](crate::worker_host::SentTrees::PAGE)): its low
 /// half, then its high half.
@@ -444,21 +448,25 @@ impl Checked {
         if blocks == 0 {
             return None;
         }
-        // The ids through a count of blocks, behind the partition's page:
+        // The pages through a count of blocks, behind the partition's page:
         // the pages that begin in them.
-        let through = |blocks: usize| page + (blocks * size).div_ceil(page) * page;
-        let mut entry = vec![0; through(blocks)];
-        entry[..page].copy_from_slice(&halves(self.facts.namespace_seed));
-        let mut laid = page;
+        let through = |blocks: usize| 1 + (blocks * size).div_ceil(page);
+        // Each page is written once, a run of pages at a step: no id is
+        // cleared ahead of it.
+        let mut entry = Vec::with_capacity(through(blocks));
+        entry.push(halves(self.facts.namespace_seed));
         for (number, hash) in (1..=blocks).zip(hashes) {
-            let end = through(number);
-            let ids = halves(*hash);
-            for held in entry[laid..end].chunks_exact_mut(page) {
-                held.copy_from_slice(&ids);
+            let run = [halves(*hash); ENTRY_RUN];
+            let mut left = through(number) - entry.len();
+            while left >= ENTRY_RUN {
+                entry.extend_from_slice(&run);
+                left -= ENTRY_RUN;
             }
-            laid = end;
+            if left > 0 {
+                entry.extend_from_slice(&run[..left]);
+            }
         }
-        Some(entry)
+        Some(entry.into_flattened())
     }
 
     /// The request's id as its frame carried it: its lease's record keeps
