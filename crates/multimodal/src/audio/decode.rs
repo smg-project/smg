@@ -29,7 +29,10 @@ use tracing::debug;
 use crate::{
     audio::reserve_refused,
     error::{MediaConnectorError, TransformError},
-    media::{external_decode_failed, read_decoder_text, read_pipe, VIDEO_COMMAND_TEXT_BYTES},
+    media::{
+        external_decode_failed, out_of_memory, read_decoder_text, read_pipe,
+        VIDEO_COMMAND_TEXT_BYTES,
+    },
 };
 
 const DEFAULT_AUDIO_PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -118,9 +121,7 @@ fn audio_decode(error: TransformError) -> MediaConnectorError {
             limit,
             knob,
         },
-        TransformError::ReserveRefused(message) => MediaConnectorError::DecodeIo(
-            std::io::Error::new(std::io::ErrorKind::OutOfMemory, message),
-        ),
+        TransformError::ReserveRefused(message) => out_of_memory(message),
         other => MediaConnectorError::AudioDecode(other.to_string()),
     }
 }
