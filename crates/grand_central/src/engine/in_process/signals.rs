@@ -198,10 +198,10 @@ impl<M: RequestMaker> Maker for M {}
     clippy::too_many_arguments,
     reason = "what the decision of a request with no cells takes, and the word its shadow said"
 )]
-pub(super) fn decide(
+pub(super) fn decide<'a>(
     own: Loaded<'_, '_>,
-    request: &mut Request<'_>,
-    members: &PoolMembers,
+    request: &mut Request<'a>,
+    members: &'a PoolMembers,
     maker: &dyn Maker,
     late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,

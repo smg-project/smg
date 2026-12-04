@@ -274,11 +274,11 @@ fn step<'m>(
     clippy::too_many_arguments,
     reason = "what the decision of a made single request takes, its lines and the word its shadow said"
 )]
-pub(super) fn single(
+pub(super) fn single<'a>(
     own: Loaded<'_, '_>,
     lines: &Arc<Lines>,
-    request: &mut Request<'_>,
-    members: &PoolMembers,
+    request: &mut Request<'a>,
+    members: &'a PoolMembers,
     maker: &dyn RequestMaker,
     late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
@@ -303,8 +303,8 @@ pub(super) fn single(
 /// ([`super::pair::decided`]). `late` is the pair's request as the
 /// engine's own call made it. A pair no admission holds, and one whose
 /// admission counts and holds nothing, is decided as ever: the pair's
-/// decision judges such a pair itself, ahead of its two sides
-/// ([`admitted::judge`]).
+/// entry judges such a pair itself, ahead of its decision
+/// ([`admitted::pair`]).
 pub(super) fn pair<'m>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,

@@ -278,7 +278,9 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
     let named = engine.document.spec.engine().seat_flags() & PAIR_CANARIES != 0;
     let canary = named && under_canary(whole.as_ref().map(|(first, _)| first));
     // A pair's decision is whole: no one pick decides a place of two lists.
-    let (None, Some((decided, later))) = (alone, whole) else {
+    // It is read where the decision wrote it: bound by value, the outcome
+    // was copied out of its room once more.
+    let (None, Some((decided, later))) = (alone, &whole) else {
         return Err(Unplaced::Refused(DecisionRefused::Faulted));
     };
     if prefills_full(&decided.decision) {
@@ -291,7 +293,7 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
     // its placement owes no send of its own.
     let no_send = |_| Encoders::default();
     let missed = &mut call.missed;
-    let placement = walk_naming_side(engine, &decided, later, now, missed, unsent, no_send, held)?;
+    let placement = walk_naming_side(engine, decided, *later, now, missed, unsent, no_send, held)?;
     Ok(placement.map(|mut placement| {
         placement.routing_key = key;
         placement.decode_profile = Some(decode_label_under(engine, request, canary));

@@ -2278,8 +2278,10 @@ impl Table {
     /// states no count of its ids is read as holding a block, and so is
     /// one that carries a second hash, whatever count its host states.
     fn under_one_block(&self, facts: &RequestFacts<'_>) -> bool {
-        facts.hash_kind == HashKind::Token
-            && facts.block_hashes.len() < 2
+        // The count of hashes stands first: a request that carries a
+        // second hash pays one test here.
+        facts.block_hashes.len() < 2
+            && facts.hash_kind == HashKind::Token
             && facts.prompt_tokens != 0
             && facts.prompt_tokens < facts.block_size_or(self.block)
     }
