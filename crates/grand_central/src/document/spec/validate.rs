@@ -2510,6 +2510,14 @@ impl PolicySpec {
         // other. The engine takes it where its profiles decide over what
         // the binding's own are handed, and says what it lacks where they
         // do not, by the side that lacks it.
+        //
+        // A canary profile of a binding of one profile may read a hash ring
+        // by a place of its own. It is placed by that word where no ring
+        // is lent, and where what makes the host's requests states the
+        // canary profile's places for the requests the canary takes: the
+        // placing calls do, and their sum says so. A lender with a maker
+        // of its own states one list of places for both profiles.
+        let places_apart = !catalog.lends_rings() || catalog.states_canary_places();
         for (at, binding) in self.bindings.iter().enumerate() {
             let Some(canary) = &binding.canary else {
                 continue;
@@ -2529,7 +2537,7 @@ impl PolicySpec {
             let taken = if plan == PlanName::Single {
                 place(0).map_or(Ok(()), |profile| {
                     engine
-                        .decides_a_share(at, profile, by)
+                        .decides_a_share(at, profile, by, places_apart)
                         .map_err(|what| (0, what))
                 })
             } else {

@@ -5147,7 +5147,9 @@ It is bounded by the tree's size bound and the time between two eviction passes.
   where the canary names none, each item's encoder runs the binding's own encode profile, whichever profile decides the pair;
   such a pair's decode byte says that the canary decided it (`DecodePlacing::under_canary`), and its placement labels each side by the profile that ran it;
   a side's canary profile may hold a plugin stage, asked for the pairs the canary takes, over that side's workers;
-  refused by the field's own path: `tenants` over a catalog that does not say so, one `profile` under a pair's plan, an `epd` binding's canary in a document that matches by a fact of the request, a canary's decode profile chosen by a fact of the request (the pair bindings one model's requests can take name one for a canary's pairs, a binding that names no canary its own), a pair's canary over a catalog that does not say the word of a later decode, as the stock table is, and a canary profile that would be named affinity rows or a ring place of its own
+  refused by the field's own path: `tenants` over a catalog that does not say so, one `profile` under a pair's plan, an `epd` binding's canary in a document that matches by a fact of the request, a canary's decode profile chosen by a fact of the request (the pair bindings one model's requests can take name one for a canary's pairs, a binding that names no canary its own), a pair's canary over a catalog that does not say the word of a later decode, as the stock table is, and a canary profile that would be named affinity rows of its own;
+  the canary profile of a binding of one profile may read a hash ring by a place of its own, where no ring is lent and in a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`): a request the canary takes is stated that profile's places on the lent ring, in the place of the binding's own;
+  such a ring place stays refused by the canary's path on a pair's side, in a document that matches by a fact of the request, and under a lender whose requests a maker of its own makes
 
 - An `admission` switched on: `mode: log-only` runs in an SMG gateway and in a host that links the library: the engine judges and counts, and holds nothing ([the admission step](admission.md));
   the gateway's metrics page shows the counts;
@@ -5445,7 +5447,13 @@ A request the draw takes is decided whole under the canary's profile, in the pla
 That decision is a live one.
 Its lease is the one issued, its trace names the canary profile, and its words are told as every lease's are (section 6).
 No request of such a binding is answered by one pick, and none the canary takes by the rows its key names.
-The canary profile decides over what the binding's own profile is handed, so the validator takes it only where that is what it would be handed live: the same affinity rows or no column, and a ring read by the same place.
+The canary profile decides over what the binding's own profile is handed, so the validator takes it only where that is what it would be handed live: the same affinity rows or no column.
+A hash ring is the one thing it may read by a place of its own, on a binding of one profile: by another form than the binding's own profile, by another depth of the prefix form, or behind an own profile that reads no ring.
+Where no ring is lent, each ring stage places by its own ring, the canary's too.
+Under a lender, a request is made with its places stated by the binding's own profile's word.
+A host that asks by the placing calls asks the canary once, of the made request, and states a request the canary takes the canary profile's places in the place of the binding's own (`Canary::ring_of_its_own`): one list a request, the deciding profile's.
+A document that names such a canary hashes every request's blocks at its making, as one that names a shadow does: a request the lent ring places may be keyed by its blocks on the second profile's own ring.
+A lender whose requests a maker of its own makes states one list for both profiles, so the validator refuses such a canary through it by the canary's path, as it does on a pair's side and in a document that matches by a fact of the request.
 A canary profile that shows its rows to a plugin is named no rows.
 Where no stage of it reads the affinity column it is taken, and decides less the rows named for the binding's own profile.
 Where one does, it is handed the column whole: it is refused behind a profile that is named rows, and where it reads the record of sent prefixes by another source than the binding's own profile's.

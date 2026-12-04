@@ -723,7 +723,8 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
     let words = StageRegistry::builtin()
         .keying_by_binding()
         .following_first_decisions()
-        .reading_holders_by_profile();
+        .reading_holders_by_profile()
+        .stating_canary_places();
     // A catalog prints every word it holds, so a word that joins the sum
     // or leaves it shows here.
     assert_eq!(format!("{sum:?}"), format!("{words:?}"));
@@ -791,7 +792,8 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
         .extend([("held".to_owned(), aware), ("apart".to_owned(), apart)]);
     let others = StageRegistry::builtin()
         .keying_by_binding()
-        .following_first_decisions();
+        .following_first_decisions()
+        .stating_canary_places();
     let second = || {
         SpecError::NotInBuild {
         path: "bindings[1].profile".to_owned(),
@@ -802,6 +804,31 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
     assert!(rows.validate_in(&words, &[]).is_ok());
     assert_eq!(rows.validate_in(&others, &[]).err(), Some(second()));
     assert_eq!(rows.validate().err(), Some(second()));
+    // A canary profile with a hash ring place of its own, under a host
+    // that lends its ring: the sum's word opens it. A lender that says no
+    // such word refuses it by the canary's path. The stock table lends no
+    // ring, and takes it by no word.
+    let ringed: PolicySpec = serde_json::from_str(concat!(
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"#,
+        r#""p":{"filter":["healthy"],"pick":"random"},"#,
+        r#""r":{"filter":["healthy"],"pick":"best","#,
+        r#""score":[{"consistent-hash":{"prefix_tokens":256}}]}},"#,
+        r#""bindings":[{"profile":"p","canary":{"profile":"r","percent":5}}]}"#
+    ))
+    .expect("a well-formed document");
+    let lender = || StageRegistry::builtin().lending_rings();
+    let by_calls = lender().asking_by_placing_calls();
+    let stated = lender().stating_canary_places();
+    assert!(ringed.validate_in(&by_calls, &[]).is_ok());
+    assert!(ringed.validate_in(&stated, &[]).is_ok());
+    assert_eq!(
+        ringed.validate_in(&lender(), &[]).err(),
+        Some(SpecError::NotInBuild {
+            path: "bindings[0].canary.profile".to_owned(),
+            what: "a canary profile that reads a hash ring by a place of its own",
+        })
+    );
+    assert!(ringed.validate().is_ok());
     // A match by a tenant asks a word of what a host states. The sum does
     // not say it, and refuses the field as the stock table does.
     let tenant = document(r#"{"match":{"tenant":"acme"},"profile":"p"},{"profile":"p"}"#);

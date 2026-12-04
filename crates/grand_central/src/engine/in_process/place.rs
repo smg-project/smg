@@ -862,7 +862,10 @@ pub(super) struct Made<'r, 'a> {
     /// Where the request's heads stand on that ring for a pair's decode
     /// side, where the two sides cut a prompt by two rules
     /// ([`Made::stated_apart`]) or the two sides' shadows do (`shadow_heads`):
-    /// `heads` holds the prefill side's then.
+    /// `heads` holds the prefill side's then. Under a binding of one
+    /// profile, where its canary profile cuts the prompt by a rule of its
+    /// own, the heads of a request the canary takes
+    /// ([`Made::canary_ring`]).
     decode_heads: OnceCell<Places>,
     /// The first shadow profile whose heads' places this maker was asked
     /// for ([`RequestMaker::shadow_ring`]): its rule cut `heads`, and a
@@ -1586,6 +1589,55 @@ impl<'r, 'a> Made<'r, 'a> {
             (false, false) => side(decode, &self.heads),
         };
         (places, decode_places)
+    }
+
+    /// What the request states of a lent ring by the word of its binding's
+    /// canary profile alone, the profile `canary` of the document: the
+    /// ring, and the request's places on it. For a canary profile that
+    /// reads a hash ring by a place of its own
+    /// ([`Canary::ring_of_its_own`](crate::engine::framework::Canary::ring_of_its_own)),
+    /// asked for a request the canary takes, where the canary is asked
+    /// ([`super::by_canary::decide`]). The request then stands on the ring
+    /// where its deciding profile reads it, and nowhere else.
+    ///
+    /// `None` where the request is lent no ring, where it has no place on
+    /// it by that word, and where the profile reads the ring by two words:
+    /// each ring stage of the canary then places by its own ring, as it
+    /// does for a host that lends none.
+    ///
+    /// A place of the key's own text is one place, whichever profile reads
+    /// it: the canary shares the cell the binding's own profile and its
+    /// shadow read ([`Self::stated_key`]). Its heads stand in a cell of
+    /// their own. The binding's own profile, or its shadow, may have cut
+    /// the request by another rule into `heads`, and a later making of
+    /// this ask may fall to either side of the canary. The cell is the one
+    /// a pair's decode side fills: a canary of this kind stands on a
+    /// binding of one profile, which fills it by no other road.
+    ///
+    /// Cold and out of line: a request no such canary takes holds no part
+    /// of this.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn canary_ring<'w>(
+        &'w self,
+        spec: &AppliedSpec,
+        canary: u16,
+    ) -> Option<(&'w dyn LentRing, &'w [u64])> {
+        let ring = self.request.ring?;
+        // The canary profile alone is asked what a deciding profile is.
+        let (engine, profiles) = (spec.engine(), (Some(usize::from(canary)), None));
+        let (_, ring, places, _) = if engine.key_place_of(profiles) {
+            self.stated_key::<true>(spec, ring)
+        } else {
+            let rule = engine.head_rule_of(profiles)?;
+            // A lender that placed no head under another rule of this ask
+            // is asked about none under the canary's.
+            if self.heads.get().is_some_and(|heads| heads.unplaced) {
+                return None;
+            }
+            self.stated_heads::<true>(spec, ring, rule, &self.decode_heads)
+        };
+        Some((ring?, places))
     }
 }
 

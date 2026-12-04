@@ -216,9 +216,12 @@ impl AppliedSpec {
         // the hashes reads them whole. The lookup of what the workers hold
         // reads them for its stage, whatever that stage declares of them.
         // A shadow's ring is stated apart from the live one, and may be
-        // lent no place where the live ring is.
+        // lent no place where the live ring is. So is the ring of a canary
+        // profile that reads it by a place of its own, for the requests
+        // the canary takes.
         let rings_alone = matches!(depth.read, HashDepth::Tokens(_))
             && !engine.needs().affinity
+            && !engine.canary_places_apart()
             && document
                 .bindings
                 .iter()
@@ -643,11 +646,14 @@ impl AppliedSpec {
     /// Whether hash rings keyed by a prefix alone read a request's block
     /// hashes under this generation: its depth is a prefix's, no stage
     /// reads what the workers hold of a request
-    /// ([`Needs::affinity`]), and no binding names a shadow. Every other
-    /// stage that reads the hashes reads them whole. The lookup of what
-    /// the workers hold reads them for its stage, whatever that stage
-    /// declares of them, and a shadow's ring is stated apart from the live
-    /// one.
+    /// ([`Needs::affinity`]), no binding names a shadow, and no canary
+    /// profile reads a ring by a place of its own
+    /// (`Engine::canary_places_apart`). Every other stage that reads the
+    /// hashes reads them whole. The lookup of what the workers hold reads
+    /// them for its stage, whatever that stage declares of them. A
+    /// shadow's ring is stated apart from the live one, and so is such a
+    /// canary's: a request the live statement placed may be keyed by its
+    /// blocks on the second profile's own ring.
     ///
     /// Such a ring keys a request by its hashes on its own ring, and reads
     /// none of them for a request whose heads stand on a ring its caller
