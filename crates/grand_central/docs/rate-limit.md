@@ -1,7 +1,7 @@
 # A rate limit in a policy spec: a design
 
 **Status: proposed.
-[Build order](#build-order) says which pieces are built, and no build refuses a request by a limit yet.**
+[Build order](#build-order) says which pieces are built: a limit refuses in a host's own process, and not yet under a controller.**
 A named admission of [the admission step](admission.md) states its `limits`, and this page proposes what a limit there does.
 The SMG gateway's own tenant rate limiter stays as it is, and [Beside the gateway's own limiter](#beside-the-gateways-own-limiter) says how the two run together.
 [Decisions for the maintainer](#decisions-for-the-maintainer) lists every open choice.
@@ -102,10 +102,12 @@ The validator refuses these, each by its path:
 | `admissions.NAME.limits` | A fifth limit. |
 | `admissions.NAME.limits[N]` | A limit that states no amount. |
 | `admissions.NAME.limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant, as `match.tenant` is refused there today. |
+| `admissions.NAME.limits[N].mode` | `enforce` in an admission that is on, where an amount times `share` is under 1: the limit would refuse every request. |
 | `admissions.NAME` | An admission that is on with no line and no limit. |
 | `admissions.NAME`'s `queue_timeout_ms`, `queue_size`, `retry_after_s`, `mode`, `priority` | A hold's word with no line: the first three where written, the last two where not at their default. |
 
-No build runs the part of a spec below yet, and every number in it is an example.
+An SMG gateway and a host that links the library run the part of a spec below.
+Every number in it is an example.
 
 ```yaml
 admissions:
@@ -143,9 +145,14 @@ All tenants together may send thirty million tokens a minute: that limit is only
 - **One charge a request.**
   It falls at the request's first decision.
   A retry, a ticket's turn and a pair's decode charge nothing, and a shadow charges nothing.
+  A host that asks a request again inside one attempt says so (`PlaceRequest::asked_again`), and one that does not is charged again.
   A canary's request is charged once, under its binding's admission.
 
-- **Each limit judges alone.**
+- **A retry is known by its attempt.**
+  The engine takes a request's first decision from the attempt that its host states.
+  A retry that a host states as a first attempt is judged again, and charged again.
+
+- **The limits that enforce answer as one; the rest judge alone.**
   A request that an enforced limit refuses charges no limit.
   Any other request goes on, and it charges each limit that has room for its part.
   A log-only limit with no room takes nothing and counts `would-refuse`, whatever the other limits answer.
@@ -203,18 +210,19 @@ All tenants together may send thirty million tokens a minute: that limit is only
 
 **The engine sheds the request**: with the reason `FlowLimit`, under the name `admission-limit`, and with a retry hint.
 
-- The reason exists on main, where the hold's cap makes it and its doc says a queue at its limit: a budget joins it.
-  Main declares the name, beside the hold's `admission`.
+- The reason is the one a full queue has: its doc names a queue at its limit and a rate limit's budget.
+  The name stands beside the hold's `admission`.
   A host answers by the name: the hold's cap sheds under the same reason.
 
 - The hint is the seconds until every limit that refused has room for the request, from 1 up, and it stops at 65535.
-  Under this name alone, zero says that no retry helps: the request asks more than a whole budget.
+
+- Under this name alone, zero says that no retry helps: the request asks more than a whole budget, the amount times `share` where the host reads one.
 
 **The SMG gateway answers 429** with `Retry-After`, under a code of its own: `policy_rate_limit_exceeded`.
 A zero hint sends no `Retry-After`.
 The gateway's own limiter answers 429 under `tenant_rate_limit_exceeded`, so a client can tell the two apart.
 
-That answer is built, ahead of the shed that it answers: no engine sheds under the name until build piece 7.
+That answer is built, and so is the shed that it answers: an engine sheds under the name since build piece 7.
 A route reads a limit's refusal and its hint through one typed read of the crate, `Unplaced::refusal`, where a zero hint reads as no retry.
 The gateway's own retries leave the answer alone: they try a worker's 429 again, and this one is the spec's word.
 Every other shed is answered as before.
@@ -458,10 +466,11 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
 6. **The counter, log-only**, in a host's own process.
    Built: both keys and the series, in an SMG gateway and a host that links the library.
    A limit by tenant asks a host for each request's tenant.
-   The standalone service refuses a limit until piece 8, and `enforce` is still refused.
+   The standalone service refuses a limit until piece 8.
 
 7. **Enforce in a host's own process.**
-   The shed and its hint, the one charge a request, and the reason's docs and the contract's comment widened to a budget.
+   Built: the shed and its hint, the one charge a request, and the reason's docs and the contract's comment widened to a budget.
+   The validator keeps one refusal: `enforce` where an amount times `share` is under 1.
 
 8. **Under a controller.**
    The door's name, the controller's count, and a gateway alone.

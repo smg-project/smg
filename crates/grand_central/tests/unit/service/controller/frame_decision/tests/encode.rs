@@ -32,7 +32,7 @@ use crate::{
                 PUSHING,
             },
             frame_decision::{decide_encode, issue_pair},
-            wire,
+            wire, Controller,
         },
         proto,
     },
@@ -889,6 +889,7 @@ fn an_encode_request_is_decided_over_rows_that_state_demand_facts_as_over_rows_t
         host_pipeline: true,
         window: 16,
         decoding: 3,
+        realtime: true,
     };
     let (pairs, encoders) = answers(stated);
     assert_eq!(
@@ -1035,4 +1036,54 @@ fn an_encode_decision_inside_a_removal_places_no_item_on_the_leaving_encoder() {
     assert_eq!(asked(store, objects), either, "ahead of the removal");
     let inside = inside_removal(&replica, leaves, asked);
     assert_eq!(inside, BTreeSet::from([stays]), "the leaving encoder");
+}
+
+/// An encode request's items go by the encode profile of the binding its
+/// frame finds, at a served controller as in a host's own process. Two
+/// `epd` bindings are told apart by a prompt's size and name an encode
+/// profile each: the first takes turns over the encoders, and the second
+/// takes the first encoder its filter keeps. A long prompt's items take
+/// each of the three encoders in turn, and a short prompt's take one. Both
+/// pick one pair.
+#[test]
+fn an_encode_requests_items_go_by_the_encode_profile_of_the_binding_its_frame_finds() {
+    let document: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{
+              "first":{"filter":["healthy"],"pick":"passthrough"},
+              "turns":{"filter":["healthy"],"pick":"round-robin"}},
+            "bindings":[
+              {"match":{"prompt_tokens":{"min":1024}},"plan":"epd",
+               "profiles":{"encode":"turns","prefill":"first","decode":"first"}},
+              {"plan":"epd",
+               "profiles":{"encode":"first","prefill":"first","decode":"first"}}]}"#,
+    )
+    .expect("a well-formed document");
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(staged(&document, &catalog))
+        .expect("above the unbound start");
+    let p = member(&store, &objects, "p0", Role::Prefill, PUSHING);
+    let d = member(&store, &objects, "d0", Role::Decode, PUSHING);
+    for n in 0..3 {
+        member(&store, &objects, &format!("e{n}"), Role::Encode, PUSHING);
+    }
+    let now = Instant::now();
+    // The encoders the items of eight requests of one size are placed on.
+    let asked = |tokens: u32| {
+        let mut encoders = BTreeSet::new();
+        for n in 1..=8 {
+            let mut frame = encode_frame(n, 1);
+            let facts = frame.facts.as_mut().expect("the case's frame has facts");
+            facts.prompt_tokens = tokens;
+            let (answer, placed) = served_encode(&store, &objects, frame, GATEWAY, now);
+            assert_eq!(pairs_of(&answer), [(p, d)], "frame {n} of {tokens} tokens");
+            encoders.extend(encoders_of(placed.as_ref()));
+        }
+        encoders
+    };
+    assert_eq!(asked(1024).len(), 3, "a long prompt's items take turns");
+    assert_eq!(asked(1023).len(), 1, "a short prompt's items take one");
 }

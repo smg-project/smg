@@ -2,12 +2,17 @@
 //! under a controller. The controller is asked for the set-up's worker, as
 //! it is for any single request of the model, and its answer places the
 //! session: the controller's file holds the session's lease from the
-//! set-up to the handle's end. The first of the answer's targets that
-//! advertises the `realtime` label is taken. An answer with none is given
-//! up, and the gateway's own engine decides among the workers that
-//! advertise it. A controller's shed is the set-up's answer. No set-up
-//! writes a row of the selection metric, whoever decides it. A set-up
-//! states its caller, at the ask and where its answer is placed.
+//! set-up to the handle's end. The ask states the set-up's demand, a
+//! worker that takes a realtime session: a controller that reads it picks
+//! among the workers that advertise the `realtime` label, and sheds a
+//! model that has none under `realtime`. A controller built before the
+//! demand reads none of it, so the route's rule holds its answer too: the
+//! first of the answer's targets that advertises the label is taken. An
+//! answer with none is given up, and the gateway's own engine decides
+//! among the workers that advertise it. A controller's shed is the
+//! set-up's answer. No set-up writes a row of the selection metric,
+//! whoever decides it. A set-up states its caller, at the ask and where
+//! its answer is placed.
 //!
 //! The cases stand on the two targets that build the controller's client.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
@@ -211,8 +216,17 @@ async fn set_up_counted(
         lookups.fetch_add(1, Ordering::Relaxed);
         caller
     };
+    let selection = router.select_realtime_worker(MODEL, None, looked_up);
+    let (answer, by_controller) = traced(recorder, selection).await;
+    let lookups = lookups.load(Ordering::Relaxed);
+    (answer, by_controller, lookups)
+}
+
+/// One `selection` with its decision record kept, counted under `recorder`:
+/// its answer, and whether the controller's answer placed it ([`set_up`]).
+async fn traced<T>(recorder: &PrometheusRecorder, selection: impl Future<Output = T>) -> (T, bool) {
     let traced = cache_trace::scope(true, async {
-        let answer = router.select_realtime_worker(MODEL, None, looked_up).await;
+        let answer = selection.await;
         let rows = cache_trace::captured_selections();
         (answer, rows.iter().any(|row| row["policy"] == "controller"))
     });
@@ -221,9 +235,37 @@ async fn set_up_counted(
         let poll = || Future::poll(traced.as_mut(), context);
         ::metrics::with_local_recorder(recorder, poll)
     });
-    let (answer, by_controller) = polled.await;
-    let lookups = lookups.load(Ordering::Relaxed);
-    (answer, by_controller, lookups)
+    polled.await
+}
+
+/// The two halves of an asked set-up of [`MODEL`], made here as the route
+/// makes them: the worker placed, by its URL, or the miss. `demanding`
+/// says whether the ask states the set-up's demand, as the route's does.
+/// An ask that states none is what a controller built before the demand
+/// reads of the route's frame. The placing is the route's own, by its
+/// rule, and the session ends here.
+async fn asked(router: &Router, demanding: bool) -> Result<String, placement::SingleMiss> {
+    let (workers, policies) = (&router.worker_registry, &router.policy_registry);
+    let own = placement::OwnPlacer(policies.engine());
+    let placement::Decider::Controller(asking) = own.decider(policies) else {
+        panic!("a gateway under a controller asks it");
+    };
+    let realtime = |worker: &dyn Worker| worker.is_realtime_capable();
+    let inputs = PlacementInputs {
+        candidate_filter: Some(&realtime),
+        ..PlacementInputs::default()
+    };
+    let (pool, stated) = (RoutingPool::HttpRegular, placement::Stated::nothing);
+    let ask = if demanding {
+        asking.ask_realtime(workers, MODEL, pool, &inputs, stated())
+    } else {
+        asking.ask(workers, MODEL, pool, None, &inputs, stated())
+    };
+    let answer = Some(ask.await);
+    let placed =
+        own.select_single_uncounted(workers, policies, MODEL, pool, inputs, stated, answer);
+    let placed = placed.expect("the gateway started its engine");
+    placed.map(|placed| GatewayWorker::placed(&placed, None).url().to_owned())
 }
 
 /// The rows of the selection metric counted under `recorder`.
@@ -308,25 +350,27 @@ async fn a_set_up_under_a_controller_is_placed_by_its_answer_and_leased_to_the_h
     under_a_controller(TURNS, case).await;
 }
 
-/// A model one of whose workers advertises no `realtime` label. The ask
-/// states no rule of the route, so the controller's turns pick each of the
-/// two workers it is told, and each answer names the other as its
-/// alternate. Where the answer is placed the route's rule holds: the first
-/// target that advertises the label is taken, the pick or its alternate.
-/// So every set-up lands on the labelled worker, whoever decides it, and
-/// the controller's answer still places it where its own pick was the
-/// other worker. The case asks until the controller's answers placed four
-/// set-ups in a row. Each ask takes one turn of the controller's two
-/// workers, so two of those four answers picked the worker with no label.
-/// The sessions ended: the controller's file ends empty.
+/// A model one of whose workers advertises no `realtime` label. The
+/// route's ask states the set-up's demand, so the controller holds its
+/// turns to the worker that advertises the label: every set-up lands
+/// there, whoever decides it. The case asks until the controller's answers
+/// placed four set-ups in a row.
+///
+/// A controller built before the demand reads none of it. Its turns pick
+/// each of the two workers it is told, and each answer names the other as
+/// its alternate. Where such an answer is placed the route's rule holds:
+/// the first target that advertises the label is taken, the pick or its
+/// alternate. The case makes that ask itself ([`asked`]), until the
+/// controller's answers placed four in a row there too. The sessions
+/// ended: the controller's file ends empty.
 #[tokio::test]
-async fn a_pick_that_advertises_no_realtime_label_yields_to_its_alternate_that_does() {
+async fn a_model_with_a_worker_of_no_realtime_label_places_its_set_ups_on_the_one_with_it() {
     let case = |served: Served| async move {
         let rows = [tell(&served, PLAIN, false), tell(&served, LABELLED, true)];
         let (_app, router) = gateway(served.address, 2).await;
         let recorder = PrometheusBuilder::new().build_recorder();
 
-        let asked = async {
+        let demanded = async {
             let mut in_a_row = 0;
             while in_a_row < 4 {
                 let (answer, by_controller) = set_up(&router, &recorder, None).await;
@@ -338,8 +382,20 @@ async fn a_pick_that_advertises_no_realtime_label_yields_to_its_alternate_that_d
                 tokio::task::yield_now().await;
             }
         };
-        let asked = tokio::time::timeout(WITHIN, asked).await;
-        asked.unwrap_or_else(|_| panic!("timed out waiting for the controller's four in a row"));
+        let demanded = tokio::time::timeout(WITHIN, demanded).await;
+        demanded.unwrap_or_else(|_| panic!("timed out waiting for the controller's four in a row"));
+        let unstated = async {
+            let mut in_a_row = 0;
+            while in_a_row < 4 {
+                let (placed, by_controller) = traced(&recorder, asked(&router, false)).await;
+                assert_eq!(placed.as_deref(), Ok(LABELLED), "the worker with the label");
+                in_a_row = if by_controller { in_a_row + 1 } else { 0 };
+                // As above: a set-up that asked nobody awaited nothing.
+                tokio::task::yield_now().await;
+            }
+        };
+        let unstated = tokio::time::timeout(WITHIN, unstated).await;
+        unstated.unwrap_or_else(|_| panic!("timed out waiting for four in a row of the older ask"));
         let left = || rows.iter().all(|row| booked(&served, *row) == 0);
         until("every lease to leave the controller's file", left).await;
         assert_eq!(selection_rows(&recorder), 0, "a set-up counts no selection");
@@ -347,17 +403,27 @@ async fn a_pick_that_advertises_no_realtime_label_yields_to_its_alternate_that_d
     under_a_controller(TURNS, case).await;
 }
 
-/// An answer none of whose targets advertises the `realtime` label is
-/// given up, and the gateway's own engine decides. The controller is told
-/// one worker, which advertises no label: it is every answer's one target.
-/// The gateway holds a labelled worker its controller was never told. No
-/// set-up lands on the controller's worker and none is refused: each lands
-/// on the gateway's own, by the gateway's own engine, and the lease of the
-/// answer given up is released. A set-up whose answer came behind the wait
-/// reads the same here: the case holds what both leave true, and a set-up
-/// placed past the route's rule would land on the controller's worker.
+/// A model none of whose workers the controller knows to take a realtime
+/// session. The controller is told one worker, which advertises no label,
+/// and the gateway holds a labelled worker its controller was never told.
+///
+/// A controller built before the demand reads none of it: the worker it is
+/// told is every answer's one target. Such an answer is given up, and the
+/// gateway's own engine decides. The case makes that ask itself
+/// ([`asked`]). No set-up lands on the controller's worker and none is
+/// refused: each lands on the gateway's own, by the gateway's own engine,
+/// and the lease of the answer given up is released. A set-up placed past
+/// the route's rule would land on the controller's worker.
+///
+/// The route's ask states the demand, and the controller sheds the set-up
+/// under `realtime`: it issues no lease, and none is given up. Its shed is
+/// the set-up's answer: the route refuses it as a pool that is down, with
+/// its retry hint, and the gateway's own engine is not asked. A set-up
+/// whose answer came behind the wait is decided here and lands on the
+/// gateway's own worker, so the case asks until one is shed: the two
+/// halves first, for the stage the miss names, and then the route.
 #[tokio::test]
-async fn an_answer_with_no_realtime_target_is_given_up_and_decided_here() {
+async fn a_model_with_no_realtime_worker_at_the_controller_is_shed_under_the_demand() {
     let case = |served: Served| async move {
         let plain = tell(&served, PLAIN, false);
         let (app, router) = gateway(served.address, 1).await;
@@ -365,13 +431,46 @@ async fn an_answer_with_no_realtime_target_is_given_up_and_decided_here() {
         let recorder = PrometheusBuilder::new().build_recorder();
 
         for _ in 0..8 {
-            let (answer, by_controller) = set_up(&router, &recorder, None).await;
-            let handle = answer.expect("a realtime worker");
-            assert_eq!(handle.url(), HERE, "the worker with the label");
+            let (placed, by_controller) = traced(&recorder, asked(&router, false)).await;
+            assert_eq!(placed.as_deref(), Ok(HERE), "the worker with the label");
             assert!(!by_controller, "the gateway's own engine decides");
         }
         let left = || booked(&served, plain) == 0;
         until("the leases given up to leave the controller's file", left).await;
+
+        let missed = async {
+            loop {
+                match asked(&router, true).await {
+                    Err(miss) => break miss,
+                    Ok(url) => assert_eq!(url, HERE, "decided here, behind the wait"),
+                }
+                // As above: a set-up that asked nobody awaited nothing.
+                tokio::task::yield_now().await;
+            }
+        };
+        let missed = tokio::time::timeout(WITHIN, missed).await;
+        let missed = missed.unwrap_or_else(|_| panic!("timed out waiting for the demand's shed"));
+        assert_eq!(missed, placement::SingleMiss::Shed("realtime"));
+        let refused = async {
+            loop {
+                match set_up(&router, &recorder, None).await {
+                    (Err(refused), _) => break refused,
+                    (Ok(handle), by_controller) => {
+                        assert_eq!(handle.url(), HERE, "the gateway's own worker");
+                        assert!(!by_controller, "the controller sheds the set-up");
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        let refused = tokio::time::timeout(WITHIN, refused).await;
+        let refused = refused.unwrap_or_else(|_| panic!("timed out waiting for the refusal"));
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let code = extract_error_code_from_response(&refused);
+        assert_eq!(code, placement::NO_AVAILABLE_WORKERS_CODE);
+        let hint = refused.headers().get(RETRY_AFTER);
+        assert_eq!(hint.and_then(|hint| hint.to_str().ok()), Some("1"));
+        assert_eq!(booked(&served, plain), 0, "the shed issued no lease");
         assert_eq!(selection_rows(&recorder), 0, "a set-up counts no selection");
     };
     under_a_controller(TURNS, case).await;

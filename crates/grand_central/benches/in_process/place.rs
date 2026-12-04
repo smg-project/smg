@@ -32,7 +32,7 @@ use std::{
 
 use smg_grand_central::{
     document::MANUAL_SESSION_HEADER,
-    engine::{Identity, PlaceRequest, PromptEntry, TokenKey, WorkerLists},
+    engine::{Identity, PlaceRequest, PromptEntry, ShedReason, TokenKey, Unplaced, WorkerLists},
     policies::consistent_hashing::LentRing,
     tracking::{Outcome, Placement, Side, TransportClass},
 };
@@ -254,6 +254,37 @@ pub(super) fn of_tenant(host: &Host, seed: u64) -> Option<u32> {
         said(placement);
     }
     Some(0)
+}
+
+/// One request by the one call under a limit that refuses it
+/// (`--limit-mode refused`): the model, the list, a prompt of the plain
+/// request's size, and the tenant's fingerprint that [`of_tenant`] states
+/// where `tenant` says so. A budget's first request is placed. Every
+/// other is shed under the limits' reason, and a turn answered so counts:
+/// no other refusal does.
+pub(super) fn limited(host: &Host, seed: u64, tenant: bool) -> Option<u32> {
+    let request = {
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
+        request.prompt.tokens = Some(&PROMPT);
+        request.prompt.entry = Some(&Whole);
+        if tenant {
+            request.tenant_hash = (seed % TENANTS + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+        request
+    };
+    match host.engine.place(&request) {
+        Ok(mut placement) => {
+            if placement.owes_events() {
+                said(&mut placement);
+            }
+            Some(0)
+        }
+        Err(Unplaced::Shed {
+            reason: ShedReason::FlowLimit,
+            ..
+        }) => Some(0),
+        Err(_) => None,
+    }
 }
 
 /// The dispatch and the end a host says of a placement, in a function of

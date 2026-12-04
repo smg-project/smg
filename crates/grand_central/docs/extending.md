@@ -61,7 +61,7 @@ Validation then refuses a spec that names that stage.
 | `decode-vision` | `encode-column` | `encode-scope` | `decode-later` |
 | `encode-items` | `admits` | `budget` | `controller` |
 | `profile-override` | `shadow-frames` | `binding-labels` | `admission` |
-| `admission-closed` | `admission-limit` | | |
+| `admission-closed` | `admission-limit` | `realtime` | |
 
 ### What a host says on its catalog
 
@@ -114,8 +114,18 @@ This holds there in this build:
 - A limit of tokens charges the size that the host states of a request's body, `PlaceRequest::body_tokens`.
   A request that states none is charged one request and no token.
 
+- A request over a budget in `enforce` is refused at that charge, ahead of the hold: it takes no ticket.
+  The placing call answers `Unplaced::Shed` with the reason `FlowLimit`, under the name `admission-limit`.
+  Its retry hint is the wait in seconds, and zero says that no retry helps.
+
+- A request that hands a ticket back at the ticket's turn is charged no second time.
+  One that hands back any other ticket is a new arrival to the limits, as it is to the hold.
+
 - `InProcess::decide_at` and `PairLists::decide` judge and charge at each decision.
   A host that asks one again for the same request states a later attempt, or the request is judged and charged again.
+
+- A host that places a request again at one attempt, with no ticket, states `PlaceRequest::asked_again`.
+  That ask is charged, judged, counted and held nowhere, and without the word the request is judged and charged again.
 
 - A host that decides over rows of its own, by `Engine::decide` or `Engine::decide_pair`, has no request judged or charged.
 

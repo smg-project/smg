@@ -2,6 +2,8 @@ use std::{mem::size_of, thread};
 
 use super::*;
 
+mod enforced;
+
 /// A second on the engine's clock.
 const SECOND: u64 = 1_000_000;
 

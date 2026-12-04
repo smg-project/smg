@@ -1,7 +1,7 @@
 //! The cases of an encode request placed under a document whose `epd`
 //! bindings ask a fact of the request. The call makes the request, and the
 //! binding the request takes decides its pair. Each item's encoder is
-//! placed by the one encode profile the bindings name, and a decode decided
+//! placed by that binding's encode profile, and a decode decided
 //! again on the placement runs the decode profile of the binding its call's
 //! request takes. A tenant and a priority band are facts of
 //! the request too, under a host that states them. The call reads the
@@ -337,6 +337,62 @@ fn an_epd_binding_beside_a_match_takes_a_name() {
         assert_eq!(three.places(&placement), (0, 1, vec![0]), "{turn}");
         loaded.decrement_load();
     }
+}
+
+/// The encode document of [`fewest`], stated by two bindings. A prompt of
+/// eight token ids or more has its items placed by the encode profile
+/// `turned`, a copy of `encode` that takes its list's turns. Every other
+/// request's items are placed by `encode`, the fewest requests. The two
+/// bindings name the one prefill profile and the one decode profile.
+fn encodes_by_size() -> PolicySpec {
+    let mut document = fewest(DecodePick::default());
+    document.generation = 1;
+    let mut turned = document.profiles["encode"].clone();
+    turned.pick = "round-robin".into();
+    document.profiles.insert("turned".to_owned(), turned);
+    let mut long = document.bindings[0].clone();
+    long.matcher.prompt_tokens = Some(Bounds {
+        min: Some(8),
+        max: None,
+    });
+    long.profiles
+        .insert("encode".to_owned(), "turned".to_owned());
+    document.bindings.insert(0, long);
+    document
+}
+
+/// A fact of the request chooses an encode request's encode profile: each
+/// item is placed by the encode profile of the binding its request takes.
+/// Here the first encoder holds a request. A short prompt's item goes to
+/// the second each time, by the fewest requests. A long prompt's items
+/// take the encoders in turn, whatever each holds.
+#[test]
+fn a_fact_of_the_request_chooses_an_encode_requests_encode_profile() {
+    let engine = hosted(engine_of(&encodes_by_size()));
+    let three = Three::of([1, 1, 2], |_, _| false);
+    let said: Said<'_> = (&[PLAIN; 2], &[1]);
+    let keys = [Identity::plain("item-a")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let placed = |tokens: &'static [u32]| {
+        let request = PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(tokens),
+                ..Prompt::NONE
+            },
+            ..asking(three.lists(said), items)
+        };
+        let placement = engine.place(&request).expect("a placement");
+        three.places(&placement).2
+    };
+    three.workers[2][0].increment_load();
+    for turn in 0..4 {
+        assert_eq!(placed(SHORT), [1], "turn {turn}");
+    }
+    let long: Vec<usize> = (0..4).map(|_| placed(LONG)[0]).collect();
+    assert!(long.contains(&0) && long.contains(&1), "{long:?}");
 }
 
 /// A sessions rule that reads a session's key in `x-talk`, and one that

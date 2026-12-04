@@ -245,7 +245,7 @@ An admission's fields:
 
 **An admission states `lines`, `limits` or both.**
 With no line it holds no request, and the hold's words stay out: `mode` and `priority` at their defaults, the last three unwritten.
-A limit of an admission that is on is counted under `log-only`, and [the rate limit](rate-limit.md) says where.
+A limit of an admission that is on counts under `log-only` and refuses under `enforce`, and [the rate limit](rate-limit.md) says where.
 
 **A binding's `admission` takes a name of that section.**
 The form main reserves is still read.
@@ -266,7 +266,7 @@ It also refuses these:
 | `admissions.NAME.limits` | A fifth limit, and a limit of an admission that is on under a host that counts none: the standalone service is one. |
 | `admissions.NAME.limits[N]` | A limit that states no amount. |
 | `admissions.NAME.limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant. |
-| `admissions.NAME.limits[N].mode` | `enforce` in an admission that is on: no build refuses a request by a limit yet. |
+| `admissions.NAME.limits[N].mode` | `enforce` in an admission that is on, where an amount times `share` is under 1: the limit would refuse every request. |
 | `view.max_report_age_ms`, `signals.NAME.max_age_ms` | Left unset while a line reads a `load.` name, or that signal. |
 | `bindings[N].admission` | A name that the spec does not list. |
 | `bindings[N].admission` | A line's side that the binding's plan does not have, a pair's line that names none, and an admission that is on under `epd`. |
@@ -444,6 +444,7 @@ This section is a host's own process.
 
 - **A request that had its turn** is not held again.
   A decision with `attempt` above zero passes the step, and so does a pair's decode decided again.
+  So does an ask that its host states as made again inside one attempt, with no ticket.
 
 **A pushed spec.**
 A ticket lives under the spec in force.
@@ -495,7 +496,7 @@ A host states that ticket with the wait left to it, as `RequestHold` does: one h
 No public name goes: `Unplaced::Queued` stays the answer a host that cannot hold reads.
 Neither `Unplaced::Held` nor the new field stops a host's build: both types bear `#[non_exhaustive]` on main.
 
-Three shed names become public constants among the names the engine keeps, as `binding` is: `admission`, `admission-closed`, and `admission-limit`, which a rate limit will use.
+Three shed names become public constants among the names the engine keeps, as `binding` is: `admission`, `admission-closed`, and `admission-limit`, which a limit in `enforce` sheds under.
 So a spec that names a host's own stage so is refused from then on.
 That is this design's fourth break, beside the oldest protocol number, the frame's new case and `DecideRequest`'s new field.
 Main's doc of `refuses_under` already says that a later release may keep more names.
@@ -697,7 +698,7 @@ Under `--grand-central on`, a spec that holds meets them so:
 | The gateway's mechanism | Under a spec that holds |
 |---|---|
 | The priority scheduler (`--priority-scheduler-enabled`): queues by class for a free slot, in each gateway. | The start refuses the two together. Grand Central is then the one hold of the low bands. |
-| The prefill admission: a slot on a prefill worker, for every request. | It stays the gateway's, as the design says. The hold comes first. A request that had its turn takes its slot like any pair. |
+| The prefill admission: a slot on a prefill worker, for every request. | It stays the gateway's, as the design says. The hold comes first. A request that had its turn takes its slot like any pair. A run of that admission behind its first asks the engine again and says so: the request is judged and charged once, and books no part of a line at the later run. |
 | The request queue (`--queue-size`, `--queue-timeout-secs`). | It stays. A held request keeps its permit. The time on a ticket does not count toward the queue timeout. |
 | The tenant rate limiter (`--tenant-rate-limit-config`): a tenant's requests and tokens a minute, in each gateway. | It stays, ahead of the hold. A request is charged in its route, then held. A refusal by the hold keeps that charge, as every later refusal does today. |
 
@@ -803,7 +804,8 @@ This page says where it stands beside the hold.
 
 - **The list `limits` stands beside `lines`.**
   A line guards a pool's room, and a limit is a budget.
-  The validator holds a limit's shape, and the engine counts one under `log-only`.
+  The validator holds a limit's shape.
+  The engine counts one under `log-only`, and under `enforce` it refuses a request over the budget.
 
 - **Bindings that share one budget name one admission.**
   Two admissions are two budgets.

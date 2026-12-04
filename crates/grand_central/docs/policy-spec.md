@@ -400,10 +400,10 @@ The engine judges each request of a held band against the lines and counts it as
 It places the request at once.
 The standalone service still refuses one that is on.
 
-A limit of one that is on is counted in the same two hosts.
+A limit of one that is on runs in the same two hosts.
 The engine charges each request once, at its first decision: one request, and the size its host states of its body.
-It counts the request by each limit's answer: `passed`, `would-refuse`, `no-tenant` or `past-bound`.
-No build refuses a request by a limit yet, so a limit's `enforce` is refused.
+A limit in `enforce` refuses a request it has no room for: the engine sheds it under the name `admission-limit`, with a retry hint, and charges it nowhere.
+The engine counts each request by each limit's answer: `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`.
 The standalone service refuses a limit that is on.
 
 Under `log-only` a judged request books no part of a line: its part reaches the line at its send.
@@ -510,7 +510,7 @@ An admission that is on is refused as not in this build in these cases:
 
 - `mode: enforce`, under a host that does not hold requests.
 
-- A limit's `mode: enforce`.
+- A limit's `mode: enforce`, where an amount times the `share` is under 1.
 
 - A `share` under 1, under `mode: log-only` where the admission has a line.
   A limit's budget is its amount times the share.
@@ -828,6 +828,16 @@ Four fields read a fact of the request: `match.prompt_tokens`, `match.tenant`, `
 - The engine makes a whole decision for a model whose first binding states one.
   A host that asks for one pick of a picker gets none for that model.
 
+- One kind of spec keeps a plain request's draw of two workers ahead of that decision.
+  The engine's placing call finds the request's binding by its model, tenant, priority and prompt size, and that binding's profile draws the worker.
+
+- Each `single` binding of such a spec names a profile like the `power_of_two` preset's: its filters, the `least-load` scorer and the `power-of-two` picker.
+  None of them states a `shadow`, a `canary` or a label.
+
+- No binding of such a spec states `sessions`, an admission or a `routing_key`.
+  Its `view` lists no header and it keeps no sample.
+  Where a binding says `override: allowed`, no profile of the spec reads who holds a prompt.
+
 In this build a spec that states one of the four is refused where it also holds one of these:
 
 | Beside the field | The refusal names |
@@ -836,14 +846,14 @@ In this build a spec that states one of the four is refused where it also holds 
 | A `routing_key` with a target source, in any host. | `bindings[N].routing_key.sources[M].target` |
 | A binding with `sessions` whose key another binding of the same requests does not name, in a host whose catalog does not say `keying_by_binding`. | `bindings[N].sessions` |
 | A binding whose `shadow` profile has `prefix-affinity` or `warmup-slice`. | `bindings[N].shadow` |
-| A profile with `consistent-hash` and no `prefix_tokens`. | `profiles.NAME` |
 | A second profile with `consistent-hash`. | `profiles.NAME`, the later name |
 | A second profile with `prefix-affinity` or `warmup-slice` for one model's requests, which reads rows of its own, in a host whose catalog does not say `asking_by_placing_calls`. | `bindings[N].profile` or `bindings[N].profiles.single`, the later binding |
 
-Such a spec holds one profile that reads a hash ring, by a prompt's heads: `consistent-hash` with `prefix_tokens`.
+Such a spec holds one profile that reads a hash ring: `consistent-hash`, by a prompt's heads (`prefix_tokens`) or by the routing key.
 It is counted over the whole spec, named by a binding or not, where the profiles that read who holds a prompt are counted over one model's requests.
-Every request of a model that can take the ring's profile is stated its heads' places on the ring.
+Every request of a model that can take the ring's profile is stated its places on the ring: its heads', or its routing key's.
 A request that another profile decides reads none of them.
+A ring by the routing key places the key of the binding that takes the request.
 
 Such a spec holds its profiles that read who holds a prompt by model.
 Bindings of models that share no id can each name one.
@@ -947,10 +957,9 @@ Both pick their decode by `decode`.
 
 - The bindings that can take one model's requests state the same plan.
   Under `pd-pair` and `epd` they also state the same `overload` block and list the same `match.labels`.
-  Under `epd` they name the same `profiles.encode` too.
 
-- So such bindings differ in what `match` asks of a request, in their prefill and decode profiles and in `sessions`, and `pd-pair` bindings in their canaries.
-  No fact of a request chooses an encode profile, an `overload` block or labels yet.
+- So such bindings differ in what `match` asks of a request, in their profiles and in `sessions`, and `pd-pair` bindings in their canaries.
+  No fact of a request chooses an `overload` block or labels yet.
 
 - A fact of a request can choose a pair's decode profile under either plan, between two bindings that name no canary.
   Two `pd-pair` bindings name the same `profiles.decode` where one of them names a `canary`.
@@ -977,7 +986,6 @@ In this build such a spec is refused where it holds one of these:
 | A `pd-pair` or `epd` binding with a `shadow`, in any host. | `bindings[N].shadow` |
 | Two bindings that can take one model's requests, under two plans. | `bindings[N].plan`, the later binding's |
 | Two such `pd-pair` bindings with two decode profiles, one of which names a `canary`. | `bindings[N].profiles.decode`, the later binding's |
-| Two such `epd` bindings with two encode profiles. | `bindings[N].profiles.encode`, the later binding's |
 | Two such bindings with two `overload` blocks. | `bindings[N].overload`, the later binding's |
 | Two such bindings with two sets of `match.labels`. | `bindings[N].match.labels`, the later binding's |
 | Two such `pd-pair` bindings that name two decode profiles for a canary's pairs. | `bindings[N].canary.profiles.decode`, the later binding's |
@@ -2337,7 +2345,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | `admissions.NAME.share` | A value under 1, on an admission that is on under `log-only` and has a line. | Above 0, at most 1. |
 | `admissions.NAME.limits` | A limit of an admission that is on, under the standalone service or in a build without the `in-process` feature. | See [Admissions](#admissions). |
 | `admissions.NAME.limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant. | `tenant` or `admission`. |
-| `admissions.NAME.limits[N].mode` | `enforce`, in an admission that is on. No build refuses a request by a limit yet. | `log-only`. |
+| `admissions.NAME.limits[N].mode` | `enforce`, in an admission that is on, where an amount times `share` is under 1. The limit would refuse every request. | A larger amount, or `log-only`. |
 | `sessions.issue_session_id` | `true` in a host that issues no id. | See [A session id the engine issues](#a-session-id-the-engine-issues). |
 
 ## Plans

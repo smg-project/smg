@@ -19,6 +19,8 @@ use crate::{
     tracking::lease::{LeaseId, ReleaseReason},
 };
 
+mod turned;
+
 const ADMISSION: &str = "batch";
 const MODEL: &str = "model-a";
 

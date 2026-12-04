@@ -65,13 +65,14 @@ See [`values.yaml`](values.yaml) for the full list of configurable parameters.
 |---------|-------------|
 | `global` | Image registry, pull secrets |
 | `router` | Router deployment, routing policy, networking, observability |
+| `router.gatewayApi` | Opt-in Gateway API `GatewayClass` and least-privilege RBAC resources (off by default; controller/runtime flags land in follow-up changes) |
 | `workers` | Worker (inference engine) deployments |
 | `grandCentral` | The standalone Grand Central: its Deployment and Service, off by default |
 | `huggingface` | HuggingFace token for gated model downloads |
 | `auth` | API key authentication, control-plane keys, rate limiting |
 | `history` | Storage backend (none/memory/postgres/redis/oracle) and the Secret its connection URL or credentials come from |
 | `serviceAccount` | Service account creation and annotations |
-| `rbac` | RBAC for reading pods through the Kubernetes API (Kubernetes discovery, mesh peer discovery) |
+| `rbac` | RBAC for reading pods through the Kubernetes API (Kubernetes discovery, mesh peer discovery); Gateway API RBAC is managed separately under `router.gatewayApi` |
 
 ### Routing Policies
 
@@ -466,6 +467,39 @@ Two choices are deliberate. The Role holds `get` and `update` only: the controll
 The standbys' listener has no Service: a standby dials the leader's pod. Its callers are the controller's own pods and nobody else, so what fences it (a mesh that verifies its callers, or a network policy) admits to the replication port the pods under the controller's selector labels: `app.kubernetes.io/name`, `app.kubernetes.io/instance` and `app.kubernetes.io/component: grand-central`. A fence that keeps them out leaves every standby not ready, and a rollout waiting on it. The chart renders no such policy: one that selects the controller's pods isolates their other listeners too, and the chart cannot know what the cluster admits to those. An install with the election on says in its notes where a standby follows nobody: `replication` not named, or the listeners serving TLS. See [`with-grand-central-standby.yaml`](examples/with-grand-central-standby.yaml).
 
 Naming `replication` on a running elected release whose listeners serve no TLS does not roll out. The old leader's listener takes no stated name and refuses the new pod, which stays not ready: `/readiness` answers 503 with the reason `syncing`, and the pod logs `this standby does not follow its leader` with the leader's refusal (`Unauthenticated`). The rollout waits until its progress deadline, an upgrade that waits for it times out, and nothing is down: the old pods serve as before. Two ways lead out: roll back, or scale the controller to zero (`grandCentral.enabled=false`, or the Deployment by hand), wait until no controller pod remains, and upgrade with the controller on again: reused values keep `enabled=false`. Deleting a pod is not one: the old ReplicaSet makes that pod again, and it or another old pod may take the Lease. Either way the first leader under the new values starts with no worker and no load, for no pod could follow the old one. `enabled=false` takes the Lease away too, so the election's term starts again, where by hand the Lease stays. Behind a server certificate none of this arises: the new pod follows nobody, reads ready at once and rolls out.
+
+#### Gateway API
+
+`router.gatewayApi.enabled` (off by default) provisions the opt-in Kubernetes Gateway API `GatewayClass` and least-privilege RBAC resources for SMG. This currently renders only the `GatewayClass` and RBAC manifests; the controller implementation and router runtime flags land in follow-up changes under #8616.
+
+**Prerequisite:** The chart does not ship or install the Gateway API CRDs. Before enabling `router.gatewayApi.enabled` with the default `createGatewayClass: true`, install the Gateway API standard CRDs on the cluster, for example:
+
+```bash
+kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.5.0/standard-install.yaml
+```
+
+On clusters where the CRDs are managed separately or not yet installed, set `router.gatewayApi.createGatewayClass: false` until the CRDs are present.
+
+| Value | Default | What it sets |
+|-------|---------|--------------|
+| `router.gatewayApi.enabled` | `false` | Enables rendering of the Gateway API `GatewayClass` and RBAC resources |
+| `router.gatewayApi.gatewayClassName` | `"smg"` | Name of the `GatewayClass` (and `resourceNames` scope on `gatewayclasses/status`) |
+| `router.gatewayApi.createGatewayClass` | `true` | Renders the cluster-scoped `GatewayClass` with `controllerName: smg.ai/gateway-controller` (defaults to `true` even when omitted on upgrades with `--reuse-values`; set explicitly to `false` to skip) |
+| `router.gatewayApi.gatewayName` | `""` | When set, restricts `gateways/status` writes in the namespace `Role` to this `Gateway` name via `resourceNames` |
+| `router.gatewayApi.gatewayNamespace` | `""` | Namespace where the `Role` and `RoleBinding` are created; defaults to the release namespace |
+| `router.gatewayApi.leaseName` | `""` | Name of the single `coordination.k8s.io` `Lease` the router may `get`, `update`, and `patch`; defaults to `<release-namespace>.<fullname>-gateway-api` |
+| `router.gatewayApi.allowAllSecrets` | `false` | Explicit opt-in to grant namespace-wide `secrets` `get`/`list`/`watch` in `gatewayNamespace` when `secretResourceNames` is empty (no Secret access is granted by default) |
+| `router.gatewayApi.secretResourceNames` | `[]` | When non-empty, grants `secrets` read access in the namespace `Role` scoped strictly to these names via `resourceNames` |
+
+**RBAC boundaries:**
+
+- **Dedicated ServiceAccount required.** Because Gateway API mode grants Gateway status and Lease write permissions (plus optional Secret reads), rendering fails if the resolved ServiceAccount is `"default"` (`serviceAccount.create: false` without a non-default `serviceAccount.name`).
+- **No Secret access by default.** When `secretResourceNames` is empty and `allowAllSecrets` is `false` (the default), the `Role` omits `secrets` entirely. Prefer listing explicit names in `secretResourceNames`; enable `allowAllSecrets: true` only when the controller must watch arbitrary Secrets in `gatewayNamespace`.
+- **Namespace-qualified names.** The `ClusterRole`, `ClusterRoleBinding`, `Role`, `RoleBinding` and default `leaseName` are all named `<release-namespace>.<fullname>-gateway-api` (dot-separated so releases whose names and namespaces share hyphens cannot collide either), even when they share one `gatewayNamespace`. The cluster-scoped `GatewayClass` is the exception: only one release per cluster can create it, so set `createGatewayClass: false` on every other release that uses the same `gatewayClassName`. The `ClusterRole` grants only `gatewayclasses` reads plus `gatewayclasses/status` updates for `gatewayClassName`.
+- **Single-Lease isolation.** `coordination.k8s.io/leases` is split into an unrestricted `create` rule (as Kubernetes requires for `create`) and a `resourceNames`-scoped `get`/`update`/`patch` rule on `leaseName` alone. Because `resourceNames` restricts access by Lease name rather than ownership, operators overriding either component's default Lease name must reserve distinct names so the router's `leaseName` does not match another component's election Lease (such as Grand Central's).
+- **Secret `resourceNames` contract.** Under Kubernetes RBAC, when `secretResourceNames` sets `resourceNames` on `secrets`, the controller must `get` or `watch` each Secret by name (`fieldSelector=metadata.name=<name>`); a namespace-wide `list` or `watch` returns `403 Forbidden`.
+
+The render and schema tests live under `tests/gateway-api/run.sh` and run in `.github/workflows/pr-helm.yml`.
 
 ## Examples
 

@@ -27,10 +27,13 @@
 //! asked a word ahead, and a pair in its judge's one call, which every
 //! entry of a pair makes ahead of its decision ([`pair`]). A limit
 //! counts every band, and an admission with no line judges nothing
-//! more. One byte of the document says whether an admission states a
-//! limit ([`InForce::charges`](super::document::InForce::charges)): a
-//! request under an admission of a document that states none tests that
-//! byte, and runs no other instruction of a limit.
+//! more. A request that a limit in `enforce` has no room for is refused
+//! there: it charges no limit, neither its judge nor its hold is asked,
+//! and its decision is a shed under the limits' name. One byte of the
+//! document says whether an admission states a limit
+//! ([`InForce::charges`](super::document::InForce::charges)): a request
+//! under an admission of a document that states none tests that byte,
+//! and runs no other instruction of a limit.
 //!
 //! **A list's word.** The lines of an admission and a model are one value
 //! of the document's engine, which outlives every list. A list keeps a
@@ -63,7 +66,11 @@ use super::{
     InProcess, Loaded, PoolMembers,
 };
 use crate::engine::{
-    framework::admission::{AdmissionCount, AdmissionLineUse, Lines},
+    decision::{Decision, Shed, ShedReason, Trace, ADMISSION_LIMIT},
+    framework::{
+        admission::{AdmissionCount, AdmissionLineUse, Lines, DECODES, FIRST},
+        limits,
+    },
     view::{Phase, RequestFacts, WireModes},
 };
 
@@ -207,6 +214,11 @@ pub(super) fn held_by<'m>(
 /// lists' own call and the call that takes no lease among them,
 /// whatever band the document holds.
 ///
+/// The answer is the shed of a pair that a limit in `enforce` refuses
+/// ([`charge`]): the pair is not judged, and its entry answers the shed
+/// in the place of its decision. `None` for a pair that goes on, and for
+/// one that is neither charged nor judged here.
+///
 /// `wires` are the wires the request states, where the entry's decision
 /// declines a request for them: one whose lists are dialed on a wire it
 /// does not state is declined ahead of every test of that decision, and
@@ -225,27 +237,38 @@ pub(super) fn pair(
     late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-) {
+) -> Option<Decision> {
     if first_ask(late) {
         let sides = [own.members_of(lists.prefill), own.members_of(lists.decode)];
         let dialed = sides[0].wires().union(sides[1].wires());
         if !wires.is_empty() && !wires.contains(dialed) {
-            return;
+            return None;
         }
         // The limits come first: this call stands ahead of the pair's
-        // decision and of its hold.
+        // decision and of its hold. A pair that a limit in `enforce`
+        // refuses leaves here with its shed, and is not judged.
         if own.document.charges {
-            charge(own, facts, super::place::body_tokens(late), late, now);
+            let (stated, pools) = (super::place::body_tokens(late), FIRST | DECODES);
+            let refused = charge(own, facts, stated, pools, late, now);
+            if refused.is_some() {
+                return refused;
+            }
         }
         let _judged = judge(own, facts, &sides, loads, now);
     }
+    None
 }
 
 /// The limits' step: charges the request `facts` state once in each limit
 /// of the admission its own binding names, by one request and
-/// `body_tokens` tokens, at `now` on the engine's clock. Each limit
-/// judges alone, and one with no room takes nothing. A limit counts a
-/// request of every band, whatever its lines answer.
+/// `body_tokens` tokens, at `now` on the engine's clock. Each limit that
+/// does not enforce judges alone, and one with no room takes nothing. The
+/// limits that enforce answer together ([`limits::judge`]): a request
+/// that one of them has no room for charges no limit, and is refused
+/// here. Its decision is the shed this step answers ([`limited`]), with
+/// its retry hint, and neither its judge nor its hold is asked. `None`
+/// for a request that goes on. A limit counts a request of every band,
+/// whatever its lines answer.
 ///
 /// `body_tokens` is the size that the request's host states of its body,
 /// and a limit of tokens charges that word alone: here the placing call's
@@ -256,15 +279,26 @@ pub(super) fn pair(
 /// It stands ahead of the judge and of the hold, at a request's first
 /// ask: a single request's ([`super::signals::decide`]), and a pair's in
 /// the one call every entry of a pair makes ahead of its decision
-/// ([`pair`]). `late` is the request as the engine's own call made it.
+/// ([`pair`]). `late` is the request as the engine's own call made it,
+/// and `pools` are the pools its plan books, a single request's one or
+/// a pair's two: a ticket bears them.
 ///
 /// What it skips is said here, once, and no caller tests it. A retry: its
 /// first attempt was charged. A decision that a placing call makes again
-/// ([`first_ask`]): the request was charged at the call's first. A
-/// ticket's turn ([`Made::ticket`]): the request was charged when it took
-/// its ticket. A ticket of another model or admission passes here as
-/// well, though the hold takes its request for a new arrival: this build
-/// charges that request nothing.
+/// ([`first_ask`]): the request was charged at the call's first. An ask
+/// that its host states as made again, by the same test: the request
+/// was charged at its first ask. A ticket's turn ([`Made::ticket`]): the
+/// request was charged when it took its ticket. The turn is the one the
+/// file of tickets passes a request on
+/// ([`Tickets::turned_for`](super::tickets::Tickets::turned_for)): the
+/// ticket stands turned, and it is of the request's model and its pools,
+/// whichever admission the document in force names for it. A request that
+/// hands back any other ticket is the new arrival the hold takes it for,
+/// and is judged and charged as one. The file is read here and the hold
+/// takes the ticket behind: a host that hands a ticket back ahead of its
+/// turn may have that request charged twice, where the turn comes between
+/// the two, and two requests that hand one turned ticket back at once
+/// both pass here uncharged.
 ///
 /// A pair's decode reaches no call of it: the decode asked again is
 /// decided behind the first decision its guard lends, and is judged
@@ -279,28 +313,52 @@ pub(super) fn charge(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
     body_tokens: u32,
+    pools: u8,
     late: Option<&Made<'_, '_>>,
     now: Instant,
-) {
-    let carried = late.is_some_and(|made| made.ticket().is_some());
-    if facts.attempt != 0 || !first_ask(late) || carried {
-        return;
+) -> Option<Decision> {
+    if facts.attempt != 0 || !first_ask(late) {
+        return None;
     }
     let engine = own.document.spec.engine();
-    let Some(admitted) = engine.admitted() else {
-        return;
-    };
-    let Some(at) = engine.binding_position_of(facts, facts.phase) else {
-        return;
-    };
-    let limits = admitted.limits_of(at);
-    if limits.is_empty() {
-        return;
+    let admitted = engine.admitted()?;
+    let at = engine.binding_position_of(facts, facts.phase)?;
+    let list = admitted.limits_of(at);
+    if list.is_empty() {
+        return None;
+    }
+    if let Some(ticket) = late.and_then(Made::ticket) {
+        // The ticket's own turn: its request was charged when it took the
+        // ticket, under the admission its document named then. Any other
+        // ticket leaves its request a new arrival.
+        if own.tickets.turned_for(ticket.id, facts.model, pools) {
+            return None;
+        }
     }
     let (tenant, now_micros) = (facts.tenant.hash, own.clock.micros(now));
-    for limit in limits {
-        limit.charge(tenant, body_tokens, now_micros);
-    }
+    let retry_after_secs = limits::judge(list, tenant, body_tokens, now_micros)?;
+    let generation = own.document.spec.generation();
+    Some(limited(retry_after_secs, facts.seed, generation))
+}
+
+/// The shed of a request that a limit in `enforce` refuses: the reason of
+/// a flow limit under the limits' name, with `retry_after_secs`, the
+/// seconds until every limit that refused has room, and zero where no
+/// retry helps. It names no side, and no host may hold the request. Its
+/// trace bears the request's `seed` and the `generation` in force.
+fn limited(retry_after_secs: u16, seed: u64, generation: u64) -> Decision {
+    Decision::Shed(Shed {
+        reason: ShedReason::FlowLimit,
+        emptied_by: ADMISSION_LIMIT,
+        retry_after_secs,
+        wait_allowed: false,
+        side: None,
+        trace: Trace {
+            seed,
+            generation,
+            ..Trace::default()
+        },
+    })
 }
 
 impl InProcess {

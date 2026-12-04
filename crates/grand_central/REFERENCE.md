@@ -135,8 +135,8 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 - A binding that matches on a fact of the request, beside these things.
   The fields are `match.prompt_tokens`, `match.tenant`, `match.priority` and `match.header`.
   A document that states one is refused where a binding of it states a target source in its routing key, or a shadow whose profile reads who holds a prompt.
-  Such a document holds one profile that reads a hash ring, by a prompt's heads (`consistent-hash` with `prefix_tokens`).
-  A second one is refused at its own path, and so is one whose ring places by the routing key.
+  Such a document holds one profile that reads a hash ring (`consistent-hash`), by a prompt's heads or by the routing key.
+  A second one is refused at its own path.
   Such a document holds one profile that reads who holds a prompt (`prefix-affinity`, `warmup-slice`) for a model's requests, or several that read the same rows.
   A second one that reads rows of its own is taken by a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), an SMG gateway among them: that host keeps a table of holders for each.
   The standalone service refuses it at the later of the two bindings.
@@ -183,13 +183,13 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   So is a side whose profile reads a hash ring, a canary's side among them.
   Each refusal names its path.
 
-- An encode profile chosen by a fact of the request, and a decode profile chosen by one beside a canary.
+- A decode profile chosen by a fact of the request beside a canary.
   The bindings that can take one model's requests state one plan.
-  Under `pd-pair` or `epd` they state one `overload` block and one set of labels, and under `epd` one encode profile.
+  Under `pd-pair` or `epd` they state one `overload` block and one set of labels.
   Two `pd-pair` bindings one of which names a canary state one decode profile.
   The canaries of `pd-pair` bindings name one decode profile too: a canary that leaves its decode side out names its binding's own, and so does a binding that names no canary.
   One that differs is refused by that field's path, with the binding it differs from.
-  Such bindings can differ in the rest of `match`, in the prefill profile and in `sessions`.
+  Such bindings can differ in the rest of `match`, in the prefill profile, in the encode profile and in `sessions`.
   Two bindings of either plan that name no canary may name a decode profile each: each of a pair's decisions runs the decode profile of its request's own binding.
 
 - A binding that matches on a tenant or a priority band (`match.tenant`, `match.priority`) under a host that states no such fact.
@@ -201,7 +201,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   A served controller asks each side's shadow at a pair's first decision and at an encode request's, and counts it behind the filing of the pair's leases.
   At a decode call it asks the decode side's shadow beside the decode decided again, and counts it behind that side's issue.
 
-- An admission that is on in the standalone service, an admission's hold in an SMG gateway under a controller, and a refusal by an admission's rate limit.
+- An admission that is on in the standalone service, and an admission's hold in an SMG gateway under a controller.
   A document lists its admissions under `admissions`, and a binding names one: `admission: NAME`.
   An admission states pressure lines, rate limits or both.
   An SMG gateway and a host that links the library run one that is on.
@@ -214,8 +214,9 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The standalone service refuses one that is on by its path.
   Every build refuses the plan `epd` beside one.
   Beside a line it refuses a `share` under 1 with `log-only` and a `rule_placed: untold` sessions rule.
-  An SMG gateway and a host that links the library count a limit of one that is on, each request once at its first decision, and refuse no request by it.
-  Every build refuses a limit's `enforce`, and the standalone service refuses a limit that is on.
+  An SMG gateway and a host that links the library run a limit of one that is on, each request once at its first decision: a limit in `enforce` refuses a request over its budget, and one in `log-only` counts it.
+  The standalone service refuses a limit that is on.
+  No limit counts a response's tokens yet.
   A document lists an admission's limits under `limits`, and each is checked for its shape.
   The block v1 reserved on a binding is still read: `admission: { enabled: false }` names no admission, and `{ enabled: true }` stays refused.
   The policy spec has [the section's fields](docs/policy-spec.md#admissions).

@@ -1126,6 +1126,7 @@ impl PDRouter {
                     candidate_filter,
                     tried: &tried_before,
                     hold: None,
+                    asked_again: false,
                 },
                 sticky_key,
                 // The body's output limit and the request's caller, for
@@ -1401,6 +1402,7 @@ impl PDRouter {
                     candidate_filter: Some(&keeps_the_shape),
                     tried: &tried_before,
                     hold: None,
+                    asked_again: false,
                 };
                 let pairs = || self.pd_pairs(model_id);
                 let noted = |(moved, guard): DecodeMoved| {
@@ -2881,11 +2883,13 @@ impl PDRouter {
             // Non-streaming response
             // Under a spec that limits tokens, the decode's whole body
             // states the answer's tokens on the decode's end, ahead of the
-            // report below. A pair states them on that end alone.
+            // report below. A pair states them on that end alone. The route
+            // makes the reader's test first, on the handle it holds for
+            // that report.
             let end = RequestEnd::of(&decode_guard);
             let stated = |decode_body: &[u8]| {
-                if status.is_success() {
-                    let callers = self.policy_registry.callers();
+                let callers = self.policy_registry.callers();
+                if status.is_success() && usage::end_takes(&end, callers) {
                     let samples = Some(context.samples);
                     usage::read_whole(context.route, decode_body, None, &end, callers, samples);
                 }
@@ -3065,6 +3069,7 @@ impl PDRouter {
                 hold: lends.then_some(&hold),
                 ..inputs
             };
+            let mut ran = false;
             let acquired = acquire_prefill(
                 self.prefill_admission.as_deref(),
                 sticky_key,
@@ -3074,8 +3079,12 @@ impl PDRouter {
                 // makes that call as the pair arrives, so a controller's
                 // refusal is the pair's answer there, ahead of any queue. A
                 // selection asked again behind a wait for a slot finds the
-                // slot empty and is the gateway's own.
-                |capacity| self.select_pd_pair(model_id, inputs, capacity, &stated, asked.take()),
+                // slot empty and is the gateway's own: it says that it asks
+                // again.
+                |capacity| {
+                    let inputs = inputs.at_run(&mut ran);
+                    self.select_pd_pair(model_id, inputs, capacity, &stated, asked.take())
+                },
                 // The prefill's worker goes on behind its load, and what its
                 // answer owes its send goes with that load.
                 |(prefill, decode)| {
@@ -3351,10 +3360,13 @@ impl PDRouter {
         let hook = Self::decode_chunk_hook(prefill_logprobs, return_logprob);
         // The relay tells the decode's end through the handle of its guard,
         // asked here ahead of the guard's move. Under a spec that limits
-        // tokens the stream is scanned for that end's tokens.
+        // tokens the stream is scanned for that end's tokens. The route
+        // makes the reader's test first, on the handle it just made.
         let end = RequestEnd::of(&decode_guard);
         let callers = self.policy_registry.callers();
-        let usage = usage::StreamUsageObserver::for_readers(None, source.route(), &end, callers);
+        let usage = usage::end_takes(&end, callers)
+            .then(|| usage::StreamUsageObserver::for_readers(None, source.route(), &end, callers))
+            .flatten();
         relay_streaming_body(
             stream,
             Relay {
@@ -4149,6 +4161,7 @@ impl RouterTrait for PDRouter {
                     candidate_filter: None,
                     tried: &[],
                     hold: Some(&hold),
+                    asked_again: false,
                 },
                 placement::stating(
                     &self.policy_registry,

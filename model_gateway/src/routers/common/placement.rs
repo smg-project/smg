@@ -200,6 +200,26 @@ pub(crate) struct PlacementInputs<'a> {
     /// request: a ticket issued to one is given up where the answer is
     /// read.
     pub hold: Option<&'a RequestHold>,
+    /// Whether the route asks Grand Central this request again at one
+    /// attempt: a selection that the prefill admission runs again
+    /// ([`Self::at_run`]), and the encode route's asks behind its first in
+    /// one run. A pair's request then states it, and no ticket
+    /// (`with_pair_request`). A single request is asked once.
+    pub asked_again: bool,
+}
+
+impl PlacementInputs<'_> {
+    /// These inputs at one run of a selection that the prefill admission
+    /// runs as its request arrives and again behind a wait for a slot.
+    /// `ran` is the selection's own word that it ran, which this call
+    /// sets: the first run states the request as it stands, and each
+    /// later one as asked again.
+    pub(crate) fn at_run(self, ran: &mut bool) -> Self {
+        Self {
+            asked_again: std::mem::replace(ran, true) || self.asked_again,
+            ..self
+        }
+    }
 }
 
 /// The pool a placement draws from, before the availability filter.
@@ -834,7 +854,7 @@ fn placed_by_engine<'k, const COUNTED: bool>(
     stated: Stated,
     answer: impl Into<Option<AskedSingle<'k>>>,
 ) -> Result<Placed, SingleMiss> {
-    with_single_request(model_id, lent, ring, wire, &inputs, stated, |request| {
+    with_single_request::<false, _>(model_id, lent, ring, wire, &inputs, stated, |request| {
         let seen = cache_trace::observe(lent.workers);
         let held: Option<AskedSingle<'k>> = answer.into();
         // The carrier's one pointer is the crate's answer. On a target that
@@ -884,8 +904,13 @@ fn place_named<'a>(
 ///
 /// A list of no workers is lent on with a cell of this call's own, as
 /// [`placed_by_engine`] says.
+///
+/// `REALTIME` states one hard demand more, a worker that takes a realtime
+/// session: the ask of a session's set-up alone ([`Asking::ask_realtime`]).
+/// The gateway's own engine holds a set-up by its route's rule, and the
+/// gateway's rows state no such fact.
 #[inline(always)]
-fn with_single_request<R>(
+fn with_single_request<const REALTIME: bool, R>(
     model_id: &str,
     lent: LentList<'_>,
     ring: Option<&dyn LentRing>,
@@ -915,6 +940,9 @@ fn with_single_request<R>(
         wire,
         stated,
     );
+    if REALTIME {
+        request.demands.realtime = true;
+    }
     request.ring = ring;
     // The turn the request holds, where its route waited for one.
     request.ticket = inputs.hold.and_then(RequestHold::stated);
@@ -1276,7 +1304,8 @@ pub(crate) enum Decider {
     /// and places the request by it. A single request goes by
     /// [`Asking::ask`] and the route's own selection, which is handed the
     /// answer ([`OwnPlacer::select_single_of`], or for a realtime
-    /// session's set-up [`OwnPlacer::select_single_uncounted`]), a pair by
+    /// session's set-up [`Asking::ask_realtime`] and
+    /// [`OwnPlacer::select_single_uncounted`]), a pair by
     /// [`Asking::ask_pair`] and the pair placement, which is handed the
     /// answer, and a pair's decode again by [`Asking::ask_decode`] and
     /// [`Asking::decode_placed`].
@@ -1334,6 +1363,26 @@ impl Asking {
         self.ask_of(model_id, &snapshot, pool, wire, inputs, stated)
     }
 
+    /// [`Self::ask`] for a realtime session's set-up, which pins no wire:
+    /// its frame states the set-up's one hard demand, a worker that takes
+    /// a realtime session. A controller built before the demand reads none
+    /// of it, so the route's rule still holds the answer where it is
+    /// placed ([`OwnPlacer::select_single_uncounted`]).
+    pub(crate) fn ask_realtime(
+        &self,
+        registry: &WorkerRegistry,
+        model_id: &str,
+        pool: RoutingPool,
+        inputs: &PlacementInputs<'_>,
+        stated: Stated,
+    ) -> Ask<'_> {
+        let snapshot = registry.get_routing_snapshot(model_id);
+        let (engine, under) = (self.engine, &*self.under);
+        single_ask::<true>(
+            engine, under, model_id, &snapshot, pool, None, inputs, stated,
+        )
+    }
+
     /// [`Self::ask`] over `pool` of a snapshot the caller read something
     /// else from too ([`OwnPlacer::select_single_of`]). The route's
     /// selection places the answer over the snapshot the route reads behind
@@ -1348,7 +1397,7 @@ impl Asking {
         stated: Stated,
     ) -> Ask<'_> {
         let (engine, under) = (self.engine, &*self.under);
-        single_ask(
+        single_ask::<false>(
             engine, under, model_id, snapshot, pool, wire, inputs, stated,
         )
     }
@@ -1358,10 +1407,12 @@ impl Asking {
     /// routes place their controller's answer by it
     /// ([`OwnPlacer::select_single_of`], and for a realtime session's
     /// set-up [`OwnPlacer::select_single_uncounted`]), so the engine that
-    /// places is the one that asked, and the selection built there holds
+    /// places is the one that asked, and the selection built there reaches
     /// no classic arm.
+    ///
     /// The gRPC stage reads its placer and its asking in one function, and
     /// hands that placer to its one selection.
+    #[inline(always)]
     pub(crate) fn placer(&self) -> OwnPlacer {
         OwnPlacer(Some(self.engine))
     }
@@ -1376,6 +1427,18 @@ impl Asking {
         _: &str,
         _: RoutingPool,
         _: Option<WireConstraint>,
+        _: &PlacementInputs<'_>,
+        _: Stated,
+    ) -> Ask<'_> {
+        match self.0 {}
+    }
+
+    /// Never called: no controller is asked.
+    pub(crate) fn ask_realtime(
+        &self,
+        _: &WorkerRegistry,
+        _: &str,
+        _: RoutingPool,
         _: &PlacementInputs<'_>,
         _: Stated,
     ) -> Ask<'_> {
@@ -1452,12 +1515,14 @@ pub(crate) struct AskedSingle<'k>(std::convert::Infallible, std::marker::Phantom
 /// ([`InProcess::place_asked_overriding`]). The frame states the profile
 /// the request names, where it names one ([`named_profile`]). The ring
 /// crosses in no frame: it is read where the answer is placed.
+/// `REALTIME` is the request's one demand more ([`with_single_request`]):
+/// the frame of a realtime session's set-up states it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[expect(
     clippy::too_many_arguments,
     reason = "the placement's own arguments, the engine and the controller's side it asks through"
 )]
-fn single_ask<'k>(
+fn single_ask<'k, const REALTIME: bool>(
     engine: &'static InProcess,
     under: &'k UnderController,
     model_id: &str,
@@ -1469,9 +1534,10 @@ fn single_ask<'k>(
 ) -> Ask<'k> {
     let lent = snapshot.lent(pool);
     let named = named_profile(engine, inputs.headers);
-    let ask = with_single_request(model_id, lent, None, wire, inputs, stated, |request| {
+    let asks = |request: &PlaceRequest<'_>| {
         engine.place_asked_overriding(&under.link, &under.objects, request, named, CONTROLLER_WAIT)
-    });
+    };
+    let ask = with_single_request::<REALTIME, _>(model_id, lent, None, wire, inputs, stated, asks);
     Box::pin(async move { AskedSingle(Box::new(ask.await)) })
 }
 
@@ -3216,8 +3282,13 @@ fn with_pair_request<'e, R>(
     request.ring = ring.lent();
     request.attempt = u8::try_from(inputs.tried.len().div_ceil(2)).unwrap_or(u8::MAX);
     request.decode_again = true;
-    // The turn the pair holds, where its route waited for one.
-    request.ticket = inputs.hold.and_then(RequestHold::stated);
+    // An ask made again at this attempt says so: the engine then judges
+    // and charges the request at its first ask alone.
+    let again = inputs.asked_again;
+    request.asked_again = again;
+    // The turn the pair holds, where its route waited for one. An ask
+    // made again states none: the first ask handed the turn back.
+    request.ticket = inputs.hold.filter(|_| !again).and_then(RequestHold::stated);
     ask(&mut request)
 }
 

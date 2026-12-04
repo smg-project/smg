@@ -545,8 +545,13 @@ impl Router {
     /// alone. This future lies inside the selection's own, which every
     /// set-up polls, with no engine too.
     ///
-    /// The route's rule crosses in no frame: the controller picks among
-    /// every single worker of the model it knows. Where the answer is
+    /// The ask states the route's rule as the set-up's one hard demand, a
+    /// worker that takes a realtime session
+    /// ([`placement::Asking::ask_realtime`]). A controller that reads the
+    /// demand picks among such workers alone, and sheds a model that has
+    /// none under `realtime`. One built before the demand reads none of
+    /// it, and picks among every single worker of the model it knows. So
+    /// the rule holds the answer too. Where the answer is
     /// placed, the first of its targets that advertises the `realtime`
     /// label is taken: the pick, or one of its alternates. An answer none
     /// of whose targets advertises it is given up: the controller hears
@@ -603,7 +608,10 @@ impl Router {
                 own.select_single_uncounted(workers, policies, model_id, pool, inputs, stated, None)
             }
             placement::Decider::Controller(asking) => {
-                let answer = Some(self.ask_worker(&asking, model_id, &inputs, stated()).await);
+                // The ask alone states the set-up's demand: the gateway's
+                // own engine is handed the rule itself, and no demand.
+                let ask = asking.ask_realtime(workers, model_id, pool, &inputs, stated());
+                let answer = Some(ask.await);
                 // Stated again behind the wait, under the spec in force
                 // then, as a typed request is. The placer is the asking's
                 // own: the engine that places is the one that asked.
@@ -1258,6 +1266,7 @@ impl Router {
                     candidate_filter,
                     tried: &tried,
                     hold: None,
+                    asked_again: false,
                 };
                 place(inputs, view.request)
             })
@@ -1996,6 +2005,7 @@ impl Router {
                 candidate_filter,
                 tried: &tried,
                 hold: None,
+                asked_again: false,
             })
         })
     }
@@ -2294,13 +2304,13 @@ impl Router {
             let end = placement::RequestEnd::of(&load_guard);
             // One scan of the stream for whoever reads its usage: the
             // tenant's metrics, and the request's end under a spec that
-            // limits tokens.
-            let usage = status
-                .is_success()
-                .then(|| {
-                    let callers = self.policy_registry.callers();
-                    StreamUsageObserver::for_readers(usage, source.route(), &end, callers)
-                })
+            // limits tokens. The route makes the two readers' tests first,
+            // on the handle it just made: a stream nobody reads builds no
+            // observer.
+            let callers = self.policy_registry.callers();
+            let read = status.is_success() && (usage.is_some() || usage::end_takes(&end, callers));
+            let usage = read
+                .then(|| StreamUsageObserver::for_readers(usage, source.route(), &end, callers))
                 .flatten();
             let mut response = relay_streaming_body(
                 res.bytes_stream(),
@@ -2337,15 +2347,15 @@ impl Router {
                         // One reading for the tenant's metrics and for the
                         // request's end. Under a spec that limits tokens
                         // the end takes the answer's tokens, ahead of the
-                        // report its route makes.
-                        usage::read_whole(
-                            source.route(),
-                            &body,
-                            usage.as_ref(),
-                            &placement::RequestEnd::of(&load_guard),
-                            self.policy_registry.callers(),
-                            samples,
-                        );
+                        // report its route makes. The guard is asked for
+                        // its handle behind the two readers' tests: an
+                        // answer nobody reads asks it nothing.
+                        let callers = self.policy_registry.callers();
+                        if usage.is_some() || callers.limits_tokens() {
+                            let end = placement::RequestEnd::of(&load_guard);
+                            let route = source.route();
+                            usage::read_whole(route, &body, usage.as_ref(), &end, callers, samples);
+                        }
                     }
                     let mut response = Response::new(Body::from(body));
                     *response.status_mut() = status;

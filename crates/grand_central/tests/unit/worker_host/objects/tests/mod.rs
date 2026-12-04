@@ -205,13 +205,28 @@ fn retry_demanding(
     id: &'static [u8],
     runtime: u32,
 ) -> crate::engine::Decision {
+    let demands = crate::engine::Demands {
+        runtime,
+        ..crate::engine::Demands::default()
+    };
+    demanding(engine, lent, id, demands)
+}
+
+/// The decision of a request that states `demands`, made by `engine` over
+/// the list a holder lends.
+#[cfg(feature = "in-process")]
+fn demanding(
+    engine: &crate::engine::InProcess,
+    lent: LentList<'_>,
+    id: &'static [u8],
+    demands: crate::engine::Demands,
+) -> crate::engine::Decision {
     use std::time::Instant;
 
     use crate::{
         document::spec::AppliedSpec,
         engine::{
-            Constraints, Decided, Demands, LendsLists, Request, RequestFacts, RequestMaker,
-            WorkerLists,
+            Constraints, Decided, LendsLists, Request, RequestFacts, RequestMaker, WorkerLists,
         },
     };
 
@@ -242,10 +257,7 @@ fn retry_demanding(
             ..RequestFacts::default()
         },
         constraints: Constraints {
-            demands: Demands {
-                runtime,
-                ..Demands::default()
-            },
+            demands,
             ..Constraints::default()
         },
     };
@@ -334,6 +346,93 @@ fn a_stored_workers_demand_facts_are_lent_and_hold_a_retry_to_its_runtime() {
             );
         }
         other => panic!("no worker states runtime 5: {other:?}"),
+    }
+}
+
+/// Whether a stored worker takes a realtime session is no fact its row
+/// states: the holder asks the worker's object, by the worker crate's own
+/// test of its labels, and lends the answer beside the row's statement.
+/// A label of another value states nothing, as that test reads it. A
+/// set-up that demands a realtime session lands on the worker that takes
+/// one, and over a list no worker of which takes one it is shed under the
+/// stage `realtime`.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_stored_workers_object_says_whether_it_takes_a_realtime_session() {
+    use crate::{
+        document::spec::{AppliedSpec, PolicySpec},
+        engine::{Decision, Demands, InProcess, Role, ShedReason},
+    };
+
+    let replica = Replica::new();
+    // A stored worker of `model` with the label `realtime` at `value`,
+    // ready by its connect signal.
+    let ready = |key: &str, model: &str, value: &str| {
+        let stated = WorkerFacts {
+            models: vec![model.to_string()],
+            labels: BTreeMap::from([("realtime".to_string(), value.to_string())]),
+            ..facts(key, 1)
+        };
+        let id = replica.write(stated);
+        let row = replica.objects.read_row(id).expect("the registered row");
+        assert!(!row.facts.demand_facts.realtime, "no row states the fact");
+        replica
+            .objects
+            .connect_row(&replica.store, id, row.revision);
+        id
+    };
+    let (taking, other) = (ready(A, "m", "true"), ready(B, "m", "1"));
+    ready(C, "plain", "false");
+
+    let registry = replica.objects.registry();
+    let generation_of = |model: &str| {
+        registry
+            .model_generation(model)
+            .expect("the model's generation")
+    };
+    let (labelled, plain) = (generation_of("m"), generation_of("plain"));
+    let lent = replica.objects.lent(&labelled, Role::Single);
+    let mut stated: Vec<(Option<WorkerId>, bool)> = lent
+        .facts
+        .expect("the holder lends facts")
+        .iter()
+        .map(|facts| (facts.id, facts.demands.realtime))
+        .collect();
+    stated.sort_by_key(|(_, realtime)| *realtime);
+    assert_eq!(
+        stated,
+        [(Some(other), false), (Some(taking), true)],
+        "the object's answer, under its row's id"
+    );
+
+    let mut document = PolicySpec::preset("random").expect("a preset of this build");
+    document.generation = 1;
+    let applied = AppliedSpec::validate(&document).expect("the document validates");
+    let engine = InProcess::new(applied);
+    let set_up = |lent, id: &'static [u8]| {
+        let demands = Demands {
+            realtime: true,
+            ..Demands::default()
+        };
+        demanding(&engine, lent, id, demands)
+    };
+    for id in [&b"first"[..], b"second", b"third", b"fourth"] {
+        match set_up(lent, id) {
+            Decision::Pick(pick) => {
+                let named: Vec<WorkerId> = pick.targets.iter().map(|target| target.id).collect();
+                assert_eq!(named, [taking], "the one worker that takes a session");
+            }
+            other => panic!("a worker takes a realtime session: {other:?}"),
+        }
+    }
+    match set_up(replica.objects.lent(&plain, Role::Single), b"none") {
+        Decision::Shed(shed) => {
+            assert_eq!(
+                (shed.reason, shed.emptied_by),
+                (ShedReason::NoEndpoints, "realtime")
+            );
+        }
+        other => panic!("no worker of the model takes a realtime session: {other:?}"),
     }
 }
 

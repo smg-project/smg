@@ -78,6 +78,8 @@ mod engines;
 mod issuing;
 mod keyed;
 #[cfg(feature = "in-process")]
+mod limit_hint;
+#[cfg(feature = "in-process")]
 pub(crate) mod limits;
 mod pair;
 pub(crate) mod pair_classes;
@@ -9385,9 +9387,12 @@ impl Engine {
     /// answers. A caller that writes a request's facts itself asks it
     /// before it takes the place with the request's keys
     /// ([`KeySources::derive_keys`](crate::document::KeySources::derive_keys)).
-    /// `false` too for a model whose first binding asks a fact of the
-    /// request: a document that matches by a request holds no profile that
-    /// places by the routing value's text.
+    /// For a model whose first binding asks a fact of the request the
+    /// answer is the model's: that of the one profile that reads a ring
+    /// among the bindings its requests can take. Where that profile places
+    /// by the routing value's text, every request of the model is stated
+    /// its own key's place, and a request another profile decides reads
+    /// none.
     #[must_use]
     pub fn states_key_place(&self, model: &str, phase: Phase) -> bool {
         self.key_place_of(self.ring_profiles(model, phase))
@@ -9405,10 +9410,10 @@ impl Engine {
     /// binding answers, and the answer is the model's: the first profile
     /// that reads a ring among the bindings of one profile its requests
     /// can take ([`Self::asked_ring`]). The validator leaves such a
-    /// document one profile that reads a ring, by a request's heads. So a
-    /// request of the model that another profile decides is stated the
-    /// same places, and reads none: the profile named here is not said to
-    /// decide the request.
+    /// document one profile that reads a ring, by a request's heads or by
+    /// its routing value's text. So a request of the model that another
+    /// profile decides is stated its places by the same word, and reads
+    /// none: the profile named here is not said to decide the request.
     pub(crate) fn ring_profiles(&self, model: &str, phase: Phase) -> RingProfiles {
         let Some((entry, own, _)) = self.resolve(model, phase) else {
             return self.asked_ring(model, phase);
@@ -9701,10 +9706,10 @@ impl Engine {
     /// The pair binding that answers for `model` whatever a request of it
     /// states: the first binding its prefill lookup can take
     /// ([`Self::first_taker`]), where that binding's plan pairs. It answers
-    /// for what a model's pair bindings state alike: the plan, the labels,
-    /// the encode profile of the `epd` plan and the word for a pool the
-    /// overload veto empties. Under either plan their decode profiles may
-    /// differ, and no question of a decode profile is asked of it ahead of
+    /// for what a model's pair bindings state alike: the plan, the labels
+    /// and the word for a pool the overload veto empties. Their decode
+    /// profiles may differ under either plan, and their encode profiles
+    /// under `epd`: no question of either is asked of it ahead of
     /// a request ([`Self::pair_side`]). A decode decided after its prefill
     /// finds its request's own binding first ([`Self::pair_entry_of`]), and
     /// runs under this one where none of the model's pair bindings takes

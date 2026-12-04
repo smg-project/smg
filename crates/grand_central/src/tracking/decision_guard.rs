@@ -1358,7 +1358,9 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         // on a version the hello did not offer says nothing of it. One on
         // protocol 2 holds a demand on every frame, or ends the stream by
         // the field's name where its build reads none on that frame. So no
-        // demand is dropped on the way.
+        // demand is dropped on the way, but one: a build older than the
+        // realtime demand reads none of it, and its asker checks the
+        // worker it is answered (`Demands::realtime`).
         if !reads_demands(link.welcome().protocol) {
             return Err(DecisionUnavailable::Unsent(Error::OutOfRange(
                 "constraints.demands",

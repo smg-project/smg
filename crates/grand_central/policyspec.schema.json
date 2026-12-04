@@ -1501,7 +1501,7 @@
       "additionalProperties": false
     },
     "AdmissionLimit": {
-      "description": "One limit of an admission's `limits`: a budget for a minute, in\nrequests, in tokens or in both. The validator holds its shape. The\nengine over worker lists counts a limit of an admission that is on,\nand refuses no request by one yet: `enforce` is refused.",
+      "description": "One limit of an admission's `limits`: a budget for a minute, in\nrequests, in tokens or in both. The validator holds its shape. The\nengine over worker lists runs a limit of an admission that is on: it\ncounts each request, and refuses one over a budget in `enforce`.",
       "type": "object",
       "properties": {
         "by": {

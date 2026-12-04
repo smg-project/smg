@@ -173,9 +173,11 @@ use crate::{
 /// The engine reads the headers the document names: the sources of a
 /// request's routing value and of its client's value, the header a
 /// request names its worker by, and the headers its view shows a stage
-/// ([`AppliedSpec::view_headers`]). It reads one more where the request's
-/// host names it, for the id a kept decision is found by
-/// ([`PlaceRequest::explain_id_header`]), and no other.
+/// ([`AppliedSpec::view_headers`]). It reads two more where the request's
+/// host names them: one for the id a kept decision is found by
+/// ([`PlaceRequest::explain_id_header`]), and one for the profile a
+/// request names, by the host's own call ([`InProcess::named_profile`]).
+/// It reads no other.
 pub trait HeaderRead {
     /// The value of the header `name`, where the request carries it. `name`
     /// is lowercase, as a document writes it.
@@ -513,6 +515,11 @@ pub struct PlaceRequest<'a> {
     /// to the prefills of a rule that takes no decode, the call answers
     /// the rule's own shed.
     pub budget_micros: u32,
+    /// Whether the request's host asks it again at one [`Self::attempt`]
+    /// with no [`Self::ticket`], as behind a wait of its own for a
+    /// prefill's room: the engine then charges no limit, judges and
+    /// counts the request against no admission, and holds it nowhere.
+    pub asked_again: bool,
     /// Whether the caller asks a pair's decode again behind its prefill's
     /// answer. Where the document picks the decode after the prefill, such
     /// a request's first decision books the prefill alone. A caller that
@@ -738,8 +745,8 @@ impl<'a> PlaceRequest<'a> {
     /// A first attempt for `model` over `lists` that states no other fact:
     /// no prompt, no header, no id, no value for an issued id, no tenant,
     /// no size of its body, no media, no demand, no encode item, nothing
-    /// tried, no budget, no second ask of a decode, no count on a decode,
-    /// no ring, no rule of its route and no ticket.
+    /// tried, no budget, no ask made again, no second ask of a decode, no
+    /// count on a decode, no ring, no rule of its route and no ticket.
     #[must_use]
     pub fn of(model: &'a str, lists: WorkerLists<'a>) -> Self {
         Self {
@@ -763,6 +770,7 @@ impl<'a> PlaceRequest<'a> {
             attempt: 0,
             tried: &[],
             budget_micros: 0,
+            asked_again: false,
             decode_again: false,
             counted_on_decode: false,
             ring: None,
@@ -1264,28 +1272,16 @@ impl<'r, 'a> Made<'r, 'a> {
     /// nothing else: its model, its phase, its tenant, its priority band,
     /// the headers the view shows and the prompt's size. Each is stated as
     /// the request's making states it ([`RequestMaker::make`]): the
-    /// headers are the list that making takes, and the size is the count
-    /// of the prompt's token ids, else its text's length in bytes. No
-    /// block is hashed and no character of a text is counted: no match
-    /// reads either. So the binding these facts find is the one the
-    /// request's decision finds by the facts made, with no request made
-    /// for the lookup. A match reads no key and nothing a key changes, so
-    /// the facts are stated ahead of the request's keys too
-    /// ([`Self::sources_by_request`]).
+    /// headers are the list that making takes, and the rest is what the
+    /// request states of it by itself ([`matched_of`]). So the binding
+    /// these facts find is the one the request's decision finds by the
+    /// facts made, with no request made for the lookup. A match reads no
+    /// key and nothing a key changes, so the facts are stated ahead of the
+    /// request's keys too ([`Self::sources_by_request`]).
     fn matched(&self, spec: &AppliedSpec) -> RequestFacts<'_> {
-        let request = self.request;
-        let prompt = request.prompt;
         RequestFacts {
-            model: request.model,
-            phase: request.phase(),
-            tenant: request
-                .tenant
-                .map_or_else(|| Identity::hashed(request.tenant_hash), Identity::plain),
-            priority: request.priority,
             headers: self.shown_unkeyed(spec),
-            prompt_tokens: prompt_tokens_of(prompt.tokens),
-            prompt_bytes: prompt_bytes_of(prompt.tokens, prompt.text),
-            ..RequestFacts::default()
+            ..matched_of(self.request)
         }
     }
 
@@ -1729,6 +1725,35 @@ impl Places {
         } else {
             &self.spilled
         }
+    }
+}
+
+/// What a binding's match reads of `request` but for the headers a view
+/// shows, in facts that hold nothing else: its model, its phase, its
+/// tenant, its priority band and the prompt's size. Each is stated as the
+/// request's making states it ([`RequestMaker::make`]): the size is the
+/// count of the prompt's token ids, else its text's length in bytes. No
+/// block is hashed and no character of a text is counted: no match reads
+/// either.
+///
+/// The one statement of them. A request made states the view's headers
+/// beside these ([`Made::matched`]), and a debug build holds its made
+/// facts to the same binding ([`Made::found_alike`]). A draw ahead of a
+/// making reads these alone, under a view that shows no header
+/// ([`drawn_ahead`]).
+#[inline]
+fn matched_of<'a>(request: &PlaceRequest<'a>) -> RequestFacts<'a> {
+    let prompt = request.prompt;
+    RequestFacts {
+        model: request.model,
+        phase: request.phase(),
+        tenant: request
+            .tenant
+            .map_or_else(|| Identity::hashed(request.tenant_hash), Identity::plain),
+        priority: request.priority,
+        prompt_tokens: prompt_tokens_of(prompt.tokens),
+        prompt_bytes: prompt_bytes_of(prompt.tokens, prompt.text),
+        ..RequestFacts::default()
     }
 }
 
@@ -2295,9 +2320,10 @@ pub enum Unplaced {
     /// The engine shed the request. A caller answers by `reason`: the
     /// model's workers are overloaded ([`ShedReason::Saturated`]), it has
     /// no worker for the request ([`ShedReason::NoEndpoints`]), a queue is
-    /// at its limit ([`ShedReason::FlowLimit`]), the decision's time
-    /// passed ([`ShedReason::Deadline`]), or the policy declined the
-    /// request ([`ShedReason::PolicyDeclined`]).
+    /// at its limit or, under the name `admission-limit`, a rate limit's
+    /// budget has no room for the request ([`ShedReason::FlowLimit`]), the
+    /// decision's time passed ([`ShedReason::Deadline`]), or the policy
+    /// declined the request ([`ShedReason::PolicyDeclined`]).
     Shed {
         /// Why.
         reason: ShedReason,
@@ -2322,7 +2348,10 @@ pub enum Unplaced {
         /// refusal line can name it.
         emptied_by: &'static str,
         /// The seconds after which a retry may find room: a caller's
-        /// retry hint.
+        /// retry hint. Under the name `admission-limit` the engine
+        /// counts it from the limit's budget, and zero says that no
+        /// retry helps: the request asks more than a whole budget
+        /// ([`Shed::retry_after_secs`](crate::engine::decision::Shed::retry_after_secs)).
         retry_after_secs: u16,
         /// The side of a pair this refusal is for, by the one definition
         /// at the decision's field
@@ -3256,9 +3285,16 @@ pub(super) struct Call {
 /// request, or ask a decision, from inside a decision of its thread:
 /// that request is judged at the first ask of its own call, inside
 /// another call's later ask too.
+///
+/// An ask that the request's host states as made again at one attempt
+/// ([`PlaceRequest::asked_again`]) is no first ask either: the request
+/// was judged at the ask before it. The word counts where the request
+/// states no ticket. A ticket handed back is the hold's to take at its
+/// turn, so its request is asked as every ticket's is.
 pub(super) fn first_ask(late: Option<&Made<'_, '_>>) -> bool {
     let again = |call: &Call| call.spent & ASKED_AGAIN != 0;
-    !late.is_some_and(|made| made.of_call.is_some_and(again))
+    let stated = |request: &PlaceRequest<'_>| request.asked_again && request.ticket.is_none();
+    !late.is_some_and(|made| stated(made.request) || made.of_call.is_some_and(again))
 }
 
 /// The size of its body that the request of `late` states
@@ -3510,6 +3546,18 @@ fn behind_pick<'a>(
 /// not plain, one that states a rule, and one of a model the document
 /// names no place for.
 ///
+/// A model whose requests find their bindings by their own facts has no
+/// word of its list. Under a document that draws each of its single
+/// places but for its binding's match
+/// ([`InForce::drawn_by_request`](super::document::InForce::drawn_by_request)),
+/// such a request is drawn under the binding it finds. The binding is
+/// found by what a match reads of the request, with no request made
+/// ([`matched_of`]), by the one lookup a decision of those facts runs.
+/// Those facts are handed to the draw, with the seed and the budget a
+/// bare request's are given. So where the draw is not asked of the list,
+/// or names no worker, the whole decision finds the same binding by them.
+/// A request no binding takes is asked its decision, as before.
+///
 /// Out of line, behind [`first_ahead`]: that test holds no frame of this
 /// ask, so a request that names its worker pays the test alone.
 #[inline(never)]
@@ -3527,19 +3575,38 @@ fn drawn_ahead<'a>(
         // Every single place of such a document is drawn and none names a
         // source of a routing value, so a list's word is the bare one
         // wherever it has one ([`PoolMembers::alone`]): a model no binding
-        // names has none.
+        // names has none, and neither has a model whose requests find
+        // their bindings by their own facts.
         let word = members.alone(&engine.document.spec, request.model);
-        let Some((profile, _)) = word else {
-            return Ok(None);
-        };
-        let now = Instant::now();
-        let mut facts = RequestFacts {
-            model: request.model,
-            phase: plain.phase,
-            budget_micros: super::budget::shown(request.budget_micros),
-            seed: fresh_seed(),
-            prompt_tokens: plain.prompt_tokens,
-            ..RequestFacts::default()
+        let now;
+        let mut facts;
+        let profile = if let Some((profile, _)) = word {
+            now = Instant::now();
+            facts = RequestFacts {
+                model: request.model,
+                phase: plain.phase,
+                budget_micros: super::budget::shown(request.budget_micros),
+                seed: fresh_seed(),
+                prompt_tokens: plain.prompt_tokens,
+                ..RequestFacts::default()
+            };
+            profile
+        } else {
+            // Behind a word that says none, and there alone, the binding
+            // the request's own facts find names the profile. A request
+            // no binding takes draws no seed and reads no clock here.
+            if !engine.document.drawn_by_request {
+                return Ok(None);
+            }
+            facts = matched_of(request);
+            let found = engine.document.spec.engine().drawn_profile_of(&facts);
+            let Some(profile) = found else {
+                return Ok(None);
+            };
+            facts.budget_micros = super::budget::shown(request.budget_micros);
+            facts.seed = fresh_seed();
+            now = Instant::now();
+            profile
         };
         let first = engine.place_drawn(members, profile, &mut facts, now);
         Ok(Some((first, profile, now)))

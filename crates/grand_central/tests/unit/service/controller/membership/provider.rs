@@ -75,6 +75,7 @@ fn a_fact_the_log_does_not_carry_is_refused_by_its_name_and_nothing_is_written()
         host_pipeline: true,
         window: 32_768,
         decoding: 3,
+        realtime: false,
     };
     let offered = EncodeOffer {
         handoff: EncodeHandoff::Push,

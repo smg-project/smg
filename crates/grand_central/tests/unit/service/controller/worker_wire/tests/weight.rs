@@ -131,6 +131,7 @@ fn the_stores_measure_is_never_under_the_wires_weight() {
             host_pipeline: true,
             window: u32::MAX,
             decoding: u8::MAX,
+            realtime: false,
         },
         ..widest.clone()
     };

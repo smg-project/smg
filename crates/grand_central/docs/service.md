@@ -629,12 +629,16 @@ The `client` feature turns on `follower` and `controller` together.
   Its lease is dispatched at the set-up and ends with the session, with no outcome.
   A shed or a queue is the set-up's answer.
 
-- The ask states no `realtime` label, so the service picks among every `single` worker of the model.
-  The gateway takes the first of the answer's targets that advertises the label: the pick or an alternate.
-  With none, the answer is given up and the gateway's own engine decides.
+- The ask states the set-up's one hard demand: a worker that takes a realtime session (`Demands::realtime`).
+  The service picks among the `single` workers of the model that advertise the `realtime` label.
+  It sheds a model that has none under `realtime`.
 
-- So the service's own pick stands only where it advertises the label.
-  An answer that is given up costs the service one decision and one release.
+- A service built before the demand reads none of it, and picks among every `single` worker of the model.
+  So the gateway still takes the first of the answer's targets that advertises the label: the pick or an alternate.
+
+- With none, the answer is given up and the gateway's own engine decides.
+  That costs such a service one decision and one release.
+  The gateway's own engine is handed no demand: its route's rule holds a set-up it decides.
 
 - A session whose gateway the service let go, or whose leader changed, runs on uncounted until the gateway's next `Hello`.
   That hello's pages list the session's lease as dispatched on its worker, and a service that offers protocol 3 holds it again.
@@ -812,6 +816,8 @@ The call takes no principal.
   A pair's lease is listed as its two sides, and a decode that no call issued as chosen.
 
 - It lists its sessions' pins behind them: where each keyed request, or keyed side of a pair, was last sent.
+
+- No page says where an encode request's items went: its lease is listed as its pair's two sides.
 
 **`Decide`.**
 
@@ -1362,6 +1368,11 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 
 - A registration states whether its worker takes images (`WorkerSpec.vision`), so a demand for vision crosses too.
 
+- A demand for a realtime session crosses as one boolean (`Demands.realtime`), and no field of a registration's block answers it.
+  The stock controller asks the worker's object, which reads the registration's label `realtime` at the value `true`.
+
+- A controller built before the demand reads none of it, so a host that asks one checks the worker it is answered.
+
 **A pair's later decode.**
 
 - A request that states a later decode (`Constraints::decode_later`) states it on its frame, over a session of protocol 2 or 3: the two this build's hello offers.
@@ -1409,7 +1420,7 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 
 - Candidate positions stay with the controller.
 
-- A shed keeps its stage where that is one a demand sheds under: `wires`, `vision`, `references`, `pipeline`, `context-window` or `decoding`.
+- A shed keeps its stage where that is one a demand sheds under: `wires`, `vision`, `references`, `pipeline`, `context-window`, `decoding` or `realtime`.
   Any other stage reads `controller`, but for four names of the engine's own.
 
 - A shed keeps those four names too.

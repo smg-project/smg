@@ -1573,8 +1573,8 @@ pub enum LimitBy {
 
 /// One limit of an admission's `limits`: a budget for a minute, in
 /// requests, in tokens or in both. The validator holds its shape. The
-/// engine over worker lists counts a limit of an admission that is on,
-/// and refuses no request by one yet: `enforce` is refused.
+/// engine over worker lists runs a limit of an admission that is on: it
+/// counts each request, and refuses one over a budget in `enforce`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]

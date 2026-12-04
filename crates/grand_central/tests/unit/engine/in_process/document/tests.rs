@@ -609,6 +609,62 @@ fn the_word_on_profile_names_turns_where_a_document_is_put_in_force() {
     assert!(made.takes_profile_names(), "made under the word");
 }
 
+/// The profile a request names is read by one call of the engine, by the
+/// header its host names ([`InProcess::named_profile`]). Under a document
+/// that lets a request name its profile the answer is the header's bytes,
+/// whole: a value that is no text too. A value of the longest name a
+/// frame carries is handed as it is, and a longer one as the one byte no
+/// profile's name holds. A request that states no such header names
+/// nothing, and neither does one that carries no header. Under a document
+/// no binding of which says the word no header is read.
+#[test]
+fn a_requests_profile_is_read_by_the_header_its_host_names() {
+    use crate::{
+        document::spec::Override,
+        engine::{in_process::MAX_NAMED_PROFILE, HeaderRead},
+        stages::registry::StageRegistry,
+    };
+
+    /// A request whose headers must not be read.
+    struct Unread;
+    impl HeaderRead for Unread {
+        fn header(&self, name: &str) -> Option<&[u8]> {
+            panic!("the header {name} was read")
+        }
+    }
+
+    let catalog = StageRegistry::builtin().naming_profiles();
+    let engine = |allowed: bool| {
+        let mut document = PolicySpec::preset("random").expect("a built-in preset");
+        if allowed {
+            document.bindings[0].profile_override = Override::Allowed;
+        }
+        let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+        InProcess::new(spec.expect("the document validates"))
+    };
+    let (naming, locked) = (engine(true), engine(false));
+    let header = http::HeaderName::from_static("x-profile");
+    let stating = |value: &[u8]| {
+        let mut headers = http::HeaderMap::new();
+        let value = http::HeaderValue::from_bytes(value).expect("a header's value");
+        headers.insert(&header, value);
+        headers
+    };
+    let read = |headers: &http::HeaderMap| naming.named_profile(headers, &header).to_vec();
+    assert_eq!(read(&stating(b"turns")), b"turns");
+    assert_eq!(read(&stating(b"Turns \xfe.")), b"Turns \xfe.");
+    let longest = vec![b'n'; MAX_NAMED_PROFILE];
+    assert_eq!(read(&stating(&longest)), longest);
+    let longer = vec![b'n'; MAX_NAMED_PROFILE + 1];
+    assert_eq!(read(&stating(&longer)), [0xff]);
+    assert!(read(&http::HeaderMap::new()).is_empty());
+    assert!(naming.named_profile(&(), &header).is_empty());
+    assert!(
+        locked.named_profile(&Unread, &header).is_empty(),
+        "not read"
+    );
+}
+
 /// Whether some decision of one of a request's phases places by a ring
 /// under the document in force ([`InProcess::needs_ring`]). The whole
 /// document's word is read first: under a document with no ring picker no

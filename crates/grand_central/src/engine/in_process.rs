@@ -188,6 +188,13 @@ pub const POLICY_FAULTS_HELP: &str = "Panics Grand Central held under its own ca
 /// the upkeep that panicked ([`InProcess::upkeep_faults`]).
 pub const POLICY_FAULT_KINDS: [&str; 3] = ["decision", "event", "upkeep"];
 
+/// The longest name of a profile that a request names, in bytes: what a
+/// frame states of it (`DecideRequest.named_profile`). A document bounds
+/// no profile's name, so the contract does. The frame's range reads the
+/// bound here, and so does the read of the name a host's header states
+/// ([`InProcess::named_profile`]).
+pub(crate) const MAX_NAMED_PROFILE: usize = 256;
+
 /// The engine that decides in its host's own process.
 ///
 /// Built once, at the gateway's start, from the document in force then. It
@@ -361,8 +368,19 @@ enum Second<'a> {
 /// request's holders, which reads the prompt's blocks, is asked of none
 /// ([`single::decide`]).
 fn bare_stands(spec: &AppliedSpec, model: &str) -> bool {
-    spec.key_sources_by_lookup(model, Phase::Single).is_none()
-        && !spec.engine().needs_for_phase(Phase::Single).affinity
+    spec.key_sources_by_lookup(model, Phase::Single).is_none() && !singles_read_holders(spec)
+}
+
+/// Whether a single decision of `spec` reads who holds a prompt: the
+/// second thing a list's bare word asks of its document ([`bare_stands`]).
+/// The draw of a request under the binding its own facts find asks the
+/// same, once, where the document is put in force
+/// ([`document::InForce::drawn_by_request`]). Under a binding that says
+/// `override: allowed` the answer counts every profile of the document:
+/// a request may name one that no single place names
+/// (`Engine::allow_override`).
+fn singles_read_holders(spec: &AppliedSpec) -> bool {
+    spec.engine().needs_for_phase(Phase::Single).affinity
 }
 
 /// One pool of one model as the engine keeps it: the gateway's shared list
@@ -505,6 +523,12 @@ impl PoolMembers {
     /// ([`bare_stands`]). Found once a list, for the model of its first
     /// request: a gateway's list is one model's. Another model's request is
     /// answered by the document at its call.
+    ///
+    /// A model whose first binding asks a fact of the request has no word
+    /// here: its requests have no one profile. Under a document that draws
+    /// each single place but for its match, the placing call finds a plain
+    /// request's profile by the request's own facts, behind this word's
+    /// `None` (`place::drawn_ahead`).
     fn alone(&self, spec: &AppliedSpec, model: &str) -> Option<AloneWord> {
         let find = || {
             let word = spec.engine().alone_for(model, Phase::Single)?;
@@ -1002,10 +1026,49 @@ impl InProcess {
     /// the name its client states for a request under such a document, and
     /// under no other: where no binding says the word,
     /// [`Self::place_overriding`] ignores every name. One load, and the
-    /// word turns where [`Self::pairing`] turns.
+    /// word turns where [`Self::pairing`] turns. One call reads the name
+    /// so, by the header a host names ([`Self::named_profile`]).
     #[must_use]
     pub fn takes_profile_names(&self) -> bool {
         document::names_of(self.words.load(Ordering::Acquire))
+    }
+
+    /// The profile a request names in the header its host names: the bytes
+    /// of that header's value, whole, as its client wrote them, and no
+    /// bytes where the request states none. `header` is the host's own
+    /// word: the engine names no header. A host hands the answer to the
+    /// call that places the request ([`Self::place_overriding`], or
+    /// `InProcess::place_asked_overriding` where it asks a controller).
+    ///
+    /// The header is read under a document in force that lets a request
+    /// name its profile, and under no other
+    /// ([`Self::takes_profile_names`]): a request pays one test of that
+    /// word there, and names nothing.
+    ///
+    /// A value longer than a frame carries, 256 bytes, is the name of no
+    /// profile: it is handed on as one byte that no profile's name holds.
+    /// So such a request is answered alike by this engine and by a
+    /// controller its host asks: declined under a binding that says
+    /// `override: allowed`, and placed by its binding's own profile under
+    /// one that does not. A host that reads the name here never reaches
+    /// the asked call's rule for a longer name.
+    #[must_use]
+    pub fn named_profile<'a>(
+        &self,
+        headers: &'a dyn place::HeaderRead,
+        header: &http::HeaderName,
+    ) -> &'a [u8] {
+        // A document writes a profile's name as text: no name holds this
+        // byte.
+        const NO_PROFILE: &[u8] = &[0xFF];
+        if !self.takes_profile_names() {
+            return &[];
+        }
+        match headers.header_by(header) {
+            None => &[],
+            Some(name) if name.len() > MAX_NAMED_PROFILE => NO_PROFILE,
+            Some(name) => name,
+        }
     }
 
     /// Whether some decision of one of `phases` places by a ring under the
@@ -2011,6 +2074,12 @@ impl Loaded<'_, '_> {
     /// under `profile`, whose decision of such a request is its picker's
     /// draw of two rows, as every single place is under the document that
     /// asks it ([`document::SingleFirst::Drawn`]).
+    ///
+    /// Under a document that matches by a fact of the request, `facts`
+    /// state what a match reads of the request beside the bare facts
+    /// ([`document::InForce::drawn_by_request`]), and `profile` is the one
+    /// of the binding they find. The decision that answers where the draw
+    /// is not asked finds the same binding by them.
     ///
     /// Over a list of two workers or more that stands and states no
     /// engine's ranks, the draw alone is asked
