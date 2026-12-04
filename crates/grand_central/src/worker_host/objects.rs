@@ -159,8 +159,9 @@ struct Held {
     /// and what that object's entry holds. The two entries name one
     /// remainder and one object ([`Self::replace`] writes both). So a
     /// reader that asks this entry for the remainder or the object takes
-    /// one lookup: the ranks' readers, a cut's compare, the lists' reader
-    /// and the host count. A read of a whole row (`Objects::row`), a
+    /// one lookup: the ranks' readers, a cut's compare, the lists' reader,
+    /// the host count and the placing of a controller's answer. A read of
+    /// a whole row (`Objects::row`), a
     /// status copy and a standby's kept instant still go by the object's
     /// id, in two lookups. Hashed as the store's table of rows is: a
     /// lease's booking reads it ([`Objects::count_of`]).
@@ -1173,8 +1174,9 @@ impl<G: Generation> Objects<G> {
 
     /// The object that stands for the row `row`, owned; `None` for a row
     /// the holder holds no object for. Asked of the worker a request's end
-    /// names, which may have left since its decision, and by a lay in the
-    /// standing object's place. One read of the
+    /// names, which may have left since its decision, of the worker a
+    /// controller's answer names, and by a lay in the standing object's
+    /// place. One read of the
     /// entry under its read lock, one lookup by the row's id, a leaf: the
     /// caller may hold a turn of the leases' files. The lock is let go
     /// before the answer returns, so nothing is asked of the object under
@@ -1209,9 +1211,9 @@ impl<G: Generation> Objects<G> {
     }
 
     /// A cut's rows, whole: the objects of rows that went (`gone`, by
-    /// [`Self::dropped_by`]) are dropped
-    /// first, each leaving its URL to a later incarnation's, then every row
-    /// its object does not state as it stands is laid again. No
+    /// [`Self::dropped_by`]) whose URL no row of the cut takes are dropped
+    /// first, then every row its object does not state as it stands is
+    /// laid again. No
     /// revision held is trusted alone here: in another history, a row
     /// under a held id and revision may be another life with other
     /// facts. The facts are compared beside it, read back off the object. A row that
