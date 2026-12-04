@@ -1286,3 +1286,56 @@ fn a_call_the_old_item_delta_alone_announces_stays_a_pending_call() {
     assert_eq!(handler.pending_calls.len(), 1);
     assert!(!handler.holds_client_call());
 }
+
+/// The open calls of a turn are found by output index: a closing event
+/// closes every entry of its index, one the upstream announced twice too,
+/// and a cut takes the rest in the order they opened, each with the
+/// arguments streamed for it.
+#[test]
+fn a_closing_event_closes_its_index_and_a_cut_takes_the_rest_in_order() {
+    let mut handler = handler_with_a_client_function();
+    for index in [0, 1, 2, 1, 3] {
+        let (event, data) = client_call_event("output_item.added", index);
+        handler.process_event(Some(&event), &data);
+    }
+    let delta = json!({
+        "type": "response.function_call_arguments.delta", "output_index": 3, "delta": "{\"a\":1}"
+    });
+    handler.process_event(
+        Some("response.function_call_arguments.delta"),
+        &delta.to_string(),
+    );
+    let (event, data) = client_call_event("output_item.done", 1);
+    handler.process_event(Some(&event), &data);
+
+    let open = handler.take_open_items();
+    let indices: Vec<usize> = open.iter().map(|(index, _)| *index).collect();
+    assert_eq!(indices, [0, 2, 3]);
+    assert!(
+        open[2].1["arguments"]
+            .as_str()
+            .is_some_and(|arguments| arguments.ends_with("{\"a\":1}")),
+        "{:?}",
+        open[2]
+    );
+}
+
+/// The steps a turn spends on its open items grow in step with the items it
+/// opens and closes: twice the items take less than three times the steps.
+#[test]
+fn the_steps_of_a_turn_grow_with_its_items() {
+    let steps = |calls: usize| {
+        let mut handler = handler_with_a_client_function();
+        for index in [0, 0].into_iter().chain(1..=calls) {
+            let (event, data) = client_call_event("output_item.added", index);
+            handler.process_event(Some(&event), &data);
+        }
+        for index in (1..=calls).rev() {
+            let (event, data) = client_call_event("output_item.done", index);
+            handler.process_event(Some(&event), &data);
+        }
+        handler.open_items.steps
+    };
+    let (one, two, four) = (steps(250), steps(500), steps(1000));
+    assert!(two < 3 * one && four < 3 * two, "{one} {two} {four}");
+}
