@@ -834,9 +834,9 @@ impl Router {
 
     /// The routing inputs of a request, derived once (for a typed request,
     /// before the lease takes it): the token ids when the request or a valid
-    /// hint carries them
-    /// (the text rendering only when neither does), the request-id key and
-    /// the cache namespace.
+    /// hint carries them (the text rendering only when neither does, and
+    /// only where a policy reads it or the request names a cache
+    /// partition), the request-id key and the cache namespace.
     fn routing_derivatives<T: GenerationRequest>(
         &self,
         headers: Option<&HeaderMap>,
@@ -854,14 +854,14 @@ impl Router {
                     .map(|ids| ids.iter().map(|&id| id as u32).collect())
             });
         let cache_namespace = CacheNamespace::derive(&typed_req.cache_partition());
-        // A classic policy is handed the text as before. Grand Central
-        // is handed it where a stage of its document reads it, or where the
-        // request names a cache partition, whose seed the engine states with
-        // a prompt. The hint was read above and a document's answer follows
-        // no routing key, so the registry is asked without the headers.
+        // The text is rendered where a policy reads it (a classic policy
+        // that routes on text, or a stage of a Grand Central document), or
+        // where the request names a cache partition, whose seed the engine
+        // states with a prompt. The hint was read above and a document's
+        // answer follows no routing key, so the registry is asked without
+        // the headers.
         let text = (tokens.is_none()
-            && (self.policy_registry.engine().is_none()
-                || cache_namespace.is_some()
+            && (cache_namespace.is_some()
                 || self.policy_registry.any_policy_needs_request_text(None)))
         .then(|| typed_req.routing_text());
         let rid_key = self
@@ -9557,29 +9557,45 @@ mod tests {
         }
     }
 
-    /// A typed request's routing text is rendered for a classic policy, and
-    /// under Grand Central only where a stage of its document reads the
-    /// text: the document here reads none. A request that names a cache
-    /// partition is rendered there too, for its partition's seed.
+    /// A typed request's routing text is rendered only where a policy reads
+    /// it: a classic policy that routes on text is handed it, while round
+    /// robin and the Grand Central document here read none and are handed
+    /// none. A request that names a cache partition is rendered under
+    /// either, for its partition's seed.
     #[tokio::test]
-    async fn a_typed_request_renders_no_text_for_a_document_that_reads_none() {
+    async fn a_typed_request_renders_no_text_for_a_policy_that_reads_none() {
         let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![]);
         let request: ChatCompletionRequest = serde_json::from_value(json!({
             "model": "m",
             "messages": [{"role": "user", "content": "hello"}],
         }))
         .unwrap();
-        assert!(router.routing_derivatives(None, &request).text.is_some());
-
-        let _heard = hearing_engine_on(&router.policy_registry);
-        assert!(router.routing_derivatives(None, &request).text.is_none());
-
         let salted: ChatCompletionRequest = serde_json::from_value(json!({
             "model": "m",
             "messages": [{"role": "user", "content": "hello"}],
             "cache_salt": "tenant-a",
         }))
         .unwrap();
+        assert!(router.routing_derivatives(None, &request).text.is_none());
+        assert!(router.routing_derivatives(None, &salted).text.is_some());
+
+        let reads_text = streaming_router(
+            PolicyConfig::PrefixHash {
+                prefix_token_count: 256,
+                load_factor: 1.25,
+                balance_abs_threshold: 10,
+                cache_boundaries: vec![],
+            },
+            1024 * 1024,
+            vec![],
+        );
+        assert!(reads_text
+            .routing_derivatives(None, &request)
+            .text
+            .is_some());
+
+        let _heard = hearing_engine_on(&router.policy_registry);
+        assert!(router.routing_derivatives(None, &request).text.is_none());
         assert!(router.routing_derivatives(None, &salted).text.is_some());
     }
 
