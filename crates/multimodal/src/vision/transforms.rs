@@ -4686,6 +4686,24 @@ impl TorchAaBicubicWeights {
         strip: usize,
         full: impl FnMut(&[f32]),
     ) -> Result<Vec<f32>> {
+        self.resize_strips_into(data, strip, full, Vec::new())
+    }
+
+    /// [`Self::resize`] into the storage of `out`: its values are dropped and
+    /// its capacity kept, so a caller that resizes several sources of one
+    /// size allocates the output once.
+    pub(crate) fn resize_into(&self, data: &[u8], out: Vec<f32>) -> Result<Vec<f32>> {
+        self.resize_strips_into(data, self.out_h, |_| (), out)
+    }
+
+    /// [`Self::resize_strips`] into the storage of `out`.
+    fn resize_strips_into(
+        &self,
+        data: &[u8],
+        strip: usize,
+        full: impl FnMut(&[f32]),
+        out: Vec<f32>,
+    ) -> Result<Vec<f32>> {
         let ((in_w, in_h), out_h) = (self.source, self.out_h);
         torch_bicubic_source(data, in_w, in_h)?;
         if strip == 0 || out_h % strip != 0 {
@@ -4701,15 +4719,15 @@ impl TorchAaBicubicWeights {
             bounds: &self.y.0,
             weights: &self.y.1,
         };
-        Ok(torch_aa_resize(
-            data,
-            in_w,
-            &x,
-            y,
-            |_, byte| f32::from(byte),
+        let y = TorchAaRows {
+            axis: y,
             strip,
             full,
-        ))
+            out,
+        };
+        Ok(torch_aa_resize(data, in_w, &x, y, |_, byte| {
+            f32::from(byte)
+        }))
     }
 }
 
@@ -4770,35 +4788,28 @@ pub(crate) fn resize_bilinear_torch_aa_normalized(
         bounds: &y_bounds,
         weights: &y_weights,
     };
-    Ok(torch_aa_resize(
-        data,
-        in_w,
-        &x,
-        y,
-        |channel, byte| table[channel][usize::from(byte)],
-        out_h,
-        |_| (),
-    ))
+    let y = TorchAaRows {
+        axis: y,
+        strip: out_h,
+        full: |_: &[f32]| (),
+        out: Vec::new(),
+    };
+    Ok(torch_aa_resize(data, in_w, &x, y, |channel, byte| {
+        table[channel][usize::from(byte)]
+    }))
 }
 
 /// The passes of torch's antialiased resize over `data` (rows of `in_w`
 /// interleaved RGB bytes, each read through `sample` as the float the
 /// reference's tensor holds) on the weights of both axes, on the fused
 /// multiply-add body where the processor has the instruction.
-fn torch_aa_resize(
+fn torch_aa_resize<F: FnMut(&[f32])>(
     data: &[u8],
     in_w: usize,
     x: &TorchAaAxis<'_>,
-    y: TorchAaAxis<'_>,
+    mut y: TorchAaRows<'_, F>,
     sample: impl Fn(usize, u8) -> f32 + Copy,
-    strip: usize,
-    full: impl FnMut(&[f32]),
 ) -> Vec<f32> {
-    let mut y = TorchAaRows {
-        axis: y,
-        strip,
-        full,
-    };
     #[cfg(target_arch = "x86_64")]
     if let Some(out) = torch_aa_passes_with_fma(data, in_w, x, &mut y, sample) {
         return out;
@@ -4819,6 +4830,8 @@ struct TorchAaRows<'a, F> {
     axis: TorchAaAxis<'a>,
     strip: usize,
     full: F,
+    /// The storage the rows go into: its values dropped, its capacity kept.
+    out: Vec<f32>,
 }
 
 /// The two passes of [`resize_bicubic_torch_aa_f32`] and
@@ -4846,6 +4859,7 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
         axis: ref y,
         strip,
         ref mut full,
+        ref mut out,
     } = y;
     let (out_w, out_h) = (x.bounds.len(), y.bounds.len());
     debug_assert_eq!(out_h % strip, 0, "the output is whole strips");
@@ -4886,7 +4900,9 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
     let (sums, _) = sums.as_chunks_mut::<BAND>();
     // The first strip pushes each row by its first tap, so no fill runs
     // ahead of the rows; a later strip overwrites them in place.
-    let mut out = Vec::with_capacity(strip * out_w * 3);
+    let mut out = std::mem::take(out);
+    out.clear();
+    out.reserve_exact(strip * out_w * 3);
     // The output rows done, and how many of them the strip holds.
     let (mut written, mut in_strip) = (0, 0);
     for (index, src) in data.chunks(BAND * in_w * 3).enumerate() {
@@ -7975,6 +7991,7 @@ mod tests {
                 },
                 strip: out_h as usize,
                 full: |_: &[f32]| (),
+                out: Vec::new(),
             };
             let bytes_as_floats = |_: usize, byte: u8| f32::from(byte);
             #[cfg(target_arch = "x86_64")]
@@ -8229,6 +8246,7 @@ mod tests {
                 },
                 strip: out_h as usize,
                 full: |_: &[f32]| (),
+                out: Vec::new(),
             };
             let bodies = [
                 (

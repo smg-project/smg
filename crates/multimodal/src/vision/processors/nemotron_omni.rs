@@ -738,6 +738,18 @@ impl NemotronOmniProcessor {
         (out_w, out_h): (usize, usize),
         weights: Option<&TorchAaBicubicWeights>,
     ) -> Result<Vec<f32>, TransformError> {
+        Self::resized_into(raw, (width, height), (out_w, out_h), weights, Vec::new())
+    }
+
+    /// [`Self::resized`] into the storage of `buf`: its values are dropped and
+    /// its capacity kept.
+    fn resized_into(
+        raw: &[u8],
+        (width, height): (usize, usize),
+        (out_w, out_h): (usize, usize),
+        weights: Option<&TorchAaBicubicWeights>,
+        mut buf: Vec<f32>,
+    ) -> Result<Vec<f32>, TransformError> {
         if width.checked_mul(height).and_then(|n| n.checked_mul(3)) != Some(raw.len()) {
             return Err(TransformError::ShapeError(format!(
                 "a {width}x{height} RGB frame needs {width}*{height}*3 bytes, got {}",
@@ -745,10 +757,12 @@ impl NemotronOmniProcessor {
             )));
         }
         if (width, height) == (out_w, out_h) {
-            return Ok(raw.iter().copied().map(f32::from).collect());
+            buf.clear();
+            buf.extend(raw.iter().copied().map(f32::from));
+            return Ok(buf);
         }
         if let Some(weights) = weights {
-            return weights.resize(raw);
+            return weights.resize_into(raw, buf);
         }
         let (w, h, ow, oh) = (width as u32, height as u32, out_w as u32, out_h as u32);
         resize_bicubic_torch_aa_f32(raw, w, h, ow, oh)
@@ -947,6 +961,9 @@ impl NemotronOmniProcessor {
                 out_h as u32,
             )?)
         };
+        // One frame buffer for the clip: each frame is resized into the
+        // storage of the frame before it.
+        let mut resized = Vec::new();
         for frame in frames {
             if (frame.width, frame.height) != (first.width, first.height) {
                 return Err(TransformError::ShapeError(format!(
@@ -955,7 +972,8 @@ impl NemotronOmniProcessor {
                 )));
             }
             let size = (frame.width as usize, frame.height as usize);
-            let resized = Self::resized(frame.data, size, (out_w, out_h), weights.as_ref())?;
+            let to = (out_w, out_h);
+            resized = Self::resized_into(frame.data, size, to, weights.as_ref(), resized)?;
             self.push_window(&mut pixels, &resized, out_w, (0, 0, out_w, out_h));
         }
         let p = self.geometry.patch_size;
