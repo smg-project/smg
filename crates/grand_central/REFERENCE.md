@@ -201,7 +201,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   A served controller asks each side's shadow at a pair's first decision and at an encode request's, and counts it behind the filing of the pair's leases.
   At a decode call it asks the decode side's shadow beside the decode decided again, and counts it behind that side's issue.
 
-- An admission that is on in the standalone service, an admission's hold in an SMG gateway under a controller, and a refusal by an admission's rate limit.
+- An admission that is on in the standalone service, and an admission's hold in an SMG gateway under a controller.
   A document lists its admissions under `admissions`, and a binding names one: `admission: NAME`.
   An admission states pressure lines, rate limits or both.
   An SMG gateway and a host that links the library run one that is on.
@@ -214,8 +214,9 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The standalone service refuses one that is on by its path.
   Every build refuses the plan `epd` beside one.
   Beside a line it refuses a `share` under 1 with `log-only` and a `rule_placed: untold` sessions rule.
-  An SMG gateway and a host that links the library count a limit of one that is on, each request once at its first decision, and refuse no request by it.
-  Every build refuses a limit's `enforce`, and the standalone service refuses a limit that is on.
+  An SMG gateway and a host that links the library run a limit of one that is on, each request once at its first decision: a limit in `enforce` refuses a request over its budget, and one in `log-only` counts it.
+  The standalone service refuses a limit that is on.
+  No limit counts a response's tokens yet.
   A document lists an admission's limits under `limits`, and each is checked for its shape.
   The block v1 reserved on a binding is still read: `admission: { enabled: false }` names no admission, and `{ enabled: true }` stays refused.
   The policy spec has [the section's fields](docs/policy-spec.md#admissions).

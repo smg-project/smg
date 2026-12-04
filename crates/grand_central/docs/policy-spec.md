@@ -400,10 +400,10 @@ The engine judges each request of a held band against the lines and counts it as
 It places the request at once.
 The standalone service still refuses one that is on.
 
-A limit of one that is on is counted in the same two hosts.
+A limit of one that is on runs in the same two hosts.
 The engine charges each request once, at its first decision: one request, and the size its host states of its body.
-It counts the request by each limit's answer: `passed`, `would-refuse`, `no-tenant` or `past-bound`.
-No build refuses a request by a limit yet, so a limit's `enforce` is refused.
+A limit in `enforce` refuses a request it has no room for: the engine sheds it under the name `admission-limit`, with a retry hint, and charges it nowhere.
+The engine counts each request by each limit's answer: `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`.
 The standalone service refuses a limit that is on.
 
 Under `log-only` a judged request books no part of a line: its part reaches the line at its send.
@@ -510,7 +510,7 @@ An admission that is on is refused as not in this build in these cases:
 
 - `mode: enforce`, under a host that does not hold requests.
 
-- A limit's `mode: enforce`.
+- A limit's `mode: enforce`, where an amount times the `share` is under 1.
 
 - A `share` under 1, under `mode: log-only` where the admission has a line.
   A limit's budget is its amount times the share.
@@ -2345,7 +2345,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | `admissions.NAME.share` | A value under 1, on an admission that is on under `log-only` and has a line. | Above 0, at most 1. |
 | `admissions.NAME.limits` | A limit of an admission that is on, under the standalone service or in a build without the `in-process` feature. | See [Admissions](#admissions). |
 | `admissions.NAME.limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant. | `tenant` or `admission`. |
-| `admissions.NAME.limits[N].mode` | `enforce`, in an admission that is on. No build refuses a request by a limit yet. | `log-only`. |
+| `admissions.NAME.limits[N].mode` | `enforce`, in an admission that is on, where an amount times `share` is under 1. The limit would refuse every request. | A larger amount, or `log-only`. |
 | `sessions.issue_session_id` | `true` in a host that issues no id. | See [A session id the engine issues](#a-session-id-the-engine-issues). |
 
 ## Plans

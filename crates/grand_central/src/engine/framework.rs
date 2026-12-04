@@ -78,6 +78,8 @@ mod engines;
 mod issuing;
 mod keyed;
 #[cfg(feature = "in-process")]
+mod limit_hint;
+#[cfg(feature = "in-process")]
 pub(crate) mod limits;
 mod pair;
 pub(crate) mod pair_classes;

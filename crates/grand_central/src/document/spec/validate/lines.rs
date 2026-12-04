@@ -20,9 +20,9 @@
 //! sessions rule that keeps its picks from the profile.
 //!
 //! An admission's limits are built here too, each with its budget by the
-//! admission's `share`. The words of a line are asked of an admission that
-//! states one: an admission with no line holds no request, reads no pool,
-//! and keeps no count of sends.
+//! admission's `share` and in its own mode. The words of a line are asked
+//! of an admission that states one: an admission with no line holds no
+//! request, reads no pool, and keeps no count of sends.
 
 use std::sync::Arc;
 
@@ -173,7 +173,8 @@ pub(super) fn admitted_of(
         if !admission.limits.is_empty() {
             let built = |limit: &AdmissionLimit| {
                 let (requests, tokens) = (limit.requests_per_minute, limit.tokens_per_minute);
-                Limit::new(limit.by, requests, tokens, admission.share)
+                let enforces = limit.mode == AdmissionMode::Enforce;
+                Limit::new(limit.by, requests, tokens, admission.share).enforcing(enforces)
             };
             admitted.limit(name, admission.limits.iter().map(built).collect(), places());
         }

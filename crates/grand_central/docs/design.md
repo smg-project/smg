@@ -1719,7 +1719,7 @@ pub struct Shed {           // the request is refused
 pub enum ShedReason {
     Saturated,      // the overload filter left no worker; for a pair over whole lists, the one
                     // list judged is wholly over its thresholds (section 8.2)
-    FlowLimit,      // a queue is full
+    FlowLimit,      // a queue is full, or a rate limit's budget is spent
     NoEndpoints,    // another filter left no worker, or the host handed no list
     PolicyDeclined, // the picker declined, no binding matches, or the request states what this
                     // engine does not honour
@@ -4579,9 +4579,8 @@ gateway                                           controller (leader)
 
 - A rate limiter is no part of this design: the gateway keeps its own.
   Its later home stands in the schema: the list `limits` of an admission, which a document may write (section 14).
-  The engine counts such a limit at a request's first decision and refuses no request by one yet.
-  A limit that refuses would be decided with the placement.
-  Three things stand to build on.
+  The engine counts such a limit at a request's first decision, and one in `enforce` refuses a request over its budget there, decided with the placement.
+  It stands on three things.
   A decision can already refuse a request, with a reason and a time to retry.
   A lease's events say when a request starts and ends.
   A request states its tenant to the engine (`PlaceRequest::tenant`), and a binding may match by it under a host whose catalog says it states one; the gateway states the key its own check of the caller resolves, by the key's fingerprint (`PlaceRequest::tenant_hash`).

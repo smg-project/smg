@@ -856,9 +856,13 @@ impl<'a> PairLists<'a> {
     ) -> Decision {
         // A first decision is judged here where its document turns an
         // admission on: the decision below holds no judge, and declines no
-        // request for its wires.
+        // request for its wires. A pair that a limit of its admission
+        // refuses is answered here, shed, and is decided no further.
         let (facts, first) = (&request.facts, held.is_none());
-        judge_first(engine, self, facts, WireModes::NONE, first, loads, now);
+        let refused = judge_first(engine, self, facts, WireModes::NONE, first, loads, now);
+        if let Some(refused) = refused {
+            return refused;
+        }
         let counted = SessionCountedUnder::default;
         // No maker names an entry in a tree here: no tree is asked for.
         // The caller is handed the decision and may read its trace. The
@@ -2185,9 +2189,13 @@ pub(super) fn decide<'p>(
 ) -> Decision {
     // A first decision is judged here where its document turns an
     // admission on: the decision below holds no judge. One it declines
-    // for its wires is not judged.
+    // for its wires is not judged. A pair that a limit of its admission
+    // refuses is answered here, shed, and is decided no further.
     let (facts, wires) = (&request.facts, request.constraints.wire_modes);
-    judge_first(own, lists, facts, wires, target.is_none(), loads, now);
+    let refused = judge_first(own, lists, facts, wires, target.is_none(), loads, now);
+    if let Some(refused) = refused {
+        return refused;
+    }
     // A host's own maker hashes its request itself, and its caller is
     // handed the decision: its trace may be read.
     let hashed = overlap::no_list;
@@ -2211,6 +2219,10 @@ pub(super) fn decide<'p>(
 /// requests is the hold's, at the entries that ask it
 /// ([`decided_holding`]). `wires` are the wires the entry's decision
 /// declines a request for, and none where it declines nobody so.
+///
+/// The answer is the shed of a pair that a limit of its admission
+/// refuses ([`admitted::pair`]): the entry answers it in the place of
+/// its decision. `None` for every other pair.
 #[inline(always)]
 fn judge_first(
     own: Loaded<'_, '_>,
@@ -2220,14 +2232,15 @@ fn judge_first(
     first: bool,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-) {
+) -> Option<Decision> {
     let admits = matches!(
         own.document.pair_beside,
         PairBeside::Judges | PairBeside::Holds
     );
     if admits && first {
-        admitted::pair(own, facts, lists, wires, None, loads, now);
+        return admitted::pair(own, facts, lists, wires, None, loads, now);
     }
+    None
 }
 
 /// [`decide`], lent the room its caller has for the sides' shadows
@@ -2415,7 +2428,9 @@ fn claimed_decode(decision: &Decision) -> WorkerId {
 /// ([`admitted::pair`]), ahead of the decision, and is then decided here
 /// as any pair is, by its draws where its binding's pair draws. One that
 /// the decision declines for its wires is not judged, as it was not
-/// where the decision held the judge. Under a document one of
+/// where the decision held the judge. One that a limit of its admission
+/// refuses is not decided: its shed is answered with no lease, as a
+/// hold's refusal is ([`issued`]). Under a document one of
 /// whose admissions holds requests, a first decision of a band they hold
 /// is the admission's to answer, by a road of its own
 /// ([`decided_holding`]). The pair's decision itself holds no judge.
@@ -2463,12 +2478,19 @@ pub(super) fn decided<'p, 'h, W, R>(
         PairBeside::Judges | PairBeside::Holds => {
             // An admission is on. The pair is judged first, out of line:
             // the judge counts a pair whose own admission holds nothing.
+            // A pair that a limit of its admission refuses is answered
+            // here as a hold's refusal is: shed, with no lease, by
+            // neither road.
             // A pair of a band that an admission holds is then theirs to
             // answer, by a road of its own. A document none of whose
             // admissions holds requests has no such band. Every other
             // pair is decided here.
             let (facts, wires) = (&request.facts, request.constraints.wire_modes);
-            admitted::pair(own, facts, lists, wires, late, loads, now);
+            let refused = admitted::pair(own, facts, lists, wires, late, loads, now);
+            if let Some(refused) = refused {
+                let outcome = issued(own, request, refused, None, now, false);
+                return answered(into, outcome);
+            }
             if own.document.holds_band(request.facts.priority) {
                 let outcome = decided_holding(
                     own, lists, request, loads, now, token_key, hashed, sends_to, counted, lends,

@@ -408,7 +408,7 @@ impl Targets {
 pub enum ShedReason {
     /// Every candidate is over the overload thresholds and shedding is on.
     Saturated,
-    /// A queue at its limit.
+    /// A queue at its limit, or a rate limit's budget.
     FlowLimit,
     /// Nothing routable is left after the filters.
     NoEndpoints,
@@ -1071,6 +1071,10 @@ pub struct Shed {
     /// that holds no worker names `partnered`
     /// ([`Engine::decide_pair`](crate::engine::framework::Engine::decide_pair)).
     pub emptied_by: &'static str,
+    /// The seconds after which a retry may find room: the host's retry
+    /// hint, one at least. Under [`ADMISSION_LIMIT`] alone zero is said
+    /// too: no retry helps, because the request asks more than a whole
+    /// budget of a limit that refused it.
     pub retry_after_secs: u16,
     /// The binding's scale-from-zero budget lets the host hold the request.
     pub wait_allowed: bool,
@@ -1313,9 +1317,13 @@ pub const ADMISSION: &str = "admission";
 /// shutting down.
 pub const ADMISSION_CLOSED: &str = "admission-closed";
 
-/// The name kept for a request that a limit of its admission refuses: an
-/// admission states its limits in the list `limits`. A limit is counted
-/// and refuses no request yet, so no build sheds under the name.
+/// The name a request is shed under ([`ShedReason::FlowLimit`]) where a
+/// limit of its admission refuses it: an admission states its limits in
+/// the list `limits`, and one in `enforce` refuses a request its budget
+/// has no room for. A caller that reads the name answers that the request
+/// is over a rate limit, with the retry hint. A hint of zero says that no
+/// retry helps ([`Shed::retry_after_secs`]). A request is judged at its
+/// first ask alone: an ask that states a later attempt passes unjudged.
 pub const ADMISSION_LIMIT: &str = "admission-limit";
 
 /// The name a request that names its profile is declined under
