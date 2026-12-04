@@ -250,9 +250,10 @@ warned about once at registration); the outcome is counted in
 `smg_mm_processing_total{model,mode,reason}` (`pipeline_workers` and
 `auto_pipeline` name the forwarded-by-the-pipeline case, `hints_forwarded` a
 request whose per-item hints rode its references, `hint_fallback` one the
-router preprocessed for them, `detail_fallback` one the router preprocessed
-because a detail-resizing family's image or video set non-default `detail`
-without a `PreparedInput` encode pool), and the startup line
+router preprocessed for them, `detail_fallback` one the router preprocessed because a detail-resizing
+family's image or video set non-default `detail` without a `PreparedInput`
+encode pool (on a fleet that would otherwise forward under `auto`), and the
+startup line
 `multimodal processing mode` names the value and its source (`flag`, `env` or
 `default`). `SMG_MM_PROCESSING` is the deprecated env fallback: it applies only
 when the flag is absent, logs a deprecation line, and goes away in the next
@@ -774,16 +775,18 @@ media-processing workers all have the label `"true"`, and places it on those
 workers alone, first attempt and retries. A request pinned to SGLang (a LoRA
 adapter, scoring) stays with the router when hinted, as SGLang workers apply
 no hints. For a family whose spec resizes source media by `detail` (such as
-MiniMax-M3), any image or video part setting a non-default `detail`
-(`low`/`high`)—hinted or unhinted—also stays with the router under both
-`worker` and `auto` (`detail_fallback`), as ordinary media references have no
-field for `detail`; the exception is an unhinted SGLang `PreparedInput` encode
-pool, which forwards `detail` via `ImageOption.detail`. Families that do not
-resize by `detail` (and models without a spec) forward regardless of `detail`.
-Otherwise `worker` preprocesses the
-request itself (`hint_fallback`), or refuses one it cannot preprocess with
-`multimodal_hint_unsupported_in_worker_mode`. `auto` preprocesses every
-hinted request itself (`plan_not_forwardable`).
+MiniMax-M3), an image or video part setting a non-default `detail`
+(`low`/`high`) also stays with the router, as ordinary media references have
+no field for `detail` (`detail_fallback`); the exception is an unhinted
+request to an SGLang `PreparedInput` encode pool, which forwards `detail` via
+`ImageOption.detail`. Families that do not resize by `detail`, and models
+without a spec, forward regardless of `detail`. A hinted request whose fleet
+does not apply hints is preprocessed by the router (`hint_fallback`), or
+refused with `multimodal_hint_unsupported_in_worker_mode` when the router
+cannot preprocess it. `auto` preprocesses every hinted request itself
+(`plan_not_forwardable`), `detail` or not; an unhinted `detail` request
+records `detail_fallback` there only on a fleet that would otherwise forward
+it, and `auto_mixed` or `auto_epd` on any other.
 
 The in-flight cap, the saturation refusal, the advertised `mm_processor` /
 `mm_media_ref_schemes` / `mm_processor_source` and the PD prefill side's

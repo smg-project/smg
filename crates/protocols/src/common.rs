@@ -718,8 +718,10 @@ pub struct VideoUrl {
     /// Detail hint (`"auto"`, `"default"`, `"low"`, or `"high"`).
     ///
     /// For MiniMax-M3 video clips without an explicit `max_long_side_pixel`,
-    /// maps to a per-frame long-side cap of 504 (`low`), 672 (`default`/`auto`),
-    /// or 1288 (`high`).
+    /// `"low"` and `"high"` map to per-frame long-side caps of 504 and 1288
+    /// respectively. `"auto"` / `"default"` (or unset) defer to request-level
+    /// `mm_processor_kwargs` sizing (`request_long_sides`) when configured,
+    /// falling back to the 672 modality default otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     /// MiniMax-M3 extension: frames per second to sample the clip at.
