@@ -112,6 +112,12 @@ impl RouterConfigBuilder {
         self
     }
 
+    #[cfg(feature = "gateway-api")]
+    pub fn gateway_api(mut self, gateway_api: crate::gateway_api::GatewayApiConfig) -> Self {
+        self.config.gateway_api = gateway_api;
+        self
+    }
+
     pub fn cache_boundaries(mut self, boundaries: Vec<usize>) -> Self {
         self.config.cache_boundaries = boundaries;
         self

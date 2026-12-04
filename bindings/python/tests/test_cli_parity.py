@@ -23,12 +23,17 @@ ROOT = Path(__file__).resolve().parents[3]
 GATEWAY_SRC = ROOT / "model_gateway" / "src"
 CLI_DIR = GATEWAY_SRC / "cli"
 CLI_MODULE = CLI_DIR / "mod.rs"
+GATEWAY_API_CONFIG = GATEWAY_SRC / "gateway_api" / "config.rs"
 NATIVE_MODULE = ROOT / "bindings" / "python" / "src" / "lib.rs"
 
 
 def cli_source() -> str:
-    """The command-line module and the source files beside it."""
-    return "\n".join(p.read_text() for p in sorted(CLI_DIR.glob("*.rs")))
+    """The command-line module, the source files beside it, and opt-in
+    external argument groups flattened into ``CliArgs``."""
+    files = list(sorted(CLI_DIR.glob("*.rs")))
+    if GATEWAY_API_CONFIG.is_file():
+        files.append(GATEWAY_API_CONFIG)
+    return "\n".join(p.read_text() for p in files)
 
 
 def test_the_executable_takes_the_stock_allocator_in_one_line():
@@ -52,6 +57,13 @@ def test_the_executable_takes_the_stock_allocator_in_one_line():
 # Flags of the Rust CLI the launcher does not take, with the reason.
 CLI_ONLY = {
     "--disable-audit-logging": "the launcher's switch is --control-plane-audit-enabled",
+    "--gateway-api": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
+    "--gateway-class-name": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
+    "--gateway-controller-name": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
+    "--gateway-lease-name": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
+    "--gateway-name": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
+    "--gateway-watch-backend-tls": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
+    "--gateway-watch-secrets": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
     "--print-policy-spec": "the binary prints its policy document and exits; the launcher does not",
 }
 
@@ -189,7 +201,7 @@ def parse_rust_cli(
         while not lines[i].strip() or lines[i].lstrip().startswith(("#", "/")):
             i += 1
         declared = re.match(
-            r"\s*(?:pub(?:\([^)]*\))?\s+)?([a-z0-9_]+)\s*:\s*(?:(?:Option|Box)<)?([A-Za-z0-9_]+)",
+            r"\s*(?:pub(?:\([^)]*\))?\s+)?([a-z0-9_]+)\s*:\s*(?:(?:Option|Box)<)?(?:[A-Za-z0-9_]+::)*([A-Za-z0-9_]+)",
             lines[i],
         )
         assert declared is not None, f"no field after the attribute ending at line {i}"
@@ -306,6 +318,23 @@ mod groups {
 }
 """)
     assert cli.flags == {"--a": None}
+    assert cli.attributes == 1
+
+
+def test_parse_rust_cli_follows_path_qualified_flattened_groups():
+    """Path-qualified and cfg-gated flattened groups resolve to their struct name."""
+    cli = parse_rust_cli("""
+struct CliArgs {
+    #[cfg(feature = "gateway-api")]
+    #[command(flatten)]
+    gateway_api: crate::gateway_api::GatewayApiArgs,
+}
+pub struct GatewayApiArgs {
+    #[arg(long = "gateway-api", default_value_t = false)]
+    pub gateway_api: bool,
+}
+""")
+    assert cli.flags == {"--gateway-api": False}
     assert cli.attributes == 1
 
 

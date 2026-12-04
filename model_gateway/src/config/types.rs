@@ -741,6 +741,11 @@ pub struct RouterConfig {
     /// `grand_central_address`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grand_central_ca_cert_path: Option<String>,
+    /// Native Kubernetes Gateway API & GAIE InferencePool gateway mode
+    /// configuration (opt-in behind the `gateway-api` Cargo feature).
+    #[cfg(feature = "gateway-api")]
+    #[serde(default)]
+    pub gateway_api: crate::gateway_api::GatewayApiConfig,
 }
 
 /// Capacity threshold for one PD role.
@@ -2179,6 +2184,8 @@ impl Default for RouterConfig {
             policy_spec: None,
             grand_central_address: None,
             grand_central_ca_cert_path: None,
+            #[cfg(feature = "gateway-api")]
+            gateway_api: crate::gateway_api::GatewayApiConfig::default(),
             server_cert: None,
             server_key: None,
             server_key_path: None,
