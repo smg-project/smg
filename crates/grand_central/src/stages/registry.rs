@@ -685,6 +685,14 @@ impl StageRegistry {
         self
     }
 
+    /// The catalog less that word, whatever it was handed: the standalone
+    /// controller's ([`Self::lending_rings`]).
+    #[cfg(feature = "controller")]
+    pub(crate) fn lending_no_rings(mut self) -> Self {
+        self.lends_rings = false;
+        self
+    }
+
     /// Whether the host lends its hash ring to every request a ring
     /// places.
     pub(crate) fn lends_rings(&self) -> bool {
