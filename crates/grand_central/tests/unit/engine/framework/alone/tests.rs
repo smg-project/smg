@@ -739,6 +739,129 @@ fn no_other_place_is_decided_with_no_request_made() {
     }
 }
 
+/// What keeps a place from a draw, and the edit of a profile that states it.
+#[cfg(feature = "in-process")]
+type Undrawn = (&'static str, fn(&mut ProfileSpec));
+
+/// `document` with a copy of its first binding ahead of it that asks a
+/// prompt of eight tokens or more and names `long`, a copy of the
+/// `power_of_two` profile: a model's requests are found their bindings by
+/// their size.
+#[cfg(feature = "in-process")]
+fn sized(mut document: PolicySpec) -> PolicySpec {
+    let long = two_draws_of(&mut document).clone();
+    document.profiles.insert("long".into(), long);
+    let mut first = document.bindings[0].clone();
+    first.matcher.prompt_tokens = serde_json::from_str(r#"{"min":8}"#).ok();
+    assert!(first.matcher.prompt_tokens.is_some(), "the size parses");
+    first.profile = Some("long".into());
+    document.bindings.insert(0, first);
+    document
+}
+
+/// A document a binding of which states a fact of the request in its
+/// `match` says whether each of its single places is drawn but for that
+/// match: its picker's draw of two rows decides the place for the requests
+/// its binding takes, and the binding asks nothing beside its profile and
+/// the facts that find it. A request's profile is then the one of the
+/// binding its facts find. No answer a caller reads turns under it: a
+/// caller that asks for picks of a picker alone is named the match at the
+/// model's place and the scorer by the walk, the short path is answered no
+/// place, and the word of a draw for every request stays no. Each thing
+/// that keeps a place from a draw, or that a binding asks beside its
+/// match, keeps the word at no, under either binding.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_document_says_whether_each_single_place_is_drawn_but_for_its_match() {
+    let stock = engine_of(&preset("power_of_two"));
+    assert!(stock.singles_drawn(), "every request's draw");
+    assert!(!stock.singles_drawn_by_request(), "no request field");
+
+    let document = sized(preset("power_of_two"));
+    let engine = engine_of(&document);
+    assert!(engine.singles_drawn_by_request());
+    assert!(!engine.singles_drawn() && !engine.singles_alone());
+    let (profile, in_the_way) = ("long", InTheWay::RequestMatch);
+    assert_eq!(
+        engine.place_for(MODEL, Phase::Single),
+        Place::NotAlone {
+            profile,
+            in_the_way
+        }
+    );
+    let walked = engine
+        .not_alone()
+        .map(|place| (place.phase, place.in_the_way));
+    let scorer = InTheWay::Scorer("least-load");
+    assert_eq!(walked, Some((Phase::Single, scorer)));
+    assert_eq!(short_path(&document), None);
+    let drawn_by = |prompt_tokens| {
+        let facts = RequestFacts {
+            model: MODEL,
+            phase: Phase::Single,
+            prompt_tokens,
+            ..RequestFacts::default()
+        };
+        engine.drawn_profile_of(&facts)
+    };
+    assert_eq!(drawn_by(8), Some(AloneProfile(0)), "long");
+    assert_eq!(drawn_by(7), Some(AloneProfile(1)), "the preset's own");
+
+    // The rule stands on both bindings: the two name one key.
+    let ruled = sized(ruled("power_of_two"));
+    let mut turned = vec![("a sessions rule".to_owned(), ruled)];
+    let stages: [Undrawn; 5] = [
+        ("two draws compared by count first", |own| {
+            own.pick = "power-of-two-count-first".into();
+        }),
+        ("the best score's picker", |own| own.pick = "best".into()),
+        ("a picker that takes turns", |own| {
+            own.pick = "round-robin".into();
+        }),
+        ("a second scorer", |own| {
+            own.score.push("least-requests".into());
+        }),
+        ("a health test left out", |own| {
+            own.filter.remove(1);
+        }),
+    ];
+    for name in ["long", "power_of_two"] {
+        for (what, edit) in stages {
+            let mut document = sized(preset("power_of_two"));
+            let own = document.profiles.get_mut(name);
+            edit(own.expect("a profile of the document"));
+            turned.push((format!("{what} under {name}"), document));
+        }
+    }
+    for at in [0, 1] {
+        let mut shadowed = sized(preset("power_of_two"));
+        let twin = profile_of("random");
+        shadowed.profiles.insert("twin".into(), twin);
+        shadowed.bindings[at].shadow = Some(ShadowSpec::Profile("twin".into()));
+        turned.push((format!("a shadow on binding {at}"), shadowed));
+        let mut canaried = sized(preset("power_of_two"));
+        let next = profile_of("random");
+        canaried.profiles.insert("z_next".into(), next);
+        let canary = serde_json::json!({ "profile": "z_next", "percent": 5 });
+        canaried.bindings[at].canary = serde_json::from_value(canary).ok();
+        assert!(canaried.bindings[at].canary.is_some(), "the canary parses");
+        turned.push((format!("a canary on binding {at}"), canaried));
+        let mut labelled = sized(preset("power_of_two"));
+        labelled.view.labels = vec!["tier=gold".to_owned()];
+        labelled.bindings[at].matcher.labels = vec!["tier=gold".to_owned()];
+        turned.push((format!("a label on binding {at}"), labelled));
+    }
+    // A catalog that says its host holds a request to its binding's labels
+    // takes the documents that list one.
+    let holding = crate::stages::StageRegistry::builtin().holding_labels();
+    for (what, document) in &turned {
+        let taken = document.validate_in(&holding, &[]);
+        let engine = taken.unwrap_or_else(|refused| panic!("{what}: {refused:?}"));
+        assert!(!engine.singles_drawn_by_request(), "{what}");
+        assert!(!engine.singles_drawn(), "{what}");
+    }
+}
+
 /// `least-cost` as a document's build makes it where no term names a send
 /// or a signal: the scorer that only scores.
 const COST: &str = r#"{"least-cost":{"terms":{"load.waiting_uncached_tokens":1},

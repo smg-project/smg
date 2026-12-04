@@ -102,9 +102,11 @@ thread_local! {
 /// the place of the binding found as the calling thread's word for the
 /// facts it decides over
 /// ([`Engine::lend_binding`](crate::engine::Engine::lend_binding)), and
-/// a decision over those facts looks nothing up. The word names those
-/// very facts: a stage's copy of them is lent nothing and finds its
-/// binding itself. Two of the crate's own copies on the way to the
+/// the decision's own lookup and the draw's question over those facts
+/// look nothing up. The word names those very facts: a stage's copy of
+/// them is lent nothing and finds its binding itself. A keyed read, a
+/// draw that claims and the placement map's test run their own lookups
+/// too. Two of the crate's own copies on the way to the
 /// decision, a retry's and the signals' road's, are lent the word on
 /// ([`Engine::lend_on`](crate::engine::Engine::lend_on)). Where a profile
 /// that reads who holds the prompt decides over a copy that names those

@@ -361,8 +361,19 @@ enum Second<'a> {
 /// request's holders, which reads the prompt's blocks, is asked of none
 /// ([`single::decide`]).
 fn bare_stands(spec: &AppliedSpec, model: &str) -> bool {
-    spec.key_sources_by_lookup(model, Phase::Single).is_none()
-        && !spec.engine().needs_for_phase(Phase::Single).affinity
+    spec.key_sources_by_lookup(model, Phase::Single).is_none() && !singles_read_holders(spec)
+}
+
+/// Whether a single decision of `spec` reads who holds a prompt: the
+/// second thing a list's bare word asks of its document ([`bare_stands`]).
+/// The draw of a request under the binding its own facts find asks the
+/// same, once, where the document is put in force
+/// ([`document::InForce::drawn_by_request`]). Under a binding that says
+/// `override: allowed` the answer counts every profile of the document:
+/// a request may name one that no single place names
+/// (`Engine::allow_override`).
+fn singles_read_holders(spec: &AppliedSpec) -> bool {
+    spec.engine().needs_for_phase(Phase::Single).affinity
 }
 
 /// One pool of one model as the engine keeps it: the gateway's shared list
@@ -505,6 +516,12 @@ impl PoolMembers {
     /// ([`bare_stands`]). Found once a list, for the model of its first
     /// request: a gateway's list is one model's. Another model's request is
     /// answered by the document at its call.
+    ///
+    /// A model whose first binding asks a fact of the request has no word
+    /// here: its requests have no one profile. Under a document that draws
+    /// each single place but for its match, the placing call finds a plain
+    /// request's profile by the request's own facts, behind this word's
+    /// `None` (`place::drawn_ahead`).
     fn alone(&self, spec: &AppliedSpec, model: &str) -> Option<AloneWord> {
         let find = || {
             let word = spec.engine().alone_for(model, Phase::Single)?;
@@ -2011,6 +2028,12 @@ impl Loaded<'_, '_> {
     /// under `profile`, whose decision of such a request is its picker's
     /// draw of two rows, as every single place is under the document that
     /// asks it ([`document::SingleFirst::Drawn`]).
+    ///
+    /// Under a document that matches by a fact of the request, `facts`
+    /// state what a match reads of the request beside the bare facts
+    /// ([`document::InForce::drawn_by_request`]), and `profile` is the one
+    /// of the binding they find. The decision that answers where the draw
+    /// is not asked finds the same binding by them.
     ///
     /// Over a list of two workers or more that stands and states no
     /// engine's ranks, the draw alone is asked

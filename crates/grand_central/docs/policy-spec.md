@@ -828,6 +828,16 @@ Four fields read a fact of the request: `match.prompt_tokens`, `match.tenant`, `
 - The engine makes a whole decision for a model whose first binding states one.
   A host that asks for one pick of a picker gets none for that model.
 
+- One kind of spec keeps a plain request's draw of two workers ahead of that decision.
+  The engine's placing call finds the request's binding by its model, tenant, priority and prompt size, and that binding's profile draws the worker.
+
+- Each `single` binding of such a spec names a profile like the `power_of_two` preset's: its filters, the `least-load` scorer and the `power-of-two` picker.
+  None of them states a `shadow`, a `canary` or a label.
+
+- No binding of such a spec states `sessions`, an admission or a `routing_key`.
+  Its `view` lists no header and it keeps no sample.
+  Where a binding says `override: allowed`, no profile of the spec reads who holds a prompt.
+
 In this build a spec that states one of the four is refused where it also holds one of these:
 
 | Beside the field | The refusal names |
