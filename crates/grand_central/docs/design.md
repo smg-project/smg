@@ -1553,7 +1553,7 @@ pub struct Constraints<'a> {
     pub held: &'a [u32],          // those of `stalled` that no rule may lift
     pub places: Option<&'a [u32]>, // the places of the list the request may take; `None`: every place
     pub target_worker: Option<u32>, // the number a pair names its decode by, where the prefill is the decision's own pick
-    pub(crate) counted: Option<&'a [u32]>, // the places that number counts, where a binding's labels cut the side's places below them
+    pub(crate) counted: bool, // whether that number counts the places its decision's scratch keeps, where a binding's labels cut the side's places below them
 }
 ```
 

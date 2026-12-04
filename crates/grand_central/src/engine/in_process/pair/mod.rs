@@ -54,7 +54,8 @@
 //! side. The decode asked again holds its decodes alone. A decode the
 //! request names by a number is counted among the places its host states,
 //! whatever their labels, and taken where its worker carries them
-//! ([`held_to_labels`]).
+//! ([`held_to_labels`]). Those places go to the decision's scratch, for
+//! the engine's count ([`Scratch::count_among`]).
 //!
 //! **The words.** A side is told its issue once: with the prefill's
 //! ([`issue_caught`]), or, where its decode is sent later, at the decode
@@ -404,16 +405,16 @@ impl Unmet {
 /// whose worker carries every one ([`Self::carrying`]). Where the request
 /// states a hard demand, the places are those of them whose worker meets
 /// it ([`Self::meeting`]). A side either leaves nobody says which did
-/// ([`Unmet`]). The decodes of a labelled pair that names its decode by a
-/// number state the places the number counts beside those the labels left
+/// ([`Unmet`]). The places that the number of a labelled pair's decode
+/// counts stand beside the two sides and in neither
 /// ([`held_to_labels`]), less the ones the request's demand refuses
-/// ([`Self::counting`]).
+/// ([`counting`]): a side that kept them was two words longer under every
+/// binding.
 #[derive(Clone, Copy, Debug)]
 struct Beside<'a> {
     places: Option<&'a [u32]>,
     stalled: &'a [u32],
     held: &'a [u32],
-    counted: Option<&'a [u32]>,
     unmet: Option<Unmet>,
 }
 
@@ -482,40 +483,12 @@ impl<'a> Beside<'a> {
         }
     }
 
-    /// The side with the places its number counts ([`Self::counted`]) held
-    /// to those whose worker meets `demands`, the side's own part of the
-    /// request's. Under a binding that lists no label the number counts the
-    /// places the demand leaves, and under labels it counts them too. They
-    /// are written into `kept`, a list the calling thread keeps for the
-    /// count. Three sides stand as they were: one that counts no places of
-    /// its own, one whose demand states nothing, and one whose counted
-    /// places all meet the demand. So does a side none of whose counted
-    /// places meets it: none of its own places does then, and the side
-    /// says so ([`Self::meeting`]).
-    fn counting(self, records: &PoolRecords, demands: Demands, kept: &'a mut Vec<u32>) -> Self {
-        if self.counted.is_none() || demands.is_none() {
-            return self;
-        }
-        let stated = Constraints {
-            demands,
-            places: self.counted,
-            ..Constraints::default()
-        };
-        let held = single::held_in(records, stated, kept);
-        Self {
-            counted: held.map_or(self.counted, |held| held.places),
-            ..self
-        }
-    }
-
-    /// The request's constraints with this side's places and mask, and
-    /// the places its number counts.
+    /// The request's constraints with this side's places and mask.
     fn of(self, cx: &Constraints<'a>) -> Constraints<'a> {
         Constraints {
             places: self.places,
             stalled: self.stalled,
             held: self.held,
-            counted: self.counted,
             ..*cx
         }
     }
@@ -557,9 +530,17 @@ impl<'a> Beside<'a> {
 /// and what the demand left of those. The third list of the labels' is an
 /// encode request's own, and a pair has no encoder: it keeps what the
 /// demand leaves of the places a decode's number counts
-/// ([`Beside::counting`]). `asks` says whether the decision is the pair's
-/// first, and whether its request names its decode by a number. The decode
-/// asked again holds and judges its decodes alone.
+/// ([`counting`]). With them comes the decision's scratch. `asks` says
+/// whether the decision is the pair's first, and whether its request names
+/// its decode by a number. The decode asked again holds and judges its
+/// decodes alone.
+///
+/// Where the request names its decode by a number, the places that
+/// number counts ([`held_to_labels`]) are stated to the decision's
+/// scratch here ([`Scratch::count_among`]). Beside the sides comes the
+/// word that they stand there, for the decision's constraints
+/// ([`Constraints::counted`]). The door holds none of that code: a
+/// labelled pair that names its decode by a number pays the copy.
 ///
 /// The number's word and the labels' answer ahead of a demand's, whichever
 /// side states them ([`Unmet`]), and the pair's decision reads the
@@ -578,17 +559,17 @@ fn by_labels<'a>(
     model: &str,
     sides: [Beside<'a>; 2],
     records: (&'a PoolRecords, &'a PoolRecords),
-    (carrying, meeting): (&'a mut [Vec<u32>; 3], &'a mut [Vec<u32>; 2]),
+    (carrying, meeting, scratch): (&'a mut [Vec<u32>; 3], &'a mut [Vec<u32>; 2], &mut Scratch),
     demands: Demands,
     asks: (bool, bool),
-) -> Option<[Beside<'a>; 2]> {
+) -> Option<([Beside<'a>; 2], bool)> {
     let mask = spec.engine().pair_labels(model);
     if mask == 0 {
         return None;
     }
     let [prefill_kept, decode_kept, counted_kept] = carrying;
     let kept = [prefill_kept, decode_kept];
-    let [prefills, decodes] = held_to_labels(sides, mask, records, kept, asks);
+    let ([prefills, decodes], counted) = held_to_labels(sides, mask, records, kept, asks);
     let [prefill_kept, decode_kept] = meeting;
     let prefills = if asks.0 && decodes.unmet.is_none() {
         prefills.meeting(records.0, demands.held_by(Role::Prefill), prefill_kept)
@@ -596,10 +577,39 @@ fn by_labels<'a>(
         prefills
     };
     let decode_demands = demands.held_by(Role::Decode);
-    let decodes = decodes
-        .meeting(records.1, decode_demands, decode_kept)
-        .counting(records.1, decode_demands, counted_kept);
-    Some([prefills, decodes])
+    let decodes = decodes.meeting(records.1, decode_demands, decode_kept);
+    let counted = counting(counted, records.1, decode_demands, counted_kept);
+    if let Some(places) = counted {
+        scratch.count_among(places);
+    }
+    Some(([prefills, decodes], counted.is_some()))
+}
+
+/// The places a decode's number counts ([`held_to_labels`]) held to those
+/// whose worker meets `demands`, the decode side's own part of the
+/// request's. Under a binding that lists no label the number counts the
+/// places the demand leaves, and under labels it counts them too. They
+/// are written into `kept`, a list the calling thread keeps for the
+/// count. Three counts stand as they were: one of no places, one whose
+/// demand states nothing, and one whose places all meet the demand. So
+/// does one none of whose places meets it: none of the side's own places
+/// does then, and the side says so ([`Beside::meeting`]).
+fn counting<'a>(
+    counted: Option<&'a [u32]>,
+    records: &PoolRecords,
+    demands: Demands,
+    kept: &'a mut Vec<u32>,
+) -> Option<&'a [u32]> {
+    if counted.is_none() || demands.is_none() {
+        return counted;
+    }
+    let stated = Constraints {
+        demands,
+        places: counted,
+        ..Constraints::default()
+    };
+    let held = single::held_in(records, stated, kept);
+    held.map_or(counted, |held| held.places)
 }
 
 /// The two sides of a pair whose binding holds its workers to the labels of
@@ -612,11 +622,11 @@ fn by_labels<'a>(
 /// `numbered` says the request names its decode by a number
 /// ([`Constraints::target_worker`]). The number counts the decodes its
 /// host states, whatever their labels, as under a binding that lists
-/// none. So the decodes keep those places for the count beside the cut
+/// none. So those places come back beside the two sides, for the count
 /// ([`Constraints::counted`]): the number reaches a decode among them, and
 /// the pair takes it only where its worker carries the labels. The
 /// request's demand cuts the count's places as it cuts the side's
-/// ([`Beside::counting`]): the number passes over a decode the demand
+/// ([`counting`]): the number passes over a decode the demand
 /// refuses, under labels as under none. Everything else of the decision
 /// reads the cut. The pair's default for a pool its vetoes refuse pairs
 /// among it and reads no number: it hands no decode the labels leave out.
@@ -632,11 +642,11 @@ fn held_to_labels<'a>(
     (prefill_records, decode_records): (&'a PoolRecords, &'a PoolRecords),
     [prefill_kept, decode_kept]: [&'a mut Vec<u32>; 2],
     (first, numbered): (bool, bool),
-) -> [Beside<'a>; 2] {
+) -> ([Beside<'a>; 2], Option<&'a [u32]>) {
     let counted = decodes.places.filter(|_| numbered);
     if numbered && counted.is_none() {
         let unmet = Some(Unmet::Number);
-        return [prefills, Beside { unmet, ..decodes }];
+        return ([prefills, Beside { unmet, ..decodes }], None);
     }
     let prefills = if first {
         prefills.carrying(prefill_records, mask, prefill_kept)
@@ -644,7 +654,7 @@ fn held_to_labels<'a>(
         prefills
     };
     let decodes = decodes.carrying(decode_records, mask, decode_kept);
-    [prefills, Beside { counted, ..decodes }]
+    ([prefills, decodes], counted)
 }
 
 impl<'a> PairLists<'a> {
@@ -660,7 +670,6 @@ impl<'a> PairLists<'a> {
                 places,
                 stalled,
                 held,
-                counted: None,
                 unmet: None,
             };
             side.of(cx)
@@ -696,11 +705,12 @@ impl<'a> PairLists<'a> {
             places,
             stalled: &[],
             held: &[],
-            counted: None,
             unmet: None,
         };
         let sides = [side(self.prefill_places), side(self.decode_places)];
-        let [prefills, decodes] = held_to_labels(sides, mask, records, kept, (true, false));
+        // An encode request names no decode by a number: nothing is
+        // counted beside its sides.
+        let ([prefills, decodes], _) = held_to_labels(sides, mask, records, kept, (true, false));
         let lists = PairLists {
             prefill_places: prefills.places,
             decode_places: decodes.places,
@@ -737,7 +747,6 @@ impl<'a> PairLists<'a> {
             places,
             stalled,
             held,
-            counted: None,
             unmet: None,
         };
         let prefills = side(self.prefill_places, self.prefill_stalled, self.prefill_held);
@@ -982,14 +991,12 @@ impl<'a> PairLists<'a> {
                 places: self.prefill_places,
                 stalled: self.prefill_stalled,
                 held: self.prefill_held,
-                counted: None,
                 unmet: None,
             },
             Beside {
                 places: self.decode_places,
                 stalled: self.decode_stalled,
                 held: self.decode_held,
-                counted: None,
                 unmet: None,
             },
         ];
@@ -1217,7 +1224,7 @@ impl<'a> PairLists<'a> {
                 let labelled = loaded.document.holds_labels;
                 cut = if labelled && prefill.asks_ahead(spec, facts.model, Phase::Prefill) {
                     let records = (prefill_records, decode_records);
-                    let rooms = (&mut buffers.carrying, &mut buffers.meeting);
+                    let rooms = (&mut buffers.carrying, &mut buffers.meeting, &mut *scratch);
                     let asks = (held.is_none(), cx.target_worker.is_some());
                     by_labels(spec, facts.model, sides, records, rooms, cx.demands, asks)
                 } else {
@@ -1256,9 +1263,14 @@ impl<'a> PairLists<'a> {
             // pair, counted with Callgrind.
             let spent;
             let (cx, prefill_side, decode_side, part) = match cut {
-                Some([prefill_side, decode_side]) => {
+                Some(([prefill_side, decode_side], counted)) => {
+                    // The labels' road stated the places a decode's
+                    // number counts to the decision's scratch, and the
+                    // constraints say that they stand there
+                    // ([`Constraints::counted`]).
                     spent = Constraints {
                         demands: Demands::default(),
+                        counted,
                         ..*cx
                     };
                     (&spent, prefill_side, decode_side, !cx.demands.is_none())

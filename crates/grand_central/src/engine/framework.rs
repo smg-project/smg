@@ -1716,6 +1716,11 @@ struct Buffers {
     /// ([`stages_turnless`]): the word a front states to the scratch
     /// ([`Scratch::turnless`]).
     turnless: bool,
+    /// The places a decode's number counts where they are more than the
+    /// side may take, for the decision whose constraints say so
+    /// ([`Constraints::counted`]): the word a pair's door states to the
+    /// scratch ([`Scratch::count_among`]). No other decision reads them.
+    counted: Vec<u32>,
 }
 
 /// What a front that wrote a list's every row says of them to the scratch
@@ -1952,11 +1957,12 @@ impl Buffers {
 
     /// The one row `number` reaches among the rows kept, left as the set's
     /// one row ([`named_row`]): `false`, and no row, where it reaches none.
-    /// `counted` are the rows the number counts where they are more than
-    /// the rows kept ([`Counted`]).
+    /// `counted` says that the number counts the places these buffers keep
+    /// for the count, which are more than the rows kept, and lends what
+    /// reads the rows at them ([`Counted`]).
     #[inline(always)]
     fn name_row(&mut self, number: u32, counted: Option<Counted<'_>>) -> bool {
-        named_row(&mut self.kept, number, counted)
+        named_row(&mut self.kept, &self.counted, number, counted)
     }
 
     /// The combined scores of the rows kept, a pass's survivors or the rows
@@ -2155,6 +2161,24 @@ impl Buffers {
 impl Scratch {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// States the places a decode's number counts in the pair's decision
+    /// made with this scratch next, where they are more than the side may
+    /// take: `places`, ascending, each once, with every place of the side
+    /// among them. The decision's constraints then say that the number
+    /// counts them ([`Constraints::counted`]), and no decision whose
+    /// constraints do not say so reads them. The decode side's buffers
+    /// take the list: every pass that names a decode by its number runs
+    /// on them. Where a side its rule or its picker's assignment places
+    /// is run over the single plan's buffers, the decode side's are
+    /// swapped in for the run, and the list goes with them. The door of a
+    /// pair whose binding lists labels states it, for a request that names
+    /// its decode by a number, and so pays one copy of the list there.
+    #[cfg(any(test, feature = "in-process"))]
+    pub(crate) fn count_among(&mut self, places: &[u32]) {
+        self.decode.counted.clear();
+        self.decode.counted.extend_from_slice(places);
     }
 
     /// States whether nobody reads the best rows of a trace made with this
@@ -2972,7 +2996,7 @@ fn filter(
             // So does a number that reaches a place its host counts and the
             // side may not take ([`Constraints::counted`]).
             if let Some(number) = cx.target_worker {
-                let counted = cx.counted.map(|places| (places, candidates, classes));
+                let counted = cx.counted.then_some((candidates, classes));
                 if !buf.name_row(number, counted) {
                     return Some(TARGET_WORKER);
                 }
@@ -7716,23 +7740,37 @@ fn carries_a_column(facts: &RequestFacts<'_>) -> bool {
     !facts.affinity.is_empty() || facts.named.is_some()
 }
 
-/// The rows a decode's number counts where its host counts it over more
-/// places than the side may take ([`Constraints::counted`]): those places,
-/// the side's list, and the classes its chosen prefill pairs with.
-type Counted<'a> = (&'a [u32], &'a [Candidate], &'a [u32]);
+/// What reads the rows a decode's number counts where its host counts it
+/// over more places than the side may take ([`Constraints::counted`]): the
+/// side's list, and the classes its chosen prefill pairs with. The places
+/// themselves stand in the pass's buffers ([`Scratch::count_among`]).
+type Counted<'a> = (&'a [Candidate], &'a [u32]);
 
 /// The one row `number` reaches among `kept`, left as the set's one row:
 /// `false`, and no row, where it reaches none. Under `counted` the number
-/// counts the rows at the counted places that the side's classes keep, in
-/// the list's order, and reaches a row only where it is one of `kept`,
-/// which ascend: a place the side may not take names no row. Cold and out
-/// of line: a side that states no number runs one test of the word.
+/// counts the rows at `places`, the counted places, that the side's
+/// classes keep, in the list's order, and reaches a row only where it is
+/// one of `kept`, which ascend: a place the side may not take names no
+/// row. Under no such word `places` are not read: they are those of an
+/// earlier decision. Cold and out of line: a side that states no number
+/// runs one test of the word.
 #[cold]
 #[inline(never)]
-fn named_row(kept: &mut Vec<u32>, number: u32, counted: Option<Counted<'_>>) -> bool {
+fn named_row(
+    kept: &mut Vec<u32>,
+    places: &[u32],
+    number: u32,
+    counted: Option<Counted<'_>>,
+) -> bool {
     let named = match counted {
         None => kept.get(number as usize).copied(),
-        Some((places, candidates, classes)) => {
+        Some((candidates, classes)) => {
+            // The door that says the word wrote the places for this
+            // decision, with every place of the side among them.
+            debug_assert!(
+                kept.iter().all(|at| places.binary_search(at).is_ok()),
+                "a side's place is not among the places its number counts"
+            );
             let of_class = |at: &u32| {
                 let row = candidates.get(*at as usize);
                 row.is_some_and(|row| classed(classes, row.pair_class))
