@@ -333,6 +333,9 @@ def test_the_worst_case_of_one_step_fits_inside_its_jobs_limit() -> None:
                 run_text, uses = str(step.get("run", "")), str(step.get("uses", ""))
                 installs = len(RETRIED.findall(run_text))
                 installs += ("ci_install_rust.sh" in run_text) + ("actions/setup-rust" in uses)
+                if not installs:
+                    # A step that installs nothing has no worst case to bound.
+                    continue
                 held += installs
                 if isinstance(limit, int) and installs * one_install + 300 > limit * 60:
                     over.append(f"{path.name}: {name}: {installs * one_install} s of {limit * 60}")
