@@ -804,6 +804,91 @@ impl Engine {
         }
     }
 
+    /// The binding the request of `facts` resolves to at its own phase
+    /// ([`Self::entry_of`]), and its place where the engine holds a table
+    /// of its bindings ([`ByModel`]), as it does under every document that
+    /// states a request field.
+    ///
+    /// The labels' road states that place for the decision it makes next
+    /// ([`Self::lend_binding`]): the decision is spared the table's
+    /// lookup, and the bindings' walk behind a miss. Under a document the
+    /// engine walks there is no place to state: the walk of a few bindings
+    /// is the whole lookup, and nothing reads a word there.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(super) fn lend_of(&self, facts: &RequestFacts<'_>) -> (Option<&Entry>, Option<usize>) {
+        let phase = facts.phase;
+        // The lookup's own branch says whether there is a place to state:
+        // no test stands behind it.
+        match &self.by_model {
+            Some(by_model) => {
+                let at = by_model.find_of(&self.bindings, facts, phase);
+                (at.and_then(|at| self.bindings.get(at)), at)
+            }
+            None => {
+                let mut bindings = self.bindings.iter();
+                let named =
+                    |entry: &&Entry| entry.binding.matches_as(&entry.glob, facts.model, phase);
+                (bindings.find(named), None)
+            }
+        }
+    }
+
+    /// [`Self::resolve_of`] at the request's own phase, for a decision the
+    /// labels' road may have lent its binding (`Engine::lend_binding`):
+    /// the binding is taken by the place the calling thread's word states,
+    /// and no lookup runs. Every other request's binding is found as
+    /// [`Self::resolve_of`] finds it.
+    ///
+    /// The word is read under the engine's table of its bindings
+    /// ([`ByModel`]), where the lookup branches already, and nowhere else:
+    /// no place is stated under a document the engine walks, and its
+    /// lookup there is the walk, instruction for instruction. A build that
+    /// holds no engine over worker lists states no word, and its lookup
+    /// reads none.
+    ///
+    /// The word stands for the very facts it was stated for, under the
+    /// engine that stated it (`Engine::lent_place`). A debug build holds
+    /// the place it states to the one the lookup finds for those facts.
+    #[inline(always)]
+    pub(super) fn resolve_lent(&self, facts: &RequestFacts<'_>) -> Option<(&Entry, u16, &Profile)> {
+        let phase = facts.phase;
+        // The lookup of `entry_of`, arm for arm, with the word's read in
+        // the table's arm alone.
+        let entry = match &self.by_model {
+            Some(by_model) => {
+                #[cfg(feature = "in-process")]
+                let lent = self.lent_place(facts);
+                #[cfg(not(feature = "in-process"))]
+                let lent = None::<usize>;
+                match lent {
+                    Some(at) => {
+                        debug_assert_eq!(
+                            by_model.find_of(&self.bindings, facts, phase),
+                            Some(at),
+                            "a request is lent the binding its own lookup finds"
+                        );
+                        #[cfg(all(test, feature = "in-process"))]
+                        super::binding_labels::resolved(true);
+                        self.bindings.get(at)?
+                    }
+                    None => {
+                        #[cfg(all(test, feature = "in-process"))]
+                        super::binding_labels::resolved(false);
+                        by_model.entry_of(&self.bindings, facts, phase)?
+                    }
+                }
+            }
+            None => {
+                let mut bindings = self.bindings.iter();
+                bindings.find(|entry| entry.binding.matches_as(&entry.glob, facts.model, phase))?
+            }
+        };
+        let index = profile_index(&entry.binding, phase)?;
+        let profile = self.profiles.get(usize::from(index))?;
+        Some((entry, index, profile))
+    }
+
     /// The first binding a request of `model` can take at `phase`: the
     /// model's own binding where one takes its every request
     /// ([`Self::entry`]), and else the first that names the model and the

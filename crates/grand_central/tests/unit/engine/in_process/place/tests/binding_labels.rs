@@ -16,6 +16,10 @@ use super::{
     target::{MISSED, TARGET},
     *,
 };
+use crate::engine::{
+    framework::{DecisionScope, Engine, Scratch},
+    view::{Constraints, PoolFacts},
+};
 
 /// A model of the binding held to `tier=gold`.
 const GOLD: &str = "gold-1";
@@ -259,6 +263,204 @@ fn a_labelled_binding_takes_the_requests_its_other_fields_take() {
     };
     assert_eq!(taken(&[7; 8]), ([4, 4, 0, 0, 4, 0], vec!["long"]));
     assert_eq!(taken(&[7; 7]), ([2; 6], vec!["short"]));
+}
+
+/// A request beside a request field is decided by the binding its facts
+/// choose, found once and lent to its decision, over a list under the
+/// draw's floor and over one above it: 8 workers and 64. The first binding
+/// asks a prompt of eight tokens or more and holds its workers to
+/// `tier=gold`. Every worker carries the label, so the cut is the list, or
+/// every third does, so it is not. A long prompt's requests go round the
+/// workers that carry the label and reach each of them, under `long`. A
+/// short prompt's go round the whole list under `short`: the next
+/// binding's, which lists none. A retry of each lands on the same workers
+/// less the one it names tried. Every decision takes its binding by the
+/// word the road lent, and none runs the table's lookup again. A debug
+/// build holds the binding a decision is lent to the one its own lookup
+/// finds, at each read.
+#[test]
+fn a_request_beside_a_request_field_is_decided_by_the_binding_found_once() {
+    let engine = long_held();
+    for (size, every) in [(8, 1), (8, 3), (64, 1), (64, 3)] {
+        let carries = |place: usize| place.is_multiple_of(every);
+        let list: Arc<[Arc<dyn Worker>]> = (0..size)
+            .map(|place| {
+                let labels: &[(&str, &str)] = if carries(place) {
+                    &[("tier", "gold")]
+                } else {
+                    &[]
+                };
+                carrying(place, labels)
+            })
+            .collect();
+        let members = PublishedList::new(Arc::clone(&list));
+        let tried = [worker_id(list[0].as_ref())];
+        let taken = |tokens: &[u32], retried: bool| {
+            let prompt = Prompt {
+                tokens: Some(tokens),
+                ..Prompt::NONE
+            };
+            let request = PlaceRequest {
+                prompt,
+                attempt: u8::from(retried),
+                tried: if retried { &tried[..] } else { &[] },
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            };
+            let (mut reached, mut profiles) = (BTreeSet::new(), BTreeSet::new());
+            Engine::resolved_how();
+            for _ in 0..2 * size {
+                let (at, profile) = went(&list, engine.place(&request));
+                reached.insert(at);
+                profiles.insert(profile);
+            }
+            // Each decision takes its binding by the word the road lent,
+            // and none runs the table's lookup again.
+            let (lent, found) = Engine::resolved_how();
+            assert!(
+                usize::try_from(lent).is_ok_and(|lent| lent >= 2 * size) && found == 0,
+                "{size} workers, the label on every {every}: {lent} by the word, {found} by the table"
+            );
+            (reached, Vec::from_iter(profiles))
+        };
+        let said = format!("{size} workers, the label on every {every}");
+        let gold = BTreeSet::from_iter((0..size).filter(|&place| carries(place)));
+        let all = BTreeSet::from_iter(0..size);
+        let less_first = |places: &BTreeSet<usize>| {
+            let mut places = places.clone();
+            places.remove(&0);
+            places
+        };
+        assert_eq!(
+            taken(&[7; 8], false),
+            (gold.clone(), vec!["long"]),
+            "{said}"
+        );
+        assert_eq!(
+            taken(&[7; 7], false),
+            (all.clone(), vec!["short"]),
+            "{said}"
+        );
+        assert_eq!(
+            taken(&[7; 8], true),
+            (less_first(&gold), vec!["long"]),
+            "{said}, a retry"
+        );
+        assert_eq!(
+            taken(&[7; 7], true),
+            (less_first(&all), vec!["short"]),
+            "{said}, a retry"
+        );
+    }
+}
+
+/// A host's filter that asks the engine again from inside a decision. It
+/// copies the facts it is shown, states a prompt of one token in its copy,
+/// and has the engine decide the copy over the rows it was shown. It notes
+/// the profile that decision ran under. A decision asked from inside its
+/// own asks no third.
+#[derive(Debug)]
+struct AsksAgain {
+    host: Arc<OnceLock<&'static InProcess>>,
+    said: Arc<Mutex<Vec<String>>>,
+    inside: Mutex<bool>,
+}
+
+impl DecisionScope for AsksAgain {
+    fn open(&self, facts: &RequestFacts<'_>, rows: &[Candidate], pool: &PoolFacts<'_>) {
+        let Some(host) = self.host.get() else {
+            return;
+        };
+        if std::mem::replace(&mut *self.inside.lock(), true) {
+            self.said.lock().push("inside".to_owned());
+            return;
+        }
+        let spec = host.spec();
+        let engine = spec.engine();
+        let mut copy = *facts;
+        copy.prompt_tokens = 1;
+        let (cx, mut scratch) = (Constraints::default(), Scratch::default());
+        let decided = engine.decide(&copy, pool, rows, &cx, &mut scratch);
+        let profile = decided.pick().map(|pick| usize::from(pick.trace.profile));
+        let name = profile.and_then(|index| engine.profile_names().nth(index));
+        self.said.lock().push(name.unwrap_or("none").to_owned());
+        *self.inside.lock() = false;
+    }
+
+    fn close(&self) {}
+}
+
+impl Filter for AsksAgain {
+    fn name(&self) -> &'static str {
+        "asks-again"
+    }
+
+    fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+        true
+    }
+
+    fn needs(&self) -> Needs {
+        Needs::default()
+    }
+
+    fn scope(&self) -> Option<&dyn DecisionScope> {
+        Some(self)
+    }
+}
+
+/// A stage of a host may ask the engine again from inside a decision, over
+/// a copy of the facts it is shown. The copy is decided by its own
+/// binding. Here the first binding asks a prompt of eight tokens or more
+/// and holds its workers to `tier=gold`, and its profile `long` holds the
+/// filter that asks again. The filter's copy states a prompt of one token,
+/// so it is the next binding's, under `short`. The binding the labels'
+/// road found for the first request is no word of the copy: the request
+/// goes under `long` and the copy under `short`, over a list under the
+/// draw's floor and over one above it.
+#[test]
+fn a_copy_of_the_facts_a_stage_is_shown_is_decided_by_its_own_binding() {
+    let host = Arc::new(OnceLock::new());
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let mut catalog = StageRegistry::builtin().holding_labels().naming_profiles();
+    let (its_host, its_said) = (Arc::clone(&host), Arc::clone(&said));
+    let added = catalog.filter("asks-again", move || {
+        Box::new(AsksAgain {
+            host: Arc::clone(&its_host),
+            said: Arc::clone(&its_said),
+            inside: Mutex::new(false),
+        })
+    });
+    added.expect("a free name");
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"labels":["tier=gold"]},
+        "profiles":{
+          "long":{"filter":["healthy","not-tried","asks-again"],"pick":"round-robin"},
+          "short":{"filter":["healthy","not-tried"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"model":"*","prompt_tokens":{"min":8},"labels":["tier=gold"]},
+           "profile":"long"},
+          {"match":{"model":"*"},"profile":"short"}]}"#;
+    let document = serde_json::from_str(text).expect("a well-formed document");
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let engine = hosted(InProcess::new(applied.expect("the document validates")));
+    assert!(host.set(engine).is_ok(), "the host is stated once");
+    for size in [8, 64] {
+        let list: Arc<[Arc<dyn Worker>]> = (0..size)
+            .map(|place| carrying(place, &[("tier", "gold")]))
+            .collect();
+        let members = PublishedList::new(Arc::clone(&list));
+        let prompt = Prompt {
+            tokens: Some(&[7; 8]),
+            ..Prompt::NONE
+        };
+        let request = PlaceRequest {
+            prompt,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        said.lock().clear();
+        let (_, profile) = went(&list, engine.place(&request));
+        assert_eq!(profile, "long", "{size} workers");
+        assert_eq!(*said.lock(), ["short"], "{size} workers: the copy");
+    }
 }
 
 /// A request that states its route's rule is held to the workers that

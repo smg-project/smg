@@ -10923,7 +10923,7 @@ impl Engine {
         if rows < self.written_least || !facts.affinity.is_empty() {
             return None;
         }
-        let (entry, index, _) = self.resolve_of(facts, facts.phase)?;
+        let (entry, index, _) = self.resolve_lent(facts)?;
         let at = usize::from(index);
         if rows < self.written_from.get(at).copied().unwrap_or(usize::MAX) {
             return None;
@@ -11289,11 +11289,12 @@ impl Engine {
         }
         // The keeping entry by a request asks its one lookup for the place
         // of the binding too, and keeps it below for the request's shadow.
-        // Every other entry runs the lookup it ran.
+        // Every other entry takes the binding the labels' road lent these
+        // very facts, and else runs the lookup it ran.
         let found = if KEEPS && CANARY == ASKED {
             self.resolve_placed_of(facts, facts.phase)
         } else {
-            let found = self.resolve_of(facts, facts.phase);
+            let found = self.resolve_lent(facts);
             found.map(|(entry, index, profile)| (None, entry, index, profile))
         };
         let Some((at, entry, index, profile)) = found else {
