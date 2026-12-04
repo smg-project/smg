@@ -86,18 +86,6 @@ struct RouterFamily {
     shadowed_by: Option<RouterId>,
 }
 
-impl RouterFamily {
-    /// The pools that each request of the family uses. A request without
-    /// media uses no encode worker, so the encode pool is not one of them.
-    fn request_pools(&self) -> impl Iterator<Item = RoutingPool> {
-        let pools: &'static [RoutingPool] = self.pools;
-        pools
-            .iter()
-            .copied()
-            .filter(|pool| *pool != RoutingPool::GrpcEncode)
-    }
-}
-
 /// The families in the order the weighted pick walks them. A family's shadow
 /// is judged on the shadowing family's own pools and router, not on the order
 /// of this table.
@@ -521,10 +509,10 @@ impl Gateway {
     }
 
     /// `weights` with 0 for each family that can serve no request: one of
-    /// its request pools ([`RouterFamily::request_pools`]) has no ready
-    /// worker. `ready` tells if a pool has one. The routers and Grand
-    /// Central select only a ready worker ([`is_healthy`]), so such a family
-    /// refuses each request with a 503.
+    /// its pools, other than the encode pool, has no ready worker. A request
+    /// without media uses no encode worker. `ready` tells if a pool has one.
+    /// The routers and Grand Central select only a ready worker
+    /// ([`is_healthy`]), so such a family refuses each request with a 503.
     ///
     /// The other families keep their weights. So for each request, the
     /// share that goes to a router that can serve it does not decrease. A
@@ -561,7 +549,8 @@ impl Gateway {
         }
         let mut kept = weights;
         for (weight, family) in kept.iter_mut().zip(&ROUTER_FAMILIES) {
-            if *weight > 0 && !family.request_pools().all(&ready) {
+            let serves = |pool: &RoutingPool| *pool == RoutingPool::GrpcEncode || ready(*pool);
+            if *weight > 0 && !family.pools.iter().all(serves) {
                 *weight = 0;
             }
         }
@@ -1693,7 +1682,7 @@ mod tests {
         );
     }
 
-    fn test_tenant_meta() -> TenantRequestMeta {
+    pub(super) fn test_tenant_meta() -> TenantRequestMeta {
         RouteRequestMeta::new(TenantKey::from("test-tenant"))
     }
 
@@ -2268,7 +2257,7 @@ mod tests {
         }
     }
 
-    async fn answered_by(answer: Response) -> (StatusCode, String) {
+    pub(super) async fn answered_by(answer: Response) -> (StatusCode, String) {
         let status = answer.status();
         let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
             .await

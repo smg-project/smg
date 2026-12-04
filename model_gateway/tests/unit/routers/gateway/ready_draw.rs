@@ -6,34 +6,20 @@
 
 use std::collections::BTreeSet;
 
-use axum::{body::to_bytes, http::StatusCode, response::IntoResponse};
+use axum::http::StatusCode;
 use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
-use smg_grand_central::document::{AppliedSpec, PolicySpec};
 use smg_worker::{
     health::circuit_breaker::CircuitBreakerConfig,
     identity::basic::{RuntimeType, WorkerType},
     runtime::StallReason,
 };
 
-use super::*;
-use crate::{
-    config::types::{PolicyConfig, RouterConfig},
-    middleware::{RouteRequestMeta, TenantKey},
-    routers::{
-        common::placement::tests::engine_on, factory::router_ids,
-        grpc::backend_client::BasicWorkerBuilder,
-    },
+use super::{
+    labelled_draw::{drawn, igw, Named, BOTH, HELD_TO_GOLD, MODEL},
+    tests::{answered_by, test_tenant_meta},
+    *,
 };
-
-/// The model that the workers serve.
-const MODEL: &str = "m";
-
-/// A spec whose one binding names [`MODEL`] and holds its workers to
-/// `tier=gold`.
-const HELD_TO_GOLD: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
-    "view":{"labels":["tier=gold"]},
-    "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
-    "bindings":[{"match":{"model":"m","labels":["tier=gold"]},"profile":"p"}]}"#;
+use crate::routers::{factory::router_ids, grpc::backend_client::BasicWorkerBuilder};
 
 /// The state of a worker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,33 +46,6 @@ const FAMILIES: [(RouterId, &str); 5] = [
     (router_ids::GRPC_REGULAR, "grpc"),
     (router_ids::HTTP_REGULAR, "http"),
 ];
-
-const BOTH: [&str; 2] = ["grpc", "http"];
-
-/// A router that answers the name of its family.
-#[derive(Debug)]
-struct Named(&'static str);
-
-#[async_trait]
-impl RouterTrait for Named {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
-    async fn route_decisions(
-        &self,
-        _headers: Option<&HeaderMap>,
-        _tenant_meta: &TenantRequestMeta,
-        _body: DecisionsRequest,
-        _model_id: &str,
-    ) -> Response {
-        (StatusCode::OK, self.0).into_response()
-    }
-
-    fn router_type(&self) -> &'static str {
-        self.0
-    }
-}
 
 /// A fleet of workers of [`MODEL`], and the gateway that serves it.
 #[derive(Default)]
@@ -150,16 +109,7 @@ impl Fleet<'_> {
             // Each veto keeps the worker out of a first selection.
             assert_eq!(worker.is_available(), state == State::Ready, "{state:?}");
         }
-        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
-        if let Some(spec) = self.spec {
-            let document: PolicySpec = serde_json::from_str(spec).expect("a policy document");
-            let stages = RouterConfig::default().stage_table(None);
-            let spec = AppliedSpec::validate_in(&document, &stages, &[]);
-            engine_on(&policies, spec.expect("the gateway's table holds labels"));
-        }
-        let mut gateway = Gateway::new(registry).with_policies(policies);
-        gateway.enable_igw = true;
-        gateway.register_router(RouterId::new("fallback"), Arc::new(Named("fallback")));
+        let gateway = igw(registry, self.spec);
         for (id, name) in FAMILIES {
             if !self.unmounted.contains(&name) {
                 gateway.register_router(id, Arc::new(Named(name)));
@@ -176,26 +126,6 @@ fn gateway(workers: &[Member]) -> Gateway {
         ..Fleet::default()
     }
     .gateway()
-}
-
-/// The families that 2,048 draws for `model` name, and how many of the
-/// draws name `counted`.
-fn drawn_as(
-    gateway: &Gateway,
-    model: Option<&str>,
-    counted: &str,
-) -> (BTreeSet<&'static str>, usize) {
-    let draw = || gateway.select_router_for_request(model);
-    let names: Vec<_> = (0..2048)
-        .map(|_| draw().expect("a router").router_type())
-        .collect();
-    let share = names.iter().filter(|name| **name == counted).count();
-    (BTreeSet::from_iter(names), share)
-}
-
-/// [`drawn_as`], counting the draws that name `http`.
-fn drawn(gateway: &Gateway, model: Option<&str>) -> (BTreeSet<&'static str>, usize) {
-    drawn_as(gateway, model, "http")
 }
 
 /// The families that the draws for [`MODEL`] name, over `workers`.
@@ -404,7 +334,7 @@ fn the_adapter_draw_takes_no_family_with_no_ready_worker() {
 
 /// The routers that 64 decisions for [`MODEL`] go to, by their names.
 async fn decided_by(gateway: &Gateway) -> BTreeSet<String> {
-    let meta = RouteRequestMeta::new(TenantKey::from("test-tenant"));
+    let meta = test_tenant_meta();
     let mut names = BTreeSet::new();
     for _ in 0..64 {
         let body = serde_json::from_value(serde_json::json!({
@@ -413,9 +343,9 @@ async fn decided_by(gateway: &Gateway) -> BTreeSet<String> {
         }))
         .unwrap();
         let answer = gateway.route_decisions(None, &meta, body, MODEL).await;
-        assert_eq!(answer.status(), StatusCode::OK);
-        let name = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
-        names.insert(String::from_utf8(name.to_vec()).unwrap());
+        let (status, name) = answered_by(answer).await;
+        assert_eq!(status, StatusCode::OK);
+        names.insert(name);
     }
     names
 }
@@ -431,12 +361,10 @@ async fn decided_by(gateway: &Gateway) -> BTreeSet<String> {
 async fn the_decisions_draw_takes_no_family_with_no_ready_worker() {
     use State::{NotReady, Ready};
     use WorkerType::Regular;
-    let grpc = gateway(&[(HTTP, Regular, NotReady), (GRPC, Regular, Ready)]);
-    assert_eq!(
-        decided_by(&grpc).await,
-        BTreeSet::from(["grpc".to_string()])
-    );
-
+    let grpc = Fleet {
+        workers: &[(HTTP, Regular, NotReady), (GRPC, Regular, Ready)],
+        ..Fleet::default()
+    };
     let http = Fleet {
         workers: &[
             (HTTP, Regular, Ready),
@@ -446,20 +374,17 @@ async fn the_decisions_draw_takes_no_family_with_no_ready_worker() {
         vllm: &[2],
         ..Fleet::default()
     };
-    let http = http.gateway();
-    assert_eq!(
-        decided_by(&http).await,
-        BTreeSet::from(["http".to_string()])
-    );
-
     let unmounted = Fleet {
         workers: &[(HTTP, Regular, Ready), (GRPC, Regular, NotReady)],
         unmounted: &["http"],
         ..Fleet::default()
     };
-    let unmounted = unmounted.gateway();
-    assert_eq!(
-        decided_by(&unmounted).await,
-        BTreeSet::from(["grpc".to_string()])
-    );
+    for (fleet, expected) in [(grpc, "grpc"), (http, "http"), (unmounted, "grpc")] {
+        let decided = decided_by(&fleet.gateway()).await;
+        assert_eq!(
+            decided,
+            BTreeSet::from([expected.to_string()]),
+            "{expected}"
+        );
+    }
 }
