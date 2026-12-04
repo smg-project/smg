@@ -2,8 +2,9 @@
 //! force refused. The engine sheds such a request under the name
 //! `admission-limit`, with a retry hint. Each case of an answer hands a
 //! judge the engine's answer as given and reads what the judge makes of
-//! it. The last case runs an engine under a limit, and reads what a pair
-//! that waits for a prefill's slot is charged.
+//! it. The cases behind them run an engine under a limit of a spec. They
+//! read what a pair that waits for a prefill's slot is charged, and what a
+//! request over a limit in `enforce` is answered.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -142,18 +143,45 @@ fn a_pair_a_limit_refused_is_answered_429_for_no_side() {
 
 /// What the one limit of the admission `batch` counted under the engine
 /// of `policies`, as the engine's page of series says it: the requests
-/// it passed, and those over it.
-fn counted(policies: &PolicyRegistry) -> [u64; 2] {
+/// it passed, and those over it. The page counts the second under `over`:
+/// `would-refuse` for a limit that does not enforce, `refused` for one in
+/// `enforce`.
+fn counted_as(policies: &PolicyRegistry, over: &str) -> [u64; 2] {
     let mut page = String::new();
     let engine = policies.engine().expect("the gateway's engine");
     engine.render_series(&mut page);
-    ["passed", "would-refuse"].map(|result| {
+    ["passed", over].map(|result| {
         let row = format!(
             r#"smg_policy_admission_limit_requests_total{{admission="batch",limit="0",result="{result}"}} "#
         );
         let count = page.lines().find_map(|line| line.strip_prefix(&row));
         count.expect("the limit's row").parse().expect("a count")
     })
+}
+
+/// [`counted_as`] for a limit that does not enforce.
+fn counted(policies: &PolicyRegistry) -> [u64; 2] {
+    counted_as(policies, "would-refuse")
+}
+
+/// `document` with its first binding under the admission `batch`, whose
+/// limits are `limits` as a spec writes them.
+fn limited_by(mut document: PolicySpec, limits: serde_json::Value) -> AppliedSpec {
+    let limits = serde_json::json!({ "enabled": true, "limits": limits });
+    let limits: Admission = serde_json::from_value(limits).expect("an admission");
+    document.admissions.insert("batch".to_owned(), limits);
+    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    AppliedSpec::validate(&document).expect("a valid document")
+}
+
+/// A gateway of one pair whose engine runs the stock pair document under
+/// `limits`, the limits of its one admission.
+fn pair_under(limits: serde_json::Value) -> (WorkerRegistry, PolicyRegistry) {
+    let registry = one_pair();
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    engine_on(&policies, limited_by(document, limits));
+    (registry, policies)
 }
 
 /// One request's selection as a pair route hands it to the prefill
@@ -185,20 +213,8 @@ fn selection<'a>(
 /// An ask that says nothing is a new request's.
 #[tokio::test]
 async fn a_pair_that_waits_for_a_prefills_slot_is_charged_once() {
-    let registry = one_pair();
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
-    let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-    let limits = serde_json::json!({
-        "enabled": true,
-        "limits": [{ "by": "admission", "requests_per_minute": 2 }],
-    });
-    let limits: Admission = serde_json::from_value(limits).expect("an admission");
-    document.admissions.insert("batch".to_owned(), limits);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
-    engine_on(
-        &policies,
-        AppliedSpec::validate(&document).expect("a valid document"),
-    );
+    let limits = serde_json::json!([{ "by": "admission", "requests_per_minute": 2 }]);
+    let (registry, policies) = pair_under(limits);
     let pairs = pairs_of(&registry, &policies);
     let admission = PrefillAdmission::new(1, 1, Duration::from_secs(5));
     let hand_on = |pair: PlacedPair| {
@@ -271,4 +287,152 @@ async fn a_pair_that_waits_for_a_prefills_slot_is_charged_once() {
     ask(false);
     let [passed, over] = counted(&policies);
     assert_eq!(passed + over, 3, "and one that says nothing is counted");
+}
+
+/// One limit by admission in `enforce`, as a spec writes it: `amount` of
+/// `unit` a minute.
+fn enforced(unit: &str, amount: u32) -> serde_json::Value {
+    serde_json::json!([{ "by": "admission", unit: amount, "mode": "enforce" }])
+}
+
+/// A gateway of one regular worker whose engine runs the stock single
+/// document under `limits`, the limits of its one admission.
+fn single_under(limits: serde_json::Value) -> (WorkerRegistry, PolicyRegistry) {
+    let registry = pd_registry(&[("http://w:1", WorkerType::Regular, None)]);
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let document = PolicySpec::preset("round_robin").expect("a stock preset");
+    engine_on(&policies, limited_by(document, limits));
+    (registry, policies)
+}
+
+/// What a single route makes of one request of `gateway` that states
+/// `stated`. Its placement asks the engine, and a request the engine
+/// places nowhere is judged as every single route judges it
+/// ([`single_failure`]).
+fn single_asked(
+    gateway: &(WorkerRegistry, PolicyRegistry),
+    stated: impl FnOnce() -> Stated,
+) -> Result<Placed, PlacementFailure> {
+    let (registry, policies) = gateway;
+    let pool = RoutingPool::GrpcPipelineRegular;
+    let inputs = PlacementInputs::default();
+    select_single(registry, policies, MODEL, pool, None, inputs, stated)
+        .map_err(|miss| single_failure(registry, MODEL, pool, None, miss))
+}
+
+/// The 429 of a limit's refusal that `verdict` carries, read for its
+/// status, its code and its end of the gateway's own retries.
+fn refusal(verdict: PlacementFailure) -> Response {
+    let answer = answer(verdict);
+    assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
+    let code = error::extract_error_code_from_response(&answer);
+    assert_eq!(code, POLICY_RATE_LIMIT_CODE);
+    assert!(
+        !is_retryable_response(&answer),
+        "the answer ends the retries"
+    );
+    answer
+}
+
+/// The engine itself refuses a single request over a limit in `enforce`.
+/// One request a minute passes: the first is placed, and the route answers
+/// the second the limit's 429, with the seconds until the limit has room
+/// as its `Retry-After`, a minute at the most.
+#[test]
+fn a_single_request_over_its_budget_in_enforce_is_answered_429_with_a_hint() {
+    let gateway = single_under(enforced("requests_per_minute", 1));
+    let first = single_asked(&gateway, Stated::nothing);
+    assert!(first.is_ok(), "the budget has room for one");
+    let Err(verdict) = single_asked(&gateway, Stated::nothing) else {
+        panic!("the second request is over the budget");
+    };
+    let answer = refusal(verdict);
+    let secs = hint(&answer).expect("a hint").parse::<u16>();
+    let secs = secs.expect("whole seconds");
+    assert!((1..=60).contains(&secs), "{secs}");
+    assert_eq!(counted_as(&gateway.1, "refused"), [1, 1]);
+}
+
+/// A request larger than a limit's whole budget is refused for good: no
+/// wait gives the limit that room, and the answer says so by sending no
+/// `Retry-After`. The limit takes four tokens a minute. A body of five is
+/// refused and charges nothing, so a body of four then passes.
+#[test]
+fn a_request_larger_than_a_whole_budget_is_answered_429_with_no_hint() {
+    let gateway = single_under(enforced("tokens_per_minute", 4));
+    let Err(verdict) = single_asked(&gateway, || Stated::nothing().sized(5)) else {
+        panic!("the body asks more than the whole budget");
+    };
+    assert_eq!(hint(&refusal(verdict)), None);
+    let fits = single_asked(&gateway, || Stated::nothing().sized(4));
+    assert!(fits.is_ok(), "a body of the whole budget passes");
+}
+
+/// Under a limit in `enforce` a pair that waits for a prefill's slot is
+/// not refused by its own charge. Two requests a minute pass, and the
+/// second pair takes the last unit as it arrives. The run at the queue's
+/// head says that it asks again, so the engine neither charges nor refuses
+/// it, and the pair is placed. A pair that arrives then is a new
+/// request's: it is over the budget, and is answered the limit's 429 for
+/// no side.
+#[tokio::test]
+async fn a_pair_that_waits_for_a_prefills_slot_is_not_refused_under_enforce() {
+    let (registry, policies) = pair_under(enforced("requests_per_minute", 2));
+    let pairs = pairs_of(&registry, &policies);
+    let admission = PrefillAdmission::new(1, 1, Duration::from_secs(5));
+    let hand_on = |pair: PlacedPair| {
+        let (prefill, unsent) = pair.prefill.unsent();
+        ((prefill, pair.decode), unsent)
+    };
+    let admitted = || {
+        acquire_prefill(
+            Some(&admission),
+            None,
+            |pair: &PlacedPair| &pair.prefill,
+            selection(&registry, &policies, &pairs),
+            hand_on,
+        )
+    };
+    let Ok(held) = admitted().await else {
+        panic!("the first pair is admitted");
+    };
+    let waiting = admitted();
+    tokio::pin!(waiting);
+    assert!(futures::poll!(waiting.as_mut()).is_pending());
+    let spent = [2, 0];
+    assert_eq!(
+        counted_as(&policies, "refused"),
+        spent,
+        "charged as it arrives"
+    );
+
+    // The slot opens, and the run at the queue's head asks again with the
+    // budget spent.
+    drop(held);
+    let Ok(second) = waiting.await else {
+        panic!("the pair that waited is placed: its own charge does not refuse it");
+    };
+    assert_eq!(
+        counted_as(&policies, "refused"),
+        spent,
+        "the later run is not judged"
+    );
+    drop(second);
+
+    let inputs = PlacementInputs::default();
+    let stated = Stated::nothing;
+    let late = select_pair(
+        &registry, &policies, MODEL, &pairs, None, None, inputs, stated, None,
+    );
+    let Err(failure) = late else {
+        panic!("a new pair is over the budget");
+    };
+    let PairFailure { role, verdict } = *failure;
+    assert_eq!(role, WorkerRole::Single);
+    let answer = refusal(verdict);
+    assert!(
+        hint(&answer).is_some(),
+        "the seconds until the limit has room"
+    );
+    assert_eq!(counted_as(&policies, "refused"), [2, 1]);
 }
