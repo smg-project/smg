@@ -91,14 +91,14 @@ impl Gateway {
             };
         }
         let snapshot = self.worker_registry.get_routing_snapshot(model);
-        let size = |pool| {
-            snapshot
-                .pool(pool)
-                .iter()
-                .filter(|worker| sglang_grpc(worker.as_ref()))
-                .count()
+        let counted = |pool| {
+            let workers = snapshot.pool(pool).iter();
+            workers.filter(|worker| sglang_grpc(worker.as_ref()))
         };
+        let size = |pool| counted(pool).count();
         let weights = self.family_weights(size);
+        let ready = |pool| counted(pool).any(|worker| worker.is_healthy());
+        let weights = self.without_unready_families(weights, ready);
         self.pick_router_by_weights(&weights).or_else(|| {
             self.incomplete_disaggregated_router(
                 size(RoutingPool::GrpcEncode),
