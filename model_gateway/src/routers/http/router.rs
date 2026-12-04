@@ -2210,25 +2210,32 @@ impl Router {
             let rechunker = rechunk
                 .filter(|_| upstream_sse)
                 .map(|policy| SseRechunker::with_observer(policy, NoopObserver));
+            // This router's routes tell Grand Central their requests' ends:
+            // the relay reports through the handle of the request's guard.
+            let end = placement::RequestEnd::of(&load_guard);
+            // One scan of the stream for whoever reads its usage: the
+            // tenant's metrics, and the request's end under a spec that
+            // limits tokens.
+            let usage = status
+                .is_success()
+                .then(|| {
+                    let callers = self.policy_registry.callers();
+                    StreamUsageObserver::for_readers(usage, source.route(), &end, callers)
+                })
+                .flatten();
             let mut response = relay_streaming_body(
                 res.bytes_stream(),
                 Relay {
                     status,
                     upstream_sse,
                     source,
-                    // This router's routes tell Grand Central their
-                    // requests' ends: the relay reports through the handle
-                    // of the request's guard.
-                    end: placement::RequestEnd::of(&load_guard),
+                    end,
                     guard: load_guard,
                     headers: response_headers,
                     mode: rechunker.map_or(ChunkMode::Plain, |rechunker| {
                         ChunkMode::Rechunk(Box::new(rechunker))
                     }),
-                    usage: status
-                        .is_success()
-                        .then(|| usage.map(StreamUsageObserver::new))
-                        .flatten(),
+                    usage,
                 },
             );
             mark_upstream_answer(&mut response);
@@ -2248,9 +2255,17 @@ impl Router {
             {
                 Ok(body) => {
                     if status.is_success() {
-                        if let Some(target) = usage {
-                            target.record_buffered(&body);
-                        }
+                        // One reading for the tenant's metrics and for the
+                        // request's end. Under a spec that limits tokens
+                        // the end takes the answer's tokens, ahead of the
+                        // report its route makes.
+                        usage::read_whole(
+                            source.route(),
+                            &body,
+                            usage.as_ref(),
+                            &placement::RequestEnd::of(&load_guard),
+                            self.policy_registry.callers(),
+                        );
                     }
                     let mut response = Response::new(Body::from(body));
                     *response.status_mut() = status;
@@ -4032,6 +4047,7 @@ mod tests {
                     REASON_RETRYABLE, REASON_RETRY_FORFEITED, REASON_ROUTING_KEY_OVERRIDE,
                     REASON_WASM_REQUEST_HOOK,
                 },
+                place_request::callers::limiting_tokens_on,
                 placement::tests::{engine_on, hearing_engine_on, Refusing},
                 request_lease::test_probe::{spawn_release_gated_stub, DropProbeRequest},
                 test_support::fast_retry_config,
@@ -9432,6 +9448,83 @@ mod tests {
 
         assert_eq!(
             *heard.lock().expect("the stage heard"),
+            ["issued", "dispatched Single", "completed Ok 200"]
+        );
+    }
+
+    /// Under a spec that limits tokens, a typed request's answer states its
+    /// tokens on the end the engine hears, where it carries a `usage` this
+    /// router reads: read off a whole body, and off a stream's frames ahead
+    /// of the stream's end. Under a spec with no such limit the answer is
+    /// not read for its end, which states none. A `/generate` answer
+    /// carries its counts in a shape of its own and states none under
+    /// either: zero stays the word for a count nobody stated.
+    #[tokio::test]
+    async fn the_engine_hears_the_tokens_of_an_answer_this_router_reads() {
+        const WHOLE: &str = r#"{"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":9}}"#;
+        const STREAMED: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n\
+                                data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":9}}\n\n\
+                                data: [DONE]\n\n";
+        for (body, content_type, streamed, limited) in [
+            (WHOLE, "application/json", false, false),
+            (STREAMED, "text/event-stream", true, false),
+            (WHOLE, "application/json", false, true),
+            (STREAMED, "text/event-stream", true, true),
+        ] {
+            let url = spawn_sized_worker(body, content_type).await;
+            let router = streaming_router(
+                PolicyConfig::RoundRobin,
+                1024 * 1024,
+                vec![plain_worker(&url)],
+            );
+            let heard = hearing_engine_on(&router.policy_registry);
+            if limited {
+                limiting_tokens_on(&router.policy_registry);
+            }
+            let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+            let request: ChatCompletionRequest = serde_json::from_value(json!({
+                "model": "m",
+                "stream": streamed,
+                "messages": [{"role": "user", "content": "hello"}],
+            }))
+            .unwrap();
+
+            let response = router
+                .route_chat(None, &tenant, Arc::new(request), UNKNOWN_MODEL_ID)
+                .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "streamed={streamed} limited={limited}"
+            );
+            drop(http_body_util::BodyExt::collect(response.into_body()).await);
+
+            let completed = if limited {
+                "completed Ok 200 in 7 out 9"
+            } else {
+                "completed Ok 200"
+            };
+            assert_eq!(
+                heard_after(&heard, 3).await,
+                ["issued", "dispatched Single", completed],
+                "streamed={streamed} limited={limited}"
+            );
+        }
+
+        // The native route's answer is not read: its end states none.
+        let (url, _captured) = spawn_capture_stub("application/json", WHOLE).await;
+        let router = streaming_router(
+            PolicyConfig::RoundRobin,
+            1024 * 1024,
+            vec![plain_worker(&url)],
+        );
+        let heard = hearing_engine_on(&router.policy_registry);
+        limiting_tokens_on(&router.policy_registry);
+        let response = generate(&router, "a prompt").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(response);
+        assert_eq!(
+            heard_of(&heard),
             ["issued", "dispatched Single", "completed Ok 200"]
         );
     }

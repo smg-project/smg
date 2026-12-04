@@ -156,7 +156,7 @@ All tenants together may send thirty million tokens a minute: that limit is only
 
 - **Tokens at the decision.**
   A limit charges the prompt's tokens.
-  On main the gRPC routes alone report a lease's tokens.
+  On main the gRPC routes report a lease's tokens, and under a limit of tokens so do four HTTP routes.
   Until a limit trues up by them, a budget of tokens is a budget of prompt tokens.
 
 - **Tokens at the end.**
@@ -262,9 +262,8 @@ A tenant then gets two budgets at most: the controller's, and the gateways' toge
   A door without it reads `controller`, and its gateway answers 503, as today.
 
 - The wire has a field for a request's tenant, size, attempt and phase, and for a lease's token counts.
-  On main a gateway fills the size, the attempt and the phase.
-  It fills a tenant only under a spec that reads one: piece 6.
-  It fills the token counts over gRPC alone: piece 4.
+  A gateway fills the size, attempt and phase.
+  It fills a tenant under a spec that reads one (piece 6), and the token counts on the routes that piece 4 names.
 
 - A new leader starts every counter full.
   No counter is replicated.
@@ -441,8 +440,9 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
 
 4. **The routes report use.**
    A lease's end states its tokens in and out.
-   On main the gRPC routes state them: a generation, one that its reader's own stop ended, embeddings and classify.
-   The HTTP roads still state none.
+   Built over gRPC: a generation, one its reader stopped, embeddings and classify.
+   Built over HTTP under a limit of tokens: an answer with usage on chat completions, completions, responses and messages.
+   No other HTTP route states any.
 
 5. **The list's shape.**
    Built: the fields, their checks and the schema, with the admission page's rows turned.
