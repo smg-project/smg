@@ -294,6 +294,22 @@ impl RequestEnd {
         self.0.add_tokens(tokens_in, tokens_out);
     }
 
+    /// `tokens_cached` of the request's tokens came from a cache: the third
+    /// count of the outcome the engine hears ([`Outcome::tokens_cached`]).
+    /// It is a part of the tokens [`Self::add_tokens`] states as the
+    /// request's, never a number beside them. The reader of an answer
+    /// states it once, ahead of its end's report, where the answer states
+    /// one. Each call adds, saturating. A reader whose answer states none
+    /// makes no call: the request's tokens then count as uncached, whole.
+    ///
+    /// A pair states it on its decode's end alone, as it states the two.
+    ///
+    /// An empty handle pays its one test, and nothing is added for it.
+    #[inline]
+    pub fn add_cached_tokens(&self, tokens_cached: u32) {
+        self.0.add_cached_tokens(tokens_cached);
+    }
+
     /// Whether the handle is empty. A reader that would hold something for
     /// its report alone asks first, and holds nothing for an empty handle.
     #[inline]
@@ -348,6 +364,14 @@ impl SharedEnd {
     /// dropped: a reader's failure took the request's end with it.
     pub fn add_tokens(&self, tokens_in: u32, tokens_out: u32) {
         self.0.lock().0.add_tokens(tokens_in, tokens_out);
+    }
+
+    /// One reader's part of the request's cached tokens, stated ahead of
+    /// its own end ([`RequestEnd::add_cached_tokens`]) as its part of the
+    /// two counts is ([`Self::add_tokens`]). A part stated behind the
+    /// handle's taking is dropped.
+    pub fn add_cached_tokens(&self, tokens_cached: u32) {
+        self.0.lock().0.add_cached_tokens(tokens_cached);
     }
 
     /// The handle for a reader that met its end, `failed` or good: the

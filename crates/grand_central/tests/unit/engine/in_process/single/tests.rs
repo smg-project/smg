@@ -692,6 +692,7 @@ fn a_pinned_key_under_round_robin_goes_back_to_its_worker() {
                 tokens_in: 0,
                 tokens_out: 0,
                 duration_micros: 0,
+                tokens_cached: 0,
             },
             now,
         );
@@ -899,6 +900,7 @@ fn the_default_policy_follows_a_sessions_pin_by_one_record() {
                     tokens_in: 0,
                     tokens_out: 0,
                     duration_micros: 0,
+                    tokens_cached: 0,
                 },
                 now,
             );
@@ -1016,6 +1018,7 @@ fn a_retrys_followed_pin_is_recorded_by_the_rules_word() {
                     tokens_in: 0,
                     tokens_out: 0,
                     duration_micros: 0,
+                    tokens_cached: 0,
                 },
                 now,
             );
@@ -1206,6 +1209,7 @@ fn a_request_its_sessions_rule_places_alone_is_recorded_by_the_rules_word() {
                     tokens_in: 0,
                     tokens_out: 0,
                     duration_micros: 0,
+                    tokens_cached: 0,
                 },
                 now,
             );
@@ -2744,6 +2748,7 @@ fn served(engine: &InProcess, asks: &Asks<'_>, now: Instant) -> Target {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     };
     guard.completed(&outcome, now);
     target

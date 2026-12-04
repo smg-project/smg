@@ -179,6 +179,9 @@ struct Told {
     /// request's and its answer's, each summed.
     tokens_in: u32,
     tokens_out: u32,
+    /// The cached part of the request's tokens, as the side's readers
+    /// stated it ([`SideEnd::add_cached_tokens`]), summed.
+    tokens_cached: u32,
     /// The instant the side was dropped at, where its placement still owed
     /// an event then.
     dropped: Option<Instant>,
@@ -339,6 +342,7 @@ impl Drop for Told {
         if let Some(outcome) = &mut end.outcome {
             outcome.tokens_in = outcome.tokens_in.saturating_add(self.tokens_in);
             outcome.tokens_out = outcome.tokens_out.saturating_add(self.tokens_out);
+            outcome.tokens_cached = outcome.tokens_cached.saturating_add(self.tokens_cached);
         }
         self.of.ended(self.side, end);
     }
@@ -465,6 +469,7 @@ impl PlacementSide {
             reported: None,
             tokens_in: 0,
             tokens_out: 0,
+            tokens_cached: 0,
             dropped: None,
         }));
         Self {
@@ -837,6 +842,20 @@ impl SideEnd {
         let mut told = told.lock();
         told.tokens_in = told.tokens_in.saturating_add(tokens_in);
         told.tokens_out = told.tokens_out.saturating_add(tokens_out);
+    }
+
+    /// `tokens_cached` of the request's tokens came from a cache, as this
+    /// handle's holder read its answer: what a host says through its own
+    /// handle
+    /// ([`RequestEnd::add_cached_tokens`](super::RequestEnd::add_cached_tokens)).
+    /// Each call adds, saturating, and the outcome the side ends with
+    /// carries the sum. A side that ends with no outcome states none.
+    pub(crate) fn add_cached_tokens(&self, tokens_cached: u32) {
+        let Some(told) = &self.0 else {
+            return;
+        };
+        let mut told = told.lock();
+        told.tokens_cached = told.tokens_cached.saturating_add(tokens_cached);
     }
 }
 

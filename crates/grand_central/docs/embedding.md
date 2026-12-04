@@ -45,6 +45,9 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
   The outcome a stage hears carries the sums.
   A zero says that none was stated.
 
+- Where its answer states the part of the request's tokens that came from a cache, the host states that part too: `RequestEnd::add_cached_tokens`, or `SharedEnd::add_cached_tokens`.
+  It is a part of the request's tokens, and a zero says that the whole counts as uncached.
+
 - Of a pick with no lease the host owes the engine no word.
   It reads the target from the decision (`DecisionGuard::decision`), since `DecisionGuard::take` answers `None` for such a pick.
 

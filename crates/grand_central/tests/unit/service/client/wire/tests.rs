@@ -1397,6 +1397,7 @@ fn reports_preserve_each_side_class_and_release_reason() {
             tokens_in: 8,
             tokens_out: 9,
             duration_micros: 38,
+            tokens_cached: 6,
         };
         let report = frame(lease, Side::Prefill, Said::Completed(outcome));
         assert_eq!(
@@ -1410,7 +1411,8 @@ fn reports_preserve_each_side_class_and_release_reason() {
                 ttft_micros: 15,
                 tokens_in: 8,
                 tokens_out: 9,
-                duration_micros: 38
+                duration_micros: 38,
+                tokens_cached: 6
             })
         );
     }

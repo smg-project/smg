@@ -1621,6 +1621,83 @@ fn a_side_that_ends_with_no_outcome_states_no_tokens() {
     assert_eq!((heard.tokens_in, heard.tokens_out), (0, 0));
 }
 
+/// The cached part a side's readers state through its handles rides the
+/// outcome the side ends with, as the two counts do. Each call adds, so two
+/// readers' parts sum, and a part stated behind the report rides too. What
+/// a reporter wrote into its outcome itself is added to. The sum saturates.
+/// Nothing holds it to the input: it lands as stated.
+#[test]
+fn the_cached_tokens_a_sides_readers_state_ride_its_outcome() {
+    let host = Host::of_singles();
+    let good = Outcome::reported(200, TransportClass::Ok);
+
+    let mut side = host.single();
+    side.sent();
+    let (first, second) = (side.side_end(), side.side_end());
+    first.add_tokens(7, 5);
+    first.add_cached_tokens(3);
+    second.add_cached_tokens(2);
+    first.reported(good);
+    second.add_cached_tokens(1);
+    drop((side, first, second));
+    let heard = one_end(&host);
+    assert_eq!((heard.tokens_in, heard.tokens_cached), (7, 6));
+
+    let mut side = host.single();
+    side.sent();
+    let end = side.side_end();
+    end.add_cached_tokens(4);
+    let mut wrote = good;
+    wrote.tokens_cached = 9;
+    end.reported(wrote);
+    drop((side, end));
+    let heard = one_end(&host);
+    assert_eq!((heard.tokens_in, heard.tokens_cached), (0, 13));
+
+    let mut side = host.single();
+    side.sent();
+    let end = side.side_end();
+    end.add_cached_tokens(u32::MAX - 1);
+    end.add_cached_tokens(5);
+    end.reported(good);
+    drop((side, end));
+    assert_eq!(one_end(&host).tokens_cached, u32::MAX);
+}
+
+/// A side whose readers state no cached part ends with none: its input
+/// counts as uncached, whole. So does a side that ends with no outcome,
+/// whatever its readers stated.
+#[test]
+fn a_side_with_no_cached_part_stated_or_no_outcome_states_none() {
+    let host = Host::of_singles();
+    let mut side = host.single();
+    side.sent();
+    let end = side.side_end();
+    end.add_tokens(7, 5);
+    end.reported(Outcome::reported(200, TransportClass::Ok));
+    drop((side, end));
+    let heard = one_end(&host);
+    assert_eq!((heard.tokens_in, heard.tokens_cached), (7, 0));
+
+    let mut side = host.single();
+    side.sent();
+    let end = side.side_end();
+    end.add_cached_tokens(4);
+    drop((side, end));
+    let heard = one_end(&host);
+    let stated = (heard.class, heard.tokens_cached);
+    assert_eq!(stated, (TransportClass::Cancelled, 0));
+}
+
+/// A side's shared state holds its third sum in the words it had: the
+/// side's name and its three sums lie in the two words that held the name
+/// and two sums.
+#[test]
+fn a_sides_shared_state_holds_its_third_sum_in_the_words_it_had() {
+    let rest = size_of::<Of>() + size_of::<Option<End>>() + size_of::<Option<Instant>>();
+    assert_eq!(size_of::<Told>(), rest + 16);
+}
+
 /// Each side of a pair carries the tokens its own handle stated. A host
 /// states a pair's counts on its decode's end, and the prefill's end
 /// states none.
@@ -1643,6 +1720,56 @@ fn each_side_of_a_pair_carries_the_tokens_its_own_handle_stated() {
         .iter()
         .map(|end| (end.side, end.tokens_in, end.tokens_out));
     assert_eq!(stated.collect::<Vec<_>>(), [(D, 7, 5), (P, 0, 0)]);
+}
+
+/// A pair's cached part rides its decode's end, where a host states it
+/// beside the pair's two counts. The prefill's end states none.
+#[test]
+fn a_pairs_cached_part_rides_its_decodes_end() {
+    let host = Host::of_pairs();
+    let good = Outcome::reported(200, TransportClass::Ok);
+    let (mut prefill, mut decode) = host.pair(false);
+    prefill.sent();
+    decode.sent();
+    let (of_prefill, of_decode) = (prefill.side_end(), decode.side_end());
+    drop((prefill, decode));
+    of_decode.add_tokens(7, 5);
+    of_decode.add_cached_tokens(4);
+    of_decode.reported(good);
+    of_prefill.reported(good);
+    drop(of_decode);
+    drop(of_prefill);
+    let ends = host.ends();
+    let stated = ends.iter().map(|end| (end.side, end.tokens_cached));
+    assert_eq!(stated.collect::<Vec<_>>(), [(D, 4), (P, 0)]);
+}
+
+/// The readers of one request's answers each add their cached part through
+/// the end they share, as they add their parts of the two counts. The parts
+/// sum in the outcome the last reader's report ends the request with. A
+/// part stated behind the handle's taking is dropped.
+#[test]
+fn the_readers_of_a_shared_end_each_add_their_cached_part() {
+    use smg_worker::identity::basic::WorkerLoadGuard;
+
+    use crate::tracking::{RequestEnd, SharedEnd};
+
+    let host = Host::of_singles();
+    let mut side = host.single();
+    side.sent();
+    let worker = Arc::clone(&host.workers[0]);
+    let guard = WorkerLoadGuard::with_key(worker, None).keeping(Box::new(side));
+    let shared = SharedEnd::among(RequestEnd::of(&guard));
+    let (first, second) = (shared.reader(), shared.reader());
+    first.add_cached_tokens(3);
+    assert!(first.take(false).is_empty());
+    second.add_cached_tokens(2);
+    let end = second.take(false);
+    end.report(200, || true);
+    shared.add_cached_tokens(9);
+    drop((end, guard));
+    let heard = one_end(&host);
+    assert_eq!((heard.tokens_cached, heard.status), (5, 200));
 }
 
 /// The readers of one request's answers each add their part through the

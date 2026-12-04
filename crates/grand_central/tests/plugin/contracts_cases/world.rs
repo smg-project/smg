@@ -113,7 +113,9 @@ fn wit_mirrors() -> Vec<WitMirror> {
         WitMirror {
             record: "completed",
             crate_record: outcome_record(),
-            host_only: &[],
+            // A module's record of a completed lease does not carry the
+            // cached count yet: a field there is a new minor of the world.
+            host_only: &["tokens_cached"],
             before: &["lease"],
             beside: &[],
         },
