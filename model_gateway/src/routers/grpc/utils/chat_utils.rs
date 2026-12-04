@@ -1636,7 +1636,9 @@ impl PromptError {
         matches!(self, Self::Refused(_))
     }
 
-    /// Whether the model's chat template failed on its own account.
+    /// Whether the model's chat template failed on its own account, or a
+    /// render job panicked on the blocking pool: the causes answered in the
+    /// server's class.
     pub fn is_template_failure(&self) -> bool {
         matches!(self, Self::TemplateFailed(_))
     }
