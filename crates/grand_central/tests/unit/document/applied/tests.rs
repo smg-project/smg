@@ -1249,7 +1249,8 @@ fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
 
     // Rules of two keys beside the match: taken over a catalog that says its
     // host keys a request by the request's own binding, and refused over
-    // the stock table, which does not say so.
+    // the stock table, which does not say so: by the later binding's rule,
+    // with the place of the earlier one.
     let sized = doc(
         r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk","x-chat"]},"profiles":{"p":{"pick":"best"}},"bindings":[
                 {"match":{"model":"code/*","prompt_tokens":{"min":8}},"profile":"p","sessions":{"sticky_header":"x-talk"}},
@@ -1259,7 +1260,7 @@ fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
     let refused = AppliedSpec::validate(&sized).err();
     let at = refused.as_ref().map(ToString::to_string);
     assert!(
-        matches!(refused, Some(SpecError::NotInBuild { .. })),
+        matches!(refused, Some(SpecError::NotAlikeInBuild { other: 0, .. })),
         "{at:?}"
     );
     let by_binding = StageRegistry::builtin().keying_by_binding();
@@ -1322,8 +1323,9 @@ fn the_applied_document_answers_by_the_model_the_one_key_its_bindings_name() {
     let refused = AppliedSpec::validate(&alone).err();
     let at = refused.as_ref().map(ToString::to_string);
     let rule = concat!(
-        "bindings[0].sessions: a sessions key chosen by a fact of the request is not in ",
-        "this build"
+        "bindings[1].sessions: a sessions key chosen by a fact of the request is not in ",
+        "this build: it differs from that of bindings[0], which takes requests of the ",
+        "same model"
     );
     assert_eq!(at.as_deref(), Some(rule));
     let by_binding = StageRegistry::builtin().keying_by_binding();

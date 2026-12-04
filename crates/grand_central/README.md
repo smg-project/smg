@@ -246,11 +246,10 @@ It still calls the policy spec "the policy document".
 
 - Such a match beside a shadow profile with `prefix-affinity` or `warmup-slice`.
 
-- `override: allowed` on a `pd-pair` binding beside such a match, where a `pd-pair` binding of the spec names a canary.
-
 - A pair plan beside such a match on the road of an SMG gateway under a standalone service: no case checks that road yet.
 
-- An `overload` block chosen by the request, and a decode profile chosen by it beside a canary.
+- An `overload` block chosen by the request: not planned.
+  A host builds its workers with one default set of thresholds, and an SMG gateway's routes read one shed word for the process.
 
 - In the standalone service, two profiles with `prefix-affinity` or `warmup-slice` for one model beside such a match, where both read rows of their own.
 

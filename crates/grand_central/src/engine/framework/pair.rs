@@ -2003,11 +2003,11 @@ impl Engine {
             return shed(ShedReason::PolicyDeclined, AFFINITY_COLUMN, bare);
         };
         // The binding the call's request takes, as the pair's first
-        // decision found it: the call reads that binding's sessions rule
-        // and its byte of a placed side. The decode profile and the word
-        // for a pool the overload veto empties a model's pair bindings
-        // state alike, and their canaries may name a decode profile each.
-        // A request none of them takes, as a call may state one behind a
+        // decision found it: the call reads that binding's sessions rule,
+        // its decode profile and its byte of a placed side. The word for
+        // a pool the overload veto empties a model's pair bindings state
+        // alike, and their canaries may name a decode profile each. A
+        // request none of them takes, as a call may state one behind a
         // new spec, runs under the first of them: its prefill has run.
         let entry = self.pair_entry_of(facts);
         let Some(entry) = entry.or_else(|| self.pair_first_taker(facts.model)) else {

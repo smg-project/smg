@@ -407,8 +407,8 @@ impl Controller {
     /// fact of the request: the controller pins no request of that model,
     /// and says no word of it. A host that follows a controller and does
     /// not say the word on its own catalog refuses a pushed document
-    /// whose bindings name two keys for one request, by the rule's path,
-    /// and keeps the document it ran.
+    /// whose bindings name two keys for one request, by the path of the
+    /// later binding's rule, and keeps the document it ran.
     /// It refuses one that states a routing key beside a match on such
     /// a fact too, by the key's path, with one key or with two.
     ///

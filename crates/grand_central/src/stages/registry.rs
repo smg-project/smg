@@ -841,9 +841,10 @@ impl StageRegistry {
     /// Over this catalog the bindings one request can be taken by may name
     /// different keys, in a document that matches by a fact of the
     /// request: each request's key is read off its own binding. Over any
-    /// other the validator holds such bindings to one key. It refuses a
-    /// sessions rule whose key another of them does not name as not in
-    /// this build, by the rule's path. A host that reads the sources by
+    /// other the validator holds such bindings to one key. It refuses two
+    /// of them that name two keys as not in this build, by the path of
+    /// the later binding's rule and with the place of the earlier
+    /// binding. A host that reads the sources by
     /// the model is then answered the key those bindings name alike
     /// ([`AppliedSpec::key_sources_for`]).
     ///

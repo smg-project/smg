@@ -906,7 +906,7 @@ The call takes no principal.
 
 - The controller pushes such a spec too.
   A host whose catalog does not say `keying_by_binding` takes a push of one key named by `sessions` rules alone.
-  It refuses a push of two keys by the rule's path, with a warning, and its own engine keeps the spec it ran before.
+  It refuses a push of two keys by the later binding's `sessions`, with a warning, and its engine keeps the spec it ran before.
 
 - That host refuses a push with a `routing_key` beside a match on such a fact too, by the key's path, with one key or two.
 

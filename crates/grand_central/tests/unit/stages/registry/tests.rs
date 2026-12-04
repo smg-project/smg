@@ -743,7 +743,8 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
     };
     // A sessions rule beside a match on a fact of the request, where the
     // model's other binding states none: the sum's word opens it, and the
-    // stock table refuses it by the rule's path.
+    // stock table refuses it by the later binding's rule, with the place
+    // of the binding that states one.
     let ruled = document(concat!(
         r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"p","#,
         r#""sessions":{"sticky_header":"x-session-id"}},{"profile":"p"}"#
@@ -752,9 +753,10 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
     assert!(ruled.validate_in(&words, &[]).is_ok());
     assert_eq!(
         ruled.validate().err(),
-        Some(SpecError::NotInBuild {
-            path: "bindings[0].sessions".to_owned(),
+        Some(SpecError::NotAlikeInBuild {
+            path: "bindings[1].sessions".to_owned(),
             what: "a sessions key chosen by a fact of the request",
+            other: 0,
         })
     );
     // A canary on a pair's binding: the sum's word opens it, and the stock
