@@ -722,6 +722,154 @@ fn mesh_import_adopts_publisher_worker_id() {
 }
 
 #[test]
+fn guarded_mesh_import_cannot_adopt_a_local_reservation_made_during_admission() {
+    let registry = WorkerRegistry::new();
+    let url = "http://pending-local:8080";
+    let mut reserved = None;
+    registry.on_remote_worker_state_if(&remote_state("peer-w1", url, true, vec![]), |_| {
+        // A POST reserves this address after the import's initial URL read,
+        // while its admission predicate is evaluating the candidate.
+        reserved = Some(registry.reserve_id_for_url(url));
+        true
+    });
+    let id = reserved.unwrap();
+    assert!(registry.has_pending_reservation("HTTP://pending-local:8080"));
+    assert_eq!(registry.get_id_by_url_or_reservation(url), Some(id.clone()));
+    assert!(registry.get(&id).is_none());
+    let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new(url).build());
+    assert_eq!(registry.register(worker), Some(id.clone()));
+    assert_eq!(registry.origin_of(&id), Some(WorkerOrigin::Local));
+    assert!(!registry.has_pending_reservation(url));
+    registry.reserve_id_for_url("GrPc://cancelled");
+    registry.release_reservation("GrPc://cancelled");
+    assert!(!registry.has_pending_reservation("cancelled"));
+
+    // Default imports retain their existing pre-reservation behavior.
+    let legacy = WorkerRegistry::new();
+    let id = legacy.reserve_id_for_url(url);
+    legacy.on_remote_worker_state(&remote_state("peer-w1", url, true, vec![]));
+    assert_eq!(legacy.get_id_by_url(url), Some(id));
+}
+
+#[test]
+fn a_legacy_mesh_url_cannot_take_an_endpoint_reserved_during_admission() {
+    use crate::worker::WorkerSpec;
+
+    let bare = "engine:8080";
+    for local in [
+        "http://engine:8080",
+        "grpc://engine:8080",
+        "grpcs://engine:8080",
+        "HtTpS://engine:8080",
+    ] {
+        for spec_url in [None, Some(bare), Some(local)] {
+            let registry = WorkerRegistry::new();
+            let spec = spec_url
+                .map(|url| serde_json::to_vec(&WorkerSpec::new(url)).unwrap())
+                .unwrap_or_default();
+            let state = remote_state("peer-id", bare, true, spec);
+            let mut reserved = None;
+            registry.on_remote_worker_state_if(&state, |_| {
+                reserved = Some(registry.reserve_id_for_url(local));
+                true
+            });
+            assert!(registry.get_all().is_empty());
+            assert_eq!(
+                registry.register(Arc::new(BasicWorkerBuilder::new(local).build())),
+                reserved
+            );
+
+            let free = WorkerRegistry::new();
+            free.on_remote_worker_state_if(&state, |_| true);
+            assert_eq!(
+                free.get_id_by_url(spec_url.unwrap_or(bare))
+                    .unwrap()
+                    .as_str(),
+                "peer-id"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_legacy_mesh_url_cannot_duplicate_a_local_worker_registered_during_admission() {
+    let registry = WorkerRegistry::new();
+    let url = "http://engine:8080";
+    let state = remote_state("peer-id", "engine:8080", true, vec![]);
+    registry.on_remote_worker_state_if(&state, |_| {
+        let reserved = registry.reserve_id_for_url(url);
+        assert_eq!(
+            registry.register(Arc::new(BasicWorkerBuilder::new(url).build())),
+            Some(reserved)
+        );
+        true
+    });
+    let workers = registry.get_all_with_ids();
+    assert_eq!(workers.len(), 1);
+    assert_eq!(workers[0].1.url(), url);
+    assert_eq!(registry.origin_of(&workers[0].0), Some(WorkerOrigin::Local));
+
+    let grpc = "grpc://engine:8080";
+    registry.on_remote_worker_state_if(&remote_state("grpc-peer", grpc, true, vec![]), |_| true);
+    assert_eq!(registry.get_id_by_url(grpc).unwrap().as_str(), "grpc-peer");
+}
+
+#[test]
+fn local_registration_takes_over_only_equivalent_guarded_imports() {
+    for (peer_url, local_url) in [
+        ("Engine:8080/Model", "HTTP://Engine:8080/Model"),
+        ("gRpC://Engine:8080/Model", "Engine:8080/Model"),
+        ("hTtP://Engine:8080/Model", "HTTP://Engine:8080/Model"),
+    ] {
+        let registry = WorkerRegistry::new();
+        registry.on_remote_worker_state_if(&remote_state("peer", peer_url, true, vec![]), |_| true);
+        let peer = registry.get_id_by_url(peer_url).unwrap();
+        let other_port = "http://Engine:8081/Model";
+        registry
+            .on_remote_worker_state_if(&remote_state("other", other_port, true, vec![]), |_| true);
+
+        let reserved = registry.reserve_id_for_url(local_url);
+        let id = registry.register_or_replace(plain_worker(local_url));
+        assert_eq!(id, reserved);
+        assert!(registry.get(&peer).is_none());
+        assert_eq!(registry.origin_of(&id), Some(WorkerOrigin::Local));
+        assert_eq!(registry.get_id_by_url_or_reservation(peer_url), None);
+        assert_eq!(registry.get(&id).unwrap().url(), local_url);
+        assert_eq!(
+            registry.get_id_by_url(other_port).unwrap().as_str(),
+            "other"
+        );
+        assert_eq!(registry.get_all().len(), 2);
+
+        // A replay of the old key cannot displace the new local registration.
+        registry.on_remote_worker_state_if(&remote_state("peer", peer_url, true, vec![]), |_| true);
+        assert!(registry.get(&peer).is_none());
+        assert_eq!(registry.get_id_by_url(local_url), Some(id));
+    }
+}
+
+#[test]
+fn a_refused_publisher_id_leaves_its_new_url_free() {
+    let registry = WorkerRegistry::new();
+    let local = "http://local:8000";
+    let other = "http://other:8000";
+    let id = registry.reserve_id_for_url(local);
+    let collision = remote_state(id.as_str(), other, true, vec![]);
+
+    // Check both a pending local id and its live worker.
+    registry.on_remote_worker_state_if(&collision, |_| true);
+    assert_eq!(registry.get_id_by_url_or_reservation(other), None);
+    assert_eq!(registry.register(plain_worker(local)), Some(id.clone()));
+    registry.on_remote_worker_state_if(&collision, |_| true);
+    assert_eq!(registry.get_id_by_url_or_reservation(other), None);
+    assert_eq!(registry.get_id_by_url(local), Some(id.clone()));
+
+    registry.remove(&id).unwrap();
+    registry.on_remote_worker_state_if(&remote_state("next", other, true, vec![]), |_| true);
+    assert_eq!(registry.get_id_by_url(other).unwrap().as_str(), "next");
+}
+
+#[test]
 fn mesh_state_for_zmq_worker_is_never_imported() {
     // ZMQ is same-host: an `ipc://` endpoint published by a peer names a
     // socket path on that peer's machine, so importing it would advertise
@@ -1339,6 +1487,33 @@ fn a_newer_state_whose_spec_does_not_decode_here_keeps_the_import_as_built() {
 }
 
 #[test]
+fn a_newer_no_spec_publication_orders_with_spec_replacements() {
+    let registry = WorkerRegistry::new();
+    let url = "http://remote:8080";
+    let publication = |version, model: &str| {
+        let mut state = remote_state(
+            "peer",
+            url,
+            true,
+            spec_bytes(url, model, WorkerType::Regular),
+        );
+        state.version = version;
+        state
+    };
+    registry.on_remote_worker_state(&publication(1, "first"));
+    let mut no_spec = remote_state("peer", url, true, vec![]);
+    no_spec.version = 4;
+    registry.with_another_write_before_the_lock(
+        |registry| registry.on_remote_worker_state(&no_spec),
+        |registry| registry.on_remote_worker_state(&publication(2, "second")),
+    );
+    registry.on_remote_worker_state(&publication(3, "stale"));
+    assert_eq!(registry.get_by_url(url).unwrap().model_id(), "second");
+    let id = registry.get_id_by_url(url).unwrap();
+    assert_eq!(registry.import_records.get(&id).unwrap().version, 4);
+}
+
+#[test]
 fn a_newer_state_without_a_usable_spec_rebuilds_a_minimal_import() {
     // The import is the minimal worker already (the first state this node
     // saw carried no spec): a replacement without a usable spec rebuilds it
@@ -1752,7 +1927,7 @@ fn test_url_lookup_returns_none_for_bare_host_port_with_no_match() {
 #[test]
 fn test_url_lookup_skips_orphan_reservation_for_bare_host_port() {
     let registry = WorkerRegistry::new();
-    let _reserved = registry.reserve_id_for_url("orphan:8080");
+    let reserved = registry.reserve_id_for_url("orphan:8080");
 
     let worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("grpc://orphan:8080")
@@ -1762,6 +1937,16 @@ fn test_url_lookup_skips_orphan_reservation_for_bare_host_port() {
             .build(),
     );
     let live_id = registry.register(worker).unwrap();
+    // Completing a different POST cannot release this reservation. The original
+    // id stays pollable after its own successful registration under a new URL.
+    registry.finish_reservation("orphan:8080", &live_id);
+    assert!(registry.has_pending_reservation("orphan:8080"));
+    registry.finish_reservation("orphan:8080", &reserved);
+    assert!(!registry.has_pending_reservation("orphan:8080"));
+    assert_eq!(
+        registry.get_url_by_id(&reserved).as_deref(),
+        Some("orphan:8080")
+    );
 
     assert_eq!(registry.get_id_by_url("orphan:8080"), Some(live_id.clone()));
     assert!(registry
@@ -1769,6 +1954,101 @@ fn test_url_lookup_skips_orphan_reservation_for_bare_host_port() {
         .is_some_and(|w| w.url() == "grpc://orphan:8080"));
     assert!(registry.remove_by_url("orphan:8080").is_some());
     assert!(registry.get(&live_id).is_none());
+
+    // The exact retry reuses and re-arms the old id. Once it ends, the
+    // polling alias alone cannot block a mesh publisher at this address.
+    assert_eq!(registry.reserve_id_for_url("orphan:8080"), reserved);
+    assert!(registry.has_pending_reservation("orphan:8080"));
+    let peer = remote_state("peer", "grpc://orphan:8080", true, vec![]);
+    registry.on_remote_worker_state_if(&peer, |_| true);
+    assert!(registry.get_all().is_empty());
+    registry.finish_reservation("orphan:8080", &reserved);
+    registry.on_remote_worker_state_if(&peer, |_| true);
+    assert_eq!(registry.get_id_by_url(&peer.url).unwrap().as_str(), "peer");
+    assert_eq!(registry.get_id_by_url_or_reservation("orphan:8080"), None);
+    assert_eq!(registry.get_url_by_id(&reserved), None);
+}
+
+#[test]
+fn a_completed_post_keeps_its_id_until_its_last_rank_leaves() {
+    let registry = WorkerRegistry::new();
+    let raw = "dp:8080";
+    let base = "grpc://dp:8080";
+    let id = registry.reserve_id_for_url(raw);
+    let mut ranks = Vec::new();
+    for rank in 0..2 {
+        ranks.push(
+            registry
+                .register(Arc::new(
+                    BasicWorkerBuilder::new(base).dp_config(rank, 2).build(),
+                ))
+                .unwrap(),
+        );
+    }
+    registry.finish_reservation(raw, &id);
+    assert!(!registry.has_pending_reservation(raw));
+    let reused = remote_state(id.as_str(), "grpc://elsewhere:8080", true, vec![]);
+    let replacement = remote_state("another-peer", base, true, vec![]);
+    for rank in ranks {
+        registry.on_remote_worker_state_if(&reused, |_| true);
+        registry.on_remote_worker_state_if(&replacement, |_| true);
+        assert!(registry.get_id_by_url_or_reservation(&reused.url).is_none());
+        assert!(registry.get_id_by_url_or_reservation(base).is_none());
+        assert_eq!(registry.get_url_by_id(&id).as_deref(), Some(raw));
+        registry.remove(&rank).unwrap();
+    }
+    registry.on_remote_worker_state_if(&reused, |_| true);
+    assert_eq!(registry.get_id_by_url(&reused.url).as_ref(), Some(&id));
+    assert!(registry.get_id_by_url_or_reservation(raw).is_none());
+    registry.remove(&id).unwrap();
+    assert!(registry.get_url_by_id(&id).is_none());
+}
+
+#[test]
+fn guarded_import_keeps_the_completed_post_during_rank_turnover() {
+    let base = "http://dp:8080";
+    for raw in ["dp:8080", base] {
+        let registry = WorkerRegistry::new();
+        let post = registry.reserve_id_for_url(raw);
+        let register_rank = |rank| {
+            registry
+                .register(Arc::new(
+                    BasicWorkerBuilder::new(base).dp_config(rank, 2).build(),
+                ))
+                .unwrap()
+        };
+        let old = register_rank(0);
+        registry.finish_reservation(raw, &post);
+        let peer = remote_state("another-peer", base, true, vec![]);
+        let peer_id = WorkerId::from_string(peer.worker_id.clone());
+
+        let check_claim = || {
+            registry.transition_test_hooks.lock().on_alias_scan = Some(|order| {
+                // Both inserting and removing a rank take the read side of this lock.
+                assert!(
+                    order.try_read().is_none(),
+                    "membership can change during the alias scan"
+                );
+            });
+            registry.on_remote_worker_state_if(&peer, |_| true);
+            assert!(registry
+                .transition_test_hooks
+                .lock()
+                .on_alias_scan
+                .is_none());
+            assert!(registry.get(&peer_id).is_none());
+            assert_eq!(registry.get_url_by_id(&post).as_deref(), Some(raw));
+        };
+        check_claim();
+        let new = register_rank(1);
+        registry.remove(&old).unwrap();
+        check_claim();
+
+        registry.remove(&new).unwrap();
+        registry.on_remote_worker_state_if(&peer, |_| true);
+        assert_eq!(registry.get_id_by_url(base), Some(peer_id));
+        assert!(registry.get_url_by_id(&post).is_none());
+    }
 }
 
 #[test]
@@ -2267,6 +2547,8 @@ fn test_contains_model_accepts_canonical_id_and_alias() {
     );
     let worker_id = registry.register(worker).unwrap();
 
+    assert!(registry.contains_canonical_model("GLM-5.2"));
+    assert!(!registry.contains_canonical_model("GLM-5.2-Coding"));
     assert!(registry.contains_model("GLM-5.2"));
     assert!(registry.contains_model("GLM-5.2-Coding"));
     assert!(!registry.contains_model("GLM-5.2-Unknown"));
