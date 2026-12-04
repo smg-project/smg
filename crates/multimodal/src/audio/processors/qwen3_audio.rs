@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use crate::{
     audio::{
+        reserve_refused,
         transforms::{bandlimited_resample, hann_window, mel_bands, mel_basis},
         AudioPreProcessor, DecodedAudio,
     },
@@ -238,11 +239,8 @@ impl Qwen3AudioProcessor {
                 ));
             }
             if samples.len() < pad_to {
-                let pad_error = |e: std::collections::TryReserveError| {
-                    TransformError::ShapeError(format!(
-                        "failed to allocate the Qwen3 audio pad: {e}"
-                    ))
-                };
+                let pad_error =
+                    |error| reserve_refused("failed to allocate the Qwen3 audio pad", error);
                 let mut padded = match samples {
                     Cow::Borrowed(borrowed) => {
                         let mut padded = Vec::new();
@@ -299,9 +297,7 @@ impl Qwen3AudioProcessor {
         let mut all_features = Vec::new();
         all_features
             .try_reserve_exact(feature_values)
-            .map_err(|e| {
-                TransformError::ShapeError(format!("failed to allocate Qwen3 audio features: {e}"))
-            })?;
+            .map_err(|error| reserve_refused("failed to allocate Qwen3 audio features", error))?;
         all_features.resize(feature_values, 0.0);
         let frontend = self
             .frontend

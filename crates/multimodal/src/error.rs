@@ -22,9 +22,9 @@ pub enum TransformError {
     #[error("Shape error: {0}")]
     ShapeError(String),
 
-    /// The storage of a processor's output could not be reserved (the
-    /// allocator refused it, or its size passes what a `Vec` can hold). It
-    /// prints as a `ShapeError` does.
+    /// The storage of a media buffer (a processor's output, decoded audio or a
+    /// resampler's buffer) could not be reserved: the allocator refused it, or
+    /// its size passes what a `Vec` can hold. It prints as a `ShapeError` does.
     #[error("Shape error: {0}")]
     ReserveRefused(String),
 

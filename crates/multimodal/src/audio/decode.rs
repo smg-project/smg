@@ -27,6 +27,7 @@ use tokio::{process::Command, task, time};
 use tracing::debug;
 
 use crate::{
+    audio::reserve_refused,
     error::{MediaConnectorError, TransformError},
     media::{external_decode_failed, read_decoder_text, read_pipe, VIDEO_COMMAND_TEXT_BYTES},
 };
@@ -224,9 +225,10 @@ fn decode_audio_mono_f32_symphonia_with_limits(
         let additional_samples = interleaved_samples / channels;
         ensure_decoded_sample_limit(mono.len(), additional_samples, max_decoded_bytes)?;
         mono.try_reserve(additional_samples).map_err(|error| {
-            TransformError::ShapeError(format!(
-                "failed to reserve {additional_samples} decoded audio samples: {error}"
-            ))
+            reserve_refused(
+                format_args!("failed to reserve {additional_samples} decoded audio samples"),
+                error,
+            )
         })?;
         interleaved.resize(interleaved_samples, 0.0);
         audio_buf.copy_to_slice_interleaved(&mut interleaved);
