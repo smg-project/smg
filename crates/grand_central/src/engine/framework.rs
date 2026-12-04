@@ -1593,12 +1593,15 @@ pub struct Scratch {
     /// shadow behind that entry reads it.
     ///
     /// A pair's decision keeps here the place of the binding it runs
-    /// under, a first decision's and a decode's decided again
-    /// ([`Engine::decide_pair`], [`Engine::decode_again`]): each writes it
-    /// behind its one lookup, whatever the binding's canary answers. The
-    /// pair's side shadows read their binding there, right behind a
-    /// decision that a profile made, and look none up
-    /// ([`Engine::shadow_found`]).
+    /// under, where that binding names a shadow for a side of its pair: a
+    /// first decision's and a decode's decided again
+    /// ([`Engine::decide_pair`], [`Engine::decode_again`]). Each writes it
+    /// at its one lookup, whatever the binding's canary answers, and
+    /// writes none for a binding that names no such shadow and for a
+    /// request that no binding takes. So one read says whether a pair's
+    /// side shadows may be due ([`Scratch::sides_shadowed`]). They read
+    /// their binding there, right behind a decision that a profile made,
+    /// and look none up ([`Engine::shadow_found`]).
     found: Option<u32>,
     /// Whether the keeping entry made the last decision with this scratch.
     /// Only a debug build keeps it, for the shadow's stop on a mix of the
@@ -2272,6 +2275,22 @@ impl Scratch {
     pub(crate) fn turnless(&mut self, sides: [bool; 2]) {
         self.single.turnless = sides[0];
         self.decode.turnless = sides[1];
+    }
+
+    /// Whether the last decision of a pair made with this scratch kept a
+    /// place ([`Self::found`]): the binding it ran under names a shadow
+    /// for a side of its pair. A host asks a pair's side shadows only
+    /// behind this one read ([`Engine::shadow_found`]). So a pair whose
+    /// binding names none pays this test and nothing more of them,
+    /// whatever another binding of the document names.
+    ///
+    /// A decision that answered ahead of its lookup wrote nothing, and the
+    /// word is then an earlier decision's. The shadows' own first test
+    /// turns such a request away: no profile made its decision.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn sides_shadowed(&self) -> bool {
+        self.found.is_some()
     }
 
     /// Takes back the word of [`Self::whole`] by its count alone: a word of
@@ -7624,10 +7643,13 @@ fn rest_under(
 #[derive(Debug)]
 struct Entry {
     binding: Binding,
-    /// The binding's place in this generation, written once when the
-    /// engine is built. A pair's decision keeps it for its sides' shadows
-    /// ([`Scratch::found`]): no other decision reads it.
-    place: u32,
+    /// The binding's place in this generation, where it names a shadow
+    /// for a side of its pair ([`ShadowRows::Sides`]), and none for every
+    /// other binding. Written once when the engine is built. A pair's
+    /// decision keeps it for its sides' shadows ([`Scratch::found`]), so
+    /// that one read of the scratch says whether any is due
+    /// ([`Scratch::sides_shadowed`]): no other decision reads it.
+    sides: Option<u32>,
     /// What the binding's model pattern asks ([`Binding::pattern`]), read
     /// once when the engine is built.
     glob: Glob,
@@ -8524,10 +8546,11 @@ impl Engine {
                         every_pair &= stands[0];
                     }
                 }
+                // The rows' word of this binding was written above: a pair
+                // binding that names a side's shadow is kept its place.
+                let shadowed = shadow_rows.get(place) == Some(&ShadowRows::Sides);
                 Entry {
-                    // An engine holds fewer bindings than this: a place
-                    // past it would name no binding's shadow.
-                    place: u32::try_from(place).unwrap_or(u32::MAX),
+                    sides: u32::try_from(place).ok().filter(|_| shadowed),
                     glob: binding.pattern().glob(),
                     placing: placed_by(declared, by_assignment),
                     vetoed: AllVetoed::default(),
@@ -11416,7 +11439,7 @@ impl Engine {
         binding_labels::debug_assert_held(entry.labels, candidates, cx);
         let Entry {
             binding,
-            place: _,
+            sides: _,
             glob: _,
             placing,
             vetoed,
@@ -11708,8 +11731,10 @@ impl Engine {
     /// [`Self::decode_again`]): the pair's sides ask their shadows of it.
     /// The decision's own lookup found the binding, by the request where a
     /// binding of the document asks a fact of one, and no call beside it
-    /// finds the binding again. A pair's canary is asked apart
-    /// ([`Self::pair_canary_takes`]).
+    /// finds the binding again. The decision keeps a place only for a
+    /// binding that names a side's shadow, so a host tests that word first
+    /// and comes here behind it ([`Scratch::sides_shadowed`]). A pair's
+    /// canary is asked apart ([`Self::pair_canary_takes`]).
     #[cfg(feature = "in-process")]
     pub(crate) fn shadow_found(&self, scratch: &Scratch) -> Option<(u32, ShadowRows)> {
         self.shadow_at(scratch.found?)
