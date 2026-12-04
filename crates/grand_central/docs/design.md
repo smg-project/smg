@@ -1326,7 +1326,7 @@ The store puts each document it applies in force on it, by `InProcess::apply`, t
 The session table stands across the call.
 So does the record of sent prompts, as a rule: a document that keys a model's record another way can start that record anew, by another kind of the model's index or by other boundaries under a hash index (section 4.5).
 So do the stages of a profile whose name and text did not change, with what they remember, under the rules that follow.
-Nothing is kept unless both documents were validated over one stage table: the stock one, or one table of the host's own that took no stage between the two validations.
+No stage is kept unless both documents were validated over one stage table: the stock one, or one table of the host's own that took no stage between the two validations.
 
 A profile's stages are built from its own block, the document's `view`, its `signals` and the `plugins` entry of each plugin the profile names.
 So a new document that changes `view` or `signals` builds every profile anew, with one exception.
@@ -1355,9 +1355,9 @@ The words to hear and `Lifecycle::keeps_loads` are compared as the two stages an
 A factory of the host's own may build such a stage.
 A stage built again under another name is no such stage: the check refuses its document.
 
-A count of sends stands where a profile that reads it is kept.
-A profile built new beside it reads the same count, and a send is counted once.
-A count none of whose readers is kept is built new, and takes over the sends the standing counts hold (`Engine::succeed`).
+A count of sends stands where the standing document holds one under the same settings, whether a profile that reads it is kept or not.
+A profile built new reads that count, and a send is counted once, whichever of the two engines is told it.
+A count under settings that no standing count has is built new, and takes a copy of the sends the standing counts hold (`Engine::succeed`).
 Profiles whose stages read a count under the same `sent_ttl_ms` and `sent_report_delay_ms` read one count.
 A document that states neither, as the one built from the routing settings does, puts them all under one.
 

@@ -11,7 +11,7 @@ use std::{
     collections::VecDeque,
     hash::BuildHasher,
     sync::{
-        atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicI64, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
 };
@@ -181,6 +181,14 @@ impl SendSize {
             0
         }
     }
+
+    /// The tokens a document's `sent.` terms read of the dispatch: the
+    /// ones it stated, or its estimate where it stated none. What a row
+    /// took of the send, and what the send's end gives back.
+    #[cfg(feature = "in-process")]
+    pub(crate) const fn read(self) -> u32 {
+        self.0 & Self::MOST
+    }
 }
 
 /// A lane's dispatches: the instant and the size of each, oldest first.
@@ -216,6 +224,11 @@ impl Dispatches {
         self.0.front().map(|&(at, _)| at)
     }
 
+    /// The instant of the newest dispatch held.
+    fn newest(&self) -> Option<u64> {
+        self.0.back().map(|&(at, _)| at)
+    }
+
     /// Lets the oldest dispatch go where it was made at or before
     /// `through_micros`, and hands back its instant and its size.
     fn let_go(&mut self, through_micros: u64) -> Option<(u64, SendSize)> {
@@ -235,10 +248,40 @@ impl Dispatches {
 
 /// One lane of a row's dispatches, on a cache line of its own: the threads
 /// mapped to it append here, and its traffic never invalidates another lane.
+/// A lane's lock and its dispatches leave 24 bytes of the line, and the
+/// row's head has no word to spare on its two lines: the first lane's
+/// hold the row's ended sends ([`Ended`]), the second lane's what its far
+/// bound let go ([`RankCredit::gone`]), and no other lane's are read.
 #[derive(Debug, Default)]
 #[repr(align(64))]
 struct DispatchLane {
     dispatches: Mutex<Dispatches>,
+    ended: Ended,
+}
+
+/// A row's ended sends: the requests and the tokens of the sends whose
+/// requests ended while the row held them, and the instant they count
+/// behind ([`RankCredit::send_ended`]). An admission's line reads the
+/// row's sends less these ([`RankCredit::ended_so_far`]), and no other
+/// reader asks: a stage reads the row as it did.
+///
+/// The sums are signed. What the far bound lets go leaves them too, ended
+/// or not, so the held sends less the ended ones stay the sends in flight
+/// past that bound ([`RankCredit::settle_held`]). The row keeps what went
+/// that way in a second set of these words, and a start lays it out of
+/// the sums again while it falls short of those sends
+/// ([`RankCredit::gone_behind`]).
+///
+/// The instant is the one the row's last release ran through
+/// ([`RankCredit::start_ended`]), or the note of the worker's last
+/// membership change where the row stands for a rank again
+/// ([`Credits::forget`]). Zero for a row of neither: every send it
+/// records ends here, in whatever order the decisions and the sends
+/// came. It never goes back.
+#[derive(Debug, Default)]
+struct Ended {
+    since: AtomicU64,
+    sends: [AtomicI64; 2],
 }
 
 /// Lanes per rank row. A deciding thread keeps the lane it drew first; a
@@ -560,6 +603,32 @@ impl RankCredit {
     /// stated no size is counted as one, and its estimate is kept beside
     /// the stated token-work.
     pub(crate) fn record(&self, at_micros: u64, size: SendSize) {
+        self.record_with(at_micros, size, |_| {});
+    }
+
+    /// [`Self::record`] of a send that is born ended: one whose end the
+    /// count takes nothing of
+    /// ([`DispatchCredit::ahead`](super::dispatch_credit::DispatchCredit::ahead)).
+    /// Its part joins the row's ended sends in the step that holds the
+    /// send, whatever instant they count behind, on the row that holds
+    /// it and under its lane's lock. A release holds every lane's lock:
+    /// it finds the send and its part, or neither. A line reads nothing
+    /// of the send.
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn record_ended(&self, at_micros: u64, size: SendSize) {
+        self.record_with(at_micros, size, |row| {
+            row.end(1, i64::from(size.read()));
+        });
+    }
+
+    /// [`Self::record`], with `held_too` run behind the row's words and
+    /// under the lane's lock still: what a send that is born ended adds
+    /// there ([`Self::record_ended`]). Built into its two callers: a
+    /// record that adds nothing is the body it was.
+    #[inline(always)]
+    fn record_with(&self, at_micros: u64, size: SendSize, held_too: impl FnOnce(&Self)) {
         let at = lane_of_this_thread();
         let mut dispatches = self.lanes[at].dispatches.lock();
         dispatches.hold(at_micros, size);
@@ -581,6 +650,7 @@ impl RankCredit {
         if at_micros < self.oldest_micros.load(Ordering::Acquire) {
             self.oldest_micros.fetch_min(at_micros, Ordering::AcqRel);
         }
+        held_too(self);
         // The dispatch found the row at its bound. The row counts it as it
         // counts every other, and its oldest are folded in their turn.
         if held & REQUEST_MASK >= RANK_CREDIT_KEPT {
@@ -696,6 +766,16 @@ impl RankCredit {
         if over != 0 && folds.room() == 0 {
             let mut gone = Fold::default();
             Self::take_oldest(held_lanes, over, u64::MAX, &mut gone);
+            // What the far bound lets go leaves the row's ended sends as
+            // it leaves the held word, ended or not: the sends less the
+            // ended ones stay the sends in flight, whichever sends went.
+            // Ahead of the held word's step: a line reads the ended sends
+            // on both sides of that word and takes the lower, so it never
+            // reads the word without what went.
+            let tokens = gone.tokens.saturating_add(gone.estimates);
+            let tokens = i64::try_from(tokens).unwrap_or(i64::MAX);
+            self.end(-i64::from(gone.sends), -tokens);
+            self.let_go(i64::from(gone.sends), tokens, gone.newest_micros);
             self.take_fold_out(gone);
         }
         self.publish_folds(folds);
@@ -997,7 +1077,218 @@ impl RankCredit {
         let mut folds = self.folds.lock();
         self.settle_held(&mut held_lanes, &mut folds);
         let lanes = std::array::from_fn(|at| held_lanes[at].0.iter().copied().collect());
-        (*folds, lanes)
+        let ended = self.ended();
+        let sends = [0, 1].map(|at| ended.sends[at].load(Ordering::SeqCst));
+        (*folds, lanes, (sends, ended.since.load(Ordering::SeqCst)))
+    }
+
+    /// The row's ended sends, in the first lane's spare room ([`Ended`]).
+    #[inline(always)]
+    fn ended(&self) -> &Ended {
+        &self.lanes[0].ended
+    }
+
+    /// What the row's far bound let go and no release has reached, in
+    /// the second lane's spare room: the requests and the tokens of
+    /// those sends, and the instant of the newest of them, zero where
+    /// there is none. Read and written under every lane's lock: by a
+    /// settle, by a release and where the row reads its sends as ended.
+    #[inline(always)]
+    fn gone(&self) -> &Ended {
+        &self.lanes[1].ended
+    }
+
+    /// Keeps `requests` and `tokens`, what the far bound just took out
+    /// of the row and of its ended sends ([`Self::settle_held`]), for
+    /// the row's next starts ([`Self::gone_behind`]): sends the newest
+    /// of which was made at `newest_micros`.
+    fn let_go(&self, requests: i64, tokens: i64, newest_micros: u64) {
+        let gone = self.gone();
+        gone.sends[0].fetch_add(requests, Ordering::Relaxed);
+        gone.sends[1].fetch_add(tokens, Ordering::Relaxed);
+        gone.since.fetch_max(newest_micros, Ordering::Relaxed);
+    }
+
+    /// What the far bound let go that a release through `through_micros`
+    /// falls short of: the requests and the tokens a start lays out of
+    /// the ended sends again ([`Self::start_ended`]). The release states
+    /// none of those sends for sure, so each stays a send in flight and
+    /// leaves at its own end. One that the report does state, or that
+    /// ended ahead of the start, counts on with them, until a release
+    /// reaches the newest of them: the row reads high, and never low.
+    /// A release that reaches that instant states them all, and the
+    /// words start at nothing. One load and one compare for a row whose
+    /// far bound let nothing go.
+    fn gone_behind(&self, through_micros: u64) -> (i64, i64) {
+        let gone = self.gone();
+        let newest = gone.since.load(Ordering::Relaxed);
+        if newest > through_micros {
+            let sends = |at: usize| gone.sends[at].load(Ordering::Relaxed);
+            return (sends(0), sends(1));
+        }
+        if newest != 0 {
+            gone.since.store(0, Ordering::Relaxed);
+            gone.sends[0].store(0, Ordering::Relaxed);
+            gone.sends[1].store(0, Ordering::Relaxed);
+        }
+        (0, 0)
+    }
+
+    /// Holds from here on the ended sends another row held, behind that
+    /// row's instant, on a row no thread shares yet: a copy lays them
+    /// beside the sends it read under the same locks
+    /// ([`Credits::copy_fullest`]), so the copy's sends less its ended
+    /// ones are the sends in flight that the row read held.
+    fn hold_ended(&self, (sends, since): EndedSends) {
+        let ended = self.ended();
+        for (word, sends) in ended.sends.iter().zip(sends) {
+            word.store(sends, Ordering::SeqCst);
+        }
+        ended.since.store(since, Ordering::SeqCst);
+    }
+
+    /// Reads every send the row holds as ended. Asked of a row whose
+    /// sends took no end until now ([`Credits::end_held`]): which of them
+    /// ended is known to nobody. So a line reads none of them: it reads
+    /// the row's sends from here on. Under every lane's lock, where no
+    /// dispatch lands: the sums are the sends the row holds, and no more.
+    #[cfg(feature = "in-process")]
+    fn end_held(&self) {
+        let _held_lanes = self.lock_lanes();
+        // What the far bound let go is none of the sends the row holds:
+        // no later start lays it out of the sums.
+        self.gone_behind(u64::MAX);
+        let counts = self.counts_behind(&self.held_word());
+        let ended = self.ended();
+        ended.sends[0].store(i64::from(counts.requests), Ordering::SeqCst);
+        let tokens = i64::try_from(counts.tokens).unwrap_or(i64::MAX);
+        ended.sends[1].store(tokens, Ordering::SeqCst);
+    }
+
+    /// The instant of the newest dispatch the row holds, in a lane or in
+    /// a fold, read under its locks: zero for a row that holds none.
+    fn newest_held(&self) -> u64 {
+        let held_lanes = self.lock_lanes();
+        let folds = self.folds.lock();
+        let newest = held_lanes.iter().filter_map(|lane| lane.newest());
+        let folded = folds.first.newest_micros.max(folds.second.newest_micros);
+        newest.max().unwrap_or(0).max(folded)
+    }
+
+    /// The instant the note of this row's worker takes of the row, where
+    /// a membership change drops it ([`Credits::forget`]): the newest
+    /// dispatch the row holds, or the instant its own ended sends count
+    /// behind where that is later. Every send the row holds was issued at
+    /// or ahead of it, and so was each one a release let go: the end of
+    /// none takes anything of a row to come.
+    fn dropped_at(&self) -> u64 {
+        let since = self.ended().since.load(Ordering::SeqCst);
+        self.newest_held().max(since)
+    }
+
+    /// A row that counts its ended sends behind `since`: one that stands
+    /// for a rank of a worker a membership change named
+    /// ([`Credits::entry`]).
+    fn behind(since: u64) -> Self {
+        let row = Self::default();
+        row.ended().since.store(since, Ordering::SeqCst);
+        row
+    }
+
+    /// One send of the row ended: a send of `tokens` whose lease was
+    /// issued at `sent_micros`. It joins the row's ended sends where they
+    /// count behind an earlier instant. A send issued at or ahead of that
+    /// instant went with a report that states it, or was decided ahead
+    /// of its worker's last membership change: its end takes nothing.
+    ///
+    /// The end may race a release that starts the ended sends anew
+    /// ([`Self::start_ended`]). So it reads the instant and adds its part
+    /// ([`Self::end_added`]), and reads the instant once more
+    /// ([`Self::end_settled`]): where it moved past the send, the part is
+    /// taken back. The four steps are sequentially consistent, the
+    /// start's two and these: the end finds the instant moved, or the
+    /// start clears its part. A part taken back whose add the start had
+    /// cleared leaves the sums one part under: a line reads one part
+    /// more, to the row's next start.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn send_ended(&self, tokens: u32, sent_micros: u64) {
+        if let Some(since) = self.end_added(tokens, sent_micros) {
+            self.end_settled(tokens, sent_micros, since);
+        }
+    }
+
+    /// The first half of [`Self::send_ended`]: the instant the ended
+    /// sends count behind, where the send was issued behind it and its
+    /// part is added.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    fn end_added(&self, tokens: u32, sent_micros: u64) -> Option<u64> {
+        let since = self.ended().since.load(Ordering::SeqCst);
+        if sent_micros <= since {
+            return None;
+        }
+        self.end(1, i64::from(tokens));
+        Some(since)
+    }
+
+    /// The second half of [`Self::send_ended`], with `since` the instant
+    /// the first half read: the part goes back where the instant has
+    /// moved past the send.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    fn end_settled(&self, tokens: u32, sent_micros: u64, since: u64) {
+        let moved = self.ended().since.load(Ordering::SeqCst);
+        if moved != since && sent_micros <= moved {
+            self.end(-1, -i64::from(tokens));
+        }
+    }
+
+    /// Adds `requests` and `tokens` to the row's ended sends, of either
+    /// sign.
+    fn end(&self, requests: i64, tokens: i64) {
+        let ended = self.ended();
+        ended.sends[0].fetch_add(requests, Ordering::SeqCst);
+        ended.sends[1].fetch_add(tokens, Ordering::SeqCst);
+    }
+
+    /// The row's ended sends as they stand, their requests and their
+    /// tokens. A line reads them ahead of the row's sends and behind
+    /// them, and takes the lower of the two reads: across an end, a
+    /// release or a settle it reads a send that went as one in flight,
+    /// and never a send in flight as one that went.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn ended_so_far(&self) -> (i64, i64) {
+        let ended = self.ended();
+        let sends = |at: usize| ended.sends[at].load(Ordering::SeqCst);
+        (sends(0), sends(1))
+    }
+
+    /// Starts the row's ended sends anew behind `through_micros`, the
+    /// instant a release runs through ([`Self::release_held`]): the
+    /// release lets go the sends made at or before it, and their ends go
+    /// with them. The instant is stored first and the sums are cleared
+    /// second, against an end's own order ([`Self::send_ended`]). Under
+    /// every lane's lock, which the release holds: two starts never
+    /// cross, and the second release through one instant starts nothing.
+    ///
+    /// It runs ahead of the release's own steps. A line that reads
+    /// across the release finds the sums cleared or the sends still
+    /// held, and never the sends gone with their ends still counted.
+    ///
+    /// The sums are cleared whole, but for what the row's far bound let
+    /// go and this release falls short of ([`Self::gone_behind`]). An
+    /// end told ahead of this start, of a send the release leaves in the
+    /// row, is cleared with the others: that send reads as one in flight
+    /// until a later release lets it go.
+    #[cold]
+    #[inline(never)]
+    fn start_ended(&self, through_micros: u64) {
+        let ended = self.ended();
+        ended.since.store(through_micros, Ordering::SeqCst);
+        let (requests, tokens) = self.gone_behind(through_micros);
+        ended.sends[0].store(-requests, Ordering::SeqCst);
+        ended.sends[1].store(-tokens, Ordering::SeqCst);
     }
 
     /// Holds from here on the dispatches lane `at` of another row held,
@@ -1114,6 +1405,13 @@ impl RankCredit {
         held_lanes: &mut [MutexGuard<'_, Dispatches>; DISPATCH_LANES],
         sampled_at_micros: u64,
     ) {
+        // A release through a newer instant starts the row's ended sends
+        // anew, ahead of its own steps ([`Self::start_ended`]): one
+        // compare where the row's last release ran through this instant
+        // or a later one.
+        if sampled_at_micros > self.ended().since.load(Ordering::Relaxed) {
+            self.start_ended(sampled_at_micros);
+        }
         let folds_oldest = if self.folds_idle() {
             u64::MAX
         } else {
@@ -1234,9 +1532,47 @@ impl RankCredit {
     }
 }
 
-/// One read of what a row holds ([`RankCredit::held_sends`]): its folds, and
-/// the dispatches of each of its lanes, oldest first.
-type HeldSends = (Folds, [Vec<(u64, SendSize)>; DISPATCH_LANES]);
+/// One read of what a row holds ([`RankCredit::held_sends`]): its folds,
+/// the dispatches of each of its lanes, oldest first, and its ended sends.
+type HeldSends = (Folds, [Vec<(u64, SendSize)>; DISPATCH_LANES], EndedSends);
+
+/// A row's ended sends as one read finds them: their requests and their
+/// tokens, and the instant they count behind.
+type EndedSends = ([i64; 2], u64);
+
+/// How many workers a tally keeps a note of ([`Credits::forget`]): the
+/// ones its newest membership changes named. A worker that a change named
+/// ahead of this many others has none of its own: the next row of a rank
+/// of it counts its ended sends behind the latest instant of a note that
+/// went ([`Dropped`]), which is no earlier than its own was.
+const DROPPED_KEPT: usize = 1_024;
+
+/// The workers a tally's membership changes named, each beside the
+/// instant the next row of a rank of it counts its ended sends behind
+/// ([`Credits::forget`]).
+#[derive(Debug, Default)]
+struct Dropped {
+    /// The notes of the newest [`DROPPED_KEPT`] workers, oldest first.
+    notes: VecDeque<(WorkerId, u64)>,
+    /// The latest instant of a note that left the list for a newer one:
+    /// zero while none has. A worker with no note stands behind it, so
+    /// the end of a send decided ahead of a change whose note went still
+    /// takes nothing. A worker no change named stands behind it too: no
+    /// send to that worker was decided so early.
+    floor: u64,
+}
+
+impl Dropped {
+    /// The instant the note of `worker` states, where a membership change
+    /// named the worker and the list still keeps its note. Where it
+    /// keeps none, the latest instant of a note that went: zero while
+    /// every note stands. The note stays for the next reader: two threads
+    /// that enter a rank of the worker at once read one instant.
+    fn behind(&self, worker: WorkerId) -> u64 {
+        let noted = self.notes.iter().rev().find(|(noted, _)| *noted == worker);
+        noted.map_or(self.floor, |&(_, since)| since)
+    }
+}
 
 /// A candidate row's identity in the tally: the worker and the DP rank. A row
 /// is one worker or one rank of a data-parallel worker, and a rank's report
@@ -1379,12 +1715,20 @@ impl RankTable {
 #[derive(Debug)]
 pub(crate) struct Credits {
     pub(crate) tally: ArcSwap<RankTable>,
+    /// The workers a membership change named, each beside the instant
+    /// the next row of a rank of it counts its ended sends behind
+    /// ([`Self::forget`]): the newest [`DROPPED_KEPT`] of them, oldest
+    /// first. Written where a membership change is told and read where a
+    /// row is entered, and on no road of a decision or a send to a rank
+    /// the tally knows.
+    dropped: Mutex<Dropped>,
 }
 
 impl Default for Credits {
     fn default() -> Self {
         Self {
             tally: ArcSwap::from_pointee(RankTable::default()),
+            dropped: Mutex::default(),
         }
     }
 }
@@ -1414,28 +1758,118 @@ impl Credits {
         if let Some(since) = self.tally.load().get(&rank) {
             return Some(Arc::clone(since));
         }
+        // A rank of a worker that a membership change named stands
+        // behind that change's note: the end of a send decided ahead of
+        // the change takes nothing here. A rank of a worker no change
+        // named starts at zero, and every send it records ends here.
+        // The note is read and the row laid under the notes' lock, which
+        // a change holds from its removal of a row to that row's note
+        // ([`Self::forget`]): a row laid between those two would stand
+        // behind the note before.
+        let dropped = self.dropped.lock();
+        let since = dropped.behind(rank.0);
         self.tally.rcu(|tally| {
             if tally.contains_key(&rank) {
                 return Arc::clone(tally);
             }
             let mut next = RankTable::clone(tally);
-            next.insert(rank, Arc::new(RankCredit::default()));
+            next.insert(rank, Arc::new(RankCredit::behind(since)));
             Arc::new(next)
         });
+        drop(dropped);
         self.tally.load().get(&rank).map(Arc::clone)
     }
 
     /// The tally without the ranks `gone` names: the table laid anew where a
     /// rank goes and kept as it stands where none does, as a membership change
     /// is rare and a decision never waits on it.
-    fn forget(&self, gone: impl Fn(&RankKey) -> bool) {
-        self.tally.rcu(|tally| {
+    ///
+    /// The worker of each rank that goes is noted beside an instant: the
+    /// change's own, `at_micros`, where its host states one, and no
+    /// earlier than the instant the rank's row counted its sends through
+    /// ([`RankCredit::dropped_at`]). A row that stands for a rank of the
+    /// worker again counts its ended sends behind that instant
+    /// ([`Self::entry`]). So the end of a send the dropped row took takes
+    /// nothing of it, and neither does the end of a send that no row
+    /// took, one dispatched while the worker was away. The tally keeps
+    /// the notes of [`DROPPED_KEPT`] workers.
+    ///
+    /// One send is left to the note's wrong side: one decided ahead of
+    /// its worker's leave and sent behind that worker's return counts on
+    /// the new row, and its end takes nothing there.
+    ///
+    /// `named` is the worker the change names, noted beside the change's
+    /// instant where its host states one: a worker that held no row has
+    /// a note too, and the end of a send decided ahead of the change
+    /// takes nothing of a row that stands for it behind the change.
+    ///
+    /// The notes' lock is held from the removal to the last note, and a
+    /// rank's first send lays its row under that lock too
+    /// ([`Self::entry`]): no row stands for a worker between its row's
+    /// removal and its note.
+    fn forget(&self, gone: impl Fn(&RankKey) -> bool, named: Option<WorkerId>, at_micros: u64) {
+        let mut dropped = self.dropped.lock();
+        let stood = self.tally.rcu(|tally| {
             // A change that takes no rank keeps the table it found.
             if !tally.keys().any(&gone) {
                 return Arc::clone(tally);
             }
             Arc::new(tally.retained(|rank, _| !gone(rank)))
         });
+        for (rank, row) in stood.iter().filter(|(rank, _)| gone(rank)) {
+            Self::note(&mut dropped, rank.0, row.dropped_at().max(at_micros));
+        }
+        if let Some(worker) = named.filter(|_| at_micros != 0) {
+            Self::note(&mut dropped, worker, at_micros);
+        }
+    }
+
+    /// Notes `worker` beside `since` among the workers a membership
+    /// change named, or raises the note the worker has: a note never
+    /// goes back. The oldest note leaves a full list, and the floor
+    /// keeps its instant ([`Dropped`]).
+    fn note(dropped: &mut Dropped, worker: WorkerId, since: u64) {
+        let noted = dropped.notes.iter().position(|(noted, _)| *noted == worker);
+        let was = noted.and_then(|at| dropped.notes.remove(at));
+        let since = was.map_or(since, |(_, was)| was.max(since));
+        if dropped.notes.len() == DROPPED_KEPT {
+            let gone = dropped.notes.pop_front();
+            dropped.floor = gone.map_or(dropped.floor, |(_, gone)| dropped.floor.max(gone));
+        }
+        dropped.notes.push_back((worker, since));
+    }
+
+    /// Takes the notes that the `standing` tallies keep, beside its own:
+    /// of each worker the latest instant, and the highest floor
+    /// ([`Dropped`]). A count that takes rows over takes these with them,
+    /// the map of a count under its own settings or a copy
+    /// ([`Self::copy_fullest`]). So a worker that a membership change
+    /// named ahead of the take-over stands behind its note here too, and
+    /// the end of a send decided ahead of that change takes nothing of
+    /// the worker's next row. One list's lock is held at a time.
+    pub(crate) fn take_notes<'a>(&self, standing: impl Iterator<Item = &'a Self>) {
+        for credits in standing.filter(|credits| !std::ptr::eq(*credits, self)) {
+            let (notes, floor) = {
+                let theirs = credits.dropped.lock();
+                (theirs.notes.clone(), theirs.floor)
+            };
+            let mut own = self.dropped.lock();
+            own.floor = own.floor.max(floor);
+            for (worker, since) in notes {
+                Self::note(&mut own, worker, since);
+            }
+        }
+    }
+
+    /// Reads every send each row holds as ended ([`RankCredit::end_held`]):
+    /// what a count does whose rows took no end until now, one that an
+    /// engine's first line reads or one laid from a count that took none
+    /// ([`DispatchCredit::ends_from`](super::dispatch_credit::DispatchCredit::ends_from)).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn end_held(&self) {
+        for (_, row) in self.tally.load().iter() {
+            row.end_held();
+        }
     }
 
     /// Holds from here on a copy of what the `standing` tallies hold: of
@@ -1464,7 +1898,14 @@ impl Credits {
     /// it folds in the row read. What this tally held until then is let
     /// go, and it shares no row with the standing ones.
     pub(crate) fn copy_fullest<'a>(&self, standing: impl Iterator<Item = &'a Self>) {
-        let tallies: Vec<_> = standing.map(|credits| credits.tally.load_full()).collect();
+        let standing: Vec<&Self> = standing.collect();
+        // The standing notes come first: a row laid here for a worker
+        // that a change named ahead of the copy stands behind its note.
+        self.take_notes(standing.iter().copied());
+        let tallies: Vec<_> = standing
+            .iter()
+            .map(|credits| credits.tally.load_full())
+            .collect();
         let mut next = RankTable::default();
         for (at, tally) in tallies.iter().enumerate() {
             for (rank, since) in tally.iter() {
@@ -1476,11 +1917,13 @@ impl Credits {
                 let later = tallies[at + 1..].iter();
                 let rows = std::iter::once(since).chain(later.filter_map(|tally| tally.get(rank)));
                 let copy = RankCredit::default();
-                let (folds, lanes) = Self::longest_read(rows.map(|row| row.held_sends()));
+                let (folds, lanes, ended) = Self::longest_read(rows.map(|row| row.held_sends()));
                 copy.hold_folds(folds);
                 for (at, sends) in lanes.iter().enumerate() {
                     copy.hold_lane(at, sends);
                 }
+                // The ended sends of the row read go with its sends.
+                copy.hold_ended(ended);
                 next.insert(*rank, Arc::new(copy));
             }
         }
@@ -1491,18 +1934,28 @@ impl Credits {
     /// earlier. A read is one row's folds and the dispatches of each of
     /// its lanes, and it is as long as the dispatches it counts, folded or
     /// not.
+    ///
+    /// Where no read counts a dispatch, the one whose ended sends count
+    /// behind the latest instant: a row that holds no send still states
+    /// the instant its last release counted through, or its worker's
+    /// note. The copy stands behind it, so the end of a send that a
+    /// report let go takes nothing of the copy either.
     fn longest_read(reads: impl Iterator<Item = HeldSends>) -> HeldSends {
-        let counted = |(folds, lanes): &HeldSends| {
+        let counted = |(folds, lanes, _): &HeldSends| {
             let singles: usize = lanes.iter().map(Vec::len).sum();
             folds.sends() as usize + singles
         };
-        reads.fold(HeldSends::default(), |longest, read| {
-            if counted(&read) > counted(&longest) {
+        let since = |(_, _, (_, since)): &HeldSends| *since;
+        let longest = reads.reduce(|longest, read| {
+            let (most, more) = (counted(&longest), counted(&read));
+            let later = more == 0 && most == 0 && since(&read) > since(&longest);
+            if more > most || later {
                 read
             } else {
                 longest
             }
-        })
+        });
+        longest.unwrap_or_default()
     }
 
     /// Credits the rank a dispatch landed on. `credit` is handed the
@@ -1599,8 +2052,16 @@ impl Credits {
     }
 
     /// Drops the ranks a membership change takes away, and at a join the
-    /// ranks held under the joining id.
+    /// ranks held under the joining id. For a host that states no instant
+    /// of the change ([`Self::membership_at`]).
     pub(crate) fn membership(&self, change: &Membership<'_>) {
+        self.membership_at(change, 0);
+    }
+
+    /// [`Self::membership`] with the change's instant on the engine's
+    /// clock, `at_micros`: zero where its host states none. The worker a
+    /// leave or a join names is noted beside it ([`Self::forget`]).
+    pub(crate) fn membership_at(&self, change: &Membership<'_>, at_micros: u64) {
         match change {
             // Every rank of the worker goes with it. A resized worker's ranks
             // are a new set: what a vanished rank held would never release,
@@ -1609,17 +2070,16 @@ impl Credits {
             Membership::Removed(id)
             | Membership::Replaced { old: id, .. }
             | Membership::Resized(id) => {
-                self.forget(|(worker, _)| worker == id);
+                self.forget(|(worker, _)| worker == id, Some(*id), at_micros);
             }
             // A join drops what a dispatch told behind the id's removal
             // entered: the worker that joins took none of those sends. A
             // send to the joining worker told ahead of this word goes with
             // them: an id alone does not tell the two apart. A join that
-            // finds no rank of its id copies no map.
+            // finds no rank of its id copies no map, and notes its worker
+            // under the same hold of the notes' lock.
             Membership::Added(id) => {
-                if self.tally.load().keys().any(|(worker, _)| worker == id) {
-                    self.forget(|(worker, _)| worker == id);
-                }
+                self.forget(|(worker, _)| worker == id, Some(*id), at_micros);
             }
             // A snapshot (every worker of every pool, after a resync) stands
             // for removals that may never have arrived: only its ids keep a
@@ -1627,7 +2087,8 @@ impl Credits {
             Membership::Snapshot(ids) => {
                 let mut sorted: Vec<u64> = ids.iter().map(|w| w.0).collect();
                 sorted.sort_unstable();
-                self.forget(|(worker, _)| sorted.binary_search(&worker.0).is_err());
+                let gone = |(worker, _): &RankKey| sorted.binary_search(&worker.0).is_err();
+                self.forget(gone, None, at_micros);
             }
             Membership::Relabelled(_) | Membership::Left { .. } => {}
         }

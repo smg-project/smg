@@ -9,10 +9,12 @@
 //!   its own worker's part alone.
 //! - **A send is counted** ([`Admitted::sent`]), on its request's road:
 //!   two adds a pool. It ends at its worker's next restate, where the
-//!   side's count of sends lets it go.
+//!   side's count of sends lets it go, or where its request has ended
+//!   and the count says so ([`DispatchCredit::send_ended`]).
 //!   The send of a pick that a sessions rule keeps from the profile is in
 //!   no side's count: the admissions keep a count of their own for it
 //!   ([`Admitted::untold_count`]), and a restate reads the two as one.
+//!   No end is told to that count.
 //! - **A worker joins or leaves** ([`Admitted::staffed`]). A pool is the
 //!   workers of the lists that stand for its model and side: under
 //!   bindings that hold their workers to labels, those of them that carry
@@ -50,6 +52,32 @@
 //! member's first restate. All four are sequentially consistent, so one
 //! side finds the other's word: the send adds to the member's sums, or
 //! the member's first part states it.
+//!
+//! **A send that ends.** The side's count of sends holds a send until a
+//! report of its worker states it. A line lets it go sooner, where its
+//! request ends. The engine hears that end by the word of the request's
+//! lease, and tells each profile's count that took the send
+//! ([`DispatchCredit::send_ended`]). The count keeps the ended sends of
+//! a rank on that rank's own row, beside its sends. So they go where the
+//! sends go: a push hands them on with the row, a row that a membership
+//! change drops takes them with it, and what the row's far bound lets go
+//! leaves them too. The count notes a membership change's instant beside
+//! its worker: the end of a send decided ahead of the change takes
+//! nothing of the row that stands for the worker behind it. An end moves
+//! no line's use. Each restate of the worker reads the row's sends less
+//! its ended ones ([`LineRule::part`]), at the upkeep's pass too. The
+//! count's release starts them anew, at the first read of a new report:
+//! it lets go the sends that report states, and their ends go with them.
+//! So between two reports a line reads what the last report states and
+//! the sends since it that are still in flight, and under a worker with
+//! no report the sends in flight. No count of sends changes its answer:
+//! a profile's stage reads every send until a report states it.
+//!
+//! A count with a time limit (`sent_ttl_ms`) takes no end: its line
+//! reads each send to that limit, as it did. A host that tells no end
+//! keeps that reading too. So does the send of a pick that a sessions
+//! rule keeps from the profile: the admissions' own count took it, and
+//! no end is told to that count.
 //!
 //! **The store that tightens goes first.** A request is judged under no
 //! lock, while a restate writes. Where a change takes two stores of one
@@ -117,6 +145,64 @@
 //!   worker is counted from the next snapshot.
 //! - *A list that falls between a pass's two reads of it* keeps its
 //!   members for that pass. The next whole pass lets them go.
+//! - *An end ahead of a report* is forgotten at the count's first
+//!   release through that report. A send the release leaves in the row,
+//!   one dated behind the report's sample or inside the count's report
+//!   delay, counts again from there until a later report states it: the
+//!   use reads high. So does a send whose worker's report was sampled
+//!   between its lease's issue and its dispatch: its end takes nothing.
+//!   Where no report follows, both stand to the worker's next membership
+//!   change.
+//! - *An end that races a new start* of its row's ended sends may leave
+//!   them one part under: the use reads one part high, to the worker's
+//!   next report. An end whose thread stops between its add and its
+//!   second read, across that start, counts for a send the report
+//!   states: one part low, until the thread goes on. Nothing starts
+//!   under a worker with no report, so neither stands there.
+//! - *A send that a row's far bound let go* counts on across a report
+//!   that falls short of the newest such send, ended or not, until a
+//!   report reaches that send: the use reads high.
+//! - *A send decided ahead of its own worker's leave and sent behind
+//!   that worker's return* is counted on the row that stands again, and
+//!   its end takes nothing there: the use reads one part high, to the
+//!   worker's next report or its next membership change.
+//! - *A push whose count reads its sends as ended*: one that turns the
+//!   first line on, and one that lays a count's rows as a copy, under
+//!   another time limit or another report delay. A line's count holds
+//!   whole sends under those two settings alone: the least a send to a
+//!   holder counts is a setting of a profile's own count, and a push
+//!   that turns it lays no copy of a line's. Which of a first line's
+//!   sends ended is known to nobody. A copy's rows are its own: a word
+//!   told to the engine that stood behind the copy's read reaches none
+//!   of them.
+//!   The count reads each send as ended, and takes the ends of the next
+//!   document's leases alone ([`DispatchCredit::ends_from`]). A send
+//!   decided ahead of the push and sent behind it joins the ended sends
+//!   at its dispatch. So a line starts empty at such a push and reads
+//!   the sends decided from it on: the use reads low by each earlier
+//!   send, until that send ends or a release through its worker's next
+//!   report. That release starts the row's ended sends anew: it runs
+//!   where a report is sampled at least the count's report delay
+//!   behind the oldest send the row holds. An earlier send that it
+//!   leaves in the row counts again from there, past its own end,
+//!   until a later report states it: the use reads high. Under a
+//!   worker with no report nothing starts anew. Under `enforce` such a
+//!   line may pass up to its limit beside the earlier sends until
+//!   then. A count under a time limit takes no end and reads none of
+//!   its sends as ended: its line starts with the sends it holds.
+//! - *A word that races the store of a push.* A thread may enter under
+//!   the document that stood until the push's document and its number
+//!   both stand, and an entry that read that document speaks to its
+//!   engine to the entry's end. A count under settings that the
+//!   standing engine holds a count under is that count itself
+//!   ([`Engine::keep_from`]): a word told to either engine reaches the
+//!   one set of rows, and a send's end finds the row that counted it.
+//!   Under a line the push has a count that starts taking ends read
+//!   its sends as ended once more as its last step, ahead of the store
+//!   that puts its document in force ([`Engine::succeed_again`]). A
+//!   send told to the engine that stood behind that step counts on:
+//!   one part high, to its worker's next report or its next
+//!   membership change. A copy's lines read nothing of such a word.
 //!
 //! **An admission's limits.** An admission that states limits has them
 //! kept here too, apart from its lines ([`Limited`]): one that states no
@@ -283,6 +369,13 @@ impl LineRule {
     /// sends: every send to the worker is counted, whichever rank took it.
     /// `cells` are the worker's named values, as its report states them:
     /// a line that names a signal reads them ([`Self::by_signals`]).
+    ///
+    /// The side's count, where it takes ends, is read as each rank's
+    /// sends less its ended ones, the sends in flight
+    /// ([`DispatchCreditPass::flying`]): the count holds an ended send
+    /// until the worker's next report. A term never reads under zero.
+    ///
+    /// [`DispatchCreditPass::flying`]: crate::tracking::dispatch_credit::DispatchCreditPass::flying
     fn part(
         &self,
         id: WorkerId,
@@ -301,13 +394,18 @@ impl LineRule {
             used = self.terms.report_sum(row)?;
         }
         // The side's count and the admission's own, one sum: a send is in
-        // one of the two, by whether its pick's stages heard of it.
-        for sent in [&self.sent, &self.untold].into_iter().flatten() {
+        // one of the two, by whether its pick's stages heard of it. No
+        // end is told to the admission's own: it is read whole.
+        for (sent, told) in [(&self.sent, true), (&self.untold, false)] {
+            let Some(sent) = sent else {
+                continue;
+            };
             let facts = RequestFacts {
                 now_micros,
                 ..RequestFacts::default()
             };
             let pass = sent.pass(&facts);
+            let ends = told && sent.takes_ends();
             let mut row = Candidate {
                 id,
                 load: report.map(|(row, _)| *row),
@@ -317,7 +415,12 @@ impl LineRule {
             };
             for rank in ranks.0..ranks.0.saturating_add(ranks.1) {
                 row.dp_rank = rank;
-                self.terms.add_sent(&mut used, pass.counts(&row));
+                let counts = if ends {
+                    pass.flying(&row)
+                } else {
+                    pass.counts(&row)
+                };
+                self.terms.add_sent(&mut used, counts);
             }
         }
         if !self.signals.is_empty() || self.capacity.is_some() {
@@ -1077,7 +1180,9 @@ impl Admitted {
     /// from the profile ([`Self::dispatched_untold`]). It is a count of
     /// that kind under the same two settings, and lets a send go as that
     /// count does: at a report sampled at or after the send, at the time
-    /// limit, and with its row.
+    /// limit, and with its row. No end of a request is told to it
+    /// ([`Engine::send_ended`]): a line reads each of its sends until
+    /// one of the three.
     pub(crate) fn untold_count(
         &mut self,
         pool: usize,

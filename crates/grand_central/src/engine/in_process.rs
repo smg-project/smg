@@ -129,11 +129,13 @@ use super::{
     sticky_sessions::{shards_for_this_host, SessionTable, SessionVerdict},
     view::{Candidate, FixedFacts, Phase, WireModes, WorkerId},
 };
+// `Lifecycle` is named only by doc links of this module.
+#[cfg(doc)]
+use crate::stages::Lifecycle;
 use crate::{
     document::spec::{AppliedSpec, Pairing},
     fresh_seed,
     policies::round_robin::RoundRobin,
-    stages::Lifecycle,
     store::GatewayId,
     tracking::{
         lease::{EventKind, LeaseId, Membership, Said, Side},
@@ -865,8 +867,8 @@ impl InProcess {
     /// Its caller holds the telling's lock. A decision takes that lock
     /// nowhere.
     fn told(&self, engine: &Engine, change: &Membership<'_>) {
-        self.hears(engine, change, |engine| {
-            self.word_caught(|| engine.membership_stages(change));
+        self.hears(engine, change, |engine, at_micros| {
+            self.word_caught(|| engine.membership_stages_at(change, at_micros));
         });
     }
 
@@ -1019,10 +1021,14 @@ impl InProcess {
     /// ([`Self::tell`]). The locks are taken in one order: the store's, the
     /// telling's, then the records' own ([`Affinity::forget`]). A decision
     /// takes a record's lock and neither of the other two.
+    ///
+    /// The word states its instant on the decision clock, as a gateway's
+    /// word does ([`Self::hears`]).
     pub(crate) fn on_membership(&self, word: &Membership<'_>) {
         let _held = self.telling.lock();
-        self.hears(self.document.load().spec.engine(), word, |engine| {
-            self.word_caught(|| engine.on_membership(word));
+        let document = self.document.load();
+        self.hears(document.spec.engine(), word, |engine, at_micros| {
+            self.word_caught(|| engine.membership_heard_at(word, at_micros));
         });
     }
 
@@ -1038,8 +1044,8 @@ impl InProcess {
         let document = self.document.load();
         let own = document.spec.generation();
         let new = document.spec.engine().hearing(|made| made == own);
-        self.hears(&new, word, |new| {
-            self.word_caught(|| new.on_membership(word));
+        self.hears(&new, word, |new, at_micros| {
+            self.word_caught(|| new.membership_heard_at(word, at_micros));
         });
     }
 
@@ -1049,6 +1055,11 @@ impl InProcess {
     /// telling it. The engine is the document's, or the part of it a word
     /// is told to ([`Engine::hearing`]). Its caller holds the telling's
     /// lock.
+    ///
+    /// `core` is handed the change's instant on the decision clock, read
+    /// here for every host: a count of sends notes it beside the worker
+    /// the change names, and the end of a send decided ahead of it takes
+    /// nothing of that worker's next row.
     ///
     /// | The word | The records of sent prefixes |
     /// |---|---|
@@ -1063,7 +1074,7 @@ impl InProcess {
     /// A worker that stands under its id and serves a model no more is
     /// forgotten whole, in every model's record: an entry is a prediction,
     /// and the next request of a prefix writes it again.
-    fn hears(&self, engine: &Engine, change: &Membership<'_>, core: impl FnOnce(&Engine)) {
+    fn hears(&self, engine: &Engine, change: &Membership<'_>, core: impl FnOnce(&Engine, u64)) {
         match *change {
             Membership::Removed(id)
             | Membership::Replaced { old: id, .. }
@@ -1071,7 +1082,7 @@ impl InProcess {
             Membership::Snapshot(standing) => self.affinity.keep(standing),
             Membership::Added(_) | Membership::Relabelled(_) | Membership::Resized(_) => {}
         }
-        core(engine);
+        core(engine, self.clock.micros(Instant::now()));
     }
 
     /// The clock of the engine's decisions: a list's records are made on

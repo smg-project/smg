@@ -1,5 +1,7 @@
 //! Dispatches to a candidate since its last report, counted per profile.
 
+#[cfg(feature = "in-process")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     marker::PhantomData,
     sync::{Arc, OnceLock},
@@ -7,6 +9,8 @@ use std::{
 
 use arc_swap::Guard;
 
+#[cfg(feature = "in-process")]
+use crate::engine::view::WorkerId;
 #[cfg(feature = "in-process")]
 use crate::tracking::rank_credit::RankSend;
 use crate::{
@@ -151,6 +155,12 @@ pub struct DispatchCredit {
     /// later document's count under the same two takes its entries over
     /// ([`Engine::succeed`](crate::engine::Engine::succeed)).
     pub(crate) settings: SentSettings,
+    /// The first generation whose leases' ends the count takes
+    /// ([`Self::send_ended`]): zero for a count that took the end of
+    /// every send it holds. An engine moves it where the count's rows
+    /// took no end until then ([`Self::ends_from`]).
+    #[cfg(feature = "in-process")]
+    ends_since: AtomicU64,
 }
 
 impl DispatchCredit {
@@ -164,6 +174,8 @@ impl DispatchCredit {
             limited: settings.ttl_ms.is_some() || settings.report_delay_ms.is_some(),
             floor: settings.uncached_floor.map_or(0, |floor| floor.max(1)),
             settings,
+            #[cfg(feature = "in-process")]
+            ends_since: AtomicU64::new(0),
         }
     }
 
@@ -186,11 +198,11 @@ impl DispatchCredit {
     }
 
     /// This count reads and writes `leader`'s entries from here on. A new
-    /// document's count is built for its readers, and where the document
-    /// keeps a standing reader of the same two settings the engine goes on
-    /// with that reader's count: the count built follows it, so the
-    /// readers built new and the reader kept read one set of entries, and
-    /// a rank first heard later stands once. The engine tells the count it
+    /// document's count is built for its readers, and where the standing
+    /// engine holds a count under the same settings the engine goes on
+    /// with that count: the count built follows it, so the readers built
+    /// new and the readers kept read one set of entries, and a rank first
+    /// heard later stands once. The engine tells the count it
     /// goes on with and no count that follows: a send is counted once.
     /// Called once, before a word reaches this count, with a count that
     /// follows none: a count follows one count for its life, and no chain
@@ -211,12 +223,22 @@ impl DispatchCredit {
     /// holds the count followed in the place of each count that follows,
     /// and it alone calls this. A count an engine kept is the standing
     /// one itself and takes nothing over: stored over itself, its map
-    /// would lose a rank another thread entered meanwhile.
+    /// would lose a rank another thread entered meanwhile. An engine
+    /// that keeps (`Engine::keep_from`) holds the standing count under
+    /// these settings, so the call is left to an engine that keeps
+    /// nothing: one of a build without the engine over worker lists,
+    /// and one made in code.
+    ///
+    /// The notes of the workers that the standing count's membership
+    /// changes named come with the map, and first
+    /// ([`Credits::take_notes`]): a row this count lays for such a worker
+    /// stands behind the worker's note, as the standing count's would.
     pub(crate) fn succeed(&self, standing: &Self) {
         debug_assert!(!std::ptr::eq(self, standing), "a count kept takes none");
         debug_assert_eq!(self.settings, standing.settings, "one pair of settings");
         debug_assert!(self.follows.get().is_none(), "an engine's own count");
         debug_assert!(standing.follows.get().is_none(), "an engine's own count");
+        self.credits.take_notes(std::iter::once(&standing.credits));
         let held = standing.credits.tally.load_full();
         self.credits.tally.store(held);
     }
@@ -231,11 +253,11 @@ impl DispatchCredit {
     /// own count and a standing engine's own.
     pub(crate) fn copy_fullest(&self, standing: &[Arc<Self>]) {
         debug_assert!(self.follows.get().is_none(), "an engine's own count");
-        let standing = standing.iter().map(|count| {
+        let rows = standing.iter().map(|count| {
             debug_assert!(count.follows.get().is_none(), "an engine's own count");
             &count.credits
         });
-        self.credits.copy_fullest(standing);
+        self.credits.copy_fullest(rows);
     }
 
     /// Counts one send. `present` is asked only where the send would
@@ -282,9 +304,9 @@ impl DispatchCredit {
     /// tells a lease's dispatch there: the count in force at the send may
     /// be a later document's than the one that decided.
     ///
-    /// In line at its two callers, the road of a document with no
-    /// admission and the road of one that turns an admission on: with one
-    /// caller a build had it in line, and with two it stood out of line.
+    /// In line at its caller, the road of a document with no admission.
+    /// One that turns an admission on counts such a send out of line
+    /// ([`Self::sent_ended`]).
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn sent_holding(&self, sent: RankSend, present: impl FnOnce() -> bool) {
@@ -303,9 +325,9 @@ impl DispatchCredit {
     /// one of its counts credits a remainder, and never under a document
     /// that writes no such profile.
     ///
-    /// In line at its two callers, as [`Self::sent_holding`] is: the road
-    /// of a document with no admission keeps it in line as it had it with
-    /// one caller.
+    /// In line at its two callers, the road of a document with no
+    /// admission and the road of one that turns an admission on: with one
+    /// caller a build had it in line, and with two it stood out of line.
     #[inline(always)]
     pub(crate) fn dispatched_holding(
         &self,
@@ -344,6 +366,173 @@ impl DispatchCredit {
 
     pub(crate) fn membership(&self, change: &Membership<'_>) {
         self.credits().membership(change);
+    }
+
+    /// [`Self::membership`] with the change's instant on the engine's
+    /// clock, `at_micros` ([`Credits::membership_at`]).
+    pub(crate) fn membership_at(&self, change: &Membership<'_>, at_micros: u64) {
+        self.credits().membership_at(change, at_micros);
+    }
+
+    /// Whether the count takes a send's end ([`Self::send_ended`]): one
+    /// under no time limit. A count under a time limit lets a send go
+    /// between two reports, by that limit, where nothing starts a row's
+    /// ended sends anew: an end there would be taken out of sends the
+    /// count holds no more. Its lines read each send to the limit.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn takes_ends(&self) -> bool {
+        self.ttl_micros == u64::MAX
+    }
+
+    /// The first generation whose leases' ends the count takes: zero
+    /// where it took the end of every send it holds.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn ends_since(&self) -> u64 {
+        self.ends_since.load(Ordering::Relaxed)
+    }
+
+    /// The count takes ends from the generation `since` on, as the
+    /// standing count under its settings did: that count itself, or the
+    /// one whose rows it took over, whose ended sends came with their
+    /// sends.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn ends_carried(&self, since: u64) {
+        self.ends_since.store(since, Ordering::Relaxed);
+    }
+
+    /// The count takes the ends of the leases issued under `generation`
+    /// and under later ones, and reads every send it holds as ended
+    /// ([`Credits::end_held`]). An engine asks it of a count whose rows
+    /// took no end until now, where the standing engine's document
+    /// stated no line, and of every count whose rows are a copy. Which
+    /// of a first line's sends ended is known to nobody, and a copy
+    /// misses each word told to the standing engine behind its read. So the
+    /// count's lines read its sends from here on: they read low by the
+    /// sends in flight at the push, until each has ended, and the end of
+    /// none of them takes anything. A send decided ahead of the push and
+    /// sent behind it joins the ended sends at its dispatch
+    /// ([`Self::dispatched_ended`]): a line reads nothing of it either. A count
+    /// under a time limit takes no end, and keeps nothing of this.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn ends_from(&self, generation: u64) {
+        if self.takes_ends() {
+            self.ends_since.store(generation, Ordering::Relaxed);
+            self.credits().end_held();
+        }
+    }
+
+    /// The tokens this count took of the send under `lease` on the side
+    /// `side`, where the send's worker held `held` tokens of its prompt:
+    /// the size its dispatch recorded, stated or estimated, as a `sent.`
+    /// term reads it ([`Self::dispatched_holding`]). A count that credits
+    /// a send's remainder took the remainder. An end gives back what its
+    /// send put in, and no more.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    fn took(&self, lease: &Lease, side: Side, held: u32) -> u32 {
+        self.remainder(side, SendSize::of(lease), held).read()
+    }
+
+    /// Whether a send under `lease` is born ended in this count: the
+    /// lease was issued under a generation the count takes no end of
+    /// ([`Self::ends_from`]). Such a send was decided ahead of the push
+    /// that brought the count's sends under a line, and is sent behind
+    /// it. Its end takes nothing, so a line reads nothing of it, as it
+    /// reads nothing of the sends in flight at that push
+    /// ([`Self::dispatched_ended`]). One compare a send.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn ahead(&self, lease: &Lease) -> bool {
+        lease.generation < self.ends_since()
+    }
+
+    /// [`Self::dispatched_holding`] of a send that is born ended
+    /// ([`Self::ahead`]), out of line: a push's own moment. The row
+    /// that takes the send keeps it among its ended sends in the same
+    /// step, under the lock that holds the send
+    /// ([`RankCredit::record_ended`](super::rank_credit::RankCredit::record_ended)):
+    /// no release and no change of membership comes between the two,
+    /// and the part joins no other row. A send that states no holding
+    /// hands `held` as zero and is counted whole.
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn dispatched_ended(
+        &self,
+        lease: &Lease,
+        target: &Target,
+        side: Side,
+        since_decision_micros: u32,
+        present: impl FnOnce() -> bool,
+        held: u32,
+    ) {
+        self.credits().dispatched(
+            lease,
+            target,
+            side,
+            since_decision_micros,
+            present,
+            |row, at_micros, size| row.record_ended(at_micros, self.remainder(side, size, held)),
+        );
+    }
+
+    /// Counts one send that no lease states ([`Self::sent`]), under a
+    /// document whose admission states a line. Such a document issues
+    /// every request a lease, so the send is of a placement that a
+    /// document with no line made, and no word of a lease ends it. A
+    /// count that takes ends keeps it among its rank's ended sends in
+    /// the step that takes it, as it keeps a leased send decided ahead
+    /// of that push ([`Self::dispatched_ended`]): a line reads nothing
+    /// of it. `holding` says that the count takes the send by the share
+    /// it states ([`Self::sent_holding`]).
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn sent_ended(&self, sent: RankSend, holding: bool, present: impl FnOnce() -> bool) {
+        let held = if holding {
+            sent.share.held_of(sent.size.tokens())
+        } else {
+            0
+        };
+        let ends = self.takes_ends();
+        self.credits().sent(sent, present, |row, at_micros, size| {
+            let size = self.remainder(Side::Single, size, held);
+            if ends {
+                row.record_ended(at_micros, size);
+            } else {
+                row.record(at_micros, size);
+            }
+        });
+    }
+
+    /// One send to `rank`, a worker and a rank of it, ended: the send of
+    /// the side `side` under `lease`, whose worker held `held` tokens of
+    /// its prompt. The rank's row keeps it among its ended sends where it
+    /// still counts the send, by the size the count took of it
+    /// ([`RankCredit::send_ended`](super::rank_credit::RankCredit::send_ended)).
+    /// An admission's lines read the row's sends less its ended ones
+    /// ([`DispatchCreditPass::flying`]). Every other reader reads the
+    /// sends alone, as it did: no stage's answer moves. The row is found
+    /// in the count's own map, so the end waits for no list's ask, and a
+    /// push that hands the rows on hands the ended sends on with them
+    /// ([`Self::succeed`]). A rank the count holds no row of ends
+    /// nothing, and neither does a lease of a generation the count took
+    /// no end under ([`Self::ends_from`]).
+    ///
+    /// The count dates a send at its dispatch, at or behind its lease's
+    /// issue, and an end knows the issue alone. So a send whose worker's
+    /// report was sampled between the two ends nothing here, and counts
+    /// to the next report.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn send_ended(&self, rank: (WorkerId, u16), lease: &Lease, side: Side, held: u32) {
+        if !self.takes_ends() || lease.generation < self.ends_since() {
+            return;
+        }
+        if let Some(row) = self.credits().tally.load().get(&rank) {
+            row.send_ended(self.took(lease, side, held), lease.issued_micros);
+        }
     }
 
     /// Whether the profile sets a time limit or a report delay on its
@@ -387,6 +576,19 @@ impl DispatchCredit {
 
 type Tally = RankTable;
 
+/// The instant a read releases a row's sends through, where the row's
+/// report was sampled at `sample`, under the report delay `delay` and the
+/// time cutoff `cutoff`: the sample less the delay, or the cutoff where
+/// that is later. The one place the delay is applied, so every reader of
+/// the count follows it, and so does the instant a row's ended sends
+/// count behind ([`DispatchCreditPass::flying`]). A sample sooner than
+/// the delay behind the clock's start releases through instant zero, as
+/// a row without a report does.
+#[inline(always)]
+fn released_through(sample: u64, delay: u64, cutoff: u64) -> u64 {
+    sample.saturating_sub(delay).max(cutoff)
+}
+
 /// A pass over a profile's send tally at one request's clock.
 pub struct DispatchCreditPass<'a> {
     tally: Guard<Arc<Tally>>,
@@ -399,13 +601,10 @@ pub struct DispatchCreditPass<'a> {
 impl DispatchCreditPass<'_> {
     /// The instant a row's read releases through, where the row's report
     /// was sampled at `sample`: the sample less the count's report delay,
-    /// or the time cutoff where that is later. The one place the delay is
-    /// applied, so every reader of the count follows it. A sample sooner
-    /// than the delay behind the clock's start releases through instant
-    /// zero, as a row without a report does.
+    /// or the time cutoff where that is later ([`released_through`]).
     #[inline(always)]
     fn through(&self, sample: u64) -> u64 {
-        sample.saturating_sub(self.delay).max(self.cutoff)
+        released_through(sample, self.delay, self.cutoff)
     }
 
     /// Whether the count holds an entry of any row. A row enters at its
@@ -460,6 +659,41 @@ impl DispatchCreditPass<'_> {
                 let sample = row.load.map_or(0, |_| row.load_sampled_at_micros);
                 since.counts_through(self.through(sample))
             })
+    }
+
+    /// [`Self::counts`] less the row's ended sends: the sends in flight,
+    /// as an admission's line reads a count that takes ends
+    /// ([`DispatchCredit::takes_ends`]). The ended sends are read ahead
+    /// of the count and behind it, and the lower read is taken out: a
+    /// send is counted ahead of its end, and what the row's far bound
+    /// lets go leaves the ended sends ahead of the count. So a read that
+    /// an end or a settle crosses reads high, and never low. The count's
+    /// own release starts the ended sends anew where it runs through a
+    /// later instant than they count behind, ahead of its own steps
+    /// ([`RankCredit::start_ended`](super::rank_credit::RankCredit::start_ended)):
+    /// a read across it reads high too.
+    /// Neither number reads under zero. Past the row's far bound the
+    /// ended sends may stand under zero: the row then holds fewer sends
+    /// than are in flight, and the read says the ones in flight.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn flying(&self, row: &Candidate) -> DispatchCounts {
+        let Some(since) = self.tally.get(&(row.id, row.dp_rank)) else {
+            return DispatchCounts::default();
+        };
+        let sample = row.load.map_or(0, |_| row.load_sampled_at_micros);
+        let through = self.through(sample);
+        let ahead = since.ended_so_far();
+        let counts = since.counts_through(through);
+        let behind = since.ended_so_far();
+        let less = |held: u64, ended: i64| {
+            let flying = i128::from(held) - i128::from(ended);
+            u64::try_from(flying.max(0)).unwrap_or(u64::MAX)
+        };
+        let requests = less(u64::from(counts.requests), ahead.0.min(behind.0));
+        DispatchCounts {
+            requests: u32::try_from(requests).unwrap_or(u32::MAX),
+            tokens: less(counts.tokens, ahead.1.min(behind.1)),
+        }
     }
 
     /// Calls `each` with the instant and the stated prompt tokens of every

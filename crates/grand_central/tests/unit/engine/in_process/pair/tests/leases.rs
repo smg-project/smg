@@ -1426,14 +1426,14 @@ fn a_decode_asked_again_behind_a_document_that_kept_its_stages_tells_them_its_is
 #[test]
 fn a_pairs_older_send_is_counted_by_the_counts_in_force() {
     // The stock pair document whose sides count their sends. Under a
-    // later number its filters stand in another order: built new.
+    // later number its profiles write a report delay: a count built new.
     let counting = |number: u64| {
         let document = PolicySpec::pair_presets("least_load", "least_load");
         let mut document = document.expect("the pair presets");
         document.generation = number;
         if number > 3 {
             for profile in document.profiles.values_mut() {
-                profile.filter.reverse();
+                profile.sent_report_delay_ms = Some(60_000);
             }
         }
         AppliedSpec::validate(&document).expect("a valid document")

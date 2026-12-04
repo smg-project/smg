@@ -1848,5 +1848,176 @@ fn a_dispatch_a_host_tells_the_engine_itself_counts_whole_under_the_uncached_cre
     assert_eq!(sent.read(&clock(START + 700), &worker), one(1_000));
 }
 
+/// An end gives back what its send put in. A count that credits a send's
+/// remainder took the remainder of a send whose worker held part of the
+/// prompt, and that send's end takes the remainder out of the count's
+/// read of the sends in flight, and no token more. No line reads such a
+/// count: a line's count sets no floor. A later document's count may
+/// copy its rows, ended sends and all.
+#[cfg(feature = "in-process")]
+#[test]
+fn an_end_gives_back_the_remainder_its_count_took() {
+    use crate::tracking::dispatch_credit::SentSettings;
+    let settings = SentSettings {
+        uncached_floor: Some(1),
+        ..SentSettings::default()
+    };
+    let credit = DispatchCredit::new(settings);
+    let row = row(7, 0);
+    let rank = (row.id, row.dp_rank);
+    let lease = |issued_micros| Lease {
+        issued_micros,
+        tokens: 100,
+        ..Lease::default()
+    };
+    // The first send's worker holds 60 of its 100 tokens, the second's
+    // none: the count takes 40 and 100.
+    credit.dispatched_holding(
+        &lease(START),
+        &target(&row),
+        Side::Single,
+        DELAY,
+        || true,
+        60,
+    );
+    credit.dispatched_holding(
+        &lease(START + 1),
+        &target(&row),
+        Side::Single,
+        DELAY,
+        || true,
+        0,
+    );
+    let pass = credit.pass(&clock(START + 500));
+    let counts = pass.counts(&row);
+    assert_eq!(
+        (counts.requests, counts.tokens),
+        (2, 140),
+        "what the count took"
+    );
+    credit.send_ended(rank, &lease(START), Side::Single, 60);
+    let flying = pass.flying(&row);
+    assert_eq!(
+        (flying.requests, flying.tokens),
+        (1, 100),
+        "less the remainder"
+    );
+    credit.send_ended(rank, &lease(START + 1), Side::Single, 0);
+    let flying = pass.flying(&row);
+    assert_eq!(
+        (flying.requests, flying.tokens),
+        (0, 0),
+        "and no token more"
+    );
+}
+
+/// A send of a lease issued ahead of the generation a count takes ends
+/// from is born ended: its row keeps it among its ended sends in the
+/// step that takes it, and its end takes nothing. A line reads nothing
+/// of it, ahead of its end and behind it.
+/// A lease of that generation or a later one counts, and its end takes
+/// it out.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_send_of_an_earlier_generation_reads_as_nothing_from_its_dispatch_on() {
+    use crate::tracking::dispatch_credit::SentSettings;
+    let credit = DispatchCredit::new(SentSettings::default());
+    let row = row(7, 0);
+    let rank = (row.id, row.dp_rank);
+    let lease = |generation| Lease {
+        generation,
+        issued_micros: START,
+        tokens: 100,
+        ..Lease::default()
+    };
+    credit.ends_from(2);
+    let read = || {
+        let pass = credit.pass(&clock(START + 500));
+        let flying = pass.flying(&row);
+        (flying.requests, flying.tokens)
+    };
+    for generation in [1, 2] {
+        let (lease, target) = (lease(generation), target(&row));
+        if credit.ahead(&lease) {
+            credit.dispatched_ended(&lease, &target, Side::Single, DELAY, || true, 0);
+        } else {
+            credit.dispatched(&lease, &target, Side::Single, DELAY, || true);
+        }
+    }
+    assert_eq!(read(), (1, 100), "the send of the count's own generation");
+    credit.send_ended(rank, &lease(1), Side::Single, 0);
+    assert_eq!(read(), (1, 100), "the earlier one's end takes nothing");
+    credit.send_ended(rank, &lease(2), Side::Single, 0);
+    assert_eq!(read(), (0, 0));
+}
+
+/// A send that is born ended is marked on the row its record found. A
+/// worker that leaves and stands again behind it is counted on a row
+/// of its own: the earlier send's part is on no row of that worker, and
+/// a later send to it stands whole.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_send_born_ended_marks_the_row_that_holds_it_and_no_later_one() {
+    use crate::tracking::dispatch_credit::SentSettings;
+    let credit = DispatchCredit::new(SentSettings::default());
+    let row = row(7, 0);
+    let lease = |generation, issued_micros| Lease {
+        generation,
+        issued_micros,
+        tokens: 100,
+        ..Lease::default()
+    };
+    credit.ends_from(2);
+    let (early, later) = (lease(1, START), lease(2, START + 500));
+    assert!(credit.ahead(&early), "issued ahead of the count's ends");
+    credit.dispatched_ended(&early, &target(&row), Side::Single, DELAY, || true, 0);
+    // The worker leaves and stands again, and a later send lays its row
+    // anew.
+    credit.membership_at(&Membership::Removed(row.id), START + 400);
+    credit.dispatched(&later, &target(&row), Side::Single, DELAY, || true);
+    let pass = credit.pass(&clock(START + 600));
+    let flying = pass.flying(&row);
+    assert_eq!(
+        (flying.requests, flying.tokens),
+        (1, 100),
+        "the later send stands whole"
+    );
+}
+
+/// A count that takes the standing count's map over takes its notes with
+/// it. A worker that a membership change named ahead of the take-over
+/// stands behind its note under the next count too: the end of a send
+/// decided ahead of that change takes nothing of the row that stands for
+/// the worker there.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_count_that_takes_a_map_over_takes_the_notes_with_it() {
+    use crate::tracking::dispatch_credit::SentSettings;
+    let standing = DispatchCredit::new(SentSettings::default());
+    let row = row(7, 0);
+    let rank = (row.id, row.dp_rank);
+    let lease = |issued_micros| Lease {
+        issued_micros,
+        tokens: 100,
+        ..Lease::default()
+    };
+    standing.dispatched(&lease(START), &target(&row), Side::Single, DELAY, || true);
+    standing.membership_at(&Membership::Removed(row.id), START + 400);
+    let next = DispatchCredit::new(SentSettings::default());
+    next.succeed(&standing);
+    // The worker stands again under the next count, and the send decided
+    // ahead of its leave ends there.
+    let later = lease(START + 500);
+    next.dispatched(&later, &target(&row), Side::Single, DELAY, || true);
+    next.send_ended(rank, &lease(START), Side::Single, 0);
+    let pass = next.pass(&clock(START + 600));
+    let flying = pass.flying(&row);
+    assert_eq!(
+        (flying.requests, flying.tokens),
+        (1, 100),
+        "the send behind the leave stands"
+    );
+}
+
 #[cfg(feature = "in-process")]
 mod over_lists;

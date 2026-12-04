@@ -32,6 +32,20 @@
 //! side's own word.
 //! Under a document that turns an admission on, the admissions' own count
 //! takes that dispatch ([`Engine::dispatched_untold`]).
+//!
+//! A send's end is told to the counts of sends too, under a document
+//! whose admission states a line ([`Engine::send_ended`]): a send leaves
+//! what a line reads of its count where its request ends. The counts are
+//! those of the engine in force, as a dispatch's are, and they are told
+//! ahead of what hears at the issuing engine. An end is told of a send
+//! that a profile's count took, on the worker that count names: at a
+//! completion, which a host's guard says of a side that went, and at the
+//! release of a decode that was issued and never sent, which was counted
+//! at its issue. A release of any other side is said in the place of its
+//! dispatch, and ends no send. Neither does a word of a decode that
+//! stands chosen: its pick names it, and no call has issued it yet. The
+//! admissions' own count hears no end: a send it took leaves a line at a
+//! report of its worker, at the count's time limit or with its row.
 
 use std::time::Instant;
 
@@ -111,11 +125,17 @@ pub(crate) fn stages_hear(decision: &Decision, side: Side) -> bool {
 /// `Sides::with_held_pair`). A count of sends that credits a send's
 /// remainder counts the send less this, and nothing else reads it.
 fn holding(decision: &Decision, lease: &Lease) -> u32 {
+    held_at(decision, lease, usize::from(lease.target_index))
+}
+
+/// [`holding`] for a send that took the target at `index` of its pick,
+/// under a lease that may name another: a single request's lease as it
+/// was issued, at the request's end.
+fn held_at(decision: &Decision, lease: &Lease, index: usize) -> u32 {
     let Some(pick) = decision.pick() else {
         return 0;
     };
-    let share = pick.share_at(usize::from(lease.target_index));
-    share.held_of(lease.tokens)
+    pick.share_at(index).held_of(lease.tokens)
 }
 
 /// What a single's dispatch states of its request ([`Stated`]) where the
@@ -181,7 +201,8 @@ pub(crate) struct Hearers<'a, I, L> {
     pub issuing: Option<I>,
     /// The engine whose counts of sends take a dispatch. A send is its
     /// host's, whatever document decided it: the standing engine counts
-    /// it.
+    /// it. Its counts take the send's end too, where an admission of its
+    /// document states a line.
     pub sends: &'a Engine,
     /// Whether a worker stands at a rank. A count of sends asks it of a
     /// rank it does not know ([`Engine::dispatched_sent`]).
@@ -233,7 +254,9 @@ pub(crate) fn sent_of_host(sends: &Engine, sent: RankSend) {
 /// takes it, and the part its request booked ends there
 /// ([`Engine::dispatched_untold`]). An end and
 /// a release are told to the stages of the engine that issued the lease,
-/// and to no other.
+/// and to no other stage. An end is told first to the counts of sends of
+/// the engine in force, where an admission of its document states a line
+/// ([`send_ended`]).
 pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy>(
     hearers: &Hearers<'_, I, L>,
     held: &HeldDecision<'_>,
@@ -314,6 +337,19 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy>(
             }
         }
         Said::Completed(outcome) => {
+            // The request's one send ended: the counts of the engine in
+            // force take it, ahead of what the issuing engine hears.
+            if hearers.sends.ends_sends() {
+                let went = (held.target.id, held.target.dp_rank);
+                let index = usize::from(held.index);
+                let sent = Sent {
+                    lease: held.lease,
+                    went,
+                    side: Side::Single,
+                    index,
+                };
+                send_ended(hearers.sends, held.decision, sent);
+            }
             let Some(engine) = hearers.issuing else {
                 return;
             };
@@ -324,6 +360,8 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy>(
             };
             engine.completed(&lease, &outcome);
         }
+        // A release is said in the place of a dispatch: no count took a
+        // send of the request, and no send ends here.
         Said::Released(_, reason) => {
             if let Some(engine) = hearers.issuing {
                 if I::BOOKS {
@@ -427,11 +465,14 @@ pub(crate) fn decode_target(decision: &Decision) -> Option<Target> {
 ///   under the decode it goes to.
 /// - A completion ends the side its outcome names. The prefill's is told
 ///   under its lease as issued: every target of a pair's pick names the one
-///   prefill. The decode's names the decode it went to.
+///   prefill. The decode's names the decode it went to. The counts of the
+///   engine in force hear that side's send end first ([`send_ended`]).
 /// - A release ends the side it names, as issued, and with none both sides:
 ///   the session table hears each side it ends, then the stages do, the
 ///   prefill's first. It states no index of its own: the decode's names
-///   the decode its host lends as the pick's first, under index 0.
+///   the decode its host lends as the pick's first, under index 0. Where
+///   it ends a decode that was issued, the counts hear that decode's send
+///   end first: they took it at its issue.
 ///
 /// A word on a side a pair's lease does not hold tells nothing. No stage
 /// heard of a decode that stood chosen: it leaves with its prefill, or with
@@ -603,40 +644,53 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy>(
                 engine.dispatched_stages(&lease, &target, dispatch.side, since);
             }
         }
-        Said::Completed(outcome) => match (hearers.issuing, outcome.side) {
-            (Some(engine), Side::Prefill) => {
-                // A decode that never went leaves with its prefill: its
-                // part leaves the decodes' lines. That is one that still
-                // stands chosen, and one its host gave up by name, of
-                // which no word was said. A decode that went ended its
-                // part at its send or its issue: nothing of it is booked
-                // here. A decode that was issued, with its prefill or by
-                // a call, and that its sessions rule keeps from the
-                // profile is still to go: its part stays until its send.
-                // The booking ends ahead of the stages' word, as at a
-                // release.
-                if I::BOOKS {
-                    engine.left(held);
-                }
-                engine.completed(prefill, &outcome);
+        Said::Completed(outcome) => {
+            // The side's send ended: the counts of the engine in force
+            // are told first. An engine that states no line pays this
+            // test of its byte and nothing else, and no dispatch pays it.
+            if hearers.sends.ends_sends() {
+                pair_send_ended(hearers.sends, held, said, decode);
             }
-            (Some(engine), Side::Decode) => {
-                let (Some(decode), Some(pair)) = (decode, held.target.pair) else {
-                    return;
-                };
-                if chosen {
-                    return;
+            match (hearers.issuing, outcome.side) {
+                (Some(engine), Side::Prefill) => {
+                    // A decode that never went leaves with its prefill: its
+                    // part leaves the decodes' lines. That is one that still
+                    // stands chosen, and one its host gave up by name, of
+                    // which no word was said. A decode that went ended its
+                    // part at its send or its issue: nothing of it is booked
+                    // here. A decode that was issued, with its prefill or by
+                    // a call, and that its sessions rule keeps from the
+                    // profile is still to go: its part stays until its send.
+                    // The booking ends ahead of the stages' word, as at a
+                    // release.
+                    if I::BOOKS {
+                        engine.left(held);
+                    }
+                    engine.completed(prefill, &outcome);
                 }
-                let ended = Lease {
-                    target_index: held.index,
-                    booked: pair.decode_id,
-                    ..decode
-                };
-                engine.completed(&ended, &outcome);
+                (Some(engine), Side::Decode) => {
+                    let (Some(decode), Some(pair)) = (decode, held.target.pair) else {
+                        return;
+                    };
+                    if chosen {
+                        return;
+                    }
+                    let ended = Lease {
+                        target_index: held.index,
+                        booked: pair.decode_id,
+                        ..decode
+                    };
+                    engine.completed(&ended, &outcome);
+                }
+                (None, _) | (_, Side::Single | Side::Encode) => {}
             }
-            (None, _) | (_, Side::Single | Side::Encode) => {}
-        },
+        }
         Said::Released(side, reason) => {
+            // A release can end a decode's send: the counts are told
+            // first here too, under the same test.
+            if hearers.sends.ends_sends() {
+                pair_send_ended(hearers.sends, held, said, decode);
+            }
             let Some(engine) = hearers.issuing else {
                 return;
             };
@@ -679,6 +733,119 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy>(
                 engine.released_stages(&decode, reason);
             }
         }
+    }
+}
+
+/// The end of a pair's send by the word `said`, told to the counts of
+/// `sends`, the engine in force ([`send_ended`]). `decode` is the decode
+/// side's lease as its host lends it. A completion ends the send of the
+/// side its outcome names: the prefill's on the pick's worker, the
+/// decode's on the decode it went to. A release is said in the place of
+/// a side's dispatch, and ends a send for a decode alone: one that was
+/// issued was counted at its issue, on the decode of the pick's first
+/// target. A decode that stood chosen was never issued: no count took
+/// it, and no word of it ends a send.
+///
+/// Out of line: the rule of a pair's words tests the engine's byte
+/// first ([`Engine::ends_sends`]), so a pair under a document that
+/// states no line runs none of it.
+#[inline(never)]
+fn pair_send_ended(sends: &Engine, held: &HeldDecision<'_>, said: Said, decode: Option<Lease>) {
+    if held.decode.chosen {
+        // The prefill's own end is a completion's alone.
+        if let Said::Completed(outcome) = said {
+            if outcome.side == Side::Prefill {
+                let went = (held.target.id, held.target.dp_rank);
+                send_ended(
+                    sends,
+                    held.decision,
+                    Sent::of(held.lease, went, Side::Prefill),
+                );
+            }
+        }
+        return;
+    }
+    match said {
+        Said::Completed(outcome) => match (outcome.side, decode, held.target.pair) {
+            (Side::Prefill, ..) => {
+                let went = (held.target.id, held.target.dp_rank);
+                send_ended(
+                    sends,
+                    held.decision,
+                    Sent::of(held.lease, went, Side::Prefill),
+                );
+            }
+            (Side::Decode, Some(decode), Some(pair)) => {
+                let went = (pair.decode_id, pair.decode_dp_rank);
+                send_ended(sends, held.decision, Sent::of(&decode, went, Side::Decode));
+            }
+            _ => {}
+        },
+        Said::Released(None | Some(Side::Decode), _) => {
+            let first = held.decision.pick().and_then(|pick| pick.targets.first());
+            if let (Some(decode), Some(pair)) = (decode, first.and_then(|first| first.pair)) {
+                let issued_on = (pair.decode_id, pair.decode_dp_rank);
+                send_ended(
+                    sends,
+                    held.decision,
+                    Sent::of(&decode, issued_on, Side::Decode),
+                );
+            }
+        }
+        Said::Released(..) | Said::Dispatched(..) => {}
+    }
+}
+
+/// One send as its end names it: the lease it went under, the worker and
+/// the rank its dispatch counted it on, its side, and the place in its
+/// pick of the target it took. A count that credits a send's remainder
+/// asks what that target held of the prompt, as the send's dispatch did
+/// ([`held_at`]): a pair's decode states nothing held. A single's end
+/// states the side `Single`. Where its host named another side at the
+/// dispatch, such a count took the send whole and gives the remainder
+/// back: it reads high by what the worker held, to the next report.
+struct Sent<'a> {
+    lease: &'a Lease,
+    went: (WorkerId, u16),
+    side: Side,
+    index: usize,
+}
+
+impl<'a> Sent<'a> {
+    /// A send that took the target its lease names: a pair's side.
+    fn of(lease: &'a Lease, went: (WorkerId, u16), side: Side) -> Self {
+        let index = usize::from(lease.target_index);
+        Self {
+            lease,
+            went,
+            side,
+            index,
+        }
+    }
+}
+
+/// Tells the counts of `sends`, the engine in force, that a send ended:
+/// `sent`, the send of one side under its lease, to the worker and the
+/// rank it names ([`Engine::send_ended`]). Its caller has tested that an
+/// admission of that engine states a line ([`Engine::ends_sends`]). No
+/// end is told of a pick that its sessions rule keeps from the profile
+/// ([`stages_hear`]): no profile's count took its send, and the
+/// admissions' own count, which took it, hears no end. Such a send
+/// leaves a line as that count lets it go.
+#[inline(always)]
+fn send_ended(sends: &Engine, decision: &Decision, sent: Sent<'_>) {
+    let Sent {
+        lease,
+        went,
+        side,
+        index,
+    } = sent;
+    if stages_hear(decision, side) {
+        let holding = || match side {
+            Side::Decode => 0,
+            Side::Single | Side::Prefill | Side::Encode => held_at(decision, lease, index),
+        };
+        sends.send_ended(lease, went, side, holding);
     }
 }
 
