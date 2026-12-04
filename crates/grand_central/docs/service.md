@@ -432,6 +432,12 @@ The stock image holds neither command, so the provider cannot start there: run i
   The worker keeps its id, and with it the work that runs on it, its health and each gateway's veto.
   The first decision behind the registration's answer reads the new window.
 
+- A found worker's row states whether the worker takes images, by its `supports_vision` label.
+  A label of `false` states that it takes none.
+  Any other value, or no such label, states that it takes them, as a gateway's own selection reads that label.
+
+- A registration whose label moves that word writes the row in place, as one that moves the window does.
+
 ### What a pass does not register
 
 - A worker that requires mTLS is not registered by a controller that was started with no [client identity](#the-client-identity): every probe of it fails.

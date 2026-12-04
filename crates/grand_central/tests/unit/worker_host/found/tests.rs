@@ -2,6 +2,7 @@ use std::{sync::Arc, time::Instant};
 
 use smg_worker::{
     identity::{basic::Worker, builder::BasicWorkerBuilder},
+    labels::SUPPORTS_VISION_LABEL,
     model_card::ModelCard,
     pd::pairing::{layout_labels, PairingMismatch, PdPairingMode},
     worker::{
@@ -57,6 +58,9 @@ fn the_table_read_up_and_down_gives_the_object_back() {
             dp_rank: 1,
             dp_size: 2,
             labels: [("tier".to_owned(), "gold".to_owned())].into(),
+            // The object carries no image bit: the reading states its
+            // label's word, and no label of this row says `false`.
+            vision: true,
             bootstrap_port: Some(8_998),
             kv_block_size: Some(32),
             drain_settle_secs: Some(30),
@@ -105,7 +109,6 @@ fn a_fact_the_object_does_not_carry_is_the_standing_rows() {
             producer: true,
             ..EncodeOffer::default()
         },
-        vision: true,
         max_running: Some(23),
         priority: -4,
         overload: Overload {
@@ -131,6 +134,7 @@ fn a_fact_the_object_does_not_carry_is_the_standing_rows() {
         ..expected.clone()
     };
     let defaults = WorkerFacts::default();
+    // The image bit is the worker's own word: no label of it says `false`.
     assert_eq!(
         bare,
         WorkerFacts {
@@ -138,11 +142,62 @@ fn a_fact_the_object_does_not_carry_is_the_standing_rows() {
             engine: URL.to_owned(),
             wire_modes: WireModes::HTTP,
             dp_size: 1,
+            vision: true,
             health: bare.health,
             ..defaults
         }
     );
     assert_eq!(facts(&worker, Some(&old)), expected);
+}
+
+/// Whether a found worker takes images is its own label's word, as a
+/// gateway's own selection reads that label: no images where the label
+/// says `false` as written, and images for any other value and for no
+/// label. The standing row has no word in it: the reading states the same
+/// over no row and over a row of either bit, and so does every door's.
+#[test]
+fn a_found_worker_takes_images_unless_its_label_says_false() {
+    let labelled = |says: Option<&str>| {
+        let mut spec = WorkerSpec::new(URL.to_owned());
+        if let Some(says) = says {
+            let label = SUPPORTS_VISION_LABEL.to_owned();
+            spec.labels.insert(label, says.to_owned());
+        }
+        <BasicWorkerBuilder>::from_spec(spec).build()
+    };
+    let states = [
+        (None, true),
+        (Some("true"), true),
+        (Some("false"), false),
+        (Some("False"), true),
+        (Some("no"), true),
+        (Some(""), true),
+    ];
+    for (says, takes) in states {
+        let worker = labelled(says);
+        let object: Arc<dyn Worker> = Arc::new(labelled(says));
+        let verbs = [
+            None,
+            Some(Over::Replaced(&object)),
+            Some(Over::Updated(&object)),
+        ];
+        assert_eq!(facts(&worker, None).vision, takes, "{says:?}, no row");
+        for verb in verbs {
+            assert_eq!(stated(&worker, None, verb).vision, takes, "{says:?}");
+        }
+        for bit in [false, true] {
+            let standing = WorkerFacts {
+                vision: bit,
+                ..WorkerFacts::default()
+            };
+            let over = Some(&standing);
+            assert_eq!(facts(&worker, over).vision, takes, "{says:?} over {bit}");
+            for verb in verbs {
+                let said = stated(&worker, over, verb).vision;
+                assert_eq!(said, takes, "{says:?} over {bit}");
+            }
+        }
+    }
 }
 
 /// A worker of `runtime` with `labels`.

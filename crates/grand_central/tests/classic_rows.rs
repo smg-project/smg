@@ -890,6 +890,18 @@ fn the_classic_media_rows_replay_answer_for_answer() {
     assert!(defects.is_empty(), "{defects:#?}");
 }
 
+/// The media rows replay answer for answer a second way: over workers
+/// built as worker objects, each stating the vision bit the crate's own
+/// reading takes of its `supports_vision` label, as a controller states a
+/// worker it finds.
+#[test]
+fn the_classic_media_rows_replay_over_workers_a_controller_finds() {
+    let inline = classic::media_refs::INLINE;
+    let (rows, defects) = classic::media_refs::replay_rows_found(inline, "the inline rows");
+    assert!(rows >= 8, "{rows} inline rows");
+    assert!(defects.is_empty(), "{defects:#?}");
+}
+
 /// A replayed rule states one answer for each worker of its list. The bed
 /// refuses a rule of another length, a shorter one and a longer one, and
 /// answers a rule of the list's length by its places.

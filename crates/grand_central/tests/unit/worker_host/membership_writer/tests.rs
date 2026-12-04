@@ -82,6 +82,7 @@ mod lives;
 mod ranks;
 mod removal;
 mod term;
+mod vision;
 mod window;
 
 #[cfg(feature = "controller")]
@@ -89,6 +90,7 @@ pub(crate) use self::{
     expectations::{check_event_signal, check_expectations},
     ranks::{check_one_row, check_rank_rows},
     removal::{check_guard, check_health_scope, check_maker, check_provider},
+    vision::check_vision,
     window::check_window,
 };
 
