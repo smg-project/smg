@@ -118,6 +118,9 @@ Choose exactly one of `--spec-file` and `--spec-store`.
 - A gateway that followed the run before keeps the worker list it held until the new run's list is proven, 120 seconds at most, and decides its requests itself meanwhile.
   [What each call does](#what-each-call-does) says how, under `WatchWorkers`.
 
+- The new run restores that gateway's leases and pins on the workers it has registered again by then, by the keys its pages state.
+  [When a gateway meets a new leader](guarantees.md#when-a-gateway-meets-a-new-leader) has the rules.
+
 - A synced standby under a shared lease holds the rows and their statuses through its leader's restart.
 
 - The two shared lease types, the file and the named `Lease`, are exclusive.
@@ -1802,6 +1805,9 @@ Its lease stays on file.
   With no session standing, an ask on it answers `DecisionUnavailable::Ended` and a report waits for the next session.
 
 - The keeper opens the watch on the link's channel, so one session stands for the gateway id.
+
+- Behind each event of the watch it tells the link the key of a worker that entered the list or left it.
+  The link's next `Hello` states that key beside the worker of a lease and of a pin, for [a controller that lists the worker under another id](guarantees.md#when-a-gateway-meets-a-new-leader).
 
 - After a session's end, or a dial that fails, it waits and dials the link again in place.
   The wait is 250 ms at first and doubles each time, up to five seconds.
