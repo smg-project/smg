@@ -2240,7 +2240,17 @@ fn non_default_image_and_video_detail_respects_worker_transport_capability() {
             .label("supports_ec_transfer", "true")
             .build(),
     );
-    let sglang_epd_fleet = registry_with(vec![Arc::clone(&sglang_encode)]);
+    let sglang_prefill: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9949")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(no_health_check())
+            .label(MM_PROCESSOR_LABEL, "smg")
+            .build(),
+    );
+    let sglang_epd_fleet = registry_with(vec![Arc::clone(&sglang_encode), sglang_prefill]);
     let mixed_epd_fleet = registry_with(vec![sglang_encode, vllm_push_encode]);
     let epd_components = |mode| {
         let mut comp = components(mode);

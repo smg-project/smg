@@ -384,7 +384,7 @@ pub(crate) fn worker_applies_detail(worker: &dyn Worker) -> bool {
 }
 
 /// Whether `worker` is an encode worker using the prepared-input wire (SGLang
-/// Managed EPD), which carries image `detail` natively in
+/// Managed EPD), which carries image and video `detail` natively in
 /// `sglang_encoder.proto` (`ImageOption.detail`) rather than via vLLM's
 /// `MediaRef.detail`.
 fn worker_handles_detail_via_prepared_input(worker: &dyn Worker) -> bool {
@@ -404,22 +404,34 @@ pub(crate) fn worker_takes_item_detail(worker: &dyn Worker) -> bool {
 /// requested per-item capabilities (`needs_hints` for `max_long_side_pixel` /
 /// `fps`, `needs_detail` for non-`auto` `detail`), and at least one of them is
 /// on the side of the plan's pipeline pin (`pin`, see
-/// [`media_refs_pipeline_pin`]). A plan no such worker may take (audio, which
-/// the gateway's own pipeline does not take) keeps the router's pipeline. A
-/// plan pinned to that pipeline ([`PipelinePin::Only`]) needs every one of them
-/// on it, as the forward branch does ([`fleet_runs_gateway_pipeline`]): a fleet
-/// with a worker off it would refuse the family the router serves. Every
-/// registered worker counts, healthy or not, so a health flap never flips a
-/// model between placements request to request.
+/// [`media_refs_pipeline_pin`]). On an EPD router whose pool has encode
+/// workers, references only ever reach `WorkerType::Encode`, so non-encode
+/// workers (such as SGLang prefill/decode workers also advertising
+/// `mm_processor=smg`) are skipped, matching `Auto`'s `push_encode` check and
+/// `ensure_selection_supports_media_refs`. A plan no such worker may take
+/// (audio, which the gateway's own pipeline does not take) keeps the router's
+/// pipeline. A plan pinned to that pipeline ([`PipelinePin::Only`]) needs
+/// every one of them on it, as the forward branch does
+/// ([`fleet_runs_gateway_pipeline`]): a fleet with a worker off it would
+/// refuse the family the router serves. Every registered worker counts,
+/// healthy or not, so a health flap never flips a model between placements
+/// request to request.
 fn fleet_applies_media_hints(
+    components: &MultimodalComponents,
     registry: &WorkerRegistry,
     model_id: &str,
     pin: PipelinePin,
     needs_hints: bool,
     needs_detail: bool,
 ) -> bool {
+    let workers = registry.get_by_model(model_id);
+    let epd =
+        components.pixels_go_to == WorkerType::Encode && pool_has_encode_worker(workers.iter());
     let mut admitted = false;
-    for worker in registry.get_by_model(model_id).iter() {
+    for worker in workers.iter() {
+        if epd && *worker.worker_type() != WorkerType::Encode {
+            continue;
+        }
         if !worker_accepts_media_refs(worker.as_ref()) {
             continue;
         }
@@ -449,8 +461,8 @@ fn encoder_takes_ref_handoff(worker: &dyn Worker) -> bool {
 /// pool (`components.pixels_go_to`) — a regular worker, a compatible
 /// prefill/decode pair in the gRPC [`PdPairIndex`](crate::routers::common::pair_index::PdPairIndex),
 /// or an encode worker with a forwardable handoff feeding a compatible PD pair
-/// — can apply image `MediaRef.detail` under `pin` (and is not
-/// language-model-only, since `detail` only applies to image inputs).
+/// — can apply image or video `MediaRef.detail` under `pin` (and is not
+/// language-model-only, since `detail` applies only to image and video inputs).
 ///
 /// Used when neither the router (`!router_serves`) nor every worker in the
 /// fleet can apply `detail`: if a capable worker or compatible pair exists in
@@ -763,6 +775,7 @@ pub(crate) fn resolve_mm_processing_for(
             if hinted
                 && (pins_sglang
                     || !fleet_applies_media_hints(
+                        components,
                         registry,
                         model_id,
                         pin,
@@ -773,7 +786,9 @@ pub(crate) fn resolve_mm_processing_for(
                 if router_serves(plan, placeholders) {
                     let sizing_fallback = hints.sizing
                         && (pins_sglang
-                            || !fleet_applies_media_hints(registry, model_id, pin, true, false));
+                            || !fleet_applies_media_hints(
+                                components, registry, model_id, pin, true, false,
+                            ));
                     (
                         MmProcessing::Router,
                         if sizing_fallback {
