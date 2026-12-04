@@ -5,16 +5,19 @@
 //! objects, for a request whose host states what the workers hold of its
 //! prompt. One asks which documents are given the load snapshot. Two ask
 //! [`decide_alone`] for a prefill and for a decode frame that stands alone.
+//! One holds that a controller refuses a second profile that reads who
+//! holds a prompt by rows of its own.
 
 use smg_worker::kv_events::port::BatchOutcome;
 
 use super::*;
 use crate::{
+    document::spec::SpecError,
     engine::{
         decision::{Overlap, OverlapSource},
         in_process::LendsLists,
     },
-    service::controller::worker_objects::WorkerObjects,
+    service::controller::{worker_objects::WorkerObjects, Controller},
     store::Signals,
     worker_host::tests::stored_chain,
 };
@@ -928,4 +931,42 @@ fn a_served_dispatch_behind_its_picks_first_target_counts_whole_under_the_credit
     sent_at(3, PickRecord::of(&targets), 0);
     let whole = sent_tokens(&store, first);
     assert_eq!(whole, 1_024 + 4_096, "a record that keeps no statement");
+}
+
+/// A controller says no word of who holds a prompt by a profile's own
+/// rows: no case shows that a frame's decision reads them. So it takes
+/// the word off whatever catalog it is handed. It refuses the later of
+/// two profiles that read rows of their own for one model's requests, by
+/// the field that names it, in the words of a host that keeps one table.
+#[test]
+fn a_controller_refuses_a_second_holders_profile_by_rows_of_its_own_over_any_catalog() {
+    let aware = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    let aware = aware.profiles.into_values().next().expect("its profile");
+    let mut apart = aware.clone();
+    apart.filter.truncate(1);
+    let mut spec: PolicySpec = serde_json::from_str(
+        r#"{
+          "apiVersion": "smg.policy/v1",
+          "profiles": {},
+          "bindings": [
+            { "match": { "model": "m", "prompt_tokens": { "min": 1 } }, "profile": "held" },
+            { "profile": "apart" }
+          ]
+        }"#,
+    )
+    .expect("a policy document");
+    spec.profiles
+        .extend([("held".to_owned(), aware), ("apart".to_owned(), apart)]);
+    let says = StageRegistry::builtin().reading_holders_by_profile();
+    assert!(spec.validate_in(&says, &[]).is_ok());
+    for handed in [StageRegistry::builtin(), says] {
+        let served = Controller::served_catalog(handed);
+        let refused = match spec.validate_in(&served, &[]) {
+            Err(SpecError::NotInBuild { path, what }) => (path, what),
+            other => panic!("not refused as lacking: {:?}", other.err()),
+        };
+        let at = "bindings[1].profile".to_owned();
+        let lacks = "a second profile that reads who holds a prompt by rows of its own for one model's requests in a document that matches by a fact of the request";
+        assert_eq!(refused, (at, lacks));
+    }
 }
