@@ -6,8 +6,7 @@
 //! and `max_num_patches` patches, using torch's antialiased bicubic on the
 //! image as floats; it is then normalized with the CLIP mean and std. A
 //! transparent image is first composited onto white, as the engine's image loader
-//! does; the decoder also reports a truecolor PNG's tRNS colour key as alpha,
-//! which the engine leaves opaque. The engine receives `(patches, 3 * p * p)` rows (each patch flattened channel,
+//! does, an 8-bit truecolor PNG's tRNS colour key included. The engine receives `(patches, 3 * p * p)` rows (each patch flattened channel,
 //! row, column; patches row-major) and `image_grid_hw`, and its 2x2 pixel
 //! shuffle makes `h * w / 4` tokens of an image.
 //!

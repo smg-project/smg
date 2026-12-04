@@ -8,7 +8,9 @@ fn png_colour_type_comes_from_the_header_alone() {
     png.extend_from_slice(b"IHDR");
     png.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]);
     assert_eq!(png_colour_type(&png), Some(PNG_COLOUR_TYPE_TRUECOLOUR));
+    assert_eq!(png_bit_depth(&png), Some(8));
     assert_eq!(png_colour_type(&png[..20]), None);
+    assert_eq!(png_bit_depth(&png[..20]), None);
     assert_eq!(png_colour_type(b"RIFF\0\0\0\0WEBPVP8 "), None);
 }
 
