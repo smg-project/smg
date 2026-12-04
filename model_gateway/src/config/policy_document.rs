@@ -49,8 +49,6 @@ use crate::{
 const NO_TENANT_KEY: &str = "a tenant key of this gateway: `auth:` and an authenticated caller's id, `header:` and the trusted tenant header's value, `ip:` and an address, or `anonymous`";
 /// Why a `header:` key is refused while the tenant header is not trusted.
 const HEADER_KEY_UNTRUSTED: &str = "a key any request resolves to while tenant_resolution.trust_tenant_header is off: trust the header, or name an `auth:` key, an `ip:` key or `anonymous`";
-/// Why a `match.priority` is refused while the priority scheduler is off.
-const PRIORITY_WITH_NO_SCHEDULER: &str = "a band any request is in while priority_scheduler_enabled is off: a request has a class under the priority scheduler alone";
 /// Why a `match.priority` whose range holds no class's band is refused:
 /// the four bands, by the numbers the plugin contract names.
 const NO_BAND_IN_RANGE: &str =
@@ -302,12 +300,12 @@ impl RouterConfig {
     /// process and where it asks a controller, and no maker of the
     /// gateway's makes one. The crate sums the words those calls keep by
     /// themselves, so this table gains no call for such a word. The sum
-    /// opens a sessions rule in a document that matches on a fact of the
-    /// request: the call reads a request's key off its own binding. It
-    /// opens a canary on a `pd-pair` or an `epd` binding too: the decode
-    /// of a pair decided again, an encode request's pair among them, is
-    /// asked of the placement its first call answered, which holds the
-    /// pair's first decision.
+    /// opens a routing key and a sessions rule in a document that matches
+    /// on a fact of the request: the call reads a request's key off its
+    /// own binding. It opens a canary on a `pd-pair` or an `epd` binding
+    /// too: the decode of a pair decided again, an encode request's pair
+    /// among them, is asked of the placement its first call answered,
+    /// which holds the pair's first decision.
     ///
     /// The third word is a host's own to say, and no sum says it. The
     /// gateway asks the engine over worker lists, which holds a labelled
@@ -334,11 +332,12 @@ impl RouterConfig {
     ///
     /// The gateway states every request's tenant, the key its own check of
     /// the caller resolves ([`StageRegistry::stating_tenants`]). It states
-    /// a request's priority band where the priority scheduler is on, and
-    /// under no other configuration: a request has a class there alone
+    /// every request's priority band too, with its priority scheduler on
+    /// or off: the class the request's priority header names, under its
+    /// tenant's highest class by the scheduler's settings
     /// ([`StageRegistry::stating_priorities`]). A document's `match.tenant`,
-    /// its `match.priority` and a canary's `tenants` are checked over the
-    /// two.
+    /// its `match.priority`, a canary's `tenants` and an admission's bands
+    /// are checked over the two.
     ///
     /// The table's judge refuses two things ahead of the document's own
     /// check. One is a binding that matches by a caller no request of this
@@ -358,15 +357,10 @@ impl RouterConfig {
     /// makes the table a test lends here too, under the default settings.
     pub fn stage_table(&self, own: Option<StageRegistry>) -> StageRegistry {
         let trusted = self.tenant_resolution.trust_tenant_header;
-        let scheduler = self.priority_scheduler_enabled;
         let stages = Self::hosted_stages(own).stating_tenants();
-        let stages = if scheduler {
-            stages.stating_priorities()
-        } else {
-            stages
-        };
+        let stages = stages.stating_priorities();
         stages.judged_also_by(move |document| {
-            Self::callers_matched(document, trusted, scheduler)?;
+            Self::callers_matched(document, trusted)?;
             document.shadows_run()
         })
     }
@@ -404,29 +398,27 @@ impl RouterConfig {
 
     /// Refuses a binding that would be taken and take no request, because
     /// no request of this gateway has the caller it names: the judge of
-    /// this gateway's table ([`Self::stage_table`]), under its two
-    /// settings. `trusted` says the tenant header is trusted, `scheduler`
-    /// that the priority scheduler is on.
+    /// this gateway's table ([`Self::stage_table`]), under its one
+    /// setting. `trusted` says the tenant header is trusted.
     ///
     /// - A `match.tenant` that is none of the four forms of a tenant key
     ///   ([`is_canonical_serving_tenant_key`]).
     /// - A `header:` key while the tenant header is not trusted: the rate
     ///   limit's own rule for a key of its file ([`is_header_tenant_key`]).
-    /// - A `match.priority` while the priority scheduler is off.
     /// - A `match.priority` whose range holds none of the four classes'
     ///   bands ([`Class::band`]). A range whose `min` is above its `max`
     ///   is left to the document's own check, which names the bound.
+    ///
+    /// A `match.priority` is taken with the priority scheduler on or off:
+    /// a request's band is its class under the scheduler's settings either
+    /// way.
     ///
     /// Each tenant a binding's canary lists (`canary.tenants`) is held to
     /// the two rules of a `match.tenant`, by its own path: the canary
     /// would take no request of a tenant no request resolves to. A pair
     /// binding's canary is held to them as a single's is: the pair routes
     /// state their request's caller too.
-    fn callers_matched(
-        document: &PolicySpec,
-        trusted: bool,
-        scheduler: bool,
-    ) -> Result<(), SpecError> {
+    fn callers_matched(document: &PolicySpec, trusted: bool) -> Result<(), SpecError> {
         let refused = |index: usize, field: &str, value: String, reason| SpecError::BadField {
             path: format!("bindings[{index}].{field}"),
             value,
@@ -451,15 +443,11 @@ impl RouterConfig {
             };
             let range = bounds.min.unwrap_or(i32::MIN)..=bounds.max.unwrap_or(i32::MAX);
             let holds = |class: &Class| range.contains(&class.band());
-            let reason = if !scheduler {
-                PRIORITY_WITH_NO_SCHEDULER
-            } else if !range.is_empty() && !Class::ALL.iter().any(holds) {
-                NO_BAND_IN_RANGE
-            } else {
+            if range.is_empty() || Class::ALL.iter().any(holds) {
                 continue;
-            };
+            }
             let value = serde_json::to_string(bounds).unwrap_or_default();
-            return Err(refused(index, "match.priority", value, reason));
+            return Err(refused(index, "match.priority", value, NO_BAND_IN_RANGE));
         }
         Ok(())
     }

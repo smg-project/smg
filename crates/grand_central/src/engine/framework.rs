@@ -83,13 +83,15 @@ mod pair_pools;
 mod places;
 mod profiles;
 mod request_match;
+#[cfg(feature = "in-process")]
+mod series;
 mod vetoed;
 
 #[cfg(feature = "in-process")]
 pub(crate) use alone::AloneAsks;
 pub use alone::{AloneProfile, InTheWay, NotAlone, Place};
 pub(crate) use canary::{Canary, CanaryBy};
-use canary::{OWN, TAKEN};
+use canary::{ASKED, OWN, TAKEN};
 pub use encode::{EncodeItems, EncodePlaced, EncodePool, EncoderFacts};
 use engines::{run_engines, run_owned};
 #[cfg(feature = "in-process")]
@@ -1568,6 +1570,15 @@ pub struct Scratch {
     /// What the last decision made through the keeping entry read of its
     /// session key, kept for the request's shadow ([`SessionsFound`]).
     sessions_found: SessionsFound,
+    /// The place of the binding the last decision made through the keeping
+    /// entry by a request found, where that binding's own profile decided
+    /// ([`Engine::decide_keeping_by_request`]). It is kept for the
+    /// request's shadow, which reads its binding there and looks none up
+    /// ([`Engine::shadow_kept`]). `None` where the binding's canary took
+    /// the request and where no binding took it. That entry forgets the
+    /// place before it first and writes it at each decision: no other
+    /// entry writes it, and the shadow behind that entry alone reads it.
+    found: Option<u32>,
     /// Whether the keeping entry made the last decision with this scratch.
     /// Only a debug build keeps it, for the shadow's stop on a mix of the
     /// two entries ([`Engine::shadow`]).
@@ -5666,6 +5677,16 @@ impl Plan {
             Self::Epd { .. } => !matches!(phase, Phase::Single),
         }
     }
+
+    /// Whether this plan has a side for the request a host's route makes
+    /// at `phase`: a single request under the single plan, a side of a
+    /// pair under a pair's ([`Self::pairs`]), an encode request under
+    /// `epd`. A lone request of a pair's phase, which a plan of one profile
+    /// decides, is no such request.
+    #[cfg(feature = "in-process")]
+    pub(crate) const fn places(self, phase: Phase) -> bool {
+        self.pairs(phase) || matches!((self, phase), (Self::Single, Phase::Single))
+    }
 }
 
 /// The profile a binding resolves a phase to, by position; `None` when the
@@ -6543,10 +6564,11 @@ pub struct Engine {
     /// any other list, a dispatch tells the tallies out of line, which is
     /// right for every list.
     one_whole_count: bool,
-    /// Whether one of the tallies credits a send's remainder, said where
-    /// [`Self::one_whole_count`] is: a dispatch told out of line reads it
-    /// in the place of a walk of the tallies.
-    credits_remainder: bool,
+    /// How a send told out of line reaches the tallies ([`Tells`]), said
+    /// where [`Self::one_whole_count`] is: a dispatch told out of line
+    /// reads it in the place of a walk of the tallies, and so does a send
+    /// that no lease states (`Engine::credit_sent`).
+    tells: Tells,
     /// The admissions of the document that are on, with what the engine
     /// keeps of their pressure lines ([`Self::admit`]): none under a
     /// document that turns none on.
@@ -6750,6 +6772,30 @@ pub(crate) const PAIR_CANARIES: u8 = 32;
 /// A binding of the generation names an admission that is on
 /// ([`Engine::admit`]).
 pub(crate) const ADMISSIONS: u8 = 64;
+
+/// How a send told out of line reaches the tallies of sends
+/// (`Engine::tells`): one byte of two bits, the first for a tally that
+/// credits a send's remainder and the second for an admission's lines. A
+/// document of neither and a document of the first alone each take a
+/// road that holds no instruction of the lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Tells {
+    /// Each tally takes the send whole.
+    Whole = 0,
+    /// One of the tallies credits a send's remainder: the holding the
+    /// send's decision states is read once, and each tally takes the
+    /// send by it.
+    Holding = 1,
+    /// The lines of an admission take the send behind the tallies, which
+    /// take it whole.
+    #[cfg(feature = "in-process")]
+    Lines = 2,
+    /// The lines of an admission take the send behind the tallies, which
+    /// take it by the holding its decision states.
+    #[cfg(feature = "in-process")]
+    LinesHolding = 3,
+}
 
 /// Which of a profile's leading stages are ranks, read once when the engine
 /// is built: a stage that writes levels ([`ScoreSpread::Levels`]) and whose
@@ -8449,7 +8495,7 @@ impl Engine {
             takers,
             sent_credits: Vec::new(),
             one_whole_count: false,
-            credits_remainder: false,
+            tells: Tells::Whole,
             #[cfg(feature = "in-process")]
             admitted: None,
             #[cfg(feature = "in-process")]
@@ -9079,7 +9125,7 @@ impl Engine {
                     reads
                 }
             })
-            .unwrap_or_else(|| self.asked_reads(model, phase));
+            .unwrap_or_else(|| self.asked_reads(model, phase, SHADOWED));
         match phase {
             Phase::Decode | Phase::Encode => {
                 let (needs, pair) = self.pair_side::<SHADOWED>(model, phase);
@@ -9168,12 +9214,29 @@ impl Engine {
     /// at the build, at a keep and for the engine that hears on.
     pub(crate) fn count_sends(&mut self) {
         let credits = |count: &Arc<DispatchCredit>| count.credits_remainder();
-        self.credits_remainder = self.sent_credits.iter().any(credits);
+        let holding = self.sent_credits.iter().any(credits);
         // An admission's lines take each send behind the tallies, out of
-        // line with them.
-        self.one_whole_count = self.sent_credits.len() == 1
-            && !self.credits_remainder
-            && self.seat_flags & ADMISSIONS == 0;
+        // line with them and on a road of their own.
+        let lines = self.seat_flags & ADMISSIONS != 0;
+        self.tells = match (lines, holding) {
+            (false, false) => Tells::Whole,
+            (false, true) => Tells::Holding,
+            #[cfg(feature = "in-process")]
+            (true, false) => Tells::Lines,
+            #[cfg(feature = "in-process")]
+            (true, true) => Tells::LinesHolding,
+            // No build without the engine over worker lists turns an
+            // admission on.
+            #[cfg(not(feature = "in-process"))]
+            (true, holding) => {
+                if holding {
+                    Tells::Holding
+                } else {
+                    Tells::Whole
+                }
+            }
+        };
+        self.one_whole_count = self.sent_credits.len() == 1 && !holding && !lines;
     }
 
     /// `hears` with the dispatch a count of sends takes. A count takes a
@@ -9796,10 +9859,11 @@ impl Engine {
     /// their holders by the request ([`Self::names_by_request`]) the word
     /// that says so ([`Self::BY_REQUEST`]). A model one of whose bindings
     /// names a canary beside a request field has a word of its own
-    /// ([`Self::SECOND_BY_REQUEST`]). No one binding takes such a model's
-    /// every request, so the lookup of the model alone misses, and the
-    /// word is found on that miss: a model one binding takes whole pays
-    /// nothing for it.
+    /// ([`Self::SECOND_BY_REQUEST`]), and so has one whose binding names a
+    /// single's shadow there ([`Self::SHADOW_BY_REQUEST`]). No one binding
+    /// takes such a model's every request, so the lookup of the model
+    /// alone misses, and the word is found on that miss: a model one
+    /// binding takes whole pays nothing for it.
     #[cfg(feature = "in-process")]
     pub(crate) fn list_word_at(
         &self,
@@ -10997,7 +11061,10 @@ impl Engine {
             return Some(decision);
         };
         pick.session_verdict = SessionVerdict::Pinned;
-        match self.sessions.claim(key, pins, first, facts.now_micros) {
+        match self
+            .sessions
+            .claim(key, pins, first, facts.now_micros, rule)
+        {
             Claim::Made(id) => pick.session_verdict = SessionVerdict::Claimed(id),
             // A full table records nothing of the key: the pick says no
             // verdict, and its commit passes the table by.
@@ -11080,7 +11147,16 @@ impl Engine {
         if !column_fits(facts.affinity, candidates) {
             return shed(ShedReason::PolicyDeclined, AFFINITY_COLUMN, bare);
         }
-        let Some((entry, index, profile)) = self.resolve_of(facts, facts.phase) else {
+        // The keeping entry by a request asks its one lookup for the place
+        // of the binding too, and keeps it below for the request's shadow.
+        // Every other entry runs the lookup it ran.
+        let found = if KEEPS && CANARY == ASKED {
+            self.resolve_placed_of(facts, facts.phase)
+        } else {
+            let found = self.resolve_of(facts, facts.phase);
+            found.map(|(entry, index, profile)| (None, entry, index, profile))
+        };
+        let Some((at, entry, index, profile)) = found else {
             return shed(ShedReason::PolicyDeclined, BINDING, bare);
         };
         binding_labels::debug_assert_held(entry.labels, candidates, cx);
@@ -11115,6 +11191,12 @@ impl Engine {
                 #[cfg(feature = "in-process")]
                 if taken.is_some() {
                     scratch.first_alone(false);
+                }
+                // A request its canary leaves is the binding's own
+                // profile's: the keeping entry keeps the binding's place,
+                // and the request's shadow reads its binding there.
+                if KEEPS && taken.is_none() {
+                    scratch.found = at;
                 }
                 taken
             }
@@ -11324,6 +11406,13 @@ impl Engine {
     /// Returns `None` where the phase resolves to no shadow. When the live
     /// and shadow profiles need different sets of named affinity rows,
     /// supply the affinity column.
+    ///
+    /// The binding is the one the request's model and phase resolve to.
+    /// Under a document a binding of which matches by a fact of the
+    /// request, no one binding answers for a model whose first binding asks
+    /// such a fact, and this call answers `None` for it. The engine over
+    /// worker lists asks the shadow of the binding its live decision found
+    /// for the request there.
     pub fn shadow(
         &self,
         facts: &RequestFacts<'_>,
@@ -11332,19 +11421,49 @@ impl Engine {
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Option<Decision> {
-        self.shadow_as::<false>(facts, pool, candidates, cx, scratch)
+        self.shadow_as::<false, false>(facts, pool, candidates, cx, scratch)
+    }
+
+    /// [`Self::shadow`] for a request whose live decision found its binding
+    /// by the request and kept the place
+    /// ([`Self::decide_keeping_by_request`]): the shadow of the binding at
+    /// that place decides, and no binding is looked up again. `None` where
+    /// that decision kept no place ([`Self::shadow_found`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn shadow_kept(
+        &self,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        candidates: &[Candidate],
+        cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+    ) -> Option<Decision> {
+        self.shadow_as::<false, true>(facts, pool, candidates, cx, scratch)
+    }
+
+    /// The shadow word of the binding the last keeping decision by a
+    /// request found with `scratch` ([`Self::decide_keeping_by_request`]),
+    /// as [`Self::shadow_at`] says it. `None` where that binding names no
+    /// shadow, where its canary took the request, and where no binding took
+    /// it: a shadow's answer is held against the binding's own profile's,
+    /// so a request the canary decides asks none.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn shadow_found(&self, scratch: &Scratch) -> Option<(u32, ShadowRows)> {
+        self.shadow_at(scratch.found?)
     }
 
     /// [`Self::shadow`]. `OPEN` is the run of a shadow profile that shows
     /// its rows to a plugin, under its open scope ([`Self::shadow_shown`]):
-    /// the same decision, with no scope left to open.
+    /// the same decision, with no scope left to open. `FOUND` is the run
+    /// behind a live decision that kept the place of the request's binding
+    /// ([`Self::shadow_kept`]): the binding is read at that place.
     ///
-    /// In line in its two callers. A shadow profile that shows its rows to
-    /// no plugin runs the code it ran, and each answer is written where
-    /// its caller reads it: an answer handed back through one more
-    /// function is copied once more.
+    /// In line in its callers. A shadow profile that shows its rows to no
+    /// plugin runs the code it ran, and each answer is written where its
+    /// caller reads it: an answer handed back through one more function is
+    /// copied once more.
     #[inline(always)]
-    fn shadow_as<const OPEN: bool>(
+    fn shadow_as<const OPEN: bool, const FOUND: bool>(
         &self,
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
@@ -11355,8 +11474,14 @@ impl Engine {
         let (model, phase) = (facts.model, facts.phase);
         // The request's own binding and its shadow's placing beside it: by
         // the table where the engine holds one, and by a walk of the two
-        // together where it holds none.
+        // together where it holds none. Behind a live decision that kept
+        // the place of the binding it found, the two are read at that
+        // place.
         let (entry, placing) = match &self.by_model {
+            _ if FOUND => {
+                let at = scratch.found? as usize;
+                (self.bindings.get(at)?, self.shadow_placing.get(at)?)
+            }
             Some(by_model) => {
                 let at = by_model.find(&self.bindings, model, phase)?;
                 (self.bindings.get(at)?, self.shadow_placing.get(at)?)
@@ -11409,7 +11534,7 @@ impl Engine {
             // A profile that shows its rows to a plugin decides out of
             // line, and comes back here under its open scope.
             if !OPEN && marks.scoped() {
-                return self.shadow_shown(index, facts, pool, candidates, cx, scratch);
+                return self.shadow_shown::<FOUND>(index, facts, pool, candidates, cx, scratch);
             }
             // Under no scope the compare told an assignment that places.
             if (!OPEN || marks.by_assignment()) && rule.is_none() {
@@ -11488,10 +11613,10 @@ impl Engine {
     /// holds.
     ///
     /// Cold and out of line: a shadow profile that shows its rows to no
-    /// plugin holds none of it.
+    /// plugin holds none of it. `FOUND` is its caller's ([`Self::shadow_as`]).
     #[cold]
     #[inline(never)]
-    fn shadow_shown(
+    fn shadow_shown<const FOUND: bool>(
         &self,
         index: u16,
         facts: &RequestFacts<'_>,
@@ -11523,7 +11648,7 @@ impl Engine {
         // scopes close, on an unwinding path too.
         let _run = ShadowRun::enter();
         let _opened = self.profiles[usize::from(index)].open(facts, candidates, pool);
-        self.shadow_as::<true>(facts, pool, candidates, cx, scratch)
+        self.shadow_as::<true, FOUND>(facts, pool, candidates, cx, scratch)
     }
 
     /// What the request of `facts` has left for the plugins of the shadow
@@ -11894,7 +12019,8 @@ impl Engine {
                     return decision;
                 }
                 let claim = if WRITE_SESSIONS {
-                    self.sessions.claim(key, pins, first, facts.now_micros)
+                    self.sessions
+                        .claim(key, pins, first, facts.now_micros, rule)
                 } else if handed && found.stood {
                     // The live decision's claim was not taken: its shadow
                     // reads the pins the table held there against its own

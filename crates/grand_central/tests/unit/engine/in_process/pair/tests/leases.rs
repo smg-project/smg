@@ -651,6 +651,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
             |_| true,
             SessionCountedUnder::default,
             &|_| None,
+            false,
             None,
             (),
             &|(), outcome| outcome,
@@ -684,6 +685,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         |_| true,
         SessionCountedUnder::default,
         &|_| None,
+        false,
         None,
         (),
         &|(), outcome| outcome,
@@ -728,7 +730,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         |_| true,
         SessionCountedUnder::default,
         &|_| None,
-        None,
+        false,
     );
     assert!(issued.lease.is_some(), "the leasing form issues the decode");
     assert_eq!(alone.picked(&again), leasing.picked(&issued.decision));
@@ -772,6 +774,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
                 |_| true,
                 SessionCountedUnder::default,
                 &|_| None,
+                false,
                 None,
                 (),
                 &|(), outcome| outcome,
@@ -788,7 +791,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
                 |_| true,
                 SessionCountedUnder::default,
                 &|_| None,
-                None,
+                false,
             ),
         };
         assert!(matches!(&declined.decision, Decision::Shed(shed) if shed.emptied_by == WIRES));

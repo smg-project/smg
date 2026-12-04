@@ -60,7 +60,7 @@ fn a_claim_renamed_with_its_worker_is_confirmed_or_withdrawn_by_its_lease() {
     let table = SessionTable::new(ORIGINAL.sweep_micros);
     for key in [7, 8] {
         assert_eq!(table.lookup(s(key), 10, &ORIGINAL), [WorkerId(0); 2]);
-        let claim = table.claim(s(key), [WorkerId(0); 2], WorkerId(1), 0);
+        let claim = table.claim(s(key), [WorkerId(0); 2], WorkerId(1), 0, &ORIGINAL);
         assert_eq!(claim, Claim::Made(WorkerId(1)));
     }
     table.rename_worker(WorkerId(1), WorkerId(11));
@@ -167,7 +167,7 @@ fn a_claim_on_the_id_a_worker_had_pins_the_id_that_stands() {
         let claims = [(1, 1, 11), (2, 1, 11), (3, 3, 13), (4, 3, 13)];
         for (key, had, stands) in claims {
             assert_eq!(table.lookup(s(key), 10, &rule), [WorkerId(0); 2]);
-            let claim = table.claim(s(key), [WorkerId(0); 2], WorkerId(had), 0);
+            let claim = table.claim(s(key), [WorkerId(0); 2], WorkerId(had), 0, &rule);
             assert_eq!(
                 claim,
                 Claim::Made(WorkerId(had)),
@@ -220,7 +220,7 @@ fn a_claim_on_a_worker_pinned_under_the_id_that_stands_writes_nothing() {
         table.rename_worker(WorkerId(1), WorkerId(11));
         let pins = [WorkerId(11), WorkerId(0)];
         assert_eq!(table.lookup(s(1), 20, &rule), pins);
-        let claim = table.claim(s(1), pins, WorkerId(1), 0);
+        let claim = table.claim(s(1), pins, WorkerId(1), 0, &rule);
         assert_eq!(claim, Claim::Standing(WorkerId(1), pins));
         assert_eq!(table.pins(s(1)), Some(pins), "nothing is written");
         // The request's dispatch on its pick is one on the pin.
@@ -249,7 +249,7 @@ fn a_moved_claim_on_the_id_a_worker_had_pins_the_id_that_stands() {
         let table = SessionTable::new(rule.sweep_micros);
         for key in [1, 2, 3] {
             table.lookup(s(key), 10, &rule);
-            let claim = table.claim(s(key), [WorkerId(0); 2], WorkerId(5), 0);
+            let claim = table.claim(s(key), [WorkerId(0); 2], WorkerId(5), 0, &rule);
             assert_eq!(claim, Claim::Made(WorkerId(5)));
         }
         table.rename_worker(WorkerId(1), WorkerId(11));
@@ -287,7 +287,7 @@ fn a_moved_claim_on_the_id_a_worker_had_pins_the_id_that_stands() {
         table.dispatched(s(4), SessionVerdict::Pinned, WorkerId(11), 0);
         let pins = [WorkerId(11), WorkerId(0)];
         assert_eq!(
-            table.claim(s(4), pins, WorkerId(5), 0),
+            table.claim(s(4), pins, WorkerId(5), 0, &rule),
             Claim::Made(WorkerId(5))
         );
         let verdict = table.move_claim(s(4), WorkerId(5), WorkerId(1), 0);
@@ -319,7 +319,7 @@ fn a_claim_behind_the_rename_of_the_keys_own_pin_answers_the_renamed_pin() {
         assert_eq!(seen, [WorkerId(5), WorkerId(0)]);
         table.rename_worker(WorkerId(5), WorkerId(15));
         let renamed = [WorkerId(15), WorkerId(0)];
-        let claim = table.claim(s(1), seen, WorkerId(2), 0);
+        let claim = table.claim(s(1), seen, WorkerId(2), 0, &rule);
         assert_eq!(claim, Claim::Standing(WorkerId(15), renamed));
         assert_eq!(table.pins(s(1)), Some(renamed), "nothing is claimed");
         table.dispatched(s(1), SessionVerdict::Pinned, WorkerId(2), 0);
@@ -364,7 +364,7 @@ fn a_claim_beside_a_pin_the_renames_walk_has_yet_to_reach_takes_the_walks_step()
         for (key, held, read, stands) in orders {
             let pins = [WorkerId(held), WorkerId(0)];
             assert_eq!(table.lookup(s(key), 20, &rule), pins);
-            let claim = table.claim(s(key), pins, WorkerId(read), 0);
+            let claim = table.claim(s(key), pins, WorkerId(read), 0, &rule);
             let led = [WorkerId(stands), WorkerId(0)];
             assert_eq!(claim, Claim::Standing(WorkerId(read), led), "key {key}");
             assert_eq!(table.pins(s(key)), Some(led), "key {key}: the step alone");
@@ -402,7 +402,7 @@ fn a_moved_claim_beside_a_pin_the_renames_walk_has_yet_to_reach_takes_the_walks_
         let pins = [WorkerId(11), WorkerId(0)];
         // The decision claims another prefill, then pairs on the
         // worker under its first id, the second rename half walked.
-        let claim = table.claim(s(1), pins, WorkerId(5), 0);
+        let claim = table.claim(s(1), pins, WorkerId(5), 0, &rule);
         assert_eq!(claim, Claim::Made(WorkerId(5)));
         table.remember(WorkerId(11), WorkerId(21));
         let verdict = table.move_claim(s(1), WorkerId(5), WorkerId(1), 0);
@@ -430,7 +430,10 @@ fn a_refusal_on_a_key_with_a_slot_free_takes_no_renames_step() {
     let table = SessionTable::new(RULE.sweep_micros);
     // Every target refused the commit of the decision that claimed 9.
     let seen = table.lookup(s(1), 10, &RULE);
-    assert_eq!(table.claim(s(1), seen, id(9), 10), Claim::Made(id(9)));
+    assert_eq!(
+        table.claim(s(1), seen, id(9), 10, &RULE),
+        Claim::Made(id(9))
+    );
     assert_eq!(table.move_claim(s(1), id(9), id(0), 10), pinned);
     table.lookup(s(1), 20, &RULE);
     table.dispatched(s(1), pinned, id(1), 20);
@@ -503,7 +506,7 @@ fn a_key_that_holds_one_worker_twice_is_walked_by_its_first_write_that_asks() {
             let served = [WorkerId(11), WorkerId(0)];
             // The decision read the row that replaced the worker's,
             // ahead of the table's word of that rename.
-            let claim = table.claim(s(1), served, WorkerId(21), 0);
+            let claim = table.claim(s(1), served, WorkerId(21), 0, &rule);
             assert_eq!(claim, Claim::Made(WorkerId(21)), "{said:?}");
             // The rename's first half: remembered, the shards not
             // yet walked.
@@ -537,7 +540,7 @@ fn a_mark_whose_pin_a_respill_dropped_goes_where_a_rename_brings_a_pin_under_it(
     table.lookup(s(1), 10, &ORIGINAL);
     table.dispatched(s(1), SessionVerdict::Pinned, WorkerId(1), 0);
     let served = [WorkerId(1), WorkerId(0)];
-    let claim = table.claim(s(1), served, WorkerId(11), 0);
+    let claim = table.claim(s(1), served, WorkerId(11), 0, &ORIGINAL);
     assert_eq!(claim, Claim::Made(WorkerId(11)));
     table.respilled(s(1), WorkerId(2), 0);
     assert_eq!(table.pins(s(1)), Some([WorkerId(2), WorkerId(1)]));
@@ -562,7 +565,7 @@ fn a_respill_ahead_of_the_tables_word_drops_the_served_pin_under_latest() {
     table.lookup(s(1), 10, &RULE);
     table.dispatched(s(1), SessionVerdict::Pinned, WorkerId(1), 0);
     let served = [WorkerId(1), WorkerId(0)];
-    let claim = table.claim(s(1), served, WorkerId(11), 0);
+    let claim = table.claim(s(1), served, WorkerId(11), 0, &RULE);
     assert_eq!(claim, Claim::Made(WorkerId(11)));
     table.respilled(s(1), WorkerId(2), 0);
     assert_eq!(table.pins(s(1)), Some([WorkerId(2), WorkerId(11)]));
@@ -591,7 +594,7 @@ fn a_moved_claim_of_a_key_that_holds_one_worker_twice_is_read_on_the_walked_entr
             table.dispatched(s(1), SessionVerdict::Pinned, WorkerId(1), 0);
             table.rename_worker(WorkerId(1), WorkerId(11));
             let served = [WorkerId(11), WorkerId(0)];
-            let claim = table.claim(s(1), served, WorkerId(21), 0);
+            let claim = table.claim(s(1), served, WorkerId(21), 0, &rule);
             assert_eq!(claim, Claim::Made(WorkerId(21)), "{said:?}");
             table.remember(WorkerId(11), WorkerId(21));
             let verdict = table.move_claim(s(1), WorkerId(21), WorkerId(paired), 0);
@@ -625,7 +628,7 @@ fn a_dispatch_on_a_claims_lease_meets_the_keys_pin_of_its_worker_inside_the_walk
     table.lookup(s(1), 10, &ORIGINAL);
     table.dispatched(s(1), SessionVerdict::Pinned, WorkerId(1), 0);
     let served = [WorkerId(1), WorkerId(0)];
-    let claim = table.claim(s(1), served, WorkerId(11), 0);
+    let claim = table.claim(s(1), served, WorkerId(11), 0, &ORIGINAL);
     assert_eq!(claim, Claim::Made(WorkerId(11)));
     table.respilled(s(1), WorkerId(2), 0);
     assert_eq!(table.pins(s(1)), Some([WorkerId(2), WorkerId(1)]));
@@ -659,7 +662,7 @@ fn a_claim_whose_step_renames_a_pin_answers_the_renamed_pin() {
         table.remember(WorkerId(1), WorkerId(11));
         let read = [WorkerId(1), WorkerId(0)];
         assert_eq!(table.lookup(s(1), 20, &rule), read);
-        let claim = table.claim(s(1), read, WorkerId(2), 0);
+        let claim = table.claim(s(1), read, WorkerId(2), 0, &rule);
         let led = [WorkerId(11), WorkerId(0)];
         assert_eq!(claim, Claim::Standing(WorkerId(11), led));
         assert_eq!(table.pins(s(1)), Some(led), "nothing is claimed");
@@ -681,12 +684,12 @@ fn a_claim_whose_step_makes_two_pins_one_answers_its_own_pick() {
         // Ahead of the table's word: a claim on the row that
         // replaced the worker's.
         let served = [WorkerId(1), WorkerId(0)];
-        let claim = table.claim(s(1), served, WorkerId(11), 0);
+        let claim = table.claim(s(1), served, WorkerId(11), 0, &rule);
         assert_eq!(claim, Claim::Made(WorkerId(11)));
         let read = table.lookup(s(1), 20, &rule);
         assert!(read.contains(&WorkerId(1)) && read.contains(&WorkerId(11)));
         table.remember(WorkerId(1), WorkerId(11));
-        let claim = table.claim(s(1), read, WorkerId(2), 0);
+        let claim = table.claim(s(1), read, WorkerId(2), 0, &rule);
         let one = [WorkerId(11), WorkerId(0)];
         assert_eq!(claim, Claim::Standing(WorkerId(2), one));
         assert_eq!(table.pins(s(1)), Some(one), "nothing is claimed");
@@ -730,7 +733,7 @@ fn a_claim_on_pins_that_moved_names_the_newcomer_by_the_id_that_stands() {
         for (key, _, walked) in keys {
             let walked = walked.map(WorkerId);
             assert_ne!(table.pins(s(key)), Some(walked), "key {key} is not walked");
-            let claim = table.claim(s(key), read, WorkerId(2), 0);
+            let claim = table.claim(s(key), read, WorkerId(2), 0, &rule);
             assert_eq!(claim, Claim::Standing(WorkerId(11), walked), "key {key}");
             assert_eq!(
                 table.pins(s(key)),
@@ -780,7 +783,7 @@ fn a_claim_on_pins_the_step_makes_the_ones_read_again_meets_its_workers_pin() {
         // The rename back by its first half: remembered, the shards
         // not yet walked.
         table.remember(WorkerId(11), WorkerId(1));
-        let claim = table.claim(s(1), read, WorkerId(3), 0);
+        let claim = table.claim(s(1), read, WorkerId(3), 0, &rule);
         assert_eq!(claim, Claim::Standing(WorkerId(3), read));
         assert_eq!(table.pins(s(1)), Some(read), "the step alone");
         // The request's commit on an alternate withdraws nothing.
@@ -816,7 +819,7 @@ fn a_claim_on_pins_the_step_makes_the_ones_read_again_is_taken_for_a_new_worker(
         // The rename back by its first half: remembered, the shards
         // not yet walked.
         table.remember(WorkerId(11), WorkerId(1));
-        let claim = table.claim(s(1), read, WorkerId(2), 0);
+        let claim = table.claim(s(1), read, WorkerId(2), 0, &rule);
         assert_eq!(claim, Claim::Made(WorkerId(2)));
         let claimed = match rule.recovery {
             Recovery::Latest => [WorkerId(2), WorkerId(1)],
@@ -855,7 +858,7 @@ fn a_claim_of_a_pin_read_under_an_id_its_worker_had_is_no_claim() {
         // The rename by its first half: remembered, the shards not
         // yet walked.
         table.remember(WorkerId(1), WorkerId(11));
-        let claim = table.claim(s(1), read, WorkerId(1), 0);
+        let claim = table.claim(s(1), read, WorkerId(1), 0, &rule);
         assert_eq!(claim, Claim::Standing(WorkerId(1), read));
         assert_eq!(table.pins(s(1)), Some(read), "no step and no write");
         table.rename_worker(WorkerId(1), WorkerId(11));
@@ -896,7 +899,7 @@ fn a_claim_of_a_pin_its_decision_read_is_no_claim_behind_a_renames_step() {
         // The rename back by its first half: remembered, the shards
         // not yet walked.
         table.remember(WorkerId(11), WorkerId(1));
-        let claim = table.claim(s(1), read, WorkerId(1), 0);
+        let claim = table.claim(s(1), read, WorkerId(1), 0, &rule);
         assert_eq!(claim, Claim::Standing(WorkerId(1), read));
         assert_eq!(table.pins(s(1)), Some(read), "the step alone");
         // A commit elsewhere that names a claim finds no mark.
@@ -928,12 +931,12 @@ fn a_claim_made_one_with_the_keys_pin_by_a_rename_is_confirmed() {
         table.lookup(s(1), 10, &rule);
         table.dispatched(s(1), SessionVerdict::Pinned, WorkerId(1), 0);
         let served = [WorkerId(1), WorkerId(0)];
-        let claim = table.claim(s(1), served, WorkerId(11), 0);
+        let claim = table.claim(s(1), served, WorkerId(11), 0, &rule);
         assert_eq!(claim, Claim::Made(WorkerId(11)));
         // Key 2 is claimed on the worker and served on the row that
         // replaced it.
         table.lookup(s(2), 10, &rule);
-        let claim = table.claim(s(2), [WorkerId(0); 2], WorkerId(1), 0);
+        let claim = table.claim(s(2), [WorkerId(0); 2], WorkerId(1), 0, &rule);
         assert_eq!(claim, Claim::Made(WorkerId(1)));
         table.dispatched(s(2), SessionVerdict::Pinned, WorkerId(11), 0);
         table.rename_worker(WorkerId(1), WorkerId(11));
@@ -960,7 +963,7 @@ fn a_claim_made_one_with_the_keys_pin_by_a_rename_is_confirmed() {
 fn a_claims_commit_elsewhere_inside_the_renames_walk_withdraws_it() {
     let table = SessionTable::new(ORIGINAL.sweep_micros);
     table.lookup(s(9), 10, &ORIGINAL);
-    let claim = table.claim(s(9), [WorkerId(0); 2], WorkerId(1), 0);
+    let claim = table.claim(s(9), [WorkerId(0); 2], WorkerId(1), 0, &ORIGINAL);
     assert_eq!(claim, Claim::Made(WorkerId(1)));
     // The rename's first half: remembered, the shard not yet walked.
     table.remember(WorkerId(1), WorkerId(11));
@@ -976,7 +979,7 @@ fn a_claims_commit_elsewhere_inside_the_renames_walk_withdraws_it() {
 fn a_claim_renamed_ahead_of_the_bound_is_withdrawn_by_its_commit() {
     let table = SessionTable::new(ORIGINAL.sweep_micros);
     table.lookup(s(9), 10, &ORIGINAL);
-    let claim = table.claim(s(9), [WorkerId(0); 2], WorkerId(1), 0);
+    let claim = table.claim(s(9), [WorkerId(0); 2], WorkerId(1), 0, &ORIGINAL);
     assert_eq!(claim, Claim::Made(WorkerId(1)));
     table.rename_worker(WorkerId(1), WorkerId(11));
     let bound = RENAMED_WORKERS as u64;
@@ -997,7 +1000,7 @@ fn a_claim_renamed_ahead_of_the_bound_is_withdrawn_by_its_commit() {
 fn a_claim_renamed_ahead_of_the_bound_is_confirmed_by_its_dispatch() {
     let table = SessionTable::new(ORIGINAL.sweep_micros);
     table.lookup(s(9), 10, &ORIGINAL);
-    let claim = table.claim(s(9), [WorkerId(0); 2], WorkerId(1), 0);
+    let claim = table.claim(s(9), [WorkerId(0); 2], WorkerId(1), 0, &ORIGINAL);
     assert_eq!(claim, Claim::Made(WorkerId(1)));
     table.rename_worker(WorkerId(1), WorkerId(11));
     let bound = RENAMED_WORKERS as u64;

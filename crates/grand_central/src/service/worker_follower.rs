@@ -731,6 +731,12 @@ async fn kept<G: Generation>(
 /// that error. A watch that ends with none opens again after the place the
 /// watcher holds: at once where the stream brought it to a place, behind
 /// the wait where it did not.
+///
+/// Each event is taken with the link in hand
+/// ([`next_lifting`](crate::service::watcher::WatchStream::next_lifting)):
+/// where the host says its breaker vetoes over the link, the veto of a
+/// worker whose breaker lets a request through again is lifted behind the
+/// lay of that worker's event, or of a snapshot's last page.
 async fn follow<G: Generation>(
     link: &Link,
     watcher: &mut Watcher<G>,
@@ -749,7 +755,9 @@ async fn follow<G: Generation>(
         // cannot land does not spin.
         let mut placed = false;
         loop {
-            match following.next().await {
+            // Behind each event's lay the link's breaker veto is lifted on
+            // a worker whose breaker lets a request through again.
+            match following.next_lifting(link).await {
                 Ok(true) => {}
                 // The controller ended the stream with no error: the next
                 // one goes on after the place.

@@ -338,11 +338,12 @@ fn a_stored_workers_demand_facts_are_lent_and_hold_a_retry_to_its_runtime() {
 }
 
 /// A registration that changes the runtime a stored worker states is
-/// read by the decisions behind it. The door starts another life for
-/// the worker, and the holder lends the new life's
-/// statement under its id: a retry that demands the new runtime lands
-/// on the new life, and one that demands the old runtime is shed under
-/// the stage `wires`, as no worker states it any more.
+/// read by the decisions behind it. The door writes the row in place,
+/// and the holder lends the new statement under the worker's id, in the
+/// registry's next generation and with no publication by the store. A retry
+/// that demands the new runtime lands on the worker, and one that demands
+/// the old runtime is shed under the stage `wires`, as no worker states
+/// it any more. A list cut ahead of the write keeps the old statement.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_registration_that_changes_a_runtime_moves_the_retries_that_demand_it() {
@@ -405,25 +406,33 @@ fn a_registration_that_changes_a_runtime_moves_the_retries_that_demand_it() {
     let Ok(MembershipWriteOutcome::Registered(first)) = wrote else {
         panic!("the first registration is a join: {wrote:?}");
     };
-    // Its checks are on: its connect signal makes the first life ready.
+    // Its checks are on: its connect signal makes the row ready.
     let row = replica.objects.read_row(first).expect("the registered row");
     replica
         .objects
         .connect_row(&replica.store, first, row.revision);
-    assert_eq!(lends(&replica).1, [(Some(first), 7)]);
+    let (ahead, stated) = lends(&replica);
+    assert_eq!(stated, [(Some(first), 7)]);
     assert_eq!(retry(&replica, 7), Ok(Some(first)));
     assert_eq!(retry(&replica, 9), unstated);
 
     // The same worker registers again and states another runtime: the
-    // rule hands the first life's status on to the next.
+    // row is written in place, under the worker's id.
+    let world = replica.store.snapshot();
     let wrote = registers(9);
-    let Ok(MembershipWriteOutcome::Another { old, new }) = wrote else {
-        panic!("a changed runtime is another life: {wrote:?}");
-    };
-    assert_eq!(old, first);
-    assert_eq!(lends(&replica).1, [(Some(new), 9)], "under the new id");
-    assert_eq!(retry(&replica, 9), Ok(Some(new)));
+    assert_eq!(wrote, Ok(MembershipWriteOutcome::InPlace(first)));
+    assert_eq!(lends(&replica).1, [(Some(first), 9)], "under the same id");
+    assert_eq!(retry(&replica, 9), Ok(Some(first)));
     assert_eq!(retry(&replica, 7), unstated);
+    // No publication of the store carried the statement to those
+    // decisions.
+    assert!(Arc::ptr_eq(&replica.store.snapshot(), &world));
+    // A list cut ahead of the write keeps what its generation read: a
+    // decision that took it there decides over the old statement.
+    let kept = replica.objects.lent(&ahead, Role::Single);
+    let kept = kept.facts.expect("the holder lends facts");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].demands.runtime, 7);
 }
 
 /// One side alone is no pair: the holder makes no member and does not run

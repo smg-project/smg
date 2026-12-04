@@ -120,11 +120,10 @@ fn an_admission_that_is_off_validates_and_is_written_back_as_written() {
 /// `enabled`, and a host that holds no request is told so at an `enforce`.
 /// Under a host that states bands the engine over worker lists runs
 /// `log-only`. A build without that engine runs no admission: one that is
-/// on is refused there as not in this build. A host that says
-/// `keying_by_binding` keeps that refusal under either build, word for
-/// word: the word stands in for a gateway and the standalone service,
-/// which both say it, and the piece that lets a gateway read an admission
-/// takes the stand-in out.
+/// on is refused there as not in this build. A host whose load reports
+/// restate no line keeps that refusal under either build, word for word:
+/// the standalone controller is one. A host that says `keying_by_binding`,
+/// as a gateway does, is answered as any other.
 #[test]
 fn an_admission_that_is_on_is_refused_by_what_its_host_lacks() {
     let on = |mode: &str| holding(admission(json!({ "enabled": true, "mode": mode })));
@@ -151,20 +150,25 @@ fn an_admission_that_is_on_is_refused_by_what_its_host_lacks() {
         let told = lacks("admissions.held.enabled", ADMISSION_ON);
         assert_eq!(refused(&on("log-only"), &bands), told);
     }
-    // A host that says `keying_by_binding` is answered as before the
-    // engine ran an admission: `enforce` by what the host lacks, and then
-    // either mode by the one refusal of an admission that is on.
+    // A host that says `keying_by_binding`, as a gateway does, runs
+    // `log-only` like any other.
     let keyed = || {
         StageRegistry::builtin()
             .stating_priorities()
             .keying_by_binding()
     };
-    let told = lacks("admissions.held.mode", ENFORCE_WITH_NO_HOLD);
-    assert_eq!(refused(&on("enforce"), &keyed()), told);
-    let told = lacks("admissions.held.enabled", ADMISSION_ON);
-    assert_eq!(refused(&on("log-only"), &keyed()), told);
     #[cfg(feature = "in-process")]
-    assert_eq!(refused(&on("enforce"), &keyed().holding_requests()), told);
+    assert!(on("log-only").validate_in(&keyed(), &[]).is_ok());
+    // A host whose load reports restate no line is answered as before the
+    // engine ran an admission: `enforce` by what the host lacks, and then
+    // either mode by the one refusal of an admission that is on.
+    let unfed = || keyed().without_restated_lines();
+    let told = lacks("admissions.held.mode", ENFORCE_WITH_NO_HOLD);
+    assert_eq!(refused(&on("enforce"), &unfed()), told);
+    let told = lacks("admissions.held.enabled", ADMISSION_ON);
+    assert_eq!(refused(&on("log-only"), &unfed()), told);
+    #[cfg(feature = "in-process")]
+    assert_eq!(refused(&on("enforce"), &unfed().holding_requests()), told);
     // A fault of shape outranks what the build lacks.
     let misshapen = holding(admission(json!({ "enabled": true, "queue_size": 0 })));
     assert_eq!(

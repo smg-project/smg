@@ -1049,7 +1049,11 @@ fn apply_startup_worker_config(spec: &mut WorkerSpec, router_config: &RouterConf
     // engines on one socket set, and the worker registers as one worker per
     // engine. Only ZMQ URLs — dp_size on an HTTP/gRPC startup worker would
     // misread as a rank worker's.
-    if let Some(count) = router_config.zmq_engine_count.filter(|&n| n > 1) {
+    let engine_count = match (spec.worker_type, router_config.decode_zmq_engine_count) {
+        (WorkerType::Decode, Some(count)) => Some(count),
+        _ => router_config.zmq_engine_count,
+    };
+    if let Some(count) = engine_count.filter(|&n| n > 1) {
         if ConnectionMode::from_url(&spec.url) == Some(ConnectionMode::Zmq) {
             spec.dp_size = Some(count);
         }

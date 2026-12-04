@@ -565,9 +565,11 @@ struct Router {
     decode_policy: Option<PolicyType>,
     decode_selector: HashMap<String, String>,
     decode_urls: Option<Vec<String>>,
+    decode_zmq_engine_count: Option<usize>,
     disable_circuit_breaker: bool,
     disable_health_check: bool,
     disable_load_monitoring: bool,
+    disable_pd_admission: bool,
     disable_retries: bool,
     disable_tokenizer_autoload: bool,
     /// The `discovery` mapping, read by the same rules as
@@ -1439,6 +1441,7 @@ impl Router {
             .connection_mode(self.connection_mode)
             .startup_worker_runtime_type(startup_worker_runtime_type)
             .zmq_engine_count(self.zmq_engine_count)
+            .decode_zmq_engine_count(self.decode_zmq_engine_count)
             .zmq_startup_timeout_secs(self.zmq_startup_timeout_secs)
             .max_payload_size(self.max_payload_size)
             .request_timeout_secs(self.request_timeout_secs)
@@ -1466,6 +1469,7 @@ impl Router {
             .load_monitor_interval_secs(self.load_monitor_interval)
             .load_monitor_interval_ms(self.load_monitor_interval_ms)
             .pd_admission_wait_secs(self.pd_admission_wait_secs)
+            .disable_pd_admission(self.disable_pd_admission)
             .max_concurrent_requests(self.max_concurrent_requests)
             .queue_size(self.queue_size)
             .queue_timeout_secs(self.queue_timeout_secs)
@@ -1673,9 +1677,11 @@ impl Router {
         decode_policy = None,
         decode_selector = HashMap::new(),
         decode_urls = None,
+        decode_zmq_engine_count = None,
         disable_circuit_breaker = false,
         disable_health_check = false,
         disable_load_monitoring = false,
+        disable_pd_admission = false,
         disable_retries = false,
         disable_tokenizer_autoload = false,
         discovery = None,
@@ -1909,9 +1915,11 @@ impl Router {
         decode_policy: Option<PolicyType>,
         decode_selector: HashMap<String, String>,
         decode_urls: Option<Vec<String>>,
+        decode_zmq_engine_count: Option<usize>,
         disable_circuit_breaker: bool,
         disable_health_check: bool,
         disable_load_monitoring: bool,
+        disable_pd_admission: bool,
         disable_retries: bool,
         disable_tokenizer_autoload: bool,
         discovery: Option<Bound<'_, PyAny>>,
@@ -2201,9 +2209,11 @@ impl Router {
             decode_policy,
             decode_selector,
             decode_urls,
+            decode_zmq_engine_count,
             disable_circuit_breaker,
             disable_health_check,
             disable_load_monitoring,
+            disable_pd_admission,
             disable_retries,
             disable_tokenizer_autoload,
             discovery,

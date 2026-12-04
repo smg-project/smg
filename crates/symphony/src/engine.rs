@@ -128,6 +128,18 @@ struct Handed {
 /// engine keeps of such a call is this and a piece, however long the call.
 const HELD: usize = 1024;
 
+#[cfg(test)]
+thread_local! {
+    /// The bytes [`Engine::wrapping_tags`] looked at for prose before a closing tag: what that
+    /// question costs, for a test to count.
+    pub(crate) static PROSE_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The bytes after the `<` of a closing tag a wrapping stay holds while it reads one between a
+/// block's calls ([`Engine::wrapping_tags`]): a longer run that has not closed is the stay's
+/// text.
+const HELD_TAG: usize = 128;
+
 /// The bytes of the call region being assembled: how many the assembler took, how many its events
 /// have carried out, and the table's ignored terminals that arrived while it held bytes, each at
 /// the offset it arrived at. A syntax may hold bytes until it can place them (a header until its
@@ -171,6 +183,10 @@ struct Pending {
 struct Stay {
     begun: bool,
     held: Vec<Held>,
+    /// A closing tag being read between a block's calls, for a syntax whose calls are tags
+    /// ([`Engine::wrapping_tags`]): the bytes after its `<`, held while they can still spell
+    /// one, wherever the deltas cut them.
+    tag: Option<String>,
 }
 
 /// Bytes a stay holds, in the output's order: a trimmed stay's run after its last text that is not
@@ -346,10 +362,12 @@ pub(crate) trait CallAssembler: std::fmt::Debug + Send + Sync {
     /// call was not left open, and its end says `Closed`. `cut` says the output's end is a cut
     /// and not the model's own stop: a value that more bytes could have continued (a number)
     /// is whole at the stop alone. The XML syntax's call ends at the model's own stop too where
-    /// a parameter was written and every element the model opened is closed, since its closing
-    /// tag carries nothing of the arguments. Every other syntax closes a call with bytes of its
-    /// own, and one the output's end reaches before them is open.
-    fn ends_with_the_output(&self, _cut: bool) -> bool {
+    /// a parameter was written, every element the model opened is closed and every parameter
+    /// the function's schema lists as `required` is written, since its closing tag carries
+    /// nothing of the arguments. Every other syntax closes a call with bytes of its
+    /// own, and one the output's end reaches before them is open. `declared` is the request's
+    /// record, for a syntax whose answer reads the function's schema.
+    fn ends_with_the_output(&self, _cut: bool, _declared: &Declared) -> bool {
         false
     }
 
@@ -1104,6 +1122,7 @@ impl Engine {
                     self.wrapping(rest, MalformedReason::TextAfterTheArguments, out);
                 }
             }
+            Emits::Wrapper if self.reads_tags_between_calls() => self.wrapping_tags(text, out),
             Emits::Wrapper => self.wrapping(text, MalformedReason::TextBetweenCalls, out),
         }
     }
@@ -1152,6 +1171,155 @@ impl Engine {
         dropped.consume().for_each(drop);
         self.scratch = dropped.recycle();
         handed.held.clear();
+    }
+
+    /// Whether the syntax's calls are tags, so that a closing tag between a block's calls is
+    /// read as one ([`Self::wrapping_tags`]): the XML syntax's.
+    fn reads_tags_between_calls(&self) -> bool {
+        matches!(self.format.call_syntax(), Some(CallSyntax::Xml))
+    }
+
+    /// Text between a block's calls of a syntax whose calls are tags. A closing tag there, with
+    /// no text before it since the last call, names nothing open, since no call is, and is
+    /// ignored ([`Self::stray_close`]); everything else is text where the template only wraps
+    /// ([`Self::wrapping`]), as under any syntax, a closing tag after text of the stay
+    /// included: the model is writing prose there, and a tag in it is the prose's. A tag is
+    /// read across pieces: from its `</` the bytes are held while they can still spell one, up
+    /// to [`HELD_TAG`] after the `<`, so where the deltas cut it changes nothing, and bytes that
+    /// spell none after all, or run past the bound, are the stay's text, in the run they stand
+    /// in.
+    fn wrapping_tags<'d>(&mut self, text: Cow<'d, str>, out: &mut Events<'d>) {
+        let why = MalformedReason::TextBetweenCalls;
+        // Where the text of this piece not yet handed on starts, and where the tag being read
+        // began in it: a tag begun in an earlier piece has every byte so far held.
+        let mut plain = 0;
+        let mut began: Option<usize> = None;
+        // Whether prose was found in the run of this piece before a closing tag: once it is,
+        // no later tag of the piece asks again, and a run with none is handed on with the stray
+        // tag after it, so each byte is looked at once, however many tags follow it.
+        let mut prose = false;
+        for (at, c) in text.char_indices() {
+            let spells = match self.stay.tag.as_mut() {
+                None => {
+                    if c == '<' {
+                        self.stay.tag = Some(String::new());
+                        began = Some(at);
+                    }
+                    continue;
+                }
+                Some(tag) => {
+                    let spells = if tag.is_empty() {
+                        c == '/'
+                    } else {
+                        tagged::xml::is_tag_byte(c)
+                    };
+                    if spells {
+                        tag.push(c);
+                    }
+                    spells
+                }
+            };
+            if spells {
+                // A run past the bound is no tag's name: its bytes are the stay's text from
+                // here. Begun in this piece they stay in the run they stand in; held from an
+                // earlier one they go on as text.
+                if self
+                    .stay
+                    .tag
+                    .as_ref()
+                    .is_some_and(|tag| tag.len() > HELD_TAG)
+                {
+                    let tag = self.stay.tag.take().unwrap_or_default();
+                    if began.take().is_none() {
+                        self.wrapping(Cow::Owned(format!("<{tag}")), why, out);
+                        plain = at + c.len_utf8();
+                    }
+                }
+                continue;
+            }
+            let tag = self.stay.tag.take().unwrap_or_default();
+            let here = began.take();
+            let name = tag.strip_prefix('/').unwrap_or_default();
+            if c == '>' && !name.is_empty() && !name.contains('/') {
+                // A whole closing tag. After text of the stay it is the prose's, where the
+                // model wrote it: begun in this piece it stays in the run it stands in, begun
+                // in an earlier one the bytes held go on as text.
+                let before = here.unwrap_or(plain);
+                // The run since `plain` is the stay's prose once a byte of it is not whitespace.
+                if !self.stay.begun && !prose && plain < before {
+                    #[cfg(test)]
+                    PROSE_ASKED.with(|asked| asked.set(asked.get() + before - plain));
+                    prose = text[plain..before].contains(|c: char| !c.is_whitespace());
+                }
+                let in_prose = self.stay.begun || prose;
+                if in_prose {
+                    if here.is_none() {
+                        self.wrapping(Cow::Owned(format!("<{tag}>")), why, out);
+                        plain = at + c.len_utf8();
+                    }
+                    continue;
+                }
+                // With no text before it since the last call it names nothing open: the
+                // whitespace before it goes on, the tag is ignored.
+                if plain < before {
+                    self.wrapping(part(&text, plain..before), why, out);
+                }
+                self.stray_close(format!("<{tag}>"), out);
+                plain = at + c.len_utf8();
+                continue;
+            }
+            // No closing tag after all. Begun in this piece, its bytes stay in the run they
+            // stand in; begun in an earlier one, the bytes held are the stay's text.
+            if here.is_none() {
+                self.wrapping(Cow::Owned(format!("<{tag}")), why, out);
+                plain = at;
+            }
+            if c == '<' {
+                self.stay.tag = Some(String::new());
+                began = Some(at);
+            }
+        }
+        // What the piece ends on: text, or a tag still being read, whose bytes are held.
+        let end = match (&self.stay.tag, began) {
+            (Some(_), Some(began)) => began,
+            (Some(_), None) => plain,
+            (None, _) => text.len(),
+        };
+        if plain < end {
+            self.wrapping(part(&text, plain..end), why, out);
+        }
+    }
+
+    /// A closing tag between a block's calls of the XML syntax, with no text before it since
+    /// the last call: it names nothing open, since no call is, and is ignored as that syntax
+    /// ignores one between a call's members. It is counted by a
+    /// `Malformed { StrayClosingTag }` event of no bytes, the reason the XML syntax alone
+    /// gives, and its own bytes leave as a malformed call's, never content. The run the stay
+    /// held before it is the template's spacing around a tag, dropped as at any tag.
+    fn stray_close(&mut self, tag: String, out: &mut Events) {
+        self.end_stay(out);
+        out.push(Event::Malformed {
+            text: self.tokens.text(""),
+            why: MalformedReason::StrayClosingTag,
+        });
+        out.push(Event::Dropped {
+            text: self.tokens.text(tag),
+            why: DropReason::MalformedCall,
+        });
+    }
+
+    /// The bytes of a tag a wrapping stay was still reading when the stay ends or a marker the
+    /// table ignores arrives: they spelled no closing tag, and are the stay's text. Only a
+    /// wrapping stay of the XML syntax ever holds one, so its callers ask first, and every
+    /// other stay and table pays one test of a field for it.
+    fn release_held_tag(&mut self, out: &mut Events) {
+        if let Some(tag) = self.stay.tag.take() {
+            self.wrapping(
+                Cow::Owned(format!("<{tag}")),
+                MalformedReason::TextBetweenCalls,
+                out,
+            );
+        }
     }
 
     /// Text of the content or reasoning state the engine is in, as the client sees it.
@@ -1227,6 +1395,9 @@ impl Engine {
     /// The run the stay held is the state's text: the whitespace is shown, and an ignored
     /// terminal among it is dropped in its place.
     fn release_stay(&mut self, out: &mut Events) {
+        if self.stay.tag.is_some() {
+            self.release_held_tag(out);
+        }
         if self.stay.held.is_empty() {
             return;
         }
@@ -1245,6 +1416,9 @@ impl Engine {
     /// after its last text as much as a lead no text followed, and the run a wrapping stay held
     /// after its last text, the template's spacing before the terminal that ended the stay.
     fn end_stay(&mut self, out: &mut Events) {
+        if self.stay.tag.is_some() {
+            self.release_held_tag(out);
+        }
         // A content or reasoning stay's run is whitespace the format treats as structural; a
         // wrapping stay's is the template's wrapping, as it is before the stay's first text.
         let spacing = match self.emits() {
@@ -1349,6 +1523,10 @@ impl Engine {
             return;
         }
         if self.format.ignored(index) {
+            // A tag a wrapping stay was reading ends at the marker: its bytes came before.
+            if self.stay.tag.is_some() {
+                self.release_held_tag(out);
+            }
             let text = self.format.terminal_text(index).to_string();
             if self.call_holds_markers() {
                 self.text(Cow::Owned(text), out);
@@ -1619,7 +1797,8 @@ impl Engine {
         let mut finished: Events<'static> = std::mem::take(&mut self.scratch);
         let mut as_marker = closed == Closed::Marker;
         // Asked before the ending takes the call: whether the output's end is the call's own.
-        let own_end = closed != Closed::Marker && call.ends_with_the_output(closed == Closed::Cut);
+        let own_end = closed != Closed::Marker
+            && call.ends_with_the_output(closed == Closed::Cut, &self.declared);
         let taken = match closed {
             Closed::Marker => call.close(terminal, &mut finished),
             Closed::Stop => {

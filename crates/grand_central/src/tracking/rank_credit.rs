@@ -1522,6 +1522,13 @@ impl Credits {
     /// behind a removal. A rank the tally knows takes the dispatch
     /// unasked: a removal forgets the worker's entries, and a join of the
     /// id forgets what entered under it since.
+    ///
+    /// Built into each caller. An engine counts a send by one of two
+    /// loops, and runs each a second time where an admission's lines
+    /// follow the counts. Left to the compiler, the two copies of a loop
+    /// shared this function out of line: 15 instructions a dispatch,
+    /// counted with Callgrind.
+    #[inline(always)]
     pub(crate) fn dispatched(
         &self,
         lease: &Lease,

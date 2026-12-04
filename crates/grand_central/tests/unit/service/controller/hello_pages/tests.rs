@@ -507,11 +507,12 @@ fn a_restored_pin_ends_by_the_shortest_idle_time_among_the_documents_rules() {
 }
 
 /// The table's door, by its own rule: a stated pin is written where no
-/// life a decision began stands. It takes over an entry no read began.
+/// life a decision began stands. It takes over an entry a dispatch made.
 /// Of two stated pins the one of the later request stands, and a
-/// decision's read of a stated pin counts as a request at its instant. A
-/// life a decision began stands while it lasts, and so does a claim. The
-/// answer says whether the key holds the stated worker behind the call.
+/// decision's read of a stated pin counts as a request at its instant. So
+/// does an entry a claim made, at the claim's instant. A life a decision
+/// began stands while it lasts, and so does a claim. The answer says
+/// whether the key holds the stated worker behind the call.
 #[test]
 fn a_stated_pin_is_written_where_no_life_a_decision_began_stands() {
     let read = rule(&running(&keyed_document(600, 60)));
@@ -554,9 +555,19 @@ fn a_stated_pin_is_written_where_no_life_a_decision_began_stands() {
     assert_eq!(pins(2), Some([seven, NONE]));
 
     // A claim in an entry no read began.
-    let _ = table.claim(key(3), [NONE; 2], nine, now);
+    let _ = table.claim(key(3), [NONE; 2], nine, now, &read);
     assert!(!table.restored(key(3), seven, 0, now + SECOND, ends));
     assert_eq!(pins(3), Some([nine, NONE]));
+    // The claim made that entry, with the end its rule gives. Once a
+    // dispatch confirmed the claim it stands as a pin stated at the
+    // claim's instant: a pin stated for an earlier request changes
+    // nothing, and one for a later request is written over it.
+    assert_eq!(forgets(3), Some(SessionExpiry::At(now + 600 * SECOND)));
+    table.dispatched(key(3), SessionVerdict::Claimed(nine), nine, now);
+    assert!(!table.restored(key(3), seven, 2 * SECOND, now + SECOND, ends));
+    assert_eq!(pins(3), Some([nine, NONE]));
+    assert!(table.restored(key(3), seven, 0, now + SECOND, ends));
+    assert_eq!(pins(3), Some([seven, NONE]));
 
     // A decision's read of a stated pin stands as a pin stated at its
     // instant: over one stated for an earlier request. Of a later request,
@@ -585,6 +596,33 @@ fn a_stated_pin_is_written_where_no_life_a_decision_began_stands() {
     assert!(!table.restored(key(0), seven, 0, now, ends));
     assert!(!table.restored(key(4), NONE, 0, now, ends));
     assert_eq!(table.len(), 4);
+}
+
+/// A stated pin's entry gives no room back under a rule with no idle
+/// time. A decision's read leaves no date there, so the entry itself says
+/// that calls read it. A request follows the stated pin and is sent late.
+/// A later one finds that worker down and claims another, a walk forgets
+/// the stated worker under the claim, and every target refuses the later
+/// request. The entry stays, and the first request's dispatch writes the
+/// pin a later read finds.
+#[test]
+fn a_stated_pins_entry_gives_no_room_back_behind_a_withdrawn_claim() {
+    let read = rule(&running(&keyed_document(u32::MAX, u32::MAX)));
+    let table = SessionTable::new(0);
+    let now = 7_200 * SECOND;
+    let (seven, eight, nine) = (WorkerId(7), WorkerId(8), WorkerId(9));
+    let key = Session::from_raw(1);
+    assert!(table.restored(key, seven, 30 * SECOND, now, (None, 0)));
+    assert_eq!(table.lookup(key, now + SECOND, &read), [seven, NONE]);
+    let later = now + 2 * SECOND;
+    let seen = table.lookup(key, later, &read);
+    let _ = table.claim(key, seen, eight, later, &read);
+    table.forget_workers(&[seven]);
+    assert_eq!(table.pins(key), Some([eight, NONE]), "the claim's pin");
+    table.move_claim(key, eight, NONE, later);
+    assert_eq!(table.len(), 1, "the entry a request read stays");
+    table.dispatched(key, SessionVerdict::Pinned, nine, now + SECOND);
+    assert_eq!(table.lookup(key, now + 3 * SECOND, &read), [nine, NONE]);
 }
 
 /// A key ends at its rule's first sweep at or after the end of its idle

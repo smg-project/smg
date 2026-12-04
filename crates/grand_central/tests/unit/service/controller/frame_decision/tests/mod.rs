@@ -653,7 +653,8 @@ fn at_call(n: u8, lease: LeaseId, wires: WireModes, hint: Option<u32>) -> proto:
 /// published, and the decider's place at the files of leases where the
 /// case lends one.
 ///
-/// The case states the pair and no date of its lease.
+/// The case states the pair, no date of its lease and no word of its
+/// canary.
 fn served_call(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -665,7 +666,7 @@ fn served_call(
     let request = Checked::new(frame).expect("a frame the record holds");
     let taken = taken_at(&request, gateway, (now, now), place);
     let (mut frames, own) = (FrameBuffers::default(), Part::default());
-    let held = (held.0, held.1, Default::default(), 0, false);
+    let held = (held.0, held.1, Default::default(), 0, false, false);
     let decided = store.deciding(|world| {
         decide_decode(
             store,

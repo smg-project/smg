@@ -946,6 +946,20 @@ impl DecodePlacing {
     pub const fn under_canary(self) -> bool {
         self.0 & Self::CANARY != 0
     }
+
+    /// The word with the canary's bit said where `canary` holds: what a
+    /// controller hands a decode decided again of the pair its file of
+    /// leases holds. The file keeps the bit of the pair's first decision
+    /// beside the side's word, and the call's held pair says both.
+    #[cfg(feature = "controller")]
+    #[must_use]
+    pub(crate) const fn decided_under(self, canary: bool) -> Self {
+        if canary {
+            Self(self.0 | Self::CANARY)
+        } else {
+            self
+        }
+    }
 }
 
 /// A pick: ordered targets, the trace, and what a sessions rule did with

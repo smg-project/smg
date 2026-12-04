@@ -671,7 +671,7 @@ pub(crate) fn init_metrics() {
     );
     describe_counter!(
         symphony_telemetry::MALFORMED,
-        "Malformed runs in the outputs a Symphony table read, by table and reason: the crate's own name of the reason (unterminated_region, invalid_arguments, unknown_tool, tag_out_of_place, text_where_the_name_should_be, key_without_a_value, ..., marker_out_of_place, open_at_the_stop, open_at_the_marker, open_at_a_siblings_tag), other for a reason this build does not name"
+        "Malformed runs in the outputs a Symphony table read, by table and reason: the crate's own name of the reason (unterminated_region, invalid_arguments, unknown_tool, tag_out_of_place, text_where_the_name_should_be, key_without_a_value, ..., marker_out_of_place, open_at_the_stop, open_at_the_marker, open_at_a_siblings_tag, stray_closing_tag), other for a reason this build does not name"
     );
     describe_histogram!(
         symphony_telemetry::MALFORMED_BYTES,
@@ -914,7 +914,7 @@ pub(crate) fn init_metrics() {
     );
     describe_gauge!(
         "smg_pd_admission_window",
-        "Running window the PD admission gate bounds a decode worker by; 0 when the engine reports none and admission is off for that worker"
+        "Running window the PD admission gate bounds a decode worker by; 0 when admission is off for that worker"
     );
 
     // Layer 3: Worker metrics

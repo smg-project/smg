@@ -1152,8 +1152,8 @@ pub struct RequestFacts<'a> {
     /// The cache namespace folded into a seed (salt, adapter, extra key).
     pub namespace_seed: u64,
     pub tenant: Identity<'a>,
-    /// Priority as a signed band; `0` without a scheduler; negative is
-    /// sheddable.
+    /// Priority as a signed band; `0` where the request's host states
+    /// none; negative is sheddable.
     pub priority: i32,
     pub streaming: bool,
     pub max_output_tokens: u32,

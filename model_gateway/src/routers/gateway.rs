@@ -380,6 +380,17 @@ impl Gateway {
     /// encoders carry no label still serves a request with no item, which
     /// its route holds to its pair alone.
     ///
+    /// The plan is asked ahead of the labels
+    /// ([`InProcess::plan_places`](smg_grand_central::engine::InProcess::plan_places)):
+    /// a kind of family, regular or pair, none of whose requests a binding
+    /// places weighs nothing, since its route would decline each one. A
+    /// regular family's request is a single one, a pair family's a pair. It
+    /// is asked where both kinds have weight: in a fleet of one kind every
+    /// family is placed, or none is. Where no binding places the model the
+    /// sizes stand. Where a request's facts choose among the model's
+    /// bindings, a kind weighs nothing where none of them places its
+    /// request: the draw is handed the model alone.
+    ///
     /// The draw states what a router's placement states: the model's own
     /// name behind an alias. The count is the engine's: the gateway keeps
     /// no rule of what carries a label. A family's shadow stands as the
@@ -397,13 +408,14 @@ impl Gateway {
     ///   model's every request (the call's own page lists each case). The
     ///   kind is asked no more: under a document that binds no label that
     ///   is one read of a flag a kind.
-    /// - Where that leaves no family a weight: the drawn family's router
-    ///   sheds the request under the labels' name, as before. With every
-    ///   weight at zero the default router would answer in its place.
+    /// - Where the labels leave no family a weight: the weights the plan
+    ///   left stand, and the drawn family's router sheds the request under
+    ///   the labels' name. With every weight at zero the default router
+    ///   would answer in its place.
     ///
-    /// A kind that keeps its pools' sizes beside one whose families hold
-    /// no labelled worker takes the model's every request, and its route
-    /// refuses them where no binding places them.
+    /// A kind that a second binding places with no label keeps its pools'
+    /// sizes beside the labelled one, and takes the model's every request
+    /// where the labelled families hold no labelled worker.
     fn by_labelled_workers(
         &self,
         model: Option<&str>,
@@ -422,6 +434,28 @@ impl Gateway {
         }
         let canonical = self.worker_registry.resolve_model_alias(model);
         let model = canonical.as_deref().unwrap_or(model);
+        // The plan ahead of the labels. A kind of family, regular or pair,
+        // none of whose requests a binding places weighs nothing. Asked
+        // where both kinds have weight.
+        let kind_of = |family: &RouterFamily| usize::from(family.pools.len() > 1);
+        let weighs = |kind: usize| {
+            let mut families = ROUTER_FAMILIES.iter().zip(&weights);
+            families.any(|(family, weight)| *weight > 0 && kind_of(family) == kind)
+        };
+        let mut placed = weights;
+        if weighs(0) && weighs(1) {
+            let asked = [Phase::Single, Phase::Prefill];
+            let unplaced = asked.map(|phase| !engine.plan_places(model, phase));
+            for (weight, family) in placed.iter_mut().zip(&ROUTER_FAMILIES) {
+                if unplaced[kind_of(family)] {
+                    *weight = 0;
+                }
+            }
+            // No binding places the model: the sizes stand.
+            if placed.iter().all(|weight| *weight == 0) {
+                placed = weights;
+            }
+        }
         let count = |phase: Phase, list: LentList<'_>| engine.labelled_count(model, phase, list);
         // A family's weight by its sides. `None` where its kind's first
         // phase hears nothing: the single phase, or a pair's prefill.
@@ -454,12 +488,12 @@ impl Gateway {
                 0
             })
         };
-        let mut labelled = weights;
-        // A kind of family, regular or pair, that hears no count keeps its
-        // pools' sizes, and is asked no more.
+        let mut labelled = placed;
+        // A kind of family that hears no count keeps its weight, and is
+        // asked no more.
         let mut unheard = [false; 2];
         for (weight, family) in labelled.iter_mut().zip(&ROUTER_FAMILIES) {
-            let kind = usize::from(family.pools.len() > 1);
+            let kind = kind_of(family);
             if *weight == 0 || unheard[kind] {
                 continue;
             }
@@ -468,7 +502,7 @@ impl Gateway {
             *weight = asked.unwrap_or(*weight);
         }
         if labelled.iter().all(|weight| *weight == 0) {
-            weights
+            placed
         } else {
             labelled
         }
@@ -530,7 +564,8 @@ impl Gateway {
     /// family with one pool missing takes the request only when no family
     /// has weight (see [`Self::incomplete_disaggregated_router`]). Under a
     /// binding that lists labels a family that the binding places is
-    /// weighted by the workers that carry them
+    /// weighted by the workers that carry them, and a family none of whose
+    /// requests a binding places takes none
     /// ([`Self::by_labelled_workers`]).
     fn select_router_for_model(&self, model_id: Option<&str>) -> Option<Arc<dyn RouterTrait>> {
         let snapshot = self

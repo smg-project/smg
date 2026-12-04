@@ -918,6 +918,39 @@ impl<G: Generation> Objects<G> {
         self.held.read().by_object.get(&place_of(object)).copied()
     }
 
+    /// The reach the row `row` states, as the row's entry holds it: the
+    /// wires its worker states, and who dials it. `None` for a row the
+    /// holder keeps no entry of. An entry that stands alone answers its
+    /// row's reach too: no list holds its worker. A host under a
+    /// controller reads by it what its controller takes of a worker for
+    /// that host.
+    #[cfg(feature = "in-process")]
+    #[cfg_attr(
+        not(any(test, feature = "follower")),
+        expect(dead_code, reason = "a host under a controller reads it")
+    )]
+    pub(crate) fn reach_of(&self, row: WorkerId) -> Option<Reach> {
+        let held = self.held.read();
+        held.objects
+            .get(&row)
+            .map(|(_, laid)| Reach::of(&laid.remainder))
+    }
+
+    /// [`Self::row_standing`] with the reach that row states
+    /// ([`Self::reach_of`]): the two in one turn of the entry's read lock,
+    /// so they are of one lay.
+    #[cfg(feature = "in-process")]
+    #[cfg_attr(
+        not(any(test, feature = "follower")),
+        expect(dead_code, reason = "a host under a controller reads it")
+    )]
+    pub(crate) fn reach_standing(&self, object: &Arc<dyn Worker>) -> Option<(WorkerId, Reach)> {
+        let held = self.held.read();
+        let row = *held.by_object.get(&place_of(object))?;
+        let (_, laid) = held.objects.get(&row)?;
+        Some((row, Reach::of(&laid.remainder)))
+    }
+
     /// The registry's id of the object that stands for `row`. For a row
     /// its host does not dial it is the id the registry reserved for the
     /// row's URL: no object stands under it.
@@ -1658,12 +1691,14 @@ impl Objects<Members> {
     /// ask is one read. A generation keeps what its first ask read for as
     /// long as it stands, and a membership change publishes another.
     ///
-    /// A fact these lists carry does not move within a row's life: every
-    /// registration path starts another life where the image bit or a
-    /// demand fact differs, which publishes. A raw store write that moves
-    /// either in place publishes where a cut laid whole lays the row
-    /// again: its new object takes the standing one's place in the
-    /// registry.
+    /// A fact these lists carry moves within a row's life: a registration
+    /// that states another image bit or another demand fact changes the
+    /// row in place. The holder then lays the row's new object in the
+    /// standing one's place in the registry, which publishes a generation,
+    /// and that generation's first ask reads the facts as written. So the
+    /// first decision behind the write's answer reads them, and the store
+    /// publishes nothing for the write. A raw store write that moves either
+    /// publishes where a cut laid whole lays the row again.
     ///
     /// A member the holder holds no row's object for is left out of the
     /// lists and counted ([`Self::unstated`]). So every worker lent states

@@ -96,10 +96,43 @@ pub(crate) fn decide(
     // rows to a plugin: out of line, so the road of every other request
     // holds neither.
     if cx.stalled.is_empty() && !shadow.1.shown() {
-        decide_as::<false>(engine, pool, workers, live, facts, cx, shadow)
+        decide_as::<false, false>(engine, pool, workers, live, facts, cx, shadow)
     } else {
         decide_apart(engine, pool, workers, live, facts, cx, shadow)
     }
+}
+
+/// [`decide`] for a request whose model's requests ask their binding's
+/// shadow by the request: under a document that matches by a fact of the
+/// request, a binding the model's requests can take names a shadow
+/// ([`Engine::SHADOW_BY_REQUEST`]), and no caller knows the request's
+/// binding ahead. The live decision finds the binding, asks its canary
+/// there and keeps the place of a binding whose own profile decided
+/// ([`Engine::decide_keeping_by_request`]). That binding's shadow word is
+/// read at the place ([`Engine::shadow_found`]), and its shadow profile
+/// decides behind the live one as [`decide`] says, over the same records
+/// ([`Engine::shadow_kept`]): the binding is found once.
+///
+/// No shadow is due where the binding names none, where its canary took
+/// the request, and where no binding took it. A document's check refuses
+/// a shadow profile that reads who holds a prompt beside such a match, so
+/// a shadow there is named no rows of its own. It refuses a profile that
+/// reads a ring there too, so a shadow is lent none ([`Lends`]).
+///
+/// Every worker's record is written, as [`decide`] writes it, for a
+/// request whose binding names no shadow too: the word is its model's.
+pub(crate) fn decide_by_request(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &mut RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> (Decision, Shadow) {
+    facts.now_micros = live.now_micros;
+    // The binding and its word are the live decision's to find.
+    let unfound: (u32, ShadowRows, Lends<'_>) = (u32::MAX, ShadowRows::Apart, &|_| None);
+    decide_as::<true, true>(engine, pool, workers, live, facts, cx, unfound)
 }
 
 /// [`decide`] under a standing veto stated beside the records, or for a
@@ -116,15 +149,18 @@ fn decide_apart(
     cx: &Constraints<'_>,
     shadow: (u32, ShadowRows, Lends<'_>),
 ) -> (Decision, Shadow) {
-    decide_as::<true>(engine, pool, workers, live, facts, cx, shadow)
+    decide_as::<true, false>(engine, pool, workers, live, facts, cx, shadow)
 }
 
 /// The body of [`decide`]. `APART` is the decision under a veto to write
 /// or beside a shadow profile that shows its rows ([`decide_apart`]): it
 /// holds the write and the clock read of that shadow, and the decision of
-/// every other request holds neither. In line in each of the two.
+/// every other request holds neither. `FOUND` is the decision of a request
+/// whose binding the live decision finds ([`decide_by_request`]): the
+/// binding's place and its shadow's word are read behind that decision,
+/// in the place of the two `shadow` states. In line in each caller.
 #[inline(always)]
-fn decide_as<const APART: bool>(
+fn decide_as<const APART: bool, const FOUND: bool>(
     engine: &Engine,
     pool: &PoolRecords,
     workers: &[Arc<dyn Worker>],
@@ -134,13 +170,6 @@ fn decide_as<const APART: bool>(
     shadow: (u32, ShadowRows, Lends<'_>),
 ) -> (Decision, Shadow) {
     let (binding, reads, lends) = shadow;
-    let counted = move |kind, first| {
-        Shadow::Said(Shadowed {
-            binding,
-            kind,
-            first,
-        })
-    };
     // The closure takes its captures by value, as [`super::decide`]'s does:
     // a borrow of one would be the address of this body's own copy of it.
     with_buffers(move |buffers: &mut Buffers| {
@@ -164,7 +193,28 @@ fn decide_as<const APART: bool>(
             written = super::vetoes::written(engine, facts.model, facts.phase, rows, cx);
             &written
         };
-        let decided = engine.decide_keeping(facts, &pool_facts, rows, cx, scratch);
+        let decided = if FOUND {
+            engine.decide_keeping_by_request(facts, &pool_facts, rows, cx, scratch)
+        } else {
+            engine.decide_keeping(facts, &pool_facts, rows, cx, scratch)
+        };
+        // Behind a decision that found its binding, the shadow is the one
+        // of the binding at the place it kept.
+        let (binding, reads) = if FOUND {
+            match engine.shadow_found(scratch) {
+                Some(found) => found,
+                None => return (decided, Shadow::NotDue),
+            }
+        } else {
+            (binding, reads)
+        };
+        let counted = move |kind, first| {
+            Shadow::Said(Shadowed {
+                binding,
+                kind,
+                first,
+            })
+        };
         let left = budget_left(facts);
         // A shadow profile that shows its rows to a plugin waits for an
         // answer. It is stated what the request has left behind the live
@@ -203,6 +253,8 @@ fn decide_as<const APART: bool>(
                 }
                 None => facts,
             };
+            // Behind a decision that kept its binding's place the shadow
+            // reads its binding there, and looks none up.
             if reads == ShadowRows::Unnamed {
                 // A profile that reads no affinity column is named no row,
                 // live or as a shadow: the names would turn its pick to a
@@ -211,7 +263,13 @@ fn decide_as<const APART: bool>(
                     named: None,
                     ..*facts
                 };
-                engine.shadow(&unnamed, &pool_facts, rows, cx, scratch)
+                if FOUND {
+                    engine.shadow_kept(&unnamed, &pool_facts, rows, cx, scratch)
+                } else {
+                    engine.shadow(&unnamed, &pool_facts, rows, cx, scratch)
+                }
+            } else if FOUND {
+                engine.shadow_kept(facts, &pool_facts, rows, cx, scratch)
             } else {
                 engine.shadow(facts, &pool_facts, rows, cx, scratch)
             }

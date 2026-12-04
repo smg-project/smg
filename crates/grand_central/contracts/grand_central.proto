@@ -270,11 +270,10 @@ message Locality {
 //
 // A controller of this build reads the pages, each within the Hello's
 // deadline of the frame before it and all within six such deadlines of the
-// Hello, and restores the leases they list
-// (LeaseAssertion), then the pins (Pin). No build lists a pin yet. The
-// Welcome follows the last page. A frame of another kind in a page's place
-// ends the session with FAILED_PRECONDITION, and a page behind a Welcome
-// with UNIMPLEMENTED. A page that reads wrong ends it with
+// Hello, and restores the leases they list (LeaseAssertion), then the pins
+// (Pin). The Welcome follows the last page. A frame of another kind in a
+// page's place ends the session with FAILED_PRECONDITION, and a page behind
+// a Welcome with UNIMPLEMENTED. A page that reads wrong ends it with
 // INVALID_ARGUMENT, in words that begin with the page's name, `HelloPage`.
 // The pages read, the Hello can still be refused for a cause that is not
 // theirs, a term floor above the replica's term or a presence table at its
@@ -287,8 +286,17 @@ message Locality {
 // dispatch deadline. It lists none where it holds more than a Hello
 // counts, and none on the Hello behind one whose pages a controller
 // refused by name, ahead of its Welcome or behind it: UNIMPLEMENTED or
-// INVALID_ARGUMENT in words that begin `HelloPage`. It lists no pin, no
-// side of a pair and no encode's lease.
+// INVALID_ARGUMENT in words that begin `HelloPage`. It lists no side of a
+// pair and no encode's lease.
+//
+// It lists its sessions' pins on pages of their own behind the leases,
+// 1,024 a page at most: for each session key, the worker and rank its last
+// single request was dispatched to, and the time since. It keeps at least
+// the 32,768 keys it sent last, and 65,536 at the most, and lists a key
+// however long the session idled. It lists no pin where it lists no lease
+// for holding too many, and none of a pair. Pages that list a pin and no
+// lease have the controller release every dispatched single of the gateway
+// it has on file: the gateway holds none.
 message HelloPage {
   repeated LeaseAssertion leases = 1;
   repeated Pin pins = 2;
@@ -384,7 +392,8 @@ message Pin {
   fixed64 worker_id = 2;
   uint32 dp_rank = 3;
   uint32 idle_ms = 4;
-  // Not read: the key is within its model already.
+  // Not read, and stated empty by a gateway of this build: the key is
+  // within its model already.
   string model = 5;
 }
 
@@ -1278,16 +1287,15 @@ message RegisterWorkerRequest {
     // did not make the standing row is PERMISSION_DENIED (WorkerRow.maker).
     MODE_REPLACE = 2;
     // Registers an absent URL. Over a standing row: equal facts write no row
-    // and answer the row unmoved, a change of role, wire, models, demand
-    // facts or whether the worker takes images is a new incarnation, any
-    // other change is made in place. Equal facts send a worker whose checks
-    // are off its connect signal again, where it is neither ready nor
-    // draining: its status alone moves. The models change when their set
-    // does: the same ids in another order are written in place, and the row
-    // tells the stated order. Over a draining row every registration is the
-    // URL's next incarnation, whatever its facts: a drain ends with the
-    // registration it named. A caller that did not make the standing row is
-    // PERMISSION_DENIED, whatever the facts.
+    // and answer the row unmoved, a change of role, wire or models is a new
+    // incarnation, any other change is made in place. Equal facts send a
+    // worker whose checks are off its connect signal again, where it is
+    // neither ready nor draining: its status alone moves. The models change
+    // when their set does: the same ids in another order are written in
+    // place, and the row tells the stated order. Over a draining row every
+    // registration is the URL's next incarnation, whatever its facts: a
+    // drain ends with the registration it named. A caller that did not make
+    // the standing row is PERMISSION_DENIED, whatever the facts.
     MODE_UPSERT = 3;
   }
   Mode mode = 2;

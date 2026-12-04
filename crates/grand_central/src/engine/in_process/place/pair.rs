@@ -48,7 +48,11 @@
 //! ([`PartnerClasses`](crate::engine::PartnerClasses)). A decision names no
 //! pair across them, and this walk tests no pair again.
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    fmt,
+    sync::{Arc, OnceLock},
+    time::Instant,
+};
 
 use super::{
     decide, hold_to_rule, raise, ready, ready_by, sendable, taken_ahead, walk_naming_side, Call,
@@ -336,7 +340,12 @@ pub(super) fn place<'a>(
         // Under a document none of whose pickers takes turns no call is
         // held ahead: one read of the build's mark, and the asks at once.
         if engine.document.spec.engine().some_take_turns() {
-            return held_first(engine, request, lists, call);
+            // A request that lends a cell with its rule has an instance of
+            // its own: one that lends none runs the lines it ran.
+            if request.admits_kept.is_some() {
+                return held_first::<true>(engine, request, lists, call);
+            }
+            return held_first::<false>(engine, request, lists, call);
         }
         return asks::<true, false>(engine, request, lists, &request.lists, call);
     }
@@ -376,19 +385,67 @@ pub(super) fn place<'a>(
 /// ([`Ahead::of`]). The rule is
 /// asked of a target's two workers all the same, and its answer there
 /// decides. Out of line: a pair with no rule runs none of it.
+///
+/// Under `LENT` the request lends a cell with its rule
+/// ([`PlaceRequest::admits_kept`]): it is held to the places the cell
+/// keeps of each list, where the cell is read ([`kept_held`]), and its
+/// rule is asked of neither list ahead again while the cell stands. The
+/// call is marked by the cell's word of the two lists, as one that lends
+/// none is by the rule's ([`Kept::takes_of_both`]). Where that word is
+/// that nobody the rule takes can be paired ([`Kept::nobody`]), its first
+/// decision takes no turn of a list, as with no cell. The request that
+/// fills the cell asks the rule as the hold does, and that time is its
+/// own too: the count of its budget starts ahead of the rule's first call
+/// there ([`kept_ahead`]). A request that lends none has the other
+/// instance, which holds no line of the cell's.
 #[inline(never)]
-fn held_first<'a>(
+fn held_first<'a, const LENT: bool>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
     lists: &PairLists<'_>,
     call: &mut Call,
 ) -> Result<Placement<'a>, Unplaced> {
+    if LENT {
+        if let Some(kept) = kept_held(engine, request, lists, call) {
+            if kept.takes_of_both {
+                call.named = super::Named::ByRule;
+            }
+            return held_asks(
+                engine,
+                request,
+                lists,
+                kept.held.as_ref(),
+                kept.nobody,
+                call,
+            );
+        }
+    }
     let ahead = Ahead::of(engine, request, lists, call);
     if ahead.takes_of_both {
         call.named = super::Named::ByRule;
     }
-    let Some(held) = ahead.held(lists) else {
-        if ahead.nobody {
+    let held = ahead.held(lists);
+    held_asks(engine, request, lists, held.as_ref(), ahead.nobody, call)
+}
+
+/// The asks of a held call ([`held_first`]): over `held`, the request's
+/// lists with the places its hold kept, or over `lists` as they stand
+/// where it kept none. Where it kept none because nobody the rule takes
+/// can be paired (`nobody`), the call's first decision takes no turn of a
+/// list ([`asks_turnless`]). Laid into each of its sites, and lent the
+/// held lists where they stand, so the instance of a request that lends
+/// no cell holds the lines it held.
+#[inline(always)]
+fn held_asks<'a>(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+    lists: &PairLists<'_>,
+    held: Option<&PairLists<'_>>,
+    nobody: bool,
+    call: &mut Call,
+) -> Result<Placement<'a>, Unplaced> {
+    let Some(held) = held else {
+        if nobody {
             return asks_turnless(engine, request, lists, call);
         }
         return asks::<true, false>(engine, request, lists, &request.lists, call);
@@ -397,12 +454,12 @@ fn held_first<'a>(
         // Three lists with no item are decided as their pair, over the
         // three: the encoders' list is lent as it stands.
         WorkerLists::Encode(three) => WorkerLists::Encode(EncodeLists {
-            pair: held,
+            pair: *held,
             ..three
         }),
-        _ => WorkerLists::Pair(held),
+        _ => WorkerLists::Pair(*held),
     };
-    asks::<true, false>(engine, request, &held, &lent, call)
+    asks::<true, false>(engine, request, held, &lent, call)
 }
 
 /// The asks of one call for a pair nobody can take: one whose rule takes
@@ -686,6 +743,208 @@ impl Ahead {
             ..*lists
         })
     }
+}
+
+/// What the hold of a request that lends a cell answers ([`kept_held`]),
+/// as [`Ahead`] answers for one that lends none.
+#[derive(Default)]
+pub(super) struct Kept<'w> {
+    /// [`Ahead::held`]'s lists, of the cell's places: `None` where the
+    /// request's own lists stand.
+    pub(super) held: Option<PairLists<'w>>,
+    /// [`Ahead::takes_of_both`], by the cell's word of the two lists: the
+    /// hold marks such a call held to the rule's workers.
+    pub(super) takes_of_both: bool,
+    /// [`Ahead::nobody`], by the cell's word of the two lists: nobody the
+    /// rule takes can be paired, nothing is held, and the call's first
+    /// decision takes no turn of a list ([`asks_turnless`]).
+    pub(super) nobody: bool,
+}
+
+/// The hold of a request that lends a cell with its rule
+/// ([`PlaceRequest::admits_kept`]): what [`Ahead::of`] and
+/// [`Ahead::held`] answer, with each list's places read of the cell.
+/// `None` where no cell is read: the request lends none, or its caller
+/// states a place of either list, and a cell keeps the rule's word of a
+/// list whole.
+pub(super) fn kept_held<'w>(
+    engine: Loaded<'_, '_>,
+    request: &PlaceRequest<'w>,
+    lists: &PairLists<'w>,
+    call: &mut Call,
+) -> Option<Kept<'w>> {
+    let cell = request.admits_kept?;
+    let whole = lists.prefill_places.is_none() && lists.decode_places.is_none();
+    whole.then(|| read_kept(engine, request, lists, cell, call))
+}
+
+/// [`Ahead::of`]'s tests, in its order, over the places `cell` keeps of
+/// each list ([`kept_ahead`]), and the lists [`Ahead::held`] answers of
+/// them: the rule is asked of a list where the cell holds no word of it
+/// yet, and of neither list again while the cell stands. Where the kept
+/// places leave no prefill that pairs with a decode, or no decode, the
+/// answer says that nobody can be paired, as the hold's does
+/// ([`Ahead::nobody`]). A cell is read where no place is stated, so no
+/// list is held to no place here: a rule that passes the three tests
+/// takes a worker of each list. Out of line: a request that lends no
+/// cell runs none of it.
+#[inline(never)]
+fn read_kept<'w>(
+    engine: Loaded<'_, '_>,
+    request: &PlaceRequest<'_>,
+    lists: &PairLists<'w>,
+    cell: &'w RuleCell,
+    call: &mut Call,
+) -> Kept<'w> {
+    let spec = engine.document.spec.engine();
+    if !spec.pair_turns_for(request.model) || nothing_pairs(lists) {
+        return Kept::default();
+    }
+    // Nothing is held, and the call's first decision takes no turn of a
+    // list.
+    let nobody = || Kept {
+        nobody: true,
+        ..Kept::default()
+    };
+    let prefills = kept_ahead(request, lists.prefill, &cell.prefills, call);
+    // Of the prefills it takes, none pairs with a decode: so it is where
+    // it takes no prefill.
+    if prefills.is_some_and(|taken| ruled(lists, taken).next().is_none()) {
+        return nobody();
+    }
+    let decodes = kept_ahead(request, lists.decode, &cell.decodes, call);
+    // A list of no place: the rule refuses a decode and takes none.
+    if decodes.is_some_and(<[u32]>::is_empty) {
+        return nobody();
+    }
+    // Where the rule narrows neither list, the request's own lists stand.
+    let narrows = prefills.is_some() || decodes.is_some();
+    Kept {
+        held: narrows.then_some(PairLists {
+            prefill_places: prefills,
+            decode_places: decodes,
+            ..*lists
+        }),
+        takes_of_both: true,
+        nobody: false,
+    }
+}
+
+/// The places of a list a rule takes, as [`taken_ahead`] answers them:
+/// `None` where it refuses no worker of the list.
+type Taken = Option<Box<[u32]>>;
+
+/// The cell beside a route's rule ([`PlaceRequest::admits_kept`]): empty
+/// where its host makes it, and from the rule's first ask over a pair's
+/// lists on, the places of each list the rule takes.
+///
+/// A host keeps one for each rule it states so, in its value of a
+/// membership generation, beside the two lists the rule is asked of, as
+/// it keeps a list's cell ([`ListCell`](crate::engine::ListCell)). What
+/// the cell holds falls with that value: a membership change publishes
+/// the next lists beside an empty cell.
+///
+/// The cell is read for a pair and for an encode request that names no
+/// worker, under a pair binding either of whose pickers takes turns,
+/// where the caller states no place of either list
+/// ([`PairLists::prefill_places`], [`PairLists::decode_places`]): there
+/// the rule is asked of both lists ahead of the call's first decision
+/// ([`PlaceRequest::admits`]). The first request that lends the cell
+/// asks the rule of each list, as every such request does with no cell,
+/// and the cell keeps the places it takes. A later request asks the rule
+/// of neither list ahead: it is held to the kept places, and a list of
+/// which the rule refused no worker costs it nothing. The rule is asked
+/// of each pick's two workers all the same, and of the kept places again
+/// behind a first decision none of whose picks can be sent to. A first
+/// decision that sheds such a request or says its wait answers the call,
+/// as it does with no cell ([`PlaceRequest::admits`]). Where the kept
+/// places leave no prefill that pairs with a decode, or no decode, the
+/// request's first decision takes no turn of a list, as with no cell.
+///
+/// # The host's promise
+///
+/// Every request that lends one cell states one rule, over the two lists
+/// of one generation, and that rule answers of a worker's construction
+/// alone: of nothing of the request, of the hour or of the worker's
+/// state. The engine cannot hold a host to it. A rule that turns under
+/// its cell is still asked of each pick's two workers, so no request is
+/// sent to a worker it refuses then. Where it still takes a kept place,
+/// the host loses the evenness of its turns. Where it takes none, the
+/// request is shed with no endpoint, though the rule takes a worker the
+/// cell does not keep. A build with debug assertions asks the rule of
+/// the two lists again at every request, and panics where it takes other
+/// places than the cell keeps.
+///
+/// Two requests that fill a cell at once both ask the rule, and one
+/// answer stays: no request waits for another's asks.
+#[derive(Default)]
+pub struct RuleCell {
+    /// The places of the prefills the rule takes, once it was asked.
+    prefills: OnceLock<Taken>,
+    /// The places of the decodes the rule takes, once it was asked.
+    decodes: OnceLock<Taken>,
+}
+
+impl RuleCell {
+    /// An empty cell.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            prefills: OnceLock::new(),
+            decodes: OnceLock::new(),
+        }
+    }
+}
+
+impl fmt::Debug for RuleCell {
+    /// How many places the cell keeps of each list: `None` for a list
+    /// the rule was not asked of yet, and `Some(None)` for one of which
+    /// it refused no worker.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kept =
+            |side: &OnceLock<Taken>| side.get().map(|taken| taken.as_deref().map(<[u32]>::len));
+        f.debug_struct("RuleCell")
+            .field("prefills", &kept(&self.prefills))
+            .field("decodes", &kept(&self.decodes))
+            .finish()
+    }
+}
+
+/// [`taken_ahead`] over `list` whole, through `kept`, a list's side of the
+/// cell its request lends ([`RuleCell`]): the rule is asked where the
+/// side holds no word yet, and its answer is kept there. The ask is made
+/// outside the cell, so two requests that come at once both ask, and
+/// neither waits for the other.
+///
+/// The time the rule takes where it is asked is the request's, as a
+/// hold's is with no cell ([`Ahead::of`]): the count of `call`'s budget
+/// starts ahead of the ask ([`Call::begin`]). A request that reads a word
+/// that stands spends none of its budget here, and no clock is read.
+///
+/// A build with debug assertions asks the rule again where a word
+/// stands, and holds the word to the answer: a host whose rule turned
+/// under its cell broke its promise.
+fn kept_ahead<'c>(
+    request: &PlaceRequest<'_>,
+    list: LentList<'_>,
+    kept: &'c OnceLock<Taken>,
+    call: &mut Call,
+) -> Option<&'c [u32]> {
+    let taken = match kept.get() {
+        Some(taken) => {
+            debug_assert!(
+                taken.as_deref() == taken_ahead(request, list, None).as_deref(),
+                "a rule lent with a cell takes the places its cell keeps"
+            );
+            taken
+        }
+        None => {
+            call.begin(request);
+            let asked = taken_ahead(request, list, None).map(Vec::into_boxed_slice);
+            kept.get_or_init(|| asked)
+        }
+    };
+    taken.as_deref()
 }
 
 /// An ask of a call for a pair over `lists`, lent `lent` ([`ask`]), and

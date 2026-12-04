@@ -51,14 +51,14 @@ use crate::{
 /// ([`RouterConfig::stage_table`](crate::config::RouterConfig::stage_table)).
 ///
 /// It reads each of a request only where a binding of the spec in force
-/// matches by it, or for the tenant where a canary names its requests by
-/// their tenants
+/// matches by it, for the tenant where a canary names its requests by
+/// their tenants, or for the band where an admission of the spec is on
 /// ([`Engine::asks_of_callers`](smg_grand_central::engine::Engine::asks_of_callers)).
 /// A tenant is stated by the
 /// fingerprint of its key, hashed at that read. A band is the class of the
 /// request's priority header under its tenant's highest class, the two
 /// steps admission resolves it by ([`Class::admitted`]), by its number
-/// ([`Class::band`]). Under a spec that matches by neither, a request pays
+/// ([`Class::band`]). Under a spec that reads neither, a request pays
 /// one test of one word, in the engine's arm, and nothing of its caller is
 /// looked up: a classic placement never makes the call that asks
 /// ([`Stated`]).
@@ -75,7 +75,8 @@ pub(crate) struct Callers {
     /// [`Self::SIZES`], any of them together, or zero for none.
     asked: AtomicU8,
     /// Each tenant's highest class, by the priority scheduler's settings:
-    /// set once, at the start of a gateway whose scheduler is on.
+    /// set once, at the start of a gateway whose engine decides, with the
+    /// scheduler on or off.
     classes: OnceLock<StaticTenantPolicyResolver>,
 }
 
@@ -83,7 +84,8 @@ impl Callers {
     /// A binding of the spec in force matches by a tenant, or a canary
     /// names its requests by their tenants.
     const TENANTS: u8 = 1;
-    /// A binding of the spec in force matches by a priority band.
+    /// A binding of the spec in force matches by a priority band, or an
+    /// admission of it is on.
     const BANDS: u8 = 2;
     /// An admission of the spec in force states a limit of tokens.
     const SIZES: u8 = 4;
@@ -107,7 +109,7 @@ impl Callers {
     }
 
     /// `stated` with the facts of the request's caller the spec in force
-    /// matches by, read off the request's `headers` and off `caller`, its
+    /// reads, read off the request's `headers` and off `caller`, its
     /// route's meta: what a route's [`Stated`] call answers.
     #[inline]
     pub(crate) fn states(
@@ -120,7 +122,7 @@ impl Callers {
     }
 
     /// [`Self::states`] for a route that looks its request's meta up:
-    /// `caller` is called only under a spec that matches by a caller or
+    /// `caller` is called only under a spec that reads a caller or
     /// limits tokens, the specs whose word is not zero.
     #[inline]
     pub(crate) fn states_by<'m>(
@@ -175,7 +177,7 @@ impl Callers {
         }
     }
 
-    /// [`Self::states`] under a spec that matches by a tenant or by a
+    /// [`Self::states`] under a spec that reads a tenant or a
     /// band, `asked` saying which. A request whose route hands no meta
     /// states no caller: it is of no tenant and in band zero. A class is
     /// never read unclamped: where the scheduler's settings were not
@@ -214,7 +216,7 @@ impl Callers {
 
 /// The call a route hands its placement ([`Stated`]) for a request whose
 /// caller it holds: `stated`, the route's own call, with the caller's facts
-/// the spec in force matches by ([`Callers::states`]). They are read off
+/// the spec in force reads ([`Callers::states`]). They are read off
 /// the request's `headers` and off `caller`, the route's meta of the
 /// request, where the placement makes the call: in the engine's arm. A
 /// classic placement never makes it, and pays the references that ride
@@ -407,7 +409,7 @@ pub(crate) fn stated_facts(workers: &[Arc<dyn Worker>]) -> Box<[FixedFacts]> {
 ///   among them. A request pinned to no wire states no demand here.
 /// - The caller's tenant, by its key's fingerprint, and its priority band,
 ///   as the route states them for the engine alone ([`Stated::tenant`],
-///   [`Stated::priority`]): each where the spec in force matches by it
+///   [`Stated::priority`]): each where the spec in force reads it
 ///   ([`Callers`]), and zero under every other spec, which states none.
 /// - The size of the request's body, as the route states it for the engine
 ///   alone ([`Stated::body_tokens`]): under a spec with a limit of tokens,

@@ -2,6 +2,7 @@
 //! document's bindings: bindings that differ on it are refused, and a
 //! generation that enters states its word on the holder. The uncached
 //! credit: a document that writes it passes, on every pass of the door.
+//! An admission that is on: the catalog a controller serves refuses it.
 
 use std::sync::Arc;
 
@@ -24,7 +25,8 @@ use crate::{
         spec::AppliedSpec,
     },
     engine::view::WorkerId,
-    service::elector::Fence,
+    service::{controller::Controller, elector::Fence},
+    stages::registry::StageRegistry,
     store::{MemoryStore, Registrant, WorkerFacts, WorkerStatus},
     worker_host::{Members, Objects},
 };
@@ -120,6 +122,46 @@ fn a_document_that_writes_the_uncached_credit_passes_every_pass_of_a_controllers
     let (store, standby) = generations_under(elector.fence());
     followed(&standby, &sent(&leader)).expect("above the unbound one");
     assert!(credits(&store), "a followed generation");
+}
+
+/// A controller's door refuses a document with an admission that is on, by
+/// the catalog a controller validates over: its load reports restate no
+/// line yet, so a line would misjudge there. The path and the words are
+/// those of a build that runs no admission. An apply leaves the standing
+/// generation, and a dry run answers what the apply would. The same
+/// document with the admission off passes.
+#[test]
+fn a_document_with_an_admission_that_is_on_is_refused_at_a_controllers_door() {
+    const REFUSED: &str = "admissions.batch.enabled: an admission that is on is not in this build";
+    let admitting = |on: bool| {
+        let head = "apiVersion: smg.policy/v1\nprofiles:\n  p:\n    pick: random\n";
+        let lines = "    lines:\n      - used: { sent.requests: 1 }\n        capacity: 4\n";
+        let rest =
+            "    queue_timeout_ms: 60000\n    queue_size: 8\n    retry_after_s: { min: 1, max: 2 }\n";
+        let bindings = "bindings:\n  - profile: p\n    admission: batch\n";
+        format!("{head}admissions:\n  batch:\n    enabled: {on}\n{lines}{rest}{bindings}")
+    };
+    let store = Arc::new(MemoryStore::new());
+    let served = Controller::served_catalog(StageRegistry::builtin());
+    let door = Generations::new(Arc::clone(&store), Arc::new(served));
+    yaml(&door, admitting(false)).expect("the admission off");
+    let own = standing(&store);
+
+    let refused = yaml(&door, admitting(true)).expect_err("an admission that is on");
+    assert_eq!(refused.to_string(), REFUSED);
+    let SpecRejected::Invalid(invalid) = &refused else {
+        panic!("the pass refuses it: {refused:?}");
+    };
+    assert_eq!(invalid.field_path(), "admissions.batch.enabled");
+    assert_eq!(standing(&store), own, "the standing generation stays");
+
+    let dry = door.dry_run("", admitting(true).as_bytes(), Format::Yaml);
+    let would = dry.expect("no guard").would_run;
+    assert_eq!(
+        would.map_err(|refused| refused.to_string()),
+        Err(REFUSED.to_owned())
+    );
+    assert_eq!(standing(&store), own, "a dry run applies nothing");
 }
 
 /// The thresholds a start states, as the holder of these cases is

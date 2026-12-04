@@ -80,8 +80,10 @@ pub use in_process::place::issued::IssuedSession;
 #[cfg(feature = "follower")]
 pub use in_process::place::DecodeAsked;
 #[cfg(feature = "in-process")]
+pub use in_process::place::RuleCell;
+#[cfg(feature = "in-process")]
 pub use in_process::place::{
-    Asked, GivenUp, HeaderRead, PlaceRequest, Prompt, PromptEntry, Ticket, Turn, Unplaced,
+    Asked, GivenUp, HeaderRead, PlaceRequest, Prompt, PromptEntry, Refusal, Ticket, Turn, Unplaced,
     WorkerRule,
 };
 #[cfg(feature = "in-process")]

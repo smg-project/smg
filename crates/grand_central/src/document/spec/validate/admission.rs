@@ -7,9 +7,9 @@
 //! runs one that is on, and says what of it this build lacks where it
 //! builds the lines ([`admitted_of`](super::lines::admitted_of)). A build
 //! without that engine runs none: one that is on is refused there by
-//! name, behind every check of shape. So is one under a host that says
-//! `keying_by_binding`, until a gateway reads an admission
-//! ([`Host::keys_by_binding`]). No build counts a limit yet: one that is
+//! name, behind every check of shape. So is one under a host whose load
+//! reports restate no line, as the standalone controller's do not yet
+//! ([`Host::restates_lines`]). No build counts a limit yet: one that is
 //! on and states a limit is refused at its `limits`.
 
 use std::{collections::BTreeMap, fmt};
@@ -31,8 +31,9 @@ use crate::{
 };
 
 /// What a build lacks under an admission that is on. Without the engine
-/// over worker lists no engine keeps its lines. With it, a host that says
-/// `keying_by_binding` keeps the refusal ([`Host::keys_by_binding`]).
+/// over worker lists no engine keeps its lines. With it, a host whose
+/// load reports restate no line keeps the refusal
+/// ([`Host::restates_lines`]).
 const ADMISSION_ON: &str = "an admission that is on";
 
 /// What this build lacks under a host that states no priority band: every
@@ -96,14 +97,13 @@ pub(super) struct Host {
     pub(super) states_bands: bool,
     /// Whether the host holds a request on a ticket until its turn.
     pub(super) holds_requests: bool,
-    /// Whether the host says `keying_by_binding`. The word stands in for
-    /// the two hosts this crate ships with, a gateway and the standalone
-    /// service: both say it, and a host on the engine's own entries need
-    /// not. Such a host keeps the refusal of an admission that is on
-    /// until a gateway reads one, the design's next piece: no answer of
-    /// either moves before the counts are shown through it. A host of
-    /// its own that says the word waits with them.
-    pub(super) keys_by_binding: bool,
+    /// Whether the host's load reports restate an admission's lines
+    /// (`StageRegistry::restates_lines`). Where they do not, a line reads
+    /// a report at a list's first ask and none behind it, and a send is
+    /// ended by no report: the admission would misjudge. Such a host
+    /// keeps the refusal of an admission that is on. The standalone
+    /// controller is one, until its store tells the lines a report.
+    pub(super) restates_lines: bool,
     /// Whether the host states each request's tenant.
     pub(super) states_tenants: bool,
 }
@@ -154,7 +154,7 @@ pub(super) fn check_admissions(
         if !admission.limits.is_empty() {
             deferred.note(at.field("limits"), LIMIT_ON);
         }
-        if cfg!(not(feature = "in-process")) || host.keys_by_binding {
+        if cfg!(not(feature = "in-process")) || !host.restates_lines {
             deferred.note(at.field("enabled"), ADMISSION_ON);
         }
     }

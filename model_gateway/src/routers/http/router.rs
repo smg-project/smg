@@ -157,7 +157,7 @@ struct StreamRelayMode {
 struct TypedAttempt<'a, T> {
     headers: Option<&'a HeaderMap>,
     /// The request's caller, where its route holds one: stated to Grand
-    /// Central under a spec that matches by a caller
+    /// Central under a spec that reads a caller
     /// ([`placement::stating`]), and read by no classic selection.
     caller: Option<&'a TenantRequestMeta>,
     /// The parsed request and its routing derivatives, held until the
@@ -465,22 +465,27 @@ impl Router {
     /// handle a realtime session keeps to its end.
     ///
     /// Where the gateway started Grand Central the engine places the
-    /// session's set-up ([`Self::place_realtime_session`]). With no engine
+    /// session's set-up, and a gateway under a controller asks its
+    /// controller first ([`Self::place_realtime_session`]). With no engine
     /// it uses the shared [`WorkerSelector`] (least-loaded) filtered to
     /// regular HTTP workers advertising the `realtime` label, so realtime
     /// traffic never lands on a worker that can't serve it. Such a set-up
-    /// reads the registry's engine once and nothing more of the engine's.
+    /// reads the registry's engine once and nothing more of the engine's:
+    /// who decides is read under an engine alone
+    /// ([`placement::OwnPlacer::decider`]).
     ///
     /// `caller` looks up the record of the set-up's caller, which the
     /// tenant's layer left on the request. The engine's arm alone makes that
-    /// call, and only under a spec that reads a caller.
+    /// call, and only under a spec that reads a caller. A set-up asked of a
+    /// controller makes it twice: at the ask, and where the answer is
+    /// placed.
     async fn select_realtime_worker<'m>(
         &self,
         model_id: &str,
         headers: Option<&HeaderMap>,
-        caller: impl FnOnce() -> Option<&'m TenantRequestMeta>,
+        caller: impl Fn() -> Option<&'m TenantRequestMeta>,
     ) -> Result<Arc<dyn ExternalWorker>, Response> {
-        if let Some(placed) = self.place_realtime_session(model_id, headers, caller) {
+        if let Some(placed) = self.place_realtime_session(model_id, headers, caller).await {
             return placed;
         }
         WorkerSelector::new(&self.worker_registry)
@@ -505,26 +510,49 @@ impl Router {
     /// its caller, and no text. The caller's record is looked up where the
     /// spec in force reads a caller, and nowhere else.
     ///
-    /// The gateway's own placer decides it, under a controller too: the
-    /// controller is not asked, holds no lease of the set-up and counts no
-    /// send of it. The placement writes no row of the selection metric, as
-    /// the set-up writes none with no engine
+    /// A gateway under a controller asks it for the set-up's worker, as it
+    /// does for any single request of the model ([`Self::ask_worker`]),
+    /// and places the answer behind the wait. The set-up is stated in one
+    /// place, for the ask and for the placing of its answer: one pool, one
+    /// rule and one caller, whoever decides. Its caller is stated at the
+    /// ask, and again behind the wait under the spec in force then, as a
+    /// typed request's is ([`Self::ask_worker_for_attempt`]). Who decides
+    /// is read under an engine alone, and the wait stands in the asked arm
+    /// alone. This future lies inside the selection's own, which every
+    /// set-up polls, with no engine too.
+    ///
+    /// The route's rule crosses in no frame: the controller picks among
+    /// every single worker of the model it knows. Where the answer is
+    /// placed, the first of its targets that advertises the `realtime`
+    /// label is taken: the pick, or one of its alternates. An answer none
+    /// of whose targets advertises it is given up: the controller hears
+    /// one release, and the gateway's own engine decides among the workers
+    /// that advertise the label. That engine decides a set-up whose answer
+    /// came behind the wait too. A controller's shed or its queue is the
+    /// set-up's answer: the gateway's own engine is not asked.
+    ///
+    /// The placement writes no row of the selection metric, whoever
+    /// decides it, as the set-up writes none with no engine
     /// ([`placement::OwnPlacer::select_single_uncounted`]).
     ///
     /// A set-up the engine places nowhere is answered as a typed request's
     /// is ([`Self::selected_or_refusal`]). The handle of a placed one keeps
     /// the session's load guard to the session's end
-    /// ([`GatewayWorker::placed`]).
+    /// ([`GatewayWorker::placed`]). Under a controller's answer that guard
+    /// holds the answer's lease: the controller hears the dispatch at the
+    /// set-up, and the session's end at the handle's, with no outcome. The
+    /// lease stands dispatched on the controller's file for the session's
+    /// time.
     ///
     /// The set-up is placed under the model's own name, as a typed request
     /// is. A REST route resolved an alias already. A WebSocket upgrade and
     /// a WebRTC call name the model as the client wrote it, and with no
     /// engine a worker's card takes such a name.
-    fn place_realtime_session<'m>(
+    async fn place_realtime_session<'m>(
         &self,
         model_id: &str,
         headers: Option<&HeaderMap>,
-        caller: impl FnOnce() -> Option<&'m TenantRequestMeta>,
+        caller: impl Fn() -> Option<&'m TenantRequestMeta>,
     ) -> Option<Result<Arc<dyn ExternalWorker>, Response>> {
         let own = placement::OwnPlacer(self.policy_registry.engine());
         // With no engine nothing more is read.
@@ -539,12 +567,23 @@ impl Router {
             ..PlacementInputs::default()
         };
         let pool = RoutingPool::HttpRegular;
-        // The set-up's caller, for the engine alone: the placement makes
-        // this call, and the meta is looked up inside it.
+        // The set-up's caller, for whoever decides: the meta is looked up
+        // inside this call, under a spec that reads a caller.
         let callers = policies.callers();
-        let stated = || callers.states_by(placement::Stated::nothing(), headers, caller);
-        let selected =
-            own.select_single_uncounted(workers, policies, model_id, pool, inputs, stated)?;
+        let stated = || callers.states_by(placement::Stated::nothing(), headers, &caller);
+        let selected = match own.decider(policies) {
+            placement::Decider::Here(own) => {
+                own.select_single_uncounted(workers, policies, model_id, pool, inputs, stated, None)
+            }
+            placement::Decider::Controller(asking) => {
+                let answer = Some(self.ask_worker(&asking, model_id, &inputs, stated()).await);
+                // Stated again behind the wait, under the spec in force
+                // then, as a typed request is.
+                own.select_single_uncounted(
+                    workers, policies, model_id, pool, inputs, stated, answer,
+                )
+            }
+        }?;
         let site = "Router::select_realtime_worker";
         let placed = self.selected_or_refusal(site, model_id, model_id, selected);
         Some(placed.map(|placed| GatewayWorker::placed(&placed, headers)))
@@ -657,7 +696,7 @@ impl Router {
     ///
     /// `caller` is the request's caller, named apart from the tenant the
     /// route charges: a route that takes no reservation still holds one.
-    /// It is stated to Grand Central under a spec that matches by a
+    /// It is stated to Grand Central under a spec that reads a
     /// caller ([`Self::select_worker_for_attempt`]).
     pub(crate) fn route_typed_request_of<'a, T>(
         &'a self,
@@ -1119,7 +1158,8 @@ impl Router {
                     PlacementFailure::NoCandidates => error::model_not_found(model_id),
                     PlacementFailure::AllOverloaded(refusal)
                     | PlacementFailure::NoPlanBound(refusal)
-                    | PlacementFailure::DecisionFailed(refusal) => refusal,
+                    | PlacementFailure::DecisionFailed(refusal)
+                    | PlacementFailure::Refused(refusal) => refusal,
                     // The client's words stay, and the line names the
                     // engine's word.
                     PlacementFailure::ShedUnder(name) => placement::no_available_workers_because(
@@ -1921,7 +1961,8 @@ impl Router {
         ) {
             PlacementFailure::AllOverloaded(refusal)
             | PlacementFailure::NoPlanBound(refusal)
-            | PlacementFailure::DecisionFailed(refusal) => refusal,
+            | PlacementFailure::DecisionFailed(refusal)
+            | PlacementFailure::Refused(refusal) => refusal,
             // The client's words stay, and the line names the engine's word.
             PlacementFailure::ShedUnder(name) => placement::no_available_workers_because(
                 unavailable(),
@@ -2442,7 +2483,7 @@ impl Router {
 
 /// What a route that holds `request`'s body states of it for Grand Central
 /// alone, where the placement makes the route's call: the body's output
-/// limit, the facts of its caller the spec in force matches by, read off
+/// limit, the facts of its caller the spec in force reads, read off
 /// `headers` and `caller`, and under a limit of tokens the body's own size
 /// ([`Callers::states_sized`]). Both HTTP routers make this one call.
 ///
@@ -3171,7 +3212,7 @@ impl Router {
     /// What a streamed request states where the engine decides or a
     /// controller is asked: its caller alone, off the meta its tenant
     /// resolution left on it. The meta is looked up under a spec that
-    /// matches by a caller, and nowhere else. `None` under a spec with a
+    /// reads a caller, and nowhere else. `None` under a spec with a
     /// limit of tokens, whose requests are not streamed: such a limit
     /// charges the size of a body this road does not read.
     #[inline]
@@ -3952,6 +3993,10 @@ mod callers;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/router/realtime_sessions.rs"]
 mod realtime_sessions;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/router/realtime_under_controller.rs"]
+mod realtime_under_controller;
 
 #[cfg(test)]
 mod tests {

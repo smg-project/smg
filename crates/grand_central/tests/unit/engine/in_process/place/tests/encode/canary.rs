@@ -12,7 +12,10 @@ use super::{
     super::pair::canary::{canaried_under, taking, CARRIED, NEXT, OWN},
     *,
 };
-use crate::engine::{framework::DecisionScope, view::PoolFacts};
+use crate::engine::{
+    framework::DecisionScope,
+    view::{fingerprint, PoolFacts},
+};
 
 /// An engine under the encode document of [`fewest`], whose caller asks a
 /// pair's decode again behind its prefill, with a canary on its binding
@@ -117,6 +120,56 @@ fn an_encode_requests_later_decode_follows_its_first_decision_under_a_share() {
         (12..=52).contains(&taken),
         "{taken} of 64 requests at a share of 50"
     );
+    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+}
+
+/// A canary by `tenants` takes the encode requests of its tenants, with an
+/// item and with none: an encode request states its tenant as a pair does,
+/// here by its fingerprint alone ([`PlaceRequest::tenant_hash`]). The pair
+/// of a listed tenant's request is the canary's at its first decision. Its
+/// decode decided again follows that decision, whatever the later call
+/// states: here the later call states no tenant, and the labels and the
+/// workers stand. A request of another tenant is the binding's own at both
+/// calls, and so is one that states none, though its later call states the
+/// listed tenant. An item's encoder is the one the binding's own encode
+/// profile takes, under either pair.
+#[test]
+fn a_canary_by_tenants_takes_the_encode_requests_of_its_tenants() {
+    let engine = canaried([true; 2], r#""tenants": ["gold"]"#);
+    let three = Three::of([2, 2, 2], |_, _| false);
+    let said: Said<'_> = (&[PLAIN; 2], &[1; 2]);
+    let keys = [Identity::plain("item-a")];
+    let pictured = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let listed = fingerprint(b"gold");
+    let cases = [
+        (listed, NEXT, 1),
+        (fingerprint(b"silver"), OWN, 0),
+        (0, OWN, 0),
+    ];
+    for (items, encoders) in [(pictured, vec![1]), (EncodeItems::default(), vec![])] {
+        for (tenant_hash, labels, side) in cases {
+            let request = PlaceRequest {
+                decode_again: true,
+                tenant_hash,
+                ..asking(three.lists(said), items)
+            };
+            let later = PlaceRequest {
+                decode_again: true,
+                tenant_hash: if tenant_hash == listed { 0 } else { listed },
+                ..asking(three.lists(said), items)
+            };
+            let row = format!("{tenant_hash:#x}, {} item(s)", encoders.len());
+            let mut placement = engine.place(&request).expect("a placement");
+            let stands = (labels.map(Some), (side, side, encoders.clone()));
+            assert_eq!(shown(&three, &placement), stands, "{row}");
+            placement.sent(Side::Prefill);
+            assert_eq!(placement.decode_again(&later), Ok(()));
+            assert_eq!(shown(&three, &placement), stands, "{row}, again");
+        }
+    }
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 

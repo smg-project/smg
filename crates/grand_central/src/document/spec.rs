@@ -1205,7 +1205,8 @@ pub struct SessionsSpec {
     /// brings it back, in a header the binding reads its key from, follows
     /// the pin. The word runs in a host that issues ids, and any other
     /// refuses it. It is refused too where no header of the key takes an
-    /// id's 32 bytes.
+    /// id's 32 bytes, and beside a `ttl_s` of `4294967295`: the pin of an
+    /// id that never comes back would never leave.
     #[serde(default)]
     pub issue_session_id: bool,
     /// Which pin leads once both of a key's pins are routable (default

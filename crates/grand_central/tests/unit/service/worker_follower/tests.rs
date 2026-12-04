@@ -8,12 +8,12 @@ use std::{
         atomic::{AtomicUsize, Ordering::Relaxed},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{extract::Request as HttpRequest, Router};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
-use smg_worker::registry::WorkerRegistry;
+use smg_worker::{health::circuit_breaker::CircuitState, registry::WorkerRegistry};
 use tokio::{
     net::TcpListener,
     sync::{mpsc, oneshot},
@@ -39,11 +39,13 @@ use crate::{
             config::tests::valid, tls::install_crypto_provider, worker_wire, Controller, Scope,
             State, PRINCIPAL_ENTRY,
         },
-        proto::{self, grand_central_client::GrandCentralClient, worker_event::Event},
+        proto::{
+            self, gateway_veto, grand_central_client::GrandCentralClient, worker_event::Event,
+        },
         protocol::{gateway_id, SESSION_REPLACED},
     },
     store::{MemoryStore, Reachability, WorkerFacts, WorkerStatus},
-    worker_host::{Members, Objects},
+    worker_host::{tests::stand, Members, Objects},
 };
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -165,6 +167,10 @@ async fn until(what: &str, mut reached: impl FnMut() -> bool) {
 struct Serving {
     address: SocketAddr,
     control: GrandCentralClient<Channel>,
+    /// The controller's own store and its holder of worker objects: a
+    /// case's hand on a worker's health there.
+    store: Arc<MemoryStore>,
+    workers: Arc<Objects<Members>>,
     stop: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -187,6 +193,7 @@ impl Serving {
             }
             let address = controller.addresses().of(Scope::Gateway).unwrap();
             let control = controller.addresses().of(Scope::Control).unwrap();
+            let (store, workers) = (controller.store(), controller.workers());
             let mut readiness = controller.readiness();
             let (stop, stopped) = oneshot::channel();
             #[expect(
@@ -208,6 +215,8 @@ impl Serving {
             Self {
                 address,
                 control,
+                store,
+                workers,
                 stop,
                 task,
             }
@@ -757,6 +766,61 @@ async fn a_follower_is_a_keeper_under_its_older_name() {
         .await
         .expect("the stop returns");
     assert_eq!(calls.missed.load(Relaxed), 0, "each call found them");
+    controller.stop().await;
+}
+
+/// A keeper lifts its link's veto of the breaker's kind behind a status its
+/// watch lays. A served controller tells a worker ready, and a keeper whose
+/// host turned the saying on follows it. The breaker of the keeper's own
+/// object opens, the link says a veto of half a minute, and the controller
+/// counts it. The controller then tells the worker away and back. The lay
+/// of the return puts the breaker on trial, and the keeper says the lift
+/// behind it: the link holds the veto no more and the controller counts
+/// none, inside the veto's length.
+#[tokio::test]
+async fn a_keeper_lifts_its_links_breaker_veto_behind_a_status_its_watch_lays() {
+    const HALF_MINUTE: Duration = Duration::from_secs(30);
+    let mut controller = Serving::start().await;
+    let told = time::timeout(WAIT, register(&mut controller.control, 31014))
+        .await
+        .unwrap();
+    let row = WorkerId(told.id);
+    let (theirs, table) = (&controller.workers, &controller.store);
+    stand(theirs, table, row, WorkerStatus::Ready);
+    let store = Arc::new(MemoryStore::new());
+    let (keeper, calls) = keeping(settings(controller.address), &store);
+    let link = keeper.link().clone();
+    link.say_breaker_vetoes();
+    let ready = || {
+        let object = calls.objects.object_of(row);
+        object.filter(|object| object.is_healthy())
+    };
+    until("the worker told ready", || ready().is_some()).await;
+
+    // Five failures in a row open the breaker, by the worker crate's
+    // default.
+    let refused = ready().expect("the row's object");
+    for _ in 0..5 {
+        refused.record_circuit_breaker_outcome(false);
+    }
+    assert_eq!(refused.circuit_breaker_state(), CircuitState::Open);
+    let said = Instant::now();
+    let veto = link.veto(row, gateway_veto::Kind::Breaker, HALF_MINUTE);
+    veto.expect("a veto");
+    let counted = || table.vetoing(Instant::now()).get(&row).copied();
+    until("the veto at the controller", || counted() == Some(1)).await;
+
+    stand(theirs, table, row, WorkerStatus::NotReady);
+    stand(theirs, table, row, WorkerStatus::Ready);
+    until("the keeper's lift", || {
+        !link.breaker_vetoes().contains(&row)
+    })
+    .await;
+    until("the lift at the controller", || counted().is_none()).await;
+    assert!(said.elapsed() < HALF_MINUTE, "inside the veto's length");
+    assert_eq!(refused.circuit_breaker_state(), CircuitState::HalfOpen);
+
+    keeper.stop().await;
     controller.stop().await;
 }
 

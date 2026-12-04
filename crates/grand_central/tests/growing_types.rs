@@ -27,7 +27,7 @@ use std::{
 };
 
 #[cfg(feature = "in-process")]
-use smg_grand_central::engine::{GivenUp, TextKey, TokenKey};
+use smg_grand_central::engine::{GivenUp, Refusal, TextKey, TokenKey};
 use smg_grand_central::{
     document::Needs,
     engine::{
@@ -167,6 +167,23 @@ fn a_match_on_the_word_of_an_answer_given_up_keeps_an_arm_for_the_rest() {
         _ => ANOTHER,
     };
     assert_eq!(word(GivenUp::NoTargetHeld), "no-target-held");
+}
+
+/// What a placing call says of a refusal is matched with the case it has
+/// today and an arm for the rest: an admission's hold adds its cases to the
+/// same read. On every build of the engine in process.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_match_on_a_refusal_names_todays_case_and_keeps_an_arm_for_the_rest() {
+    let word = |refusal: Refusal| match refusal {
+        Refusal::Limit { retry_after: None } => "limit, no retry helps",
+        Refusal::Limit { .. } => "limit",
+        _ => ANOTHER,
+    };
+    let hint = std::num::NonZeroU16::new(7);
+    assert_eq!(word(Refusal::Limit { retry_after: hint }), "limit");
+    let none = Refusal::Limit { retry_after: None };
+    assert_eq!(word(none), "limit, no retry helps");
 }
 
 /// The two records a stage answers with are made by their calls, and a

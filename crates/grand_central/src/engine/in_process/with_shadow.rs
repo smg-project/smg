@@ -18,6 +18,18 @@
 //! answered by one pick of its picker or by its key's rows: each takes the
 //! whole decision.
 //!
+//! **Beside a match by a fact of the request.** No one binding takes every
+//! request of a model whose first binding asks such a fact. Its list keeps
+//! one word for the model in a shadow's place
+//! ([`Engine::SHADOW_BY_REQUEST`]), and each request's own binding says
+//! its shadow where the request is decided ([`decide`]). The engine finds
+//! that binding once, for the live decision. Its canary and its shadow read
+//! that one find: the shadow profile runs at the place the live decision
+//! kept ([`Engine::shadow_kept`]). A document's check refuses a shadow
+//! profile that reads who holds a prompt there, so such a shadow is named
+//! no rows. It refuses a profile that reads a ring there too, so such a
+//! shadow is lent none.
+//!
 //! **Inside a lent placement map.** A head of the map stands by the live
 //! profile's test of the rows named for it, whatever the profile's sample
 //! ([`single::decide`]). A shadow profile held to another test could be
@@ -124,6 +136,51 @@ impl WholeDecision for WithShadow<'_> {
         let binding = (at, rows, lends);
         let (decided, outcome) =
             records::with_shadow::decide(engine, records, workers, live, facts, cx, binding);
+        *self.outcome = outcome;
+        decided
+    }
+}
+
+/// The whole decision of a request whose model's requests ask their
+/// binding's shadow by the request ([`Engine::SHADOW_BY_REQUEST`]): under a
+/// document a binding of which matches by a fact of the request, one of
+/// the model's bindings names a shadow. The engine finds the request's
+/// binding once, where it decides: that binding's canary takes the request
+/// there or leaves it, and the shadow of a binding whose own profile
+/// decided runs behind it, read at the place the decision kept
+/// ([`records::with_shadow::decide_by_request`]). The shadow's outcome is
+/// written into `outcome`, for the caller that counts it.
+///
+/// No key's rows answer ahead: they would say the binding's own profile's
+/// word of a request its canary may take, and a request of a binding with
+/// a shadow takes the whole decision.
+struct ShadowByRequest<'a> {
+    /// The rows the request is named its holders from, by its own word
+    /// ([`Engine::names_holders`]), as under the model's two other words.
+    rows: u16,
+    outcome: &'a mut Shadow,
+}
+
+impl WholeDecision for ShadowByRequest<'_> {
+    const KEYED: bool = false;
+    const BY_REQUEST: bool = true;
+
+    #[inline(always)]
+    fn rows(&self) -> u16 {
+        self.rows
+    }
+
+    fn decide(
+        &mut self,
+        engine: &Engine,
+        records: &records::PoolRecords,
+        workers: &[Arc<dyn Worker>],
+        live: &records::Live<'_>,
+        facts: &mut RequestFacts<'_>,
+        cx: &Constraints<'_>,
+    ) -> Decision {
+        let (decided, outcome) =
+            records::with_shadow::decide_by_request(engine, records, workers, live, facts, cx);
         *self.outcome = outcome;
         decided
     }
@@ -245,9 +302,9 @@ impl InProcess {
 /// A list keeps one more word in a shadow's place: that of a model whose
 /// requests are named their holders by the request
 /// ([`Engine::BY_REQUEST`]), under a document a binding of which matches
-/// by a fact of the request. No shadow stands there. Such a request is
-/// decided here alone, by its own word ([`single::ByRequest`]): named its
-/// holders from the rows the profile that decides it reads
+/// by a fact of the request. Such a model names no shadow. Such a request
+/// is decided here alone, by its own word ([`single::ByRequest`]): named
+/// its holders from the rows the profile that decides it reads
 /// ([`Engine::names_holders`]), the list's own table or a later set's,
 /// and by the whole pass with nothing kept of its prompt where that
 /// profile reads none. A request of any other model never asks.
@@ -255,8 +312,15 @@ impl InProcess {
 /// A second such word stands for a model one of whose bindings names a
 /// canary ([`Engine::SECOND_BY_REQUEST`]): its request is decided here
 /// alone too, and the canary of the binding the engine finds takes it
-/// there or leaves it ([`single::SecondByRequest`]). No shadow stands
-/// beside a binding that matches by the request.
+/// there or leaves it ([`single::SecondByRequest`]).
+///
+/// A third stands for a model one of whose bindings names a shadow
+/// ([`Engine::SHADOW_BY_REQUEST`]). Its request is decided as under the
+/// second word, by a decision that keeps the place of the binding it
+/// finds. Where that binding's own profile decided and the binding names
+/// a shadow, the shadow profile decides behind it ([`by_request`]): the
+/// answer is the one the binding would give with no shadow, and the word
+/// is counted by that binding's position.
 ///
 /// Out of line, as [`issued`] is.
 #[inline(never)]
@@ -275,13 +339,13 @@ pub(super) fn decide(
     binding: (u32, ShadowRows),
 ) -> (Decision, Option<Shadowed>) {
     let spec = &own.document.spec;
-    // One test tells both words of a model whose requests ask by the
+    // One test tells the three words of a model whose requests ask by the
     // request from a binding's position: a shadowed request pays what it
     // paid under the one word.
-    if binding.0 >= Engine::SECOND_BY_REQUEST.0 {
+    if binding.0 >= Engine::SHADOW_BY_REQUEST.0 {
         let engine = spec.engine();
-        // Each word returns its own decision: one value of both would be
-        // copied into the answer.
+        // Each word returns its own decision: one value of them all would
+        // be copied into the answer.
         if binding.0 == Engine::BY_REQUEST.0 {
             // The word says a binding of the phase reads holders: the
             // request's own profile is all that is asked.
@@ -289,7 +353,11 @@ pub(super) fn decide(
             let decision = single::decide(own, request, members, maker, late, loads, now, whole);
             return (decision, None);
         }
-        let whole = single::SecondByRequest(engine.names_holders(&request.facts));
+        let rows = engine.names_holders(&request.facts);
+        if binding.0 == Engine::SHADOW_BY_REQUEST.0 {
+            return by_request(own, request, members, maker, late, loads, now, rows);
+        }
+        let whole = single::SecondByRequest(rows);
         let decision = single::decide(own, request, members, maker, late, loads, now, whole);
         return (decision, None);
     }
@@ -301,15 +369,59 @@ pub(super) fn decide(
         outcome: &mut outcome,
     };
     let decision = single::decide(own, request, members, maker, late, loads, now, whole);
-    let said = match outcome {
+    (decision, said_by(own, outcome))
+}
+
+/// What a shadow's `outcome` leaves its caller to count: the word it said,
+/// and none where no shadow was due. A shadow that panicked says none
+/// either, and is counted here with the engine's faults.
+#[inline(always)]
+fn said_by(own: Loaded<'_, '_>, outcome: Shadow) -> Option<Shadowed> {
+    match outcome {
         Shadow::Said(said) => Some(said),
         Shadow::NotDue => None,
         Shadow::Faulted => {
             own.held.decisions.fetch_add(1, Ordering::Relaxed);
             None
         }
+    }
+}
+
+/// [`decide`] for a request of a model whose requests ask their binding's
+/// shadow by the request ([`Engine::SHADOW_BY_REQUEST`]). `rows` says
+/// the rows the request is named its holders from, by its own word.
+///
+/// The live decision is the one the request is given under the model's
+/// second word: its binding is found by the request where it is decided,
+/// and that binding's canary takes it there or leaves it. Behind a
+/// decision of the binding's own profile, the binding's shadow profile
+/// decides over the same records ([`ShadowByRequest`]), and its word is
+/// counted by that binding's position.
+///
+/// Out of line: a request of a model that keeps another word holds no
+/// part of it.
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what the whole decision takes, and the request's own word of its holders"
+)]
+fn by_request(
+    own: Loaded<'_, '_>,
+    request: &mut Request<'_>,
+    members: &PoolMembers,
+    maker: &(impl RequestMaker + ?Sized),
+    late: Option<&Made<'_, '_>>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+    rows: u16,
+) -> (Decision, Option<Shadowed>) {
+    let mut outcome = Shadow::NotDue;
+    let whole = ShadowByRequest {
+        rows,
+        outcome: &mut outcome,
     };
-    (decision, said)
+    let decision = single::decide(own, request, members, maker, late, loads, now, whole);
+    (decision, said_by(own, outcome))
 }
 
 /// Counts what a shadow said, for its binding, in the table of the place
