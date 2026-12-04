@@ -6,6 +6,7 @@
 
 use std::{
     collections::HashMap,
+    net::SocketAddr,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, OnceLock, PoisonError, Weak,
@@ -15,7 +16,13 @@ use std::{
 
 use tracing::{debug, error, warn};
 
-use crate::{connection::client_factory::worker_client_builder, worker::HttpPoolConfig};
+use crate::{
+    connection::{
+        backend_tls::{build_client_config, BackendTlsPolicyConfig},
+        client_factory::worker_client_builder,
+    },
+    worker::HttpPoolConfig,
+};
 
 /// Default pool settings for worker-directed HTTP clients.
 const DEFAULT_POOL_MAX_IDLE_PER_HOST: usize = 500;
@@ -102,6 +109,12 @@ struct ClientKey {
     timeout_secs: u64,
     /// HTTP/2 prior knowledge (h2c on cleartext, ALPN pinned to h2 on TLS).
     http2: bool,
+    /// BLAKE3 digest of a per-backend TLS/mTLS policy when set; `None` selects
+    /// the host-level settings on [`WorkerHttpClientSettings`].
+    tls_digest: Option<[u8; 32]>,
+    /// Pinned backend socket addresses for `resolve_to_addrs` SNI dialing;
+    /// empty for unpinned clients.
+    pinned_addrs: Vec<SocketAddr>,
 }
 
 /// What the host fixes for every worker-directed client, filled from its own
@@ -163,6 +176,118 @@ impl WorkerHttpClientCache {
         Ok(client)
     }
 
+    /// The shared client for a worker's effective pool config, HTTP version,
+    /// and per-backend TLS/mTLS policy, keyed by [`BackendTlsPolicyConfig::digest`].
+    ///
+    /// The returned client enforces HTTPS-only (`https_only(true)`), disables
+    /// redirects (`Policy::none()`), and disables system proxies (`no_proxy()`),
+    /// so direct `http://` URLs, HTTPS-to-HTTP downgrade redirects, and HTTPS
+    /// proxy handshakes can never bypass the TLS policy or expose a backend
+    /// mTLS client identity to an egress proxy.
+    ///
+    /// `reqwest` derives wire TLS SNI from the request URL host
+    /// (`rustls::ClientConfig` cannot override it). Callers with DNS URLs whose
+    /// host already matches [`BackendTlsPolicyConfig::sni_hostname`] (or
+    /// policies without an SNI requirement) may use this method directly.
+    /// Callers dialing IP-addressed endpoints (such as Kubernetes Pod IPs) that
+    /// require wire SNI must use [`Self::get_or_build_with_tls_for_addrs`]
+    /// together with [`BackendTlsPolicyConfig::sni_origin`].
+    ///
+    /// Rotating a CA bundle, client identity, SNI hostname, or SAN allowlist
+    /// changes the digest and builds a new client without disrupting callers
+    /// still holding the previous `Arc<reqwest::Client>`.
+    pub fn get_or_build_with_tls(
+        &self,
+        pool_config: &HttpPoolConfig,
+        http2: bool,
+        tls: &BackendTlsPolicyConfig,
+    ) -> Result<Arc<reqwest::Client>, String> {
+        let mut key = self.key(pool_config, http2);
+        key.tls_digest = Some(tls.digest());
+        self.get_or_insert_with_tls(key, tls, &[])
+    }
+
+    /// The shared client for a worker's effective pool config, HTTP version,
+    /// per-backend TLS/mTLS policy, and pinned backend socket address(es).
+    ///
+    /// Keyed by `(pool/http2 settings, tls.digest(), addrs)` so each pinned
+    /// endpoint set has its own cache entry. Rejects, fail-closed:
+    /// - an empty `addrs` slice,
+    /// - a policy without [`BackendTlsPolicyConfig::sni_hostname`] (there is no
+    ///   name to pin the addresses to, so the pin could never take effect),
+    /// - a pinned address with port `0` or an `addrs` slice containing mixed
+    ///   ports (`reqwest::ClientBuilder::resolve_to_addrs` uses the request
+    ///   URL's explicit non-default port when present and otherwise keeps the
+    ///   non-zero port from the pinned address, so every pinned address must
+    ///   share one non-zero port and callers should pass `addrs[0].port()` to
+    ///   [`BackendTlsPolicyConfig::sni_origin`]).
+    ///
+    /// This configures `reqwest::ClientBuilder::resolve_to_addrs(sni_hostname,
+    /// addrs)` with system proxies disabled, so requests sent to
+    /// [`BackendTlsPolicyConfig::sni_origin`] (`https://<sni_hostname>:<port>/...`)
+    /// dial the pinned Pod IP(s) directly over TCP while presenting
+    /// `sni_hostname` as the wire TLS SNI, even when `HTTPS_PROXY` is set.
+    ///
+    /// Like [`Self::get_or_build_with_tls`], the returned client enforces
+    /// HTTPS-only, disables redirects, and disables system proxies.
+    pub fn get_or_build_with_tls_for_addrs(
+        &self,
+        pool_config: &HttpPoolConfig,
+        http2: bool,
+        tls: &BackendTlsPolicyConfig,
+        addrs: &[SocketAddr],
+    ) -> Result<Arc<reqwest::Client>, String> {
+        if addrs.is_empty() {
+            return Err(
+                "Failed to build backend TLS config: pinned endpoint address list must not be empty"
+                    .to_string(),
+            );
+        }
+        if tls.sni_hostname.is_none() {
+            return Err(
+                "Failed to build backend TLS config: pinning endpoint addresses requires sni_hostname"
+                    .to_string(),
+            );
+        }
+        let port = addrs[0].port();
+        if port == 0 {
+            return Err(
+                "Failed to build backend TLS config: pinned endpoint port must be non-zero"
+                    .to_string(),
+            );
+        }
+        if addrs.iter().any(|addr| addr.port() != port) {
+            return Err(
+                "Failed to build backend TLS config: pinned endpoint addresses must all share one port"
+                    .to_string(),
+            );
+        }
+        let mut key = self.key(pool_config, http2);
+        key.tls_digest = Some(tls.digest());
+        key.pinned_addrs = addrs.to_vec();
+        self.get_or_insert_with_tls(key, tls, addrs)
+    }
+
+    fn get_or_insert_with_tls(
+        &self,
+        key: ClientKey,
+        tls: &BackendTlsPolicyConfig,
+        pinned_addrs: &[SocketAddr],
+    ) -> Result<Arc<reqwest::Client>, String> {
+        let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(client) = clients.get(&key).and_then(Weak::upgrade) {
+            return Ok(client);
+        }
+        let client = Arc::new(self.build_with_tls(&key, tls, pinned_addrs)?);
+        clients.retain(|_, entry| entry.strong_count() > 0);
+        debug!(
+            ?key,
+            "built shared worker HTTP client with backend TLS policy"
+        );
+        clients.insert(key, Arc::downgrade(&client));
+        Ok(client)
+    }
+
     fn key(&self, pool_config: &HttpPoolConfig, http2: bool) -> ClientKey {
         let timeout_secs = pool_config
             .timeout_secs
@@ -183,6 +308,8 @@ impl WorkerHttpClientCache {
                 .unwrap_or(self.settings.pool_idle_timeout_secs),
             timeout_secs,
             http2,
+            tls_digest: None,
+            pinned_addrs: Vec::new(),
         }
     }
 
@@ -195,14 +322,34 @@ impl WorkerHttpClientCache {
             .len()
     }
 
-    fn build(&self, key: &ClientKey) -> Result<reqwest::Client, String> {
-        let has_tls =
-            self.settings.client_identity.is_some() || !self.settings.ca_certificates.is_empty();
-
+    /// Shared pool, timeout, TCP, and HTTP/2 settings applied to every client
+    /// built by this cache.
+    fn base_builder(&self, key: &ClientKey) -> reqwest::ClientBuilder {
         // Idle pooled connections must expire before the backend server's
         // keep-alive closes them (a common engine default: 5s), or checkout races
         // the server's FIN and non-idempotent sends fail.
         let pool_idle_timeout = pool_idle_timeout(key.pool_idle_timeout_secs);
+        let mut builder = worker_client_builder()
+            .pool_max_idle_per_host(key.pool_max_idle_per_host)
+            .pool_idle_timeout(pool_idle_timeout)
+            .timeout(Duration::from_secs(key.timeout_secs))
+            .connect_timeout(Duration::from_secs(key.connect_timeout_secs))
+            .tcp_nodelay(true)
+            .tcp_keepalive(Some(Duration::from_secs(30)));
+
+        if self.settings.upstream_http2 {
+            builder = tune_http2(builder);
+        }
+        if key.http2 {
+            builder = builder.http2_prior_knowledge();
+        }
+        builder
+    }
+
+    fn build(&self, key: &ClientKey) -> Result<reqwest::Client, String> {
+        let has_tls =
+            self.settings.client_identity.is_some() || !self.settings.ca_certificates.is_empty();
+
         let identity = self
             .settings
             .client_identity
@@ -219,20 +366,7 @@ impl WorkerHttpClientCache {
             .map_err(|e| format!("Failed to add CA certificate: {e}"))?;
 
         let make_builder = || {
-            let mut builder = worker_client_builder()
-                .pool_max_idle_per_host(key.pool_max_idle_per_host)
-                .pool_idle_timeout(pool_idle_timeout)
-                .timeout(Duration::from_secs(key.timeout_secs))
-                .connect_timeout(Duration::from_secs(key.connect_timeout_secs))
-                .tcp_nodelay(true)
-                .tcp_keepalive(Some(Duration::from_secs(30)));
-
-            if self.settings.upstream_http2 {
-                builder = tune_http2(builder);
-            }
-            if key.http2 {
-                builder = builder.http2_prior_knowledge();
-            }
+            let mut builder = self.base_builder(key);
 
             if has_tls {
                 builder = builder.use_rustls_tls();
@@ -246,6 +380,39 @@ impl WorkerHttpClientCache {
             builder
         };
         build_client(make_builder, has_tls, "worker HTTP client")
+    }
+
+    fn build_with_tls(
+        &self,
+        key: &ClientKey,
+        tls: &BackendTlsPolicyConfig,
+        pinned_addrs: &[SocketAddr],
+    ) -> Result<reqwest::Client, String> {
+        let rustls_config = build_client_config(tls, key.http2)
+            .map_err(|err| format!("Failed to build backend TLS config: {err}"))?;
+
+        // Disable system proxies for all policy clients:
+        // - reqwest clones the preconfigured rustls ClientConfig onto HTTPS
+        //   proxy connections, which would present a backend mTLS identity and
+        //   custom verifier during the proxy TLS handshake;
+        // - for pinned clients, a proxy would receive `CONNECT <sni>:<port>`
+        //   and resolve the name itself, bypassing the pin.
+        let mut builder = self
+            .base_builder(key)
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .tls_backend_preconfigured(rustls_config)
+            .no_proxy();
+
+        if !pinned_addrs.is_empty() {
+            if let Some(host) = tls.sni_hostname.as_deref() {
+                builder = builder.resolve_to_addrs(host, pinned_addrs);
+            }
+        }
+
+        builder
+            .build()
+            .map_err(|err| format!("Failed to create worker HTTP client: {}", describe(&err)))
     }
 }
 
