@@ -800,8 +800,12 @@ class TestParseRouterArgs:
         assert router_args.worker_overload_token_usage == pytest.approx(0.9)
 
         defaults = parse_router_args([])
-        assert defaults.worker_overload_waiting_requests == 8
+        assert defaults.worker_overload_waiting_requests is None
         assert defaults.worker_overload_token_usage == pytest.approx(0.8)
+
+    def test_zero_worker_overload_waiting_requests_is_rejected(self):
+        with pytest.raises(SystemExit):
+            parse_router_args(["--worker-overload-waiting-requests", "0"])
 
     def test_prefixed_worker_overload_args(self):
         """The --router-prefixed aliases reach the same fields."""

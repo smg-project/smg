@@ -1182,7 +1182,7 @@ impl CliArgs {
                 self.routing.worker_overload_protection
                     && !self.routing.disable_worker_overload_protection,
             )
-            .worker_overload_waiting_requests(Some(self.routing.worker_overload_waiting_requests))
+            .worker_overload_waiting_requests(self.routing.worker_overload_waiting_requests)
             .worker_overload_token_usage(Some(self.routing.worker_overload_token_usage))
             .worker_overload_shed(self.routing.worker_overload_shed)
             .tenant_header_name(&self.serving.tenant_header_name)

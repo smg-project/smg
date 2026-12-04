@@ -193,8 +193,9 @@ The servicer relays the engine's publisher into `SubscribeKvEvents` through one 
   (`model_gateway/src/policies/cost/`) whose default reproduces the existing cache-aware decision;
   event-driven requests are hashed under their cache namespace.
 - **Protection by default.** Worker overload protection is on as steering: a worker at or above
-  `--worker-overload-waiting-requests` or `--worker-overload-token-usage` is left out of selection
-  while another is under them, and a fleet uniformly over them is routed to its least-loaded worker
+  `--worker-overload-token-usage` or an explicitly configured `--worker-overload-waiting-requests`
+  is left out of selection while another is under them, and a fleet uniformly over them is routed
+  to its least-loaded worker
   (a cache-aware prefill pool of a prefill/decode pair is balanced by its spill gate instead,
   and a regular request that `consistent_hashing` places by its routing key stays on its ring
   owner, unless `--worker-overload-shed` is set);
@@ -205,7 +206,7 @@ The servicer relays the engine's publisher into `SubscribeKvEvents` through one 
 Gateway: `--worker-stall-secs` (2), `--worker-wedge-secs` (3); `--worker-warmup-secs` (60),
 `--worker-warmup-share` (0.25), `--worker-warmup-blocks` (1024), `--worker-warmup-thin-ratio`
 (0.5); `--worker-overload-protection` (on), `--disable-worker-overload-protection`,
-`--worker-overload-waiting-requests` (8), `--worker-overload-token-usage` (0.8),
+`--worker-overload-waiting-requests` (unset), `--worker-overload-token-usage` (0.8),
 `--worker-overload-shed` (off); `--selection-policy` (`cache-aware-default`),
 `--selection-accounting-ttl-ms` (0);
 `--load-monitor-interval` (10; a `GetLoads` poll goes only to a worker whose KV-event stream pushed no load
