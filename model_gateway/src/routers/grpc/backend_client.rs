@@ -1137,7 +1137,10 @@ fn build_zmq_request<B>(
                     },
                 )
             })?;
-            request.set_grammar_from_first_token(options.first_token_grammar);
+            request.set_grammar_from_first_token(
+                options.first_token_grammar,
+                options.require_reasoning,
+            );
             Ok(request)
         }
         ZmqDialect::TokenSpeed => {

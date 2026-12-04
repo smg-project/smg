@@ -1,0 +1,203 @@
+//! A line that reads the encoders' pool, under an admission of a binding
+//! of the plan `epd`. Such a line only gates: it reads what the encoders
+//! report, and every request of the bands its admission holds reads it,
+//! with an item or with none. No request books on it, and an item adds no
+//! part. A request that lends three lists has the encoders' list asked,
+//! once a list.
+
+use std::collections::HashMap;
+
+use serde_json::{json, Value};
+use smg_worker::{load::state::one_rank_load_reqs_only, worker::WorkerLoadResponse};
+
+use super::{
+    admitted::{admitting, by_turns, counted, lined},
+    *,
+};
+use crate::{
+    engine::in_process::task::tests::{monitor, settle},
+    tracking::lease::Side,
+};
+
+/// One item, under a key its host holds as a fingerprint.
+const KEYS: [Identity<'static>; 1] = [Identity::hashed(1)];
+
+/// One report an encoder of the rig's third list: the encoder at each
+/// place with that many requests waiting, sampled now.
+fn queued(waiting: &[i32]) -> HashMap<String, WorkerLoadResponse> {
+    let sampled_at = Some(tokio::time::Instant::now().into_std());
+    let report = |&waiting| WorkerLoadResponse {
+        sampled_at,
+        ..one_rank_load_reqs_only(waiting, 0.0, 0.0)
+    };
+    let stated = waiting.iter().map(report).enumerate();
+    let named = |(at, report)| (format!("http://encoder-{at}:8000"), report);
+    stated.map(named).collect()
+}
+
+/// Two lines: the prefills' counts sends against a capacity no case
+/// reaches, and the encoders' reads the requests that wait at each
+/// encoder, four an encoder.
+fn gated() -> Value {
+    lined(json!([
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 },
+        { "pool": "encode", "used": { "load.queued": 1 }, "capacity": 4 },
+    ]))
+}
+
+/// An engine whose first binding names an admission of those two lines
+/// ([`gated`]), under a view that reads a report for fifteen seconds.
+fn gating() -> &'static InProcess {
+    let mut document = by_turns();
+    document.view.max_report_age_ms = Some(15_000);
+    admitting(document, gated())
+}
+
+/// Each line of `engine` as a reader is told it: its use, its limit and
+/// the workers it counts.
+fn lines_of(engine: &InProcess) -> Vec<(f64, f64, u32)> {
+    let mut lines = Vec::new();
+    engine.admission_lines(|line| lines.push((line.used, line.limit, line.workers)));
+    lines
+}
+
+/// One request of the band -100 over the lists of `three`, with `encode`
+/// its items, placed and sent to both sides of its pair.
+fn sent<'a>(
+    engine: &'static InProcess,
+    three: &'a Three,
+    said: Said<'a>,
+    encode: Option<EncodeItems<'static>>,
+) -> Result<Placement<'a>, Unplaced> {
+    let request = PlaceRequest {
+        priority: -100,
+        encode,
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(three.lists(said)))
+    };
+    let mut placement = engine.place(&request)?;
+    placement.sent(Side::Prefill);
+    placement.sent(Side::Decode);
+    Ok(placement)
+}
+
+/// A line of the encoders reads what they report, and gates every request
+/// of the bands its admission holds: one with an item, and one with none,
+/// which goes to no encoder. It is crossed while the reports stand at its
+/// limit, and reopens by a later report. No request books on it and no
+/// send is counted to it: its use is the reports' alone.
+#[tokio::test(start_paused = true)]
+async fn a_line_of_the_encoders_gates_every_request_of_its_bands() {
+    let engine = gating();
+    let three = Three::of([2, 2, 1], |_, _| false);
+    let said: Said<'_> = (&[PLAIN; 1], &[1; 2]);
+    let (feed, channel) = monitor(&queued(&[3]));
+    engine.set_loads(channel);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and ends the task"
+    )]
+    let task = tokio::spawn(engine.run());
+    settle().await;
+    let item = EncodeItems {
+        keys: &KEYS,
+        ..EncodeItems::default()
+    };
+
+    let first = sent(engine, &three, said, Some(item)).expect("a placement");
+    assert_eq!(first.encoders.workers().len(), 1, "the item's encoder");
+    assert_eq!(counted(engine), (1, 0), "three wait where four fit");
+    assert_eq!(
+        lines_of(engine),
+        [(1.0, 200.0, 2), (3.0, 4.0, 1)],
+        "the encoders' line reads their reports, and no send"
+    );
+
+    feed.publish(&queued(&[5]));
+    settle().await;
+    assert_eq!(lines_of(engine)[1], (5.0, 4.0, 1));
+    let second = sent(engine, &three, said, Some(item)).expect("placed at once");
+    assert_eq!(counted(engine), (1, 1), "the encoders' line is crossed");
+    let bare = sent(engine, &three, said, None).expect("placed at once");
+    assert!(bare.encoders.workers().is_empty(), "no item: no encoder");
+    assert_eq!(counted(engine), (1, 2), "a request with no item reads it");
+
+    feed.publish(&queued(&[1]));
+    settle().await;
+    let third = sent(engine, &three, said, None).expect("a placement");
+    assert_eq!(counted(engine), (2, 2), "the line reopened");
+    assert_eq!(
+        lines_of(engine)[1],
+        (1.0, 4.0, 1),
+        "four requests were placed, and none added a part"
+    );
+    drop((first, second, bare, third));
+    task.abort();
+}
+
+/// A request that lends three lists has the encoders' list asked, with an
+/// item or with none. Three lists with no item take the pair's road, which
+/// asks the pair's two lists alone: the placing call asks the third ahead
+/// of it. So the first request of a model, which states no item, is judged
+/// over the encoders it lends.
+#[tokio::test(start_paused = true)]
+async fn a_request_with_no_item_has_the_encoders_list_asked() {
+    let engine = gating();
+    let three = Three::of([2, 2, 2], |_, _| false);
+    let said: Said<'_> = (&[PLAIN; 2], &[1; 2]);
+    let (_feed, channel) = monitor(&queued(&[3, 2]));
+    engine.set_loads(channel);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and ends the task"
+    )]
+    let task = tokio::spawn(engine.run());
+    settle().await;
+    assert!(lines_of(engine).is_empty(), "no line ahead of a first ask");
+
+    let bare = sent(engine, &three, said, None).expect("a placement");
+    assert_eq!(
+        lines_of(engine)[1],
+        (5.0, 8.0, 2),
+        "both encoders stand in the line's pool"
+    );
+    assert_eq!(counted(engine), (1, 0), "judged over the encoders it lends");
+    drop(bare);
+    task.abort();
+}
+
+/// A model with no encoder at all: its encoders' line counts no worker
+/// and stands crossed. A request with no item needs no encoder, so the
+/// empty pool is off its road: it is placed all the same under `log-only`,
+/// and is counted as one a hold would hold. It states no items, or a list
+/// of none. A request with an item passes its admission, as a request
+/// does at any pool of its road that holds no worker, and is placed
+/// nowhere: its decision finds no encoder.
+#[test]
+fn a_model_with_no_encoder_keeps_its_encoders_line_crossed() {
+    let engine = gating();
+    let three = Three::of([2, 2, 0], |_, _| false);
+    let said: Said<'_> = (&[], &[1; 2]);
+    let bare = sent(engine, &three, said, None).expect("a pair needs no encoder");
+    assert_eq!(lines_of(engine)[1], (0.0, 0.0, 0), "nobody is counted");
+    assert_eq!(
+        counted(engine),
+        (0, 1),
+        "a line that counts nobody is crossed"
+    );
+    let empty = Some(EncodeItems::default());
+    let listed = sent(engine, &three, said, empty).expect("no item: no encoder");
+    assert!(listed.encoders.workers().is_empty(), "nobody encodes");
+    assert_eq!(counted(engine), (0, 2), "a list of no items is no item");
+    let item = EncodeItems {
+        keys: &KEYS,
+        ..EncodeItems::default()
+    };
+    let unplaced = sent(engine, &three, said, Some(item)).map(drop);
+    assert!(unplaced.is_err(), "no encoder for its item: {unplaced:?}");
+    assert_eq!(
+        counted(engine),
+        (1, 2),
+        "the empty pool is of its road: it passes to the decision that sheds it"
+    );
+    drop((bare, listed));
+}

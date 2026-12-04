@@ -156,6 +156,7 @@ impl Engine {
         let (entry, index, profile) = self.resolve_of(facts, facts.phase)?;
         let Entry {
             binding,
+            place: _,
             glob: _,
             placing,
             vetoed,

@@ -222,7 +222,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   Under a controller it refuses `enforce` by the mode's path, at its start and in a pushed spec.
   No load report reaches such a gateway, and no gateway reads a controller's turn yet.
   The standalone service refuses `enforce`, since it holds no request yet.
-  Under the plan `epd` every build refuses an admission that holds requests and a line that reads the encoders' pool.
+  Under the plan `epd` every build refuses an admission that holds requests and a line of the encoders' pool that names a `sent.` term.
   An SMG gateway and a host that links the library run a limit of one that is on, each request once at its first decision: a limit in `enforce` refuses a request over its budget, and one in `log-only` counts it.
   The standalone service refuses a limit that is on.
   No limit counts a response's tokens yet.
@@ -230,10 +230,6 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The block v1 reserved on a binding is still read: `admission: { enabled: false }` names no admission, and `{ enabled: true }` stays refused.
   The policy spec has [the section's fields](docs/policy-spec.md#admissions).
   [The admission step](docs/admission.md) and [the rate limit](docs/rate-limit.md) are the designs.
-
-- A session id the engine issues (`issue_session_id`) through an SMG gateway or the stock controller.
-  Neither hands an issued id on yet, and each refuses a document that writes the word.
-  A host that links the library issues ids through `engine::IssuedSession`.
 
 - A picker that places by the `sessions` rule on the encode side of an `epd` canary (`canary.profiles.encode`): the validator refuses it by its path.
   A `canary` under `pd-pair` or `epd` in a host whose stage catalog does not say that a later decode is handed its pair's first decision: `StageRegistry::following_first_decisions`.
@@ -255,6 +251,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 
 - A canary profile with a hash ring place of its own, on a side of a `pd-pair` or an `epd` binding or in a document that matches on a fact of the request.
   So is one under a host that lends its ring and makes its own requests: such a host states a request one list of places, by the word of its binding's own profile.
+  So is one under the standalone service: a frame states one list of places too, until a frame can state the canary profile's.
   The validator refuses each by the canary's path.
   A `single` binding's canary takes such a profile under a host that lends no ring, and under one that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), as an SMG gateway does.
   A request the canary takes then stands on the lent ring by the canary profile's place, and every other request by the binding's own.

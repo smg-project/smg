@@ -84,8 +84,8 @@ Over any other it refuses the field as not in this build.
 
 Each call takes the catalog by value, and a catalog can say more than one: `StageRegistry::builtin().stating_tenants().stating_priorities()`.
 `naming_profiles`, `issuing_session_ids`, `holding_labels`, `holding_requests` and `asking_by_placing_calls` are in a build with the `in-process` feature, as the engine over worker lists is.
-The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels`, `naming_profiles` and the two `stating` calls, and `holding_requests` where it follows no controller.
-The standalone service says the two `stating` calls, `holding_labels`, `keying_by_binding` and `naming_profiles` of itself, over every catalog it is bound over.
+The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels`, `naming_profiles`, `issuing_session_ids` and the two `stating` calls, and `holding_requests` where it follows no controller.
+The standalone service says the two `stating` calls, `holding_labels`, `keying_by_binding`, `naming_profiles` and `issuing_session_ids` of itself, over every catalog it is bound over.
 Its clients' frames state both facts and each request's key, and it decides every frame through that engine.
 
 The two `stating` calls are said of every request the host places, under any plan.
@@ -158,7 +158,6 @@ One entry is handed no first decision: `Engine::decide_decode`.
 A host that decides a later decode by it does not say `following_first_decisions`.
 The standalone service says the word of itself, over every catalog.
 It decides a later decode off a file of leases, which keeps whether the canary took the pair.
-It takes `issuing_session_ids` off every catalog: no frame of its clients asks an id.
 
 The policy spec has the rules of [the two fields](policy-spec.md#the-tenant-and-the-priority-band), of [a binding's labels](policy-spec.md#the-workers-labels), of [a request that names its profile](policy-spec.md#a-request-that-names-its-profile) and of [a sessions rule beside a match](policy-spec.md#sessions).
 It has those of [a pair's canary](policy-spec.md#a-canary-profile) and of [an issued id](policy-spec.md#a-session-id-the-engine-issues) too.

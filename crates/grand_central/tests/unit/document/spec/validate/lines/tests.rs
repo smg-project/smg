@@ -161,6 +161,26 @@ fn an_epd_bindings_admission_is_taken_unless_it_holds_requests() {
     );
 }
 
+/// A line of the `encode` side is taken on a binding of the plan `epd`
+/// where its sum reads what the encoders report: such a line only gates.
+/// The document then asks its host for the load reports. A `sent.` term in
+/// such a line is noted by the sum's path, with what this build does not
+/// run.
+#[test]
+fn a_line_of_the_encode_side_is_taken_where_it_reads_reports() {
+    let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
+    let sides = json!([
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "pool": "encode", "used": { "load.queued": 1 }, "capacity": 4 },
+    ]);
+    let mut gated = admitting(presets.expect("presets"), sides);
+    gated.view.max_report_age_ms = Some(15_000);
+    let taken = validated(&gated).expect("in this build");
+    let admitted = taken.engine().admitted().expect("an admission is on");
+    assert!(admitted.has_lines() && !admitted.holds());
+    assert!(taken.needs().loads, "a line reads the reports");
+}
+
 /// A line that names a signal, in its sum or as its capacity, is built.
 /// No stage of the document reads a signal, so it asks its host no
 /// cells beside a decision's rows: a line's values come with the load
@@ -196,9 +216,10 @@ fn a_line_that_names_a_signal_is_built() {
 
 /// What this build does not run of an admission that is on is refused by
 /// its path, as a thing that is not in this build: a line of the `encode`
-/// pool, and two bindings whose profiles keep two counts of sends on one
-/// side. A `share` under 1 beside `log-only` is taken, and a binding that
-/// lists labels keeps its admission.
+/// pool whose sum names a `sent.` term, and two bindings whose profiles
+/// keep two counts of sends on one side. A `share` under 1 beside
+/// `log-only` is taken, and a binding that lists labels keeps its
+/// admission.
 #[test]
 fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
     let on = admitting(single(), sends());
@@ -208,12 +229,14 @@ fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
         { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
         { "pool": "encode", "used": { "sent.requests": 1 }, "capacity": 4 },
     ]);
+    // A line of the `encode` side only gates: no count takes an encoder's
+    // send, so a `sent.` term in its sum is refused by the sum's path.
     let three_sided = admitting(presets.expect("presets"), sides);
     assert_eq!(
         lacks(&three_sided),
         (
-            "admissions.batch.lines[1].pool".to_owned(),
-            super::ENCODE_LINE
+            "admissions.batch.lines[1].used".to_owned(),
+            super::ENCODE_LINE_COUNTS_SENDS
         )
     );
 

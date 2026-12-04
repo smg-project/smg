@@ -117,7 +117,7 @@ Choose exactly one of `--spec-file` and `--spec-store`.
 
 - A gateway that followed the run before keeps the worker list it held until the new run's list is proven, 120 seconds at most, and decides its requests itself meanwhile.
   [What each call does](#what-each-call-does) says how, under `WatchWorkers`.
-  A request that holds a ticket keeps it and asks again.
+  A request it holds on a ticket asks again instead.
 
 - The new run restores that gateway's leases and pins on the workers it has registered again by then, by the keys its pages state.
   [When a gateway meets a new leader](guarantees.md#when-a-gateway-meets-a-new-leader) has the rules.
@@ -587,6 +587,7 @@ The `client` feature turns on `follower` and `controller` together.
   Until the first push it runs the spec its own flags mean.
 
 - A request that holds its controller's ticket is not decided so with no answer: it keeps the ticket and asks again.
+  Nor is a first ask of a band that the gateway's own spec holds: it waits on a ticket of the gateway's own, and asks again too.
 
 - A request the gateway decides so under a session that stands tells the service its end, and no dispatch ([what each call does](#what-each-call-does)).
   With no session it tells nothing.
@@ -705,7 +706,9 @@ The `client` feature turns on `follower` and `controller` together.
 
 - A pushed spec can set `explain.sample`, and clear it.
   The gateway restates a request's id while the spec in force keeps a sample, so a kept decision stands under the id the response shows.
-  While the spec keeps none, a client's own `x-smg-request-id` stays as it came.
+
+- The gateway restates the id while the spec in force issues session ids too.
+  While the spec does neither, a client's own `x-smg-request-id` stays as it came.
 
 - Its dial is plain by default.
   Start the service without `--tls-cert` for it, and name the gateway listener in `--identity-as-told`.
@@ -874,7 +877,7 @@ The call takes no principal.
   While the pair's prefill waits, the controller keeps the lease past its dispatch deadline.
   The hold ends at the prefill's `Dispatched`, at a `Released`, or with the gateway.
 
-- A request can be answered `Busy` with an unspecified reason, and its gateway then decides it, or asks again with the request's ticket.
+- A request can be answered `Busy` with an unspecified reason, and its gateway then decides it, or holds it and asks again.
   Among the cases: a frame of the encode phase that does not state `DecideRequest.encode`, and a decode request that names no lease under a pair plan.
 
 - A controller that holds no spec answers every request so.
@@ -928,6 +931,21 @@ The call takes no principal.
 
 - The controller pushes such a spec too.
   A host whose catalog does not say `naming_profiles` refuses the push by `bindings[N].override`, and its own engine keeps the spec it ran before.
+
+- A session id is the client's to issue, under a rule that says [`issue_session_id`](policy-spec.md#a-session-id-the-engine-issues).
+  The controller issues none: a frame states the issued id as its request's key, and the controller pins it as any key.
+
+- So a client owes two things.
+  It lends a request an `engine::IssuedSession` where it asks, and `InProcess::place_asked` then states the id.
+  And it hands the id to its own client: its owned answer takes it from that value (`Placed::issuing`).
+
+- A client that states no id has its keyless requests placed by the profile, and no response of its bears the header.
+
+- The controller pushes such a spec too.
+  A host whose catalog does not say `issuing_session_ids` refuses the push by `bindings[N].sessions.issue_session_id`, and its own engine keeps the spec it ran before.
+
+- The controller's one session table takes the ids of all its clients.
+  A client that never sends its id back leaves one pin a request, and a full table records no new key.
 
 **A request's end.**
 A `Completed` frame on `Session` ends the side of the lease it names.
@@ -1563,6 +1581,12 @@ let placement = asked.place(&request)?;
 
 - The ask of such a request waits for its answer as long as the ticket has left, where the host's wait is shorter and not zero.
   A late answer then means that the ticket's wait is over, and the request is refused with its retry hint.
+
+- One more request waits: a first ask with no answer, of a band the host's own spec holds under `enforce`.
+  `Asked::place` answers it a ticket of the host's own (`Unplaced::Held`), which waits the admission's longest wait at most.
+
+- Such a request asks again as one that kept its ticket, and its frame states no ticket.
+  No admission series counts it.
 
 - `Asked::unavailable` says why no answer came, and is read ahead of `place`.
   It answers the link's own `DecisionUnavailable`, a record that may grow.

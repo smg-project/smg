@@ -68,7 +68,7 @@ flowchart TD
 | Part | On main | Missing |
 |---|---|---|
 | The third answer | `Decision::Queue` carries a ticket and its longest wait. The engine over worker lists issues one, keeps the order and gives each its turn. An SMG gateway holds the request meanwhile. | A gateway that holds a request under a controller. |
-| The wire | A decision carries a queue ticket, an ask its request's ticket, and `Released` gives one up. A controller tells each turn. The library's call holds on that ticket. | A request of a held band whose first ask has no answer. A new leader that keeps an older leader's order. |
+| The wire | A decision carries a queue ticket, an ask its request's ticket, and `Released` gives one up. A controller tells each turn. The library's call holds on that ticket. | A new leader that keeps an older leader's order. |
 | The spec's block | The `admissions` section lists each admission with its pressure lines, and a binding names one. `log-only` runs in every kind of host. `enforce` runs in a host that holds requests. | `enforce` in the standalone service. |
 | The class | A request states a priority band, and `match.priority` reads it. The standalone service states bands. The SMG gateway states one, with its priority scheduler on or off. | Nothing more. |
 | Pressure | A worker's load report, named signals, a report's longest age and a latched overload verdict. `has-room` judges one worker. A controller's regime frame sums a model's workers. | The reports' feed in a host that does not spawn the engine's task. |
@@ -126,10 +126,11 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
 
 - **Under `epd`.**
   A line names `prefill` or `decode` and reads that pool, as a pair's line does.
-  No line reads the encoders' pool yet, and no admission holds a request there: the validator refuses both.
+  A line may name `encode` too, and reads the encoders' pool.
+  No admission holds a request there yet: the validator refuses `enforce` beside a line.
 
 - **An encode request.**
-  It is judged as its pair is: once, at its call's first decision, over those two pools, with an item or with none.
+  It is judged as its pair is: once, at its call's first decision, with an item or with none.
   Its part is its prefill's send.
   No tally takes an encoder's send, so an item adds nothing.
 
@@ -137,6 +138,23 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
   The engine declines it under `binding`.
   Its binding's admission is asked first: limits charge it, `log-only` lines count it, and no hold takes it.
   A limit under `enforce` with no room sheds it under `admission-limit` instead.
+
+- **The encoders' line.**
+  A line of the `encode` side reads what the encoders report, and only gates.
+  Its sum names no `sent.` term, and no request books a part on it.
+  Every request of the held bands reads it, with an item or with none.
+
+- **Who staffs it.**
+  It counts the encoders that a request's host lends with its pair's lists.
+  Until a request lends them it counts no worker, and stands crossed.
+  An SMG gateway and the standalone service lend them only with a request that states an item.
+
+- **Behind each new list of the encoders it stands crossed again**, until the next such request.
+  Every request of the held bands counts `would-hold` through those stretches.
+
+- **A model with no encoder keeps it crossed.**
+  A request with no item then counts `would-hold`: it needs no encoder, so no decision sheds it.
+  One with an item passes, and its decision finds it no encoder.
 
 - **The sums.**
   A line's *use* is `used` summed over the pool's workers.
@@ -326,7 +344,7 @@ It also refuses these:
 | `view.max_report_age_ms`, `signals.NAME.max_age_ms` | Left unset while a line reads a `load.` name, or that signal. |
 | `bindings[N].admission` | A name that the spec does not list. |
 | `bindings[N].admission` | A line's side that the binding's plan does not have, a pair's line that names none, and an admission under `enforce` on an `epd` binding. |
-| `admissions.NAME.lines[N].pool` | `encode`, in an admission that is on: no line reads the encoders' pool. |
+| `admissions.NAME.lines[N].used` | A `sent.` term in a line of the `encode` side, in an admission that is on: no tally takes an encoder's send. |
 | `bindings[N].admission`, the later binding's | A word of the three below that two bindings state apart. |
 
 **One name is one hold, and its bindings agree.**
@@ -713,13 +731,20 @@ It reaches a line at the workers' next report.
 Only the controller places a request of a held band.
 For those bands that changes the design's decision 6, which lets a gateway decide by itself.
 
-- With no answer in time, the gateway's own engine decides.
-  Under a controller it takes every line as crossed, whatever the line reads: it gets no load report, and its counts are one gateway's.
-  So a held band's request gets its own ticket, and never a turn.
+- With no answer in time, a gateway places no request of a band that its own spec holds.
+  It reads no line there: under a controller it gets no load report, and its counts are one gateway's.
+  So such a request gets its own ticket, and never a turn.
 
 - The gateway holds that request and asks its controller again.
   A pick is placed.
   A ticket takes the place of the gateway's own.
+
+- A gateway knows a held band by its own spec: the admission that every binding of the request's model names, under `enforce`.
+  Where only some of them name it, the gateway's own engine decides the request, as it decides a retry.
+
+- The gateway's own ticket waits the admission's longest wait at most.
+  `queue_size` bounds such tickets by a count of their own, beside the tickets that the gateway's engine issues.
+  A request over it is shed under `admission`, and one behind the gateway's close reads the close's shed.
 
 - Where no answer comes, a request that has a ticket keeps it, and the gateway asks again.
   It asks when its next session stands, and behind a `Busy` answer's retry time.
@@ -938,6 +963,9 @@ A spec lists at most 16, so no label is folded.
 - `model` names one pool where an admission holds many models.
   The two line gauges are the first series on the crate's metrics page with a model label, by decision 17.
 
+- A gateway under a controller counts no request that it holds on a ticket of its own, in any of these families.
+  Such a request's first ask got no answer, and a shed of it names the admission.
+
 Log lines come at an edge, and none at a request:
 
 - INFO where a line crosses and where it clears, with the admission, the model, the line, its use and its limit.
@@ -1091,6 +1119,11 @@ The single cells `least_load` and `round_robin` read 5.0 less there.
 The piece that leases no place beside another model's admission moved two cells with no admission on, by the placing call.
 `bucket` reads 3.4 to 5.0 more, 0.22 percent at most: its pick keeps its lease, behind one test more of the spec's word.
 `least_load` reads 0.8 to 2.0 more, 0.04 percent at most: the compiler lays the pass anew around that test.
+
+A pair that asks its decode in a later call keeps its booking's record across that call's issue, where the spec keeps a booking.
+`pair_round_robin_later` and `pair_sessions_later` then pay 46.0 to 47.1 instructions more a decision by `decide_at`, 0.34 percent at most, and 5.9 to 6.0 by the placing call.
+`pair_round_robin_later_by_size` reads 1.0 less, and with no admission the three cells pay no instruction more.
+The three rows are counted against the engine as it stood before that record was kept, on the same main: three runs under an enforced admission.
 
 The piece that lets a send leave a line at its request's end moved cells too, with no admission on.
 It was counted against its parent:
@@ -1310,8 +1343,9 @@ Pieces 8 to 10 are proposed with their sections.
 
 6. **Under a controller.**
    The three wire words and the protocol number, the controller's order, and the gateway's ask again.
+
    Built so far: the order, the lines' feed from a controller's load monitor, and the library's hold on a controller's ticket.
-   So is the library's ask again with that ticket.
+   So are the library's ask again with that ticket, and its own ticket for a first ask with no answer.
    The standalone service runs `log-only`.
 
 7. **A cluster proof.**
@@ -1342,4 +1376,4 @@ Pieces 8 to 10 are proposed with their sections.
   They are the gateway's.
 
 - `Engine::decide`, the call of a host that writes its own rows: it issues no ticket.
-  And under the `epd` plan, a hold and a line that reads the encoders' pool.
+  And a hold under the `epd` plan.

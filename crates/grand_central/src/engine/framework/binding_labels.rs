@@ -103,8 +103,8 @@ impl Engine {
     /// runs ahead of this call, and finds the binding itself where a
     /// document's bindings differ in that word
     /// ([`Self::rows_stand_under`], [`Self::pair_rows_stand`]). A pair's
-    /// side shadows asked of the request find it by the table too
-    /// ([`Self::pair_shadow_of`]). `lending` is the pass's room for the
+    /// side shadows look nothing up: they read the place the decision
+    /// kept ([`Self::shadow_found`]). `lending` is the pass's room for the
     /// word's span, empty as it comes: the word stands until the pass lets
     /// what is written there end. A request whose binding lists no label
     /// is lent its binding all the same, and takes no road: this lookup is
@@ -124,7 +124,10 @@ impl Engine {
     ) -> u64 {
         debug_assert!(lending.is_none(), "a pass states one word");
         let (entry, at) = self.lend_of(facts, Phase::Prefill);
-        if let Some(at) = at {
+        // A pair's word names a binding. Where none takes the request the
+        // lookup lends the place that names none, and the pass states no
+        // word of it: its decisions look the binding up.
+        if let Some(at) = at.filter(|_| entry.is_some()) {
             *lending = Some(self.lend_prefill(facts, at));
         }
         let entry = entry.and_then(super::paired);
@@ -141,10 +144,11 @@ impl Engine {
         entry.map_or(0, |entry| entry.labels)
     }
 
-    /// [`Self::labels_of`] at the request's own phase, with the place of
-    /// the binding found where the engine holds a table of its bindings
+    /// [`Self::labels_of`] at the request's own phase, with the place to
+    /// lend where the engine holds a table of its bindings
     /// ([`Self::lend_of`]): the labels' road asks it, and states that
-    /// place for the decision it makes next ([`Self::lend_binding`]).
+    /// place for the decision it makes next ([`Self::lend_binding`]). A
+    /// request no binding takes is lent the place that names none.
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn labels_lent(&self, facts: &RequestFacts<'_>) -> (u64, Option<usize>) {
@@ -157,7 +161,10 @@ impl Engine {
     /// thread's word ([`LentBinding`]), for the decisions the thread makes
     /// over these very facts until what this answers ends ([`Lending`]).
     /// The labels' road states the place its own lookup found
-    /// ([`Self::labels_lent`]).
+    /// ([`Self::labels_lent`]), and so does the decision behind a call's
+    /// ask ahead of its request. `at` is a place [`Self::lend_of`]
+    /// answered: a binding's, or the one past the last binding, which
+    /// says that none takes the facts.
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn lend_binding(&self, facts: &RequestFacts<'_>, at: usize) -> Lending {
@@ -239,7 +246,9 @@ impl Engine {
     /// under this engine (`Engine::lend_binding`): the word's, where it
     /// names these very facts and this engine and was found at the facts'
     /// own phase, and else none. The phase is asked behind the two names:
-    /// a request no word names pays nothing for it.
+    /// a request no word names pays nothing for it. The place may be the
+    /// one past the last binding: its one reader takes a binding by `get`
+    /// (`Engine::resolve_lent`).
     ///
     /// A copy of the facts stands elsewhere, so it is lent nothing. A
     /// stage that copies the facts it is shown, changes its copy and asks
@@ -364,7 +373,9 @@ struct LentBinding {
     facts: usize,
     /// The address of the engine that stated it.
     engine: usize,
-    /// The binding's place among that engine's bindings.
+    /// The binding's place among that engine's bindings, or the one past
+    /// the last where no binding takes the facts
+    /// (`Engine::place_of_no_binding`).
     at: usize,
     /// The phase the lookup that found the binding asked at: the facts'
     /// own, or the prefill's for a pair's and an encode request's lookup

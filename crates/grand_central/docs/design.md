@@ -291,6 +291,8 @@ A request that is lent no value holds none under the name.
 The id is no draw: one own id is one session id at every call.
 The validator takes the word in the build of a host that says it issues ids (`StageRegistry::issuing_session_ids`), and refuses it in any other.
 There it refuses the word beside a rule with no expiry (`ttl_s: 4294967295`): the pin of an id that never comes back would not leave the table.
+An SMG gateway says that it issues ids.
+The stock controller says so by its clients' word: it issues none, and a frame states the issued id as its request's key.
 The engine walks the bindings of a document where `WALKED_ID_BINDINGS` of them or fewer name an id.
 Of any other it keeps a table of the ids its bindings name: a request's id finds its own bindings there.
 The engine then reads those bindings and the patterns' alone, in document order, up to the first that matches.
@@ -360,8 +362,7 @@ A pair's sides ask the shadows of the binding its request takes, and each word i
 An encode request's pair asks the same way, right behind its pass.
 A decode decided after its prefill asks the decode side's shadow of the binding its own call's request takes, as the call finds its decode profile.
 Where none of them takes that request, it asks the shadow of the first, which the call runs under.
-One lookup finds that binding, by the request, under a document one of whose pair bindings names a shadow beside such a field.
-Under any other document one test says so, and the lookup of the model alone answers as before.
+Each of those decisions hands its sides' shadows the place of the binding it ran under: no lookup stands beside the decision's own, under any document.
 A side's shadow that reads who holds a prompt is refused there, and so is one that reads the hash ring, each at the side's own path under the binding's `shadow` and in words that name the binding's plan.
 
 Every host refuses these things beside such a field, on a binding of either plan.
@@ -3814,19 +3815,20 @@ request ──> route (HTTP or gRPC, any family)
   Where the document asks a pair's decode again, the two pair routes make one more call between the prefill's answer and the decode's dispatch (section 8.2).
 
   The gateway's own id of a request reaches the engine too (`PlaceRequest::explain_id_header`) **[built]**: the id its response's `x-request-id` header shows.
-  Under a policy spec that keeps a sample the gateway states its own request id under `x-smg-request-id`, and a client's value there is replaced.
-  Under a spec that keeps none the gateway neither writes nor reads that header, and a client's value stays as it came.
+  Under a policy spec that keeps a sample or issues session ids the gateway states its own request id under `x-smg-request-id`, and a client's value there is replaced.
+  Under a spec that does neither the gateway neither writes nor reads that header, and a client's value stays as it came.
   A configuration that names that header for a use of its own is served as for any header it names so.
   Named as a request id header, it is read and rewritten by the request-id layer where it is the first configured header that is present.
   No worker is sent the header in either case.
   The gateway writes the header in a layer of its own, inside its edge layers and behind the layer that chooses the id.
-  It installs that layer under a document that keeps a sample, and under no other.
+  It installs that layer under a document that keeps a sample or issues session ids, and under no other.
   The choice is made once, at the gateway's start: a document put in force later on the running engine does not move it.
-  Where a later document keeps a sample and the start's kept none, the engine reads what stands under that name, as its bytes.
+  Where a later document does either and the start's did neither, the engine reads what stands under that name, as its bytes.
   The explain route asks by UTF-8 text, so a decision kept under bytes that are no UTF-8 text is not found through it.
   No path of the gateway puts such a later document in force today, and the piece that adds one makes the write follow the document.
   The function that fills the engine's request states the header's name.
-  The engine reads the id off the headers a route already hands its placement, under a document that keeps a sample and under no other.
+  The engine reads the id off the headers a route already hands its placement, under a document that keeps a sample or issues session ids, and under no other.
+  Under one that issues ids it derives the request's session id of it, through the value the placement lends the request.
   No route states the id by a word of its own, and a gateway that places with its classic policies writes and reads no such header.
   Inside the gateway it is a request header like any other: a request plugin sees it, and a document that names it as a header reads what stands there.
   A kept decision is found by the id where the route states no id of the request's own, and an id of the request's own wins (decision 7).
@@ -4683,12 +4685,13 @@ gateway                                           controller (leader)
 - When no answer comes in time (no credit on the stream, a change of leader, the controller gone), the gateway decides by itself with the same engine, under the document the controller pushed, over the worker list it follows (decision 6).
   That list stops changing while the controller is gone.
   A request that holds a ticket of its controller's admission keeps the ticket there, and asks again.
+  A first ask of a band that the document in force holds under `enforce` waits on a ticket of the gateway's own, and asks again too.
 
 - A controller that starts again holds no record of its run before.
   Its discovery registers its workers again, each ready at its registration's end (section 10.3).
   A gateway that followed the run before takes that list in place of the one it held once the list is proven (section 10.3), and not before.
   Until then the new leader holds the gateway's watch at its start, open and silent.
-  From the first watch it holds so, it answers each ask `Busy` with no reason, and the gateway decides by itself over the list it kept, as where no answer comes in time.
+  From the first watch it holds so, it answers each ask `Busy` with no reason, and the gateway decides by itself over the list it kept, or holds the request, as where no answer comes in time.
   A watch that asks for a snapshot is not held.
   Nor is a watch of this run that fell behind the leader's log: it starts again at once, and the leader goes on deciding.
   A worker that a control call registered is gone until it is registered again.
@@ -4696,7 +4699,7 @@ gateway                                           controller (leader)
 
 - A controller that holds no document decides nothing: it has no source, its spec store is empty, or its start's document waits for its first lead.
   It answers each ask `Busy` with no reason, and the gateway decides the request by itself, under its own start's document.
-  A request that holds a ticket asks again instead, as above.
+  A request that holds a ticket asks again instead, and so does a first ask of a band that document holds, as above.
   A shed is a document's word, and such a controller sheds nothing.
 
 - Open: where a gateway under a controller gets a worker's API key.
@@ -4712,7 +4715,8 @@ The gateway waits 5 ms for the answer: one constant, and no option.
 An ask that states its controller's ticket waits as long as that ticket has left.
 It takes the first of the answer's targets it can send to, and the request's dispatch and its end then go to the controller on `Session`, as the reports of the answer's lease.
 Where no session stands, where no answer comes in time, or where none of the targets holds, the gateway's own engine decides the request over the followed list, under the document in force on that engine (the last one its controller pushed, else its start's).
-A request that states its controller's ticket is the one exception: with no answer it keeps the ticket, waits on it and asks again.
+A request that states its controller's ticket is an exception: with no answer it keeps the ticket, waits on it and asks again.
+A first ask of a band that this document holds under `enforce` is another: it waits on a ticket of the gateway's own, and asks again.
 Decided so under a session that stands, the request tells the controller its end as above, and no dispatch.
 With no session it tells nothing.
 Every answer is placed by the route's own selection, handed the answer (`placement::OwnPlacer::select_single_of`), over the model's list as it stands behind the wait.
@@ -4795,6 +4799,7 @@ A session whose gateway the controller let go, or whose leader changed, runs on 
 The link holds the session's lease as it holds every single lease.
 So that hello's pages list it as dispatched on its worker, and a controller that offers protocol 3 holds it again from its welcome on.
 The set-up writes no row of the gateway's selection metric, whoever decides it.
+It is issued no session id under any spec: its ask states none as its key, and the controller pins none for it.
 
 On the gRPC routes a request held to one runtime and transport is asked too: every retry there, and a first attempt that names an adapter or asks for token scoring.
 Such a request states its hold as a number the gateway gives each worker of its own lists (`Demands::runtime`).
@@ -5173,7 +5178,7 @@ It is bounded by the tree's size bound and the time between two eviction passes.
 | A binding's overload switch (`overload.enabled`) under worker objects | **[built]** | |
 | Bindings by a fact of the request: its prompt size, tenant, priority or a header (`match.prompt_tokens`, `match.tenant`, `match.priority`, `match.header`) | **[partly]** | [below](#what-is-missing-part-by-part) |
 | A binding that holds its workers to labels (`match.labels`) | **[partly]** | [below](#what-is-missing-part-by-part) |
-| A session id issued by the engine (`issue_session_id`) | **[partly]** | [below](#what-is-missing-part-by-part) |
+| A session id issued by the engine (`issue_session_id`) | **[built]** | [below](#what-is-missing-part-by-part) |
 | `canary` | **[partly]** | [below](#what-is-missing-part-by-part) |
 | An `admission` switched on | **[partly]** | [below](#what-is-missing-part-by-part) |
 | A request that names its profile (`override: allowed`) | **[partly]** | [below](#what-is-missing-part-by-part) |
@@ -5222,8 +5227,9 @@ It is bounded by the tree's size bound and the time between two eviction passes.
   an SMG gateway says it too, and its own engine holds a request it decides as its controller holds one it is asked for;
   a request that names its worker by a number counts the workers the labels leave out
 
-- A session id issued by the engine (`issue_session_id`): built for a host that links the library: it says that it issues ids (`StageRegistry::issuing_session_ids`), lends each request an `engine::IssuedSession` and hands the id on;
-  an SMG gateway and the stock controller issue none yet, and each refuses the document as before
+- A session id issued by the engine (`issue_session_id`): a host that links the library says that it issues ids (`StageRegistry::issuing_session_ids`), lends each request an `engine::IssuedSession` and hands the id on;
+  an SMG gateway does so over its own id of the request, in its own process and where it asks its controller, and writes the id on its response under the binding's header;
+  the stock controller says the word by its clients' word, issues none itself, and pins the id a frame states as its request's key
 
 - `canary`: built: a share (`percent`) of the requests of a binding of one profile, decided by the canary's profile in a host's own process or through a served controller, and drawn by the session key, or by the seed of a request that carries none (decision 7);
   also the requests of the tenants listed (`tenants`) under a catalog that says its host states each request's tenant, and the requests that carry a header (`header`), with no draw;
@@ -5237,7 +5243,7 @@ It is bounded by the tree's size bound and the time between two eviction passes.
   a side's canary profile may hold a plugin stage, asked for the pairs the canary takes, over that side's workers;
   refused by the field's own path: `tenants` over a catalog that does not say so, one `profile` under a pair's plan, an `epd` binding's canary in a document that matches by a fact of the request, a pair's canary over a catalog that does not say the word of a later decode, as the stock table is, and a canary profile that would be named affinity rows of its own;
   the canary profile of a binding of one profile may read a hash ring by a place of its own, where no ring is lent and in a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`): a request the canary takes is stated that profile's places on the lent ring, in the place of the binding's own;
-  such a ring place stays refused by the canary's path on a pair's side, in a document that matches by a fact of the request, and under a lender whose requests a maker of its own makes
+  such a ring place stays refused by the canary's path on a pair's side, in a document that matches by a fact of the request, under a lender whose requests a maker of its own makes, and under a controller
 
 - An `admission` switched on: `mode: log-only` runs in an SMG gateway, in the standalone service and in a host that links the library: the engine judges and counts, and holds nothing ([the admission step](admission.md));
   the gateway's metrics page and the service's show the counts;
@@ -5527,8 +5533,8 @@ The explain sample is kept by the served controller, and by the engine in a gate
 There an encode request decided with its items, a decode decided again and a pair's shadows are in no record.
 The gateway answers a kept record at `GET /policy/explain/{request_id}`, in the JSON the crate writes one in.
 A request whose route states no id of its own is found by the gateway's own id of it, the one its response's `x-request-id` header shows (section 9.2).
-Under a policy spec that keeps a sample the gateway states its own request id under `x-smg-request-id`, and a client's value there is replaced.
-Under a spec that keeps none the gateway neither writes nor reads that header, and a client's value stays as it came.
+Under a policy spec that keeps a sample or issues session ids the gateway states its own request id under `x-smg-request-id`, and a client's value there is replaced.
+Under a spec that does neither the gateway neither writes nor reads that header, and a client's value stays as it came.
 A configuration that names that header for a use of its own is served as for any header it names so.
 Named as a request id header, it is read and rewritten by the request-id layer where it is the first configured header that is present.
 No worker is sent the header in either case.
@@ -5548,6 +5554,8 @@ Under a lender, a request is made with its places stated by the binding's own pr
 A host that asks by the placing calls asks the canary once, of the made request, and states a request the canary takes the canary profile's places in the place of the binding's own (`Canary::ring_of_its_own`): one list a request, the deciding profile's.
 A document that names such a canary hashes every request's blocks at its making, as one that names a shadow does: a request the lent ring places may be keyed by its blocks on the second profile's own ring.
 A lender whose requests a maker of its own makes states one list for both profiles, so the validator refuses such a canary through it by the canary's path, as it does on a pair's side and in a document that matches by a fact of the request.
+A controller's frames state one list too, and it lends its ring to the frames that state a place.
+So the validator refuses such a canary through a controller's catalog, until a frame can state the canary profile's places.
 A canary profile that shows its rows to a plugin is named no rows.
 Where no stage of it reads the affinity column it is taken, and decides less the rows named for the binding's own profile.
 Where one does, it is handed the column whole: it is refused behind a profile that is named rows, and where it reads the record of sent prefixes by another source than the binding's own profile's.

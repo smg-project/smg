@@ -72,15 +72,14 @@ use crate::{
                     persist_response_if_needed, signal_stream_startup, stored_foreground,
                     stream_startup_channel,
                     streaming::{
-                        attach_mcp_server_label, ChatChunkParts, ResponseStreamEventEmitter,
-                        StreamStartupSender, ToolCallParts,
+                        attach_mcp_server_label, ChatChunkParts, Relayed,
+                        ResponseStreamEventEmitter, StreamStartupSender, ToolCallParts,
                     },
                     BackgroundStream, ResponsesContext,
                 },
                 stages::{iteration_charge, RateLimitCell},
             },
             proto_wrapper::ClientGone,
-            regular::symphony,
             utils,
         },
     },
@@ -137,10 +136,11 @@ pub(super) async fn convert_chat_stream_to_responses_stream(
         return chat_response;
     }
 
-    // The chat answer's body, and the parser that read it, which this
-    // answer names as the chat route does.
-    let (parts, body) = chat_response.into_parts();
-    let parser = parts.headers.get(symphony::HEADER).cloned();
+    // The chat answer's body, and what this answer carries of it as the
+    // chat route does: the parser that read it, and the session id its
+    // request was issued.
+    let relayed = Relayed::of(&chat_response);
+    let body = chat_response.into_body();
 
     // Create channel for transformed SSE events
     let (tx, rx) = sse_channel();
@@ -200,7 +200,7 @@ pub(super) async fn convert_chat_stream_to_responses_stream(
     }
 
     // Build SSE response with transformed stream
-    naming_parser(build_sse_response(rx), parser)
+    naming_parser(build_sse_response(rx), relayed)
 }
 
 /// The text of one frame of the chat stream's body: the gateway's own

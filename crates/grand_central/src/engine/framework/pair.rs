@@ -296,6 +296,10 @@ impl Engine {
         let Some(entry) = self.pair_entry_of(facts) else {
             return shed(ShedReason::PolicyDeclined, BINDING, bare);
         };
+        // The binding's place is kept for the pair's side shadows: they
+        // read their binding there and find none again
+        // ([`Self::shadow_found`]).
+        scratch.found = Some(entry.place);
         debug_assert_sides_held(entry.labels, [(prefills, cx), (decodes, decode_cx)]);
         // The binding's word for a pool a soft veto empties: the live
         // decode side is put to the all-vetoed rule by it ([`Set::ruled`]).
@@ -2013,6 +2017,10 @@ impl Engine {
         let Some(entry) = entry.or_else(|| self.pair_first_taker(facts.model)) else {
             return shed(ShedReason::PolicyDeclined, BINDING, bare);
         };
+        // The place of the binding this call runs under is kept for the
+        // decode side's shadow, as a first decision keeps its own
+        // ([`Self::decide_pair`]).
+        scratch.found = Some(entry.place);
         let binding = &entry.binding;
         // The decode side's profile is the binding's own, or its canary's
         // for a pair a canary took at its first decision. A caller that

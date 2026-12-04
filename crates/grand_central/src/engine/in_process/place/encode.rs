@@ -529,7 +529,30 @@ pub(super) fn three<'a>(
             let items = ringed(request, items);
             place(engine, request, lists, items, &mut Call::default())
         }
-        // No item stated: the three lists are placed as their pair.
+        // No item stated: the three lists are placed as their pair. Under
+        // a document a line of which reads the encoders' pool, their list
+        // is asked its word first: the pair's road asks its two lists
+        // alone.
+        None if engine.document.lines_encoders => asked_then_paired(engine, request, lists),
         None => pair::place(engine, request, &lists.pair, &mut Call::default()),
     }
+}
+
+/// Three lists with no item under a document a line of which reads the
+/// encoders' pool: the encoders' list is asked its word
+/// ([`admitted::encoders_asked`](super::super::admitted::encoders_asked)),
+/// and the lists are then placed as their pair. Out of line: with the ask
+/// in its own body, [`three`] paid 8 instructions more a request with an
+/// item under a document that turns no admission on, counted with
+/// Callgrind. A document with no such line now pays one test of its own
+/// word on the road of three lists with no item, and nothing on the other.
+#[inline(never)]
+fn asked_then_paired<'a>(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+    lists: &EncodeLists<'_>,
+) -> Result<Placement<'a>, Unplaced> {
+    let encoders = engine.members_of(lists.encoders);
+    super::super::admitted::encoders_asked(engine, encoders, request.model);
+    pair::place(engine, request, &lists.pair, &mut Call::default())
 }

@@ -243,7 +243,9 @@ impl ByModel {
 
     /// The binding a request resolves to ([`Engine::entry_of`]), by this
     /// table. Out of line, as the lookup of a model alone is
-    /// ([`Self::entry`]).
+    /// ([`Self::entry`]): the one frame a decision's lookup pays for the
+    /// table, since the table's own answer is read in it
+    /// ([`Self::find_of`]).
     #[inline(never)]
     fn entry_of<'a>(
         &self,
@@ -258,6 +260,11 @@ impl ByModel {
     /// The place of the binding a request resolves to: the table's own
     /// answer where it holds one, and the request's on a miss
     /// ([`Self::taker`]).
+    ///
+    /// Read inside each caller: every one stands out of line itself or
+    /// inside a function that does, so a lookup pays that one frame for
+    /// the table and none for this answer. The miss stays a call.
+    #[inline(always)]
     fn find_of(&self, bindings: &[Entry], facts: &RequestFacts<'_>, phase: Phase) -> Option<usize> {
         self.find_or(bindings, facts.model, phase, || {
             self.taker(bindings, facts, phase)
@@ -1006,12 +1013,6 @@ impl Engine {
                     *needs = needs.or(own).or(asks.needs());
                 }
             }
-            // A side of it may name a shadow: a pair of this document
-            // then asks its sides' shadows of its request's own binding
-            // ([`Self::pair_shadow_of`]).
-            if binding.shadow.is_some() || binding.decode_shadow.is_some() {
-                self.seat_flags |= super::PAIR_SHADOWS_ASKED;
-            }
         }
         self.needs = PHASES.iter().fold(self.needs, |all, &phase| {
             all.or(self.phase_needs[slot(phase)])
@@ -1086,17 +1087,45 @@ impl Engine {
         }
     }
 
+    /// The place a lent word states where no binding takes a request's
+    /// facts: the one past the engine's last binding. The lookup's miss
+    /// is an answer too, and a decision that is lent it runs no lookup
+    /// to find it again.
+    ///
+    /// No type states the convention, so it has one maker and one
+    /// reader. The table's arm of [`Self::lend_of`] alone states this
+    /// place, by this function. [`Self::resolve_lent`] alone reads a
+    /// lent place that may be this one, and reads it by `get`: this one
+    /// names no binding there, and the decision is declined by the
+    /// binding, as behind its own lookup's miss. A pair's pass states its
+    /// word for a binding alone (`Engine::pair_labels_lent`): the reader
+    /// of the prefill's word meets a binding's place and no other
+    /// ([`Self::prefill_entry_of`]). Nothing indexes by a lent place.
+    #[inline(always)]
+    fn place_of_no_binding(&self) -> usize {
+        self.bindings.len()
+    }
+
     /// The binding the request of `facts` resolves to at `phase`
-    /// ([`Self::entry_of`]), and its place where the engine holds a table
-    /// of its bindings ([`ByModel`]), as it does under every document that
-    /// states a request field. `phase` is the request's own for a single
-    /// request, and the prefill's for a pair and an encode request.
+    /// ([`Self::entry_of`]), and the place to lend its decision where the
+    /// engine holds a table of its bindings ([`ByModel`]), as it does
+    /// under every document that states a request field. `phase` is the
+    /// request's own for a single request, and the prefill's for a pair
+    /// and an encode request. That place is the binding's, or the one
+    /// past the last binding where none takes the facts
+    /// ([`Self::place_of_no_binding`]): under a table the lookup lends
+    /// its answer in every case.
     ///
     /// The labels' road states that place for the decision it makes next
     /// ([`Self::lend_binding`]): the decision is spared the table's
     /// lookup, and the bindings' walk behind a miss. Under a document the
     /// engine walks there is no place to state: the walk of a few bindings
     /// is the whole lookup, and nothing reads a word there.
+    ///
+    /// The ask of a place ahead of a request reads the binding and hands
+    /// the place on (`Engine::drawn_profile_of`): that function holds
+    /// this lookup, so no frame stands between it and the table, and the
+    /// decision its call asks behind it is lent what it found.
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(super) fn lend_of(
@@ -1109,7 +1138,8 @@ impl Engine {
         match &self.by_model {
             Some(by_model) => {
                 let at = by_model.find_of(&self.bindings, facts, phase);
-                (at.and_then(|at| self.bindings.get(at)), at)
+                let lent = at.unwrap_or_else(|| self.place_of_no_binding());
+                (at.and_then(|at| self.bindings.get(at)), Some(lent))
             }
             None => {
                 let mut bindings = self.bindings.iter();
@@ -1121,10 +1151,13 @@ impl Engine {
     }
 
     /// [`Self::resolve_of`] at the request's own phase, for a decision the
-    /// labels' road may have lent its binding (`Engine::lend_binding`):
-    /// the binding is taken by the place the calling thread's word states,
-    /// and no lookup runs. Every other request's binding is found as
-    /// [`Self::resolve_of`] finds it.
+    /// labels' road or its call's ask ahead may have lent its binding
+    /// (`Engine::lend_binding`): the binding is taken by the place the
+    /// calling thread's word states, and no lookup runs. The place is
+    /// read by `get`: the one past the last binding names none
+    /// ([`Self::place_of_no_binding`]), and the decision is declined by
+    /// the binding, as behind a lookup that finds none. Every other
+    /// request's binding is found as [`Self::resolve_of`] finds it.
     ///
     /// The word is read under the engine's table of its bindings
     /// ([`ByModel`]), where the lookup branches already, and nowhere else:
@@ -1135,7 +1168,8 @@ impl Engine {
     ///
     /// The word stands for the very facts it was stated for, under the
     /// engine that stated it (`Engine::lent_place`). A debug build holds
-    /// the place it states to the one the lookup finds for those facts.
+    /// the place it states to the lookup's own answer for those facts in
+    /// the word's form, a miss included.
     #[inline(always)]
     pub(super) fn resolve_lent(&self, facts: &RequestFacts<'_>) -> Option<(&Entry, u16, &Profile)> {
         let phase = facts.phase;
@@ -1150,9 +1184,11 @@ impl Engine {
                 match lent {
                     Some(at) => {
                         debug_assert_eq!(
-                            by_model.find_of(&self.bindings, facts, phase),
-                            Some(at),
-                            "a request is lent the binding its own lookup finds"
+                            by_model
+                                .find_of(&self.bindings, facts, phase)
+                                .unwrap_or_else(|| self.place_of_no_binding()),
+                            at,
+                            "a request is lent what its own lookup answers"
                         );
                         #[cfg(all(test, feature = "in-process"))]
                         super::binding_labels::resolved(true);
@@ -1187,9 +1223,9 @@ impl Engine {
     /// here, and of no other. A call ahead of that road finds no word and
     /// looks the binding up: the pass's test of whether its rows rest is
     /// one, where a document's bindings differ in that word
-    /// (`Engine::rows_stand_under`). A pair's side shadows asked of the
-    /// request read no word: they find the binding by the table
-    /// (`Engine::pair_shadow_of`).
+    /// (`Engine::rows_stand_under`). A pair's side shadows look nothing
+    /// up: they read the place the pair's decision kept
+    /// (`Engine::shadow_found`).
     ///
     /// The word is read under the engine's table of its bindings, as a
     /// single request's is ([`Self::resolve_lent`]), and under a document
@@ -1715,95 +1751,6 @@ impl Engine {
         }
         self.names_by_request(model, phase)
             .then_some(Self::BY_REQUEST)
-    }
-
-    /// The shadow word of the pair binding a request's sides ask their
-    /// shadows of ([`Self::shadow_at`]): the binding each of its pair's
-    /// decisions runs under ([`Self::pair_entry_of`]).
-    ///
-    /// One test says whether a pair binding of the document names a
-    /// side's shadow beside a request field
-    /// ([`super::PAIR_SHADOWS_ASKED`]). Where none does, the lookup of the
-    /// model alone answers, as [`Self::shadow_for`] asks it: so it is
-    /// under every document that states no request field. Where one does,
-    /// the request's own lookup answers ([`Self::asked_pair_shadow`]).
-    ///
-    /// `again` says that the request is a decode call's behind its
-    /// prefill.
-    #[cfg(feature = "in-process")]
-    #[inline]
-    pub(crate) fn pair_shadow_of(
-        &self,
-        facts: &RequestFacts<'_>,
-        again: bool,
-    ) -> Option<(u32, super::ShadowRows)> {
-        if self.seat_flags & super::PAIR_SHADOWS_ASKED == 0 {
-            return self.shadow_for(facts.model, Phase::Prefill);
-        }
-        self.asked_pair_shadow(facts, again)
-    }
-
-    /// [`Self::pair_shadow_of`] under a document one of whose pair
-    /// bindings names a side's shadow beside a request field: the shadow
-    /// word of the binding the request of `facts` takes at its prefill,
-    /// by one lookup, the request's own ([`Self::binding_position_of`]).
-    /// A decode call behind its prefill (`again`) runs under the first of
-    /// the model's pair bindings where none takes its request
-    /// ([`Self::pair_first_taker`]), and asks that binding's shadow. A
-    /// first decision that no binding takes has no word.
-    ///
-    /// The place is found by other calls than the decision's own, so a
-    /// build that checks itself holds it to the binding that decision
-    /// runs under ([`Self::pair_runs_under`]).
-    ///
-    /// Out of line: a pair of any other document never comes here, and
-    /// its entry holds one test beside the lookup it ran before.
-    #[cfg(feature = "in-process")]
-    #[inline(never)]
-    fn asked_pair_shadow(
-        &self,
-        facts: &RequestFacts<'_>,
-        again: bool,
-    ) -> Option<(u32, super::ShadowRows)> {
-        if let Some(at) = self.binding_position_of(facts, Phase::Prefill) {
-            debug_assert!(
-                self.pair_runs_under(facts, again, at),
-                "a pair's shadows are asked of the binding its request takes"
-            );
-            return self.shadow_at(at);
-        }
-        if !again {
-            return None;
-        }
-        let first = self.taker_places(facts.model, Phase::Prefill).next()?;
-        let first = u32::try_from(first).ok()?;
-        if !self.binding_at(first)?.plan.pairs(Phase::Prefill) {
-            return None;
-        }
-        debug_assert!(
-            self.pair_runs_under(facts, again, first),
-            "a decode call no binding takes asks the shadows of the binding it runs under"
-        );
-        self.shadow_at(first)
-    }
-
-    /// Whether `at` is the place of the binding a pair's decision of
-    /// `facts` runs under: its request's own ([`Self::pair_entry_of`]),
-    /// and for a decode call behind its prefill (`again`) the first of the
-    /// model's pair bindings where none takes its request
-    /// ([`Self::pair_first_taker`]), as that call finds it
-    /// ([`Self::decode_again`]). The two are the one binding by pointer.
-    #[cfg(feature = "in-process")]
-    fn pair_runs_under(&self, facts: &RequestFacts<'_>, again: bool, at: u32) -> bool {
-        let ran = self.pair_entry_of(facts);
-        let ran = match ran {
-            None if again => self.pair_first_taker(facts.model),
-            ran => ran,
-        };
-        match (ran, self.binding_at(at)) {
-            (Some(ran), Some(found)) => std::ptr::eq(&ran.binding, found),
-            _ => false,
-        }
     }
 
     /// Whether a binding of the document asks a fact of the request

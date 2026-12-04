@@ -3,7 +3,8 @@
 //! ([`InProcess::place_asked`]), and the request is placed on the host's
 //! own worker object ([`Asked::place`]). Where the controller gives no
 //! answer, the host's engine decides the request itself
-//! ([`InProcess::place`]).
+//! ([`InProcess::place`]), or the host holds it on a ticket and asks
+//! again.
 //!
 //! The call stands in two halves around its one wait. A [`PlaceRequest`]
 //! is not [`Send`], and a host's handler is: its caller states the request
@@ -35,7 +36,10 @@
 //!
 //! **What the host decides itself.** A request the controller gave no
 //! answer for, whatever the cause, one whose answer is held past its
-//! lease's dispatch deadline, and one none of whose targets holds. A
+//! lease's dispatch deadline, and one none of whose targets holds. Two
+//! requests with no answer wait on a ticket instead, where a later ask
+//! can mend the cause: one that states a ticket its controller issued,
+//! and a first ask of a band the host's own document holds. A
 //! controller's shed and its queue are the request's answer, but for an
 //! encode request stated again beside a table of another length than its
 //! list, which the host's own engine declines. A host reads the cause of
@@ -1316,7 +1320,11 @@ impl<G: Generation> Asked<'_, G> {
     /// ([`InProcess::place_asked`]), whatever the link's state. It is read
     /// ahead of [`Self::place`], which takes the value whole: the host's
     /// engine decides such a request itself, whatever the cause, and a
-    /// host that counts or logs the cause reads it here.
+    /// host that counts or logs the cause reads it here. Two requests
+    /// are not decided so where a later ask can mend the cause, and
+    /// [`Self::place`] keeps each on a ticket: one that states a ticket
+    /// its controller issued, and a first ask of a band the host's own
+    /// document holds.
     ///
     /// The record is the link's own, and it may grow
     /// ([`DecisionUnavailable`]). This call answers:
@@ -1442,6 +1450,24 @@ impl<G: Generation> Asked<'_, G> {
     /// says: a shed and a queue are given up for it too, and the engine
     /// declines it.
     ///
+    /// One request with no answer is not decided here. Only a controller
+    /// places a request of a band its admission holds, and a host that
+    /// holds requests knows such a band by its own document: the
+    /// admission that every binding of the request's model names, under
+    /// `enforce`, for the request's band. A first ask of such a band that
+    /// gets no answer is answered a ticket of the host's own
+    /// ([`Unplaced::Held`]), whatever the admission's lines read. No
+    /// controller tells that ticket's turn: the request asks again as
+    /// one that kept its ticket, and no word of the ticket crosses the
+    /// wire. Its wait ends at the admission's longest wait, with the
+    /// admission's retry hint, or at the host's close
+    /// ([`InProcess::turn`]). The admission's cap bounds those tickets in
+    /// one host, and a request over it is shed under the admission's
+    /// name. No series of the admission counts such a request. A request
+    /// the call asks no controller of by its own rule is decided here as
+    /// before. So is one that no later ask would mend, and one asked
+    /// again behind a send that failed.
+    ///
     /// The deadline is the one the client keeps
     /// ([`Leased::due`](crate::engine::Leased::due)): the span the answer
     /// states, counted from the instant the ask left. So it ends ahead of
@@ -1494,8 +1520,9 @@ impl<G: Generation> Asked<'_, G> {
     ///
     /// [`Unplaced`]: the controller's shed, under its reason, or its queue,
     /// which are the request's answer; the ticket a request keeps where
-    /// its ask had no answer; or what [`InProcess::place`] answers where
-    /// the host's engine decided.
+    /// its ask had no answer; the host's own ticket, or its shed, for a
+    /// held band's first ask that got no answer; or what
+    /// [`InProcess::place`] answers where the host's engine decided.
     pub fn place<'a>(self, request: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
         self.placed(request, &mut None)
     }
@@ -1551,10 +1578,10 @@ impl<G: Generation> Asked<'_, G> {
         let (mut held, beside) = match answer {
             Ok(answered) => answered,
             Err(cause) => {
+                let again = asks_again(cause.as_ref(), asks);
                 if let Some(stated) = request.ticket {
                     // Its controller may still hold the ticket the request
                     // states: the request keeps it, and asks again.
-                    let again = asks_again(cause.as_ref(), asks);
                     let kept = again.and_then(|pause| engine.asked_kept(stated.id, pause));
                     if let Some(kept) = kept {
                         return Err(Unplaced::Held(kept));
@@ -1562,6 +1589,14 @@ impl<G: Generation> Asked<'_, G> {
                     // A ticket that no later ask would mend is given up
                     // by name, and so is one behind the close.
                     engine.asked_ended(stated.id, Some(ReleaseReason::Abandoned));
+                } else if let Some(pause) = again {
+                    // Only a controller places a request of a band this
+                    // host's own document holds: with no answer the
+                    // request waits on a ticket of the host's own, and
+                    // asks again as one that kept its ticket.
+                    if let Some(held) = engine.asked_own(link, request, pause) {
+                        return Err(held);
+                    }
                 }
                 return match cause {
                     // The link said no session stood for the ask: nothing

@@ -16,11 +16,11 @@
 //! request. The first configured header that is present decides, by its
 //! first value.
 //!
-//! Under a policy spec that keeps a sample of its decisions the gateway
-//! also restates the chosen id on the request, under the header
-//! `x-smg-request-id` (`restate`). The engine reads what stands there
-//! as the gateway's own id of the request, by the name a placement
-//! states to it. That
+//! Under a policy spec that keeps a sample of its decisions, or issues
+//! session ids, the gateway also restates the chosen id on the request,
+//! under the header `x-smg-request-id` (`restate`). The engine reads what
+//! stands there as the gateway's own id of the request, by the name a
+//! placement states to it. That
 //! write is no part of this layer: the server installs it as a layer of its
 //! own inside the edge layers, behind this one, and under no other
 //! configuration, so this layer is the same for every gateway. The write
@@ -29,7 +29,7 @@
 //! this name is not on it. Inside the gateway it is a request header like
 //! any other: a request plugin sees it and can change it, and a policy spec
 //! that names it as a header reads what stands there. Under a spec that
-//! keeps no sample, and in a gateway that places with its classic policies,
+//! does neither, and in a gateway that places with its classic policies,
 //! nothing is written there, and a client's value stays as it came. A
 //! configuration that names that header for a use of its own is served as
 //! for any header it names so. Named as a request id header, it is read
@@ -76,10 +76,10 @@ static X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 /// The header the Messages API's SDKs read the request id from.
 pub(crate) static REQUEST_ID: HeaderName = HeaderName::from_static("request-id");
 /// The request header the gateway restates a request's chosen id under,
-/// where its policy spec keeps a sample ([`restate`]). No route sends it to
-/// a worker: the routers' allow-list of request headers passes the
-/// request-id headers by their names and by the prefix `x-request-id-`,
-/// and this name is neither.
+/// where its policy spec keeps a sample or issues session ids
+/// ([`restate`]). No route sends it to a worker: the routers' allow-list of
+/// request headers passes the request-id headers by their names and by the
+/// prefix `x-request-id-`, and this name is neither.
 pub(crate) static OWN_REQUEST_ID: HeaderName = HeaderName::from_static("x-smg-request-id");
 
 /// Restates the id the layer chose for `request` on the request itself,
@@ -90,14 +90,15 @@ pub(crate) static OWN_REQUEST_ID: HeaderName = HeaderName::from_static("x-smg-re
 ///
 /// The server installs it as a layer of its own inside the edge layers,
 /// and only where the gateway runs Grand Central under a policy spec that
-/// keeps a sample of its decisions (`own_request_id_layer` in `server.rs`):
-/// the engine reads a host's id of a request only where it keeps a
-/// decision. That choice is made once, where the applications are built. A
+/// keeps a sample of its decisions or issues session ids
+/// (`own_request_id_layer` in `server.rs`): the engine reads a host's id
+/// of a request only where it keeps a decision or derives a session id of
+/// it. That choice is made once, where the applications are built. A
 /// policy spec a worker's label puts in force later on the running engine
-/// does not move it. A controller's pushed spec can start a sample and end
-/// one. So under a controller the server's layer calls this for a request
-/// that crosses it while the spec in force keeps a sample, and for no
-/// other (`pushed_request_id_layer` in `server.rs`).
+/// does not move it. A controller's pushed spec can start either and end
+/// it. So under a controller the server's layer calls this for a request
+/// that crosses it while the spec in force does either, and for no other
+/// (`pushed_request_id_layer` in `server.rs`).
 pub(crate) fn restate(mut request: Request) -> Request {
     let id = request
         .extensions()

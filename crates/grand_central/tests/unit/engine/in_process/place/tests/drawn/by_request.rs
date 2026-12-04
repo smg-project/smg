@@ -317,7 +317,7 @@ fn held_by_its_binding(
             seed,
             ..matched_of(&request)
         };
-        let profile = spec.engine().drawn_profile_of(&facts);
+        let (profile, _) = spec.engine().drawn_profile_of(&facts);
         let profile = profile.expect("a binding takes the request");
         assert_eq!(loaded.label_at(profile.0), label);
         let target = loaded.place_drawn(own, profile, &mut facts, now);
