@@ -1062,6 +1062,7 @@ jobs:
               - 'crates/workflow/**'
               - 'crates/external_router/**'
               - 'crates/service_discovery/**'
+              - 'crates/gateway_api/**'
               - 'crates/auth/**'
               - 'crates/rl/**'
               - 'clients/rust/**'
@@ -1408,6 +1409,8 @@ jobs:
               ("crates/mock_worker/**",                          NONE),
               ("crates/gateway_perf/**",                         NONE),
               ("crates/radix_tree/**",                           NONE),
+              # the Gateway API crate: the gateway does not link it yet
+              ("crates/gateway_api/**",                          NONE),
               # the Grand Central crate: the gateway links it, and its engine decides
               # under the gateway's own option alone, which no e2e lane sets yet (a
               # lane that sets it moves this row to the core)
