@@ -44,8 +44,8 @@
 use std::cell::Cell;
 
 use super::{
-    profile_index, slot, Binding, ByModel, Engine, Entry, Marks, NamedBy, Plan, Profile, RowTests,
-    PAIR_SIDES, PHASES,
+    paired, profile_index, slot, Binding, ByModel, Engine, Entry, Marks, NamedBy, Plan, Profile,
+    RowTests, PAIR_SIDES, PHASES,
 };
 use crate::{
     document::spec::Needs,
@@ -1181,10 +1181,12 @@ impl Engine {
     /// lent ring where no one binding takes the model's every request
     /// ([`Self::ring_profiles`]'s miss): the first profile that reads a
     /// ring among the bindings a request of the model can take
-    /// ([`Self::takers`]). The validator leaves a document that matches by
-    /// a request one profile that reads a ring, and refuses it on a
-    /// pair's side: no decode profile stands beside the answer. It is the
-    /// model's answer and no request's own: a request another of those
+    /// ([`Self::takers`]), a pair's decode profile among them where the
+    /// pair is asked at its prefill. The validator leaves a document that
+    /// matches by a request one profile that reads a ring: whichever side
+    /// names it, it is the one answer, and no decode profile stands
+    /// beside it. One list of places is then both sides' of a pair. It is
+    /// the model's answer and no request's own: a request another of those
     /// bindings takes is stated the same places, and its profile reads
     /// none. Neither profile where none of those bindings reads a ring,
     /// under a document that states no request field, and for a model no
@@ -1204,8 +1206,13 @@ impl Engine {
         };
         let mut takers = self.takers(model, phase);
         let found = takers.find_map(|(entry, _)| {
-            let own = profile_index(&entry.binding, phase);
-            own.filter(reads)
+            let own = profile_index(&entry.binding, phase).filter(reads);
+            // A pair asked at its prefill is placed by its decode profile
+            // too.
+            own.or_else(|| {
+                let pair = (phase == Phase::Prefill).then(|| paired(entry)).flatten()?;
+                profile_index(&pair.binding, Phase::Decode).filter(reads)
+            })
         });
         (found.map(usize::from), None)
     }

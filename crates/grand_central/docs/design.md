@@ -358,7 +358,8 @@ Every host refuses these things beside such a field, on a binding of either plan
 They are a side that reads who holds a prompt, a routing key and a shadow.
 A routing key is refused since no case of this build holds a pair's two decisions to one key read by its own binding's sources, and a shadow since a pair's sides ask their shadows of the model alone.
 An `epd` binding's `canary` is refused there too: no encode request's pair is decided under one beside such a field yet.
-A side whose profile reads the hash ring is refused there too, the binding's own and its canary's: what answers the ring's question for such a model names no profile of a side.
+A side whose profile reads the hash ring is refused there on a binding that names a canary, the binding's own side and its canary's: no case of this build holds a canary's pair to the ring.
+On a binding that names no canary such a side is taken: what answers the ring's question for such a model names the document's one such profile on a side too, a pair's decode side among them.
 `override: allowed` is refused there on a `pd-pair` binding of a document whose pair bindings name a canary.
 Elsewhere a binding of either plan takes it: the profile a request names decides both sides of its pair.
 
@@ -5145,7 +5146,7 @@ It is bounded by the tree's size bound and the time between two eviction passes.
 ### What is missing, part by part
 
 - Bindings by a fact of the request: its prompt size, tenant, priority or a header (`match.prompt_tokens`, `match.tenant`, `match.priority`, `match.header`): built where one profile of the document at most reads a hash ring, by a prompt's heads or by the routing key, no shadow names a profile that reads who holds a prompt, no routing key names a target source, and the profiles that read who holds a prompt for one model's requests are named the same rows, or read rows of their own in a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), which keeps a table of holders for each;
-  built under the `pd-pair` plan and the `epd` plan too, by any of those fields in a host's own process and through a served controller, where the bindings one model's requests can take state one plan and one overload block, under the `epd` plan one set of labels too, and no side of the plan reads who holds a prompt or a hash ring;
+  built under the `pd-pair` plan and the `epd` plan too, by any of those fields in a host's own process and through a served controller, where the bindings one model's requests can take state one plan and one overload block, under the `epd` plan one set of labels too, no side of the plan reads who holds a prompt, and a side reads the document's hash ring only where its binding names no canary;
   two bindings of either plan that name no canary may name a decode profile each, two `epd` bindings may name an encode profile each, an `epd` binding may say `override: allowed`, and a `pd-pair` binding may say it in a document whose `pd-pair` bindings name no canary;
   two `pd-pair` bindings may list labels of their own, and each of a pair's decisions holds its sides to the labels of its request's own binding;
   a `pd-pair` binding's `canary` stands there, where those bindings name one decode profile of their own and one for a canary's pairs, a binding that names no canary its own;

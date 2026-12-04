@@ -9418,12 +9418,13 @@ impl Engine {
     ///
     /// Where the model's first binding asks a fact of the request, no one
     /// binding answers, and the answer is the model's: the first profile
-    /// that reads a ring among the bindings of one profile its requests
-    /// can take ([`Self::asked_ring`]). The validator leaves such a
-    /// document one profile that reads a ring, by a request's heads or by
-    /// its routing value's text. So a request of the model that another
-    /// profile decides is stated its places by the same word, and reads
-    /// none: the profile named here is not said to decide the request.
+    /// that reads a ring among the bindings its requests can take, on a
+    /// side of a pair too ([`Self::asked_ring`]). The validator leaves
+    /// such a document one profile that reads a ring, by a request's
+    /// heads or by its routing value's text. So a request of the model
+    /// that another profile decides is stated its places by the same
+    /// word, and reads none: the profile named here is not said to decide
+    /// the request.
     pub(crate) fn ring_profiles(&self, model: &str, phase: Phase) -> RingProfiles {
         let Some((entry, own, _)) = self.resolve(model, phase) else {
             return self.asked_ring(model, phase);

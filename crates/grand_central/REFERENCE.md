@@ -137,6 +137,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   A document that states one is refused where a binding of it states a target source in its routing key, or a shadow whose profile reads who holds a prompt.
   Such a document holds one profile that reads a hash ring (`consistent-hash`), by a prompt's heads or by the routing key.
   A second one is refused at its own path.
+  A `pd-pair` or an `epd` binding that names no canary may name that profile on a side.
   Such a document holds one profile that reads who holds a prompt (`prefix-affinity`, `warmup-slice`) for a model's requests, or several that read the same rows.
   A second one that reads rows of its own is taken by a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), an SMG gateway among them: that host keeps a table of holders for each.
   The standalone service refuses it at the later of the two bindings.
@@ -180,7 +181,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 
 - `override: allowed` on a `pd-pair` binding of such a document where a `pd-pair` binding of the document names a canary.
   A side of either plan whose profile reads who holds a prompt is refused there too, the encode side among them.
-  So is a side whose profile reads a hash ring, a canary's side among them.
+  So is a side whose profile reads a hash ring where its binding names a canary, the canary's sides among them.
   Each refusal names its path.
 
 - A decode profile chosen by a fact of the request beside a canary.

@@ -859,7 +859,7 @@ impl UnderAPlan {
         routing_key: "a routing key on a binding of the pd-pair plan in a document that matches by a fact of the request",
         shadow: "a shadow on a binding of the pd-pair plan in a document that matches by a fact of the request",
         holders: "a pair's side whose profile reads who holds a prompt in a document that matches by a fact of the request",
-        ring: "a pair's side whose profile reads a hash ring in a document that matches by a fact of the request",
+        ring: "a pair's side whose profile reads a hash ring on a binding that names a canary in a document that matches by a fact of the request",
         named_profile: Some("a profile a request names on a binding of the pd-pair plan in a document that matches by a fact of the request"),
         canary: None,
         overload: "an overload block chosen by a fact of the request under the pd-pair plan",
@@ -869,7 +869,7 @@ impl UnderAPlan {
         routing_key: "a routing key on a binding of the epd plan in a document that matches by a fact of the request",
         shadow: "a shadow on a binding of the epd plan in a document that matches by a fact of the request",
         holders: "a side of the epd plan whose profile reads who holds a prompt in a document that matches by a fact of the request",
-        ring: "a side of the epd plan whose profile reads a hash ring in a document that matches by a fact of the request",
+        ring: "a side of the epd plan whose profile reads a hash ring on a binding that names a canary in a document that matches by a fact of the request",
         named_profile: None,
         canary: Some("a canary on a binding of the epd plan in a document that matches by a fact of the request"),
         overload: "an overload block chosen by a fact of the request under the epd plan",
@@ -956,10 +956,14 @@ const SESSIONS_KEY_BY_REQUEST: &str = "a sessions key chosen by a fact of the re
 /// on it under either plan, each in words that name the plan
 /// ([`UnderAPlan`]). A side whose profile reads who holds a prompt
 /// (`holders` of the context), the encode side among them: a host asks a
-/// pair's holders of its model alone. A side whose profile reads a hash
-/// ring (`ring` of the context), the binding's own and its canary's: what
-/// answers for the model's place on a lent ring answers for a binding of
-/// one profile ([`Engine::ring_profiles`]). A profile a request names is
+/// pair's holders of its model alone. And, on a binding that names a
+/// canary, a side whose profile reads a hash ring (`ring` of the
+/// context), the binding's own and its canary's: no case of this build
+/// holds a canary's pair to the ring. On a binding that names no canary
+/// such a side is taken: what answers for the model's place on a lent
+/// ring names the document's one such profile on a side too
+/// ([`Engine::ring_profiles`]), and the side walks the ring from the
+/// place its request states. A profile a request names is
 /// taken on a binding of either plan: the document held for a name
 /// writes it on that one binding's two sides, and the bindings one
 /// model's requests can take may name a decode profile each. Beside a
@@ -1048,11 +1052,14 @@ fn note_beside_request_match(
         cx.ring
             .is_some_and(|ring| cx.profiles.get(name) == Some(&ring))
     };
+    // A side that reads the ring stands where the binding names no
+    // canary.
+    let canary = b.canary.is_some();
     for (side, profile) in &b.profiles {
         let lacks = if holds(profile) {
             Some(under.holders)
         } else {
-            rings(profile).then_some(under.ring)
+            (canary && rings(profile)).then_some(under.ring)
         };
         if let Some(what) = lacks {
             deferred.note(at.sub("profiles").field(side), what);
