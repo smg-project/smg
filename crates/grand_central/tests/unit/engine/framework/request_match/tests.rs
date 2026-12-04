@@ -1209,6 +1209,47 @@ fn a_matched_model_is_stated_the_key_place_of_its_one_ring_profile() {
     }
 }
 
+/// A pair asked at its prefill is placed by its decode profile too: what
+/// answers for a matched model's place on a lent ring names the decode
+/// profile of a pair whose decode side reads the ring. Each binding's word
+/// of the document's build says so of its own pair. So under one document
+/// a model whose pairs read the ring on their decode side is stated its
+/// place at the prefill ask, and so is a model whose pairs read it on
+/// their prefill side. A third matched model, none of whose bindings
+/// reads a ring, is stated none, and neither is a model no binding names.
+/// Whichever way the ring places.
+#[test]
+fn a_pairs_decode_ring_answers_for_its_own_models_prefill_ask() {
+    let sized = |model: &str, sides: &str| {
+        format!(
+            r#"{{"match":{{"model":"{model}","prompt_tokens":{{"min":4096}}}},"plan":"pd-pair",
+                "profiles":{{{sides}}}}},
+               {{"match":{{"model":"{model}"}},"plan":"pd-pair","profiles":{{{sides}}}}}"#
+        )
+    };
+    let bindings = [
+        sized("decode-*", r#""prefill":"second","decode":"ring""#),
+        sized("prefill-*", r#""prefill":"ring","decode":"third""#),
+        sized("other-*", r#""prefill":"second","decode":"third""#),
+    ];
+    for ring in ["consistent_hashing", "prefix_hash"] {
+        let document = with_presets(&bindings.join(","), &[("ring", ring)]);
+        let engine = document.validate().expect("the document validates");
+        let stated = |model: &str| {
+            engine.states_key_place(model, Phase::Prefill)
+                || engine.states_head_places(model, Phase::Prefill).is_some()
+        };
+        for (model, placed) in [
+            ("decode-1", true),
+            ("prefill-1", true),
+            ("other-1", false),
+            ("unnamed", false),
+        ] {
+            assert_eq!(stated(model), placed, "{ring}: {model}");
+        }
+    }
+}
+
 /// Over the catalog of a host that lends its ring, the one profile that
 /// reads a ring beside a request match is held to no block of the view,
 /// as under one binding: what makes a request states its heads' places for
