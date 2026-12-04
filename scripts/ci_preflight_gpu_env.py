@@ -303,20 +303,29 @@ def inspect_infiniband_devices(
     }
 
 
-def _active_kv_backends(env: Mapping[str, str]) -> set[str]:
-    """Return the KV transfer backend names active for the current lane."""
+def _active_kv_backends(env: Mapping[str, str], gpu_vendor: str) -> set[str]:
+    """Return the KV transfer backend names active for the current lane.
+
+    Mirrors ``Worker.effective_kv_backend()`` in ``e2e_test/infra/worker.py``:
+    SGLang defaults to ``mooncake`` (``sglang_transfer_backend()``), TokenSpeed and
+    mock always use ``mooncake``, and vLLM defaults to ``nixl`` (``vllm_kv_backend()``)
+    while also launching both ``nixl`` and ``mooncake`` in non-AMD
+    ``test_pd_topologies.py`` mixed-transport tests.
+    """
     backends: set[str] = set()
     kv = env.get("E2E_KV_BACKEND", "").strip().lower()
     vllm_kv = env.get("E2E_VLLM_KV_BACKEND", "").strip().lower()
     sglang_kv = env.get("E2E_SGLANG_TRANSFER_BACKEND", "").strip().lower()
-    engine = env.get("E2E_ENGINE", "").strip().lower()
+    engine = (env.get("E2E_ENGINE") or env.get("E2E_RUNTIME") or "").strip().lower()
 
-    if kv:
-        backends.add(kv)
+    if engine in ("tokenspeed", "mock"):
+        backends.add("mooncake")
     elif engine == "sglang":
-        backends.add(sglang_kv or "nixl")
+        backends.add(kv or sglang_kv or "mooncake")
     elif engine == "vllm":
-        backends.add(vllm_kv or "nixl")
+        backends.add(kv or vllm_kv or "nixl")
+    elif kv:
+        backends.add(kv)
     else:
         if vllm_kv:
             backends.add(vllm_kv)
@@ -325,15 +334,27 @@ def _active_kv_backends(env: Mapping[str, str]) -> set[str]:
         if not backends:
             backends.add("nixl")
 
-    for tok in env.get("E2E_VLLM_EXTRA_KV_BACKENDS", "").split(","):
-        if tok.strip():
-            backends.add(tok.strip().lower())
+    if engine in ("vllm", ""):
+        for tok in env.get("E2E_VLLM_EXTRA_KV_BACKENDS", "").split(","):
+            if tok.strip():
+                backends.add(tok.strip().lower())
 
     test_targets = f"{env.get('E2E_TEST_DIRS', '')} {env.get('E2E_TEST_FILES', '')}".lower()
     if "test_pd_mooncake" in test_targets:
         backends.add("mooncake")
     if "test_pd_nixl" in test_targets:
         backends.add("nixl")
+    if (
+        engine in ("vllm", "")
+        and gpu_vendor != "amd"
+        and (
+            "test_pd_topologies" in test_targets
+            or (_ROUTER_DIR_RE.search(test_targets) and _parse_gpu_tier(env) >= 4)
+        )
+    ):
+        # test_pd_topologies.py (TestPDMixedTransport / TestPDMismatchedTransport)
+        # explicitly launches both nixl and mooncake workers on non-AMD vLLM lanes.
+        backends.update({"nixl", "mooncake"})
     return backends
 
 
@@ -420,13 +441,15 @@ def _validate_active_rdma_devices(
     mc_force_hca = env.get("MC_FORCE_HCA", "").strip()
     moriio_backend = env.get("E2E_VLLM_MORIIO_BACKEND", "").strip().lower() or "rdma"
     is_pd = _is_pd_scope(env)
-    backends = _active_kv_backends(env)
+    backends = _active_kv_backends(env, gpu_vendor)
 
-    # Effective UCX IB enablement matches e2e_test/infra/worker.py:1184-1194.
+    # Effective UCX IB enablement matches e2e_test/infra/worker.py:1184-1197:
+    # AMD enables UCX IB by default when UCX_TLS is unset; NVIDIA only when
+    # E2E_PD_REQUIRE_RDMA is set or UCX_TLS explicitly permits IB.
     ucx_uses_ib = (
         _ucx_tls_allows_ib(ucx_tls) if ucx_tls else (gpu_vendor != "nvidia" or pd_require_rdma)
     )
-    nixl_needs_rdma = ("nixl" in backends and pd_require_rdma and ucx_uses_ib) or (
+    nixl_needs_rdma = ("nixl" in backends and ucx_uses_ib) or (
         is_pd and gpu_vendor == "nvidia" and bool(ucx_tls) and _ucx_tls_allows_ib(ucx_tls)
     )
     mooncake_needs_rdma = bool(mc_force_hca) or ("mooncake" in backends and pd_require_rdma)

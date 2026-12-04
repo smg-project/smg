@@ -512,24 +512,108 @@ def test_preflight_explicit_ucx_net_devices_and_mc_force_hca_port_selection(tmp_
         {"mlx5_0": "eth0", "mlx5_1": "rdma0"},
         port_states={"mlx5_0": {"1": "4: ACTIVE\n"}, "mlx5_1": {"1": "1: DOWN\n"}},
     )
-    for available in (True, False):
-        out_mc_bypass, err_mc_bypass = io.StringIO(), io.StringIO()
-        rc_mc_bypass = preflight.run_preflight(
+    for engine_env in (
+        {"E2E_ENGINE": "vllm", "E2E_VLLM_KV_BACKEND": "mooncake"},
+        {"E2E_ENGINE": "sglang", "E2E_VLLM_KV_BACKEND": "nixl"},
+        {"E2E_ENGINE": "tokenspeed", "E2E_VLLM_KV_BACKEND": "nixl"},
+    ):
+        for available in (True, False):
+            out_mc_bypass, err_mc_bypass = io.StringIO(), io.StringIO()
+            rc_mc_bypass = preflight.run_preflight(
+                {
+                    "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
+                    "E2E_PD_REQUIRE_RDMA": "1",
+                    "UCX_NET_DEVICES": "mlx5_0:1",
+                    **engine_env,
+                },
+                "nvidia",
+                sysfs_root=sysfs_mc_fabric_down,
+                memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+                run_cmd=_ibv_runner(active={"mlx5_0"}, available=available),
+                out=out_mc_bypass,
+                err=err_mc_bypass,
+            )
+            assert rc_mc_bypass == 1
+            assert "No ACTIVE RDMA HCA verified for Mooncake fabric" in err_mc_bypass.getvalue()
+
+    # SGLang defaults to Mooncake, so an unrelated TCP UCX_NET_DEVICES='eth0' must not
+    # reject a healthy fabric HCA when E2E_PD_REQUIRE_RDMA=1.
+    out_sglang_ok, err_sglang_ok = io.StringIO(), io.StringIO()
+    assert (
+        preflight.run_preflight(
             {
+                "E2E_ENGINE": "sglang",
+                "E2E_VLLM_KV_BACKEND": "nixl",
                 "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
-                "E2E_VLLM_KV_BACKEND": "mooncake",
                 "E2E_PD_REQUIRE_RDMA": "1",
-                "UCX_NET_DEVICES": "mlx5_0:1",
+                "UCX_NET_DEVICES": "eth0",
             },
             "nvidia",
-            sysfs_root=sysfs_mc_fabric_down,
+            sysfs_root=sysfs_p1_up,
+            memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+            run_cmd=_ibv_runner(active={"mlx5_0"}),
+            out=out_sglang_ok,
+            err=err_sglang_ok,
+        )
+        == 0
+    )
+    assert err_sglang_ok.getvalue() == ""
+
+    # nightly-pd.yml vLLM mooncake topology lane still runs TestPDMixedTransport (which
+    # launches NIXL workers pinning port 1), so port 1 DOWN + port 2 ACTIVE must fail.
+    for available in (True, False):
+        out_nightly_mc, err_nightly_mc = io.StringIO(), io.StringIO()
+        rc_nightly_mc = preflight.run_preflight(
+            {
+                "E2E_ENGINE": "vllm",
+                "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
+                "E2E_KV_BACKEND": "mooncake",
+                "E2E_VLLM_KV_BACKEND": "mooncake",
+                "E2E_VLLM_EXTRA_KV_BACKENDS": "mooncake",
+                "E2E_PD_REQUIRE_RDMA": "1",
+            },
+            "nvidia",
+            sysfs_root=sysfs_p2_up,
+            memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+            run_cmd=_ibv_runner(
+                active=set(),
+                available=available,
+                per_device_ports={"mlx5_0": {"1": "PORT_DOWN (1)", "2": "PORT_ACTIVE (4)"}},
+            ),
+            out=out_nightly_mc,
+            err=err_nightly_mc,
+        )
+        assert rc_nightly_mc == 1
+        assert "No ACTIVE RDMA HCA verified on port 1" in err_nightly_mc.getvalue()
+
+    # AMD NIXL enables UCX IB by default even without E2E_PD_REQUIRE_RDMA, so in a mixed
+    # lane with active MC_FORCE_HCA=mlx5_0 and down UCX_NET_DEVICES=mlx5_1:1, preflight
+    # must fail in both ibv_devinfo and sysfs fallback paths.
+    sysfs_amd_mixed = _make_ib_sysfs(
+        tmp_path / "amd_mixed",
+        {"mlx5_0": "rdma0", "mlx5_1": "rdma1"},
+        port_states={"mlx5_0": {"1": "4: ACTIVE\n"}, "mlx5_1": {"1": "1: DOWN\n"}},
+    )
+    for available in (True, False):
+        out_amd, err_amd = io.StringIO(), io.StringIO()
+        rc_amd = preflight.run_preflight(
+            {
+                "E2E_ENGINE": "vllm",
+                "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
+                "E2E_VLLM_KV_BACKEND": "nixl",
+                "E2E_VLLM_EXTRA_KV_BACKENDS": "mooncake",
+                "MC_FORCE_HCA": "mlx5_0",
+                "UCX_NET_DEVICES": "mlx5_1:1",
+            },
+            "amd",
+            sysfs_root=sysfs_amd_mixed,
             memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
             run_cmd=_ibv_runner(active={"mlx5_0"}, available=available),
-            out=out_mc_bypass,
-            err=err_mc_bypass,
+            out=out_amd,
+            err=err_amd,
         )
-        assert rc_mc_bypass == 1
-        assert "No ACTIVE RDMA HCA verified for Mooncake fabric" in err_mc_bypass.getvalue()
+        assert rc_amd == 1
+        assert "No ACTIVE RDMA HCA verified for UCX_NET_DEVICES='mlx5_1:1'" in err_amd.getvalue()
 
 
 def test_preflight_dual_port_validates_worker_port_1_in_ibv_and_sysfs(tmp_path):
