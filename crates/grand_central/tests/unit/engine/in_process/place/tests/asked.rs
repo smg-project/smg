@@ -425,6 +425,50 @@ async fn a_target_that_does_not_hold_is_passed_over() {
     assert_eq!((sent.lease_id, sent.target_index), (LEASE, 3));
 }
 
+/// A target is placed on the object that the list lent to its request
+/// holds for its record. The holder's entry is read first, by one lookup
+/// of the record's id: where the list holds the entry's object, the
+/// registry is asked nothing. Where it does not, the registry is asked by
+/// the id that entry names, and the target holds by the object it lists.
+///
+/// Here another writer laid an object under the record's address, so the
+/// two differ: a list lent ahead of that write holds the entry's, and one
+/// lent behind it the registry's. So does a list lent in the instant of a
+/// lay hold the object the lay replaces.
+#[tokio::test(start_paused = true)]
+async fn a_target_is_placed_on_the_object_its_list_holds() {
+    for lends_own in [true, false] {
+        let mut peer = Peer::new(1);
+        peer.read_hello().await;
+        let host = Host::new(1, &peer);
+        let own = Arc::clone(&host.workers[0]);
+        let other = ready_worker(own.url(), MODEL);
+        let registry = host.objects.registry();
+        registry.register_or_replace(Arc::clone(&other));
+        let id = host.objects.object(host.rows[0]).expect("the row's object");
+        let listed = registry.get(&id).expect("the registry lists one");
+        assert!(Arc::ptr_eq(&listed, &other), "another writer's object");
+        let held = host.objects.object_of(host.rows[0]).expect("the entry's");
+        assert!(Arc::ptr_eq(&held, &own), "the entry's own stands");
+        // As an engine holds each that picked it: ready, in its list.
+        own.set_status(WorkerStatus::Ready);
+        other.set_status(WorkerStatus::Ready);
+
+        let lent = if lends_own { &own } else { &other };
+        let list = PublishedList::new([Arc::clone(lent)].into());
+        let request = PlaceRequest {
+            request_id: Some(ID),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()))
+        };
+        let told = pick_of(&[host.rows[0]]);
+        let (_, asked) = host.asked(&mut peer, &request, told).await;
+        let (placed, gave_up) = asked.place_saying(&request);
+        let placement = placed.expect("a placement");
+        assert_eq!((gave_up, placement.profile), (None, "controller"));
+        assert!(Arc::ptr_eq(&placement.worker, lent), "the list's object");
+    }
+}
+
 /// An answer none of whose targets holds is given up as a commit that
 /// failed, and the host's engine decides the request: a row the watch has
 /// not told, a worker that is not ready and one the route's rule refuses

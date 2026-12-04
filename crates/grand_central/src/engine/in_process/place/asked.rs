@@ -859,12 +859,38 @@ fn open_window_left(worker: &dyn Worker) -> Option<Duration> {
     (!left.is_zero()).then_some(left)
 }
 
+/// The host's own object of the record `row` that an answer names, and
+/// its place in `list`. `None` for a record the holder was not told, and
+/// for one whose object `list` does not hold.
+///
+/// The object is read off the holder's own entry, by one lookup of the
+/// record's id ([`Objects::object_of`]): the holder writes its registry,
+/// so the object its entry holds is the one the registry lists. The
+/// registry is asked only where `list` does not hold that object, by the
+/// id the entry names: a list lent in the instant of a lay still holds the
+/// object the lay replaces, and the registry names that one until the
+/// lay's write of it.
+fn object_in<G: Generation>(
+    objects: &Objects<G>,
+    list: LentList<'_>,
+    row: WorkerId,
+) -> Option<(Arc<dyn Worker>, usize)> {
+    let place = |object: &Arc<dyn Worker>| list.cell.place_of(list.workers, object);
+    let own = objects.object_of(row)?;
+    if let Some(at) = place(&own) {
+        return Some((own, at));
+    }
+    let listed = objects.registry().get(&objects.object(row)?)?;
+    let at = place(&listed)?;
+    Some((listed, at))
+}
+
 /// The first target of `pick` that `request` can be sent to, best first,
 /// with the host's own object of its worker: the object `objects` holds
-/// for the target's record, where it stands in `list`, is ready, is
-/// admitted by the route's own rule ([`sends`]), and is on the runtime
-/// the request is held to ([`on_held_runtime`]). The rule is asked of a
-/// worker of the list that is ready, and of no other. A target whose
+/// for the target's record ([`object_in`]), where it stands in `list`, is
+/// ready, is admitted by the route's own rule ([`sends`]), and is on the
+/// runtime the request is held to ([`on_held_runtime`]). The rule is asked
+/// of a worker of the list that is ready, and of no other. A target whose
 /// record the holder was not told, or whose object the list does not hold,
 /// is passed over, and so is one that names a pair: the request is single.
 fn holds<G: Generation>(
@@ -874,7 +900,6 @@ fn holds<G: Generation>(
     list: LentList<'_>,
     pick: &Pick,
 ) -> Option<Taken> {
-    let registry = objects.registry();
     let found = Found {
         objects,
         link,
@@ -884,8 +909,7 @@ fn holds<G: Generation>(
         if target.pair.is_some() {
             return None;
         }
-        let object = registry.get(&objects.object(target.id)?)?;
-        let place = list.cell.place_of(list.workers, &object)?;
+        let (object, place) = object_in(objects, list, target.id)?;
         let sent = sends(found, request, target.id, object.as_ref())
             && on_held_runtime(request, Role::Single, place);
         sent.then_some((index, object, None))
@@ -956,12 +980,6 @@ fn pair_holds<G: Generation>(
     lists: &PairLists<'_>,
     pick: &Pick,
 ) -> Option<(Taken, usize)> {
-    let registry = objects.registry();
-    let side = |row: WorkerId, list: LentList<'_>| {
-        let object = registry.get(&objects.object(row)?)?;
-        let place = list.cell.place_of(list.workers, &object)?;
-        Some((object, place))
-    };
     let found = |list| Found {
         objects,
         link,
@@ -969,9 +987,9 @@ fn pair_holds<G: Generation>(
     };
     let (prefills, decodes) = (found(lists.prefill.workers), found(lists.decode.workers));
     pick.targets.iter().enumerate().find_map(|(index, target)| {
-        let (prefill, at) = side(target.id, lists.prefill)?;
+        let (prefill, at) = object_in(objects, lists.prefill, target.id)?;
         let decode_row = target.pair?.decode_id;
-        let (decode, decode_at) = side(decode_row, lists.decode)?;
+        let (decode, decode_at) = object_in(objects, lists.decode, decode_row)?;
         let both = opens(lists, at, decode_at, false)
             && sends(prefills, request, target.id, prefill.as_ref())
             && sends(decodes, request, decode_row, decode.as_ref())
@@ -1091,7 +1109,6 @@ fn encoders_hold<G: Generation>(
 ) -> Option<Encoders> {
     let mut placed = EncodePlaced::new();
     wire::placed(told, decision, items, &mut placed).ok()?;
-    let registry = objects.registry();
     // The class the prefill names: no encoder hands to one of class 0.
     let class = lists.prefill_classes.get(prefill).copied();
     let class = class.filter(|&class| class != 0);
@@ -1112,14 +1129,13 @@ fn encoders_hold<G: Generation>(
     };
     let mut workers = Vec::with_capacity(placed.encoders().len());
     for encoder in placed.encoders() {
-        let object = registry.get(&objects.object(encoder.id)?)?;
         let list = lists.encoders;
+        let (object, place) = object_in(objects, list, encoder.id)?;
         let found = Found {
             objects,
             link,
             list: list.workers,
         };
-        let place = list.cell.place_of(list.workers, &object)?;
         let open = taken(lists.encoders_places, place)
             && !among(lists.encoders_stalled, place)
             && takes(place)
@@ -1571,14 +1587,9 @@ fn decode_holds<G: Generation>(
     target: &Target,
 ) -> Option<Arc<dyn Worker>> {
     let row = target.pair?.decode_id;
-    let decode = objects.object(row)?;
-    let decode = objects.registry().get(&decode)?;
-    let place =
-        |list: LentList<'_>, worker: &Arc<dyn Worker>| list.cell.place_of(list.workers, worker);
-    let (prefill, at) = (
-        place(lists.prefill, prefill)?,
-        place(lists.decode, &decode)?,
-    );
+    let (decode, at) = object_in(objects, lists.decode, row)?;
+    let list = lists.prefill;
+    let prefill = list.cell.place_of(list.workers, prefill)?;
     let found = |link| Found {
         objects,
         link,
