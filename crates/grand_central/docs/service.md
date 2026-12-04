@@ -878,6 +878,9 @@ The call takes no principal.
   A name the binding cannot take is shed as declined, under `profile-override`.
   A frame's name is 256 bytes at most.
 
+- The controller declines a name under which one model's requests would read who holds a prompt by rows of two kinds.
+  Its catalog does not say the sum of the placing calls, which a gateway's own engine does.
+
 - A client of an older protocol states no name, and its requests go to their bindings' own profiles.
 
 - The controller pushes such a spec too.

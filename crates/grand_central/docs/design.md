@@ -263,6 +263,7 @@ So a request that names one side's profile is decided by it on both, and none na
 A pair is decided more than once, so its placement keeps the name, by the name's number in the process.
 A decode decided again is decided under the document that the one in force at that call holds for the name.
 Behind a document whose binding cannot take the name, that call is declined under `profile-override`.
+The name of the binding's own profile is kept too: a document put in force between the two calls may write another profile on that binding, and the decode decided again then goes by the profile the pair named, as a controller decides its decode call.
 A host that asks a controller hands the name with `InProcess::place_asked_overriding`.
 The frame states it (`DecideRequest.named_profile`) over a session of protocol 3.
 A pair's decode call states it again, by the number its placement kept.

@@ -1890,7 +1890,7 @@ An `epd` canary can name `encode` too.
 
 - A request that names another profile under [`override: allowed`](#a-request-that-names-its-profile) is decided by that profile.
   The canary draws none of those.
-  The binding's own profile's name names none, so the canary draws its share of those.
+  A request that states the binding's own profile's name is decided as one that names none, so the canary draws its share of those.
 
 - A canary's decision is a live decision: its lease is the one issued.
   Its words are told as every lease's are, to every stage of the spec that takes them, whichever profile decided.
@@ -2199,7 +2199,8 @@ A request that names no profile is decided by `chat`.
 - A name the binding cannot take declines the request under `profile-override`.
   The request takes the profile it names or none.
 
-- An empty name names no profile, and so does the binding's own profile's name.
+- An empty name names no profile.
+  The name of the binding's own profile changes nothing of the decision it is stated at.
 
 - A placement and a kept decision name the profile that decided.
 
@@ -2229,6 +2230,9 @@ One name speaks for both sides of the pair.
 - A pair's placement keeps the name.
   Under `plans.pd-pair.decode: after-prefill` the decode decided again is decided by that profile, under the spec in force at that call.
   The host hands the name once.
+
+- A pair that names its binding's own profile keeps that name too.
+  Behind a spec that writes another profile on the binding, its decode decided again is decided by the profile it named.
 
 **Beside a match on the request.**
 The binding that takes the request says whether its name counts.
@@ -2283,6 +2287,9 @@ The binding that takes the request says whether its name counts.
 
 - An SMG gateway answers a declined name with a 503, as it answers any request the engine sheds by name.
   The refusal line names `profile-override`.
+
+- A controller declines one name that a gateway's own engine takes: a name under which one model's requests would read who holds a prompt by rows of two kinds.
+  Taking it needs the sum of the placing calls (`asking_by_placing_calls`), which a controller's catalog does not say.
 
 **Who can name a profile today.**
 

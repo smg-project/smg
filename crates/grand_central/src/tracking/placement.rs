@@ -605,12 +605,14 @@ pub struct Placement<'a> {
     /// process. A pair's decode decided again is decided by the profile of
     /// that name, under the spec in force at its own call
     /// ([`Self::decode_again`]). A single request's placement keeps the
-    /// number too, and nothing reads it there. A pair that its
-    /// controller's answer placed keeps the number of its binding's own
-    /// profile too, where its request named that one: its decode call
-    /// states the name again (`InProcess::place_asked_overriding`). `None`
-    /// for every other placement. Two bytes beside the six of `overlap`: a
-    /// placement is no larger for it.
+    /// number too, and nothing reads it there. A pair keeps the number of
+    /// its binding's own profile too, where its request named that one:
+    /// a spec put in force between its two decisions may write another
+    /// profile on that binding. So does a pair that its controller's
+    /// answer placed, whose decode call states the name again
+    /// (`InProcess::place_asked_overriding`). `None` for every other
+    /// placement. Two bytes beside the six of `overlap`: a placement is no
+    /// larger for it.
     pub(crate) named: Option<NonZeroU16>,
     /// The pick's lease, where the pick has one: an encode request's
     /// always, a pair's and a single request's where the document takes a

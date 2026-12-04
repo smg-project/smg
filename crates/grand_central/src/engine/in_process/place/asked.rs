@@ -1322,7 +1322,8 @@ impl<G: Generation> Asked<'_, G> {
             // kept nowhere, and the call then states none. No later call
             // of a single request reads its name.
             let binding = engine.naming_binding(&document, request).ok().flatten();
-            placement.named = binding.and_then(|binding| document.number_of(binding, &named));
+            let numbered = |binding| document.named(binding, &named).ok().flatten()?.1;
+            placement.named = binding.and_then(numbered);
         }
         Ok(placement)
     }

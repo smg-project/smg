@@ -330,7 +330,8 @@ struct Named {
     /// keeps the name it was placed under by it, and its later decision
     /// finds the name again under the document in force then
     /// ([`InForce::kept`]). `None` where the process has no number left: a
-    /// pair that names the profile is declined.
+    /// pair that names the profile is declined, and one that names the
+    /// binding's own profile keeps no name.
     number: Option<NonZeroU16>,
     /// What the engine holds of the document that decides a request which
     /// names the profile. It is the document in force with that binding's
@@ -339,6 +340,11 @@ struct Named {
     /// binding's own profile.
     document: Option<InForce>,
 }
+
+/// What [`InForce::named`] answers of a name its binding takes: the
+/// document held for the name, none for the binding's own profile, beside
+/// the name's number.
+pub(super) type Nameable<'d> = (Option<&'d InForce>, Option<NonZeroU16>);
 
 /// A request named a profile its binding cannot take ([`InForce::named`]).
 #[derive(Debug)]
@@ -594,10 +600,17 @@ impl InForce {
 
     /// What decides a request of the binding at `binding` that names the
     /// profile `name` ([`InProcess::place_overriding`]): the document held
-    /// for that profile beside the name's number ([`numbered`]), or `None`
-    /// where this document decides it. It does under a binding that does
-    /// not say `override: allowed`, where the name is ignored, and for the
-    /// name of the binding's own profile.
+    /// for that profile beside the name's number ([`numbered`]). For the
+    /// name of the binding's own profile it answers no document beside the
+    /// number: this document decides the request, and a pair's placement
+    /// keeps the name by that number all the same. A document put in force
+    /// later may write another profile on that binding, and the pair's
+    /// later decision goes by the name ([`Self::kept`]), as its controller
+    /// decides it where the decode call states the name again
+    /// (`InProcess::place_asked_overriding`).
+    ///
+    /// `None` under a binding that does not say `override: allowed`: the
+    /// name is ignored there, and this document decides.
     ///
     /// # Errors
     ///
@@ -609,26 +622,10 @@ impl InForce {
         &self,
         binding: u32,
         name: &[u8],
-    ) -> Result<Option<(&Self, Option<NonZeroU16>)>, NoSuchProfile> {
+    ) -> Result<Option<Nameable<'_>>, NoSuchProfile> {
         let by_name = |named: &Named| named.name.as_bytes().cmp(name);
         let found = self.nameable(binding, |allowed| allowed.binary_search_by(by_name).ok())?;
-        Ok(found.and_then(|named| Some((named.document.as_ref()?, named.number))))
-    }
-
-    /// The number of `name` among the profiles a request of the binding at
-    /// `binding` may name, the binding's own profile's too, which
-    /// [`Self::named`] answers with no number. A pair its controller
-    /// placed keeps its name by it
-    /// ([`InProcess::place_asked_overriding`]): the pair's decode call
-    /// states the name again, and the controller's document may write
-    /// another profile on that binding. `None` under a binding that does
-    /// not say `override: allowed`, for a name that binding cannot take,
-    /// and where the process has no number left.
-    #[cfg(feature = "follower")]
-    pub(super) fn number_of(&self, binding: u32, name: &[u8]) -> Option<NonZeroU16> {
-        let by_name = |named: &Named| named.name.as_bytes().cmp(name);
-        let found = self.nameable(binding, |allowed| allowed.binary_search_by(by_name).ok());
-        found.ok().flatten()?.number
+        Ok(found.map(|named| (named.document.as_ref(), named.number)))
     }
 
     /// [`Self::named`] for the name a pair's placement kept by `number`:
@@ -1131,7 +1128,8 @@ impl<'d> Loaded<'_, 'd> {
             return Some(self);
         };
         let named = document.named(binding, name).ok()?;
-        Some(named.map_or(self, |(named, _)| Self {
+        let named = named.and_then(|(named, _)| named);
+        Some(named.map_or(self, |named| Self {
             document: named,
             ..self
         }))
