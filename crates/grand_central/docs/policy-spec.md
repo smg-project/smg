@@ -947,10 +947,9 @@ Both pick their decode by `decode`.
 
 - The bindings that can take one model's requests state the same plan.
   Under `pd-pair` and `epd` they also state the same `overload` block and list the same `match.labels`.
-  Under `epd` they name the same `profiles.encode` too.
 
-- So such bindings differ in what `match` asks of a request, in their prefill and decode profiles and in `sessions`, and `pd-pair` bindings in their canaries.
-  No fact of a request chooses an encode profile, an `overload` block or labels yet.
+- So such bindings differ in what `match` asks of a request, in their profiles and in `sessions`, and `pd-pair` bindings in their canaries.
+  No fact of a request chooses an `overload` block or labels yet.
 
 - A fact of a request can choose a pair's decode profile under either plan, between two bindings that name no canary.
   Two `pd-pair` bindings name the same `profiles.decode` where one of them names a `canary`.
@@ -977,7 +976,6 @@ In this build such a spec is refused where it holds one of these:
 | A `pd-pair` or `epd` binding with a `shadow`, in any host. | `bindings[N].shadow` |
 | Two bindings that can take one model's requests, under two plans. | `bindings[N].plan`, the later binding's |
 | Two such `pd-pair` bindings with two decode profiles, one of which names a `canary`. | `bindings[N].profiles.decode`, the later binding's |
-| Two such `epd` bindings with two encode profiles. | `bindings[N].profiles.encode`, the later binding's |
 | Two such bindings with two `overload` blocks. | `bindings[N].overload`, the later binding's |
 | Two such bindings with two sets of `match.labels`. | `bindings[N].match.labels`, the later binding's |
 | Two such `pd-pair` bindings that name two decode profiles for a canary's pairs. | `bindings[N].canary.profiles.decode`, the later binding's |

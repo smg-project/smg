@@ -2,6 +2,7 @@
 //! ask a fact of the request: which binding its pass runs under, and whose
 //! word answers for encoders the overload veto left none of.
 //! Its pair's decode side runs the decode profile of that binding.
+//! Its items are placed by that binding's encode profile.
 
 use super::*;
 use crate::{engine::view::Header, stages::StageRegistry};
@@ -234,5 +235,68 @@ fn a_fact_of_the_request_chooses_the_decode_profile_of_an_encode_requests_pair()
             let by_request = engine.decode_profile_by(&sized(tokens));
             assert_eq!(by_request, Some(place_of(&spec, profile)), "{profile}");
         }
+    }
+}
+
+/// The document of [`engine`] with its binding stated twice. A prompt of
+/// 4,096 token ids or more has its items placed by the binding's own
+/// encode profile, `encode`. Every other request's items are placed by
+/// `encode-rest`, a copy of it with [`RefusesOne`]. The two bindings name
+/// the one prefill profile and the one decode profile.
+fn encodes_by_size() -> PolicySpec {
+    let mut stated = document();
+    let mut rest = stated.profiles["encode"].clone();
+    rest.filter.push("refuses-one".into());
+    stated.profiles.insert("encode-rest".to_owned(), rest);
+    let mut long = stated.bindings[0].clone();
+    long.matcher.prompt_tokens = Some(spec::Bounds {
+        min: Some(4096),
+        max: None,
+    });
+    let sides = &mut stated.bindings[0].profiles;
+    sides.insert("encode".to_owned(), "encode-rest".to_owned());
+    stated.bindings.insert(0, long);
+    stated
+}
+
+/// A fact of the request chooses an encode request's encode profile. The
+/// pass runs under the binding its request takes, so each item is placed
+/// by that binding's encode profile. Here the first encoder of the bed
+/// holds no request and the second three. A long prompt's profile takes
+/// the first, and every other request's, which refuses the first, the
+/// second. A shed of the encode side is made under the profile of the
+/// request's own binding, and its trace names it: here no encoder is
+/// ready.
+#[test]
+fn a_fact_of_the_request_chooses_an_encode_requests_encode_profile() {
+    let spec = encodes_by_size();
+    let mut catalog = StageRegistry::builtin();
+    let added = catalog.filter("refuses-one", || Box::new(RefusesOne(WorkerId(3_000))));
+    added.expect("a free name");
+    let validated = spec.validate_in(&catalog, &[]);
+    let engine = validated.expect("the document validates");
+    let mut bed = Bed::new();
+    bed.encoders = vec![row(0, Role::Encode, 0, 0), row(1, Role::Encode, 0, 3)];
+    bed.facts = vec![pushing(1), pushing(1)];
+    let (facts, pool) = bed.asked();
+    let sized = |tokens| RequestFacts {
+        prompt_tokens: tokens,
+        ..facts
+    };
+    // A prompt's size, the row of its item's encoder and its encode profile.
+    let by_size = [(4096, 0, "encode"), (4095, 1, "encode-rest")];
+    for (tokens, encoder, _) in by_size {
+        let (decision, placed) = bed.decide_asked(&engine, &sized(tokens), &pool);
+        assert!(matches!(decision, Decision::Pick(_)), "{decision:?}");
+        let rows = placed.encoders().iter().map(|target| target.position);
+        assert_eq!(rows.collect::<Vec<_>>(), [encoder], "{tokens} token ids");
+    }
+    bed.encoders = vec![unready(row(0, Role::Encode, 0, 0))];
+    bed.facts = vec![pushing(1)];
+    for (tokens, _, profile) in by_size {
+        let (decision, _) = bed.decide_asked(&engine, &sized(tokens), &pool);
+        assert!(matches!(decision, Decision::Shed(_)), "{decision:?}");
+        let at = place_of(&spec, profile);
+        assert_eq!(decision.trace().profile, at, "{profile}");
     }
 }

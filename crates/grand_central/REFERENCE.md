@@ -183,13 +183,13 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   So is a side whose profile reads a hash ring, a canary's side among them.
   Each refusal names its path.
 
-- An encode profile chosen by a fact of the request, and a decode profile chosen by one beside a canary.
+- A decode profile chosen by a fact of the request beside a canary.
   The bindings that can take one model's requests state one plan.
-  Under `pd-pair` or `epd` they state one `overload` block and one set of labels, and under `epd` one encode profile.
+  Under `pd-pair` or `epd` they state one `overload` block and one set of labels.
   Two `pd-pair` bindings one of which names a canary state one decode profile.
   The canaries of `pd-pair` bindings name one decode profile too: a canary that leaves its decode side out names its binding's own, and so does a binding that names no canary.
   One that differs is refused by that field's path, with the binding it differs from.
-  Such bindings can differ in the rest of `match`, in the prefill profile and in `sessions`.
+  Such bindings can differ in the rest of `match`, in the prefill profile, in the encode profile and in `sessions`.
   Two bindings of either plan that name no canary may name a decode profile each: each of a pair's decisions runs the decode profile of its request's own binding.
 
 - A binding that matches on a tenant or a priority band (`match.tenant`, `match.priority`) under a host that states no such fact.

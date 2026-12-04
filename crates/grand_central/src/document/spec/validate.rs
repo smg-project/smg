@@ -893,7 +893,6 @@ impl UnderAPlan {
 /// block and of labels name their plan ([`UnderAPlan`]).
 const PLAN_BY_REQUEST: &str = "a plan chosen by a fact of the request";
 const DECODE_PROFILE_BY_REQUEST: &str = "a decode profile chosen by a fact of the request";
-const ENCODE_PROFILE_BY_REQUEST: &str = "an encode profile chosen by a fact of the request";
 const CANARY_DECODE_PROFILE_BY_REQUEST: &str =
     "a canary's decode profile chosen by a fact of the request";
 
@@ -1116,14 +1115,14 @@ fn check_holders_alike(
 /// Holds the bindings one request can be taken by to state alike what a
 /// host asks of a pair ahead of a request's facts, where a pair's plan
 /// stands among them ([`BesideAPair`]): one plan, and under a plan of
-/// several sides one encode profile, one overload block and one set of
+/// several sides one overload block and one set of
 /// labels (`match.labels`). Their decode profiles may differ under
 /// either plan. A model's pair bindings then differ in what their `match`
 /// asks of a request, in their prefill profile, in their sessions rule
 /// and in their canaries, and the first of them answers for each question
-/// they state alike. The encode profile is the `epd` plan's: a host reads
-/// what it feeds a model's encoders ahead of a request, of the first of
-/// them. The labels a pair or an encode request is held to are asked of
+/// they state alike. The encode profile is no such question either: what
+/// a host feeds a model's encoders ahead of a request is answered for each
+/// of them. The labels a pair or an encode request is held to are asked of
 /// the model too, ahead of the request's facts ([`Engine::pair_labels`]).
 ///
 /// Under either plan the decode profile is no such question, and
@@ -1151,7 +1150,7 @@ fn check_holders_alike(
 /// the place of the earlier one. `specs` are the document's bindings,
 /// place for place with the built ones `beside` asks.
 ///
-/// Each binding's six words get one number, so one compare tells two
+/// Each binding's five words get one number, so one compare tells two
 /// bindings that state them alike. Two that differ are asked whether one
 /// request can be taken by both, and no list of them is kept. So a
 /// document of many bindings that ask is checked in little time.
@@ -1176,7 +1175,6 @@ fn check_pairs_alike(specs: &[BindingSpec], beside: &BesideAPair<'_>) -> Result<
         let words = (
             plan,
             decode.filter(|_| canary),
-            b.profiles.get("encode"),
             overload(b),
             labels(b),
             canary_decode_profile(b).filter(|_| canary),
@@ -1209,16 +1207,11 @@ fn check_pairs_alike(specs: &[BindingSpec], beside: &BesideAPair<'_>) -> Result<
             }
             // The decode profile is stated alike where one of the two
             // names a canary: two bindings that name none may name one
-            // each, under either plan.
+            // each, under either plan. An encode profile each stands.
             let canaries = earlier.canary.is_some() || later.canary.is_some();
-            let sides = [
-                (canaries, "decode", DECODE_PROFILE_BY_REQUEST),
-                (true, "encode", ENCODE_PROFILE_BY_REQUEST),
-            ];
-            for (alike, side, what) in sides {
-                if alike && earlier.profiles.get(side) != later.profiles.get(side) {
-                    return differs(at.sub("profiles").field(side), what);
-                }
+            if canaries && earlier.profiles.get("decode") != later.profiles.get("decode") {
+                let path = at.sub("profiles").field("decode");
+                return differs(path, DECODE_PROFILE_BY_REQUEST);
             }
             // The two state one plan, of several sides: two bindings of
             // one profile are asked nothing here ([`BesideAPair::share`]).

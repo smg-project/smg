@@ -27,13 +27,14 @@
 //! - **Of a pair's model alone** ([`Engine::first_taker`]): the first
 //!   binding that names the model and the phase, whether it asks or not. A
 //!   document's check holds the bindings one model's requests can take to
-//!   one plan, and under a plan of several sides to one encode profile,
+//!   one plan, and under a plan of several sides to
 //!   one overload block and one set of labels ([`BesideAPair`]). So the
 //!   first of them answers what a pair is asked ahead of its request's
 //!   facts, where they state it alike: whether a phase is a side of a
-//!   pair, the labels a pair is held to, and what a host feeds the
-//!   encoders. Their decode profiles may differ under either plan: what a
-//!   host asks of a model's decode side is answered for each of them
+//!   pair, and the labels a pair is held to. Their decode profiles may
+//!   differ under either plan, and so may their encode profiles: what a
+//!   host asks of a model's decode side or of its encoders is answered
+//!   for each of them
 //!   ([`Engine::asked_pair_side`]). Each of a pair's decisions is found by
 //!   its request, as a single request's is: the first one, and a decode
 //!   decided again. So is the pass of an encode request.
@@ -891,10 +892,10 @@ impl Engine {
     /// phase, which asks a fact of the request. It answers a question of a
     /// model alone where every binding the model's requests can take
     /// answers it alike. A document's check holds a model's pair bindings
-    /// to that: one plan, one encode profile, one set of labels and one
-    /// word for a pool the overload veto empties. Their prefill profiles
-    /// differ, their decode profiles may, and their sessions rules may: no
-    /// question of any of the three is answered here ahead of a request.
+    /// to that: one plan, one set of labels and one word for a pool the
+    /// overload veto empties. Their prefill profiles differ, their decode
+    /// and encode profiles may, and their sessions rules may: no question
+    /// of any of them is answered here ahead of a request.
     ///
     /// Under a document that states no request field it is the lookup of
     /// a model alone, instruction for instruction, as [`Self::entry_of`]

@@ -54,14 +54,15 @@ fn the_epd_plan_stands_beside_a_match_on_the_request() {
 }
 
 /// The bindings one model's requests can take state alike what a host asks
-/// of the `epd` plan ahead of a request's facts: one plan, one encode
-/// profile and one overload block. A field that differs is refused by its
-/// path on the later binding, with the place of the earlier one, and the
-/// overload block's word names the plan. What their `match` asks of a
-/// request, their prefill profile and their decode profile differ freely:
-/// a pair's decisions run the decode profile of its request's own binding.
+/// of the `epd` plan ahead of a request's facts: one plan and one overload
+/// block. A field that differs is refused by its path on the later
+/// binding, with the place of the earlier one, and the overload block's
+/// word names the plan. What their `match` asks of a request and their
+/// three profiles differ freely: an encode request's pass runs the encode
+/// profile of its request's own binding, and a pair's decisions run that
+/// binding's decode profile.
 #[test]
-fn a_models_epd_bindings_state_one_plan_one_encode_profile_and_one_overload_block() {
+fn a_models_epd_bindings_state_one_plan_and_one_overload_block() {
     let stock = StageRegistry::builtin();
     let alike = rest(
         r#"{"encode":"first","prefill":"third","decode":"third"}"#,
@@ -69,12 +70,15 @@ fn a_models_epd_bindings_state_one_plan_one_encode_profile_and_one_overload_bloc
     );
     let alike = format!("{{{SIZED},{EPD}}},{alike}");
     assert!(document(&alike).validate().is_ok(), "{alike}");
-    // A decode profile each, with one prefill profile and with two.
-    for decodes in [
+    // A decode profile each, with one prefill profile and with two. Then
+    // an encode profile each, alone and with every profile its own.
+    for profiles in [
         r#"{"encode":"first","prefill":"second","decode":"second"}"#,
         r#"{"encode":"first","prefill":"third","decode":"second"}"#,
+        r#"{"encode":"third","prefill":"second","decode":"third"}"#,
+        r#"{"encode":"third","prefill":"third","decode":"second"}"#,
     ] {
-        let apart = format!("{{{SIZED},{EPD}}},{}", rest(decodes, ""));
+        let apart = format!("{{{SIZED},{EPD}}},{}", rest(profiles, ""));
         let validated = document(&apart).validate();
         assert!(validated.is_ok(), "{apart}: {:?}", validated.err());
     }
@@ -85,13 +89,15 @@ fn a_models_epd_bindings_state_one_plan_one_encode_profile_and_one_overload_bloc
             "bindings[1].plan",
             "a plan chosen by a fact of the request",
         ),
+        // An encode profile of its own beside another overload block: the
+        // refusal names the block.
         (
             rest(
                 r#"{"encode":"third","prefill":"second","decode":"third"}"#,
-                "",
+                r#","overload":{"shed_when_all_vetoed":true}"#,
             ),
-            "bindings[1].profiles.encode",
-            "an encode profile chosen by a fact of the request",
+            "bindings[1].overload",
+            "an overload block chosen by a fact of the request under the epd plan",
         ),
         (
             rest(
@@ -120,15 +126,11 @@ fn a_models_epd_bindings_state_one_plan_one_encode_profile_and_one_overload_bloc
         );
     }
     // The refusal says the two bindings and what is not built.
+    let plan = "a plan chosen by a fact of the request";
     assert_eq!(
-        differs(
-            "bindings[1].profiles.encode",
-            "an encode profile chosen by a fact of the request",
-            0
-        )
-        .to_string(),
+        differs("bindings[1].plan", plan, 0).to_string(),
         concat!(
-            "bindings[1].profiles.encode: an encode profile chosen by a fact of the request ",
+            "bindings[1].plan: a plan chosen by a fact of the request ",
             "is not in this build: it differs from that of bindings[0], ",
             "which takes requests of the same model"
         )
@@ -468,7 +470,8 @@ fn a_question_of_an_epd_models_encode_side_is_answered_by_its_first_binding() {
 
     // A binding of the encode phase ahead of the plan's takes an encode
     // request asked alone. The phase still carries the plan's encode side,
-    // by the first `epd` binding: the encoders are fed load reports.
+    // by the `epd` bindings a request of the model can take: the encoders
+    // are fed load reports.
     let ahead = format!(
         r#"{{"match":{{"model":"chat-*","phase":["encode"]}},"profile":"third"}},{by_size}"#
     );
@@ -476,4 +479,44 @@ fn a_question_of_an_epd_models_encode_side_is_answered_by_its_first_binding() {
     assert_eq!(ahead.binding_position("chat-1", Phase::Encode), Some(0));
     assert!(ahead.needs_for("chat-1", Phase::Encode).loads);
     assert!(!ahead.needs_for("chat-1", Phase::Prefill).loads);
+}
+
+/// What a host feeds a model's encoders ahead of a request is answered for
+/// every `epd` binding the model's requests can take: the union of what
+/// each one's encode profile reads. Here one encode profile reads load
+/// reports and the other nothing a host feeds. The answer carries the
+/// reports whichever binding stands first, with a binding of the encode
+/// phase ahead of them and with none. Two bindings that name one encode
+/// profile answer as one binding does, and the prefill's answer holds no
+/// encode profile's needs.
+#[test]
+fn an_epd_models_encode_side_is_answered_for_each_encode_profile_of_its_model() {
+    let stated = |long: &str, rest: &str| {
+        format!(
+            r#"{{"match":{{"model":"chat-*","prompt_tokens":{{"min":4096}}}},
+                "plan":"epd","profiles":{{"encode":"{long}","prefill":"second","decode":"third"}}}},
+               {{"match":{{"model":"chat-*"}},
+                "plan":"epd","profiles":{{"encode":"{rest}","prefill":"second","decode":"third"}}}}"#
+        )
+    };
+    for (long, rest, loads) in [
+        ("first", "third", true),
+        ("third", "first", true),
+        ("first", "first", true),
+        ("third", "third", false),
+    ] {
+        let bindings = stated(long, rest);
+        let engine = engine_of(&bindings);
+        let needs = engine.needs_for("chat-1", Phase::Encode);
+        assert_eq!(needs.loads, loads, "{long} and {rest}");
+        let (read, _, _) = engine.reads_for("chat-1", Phase::Encode);
+        assert_eq!(read.loads, loads, "{long} and {rest}");
+        assert!(!engine.needs_for("chat-1", Phase::Prefill).loads);
+        let ahead = engine_of(&format!(
+            r#"{{"match":{{"model":"chat-*","phase":["encode"]}},"profile":"third"}},{bindings}"#
+        ));
+        assert_eq!(ahead.binding_position("chat-1", Phase::Encode), Some(0));
+        let needs = ahead.needs_for("chat-1", Phase::Encode);
+        assert_eq!(needs.loads, loads, "{long} and {rest}, behind a binding");
+    }
 }

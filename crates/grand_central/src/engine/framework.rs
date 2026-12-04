@@ -9701,10 +9701,10 @@ impl Engine {
     /// The pair binding that answers for `model` whatever a request of it
     /// states: the first binding its prefill lookup can take
     /// ([`Self::first_taker`]), where that binding's plan pairs. It answers
-    /// for what a model's pair bindings state alike: the plan, the labels,
-    /// the encode profile of the `epd` plan and the word for a pool the
-    /// overload veto empties. Under either plan their decode profiles may
-    /// differ, and no question of a decode profile is asked of it ahead of
+    /// for what a model's pair bindings state alike: the plan, the labels
+    /// and the word for a pool the overload veto empties. Their decode
+    /// profiles may differ under either plan, and their encode profiles
+    /// under `epd`: no question of either is asked of it ahead of
     /// a request ([`Self::pair_side`]). A decode decided after its prefill
     /// finds its request's own binding first ([`Self::pair_entry_of`]), and
     /// runs under this one where none of the model's pair bindings takes
