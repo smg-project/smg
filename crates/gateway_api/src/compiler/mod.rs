@@ -8,8 +8,9 @@
 //! The compiler fails closed:
 //!
 //! - a backend or certificate reference into another namespace is refused
-//!   with `ResolvedRefs: False` / `RefNotPermitted`; a refused backend keeps
-//!   its weight, and the requests that fall on it get HTTP 500;
+//!   with `ResolvedRefs: False` / `RefNotPermitted` unless a matching
+//!   `ReferenceGrant` in the target namespace permits it; a refused backend
+//!   keeps its weight, and the requests that fall on it get HTTP 500;
 //! - a pool's `endpointPickerRef` either is absent, or names the gateway's
 //!   own Service ([`CompilerConfig::self_endpoint_picker`], for pools
 //!   written against Inference Extension releases through v1.5, where the
@@ -34,6 +35,7 @@
 pub(crate) mod conditions;
 mod listeners;
 mod pools;
+mod reference_grants;
 mod routes;
 pub mod rule;
 
@@ -51,7 +53,7 @@ pub use pools::CompiledInferencePool;
 use crate::{
     crds::{
         Gateway, GatewayClass, GatewayClassStatus, GatewayStatus, GatewayStatusAddress, HTTPRoute,
-        InferencePool, InferencePoolParentStatus, RouteParentStatus,
+        InferencePool, InferencePoolParentStatus, ReferenceGrant, RouteParentStatus,
     },
     matcher::{CompiledListener, RouteMatch, RouteTable},
     ObjectKey,
@@ -106,6 +108,8 @@ pub struct GatewayInputs {
     pub http_routes: Vec<Arc<HTTPRoute>>,
     /// Every InferencePool in view.
     pub inference_pools: Vec<Arc<InferencePool>>,
+    /// Every ReferenceGrant in view, authorizing cross-namespace references.
+    pub reference_grants: Vec<Arc<ReferenceGrant>>,
     /// The labels of each namespace, for listeners that admit routes by
     /// namespace selector. A namespace missing here matches no selector.
     pub namespace_labels: BTreeMap<String, BTreeMap<String, String>>,
@@ -117,7 +121,7 @@ pub struct CompiledGateway {
     /// The Gateway.
     pub key: ObjectKey,
     /// The client certificate Secret the Gateway presents to backends
-    /// (GEP-3155), in its own namespace.
+    /// (GEP-3155), in its own namespace or permitted by a ReferenceGrant.
     pub backend_client_certificate: Option<ObjectKey>,
     /// Why `spec.tls.backend.clientCertificateRef` did not resolve, when the
     /// Gateway sets one that does not: kept so backend TLS fails closed
@@ -247,6 +251,8 @@ pub fn compile(
         }
     }
 
+    let grants = reference_grants::ReferenceGrantIndex::new(&inputs.reference_grants);
+
     // Oldest Gateway first, so that across Gateways the older listener keeps
     // a contested port or hostname.
     let mut owned: Vec<&Arc<Gateway>> = sorted(&inputs.gateways)
@@ -264,13 +270,13 @@ pub fn compile(
     });
     let alone: Vec<listeners::GatewayPlan> = owned
         .iter()
-        .map(|g| listeners::plan_gateway(g, now, &[]))
+        .map(|g| listeners::plan_gateway(g, &grants, now, &[]))
         .collect();
     let external = listeners::cross_gateway_conflicts(&alone.iter().collect::<Vec<_>>());
     let mut gateways = BTreeMap::new();
     for (gateway, plan) in owned.into_iter().zip(alone) {
         let plan = match external.get(&plan.key) {
-            Some(conflicts) => listeners::plan_gateway(gateway, now, conflicts),
+            Some(conflicts) => listeners::plan_gateway(gateway, &grants, now, conflicts),
             None => plan,
         };
         gateways.insert(plan.key.clone(), plan);
@@ -285,6 +291,7 @@ pub fn compile(
         controller_name: &config.controller_name,
         gateways: &mut gateways,
         pools: &pools,
+        grants: &grants,
         namespace_labels: &inputs.namespace_labels,
         pool_parents: &mut pool_parents,
         now,
