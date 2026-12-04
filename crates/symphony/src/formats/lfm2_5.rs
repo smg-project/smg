@@ -10,6 +10,10 @@
 //! (`"None"` is that word, not null), and a value written bare reads as Python's. Recorded as
 //! `lfm2.5-vl-450m` (LiquidAI/LFM2.5-VL-450M).
 //!
+//! [`lfm2_5_single_quoted`] is that table with the quotes the other way round, for a template
+//! that writes a string argument between single quotes as it is (`[open(path='C:\tmp\')]`).
+//! Recorded as `lfm2.5-230m` (LiquidAI/LFM2.5-230M).
+//!
 //! A JSON answer's whitespace is bounded: held to a schema's JSON after a long thought by an
 //! engine that starts the grammar at the first token, the model drifted into runs of tabs and
 //! newlines inside the object until the budget ended, where its own server, which lets no thought
@@ -31,9 +35,16 @@ pub fn lfm2_5() -> Format {
 
 /// The LFM2.5 table for a template that writes a string argument between double quotes as it
 /// is, with no escape, and every other value as Python writes it: its calls in
-/// `Values::QuotedStrings`, where the text between double quotes is always a string.
+/// `Values::QuotedStrings` with the double quote, where the text between them is always a string.
 pub fn lfm2_5_quoted() -> Format {
     table("lfm2.5_quoted", Dialect::LFM2_5_QUOTED)
+}
+
+/// The LFM2.5 table for a template that writes a string argument between single quotes as it
+/// is, with no escape, and every other value as Python writes it: its calls in
+/// `Values::QuotedStrings` with the single quote, where the text between them is always a string.
+pub fn lfm2_5_single_quoted() -> Format {
+    table("lfm2.5_single_quoted", Dialect::LFM2_5_SINGLE_QUOTED)
 }
 
 /// The LFM2.5 rows under the table's `name`, its calls in `dialect`.
@@ -119,6 +130,54 @@ mod tests {
         assert_eq!(
             arguments_of(&events, 0),
             r#"{"path": "C:\\tmp\\", "title": "the \"draft\" copy"}"#
+        );
+    }
+
+    #[test]
+    fn the_single_quoted_table_reads_a_string_between_single_quotes_as_written() {
+        // No escape between the quotes: a backslash before the closing quote is the value's last
+        // character, and quotes that pair up inside are the value's own.
+        let output = concat!(
+            r"<|tool_call_start|>[open(path='C:\tmp\', title='the 'draft' copy')]",
+            "<|tool_call_end|>",
+        );
+        let events = drive(
+            &mut Engine::new(lfm2_5_single_quoted(), Declared::default()),
+            "<|im_start|>assistant\n",
+            &[output],
+        );
+        assert_eq!(
+            arguments_of(&events, 0),
+            r#"{"path": "C:\\tmp\\", "title": "the 'draft' copy"}"#
+        );
+    }
+
+    #[test]
+    fn the_single_quoted_table_reads_a_value_between_single_quotes_as_a_string() {
+        // As under the quoted table: the quotes are a string's whatever the tool declares or the
+        // text spells, and a value written bare, a double-quoted string included, is Python's.
+        let declared = Declared::of(&[tool(
+            "f",
+            json!({"type": "object", "properties": {
+                "note": {"type": ["string", "null"]},
+                "count": {"type": "integer"},
+            }}),
+        )]);
+        let output = concat!(
+            r#"<|tool_call_start|>[f(note='None', alias='null', code='3', tag="it\'s", "#,
+            r#"count=3, done=True, gone=None)]<|tool_call_end|>"#,
+        );
+        let events = drive(
+            &mut Engine::new(lfm2_5_single_quoted(), declared),
+            "<|im_start|>assistant\n",
+            &[output],
+        );
+        assert_eq!(
+            arguments_of(&events, 0),
+            concat!(
+                r#"{"note": "None", "alias": "null", "code": "3", "tag": "it's", "#,
+                r#""count": 3, "done": true, "gone": null}"#
+            )
         );
     }
 
