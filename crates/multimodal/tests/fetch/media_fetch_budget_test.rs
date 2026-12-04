@@ -2,7 +2,7 @@
 //! budget of its own, sized like the serving engine's own loader's (longer
 //! than an image's), and a fetch that runs out of its budget fails at the
 //! budget naming the URL and the budget, whether the headers or the body
-//! were still outstanding.
+//! were still outstanding. A body is held to the download cap as well.
 #![allow(clippy::expect_used, clippy::print_stderr)]
 
 use std::{
@@ -13,8 +13,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine};
 use llm_multimodal::{
-    ImageFetchConfig, MediaConnector, MediaConnectorConfig, MediaSource, VideoFetchConfig,
+    ImageFetchConfig, MediaConnector, MediaConnectorConfig, MediaConnectorError, MediaSource,
+    VideoFetchConfig,
 };
 use tokio::process::Command;
 
@@ -113,7 +115,7 @@ async fn a_slow_video_completes_within_the_video_budget() {
     let pause = Duration::from_millis(2500);
     let url = serve_once(clip, "video/mp4", 512, pause, Duration::ZERO);
     let connector = connector(MediaConnectorConfig {
-        fetch_timeout: Duration::from_secs(1),
+        image_fetch_timeout: Duration::from_secs(1),
         ..MediaConnectorConfig::default()
     });
     let started = Instant::now();
@@ -128,6 +130,78 @@ async fn a_slow_video_completes_within_the_video_budget() {
         .is_empty());
 }
 
+/// An image and an audio clip are fetched under budgets of their own: a body
+/// that pauses past the audio budget still arrives as an image, and fails at
+/// the audio budget as a clip.
+#[tokio::test]
+async fn image_and_audio_fetches_have_budgets_of_their_own() {
+    let connector = connector(MediaConnectorConfig {
+        image_fetch_timeout: Duration::from_secs(10),
+        audio_fetch_timeout: Duration::from_secs(1),
+        ..MediaConnectorConfig::default()
+    });
+    let body = vec![0u8; 8192];
+    let pause = Duration::from_millis(2500);
+
+    let url = serve_once(body.clone(), "image/png", 1024, pause, Duration::ZERO);
+    let image = connector
+        .fetch_image_bytes(MediaSource::Url(url.into()))
+        .await
+        .expect("the image arrives within its budget");
+    assert_eq!(image.bytes.len(), body.len());
+
+    let url = serve_once(body, "audio/wav", 1024, pause, Duration::ZERO);
+    let error = connector
+        .fetch_audio_bytes(MediaSource::Url(url.clone().into()))
+        .await
+        .expect_err("the clip does not arrive within its budget");
+    let message = error.to_string();
+    assert!(
+        message.contains(&url) && message.contains("timed out after 1s"),
+        "{message}"
+    );
+}
+
+/// The download cap holds a body fetched by URL on top of its modality's
+/// cap, and only such a body: the same bytes over the download cap arrive
+/// from a data URL.
+#[tokio::test]
+async fn a_download_is_held_to_the_download_cap() {
+    let connector = connector(MediaConnectorConfig {
+        max_download_bytes: Some(1024),
+        ..MediaConnectorConfig::default()
+    });
+    let body = vec![0u8; 2048];
+    let url = serve_once(
+        body.clone(),
+        "audio/wav",
+        2048,
+        Duration::ZERO,
+        Duration::ZERO,
+    );
+    let error = connector
+        .fetch_audio_bytes(MediaSource::Url(url.into()))
+        .await
+        .expect_err("a body over the download cap");
+    assert!(
+        matches!(
+            error,
+            MediaConnectorError::PayloadTooLarge {
+                media: "audio",
+                limit: 1024
+            }
+        ),
+        "{error}"
+    );
+
+    let data_url = format!("data:audio/wav;base64,{}", BASE64_STANDARD.encode(&body));
+    let raw = connector
+        .fetch_audio_bytes(MediaSource::DataUrl(data_url.into()))
+        .await
+        .expect("a data URL is no download");
+    assert_eq!(raw.bytes.len(), body.len());
+}
+
 /// A body that stalls past the budget fails at the budget, promptly, with
 /// the URL and the budget in the error.
 #[tokio::test]
@@ -140,7 +214,7 @@ async fn a_stalled_body_fails_at_the_budget_naming_the_url() {
         Duration::ZERO,
     );
     let connector = connector(MediaConnectorConfig {
-        fetch_timeout: Duration::from_secs(1),
+        image_fetch_timeout: Duration::from_secs(1),
         ..MediaConnectorConfig::default()
     });
     let started = Instant::now();
@@ -174,7 +248,7 @@ async fn late_headers_fail_at_the_budget_naming_the_url() {
         Duration::from_secs(30),
     );
     let connector = connector(MediaConnectorConfig {
-        fetch_timeout: Duration::from_secs(1),
+        image_fetch_timeout: Duration::from_secs(1),
         ..MediaConnectorConfig::default()
     });
     let started = Instant::now();

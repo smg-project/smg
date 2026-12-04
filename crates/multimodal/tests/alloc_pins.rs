@@ -54,7 +54,7 @@ use llm_multimodal::{
         transforms::{resize_bicubic_pil, resize_bilinear_pil, resize_lanczos_pil},
         VideoClipOptions, VisionPreProcessor,
     },
-    MediaConnector, Modality, Parallelism, RgbFrameRef, VideoSamplingInfo,
+    MediaConnector, MediaConnectorConfig, Modality, Parallelism, RgbFrameRef, VideoSamplingInfo,
 };
 
 #[global_allocator]
@@ -1088,17 +1088,27 @@ fn a_resized_clip_reads_its_rgb8_frames_where_they_stand() {
     returned(of_spread);
 }
 
+/// A connector with the default caps, built outside a counted window.
+fn default_connector() -> MediaConnector {
+    MediaConnector::new(
+        common::http_client_builder(),
+        MediaConnectorConfig::default(),
+    )
+    .expect("default connector")
+}
+
 /// The frame the gateway plans from a picture's bytes: its hash, its size and its
 /// orientation tag from the header, the pixels still encoded.
-fn planned(bytes: Bytes) -> Arc<ImageFrame> {
-    MediaConnector::decode_image(
-        bytes,
-        ImageDetail::Auto,
-        None,
-        TransparencyPolicy::CompositeOverWhite,
-        ImageSource::InlineBytes,
-    )
-    .expect("a frame")
+fn planned(connector: &MediaConnector, bytes: Bytes) -> Arc<ImageFrame> {
+    connector
+        .decode_image(
+            bytes,
+            ImageDetail::Auto,
+            None,
+            TransparencyPolicy::CompositeOverWhite,
+            ImageSource::InlineBytes,
+        )
+        .expect("a frame")
 }
 
 /// Planning a JPEG picture (its hash, its size, its orientation tag) copies
@@ -1116,11 +1126,12 @@ fn a_jpeg_s_header_read_copies_no_file() {
         Ok(()),
         "the pins count the calling thread alone: this test must own the process's mode"
     );
+    let connector = default_connector();
     let file = Bytes::from(fixture("large.jpg"));
     assert!(file.len() >= LARGE, "a large buffer: {} bytes", file.len());
     // Warm: the first read pays for what the process keeps.
-    drop(planned(file.clone()));
-    let (frame, count) = counted(|| planned(file.clone()));
+    drop(planned(&connector, file.clone()));
+    let (frame, count) = counted(|| planned(&connector, file.clone()));
     assert_eq!(frame.raw_bytes().len(), file.len());
     assert_eq!(
         count.large, 0,
@@ -1152,11 +1163,12 @@ fn a_jpeg_s_header_read_builds_no_decoder() {
         Ok(()),
         "the pins count the calling thread alone: this test must own the process's mode"
     );
+    let connector = default_connector();
     let calls = ["small.jpg", "odd_dims.jpg", "large.jpg"].map(|name| {
         let file = Bytes::from(fixture(name));
         // Warm: the first read pays for what the process keeps.
-        drop(planned(file.clone()));
-        let (frame, count) = counted(|| planned(file.clone()));
+        drop(planned(&connector, file.clone()));
+        let (frame, count) = counted(|| planned(&connector, file.clone()));
         assert_eq!(frame.raw_bytes().len(), file.len());
         count.calls
     });

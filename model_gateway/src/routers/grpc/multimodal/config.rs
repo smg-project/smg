@@ -739,7 +739,8 @@ impl MultimodalComponents {
         let connector_config = MediaConnectorConfig {
             allowed_domains: settings.allowed_media_domains.value.clone(),
             allow_private_hosts: settings.allow_private_media_hosts.value,
-            fetch_timeout: std::time::Duration::from_millis(settings.fetch_timeout_ms.value),
+            image_fetch_timeout: std::time::Duration::from_millis(settings.fetch_timeout_ms.value),
+            audio_fetch_timeout: std::time::Duration::from_millis(settings.fetch_timeout_ms.value),
             video_fetch_timeout: std::time::Duration::from_millis(
                 settings.video_fetch_timeout_ms.value,
             ),

@@ -2,8 +2,9 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine};
 use llm_multimodal::{
-    AsyncMultiModalTracker, AudioSource, ImageFetchConfig, ImageSource, MediaConnector,
-    MediaConnectorConfig, MediaContentPart, MediaSource, Modality,
+    AsyncMultiModalTracker, AudioDecodeLimits, AudioSource, ImageFetchConfig, ImageSource,
+    MediaConnector, MediaConnectorConfig, MediaConnectorError, MediaContentPart, MediaErrorCode,
+    MediaSource, Modality,
 };
 use tempfile::tempdir;
 
@@ -57,8 +58,10 @@ fn test_connector(allowed_path: Option<PathBuf>) -> MediaConnector {
             allowed_domains: None,
             allow_private_hosts: false,
             allowed_local_media_path: allowed_path,
-            fetch_timeout: Duration::from_secs(5),
+            image_fetch_timeout: Duration::from_secs(5),
+            audio_fetch_timeout: Duration::from_secs(5),
             video_fetch_timeout: Duration::from_secs(5),
+            ..MediaConnectorConfig::default()
         },
     )
     .expect("media connector")
@@ -141,6 +144,162 @@ async fn fetch_audio_from_inline_bytes_decodes_samples() {
     assert!(matches!(clip.source(), AudioSource::InlineBytes));
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "test helper: panic on failure is intentional"
+)]
+fn connector_with(config: MediaConnectorConfig) -> MediaConnector {
+    MediaConnector::new(common::http_client_builder(), config).expect("media connector")
+}
+
+/// The per-item input caps are the connector's own: an image, a clip or a
+/// video one byte over its modality's cap is refused naming the cap, from
+/// inline bytes and from a data URL alike, fetched raw or decoded, and one at
+/// the cap is fetched.
+#[tokio::test]
+async fn the_connector_holds_each_item_to_its_input_cap() {
+    let png = tiny_png_bytes();
+    let wav = wav_i16_mono(16_000, &[0, 16_384, -16_384]);
+    let png_url = format!("data:image/png;base64,{}", BASE64_STANDARD.encode(&png));
+    let wav_url = format!("data:audio/wav;base64,{}", BASE64_STANDARD.encode(&wav));
+
+    let video = b"not a video, refused before any decoder runs".to_vec();
+    let over = connector_with(MediaConnectorConfig {
+        image_max_input_bytes: png.len() - 1,
+        audio_max_input_bytes: wav.len() - 1,
+        video_max_input_bytes: video.len() - 1,
+        ..MediaConnectorConfig::default()
+    });
+    for source in [
+        MediaSource::InlineBytes(png.clone()),
+        MediaSource::DataUrl(png_url.clone().into()),
+    ] {
+        let error = over
+            .fetch_image(source, ImageFetchConfig::default())
+            .await
+            .expect_err("an image over its cap");
+        assert!(
+            matches!(error, MediaConnectorError::PayloadTooLarge { media: "image", limit } if limit == png.len() - 1),
+            "{error}"
+        );
+    }
+    for source in [
+        MediaSource::InlineBytes(wav.clone()),
+        MediaSource::DataUrl(wav_url.clone().into()),
+    ] {
+        let error = over
+            .fetch_audio(source)
+            .await
+            .expect_err("a clip over its cap");
+        assert!(
+            matches!(error, MediaConnectorError::PayloadTooLarge { media: "audio", limit } if limit == wav.len() - 1),
+            "{error}"
+        );
+    }
+    let raw = over
+        .fetch_image_bytes(MediaSource::DataUrl(png_url.clone().into()))
+        .await
+        .expect_err("raw image bytes over the cap");
+    assert!(
+        matches!(
+            raw,
+            MediaConnectorError::PayloadTooLarge { media: "image", .. }
+        ),
+        "{raw}"
+    );
+    let error = over
+        .fetch_video(MediaSource::InlineBytes(video), Default::default())
+        .await
+        .expect_err("a video over its cap");
+    assert!(
+        matches!(
+            error,
+            MediaConnectorError::PayloadTooLarge { media: "video", .. }
+        ),
+        "{error}"
+    );
+
+    let at = connector_with(MediaConnectorConfig {
+        image_max_input_bytes: png.len(),
+        audio_max_input_bytes: wav.len(),
+        ..MediaConnectorConfig::default()
+    });
+    at.fetch_image(
+        MediaSource::DataUrl(png_url.into()),
+        ImageFetchConfig::default(),
+    )
+    .await
+    .expect("an image at its cap");
+    at.fetch_audio(MediaSource::DataUrl(wav_url.into()))
+        .await
+        .expect("a clip at its cap");
+}
+
+/// The audio decode caps are the connector's own: a clip that decodes past
+/// the length cap or the decoded-size cap is refused as too large, and one
+/// within it decodes.
+#[tokio::test]
+async fn the_connector_holds_a_clip_to_its_decode_caps() {
+    // At 16 kHz, 16 samples run a millisecond and decode to 64 bytes.
+    let fits = wav_i16_mono(16_000, &[0; 16]);
+    let over = wav_i16_mono(16_000, &[0; 17]);
+
+    let length_capped = connector_with(MediaConnectorConfig {
+        audio_decode_limits: AudioDecodeLimits {
+            max_decoded_bytes: None,
+            max_duration: Some(Duration::from_millis(1)),
+        },
+        ..MediaConnectorConfig::default()
+    });
+    length_capped
+        .fetch_audio(MediaSource::InlineBytes(fits.clone()))
+        .await
+        .expect("a clip as long as the cap");
+    let error = length_capped
+        .fetch_audio(MediaSource::InlineBytes(over.clone()))
+        .await
+        .expect_err("a clip past the length cap");
+    assert!(
+        matches!(
+            error,
+            MediaConnectorError::DecodedTooLong {
+                media: "audio",
+                sample_rate: 16_000,
+                ..
+            }
+        ),
+        "{error}"
+    );
+    assert_eq!(error.code(), MediaErrorCode::TooLarge);
+
+    let byte_capped = connector_with(MediaConnectorConfig {
+        audio_decode_limits: AudioDecodeLimits {
+            max_decoded_bytes: Some(64),
+            max_duration: None,
+        },
+        ..MediaConnectorConfig::default()
+    });
+    byte_capped
+        .fetch_audio(MediaSource::InlineBytes(fits))
+        .await
+        .expect("a clip at the decoded-size cap");
+    let error = byte_capped
+        .fetch_audio(MediaSource::InlineBytes(over))
+        .await
+        .expect_err("a clip past the decoded-size cap");
+    assert!(
+        matches!(
+            error,
+            MediaConnectorError::DecodedTooLarge {
+                media: "audio",
+                limit: 64,
+                ..
+            }
+        ),
+        "{error}"
+    );
+}
+
 #[tokio::test]
 async fn raw_image_fetch_can_be_decoded_later() {
     let connector = test_connector(None);
@@ -153,14 +312,15 @@ async fn raw_image_fetch_can_be_decoded_later() {
 
     assert_eq!(raw.bytes, bytes);
     assert!(matches!(&raw.source, ImageSource::DataUrl));
-    let frame = MediaConnector::decode_image(
-        raw.bytes,
-        llm_multimodal::ImageDetail::Auto,
-        None,
-        llm_multimodal::TransparencyPolicy::KeepAlpha,
-        raw.source,
-    )
-    .expect("decode raw image");
+    let frame = connector
+        .decode_image(
+            raw.bytes,
+            llm_multimodal::ImageDetail::Auto,
+            None,
+            llm_multimodal::TransparencyPolicy::KeepAlpha,
+            raw.source,
+        )
+        .expect("decode raw image");
     assert_eq!(frame.size().width, 1);
     assert_eq!(frame.raw_bytes(), bytes.as_slice());
 }

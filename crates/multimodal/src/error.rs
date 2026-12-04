@@ -41,6 +41,19 @@ pub enum TransformError {
         limit: usize,
         knob: &'static str,
     },
+
+    /// The audio runs past the length cap ([`crate::AudioDecodeLimits`]): a
+    /// size refusal, which the decoder reports as
+    /// [`MediaConnectorError::DecodedTooLong`].
+    #[error(
+        "decoded audio runs {samples} samples at {sample_rate} Hz, longer than the {}-second cap",
+        limit.as_secs_f64()
+    )]
+    DecodedTooLong {
+        samples: usize,
+        sample_rate: usize,
+        limit: Duration,
+    },
 }
 
 impl TransformError {
@@ -140,6 +153,19 @@ pub enum MediaConnectorError {
         bytes: usize,
         limit: usize,
         knob: &'static str,
+    },
+    /// The media would decode to more than its length cap allows
+    /// ([`crate::AudioDecodeLimits::max_duration`]): a size refusal like
+    /// [`Self::DecodedTooLarge`].
+    #[error(
+        "decoded {media} would run {samples} samples at {sample_rate} Hz, longer than the {}-second cap",
+        limit.as_secs_f64()
+    )]
+    DecodedTooLong {
+        media: &'static str,
+        samples: usize,
+        sample_rate: usize,
+        limit: Duration,
     },
     /// The pixel tensors the request's images would put on the wire are
     /// longer than one gRPC message carries (its four-byte length prefix): a
@@ -257,7 +283,8 @@ pub enum MediaErrorCode {
     /// `media_too_large`: the media is over a size cap: its input bytes
     /// ([`MediaConnectorError::PayloadTooLarge`]), the bytes it would decode
     /// to ([`MediaConnectorError::DecodedTooLarge`]: a video's frames, an
-    /// audio clip's samples), the frame list a video's picks would need
+    /// audio clip's samples) or the length it would decode to
+    /// ([`MediaConnectorError::DecodedTooLong`]), the frame list a video's picks would need
     /// ([`MediaConnectorError::FrameListTooLong`]), or the image decoder's
     /// own limits. A bound on decode work rather than on size
     /// (`SMG_VIDEO_MAX_DECODE_PIXELS`) is not one: a clip over it is refused
@@ -298,6 +325,7 @@ impl MediaConnectorError {
             Self::PixelBudgetExceeded { .. }
             | Self::PayloadTooLarge { .. }
             | Self::DecodedTooLarge { .. }
+            | Self::DecodedTooLong { .. }
             | Self::PixelsOverWireCap { .. }
             | Self::FrameListTooLong { .. }
             | Self::Image(image::ImageError::Limits(_)) => MediaErrorCode::TooLarge,
@@ -361,6 +389,7 @@ impl MediaConnectorError {
             | Self::PixelBudgetExceeded { .. }
             | Self::PayloadTooLarge { .. }
             | Self::DecodedTooLarge { .. }
+            | Self::DecodedTooLong { .. }
             | Self::PixelsOverWireCap { .. }
             | Self::FrameListTooLong { .. }
             | Self::Image(_)
@@ -389,7 +418,8 @@ impl MediaConnectorError {
     /// task keeps the error this process's ([`Self::DecodeIo`]); two decoders
     /// that could not start leave it unavailable, so a decode that runs this
     /// one as its fallback reads it the same way. A verdict that refused the
-    /// clip for its size ([`Self::DecodedTooLarge`], [`Self::FrameListTooLong`])
+    /// clip for its size ([`Self::DecodedTooLarge`], [`Self::DecodedTooLong`],
+    /// [`Self::FrameListTooLong`])
     /// stands as it is: it names the cap itself, and the words of the decoder
     /// that ran before it add nothing a client can act on.
     pub fn fallback_failed(
@@ -407,7 +437,9 @@ impl MediaConnectorError {
                 Self::DecoderUnavailable(std::io::Error::new(io.kind(), message))
             }
             Self::DecodeIo(io) => Self::DecodeIo(std::io::Error::new(io.kind(), message)),
-            verdict @ (Self::DecodedTooLarge { .. } | Self::FrameListTooLong { .. }) => verdict,
+            verdict @ (Self::DecodedTooLarge { .. }
+            | Self::DecodedTooLong { .. }
+            | Self::FrameListTooLong { .. }) => verdict,
             verdict if verdict.fault() == MediaFault::Internal => {
                 Self::DecodeIo(std::io::Error::other(message))
             }

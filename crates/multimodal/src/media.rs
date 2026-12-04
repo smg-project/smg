@@ -30,7 +30,7 @@ use url::Url;
 #[cfg(feature = "opencv-video")]
 use crate::opencv_buffer::{open_capture, BufferedCapture, RgbOutputBuffer};
 use crate::{
-    audio::decode_audio_mono_f32,
+    audio::{decode_audio_mono_f32_with_limits, AudioDecodeLimits},
     buffer_pool,
     data_url::{base64_payload, data_url_payload},
     fetch_policy::{MediaHostPolicy, MediaHostResolver},
@@ -127,12 +127,31 @@ pub struct MediaConnectorConfig {
     /// there is one.
     pub allow_private_hosts: bool,
     pub allowed_local_media_path: Option<PathBuf>,
-    /// Budget for one image or audio fetch by URL, connect to last byte;
-    /// zero leaves only the HTTP client's own timeout.
-    pub fetch_timeout: Duration,
+    /// Budget for one image fetch by URL, connect to last byte; zero leaves
+    /// only the HTTP client's own timeout.
+    pub image_fetch_timeout: Duration,
+    /// Budget for one audio fetch by URL, connect to last byte; zero leaves
+    /// only the HTTP client's own timeout.
+    pub audio_fetch_timeout: Duration,
     /// Budget for one video fetch by URL, connect to last byte; zero leaves
     /// only the HTTP client's own timeout.
     pub video_fetch_timeout: Duration,
+    /// Cap on one image's encoded bytes, whatever its source: a fetched
+    /// body, a decoded data URL or base64 payload, inline bytes, a local
+    /// file. By default `SMG_IMAGE_MAX_INPUT_BYTES`, else 256 MiB.
+    pub image_max_input_bytes: usize,
+    /// Cap on one audio clip's encoded bytes, as for an image. By default
+    /// `SMG_AUDIO_MAX_INPUT_BYTES`, else 256 MiB.
+    pub audio_max_input_bytes: usize,
+    /// Cap on one video's encoded bytes, as for an image. By default
+    /// `SMG_VIDEO_MAX_INPUT_BYTES`, else 256 MiB.
+    pub video_max_input_bytes: usize,
+    /// Cap on one body fetched by URL, whatever its modality, on top of the
+    /// modality's input cap; `None` (the default) leaves that cap alone.
+    pub max_download_bytes: Option<usize>,
+    /// Caps on what one audio clip decodes to; by default
+    /// [`AudioDecodeLimits::default`].
+    pub audio_decode_limits: AudioDecodeLimits,
 }
 
 impl Default for MediaConnectorConfig {
@@ -141,8 +160,14 @@ impl Default for MediaConnectorConfig {
             allowed_domains: None,
             allow_private_hosts: false,
             allowed_local_media_path: None,
-            fetch_timeout: DEFAULT_FETCH_TIMEOUT,
+            image_fetch_timeout: DEFAULT_FETCH_TIMEOUT,
+            audio_fetch_timeout: DEFAULT_FETCH_TIMEOUT,
             video_fetch_timeout: DEFAULT_VIDEO_FETCH_TIMEOUT,
+            image_max_input_bytes: image_max_input_bytes(),
+            audio_max_input_bytes: audio_max_input_bytes(),
+            video_max_input_bytes: video_max_input_bytes(),
+            max_download_bytes: None,
+            audio_decode_limits: AudioDecodeLimits::default(),
         }
     }
 }
@@ -497,9 +522,15 @@ pub struct MediaConnector {
     policy: Arc<MediaHostPolicy>,
     resolver: Arc<MediaHostResolver>,
     allowed_local_media_path: Option<PathBuf>,
-    fetch_timeout: Duration,
+    image_fetch_timeout: Duration,
+    audio_fetch_timeout: Duration,
     video_fetch_timeout: Duration,
     reserve_bytes: Option<Arc<ByteReservation<'static>>>,
+    image_max_input_bytes: usize,
+    audio_max_input_bytes: usize,
+    video_max_input_bytes: usize,
+    max_download_bytes: Option<usize>,
+    audio_decode_limits: AudioDecodeLimits,
 }
 
 impl MediaConnector {
@@ -533,9 +564,15 @@ impl MediaConnector {
             policy,
             resolver,
             allowed_local_media_path,
-            fetch_timeout: config.fetch_timeout,
+            image_fetch_timeout: config.image_fetch_timeout,
+            audio_fetch_timeout: config.audio_fetch_timeout,
             video_fetch_timeout: config.video_fetch_timeout,
             reserve_bytes: None,
+            image_max_input_bytes: config.image_max_input_bytes,
+            audio_max_input_bytes: config.audio_max_input_bytes,
+            video_max_input_bytes: config.video_max_input_bytes,
+            max_download_bytes: config.max_download_bytes,
+            audio_decode_limits: config.audio_decode_limits,
         })
     }
 
@@ -561,7 +598,12 @@ impl MediaConnector {
         source: MediaSource,
     ) -> Result<RawMedia<ImageSource>, MediaConnectorError> {
         let (bytes, source) = self
-            .fetch_raw_bytes(source, self.fetch_timeout, image_max_input_bytes(), "image")
+            .fetch_raw_bytes(
+                source,
+                self.image_fetch_timeout,
+                self.image_max_input_bytes,
+                "image",
+            )
             .await?;
         let source = match source {
             RawFetchSource::Url(url) => ImageSource::Url { url },
@@ -581,7 +623,7 @@ impl MediaConnector {
             .fetch_raw_bytes(
                 source,
                 self.video_fetch_timeout,
-                video_max_input_bytes(),
+                self.video_max_input_bytes,
                 "video",
             )
             .await?;
@@ -600,7 +642,12 @@ impl MediaConnector {
         source: MediaSource,
     ) -> Result<RawMedia<AudioSource>, MediaConnectorError> {
         let (bytes, source) = self
-            .fetch_raw_bytes(source, self.fetch_timeout, audio_max_input_bytes(), "audio")
+            .fetch_raw_bytes(
+                source,
+                self.audio_fetch_timeout,
+                self.audio_max_input_bytes,
+                "audio",
+            )
             .await?;
         let source = match source {
             RawFetchSource::Url(url) => AudioSource::Url { url },
@@ -690,7 +737,7 @@ impl MediaConnector {
             FetchSource::Url(url) => self.fetch_http_image(url, cfg).await,
             FetchSource::DataUrl(data_url) => self.fetch_data_url(data_url, cfg),
             FetchSource::Base64 { data, .. } => self.fetch_base64(data, cfg),
-            FetchSource::InlineBytes(bytes) => Self::image_frame(
+            FetchSource::InlineBytes(bytes) => self.image_frame(
                 bytes.clone(),
                 cfg,
                 ImageSource::InlineBytes,
@@ -759,12 +806,12 @@ impl MediaConnector {
         let bytes = self
             .fetch_http_bytes(
                 &parsed,
-                self.fetch_timeout,
-                image_max_input_bytes(),
+                self.image_fetch_timeout,
+                self.image_max_input_bytes,
                 "image",
             )
             .await?;
-        Self::image_frame(
+        self.image_frame(
             bytes,
             cfg,
             ImageSource::Url {
@@ -792,11 +839,11 @@ impl MediaConnector {
         let reserve = self.byte_reservation("image");
         let decoded = decode_base64_with_limit(
             base64_payload(data)?,
-            image_max_input_bytes(),
+            self.image_max_input_bytes,
             "image",
             reserve,
         )?;
-        Self::image_frame(decoded.into(), cfg, ImageSource::DataUrl, reserve)
+        self.image_frame(decoded.into(), cfg, ImageSource::DataUrl, reserve)
     }
 
     async fn fetch_video_data_url(
@@ -815,7 +862,7 @@ impl MediaConnector {
     ) -> Result<Arc<VideoClip>, MediaConnectorError> {
         let decoded = decode_base64_with_limit(
             base64_payload(data)?,
-            video_max_input_bytes(),
+            self.video_max_input_bytes,
             "video",
             self.byte_reservation("video"),
         )?;
@@ -833,7 +880,7 @@ impl MediaConnector {
     async fn fetch_audio_base64(&self, data: &str) -> Result<Arc<AudioClip>, MediaConnectorError> {
         let decoded = decode_base64_with_limit(
             base64_payload(data)?,
-            audio_max_input_bytes(),
+            self.audio_max_input_bytes,
             "audio",
             None,
         )?;
@@ -847,8 +894,8 @@ impl MediaConnector {
         cfg: ImageFetchConfig,
     ) -> Result<Arc<ImageFrame>, MediaConnectorError> {
         let canonical = self.allowed_local_path(path).await?;
-        let bytes = read_file_with_limit(&canonical, image_max_input_bytes(), "image").await?;
-        Self::image_frame(
+        let bytes = read_file_with_limit(&canonical, self.image_max_input_bytes, "image").await?;
+        self.image_frame(
             bytes,
             cfg,
             ImageSource::File { path: canonical },
@@ -868,7 +915,7 @@ impl MediaConnector {
             .fetch_http_bytes(
                 &parsed,
                 self.video_fetch_timeout,
-                video_max_input_bytes(),
+                self.video_max_input_bytes,
                 "video",
             )
             .await?;
@@ -889,8 +936,8 @@ impl MediaConnector {
         let bytes = self
             .fetch_http_bytes(
                 &parsed,
-                self.fetch_timeout,
-                audio_max_input_bytes(),
+                self.audio_fetch_timeout,
+                self.audio_max_input_bytes,
                 "audio",
             )
             .await?;
@@ -904,9 +951,10 @@ impl MediaConnector {
     }
 
     /// `GET` `url` under `budget`, from connecting to the last byte of the
-    /// body, with the body held to `limit` bytes. Running out of the budget
-    /// in either phase (before the headers, or while the body arrives) is
-    /// reported as the timeout it is, with the URL and the budget.
+    /// body, with the body held to `limit` bytes and to the download cap.
+    /// Running out of the budget in either phase (before the headers, or
+    /// while the body arrives) is reported as the timeout it is, with the URL
+    /// and the budget.
     ///
     /// Every hop is held to the connector's scheme rule and admitted under
     /// the host policy before it is connected: the URL the request named and
@@ -996,6 +1044,7 @@ impl MediaConnector {
             }
 
             let resp = resp.error_for_status()?;
+            let limit = self.max_download_bytes.map_or(limit, |cap| cap.min(limit));
             return collect_http_body_with_limit(resp, limit, media, self.byte_reservation(media))
                 .await
                 .map_err(|err| match err {
@@ -1011,26 +1060,27 @@ impl MediaConnector {
         cfg: VideoFetchConfig,
     ) -> Result<Arc<VideoClip>, MediaConnectorError> {
         let canonical = self.allowed_local_path(path).await?;
-        let bytes = read_file_with_limit(&canonical, video_max_input_bytes(), "video").await?;
+        let bytes = read_file_with_limit(&canonical, self.video_max_input_bytes, "video").await?;
         self.decode_video(bytes, cfg, VideoSource::File { path: canonical })
             .await
     }
 
     async fn fetch_audio_file(&self, path: &Path) -> Result<Arc<AudioClip>, MediaConnectorError> {
         let canonical = self.allowed_local_path(path).await?;
-        let bytes = read_file_with_limit(&canonical, audio_max_input_bytes(), "audio").await?;
+        let bytes = read_file_with_limit(&canonical, self.audio_max_input_bytes, "audio").await?;
         self.decode_audio(bytes, AudioSource::File { path: canonical })
             .await
     }
 
     pub fn decode_image(
+        &self,
         bytes: Bytes,
         detail: ImageDetail,
         max_long_side_pixel: Option<u32>,
         transparency: TransparencyPolicy,
         source: ImageSource,
     ) -> Result<Arc<ImageFrame>, MediaConnectorError> {
-        Self::image_frame(
+        self.image_frame(
             bytes,
             ImageFetchConfig {
                 detail,
@@ -1044,6 +1094,7 @@ impl MediaConnector {
 
     /// Plan an image's decode and check its reservation before any pixels are materialized.
     fn image_frame(
+        &self,
         bytes: Bytes,
         cfg: ImageFetchConfig,
         source: ImageSource,
@@ -1055,7 +1106,7 @@ impl MediaConnector {
             transparency,
         } = cfg;
         validate_max_long_side_pixel(max_long_side_pixel)?;
-        ensure_input_byte_limit(bytes.len(), image_max_input_bytes(), "image")?;
+        ensure_input_byte_limit(bytes.len(), self.image_max_input_bytes, "image")?;
         // The cap and the transparency policy change the decoded pixels, so
         // both are part of the identity the pixel cache and the backend's mm
         // cache key off.
@@ -1078,9 +1129,10 @@ impl MediaConnector {
         bytes: Bytes,
         source: AudioSource,
     ) -> Result<Arc<AudioClip>, MediaConnectorError> {
-        ensure_input_byte_limit(bytes.len(), audio_max_input_bytes(), "audio")?;
+        ensure_input_byte_limit(bytes.len(), self.audio_max_input_bytes, "audio")?;
         let hash = hash_audio(&bytes);
-        let decoded = decode_audio_mono_f32(bytes.clone()).await?;
+        let decoded =
+            decode_audio_mono_f32_with_limits(bytes.clone(), self.audio_decode_limits).await?;
         Ok(Arc::new(AudioClip::new(bytes, decoded, source, hash)))
     }
 
@@ -1091,7 +1143,7 @@ impl MediaConnector {
         source: VideoSource,
     ) -> Result<Arc<VideoClip>, MediaConnectorError> {
         validate_max_long_side_pixel(cfg.max_long_side_pixel)?;
-        ensure_input_byte_limit(bytes.len(), video_max_input_bytes(), "video")?;
+        ensure_input_byte_limit(bytes.len(), self.video_max_input_bytes, "video")?;
         if cfg.max_frames == 0 {
             return Err(MediaConnectorError::VideoDecode(
                 "max_frames must be greater than 0".to_string(),
@@ -1344,7 +1396,8 @@ fn env_byte_limit(cache: &'static OnceLock<usize>, env_var: &str, default: usize
     })
 }
 
-/// Byte cap for one decoded image input (`SMG_IMAGE_MAX_INPUT_BYTES`).
+/// Byte cap for one decoded image input (`SMG_IMAGE_MAX_INPUT_BYTES`): the
+/// default of [`MediaConnectorConfig::image_max_input_bytes`].
 pub fn image_max_input_bytes() -> usize {
     env_byte_limit(
         &IMAGE_MAX_INPUT_BYTES,
@@ -1353,7 +1406,8 @@ pub fn image_max_input_bytes() -> usize {
     )
 }
 
-/// Byte cap for one decoded video input (`SMG_VIDEO_MAX_INPUT_BYTES`).
+/// Byte cap for one decoded video input (`SMG_VIDEO_MAX_INPUT_BYTES`): the
+/// default of [`MediaConnectorConfig::video_max_input_bytes`].
 pub fn video_max_input_bytes() -> usize {
     env_byte_limit(
         &VIDEO_MAX_INPUT_BYTES,
@@ -1362,7 +1416,8 @@ pub fn video_max_input_bytes() -> usize {
     )
 }
 
-/// Byte cap for one decoded audio input (`SMG_AUDIO_MAX_INPUT_BYTES`).
+/// Byte cap for one decoded audio input (`SMG_AUDIO_MAX_INPUT_BYTES`): the
+/// default of [`MediaConnectorConfig::audio_max_input_bytes`].
 pub fn audio_max_input_bytes() -> usize {
     env_byte_limit(
         &AUDIO_MAX_INPUT_BYTES,
