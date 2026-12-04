@@ -292,13 +292,36 @@ def test_preflight_recognizes_2gpu_pd_router_lane_and_excludes_1gpu_gateway(tmp_
     assert rc_1gpu == 0
     assert err_1gpu.getvalue() == ""
 
-    # 4-GPU gateway lane also targets e2e_test/router, but filters to a non-PD gateway class.
+    # Generic pytest filter (e.g. '-k streaming', which matches test_pd_responses.py)
+    # on e2e_test/router at tier 2 must still be treated as PD scope.
+    out_filter, err_filter = io.StringIO(), io.StringIO()
+    rc_filter = preflight.run_preflight(
+        {
+            "E2E_TEST_DIRS": "e2e_test/router",
+            "E2E_GPU_TIER": "2",
+            "E2E_TEST_FILTER": "-k streaming",
+            "E2E_VLLM_KV_BACKEND": "nixl",
+            "E2E_KV_BACKEND": "",
+            "UCX_TLS": "all",
+        },
+        "nvidia",
+        sysfs_root=sysfs,
+        memlock_reader=lambda: (65536, 65536),
+        run_cmd=_ibv_runner(active={"mlx5_0"}),
+        out=out_filter,
+        err=err_filter,
+    )
+    assert rc_filter == 1
+    assert "explicit UCX_TLS='all'" in out_filter.getvalue()
+
+    # 4-GPU gateway lane explicitly declares E2E_PD_SCOPE=false (via workflow pd_scope: "false").
     out_4gpu_gw, err_4gpu_gw = io.StringIO(), io.StringIO()
     rc_4gpu_gw = preflight.run_preflight(
         {
             "E2E_TEST_DIRS": "e2e_test/router",
             "E2E_GPU_TIER": "4",
             "E2E_TEST_FILTER": "-k TestIGWMixedWorkerClassification",
+            "E2E_PD_SCOPE": "false",
             "E2E_VLLM_KV_BACKEND": "nixl",
             "E2E_KV_BACKEND": "",
             "UCX_TLS": "all",
@@ -314,6 +337,131 @@ def test_preflight_recognizes_2gpu_pd_router_lane_and_excludes_1gpu_gateway(tmp_
     assert "RDMA requirement: not required for this lane." in out_4gpu_gw.getvalue()
     assert "PD transport mode:" not in out_4gpu_gw.getvalue()
     assert err_4gpu_gw.getvalue() == ""
+
+
+def test_preflight_explicit_ucx_net_devices_and_mc_force_hca_port_selection(tmp_path):
+    # Port 1 DOWN + Port 2 ACTIVE: explicit UCX_NET_DEVICES=mlx5_0:2 must PASS in both
+    # ibv_devinfo and sysfs fallback paths (workers preserve UCX_NET_DEVICES via setdefault).
+    sysfs_p2_up = _make_ib_sysfs(
+        tmp_path / "p2_up",
+        {"mlx5_0": "rdma0"},
+        port_states={"mlx5_0": {"1": "1: DOWN\n", "2": "4: ACTIVE\n"}},
+    )
+    for available in (True, False):
+        out_ok, err_ok = io.StringIO(), io.StringIO()
+        rc_ok = preflight.run_preflight(
+            {
+                "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
+                "UCX_TLS": "all",
+                "UCX_NET_DEVICES": "mlx5_0:2",
+            },
+            "nvidia",
+            sysfs_root=sysfs_p2_up,
+            memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+            run_cmd=_ibv_runner(
+                active=set(),
+                available=available,
+                per_device_ports={"mlx5_0": {"1": "PORT_DOWN (1)", "2": "PORT_ACTIVE (4)"}},
+            ),
+            out=out_ok,
+            err=err_ok,
+        )
+        assert rc_ok == 0
+        assert "Pre-flight check passed (active RDMA HCAs: ['mlx5_0:2'])" in out_ok.getvalue()
+        assert err_ok.getvalue() == ""
+
+        # Negation list excluding port 1 leaves active port 2 permitted.
+        out_neg, err_neg = io.StringIO(), io.StringIO()
+        rc_neg = preflight.run_preflight(
+            {
+                "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
+                "UCX_TLS": "all",
+                "UCX_NET_DEVICES": "^mlx5_0:1",
+            },
+            "nvidia",
+            sysfs_root=sysfs_p2_up,
+            memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+            run_cmd=_ibv_runner(
+                active=set(),
+                available=available,
+                per_device_ports={"mlx5_0": {"1": "PORT_DOWN (1)", "2": "PORT_ACTIVE (4)"}},
+            ),
+            out=out_neg,
+            err=err_neg,
+        )
+        assert rc_neg == 0
+        assert err_neg.getvalue() == ""
+
+    # Port 1 ACTIVE + Port 2 DOWN: explicit UCX_NET_DEVICES=mlx5_0:2 must FAIL in both paths.
+    sysfs_p1_up = _make_ib_sysfs(
+        tmp_path / "p1_up",
+        {"mlx5_0": "rdma0"},
+        port_states={"mlx5_0": {"1": "4: ACTIVE\n", "2": "1: DOWN\n"}},
+    )
+    for available in (True, False):
+        out_bad, err_bad = io.StringIO(), io.StringIO()
+        rc_bad = preflight.run_preflight(
+            {
+                "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
+                "UCX_TLS": "all",
+                "UCX_NET_DEVICES": "mlx5_0:2",
+            },
+            "nvidia",
+            sysfs_root=sysfs_p1_up,
+            memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+            run_cmd=_ibv_runner(
+                active=set(),
+                available=available,
+                per_device_ports={"mlx5_0": {"1": "PORT_ACTIVE (4)", "2": "PORT_DOWN (1)"}},
+            ),
+            out=out_bad,
+            err=err_bad,
+        )
+        assert rc_bad == 1
+        assert "No ACTIVE RDMA HCA verified for UCX_NET_DEVICES='mlx5_0:2'" in err_bad.getvalue()
+
+    # MC_FORCE_HCA validates the forced HCA specifically.
+    sysfs_two = _make_ib_sysfs(
+        tmp_path / "two",
+        {"mlx5_0": "rdma0", "mlx5_1": "rdma1"},
+        port_states={
+            "mlx5_0": {"1": "1: DOWN\n", "2": "4: ACTIVE\n"},
+            "mlx5_1": {"1": "1: DOWN\n"},
+        },
+    )
+    out_mc_ok, err_mc_ok = io.StringIO(), io.StringIO()
+    assert (
+        preflight.run_preflight(
+            {
+                "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
+                "MC_FORCE_HCA": "mlx5_0",
+            },
+            "nvidia",
+            sysfs_root=sysfs_two,
+            memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+            run_cmd=_ibv_runner(active=set(), available=False),
+            out=out_mc_ok,
+            err=err_mc_ok,
+        )
+        == 0
+    )
+    out_mc_bad, err_mc_bad = io.StringIO(), io.StringIO()
+    assert (
+        preflight.run_preflight(
+            {
+                "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
+                "MC_FORCE_HCA": "mlx5_1",
+            },
+            "nvidia",
+            sysfs_root=sysfs_two,
+            memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+            run_cmd=_ibv_runner(active=set(), available=False),
+            out=out_mc_bad,
+            err=err_mc_bad,
+        )
+        == 1
+    )
+    assert "No ACTIVE RDMA HCA verified for MC_FORCE_HCA='mlx5_1'" in err_mc_bad.getvalue()
 
 
 def test_preflight_dual_port_validates_worker_port_1_in_ibv_and_sysfs(tmp_path):
@@ -542,6 +690,7 @@ def test_workflows_configure_unlimited_memlock_and_preflight():
     preflight_step = steps_by_name["GPU & RDMA pre-flight diagnostics"]
     assert preflight_step["timeout-minutes"] == 2
     assert preflight_step["env"]["E2E_TEST_FILTER"] == "${{ inputs.test_filter }}"
+    assert preflight_step["env"]["E2E_PD_SCOPE"] == "${{ inputs.pd_scope }}"
     assert step_names.index("GPU & RDMA pre-flight diagnostics") < step_names.index("Run E2E tests")
     assert step_names.index("Validate Mooncake PD startup contract") < step_names.index(
         "GPU & RDMA pre-flight diagnostics"
@@ -606,6 +755,8 @@ def test_workflows_configure_unlimited_memlock_and_preflight():
         "--ulimit memlock=-1:-1"
         in pr_test["jobs"]["e2e-1gpu-chat-amd"]["with"]["container_options"]
     )
+    assert pr_test["jobs"]["e2e-2gpu-pd"]["with"]["pd_scope"] == "true"
+    assert pr_test["jobs"]["e2e-4gpu-gateway"]["with"]["pd_scope"] == "false"
 
     nightly_pd = yaml.safe_load((REPO_ROOT / ".github/workflows/nightly-pd.yml").read_text())
     assert (

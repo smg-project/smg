@@ -2016,6 +2016,7 @@ jobs:
       timeout: ${{ matrix.timeout }}
       test_timeout: ${{ matrix.test_timeout || 34 }}
       test_dirs: e2e_test/router
+      pd_scope: "true"
       vllm_kv_backend: ${{ matrix.kv_backend || 'nixl' }}
       # The rank-pin cases read the servicer's per-request line.
       worker_log_filter: info,engine_servicer::request=debug
@@ -2104,6 +2105,7 @@ jobs:
       timeout: 25
       test_dirs: e2e_test/router
       test_filter: "-k TestIGWMixedWorkerClassification"
+      pd_scope: "false"
       provider_api_keys: true
     secrets: inherit
 

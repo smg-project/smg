@@ -154,6 +154,11 @@ on:
         required: false
         type: boolean
         default: true
+      pd_scope:
+        description: "Explicit PD disaggregation scope override for pre-flight diagnostics ('true', 'false', or '' to infer)"
+        required: false
+        type: string
+        default: ""
 
 jobs:
   run:
@@ -330,6 +335,7 @@ jobs:
           E2E_GPU_VENDOR: ${{ inputs.gpu_vendor }}
           E2E_TEST_DIRS: ${{ inputs.test_dirs }}
           E2E_TEST_FILTER: ${{ inputs.test_filter }}
+          E2E_PD_SCOPE: ${{ inputs.pd_scope }}
         run: python3 scripts/ci_preflight_gpu_env.py --gpu-vendor "${E2E_GPU_VENDOR}"
 
       # Run tests

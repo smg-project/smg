@@ -37,10 +37,6 @@ _UCX_IB_ALIASES: dict[str, frozenset[str]] = {
     "dc_x": frozenset({"dc_mlx5"}),
 }
 _ROUTER_DIR_RE = re.compile(r"(?:^|\s)e2e_test/router/?(?:\s|$)")
-_PD_FILTER_RE = re.compile(
-    r"\b(?:pd|epd|disagg|nixl|mooncake|moriio|\d+p\d+d)\b|test_e?pd_|TestE?PD|Disagg",
-    re.IGNORECASE,
-)
 # Matches the port number emitted by e2e_test/infra/process_utils.py:detect_rdma_fabric_devices()
 # (``f"{name}:1"`` -> ``UCX_NET_DEVICES``).
 WORKER_RDMA_PORT = "1"
@@ -95,13 +91,19 @@ def _parse_gpu_tier(env: Mapping[str, str]) -> int:
 
 def _is_pd_scope(env: Mapping[str, str]) -> bool:
     """Return True if test targets or env configuration indicate PD disaggregation."""
+    explicit = env.get("E2E_PD_SCOPE", "").strip().lower()
+    if explicit in ("1", "true", "yes", "on"):
+        return True
+    if explicit in ("0", "false", "no", "off"):
+        return False
     test_targets = f"{env.get('E2E_TEST_DIRS', '')} {env.get('E2E_TEST_FILES', '')}".lower()
     if any(token in test_targets for token in ("test_pd_", "test_epd_", "disagg")):
         return True
     if _ROUTER_DIR_RE.search(test_targets) and _parse_gpu_tier(env) >= 2:
-        test_filter = env.get("E2E_TEST_FILTER", "").strip()
-        if not test_filter or _PD_FILTER_RE.search(test_filter):
-            return True
+        # Conservative default: e2e_test/router at GPU tier >= 2 includes PD tests
+        # (including generic -k filters such as '-k streaming'); non-PD gateway lanes
+        # on tier >= 2 pass E2E_PD_SCOPE=false.
+        return True
     return any(
         env.get(var, "").strip()
         for var in ("E2E_KV_BACKEND", "E2E_VLLM_EXTRA_KV_BACKENDS", "E2E_SGLANG_TRANSFER_BACKEND")
@@ -189,14 +191,17 @@ def inspect_infiniband_devices(
 
     When ``probe_ports`` is False, skips ``ibv_devinfo`` and sysfs ``ports/*/state``
     queries so non-RDMA lanes cannot block on driver ``query_port`` firmware commands
-    on nodes with wedged HCAs. When ``probe_ports`` is True, validates ``WORKER_RDMA_PORT``
-    (port 1), matching the ``<HCA>:1`` device specs installed in ``UCX_NET_DEVICES``.
+    on nodes with wedged HCAs. When ``probe_ports`` is True, records per-port active
+    states for both ``ibv_devinfo`` and sysfs fallback paths so callers can validate
+    either explicit ``UCX_NET_DEVICES`` / ``MC_FORCE_HCA`` selections or the default
+    ``<HCA>:1`` worker pin.
     """
     devices: list[str] = []
     fabric: list[str] = []
     non_fabric: list[str] = []
     active_fabric: list[str] = []
     active_any: list[str] = []
+    active_ports: dict[str, list[str]] = {}
     details: list[str] = []
 
     if sysfs_root.exists():
@@ -228,6 +233,7 @@ def inspect_infiniband_devices(
             "non_fabric": non_fabric,
             "active_fabric": active_fabric,
             "active_any": active_any,
+            "active_ports": active_ports,
             "ibv_available": None,
             "port_probe_skipped": True,
             "details": details,
@@ -257,8 +263,9 @@ def inspect_infiniband_devices(
             except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
                 continue
             port_states = _parse_ibv_port_states(res.stdout) if res.returncode == 0 else {}
-            port1_state = port_states.get(WORKER_RDMA_PORT, "")
-            if res.returncode == 0 and "PORT_ACTIVE" in port1_state:
+            dev_active = [port for port, state in port_states.items() if "PORT_ACTIVE" in state]
+            active_ports[dev] = dev_active
+            if WORKER_RDMA_PORT in dev_active:
                 active_any.append(dev)
                 if dev in fabric:
                     active_fabric.append(dev)
@@ -271,8 +278,11 @@ def inspect_infiniband_devices(
     else:
         for dev in devices:
             port_states = _read_sysfs_port_states(sysfs_root, dev)
-            port1_state = port_states.get(WORKER_RDMA_PORT, "")
-            if _SYSFS_ACTIVE_RE.search(port1_state):
+            dev_active = [
+                port for port, state in port_states.items() if _SYSFS_ACTIVE_RE.search(state)
+            ]
+            active_ports[dev] = dev_active
+            if WORKER_RDMA_PORT in dev_active:
                 active_any.append(dev)
                 if dev in fabric:
                     active_fabric.append(dev)
@@ -286,10 +296,130 @@ def inspect_infiniband_devices(
         "non_fabric": non_fabric,
         "active_fabric": active_fabric,
         "active_any": active_any,
+        "active_ports": active_ports,
         "ibv_available": ibv_available,
         "port_probe_skipped": False,
         "details": details,
     }
+
+
+def _match_device_specs(
+    spec_str: str,
+    active_ports: Mapping[str, list[str]],
+    present: list[str],
+) -> list[str]:
+    """Return active ``<dev>:<port>`` entries allowed by a comma-separated device spec.
+
+    Supports ``all``, negation lists (``^mlx5_0:1,mlx5_1``), explicit ``<dev>:<port>``
+    specs, and portless ``<dev>`` specs (which accept any active port on that HCA).
+    """
+    raw = spec_str.strip()
+    if not raw:
+        return []
+    if raw.lower() == "all":
+        return [f"{dev}:{port}" for dev in present for port in active_ports.get(dev, [])]
+    if raw.startswith("^"):
+        denied_devs: set[str] = set()
+        denied_pairs: set[tuple[str, str]] = set()
+        for tok in raw[1:].split(","):
+            entry = tok.strip()
+            if not entry:
+                continue
+            if ":" in entry:
+                dev, port = (part.strip() for part in entry.split(":", 1))
+                denied_pairs.add((dev, port))
+            else:
+                denied_devs.add(entry)
+        return [
+            f"{dev}:{port}"
+            for dev in present
+            for port in active_ports.get(dev, [])
+            if dev not in denied_devs and (dev, port) not in denied_pairs
+        ]
+
+    matched: list[str] = []
+    seen: set[str] = set()
+    for tok in raw.split(","):
+        entry = tok.strip()
+        if not entry:
+            continue
+        if ":" in entry:
+            dev, port = (part.strip() for part in entry.split(":", 1))
+            if port in active_ports.get(dev, []):
+                spec = f"{dev}:{port}"
+                if spec not in seen:
+                    seen.add(spec)
+                    matched.append(spec)
+        else:
+            for port in active_ports.get(entry, []):
+                spec = f"{entry}:{port}"
+                if spec not in seen:
+                    seen.add(spec)
+                    matched.append(spec)
+    return matched
+
+
+def _validate_active_rdma_devices(
+    env: Mapping[str, str],
+    gpu_vendor: str,
+    ib_info: Mapping[str, Any],
+) -> tuple[list[str], list[str]]:
+    """Validate that the RDMA device/port selection used by workers has an active link."""
+    present: list[str] = ib_info["present"]
+    fabric: list[str] = ib_info["fabric"]
+    active_ports: Mapping[str, list[str]] = ib_info.get("active_ports", {})
+    context = f"(present={present}, fabric={fabric}, ibv_devinfo={ib_info['ibv_available']})."
+
+    ucx_net_devices = env.get("UCX_NET_DEVICES", "").strip()
+    ucx_tls = env.get("UCX_TLS", "").strip()
+    ucx_uses_ib = _ucx_tls_allows_ib(ucx_tls)
+    has_ucx_rdma_spec = bool(ucx_net_devices and ucx_uses_ib)
+    mc_force_hca = env.get("MC_FORCE_HCA", "").strip()
+    failures: list[str] = []
+    verified: list[str] = []
+
+    def _record(items: list[str]) -> None:
+        for item in items:
+            if item not in verified:
+                verified.append(item)
+
+    if has_ucx_rdma_spec:
+        ucx_active = _match_device_specs(ucx_net_devices, active_ports, present)
+        if ucx_active:
+            _record(ucx_active)
+        else:
+            failures.append(
+                f"No ACTIVE RDMA HCA verified for UCX_NET_DEVICES={ucx_net_devices!r} {context}"
+            )
+
+    if mc_force_hca:
+        mc_active = _match_device_specs(mc_force_hca, active_ports, present)
+        if mc_active:
+            _record(mc_active)
+        else:
+            failures.append(
+                f"No ACTIVE RDMA HCA verified for MC_FORCE_HCA={mc_force_hca!r} {context}"
+            )
+
+    ucx_ib_default = not has_ucx_rdma_spec and (
+        env.get("E2E_PD_REQUIRE_RDMA", "").strip().lower() in ("1", "true", "yes", "on")
+        or (_is_pd_scope(env) and gpu_vendor == "nvidia" and bool(ucx_tls) and ucx_uses_ib)
+    )
+    if (not has_ucx_rdma_spec and not mc_force_hca) or ucx_ib_default:
+        if fabric:
+            default_active = ib_info["active_fabric"]
+            if default_active:
+                _record(default_active)
+            else:
+                failures.append(f"No ACTIVE RDMA HCA verified on port {WORKER_RDMA_PORT} {context}")
+        else:
+            default_active = [dev for dev in present if active_ports.get(dev)]
+            if default_active:
+                _record(default_active)
+            else:
+                failures.append(f"No ACTIVE RDMA HCA verified {context}")
+
+    return verified, failures
 
 
 def inspect_gpu_p2p(
@@ -377,15 +507,12 @@ def run_preflight(
             "(configure --ulimit memlock=-1:-1 or host containerd LimitMEMLOCK=infinity)."
         )
 
-    active_rdma = ib_info["active_fabric"] if ib_info["fabric"] else ib_info["active_any"]
+    active_rdma: list[str] = []
     if not ib_info["present"]:
         failures.append(f"No InfiniBand devices found under {sysfs_root}.")
-    elif not active_rdma:
-        failures.append(
-            f"No ACTIVE RDMA HCA verified on port {WORKER_RDMA_PORT} "
-            f"(present={ib_info['present']}, fabric={ib_info['fabric']}, "
-            f"ibv_devinfo={ib_info['ibv_available']})."
-        )
+    else:
+        active_rdma, device_failures = _validate_active_rdma_devices(env, gpu_vendor, ib_info)
+        failures.extend(device_failures)
 
     if failures:
         for failure in failures:
