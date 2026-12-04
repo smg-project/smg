@@ -135,6 +135,7 @@ Its `document_awaited` counts the requests of a controller that holds no spec.
 - Such a controller has no spec source, an empty spec store, or a first spec still awaited by its new leader.
 
 - It answers each request `Busy` with no reason, and the request's gateway decides it, or asks again where the request holds a ticket.
+  A first ask of a band the gateway's own spec holds waits on the gateway's own ticket.
 
 - A leader that answers so while its worker list is unproven counts under no cause.
   `smg_grand_central_decide_busy_total` holds those answers under `unspecified`.
@@ -424,6 +425,9 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 
 - Under `log-only` no ticket is issued, so the three families count nothing more there.
   They read zero where the admission never held a request.
+
+- A gateway under a controller counts no request that it holds on a ticket of its own, in any admission family.
+  Its first ask got no answer, and its shed names the admission.
 
 - `smg_policy_admission_limit_requests_total{admission,limit,result}` counts the requests at their first decision by a limit's answer.
   `result` is `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`.

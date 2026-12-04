@@ -4685,12 +4685,13 @@ gateway                                           controller (leader)
 - When no answer comes in time (no credit on the stream, a change of leader, the controller gone), the gateway decides by itself with the same engine, under the document the controller pushed, over the worker list it follows (decision 6).
   That list stops changing while the controller is gone.
   A request that holds a ticket of its controller's admission keeps the ticket there, and asks again.
+  A first ask of a band that the document in force holds under `enforce` waits on a ticket of the gateway's own, and asks again too.
 
 - A controller that starts again holds no record of its run before.
   Its discovery registers its workers again, each ready at its registration's end (section 10.3).
   A gateway that followed the run before takes that list in place of the one it held once the list is proven (section 10.3), and not before.
   Until then the new leader holds the gateway's watch at its start, open and silent.
-  From the first watch it holds so, it answers each ask `Busy` with no reason, and the gateway decides by itself over the list it kept, as where no answer comes in time.
+  From the first watch it holds so, it answers each ask `Busy` with no reason, and the gateway decides by itself over the list it kept, or holds the request, as where no answer comes in time.
   A watch that asks for a snapshot is not held.
   Nor is a watch of this run that fell behind the leader's log: it starts again at once, and the leader goes on deciding.
   A worker that a control call registered is gone until it is registered again.
@@ -4698,7 +4699,7 @@ gateway                                           controller (leader)
 
 - A controller that holds no document decides nothing: it has no source, its spec store is empty, or its start's document waits for its first lead.
   It answers each ask `Busy` with no reason, and the gateway decides the request by itself, under its own start's document.
-  A request that holds a ticket asks again instead, as above.
+  A request that holds a ticket asks again instead, and so does a first ask of a band that document holds, as above.
   A shed is a document's word, and such a controller sheds nothing.
 
 - Open: where a gateway under a controller gets a worker's API key.
@@ -4714,7 +4715,8 @@ The gateway waits 5 ms for the answer: one constant, and no option.
 An ask that states its controller's ticket waits as long as that ticket has left.
 It takes the first of the answer's targets it can send to, and the request's dispatch and its end then go to the controller on `Session`, as the reports of the answer's lease.
 Where no session stands, where no answer comes in time, or where none of the targets holds, the gateway's own engine decides the request over the followed list, under the document in force on that engine (the last one its controller pushed, else its start's).
-A request that states its controller's ticket is the one exception: with no answer it keeps the ticket, waits on it and asks again.
+A request that states its controller's ticket is an exception: with no answer it keeps the ticket, waits on it and asks again.
+A first ask of a band that this document holds under `enforce` is another: it waits on a ticket of the gateway's own, and asks again.
 Decided so under a session that stands, the request tells the controller its end as above, and no dispatch.
 With no session it tells nothing.
 Every answer is placed by the route's own selection, handed the answer (`placement::OwnPlacer::select_single_of`), over the model's list as it stands behind the wait.

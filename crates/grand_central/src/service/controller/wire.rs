@@ -987,7 +987,7 @@ pub(super) fn lease(lease: &Lease, left: Duration) -> proto::Lease {
 
 /// The answer of a request this controller does not decide, for `reason`:
 /// the gateway decides it locally at once, or asks again for a request
-/// that states a ticket. No pacing hint rides it yet: when the gateway
+/// it holds on a ticket. No pacing hint rides it yet: when the gateway
 /// asks again is its own pause's to say.
 pub(crate) fn busy(id: Vec<u8>, term: u64, reason: Reason) -> proto::DecideAnswer {
     proto::DecideAnswer {

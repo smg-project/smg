@@ -117,7 +117,7 @@ Choose exactly one of `--spec-file` and `--spec-store`.
 
 - A gateway that followed the run before keeps the worker list it held until the new run's list is proven, 120 seconds at most, and decides its requests itself meanwhile.
   [What each call does](#what-each-call-does) says how, under `WatchWorkers`.
-  A request that holds a ticket keeps it and asks again.
+  A request it holds on a ticket asks again instead.
 
 - The new run restores that gateway's leases and pins on the workers it has registered again by then, by the keys its pages state.
   [When a gateway meets a new leader](guarantees.md#when-a-gateway-meets-a-new-leader) has the rules.
@@ -587,6 +587,7 @@ The `client` feature turns on `follower` and `controller` together.
   Until the first push it runs the spec its own flags mean.
 
 - A request that holds its controller's ticket is not decided so with no answer: it keeps the ticket and asks again.
+  Nor is a first ask of a band that the gateway's own spec holds: it waits on a ticket of the gateway's own, and asks again too.
 
 - A request the gateway decides so under a session that stands tells the service its end, and no dispatch ([what each call does](#what-each-call-does)).
   With no session it tells nothing.
@@ -876,7 +877,7 @@ The call takes no principal.
   While the pair's prefill waits, the controller keeps the lease past its dispatch deadline.
   The hold ends at the prefill's `Dispatched`, at a `Released`, or with the gateway.
 
-- A request can be answered `Busy` with an unspecified reason, and its gateway then decides it, or asks again with the request's ticket.
+- A request can be answered `Busy` with an unspecified reason, and its gateway then decides it, or holds it and asks again.
   Among the cases: a frame of the encode phase that does not state `DecideRequest.encode`, and a decode request that names no lease under a pair plan.
 
 - A controller that holds no spec answers every request so.
@@ -1580,6 +1581,12 @@ let placement = asked.place(&request)?;
 
 - The ask of such a request waits for its answer as long as the ticket has left, where the host's wait is shorter and not zero.
   A late answer then means that the ticket's wait is over, and the request is refused with its retry hint.
+
+- One more request waits: a first ask with no answer, of a band the host's own spec holds under `enforce`.
+  `Asked::place` answers it a ticket of the host's own (`Unplaced::Held`), which waits the admission's longest wait at most.
+
+- Such a request asks again as one that kept its ticket, and its frame states no ticket.
+  No admission series counts it.
 
 - `Asked::unavailable` says why no answer came, and is read ahead of `place`.
   It answers the link's own `DecisionUnavailable`, a record that may grow.
