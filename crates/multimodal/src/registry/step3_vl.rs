@@ -163,8 +163,10 @@ impl ModelProcessorSpec for Step3VLVisionSpec {
         }
     }
 
-    fn reads_inclusive_window_selector(&self) -> bool {
-        true
+    // `step5_vl` shares the processor, but its engines' rule at the
+    // boundary is not known: it reads as its configs stand.
+    fn reads_inclusive_window_selector(&self, model_config: &Value) -> bool {
+        model_config.get("model_type").and_then(Value::as_str) == Some("step3_vl")
     }
 
     fn placeholder_token(&self, _metadata: &ModelMetadata) -> RegistryResult<String> {

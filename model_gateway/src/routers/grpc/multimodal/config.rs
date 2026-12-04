@@ -97,13 +97,14 @@ impl MultimodalModelConfig {
     /// These configs as a worker of `runtime` reads them: the crate's
     /// selectors of that engine's readings that the spec's processors read,
     /// laid over the preprocessor configs; `None` where the runtime reads the
-    /// configs as they stand or the spec reads none of its selectors. The
-    /// worker media pipeline lays it once when it is built, the router's
-    /// pipeline per request through [`Self::for_runtime`]. `loader` is `Some`
-    /// where the engine's loader laid the source images out before this
-    /// pipeline saw them (a worker's pipeline) and says whether the
-    /// operator's processor kwargs set `do_resize`; the router's pipeline has
-    /// no loader ahead of it, so what a loader did stays off its overlay.
+    /// configs as they stand or the spec reads none of its selectors for
+    /// these configs. The worker media pipeline lays it once when it is
+    /// built, the router's pipeline per request through
+    /// [`Self::for_runtime`]. `loader` is `Some` where the engine's loader
+    /// laid the source images out before this pipeline saw them (a worker's
+    /// pipeline) and says whether the operator's processor kwargs set
+    /// `do_resize`; the router's pipeline has no loader ahead of it, so what
+    /// a loader did stays off its overlay.
     pub(crate) fn runtime_overlay(
         &self,
         spec: &dyn ModelProcessorSpec,
@@ -113,7 +114,7 @@ impl MultimodalModelConfig {
         if !has_runtime_overlay(runtime) {
             return None;
         }
-        let window = spec.reads_inclusive_window_selector();
+        let window = spec.reads_inclusive_window_selector(&self.config);
         let resize = loader.filter(|_| spec.resizes_source_images());
         if !window && resize.is_none() {
             return None;
@@ -162,13 +163,14 @@ impl MultimodalModelConfig {
     /// `runtime` ([`Self::runtime_overlay`] with no loader ahead of the
     /// router's pipeline), built by the first such request and shared by
     /// every later one; `None`, with nothing built or looked up, where the
-    /// spec reads no selector the router lays or the runtime has none.
+    /// runtime has no overlay or the spec reads no selector the router lays
+    /// for these configs.
     pub(crate) fn for_runtime(
         &self,
         spec: &dyn ModelProcessorSpec,
         runtime: RuntimeType,
     ) -> Option<Arc<Self>> {
-        if !spec.reads_inclusive_window_selector() || !has_runtime_overlay(runtime) {
+        if !has_runtime_overlay(runtime) || !spec.reads_inclusive_window_selector(&self.config) {
             return None;
         }
         if let Some((_, built)) = self
