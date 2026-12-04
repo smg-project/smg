@@ -29,7 +29,7 @@ const MIN_SLOTS: usize = 16;
 const AHEAD: usize = 8;
 /// Run id that marks an empty slot (never a live location: run ids are below 2^26).
 const EMPTY: u32 = u32::MAX;
-/// Tag of an empty slot; a full slot's tag is seven bits of its key with the top bit set.
+/// Tag of an empty slot; a full slot's tag is seven bits of its mixed key with the top bit set.
 const VACANT: u8 = 0;
 
 #[derive(Clone, Copy)]
@@ -212,7 +212,15 @@ impl ChainBlockMap {
 
     /// Remove `key`; its location when it was present.
     pub fn remove(&mut self, key: SequenceHash) -> Option<BlockRef> {
-        let mut hole = self.find(key.0)?;
+        self.remove_mixed(key.0, self.mixed(key.0))
+    }
+
+    /// [`Self::remove`] given the mixed `key`, which a batch keeps from the key's touch.
+    fn remove_mixed(&mut self, key: u64, mixed: u64) -> Option<BlockRef> {
+        if self.len == 0 {
+            return None;
+        }
+        let mut hole = self.probe_mixed(key, mixed).ok()?;
         let removed = BlockRef {
             run: self.slots[hole].run,
             offset: self.slots[hole].offset,
@@ -242,19 +250,20 @@ impl ChainBlockMap {
         Some(removed)
     }
 
-    /// Ask the cache for the home slot of `key` before the key is used: a prefetch hint, so the
-    /// misses of a batch overlap instead of serialising.
+    /// Ask the cache for the home slot of a key, given its mixed form, before the key is used:
+    /// a prefetch hint, so the misses of a batch overlap instead of serialising.
     #[inline]
-    fn touch(&self, key: u64) {
+    fn touch(&self, mixed: u64) {
         if !self.slots.is_empty() {
-            let home = self.home(self.mixed(key));
+            let home = self.home(mixed);
             prefetch_read(&self.tags[home]);
             prefetch_read(&self.slots[home]);
         }
     }
 
     /// Remove every key of a batch, reporting each present one's location, with the home slots
-    /// touched `AHEAD` keys early.
+    /// touched `AHEAD` keys early. Each key is mixed once, at its touch, and waits in a ring of
+    /// `AHEAD` words until its turn.
     pub(crate) fn remove_all(
         &mut self,
         keys: &[SequenceHash],
@@ -263,23 +272,28 @@ impl ChainBlockMap {
         if self.len == 0 {
             return;
         }
-        for key in &keys[..keys.len().min(AHEAD)] {
-            self.touch(key.0);
+        let mut ring = [0u64; AHEAD];
+        for (index, key) in keys.iter().take(AHEAD).enumerate() {
+            ring[index] = self.mixed(key.0);
+            self.touch(ring[index]);
         }
         for (index, key) in keys.iter().enumerate() {
+            let mixed = ring[index % AHEAD];
             if let Some(next) = keys.get(index + AHEAD) {
-                self.touch(next.0);
+                ring[index % AHEAD] = self.mixed(next.0);
+                self.touch(ring[index % AHEAD]);
             }
-            if let Some(at) = self.remove(*key) {
+            if let Some(at) = self.remove_mixed(key.0, mixed) {
                 on_removed(at);
             }
         }
     }
 
     /// Insert `count` consecutive blocks starting at `first` for the keys given, with the home
-    /// slots touched `AHEAD` keys early: the lane map writes of one store. A key already present
-    /// moves to its new place and `on_moved` sees its old and new places (a block the engine
-    /// stored again at the same place passes through here unchanged).
+    /// slots touched `AHEAD` keys early and each key mixed once, as in [`Self::remove_all`]: the
+    /// lane map writes of one store. A key already present moves to its new place and `on_moved`
+    /// sees its old and new places (a block the engine stored again at the same place passes
+    /// through here unchanged).
     pub(crate) fn insert_run(
         &mut self,
         keys: impl ExactSizeIterator<Item = SequenceHash> + Clone,
@@ -287,19 +301,22 @@ impl ChainBlockMap {
         mut on_moved: impl FnMut(BlockRef, BlockRef),
     ) {
         self.reserve(keys.len());
+        let mut ring = [0u64; AHEAD];
         let mut ahead = keys.clone();
-        for key in ahead.by_ref().take(AHEAD) {
-            self.touch(key.0);
+        for (index, key) in ahead.by_ref().take(AHEAD).enumerate() {
+            ring[index] = self.mixed(key.0);
+            self.touch(ring[index]);
         }
         for (index, key) in keys.enumerate() {
+            let mixed = ring[index % AHEAD];
             if let Some(next) = ahead.next() {
-                self.touch(next.0);
+                ring[index % AHEAD] = self.mixed(next.0);
+                self.touch(ring[index % AHEAD]);
             }
             let at = BlockRef {
                 run: first.run,
                 offset: first.offset + index as u32,
             };
-            let mixed = self.mixed(key.0);
             match self.probe_mixed(key.0, mixed) {
                 Ok(slot) => {
                     let old = BlockRef {
