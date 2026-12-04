@@ -1196,14 +1196,6 @@ fn last_escape_start(text: &str) -> Option<usize> {
 }
 
 impl crate::engine::CallAssembler for Assembler {
-    fn in_argument_literal(&self) -> bool {
-        match &self.stage {
-            Stage::Value { scan, .. } => scan.quote.is_some(),
-            Stage::Holding(list) => list.quote.is_some(),
-            _ => false,
-        }
-    }
-
     fn feed(&mut self, text: &str, declared: &Declared, out: &mut Events) -> usize {
         self.feed(text, declared, out);
         text.len()

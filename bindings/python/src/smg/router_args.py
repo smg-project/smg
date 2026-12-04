@@ -2925,8 +2925,11 @@ class RouterArgs:
             default=None,
             choices=reasoning_parser_choices,
             help=(
-                "Symphony reasoning format or alias (for example, qwen3). Worker labels take precedence. "
-                "Use hf for the tokenizer response template."
+                "Symphony output format or alias for reasoning (e.g. qwen3). A known checkpoint keeps "
+                "its native format when only this flag names a format. If both flags name formats, "
+                f"--{prefix}tool-call-parser selects the format for both channels. Worker format labels take "
+                "precedence. Use passthrough to leave reasoning in the text, or hf for the tokenizer's "
+                "response template (the other parser flag must be hf or unset)."
             ),
         )
         tool_call_parser_choices = get_available_tool_call_parsers()
@@ -2936,8 +2939,10 @@ class RouterArgs:
             default=None,
             choices=tool_call_parser_choices,
             help=(
-                "Symphony tool-call format or alias (for example, json or qwen). Worker labels take precedence. "
-                "Use hf for the tokenizer response template."
+                "Symphony output format or alias for tool calls (e.g. json or qwen). When both flags "
+                "name formats, this format reads both tool calls and reasoning. Worker format labels "
+                "take precedence. Use passthrough to leave tool calls in the text, or hf for the "
+                "tokenizer's response template (the other parser flag must be hf or unset)."
             ),
         )
         parser_group.add_argument(

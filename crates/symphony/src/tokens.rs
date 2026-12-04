@@ -70,27 +70,6 @@ impl Ledger {
         }
     }
 
-    pub(crate) fn has_unreported_bytes(&self) -> bool {
-        self.received > self.emitted
-    }
-
-    /// Move token starts of the next content run into another parser's input,
-    /// rebased onto the byte range that parser actually receives.
-    pub(crate) fn forward(&mut self, bytes: usize, to: &mut Ledger) {
-        let end = self.emitted + bytes;
-        if self.uncounted {
-            to.uncounted = true;
-            to.starts.clear();
-        }
-        while self.starts.front().is_some_and(|&start| start < end) {
-            if let Some(start) = self.starts.pop_front() {
-                to.starts.push_back(to.received + start - self.emitted);
-            }
-        }
-        to.received += bytes;
-        self.emitted = end;
-    }
-
     /// The output has ended: the tokens still queued had no bytes to follow them, and are reported
     /// once as control tokens with their count. A text token whose held bytes were never released
     /// is among them, as the module doc says.

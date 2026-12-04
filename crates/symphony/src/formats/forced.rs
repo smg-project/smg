@@ -50,8 +50,8 @@ mod tests {
         input::{EngineFinish, Input},
         parser::Parser,
         testing::{
-            calls, drive, drive_to, endings, finish, malformed, said, the_same_at_every_cut,
-            weather_tools, Said,
+            bytes, calls, drive, drive_to, endings, finish, malformed, reasoning, said,
+            the_same_at_every_cut, weather_tools, Said,
         },
         Declared,
     };
@@ -888,12 +888,32 @@ mod tests {
     }
 
     #[test]
+    fn a_forced_json_call_can_follow_a_thought_opened_by_the_template() {
+        let original = Table::DeepSeekR1.format();
+        assert!(original.reasoning_open(""));
+        let prompt = original
+            .implicit_thought_opener("")
+            .expect("implicit thought")
+            .to_owned();
+        let forced = original.with_forced_call(ForcedCall::List);
+        let raw = r#"why</think>[{"name":"get_weather","parameters":{"city":"Paris"}}]"#;
+        let out = drive(
+            &mut Engine::new(forced, Declared::of(&weather_tools())),
+            &prompt,
+            &[raw],
+        );
+        assert_eq!(bytes(&out), raw);
+        assert_eq!(reasoning(&out), "why");
+        assert_eq!(calls(&out).len(), 1);
+    }
+
+    #[test]
     fn every_table_reads_a_forced_call_after_each_way_into_its_thought() {
         // Every table of the registry, the call written either way: an engine runs the variant
         // (it validates), and where the table reads a thought, each way into one (a marker's
         // row from outside it, a turn anchor that starts the output inside it) reads the
-        // thought and then the JSON as the call. A table with a start row would start a turn of
-        // text inside the thought, which the variant cannot say: none has one.
+        // thought and then the JSON as the call. The native implicit-thought selector
+        // replays its opener as exercised above.
         let mut with_a_thought = Vec::new();
         for table in Table::ALL {
             for (written, json) in [(ForcedCall::Arguments, ARGUMENTS), (ForcedCall::List, LIST)] {

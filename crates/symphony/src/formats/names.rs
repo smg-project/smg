@@ -62,11 +62,12 @@ pub fn parser_names() -> Vec<String> {
     names
 }
 
-/// Most-specific substring first, so a variant can choose a different call syntax.
-const TOOL_FAMILIES: &[(&str, Table)] = &[
+/// Family spellings for unlisted checkpoints, with variants before their broader family.
+const FAMILIES: &[(&str, Table)] = &[
     ("minimaxai/minimax-m3", Table::MinimaxM3),
     ("command-r-plus", Table::Command),
     ("deepseek-v3.1", Table::DeepSeekV3_1),
+    ("deepseek-v3-1", Table::DeepSeekV3_1),
     ("deepseek-v3.2", Table::DeepSeekV3_2),
     ("deepseek-v4.1", Table::DeepSeekV4_1),
     ("deepseek_v41", Table::DeepSeekV4_1),
@@ -75,8 +76,12 @@ const TOOL_FAMILIES: &[(&str, Table)] = &[
     ("qwen3-coder", Table::Qwen3Tagged),
     ("deepseek-v3", Table::DeepSeekV3),
     ("deepseek-v4", Table::DeepSeekV4),
+    ("deepseek_v4", Table::DeepSeekV4),
+    ("deepseek-r1", Table::DeepSeekV3),
     ("cohereforai", Table::Command),
     ("nemotron-3", Table::Qwen3Tagged),
+    ("nemotron-nano-8b-v1", Table::LlamaNemotron),
+    ("nemotron-super-49b-v1", Table::LlamaNemotron),
     ("minimax-m3", Table::MinimaxM3),
     ("llama-3.2", Table::Json),
     ("deepseek-", Table::Pythonic),
@@ -116,59 +121,21 @@ const TOOL_FAMILIES: &[(&str, Table)] = &[
     ("qwen", Table::Qwen3),
     ("glm-", Table::Json),
     ("hy4", Table::Hy4),
-];
-
-const REASONING_FAMILIES: &[(&str, Table)] = &[
-    ("gemma-4", Table::Gemma4),
-    ("gemma4", Table::Gemma4),
-    ("hy4", Table::Hy4),
-    ("hy_v4", Table::Hy4),
-    ("deepseek-r1", Table::DeepSeekR1),
-    ("deepseek-v4.1", Table::DeepSeekV4_1),
-    ("deepseek_v41", Table::DeepSeekV4_1),
-    ("deepseek-v41", Table::DeepSeekV4_1),
-    ("deepseek-v4", Table::DeepSeekV4),
-    ("deepseek_v4", Table::DeepSeekV4),
-    ("deepseek-v3.1", Table::DeepSeekV3_1),
-    ("deepseek-v3-1", Table::DeepSeekV3_1),
-    ("qwen3-thinking", Table::DeepSeekR1),
-    ("qwen-thinking", Table::DeepSeekR1),
-    ("qwen3", Table::Base),
-    ("qwen", Table::Base),
-    ("glm45", Table::Base),
-    ("glm47", Table::Base),
-    ("glm-5", Table::Base),
-    ("kimi-k2-thinking", Table::DeepSeekR1),
-    ("kimi-k2.5", Table::Base),
-    ("kimi-k3", Table::KimiK3),
-    ("kimi_k3", Table::KimiK3),
-    ("kimi", Table::Kimi),
-    ("step3", Table::DeepSeekR1),
-    ("minimax-m3", Table::MinimaxM3),
-    ("mm-m3", Table::MinimaxM3),
-    ("minimax", Table::DeepSeekR1),
-    ("minimax-m2", Table::DeepSeekR1),
-    ("mm-m2", Table::DeepSeekR1),
-    ("command-r", Table::Command),
-    ("command-a", Table::Command),
-    ("c4ai-command", Table::Command),
-    ("cohere", Table::Command),
     ("nemotron-nano", Table::Base),
     ("nemotron-super", Table::Base),
+    ("glm45", Table::Base),
+    ("glm47", Table::Base),
+    ("kimi", Table::Kimi),
     ("nano-v3", Table::Base),
-    ("nemotron-3", Table::Base),
-    ("inkling", Table::Inkling),
+    ("mm-m2", Table::MinimaxM2),
 ];
 
-/// The independently detected call and thought formats for a checkpoint outside the exact table list.
-pub fn detected_channels(model: &str) -> (Option<Table>, Option<Table>) {
+/// The response format for a checkpoint whose name matches a known family.
+pub fn detected_table(model: &str) -> Option<Table> {
     let model = model.to_ascii_lowercase();
-    let detect = |families: &[(&str, Table)]| {
-        families
-            .iter()
-            .find_map(|(stem, table)| model.contains(stem).then_some(*table))
-    };
-    (detect(TOOL_FAMILIES), detect(REASONING_FAMILIES))
+    FAMILIES
+        .iter()
+        .find_map(|(stem, table)| model.contains(stem).then_some(*table))
 }
 
 #[cfg(test)]
@@ -237,27 +204,25 @@ mod tests {
     }
 
     #[test]
-    fn model_patterns_resolve_both_channels_independently() {
-        for (id, tools, reasoning) in [
+    fn model_patterns_select_one_response_format() {
+        for (id, expected) in [
+            ("local/DeepSeek-R1-quant", Some(Table::DeepSeekV3)),
+            ("local/DeepSeek-V4.1", Some(Table::DeepSeekV4_1)),
+            ("acme/Qwen3.8-quant", Some(Table::Qwen3Tagged)),
+            ("local/SARASHINA-2", Some(Table::Sarashina)),
+            ("local/nano-v3", Some(Table::Base)),
+            ("local/mm-m2-quant", Some(Table::MinimaxM2)),
             (
-                "local/DeepSeek-R1-quant",
-                Some(Table::Pythonic),
-                Some(Table::DeepSeekR1),
+                "nvidia/Llama-3.1-Nemotron-Nano-8B-v1-AWQ",
+                Some(Table::LlamaNemotron),
             ),
             (
-                "local/DeepSeek-V4.1",
-                Some(Table::DeepSeekV4_1),
-                Some(Table::DeepSeekV4_1),
+                "local/Llama-3_3-Nemotron-Super-49B-v1_5-AWQ",
+                Some(Table::LlamaNemotron),
             ),
-            (
-                "acme/Qwen3.8-quant",
-                Some(Table::Qwen3Tagged),
-                Some(Table::Base),
-            ),
-            ("local/SARASHINA-2", Some(Table::Sarashina), None),
-            ("acme/unknown", None, None),
+            ("acme/unknown", None),
         ] {
-            assert_eq!(detected_channels(id), (tools, reasoning), "{id}");
+            assert_eq!(detected_table(id), expected, "{id}");
         }
     }
 }

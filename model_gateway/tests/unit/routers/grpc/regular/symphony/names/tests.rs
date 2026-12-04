@@ -273,7 +273,7 @@ fn an_alias_the_registry_knows_reads_a_served_name_it_does_not() {
 fn a_recognized_served_family_is_not_read_by_its_alias() {
     let by_tools = "llama-house";
     let by_reasoning = "house-nano-v3";
-    assert!(detected_channels(by_reasoning).0.is_none());
+    assert_eq!(detected_table(by_reasoning), Some(Table::Base));
     let aliases = [
         ("recognized/Qwen3-8B", by_tools),
         ("recognized-too/Qwen3-8B", by_reasoning),
