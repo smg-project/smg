@@ -1126,6 +1126,7 @@ impl PDRouter {
                     candidate_filter,
                     tried: &tried_before,
                     hold: None,
+                    asked_again: false,
                 },
                 sticky_key,
                 // The body's output limit and the request's caller, for
@@ -1401,6 +1402,7 @@ impl PDRouter {
                     candidate_filter: Some(&keeps_the_shape),
                     tried: &tried_before,
                     hold: None,
+                    asked_again: false,
                 };
                 let pairs = || self.pd_pairs(model_id);
                 let noted = |(moved, guard): DecodeMoved| {
@@ -3065,6 +3067,7 @@ impl PDRouter {
                 hold: lends.then_some(&hold),
                 ..inputs
             };
+            let mut ran = false;
             let acquired = acquire_prefill(
                 self.prefill_admission.as_deref(),
                 sticky_key,
@@ -3074,8 +3077,12 @@ impl PDRouter {
                 // makes that call as the pair arrives, so a controller's
                 // refusal is the pair's answer there, ahead of any queue. A
                 // selection asked again behind a wait for a slot finds the
-                // slot empty and is the gateway's own.
-                |capacity| self.select_pd_pair(model_id, inputs, capacity, &stated, asked.take()),
+                // slot empty and is the gateway's own: it says that it asks
+                // again.
+                |capacity| {
+                    let inputs = inputs.at_run(&mut ran);
+                    self.select_pd_pair(model_id, inputs, capacity, &stated, asked.take())
+                },
                 // The prefill's worker goes on behind its load, and what its
                 // answer owes its send goes with that load.
                 |(prefill, decode)| {
@@ -4149,6 +4156,7 @@ impl RouterTrait for PDRouter {
                     candidate_filter: None,
                     tried: &[],
                     hold: Some(&hold),
+                    asked_again: false,
                 },
                 placement::stating(
                     &self.policy_registry,

@@ -640,6 +640,7 @@ impl<'a> SelectionInputs<'a> {
             candidate_filter,
             tried: &[],
             hold: None,
+            asked_again: false,
         }
     }
 }
@@ -1127,6 +1128,7 @@ impl WorkerSelectionStage {
                             candidate_filter: None,
                             tried: &ctx.tried,
                             hold: None,
+                            asked_again: false,
                         };
                         let ask = asking.ask(
                             &self.worker_registry,
@@ -1199,6 +1201,7 @@ impl WorkerSelectionStage {
                     candidate_filter: Some(&pinned),
                     tried: &ctx.tried,
                     hold: None,
+                    asked_again: false,
                 };
                 // What the attempt before stated to Grand Central of its
                 // body, as its decode's answer kept it. The body dropped at
@@ -1467,6 +1470,7 @@ impl WorkerSelectionStage {
             candidate_filter: Some(&takes_the_request),
             tried: request.tried,
             hold: None,
+            asked_again: false,
         };
         let answer = call(placement::DecodeCall {
             registry: &self.worker_registry,
@@ -1582,16 +1586,19 @@ impl WorkerSelectionStage {
         // selection's is one reference.
         let (stage, model, inputs, wire, demand) = (self, &model_id, &inputs, &wire, &demand);
         let admitted = match asked {
-            // A pair nobody was asked for: the admission as it stood.
+            // A pair nobody was asked for: the admission as it stood. A
+            // pass behind the first asks the engine again, and says so.
             None => {
+                let mut ran = false;
                 self.acquire_pd_pair(sticky_key, move |capacity| {
-                    stage.placed_pd_pair(model, *inputs, *wire, capacity, *demand, restated)
+                    let inputs = inputs.at_run(&mut ran);
+                    stage.placed_pd_pair(model, inputs, *wire, capacity, *demand, restated)
                 })
                 .await
             }
             // The admission's first pass places the answer. A pair that
             // waits for a slot is the gateway's own: every later pass runs
-            // the selection as it stood.
+            // the selection as it stood, as an ask made again.
             Some(held) => {
                 let mut held = Some(held);
                 self.acquire_pd_pair(sticky_key, move |capacity| match held.take() {
@@ -1599,7 +1606,11 @@ impl WorkerSelectionStage {
                         model, *inputs, *wire, capacity, *demand, stated, answer,
                     ),
                     None => {
-                        stage.placed_pd_pair(model, *inputs, *wire, capacity, *demand, restated)
+                        let again = PlacementInputs {
+                            asked_again: true,
+                            ..*inputs
+                        };
+                        stage.placed_pd_pair(model, again, *wire, capacity, *demand, restated)
                     }
                 })
                 .await
@@ -1757,6 +1768,8 @@ impl WorkerSelectionStage {
                 }
             }
         }
+        // A selection made again behind a wait for a slot says so.
+        let mut ran = false;
         acquire_prefill(
             self.prefill_admission.as_deref(),
             sticky_key,
@@ -1764,7 +1777,7 @@ impl WorkerSelectionStage {
             |capacity| {
                 self.placed_encode_prefill_decode_workers(
                     model_id,
-                    inputs,
+                    inputs.at_run(&mut ran),
                     encode_item_hashes,
                     demand,
                     capacity,
@@ -3193,6 +3206,7 @@ impl WorkerSelectionStage {
                 candidate_filter,
                 tried,
                 hold,
+                asked_again: false,
             },
             stated,
             answer,
@@ -3791,11 +3805,13 @@ impl WorkerSelectionStage {
         let ask_with = {
             #[inline(never)]
             |rule: CandidateFilter<'_>,
-             encode: placement::EncodeAsk<'_>|
+             encode: placement::EncodeAsk<'_>,
+             again: bool|
              -> Result<PlacedEpdSelection, Box<PairFailure>> {
                 let mut encoders = Vec::new();
                 let asked = PlacementInputs {
                     candidate_filter: Some(rule),
+                    asked_again: again || inputs.asked_again,
                     ..inputs
                 };
                 let pair = placement::pair_and_encoders_by_engine(
@@ -3827,8 +3843,9 @@ impl WorkerSelectionStage {
             }
         };
         // The classic lines' own filter is another rule: their ask lends
-        // no cell.
-        let ask = |rule: CandidateFilter<'_>| ask_with(rule, encode);
+        // no cell. It is the request's second ask at this attempt, and
+        // says so.
+        let ask = |rule: CandidateFilter<'_>| ask_with(rule, encode, true);
         // The three rules read what a worker holds from its construction,
         // the generation's encoders and the request's partition demand: the
         // generation keeps their word of its two lists a demand.
@@ -3839,6 +3856,7 @@ impl WorkerSelectionStage {
                 kept: cell,
                 ..encode
             },
+            false,
         ) {
             Ok(placed) => Ok(placed),
             // The placement's own four answers are the request's, and so is
@@ -4207,6 +4225,9 @@ impl WorkerSelectionStage {
             prefill_capacity,
             PlacementInputs {
                 candidate_filter: Some(&eligible),
+                // Behind the engine's own asks the pair alone is asked
+                // again at the same attempt.
+                asked_again: again.is_some() || inputs.asked_again,
                 ..inputs
             },
             // The request as its caller states it, for Grand Central

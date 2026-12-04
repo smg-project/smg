@@ -9,6 +9,7 @@
 //! (tests/unit/engine/framework/admission).
 
 use std::{
+    cell::Cell,
     sync::Arc,
     thread,
     time::{Duration, Instant},
@@ -32,7 +33,7 @@ use crate::{
         framework::{InTheWay, Place, ADMISSIONS},
         in_process::{lists::PublishedList, task::tests::MODEL, InProcess, WorkerLists},
         view::Phase,
-        PairLists, PartnerClasses, PlaceRequest, Prompt,
+        PairAdmission, PairLists, PartnerClasses, PlaceRequest, Prompt, Unplaced,
     },
     stages::registry::StageRegistry,
 };
@@ -351,6 +352,114 @@ fn a_pair_is_charged_once_ahead_of_its_two_sides() {
         [([2, 0, 1, 0, 0], 1), ([3, 0, 0, 0, 0], 1)],
         "the admission's two are spent, and the pair is placed all the same"
     );
+}
+
+/// A pair's host whose prefills have no room, or have it: the word of its
+/// own admission of prefills ([`PairAdmission`]).
+#[derive(Debug)]
+struct Room(Cell<bool>);
+
+impl PairAdmission for Room {
+    fn has_capacity(&self, _: usize) -> bool {
+        self.0.get()
+    }
+
+    fn has_room(&self, _: usize) -> bool {
+        true
+    }
+}
+
+/// A pair that waits for a prefill's room is charged once. Its first ask
+/// is charged and answered the prefills' wait: its host keeps the
+/// request and asks again at the same attempt, with no ticket, and says
+/// so ([`PlaceRequest::asked_again`]). That ask is the same request's,
+/// and no limit counts it again, placed or not. An ask that does not say
+/// so is a new request's.
+#[test]
+fn a_pair_that_waits_for_a_prefills_room_is_charged_once() {
+    let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let engine = hosted(&limiting(presets, 1, limits));
+    let prefills = side("prefill", WorkerType::Prefill, 1);
+    let decodes = side("decode", WorkerType::Decode, 1);
+    let published = [&prefills, &decodes].map(|list| PublishedList::new(Arc::clone(list)));
+    let classes = PartnerClasses::number(1, [&[0_u32][..], &[0][..]]);
+    let room = Room(Cell::new(false));
+    let ask = |again: bool| {
+        let lists = PairLists {
+            prefill: published[0].lent(),
+            decode: published[1].lent(),
+            classes: &classes,
+            admission: &room,
+            prefill_places: None,
+            decode_places: None,
+            prefill_stalled: &[],
+            prefill_held: &[],
+            decode_stalled: &[],
+            decode_held: &[],
+        };
+        let request = PlaceRequest {
+            asked_again: again,
+            ..asked(Some("a"), 0, WorkerLists::Pair(lists))
+        };
+        engine.place(&request).map(drop)
+    };
+    let waits = ask(false);
+    assert!(
+        matches!(waits, Err(Unplaced::PrefillsFull)),
+        "the one prefill has no room: {waits:?}"
+    );
+    assert_eq!(
+        limits_of(engine),
+        [([1, 0, 0, 0, 0], 1)],
+        "charged at its first ask"
+    );
+    let waits = ask(true);
+    assert!(
+        matches!(waits, Err(Unplaced::PrefillsFull)),
+        "asked again, and no room yet: {waits:?}"
+    );
+    room.0.set(true);
+    ask(true).expect("the prefill has room");
+    assert_eq!(
+        limits_of(engine),
+        [([1, 0, 0, 0, 0], 1)],
+        "the same request, asked again at one attempt: one charge"
+    );
+    ask(false).expect("the prefill has room");
+    assert_eq!(
+        limits_of(engine),
+        [([2, 0, 0, 0, 0], 1)],
+        "an ask that does not say so is a new request's"
+    );
+}
+
+/// A single request that its host asks again at one attempt is neither
+/// charged nor judged again: under a line and a limit, a request of a
+/// held band reads one charge and one judgement behind its two asks.
+#[test]
+fn a_single_request_asked_again_is_neither_charged_nor_judged_again() {
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
+    let mut document = admitting(stock("round_robin"), 1, lines);
+    let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
+    for admission in document.admissions.values_mut() {
+        admission.limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
+    }
+    let engine = hosted(&document);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |again: bool| {
+        let request = PlaceRequest {
+            priority: -100,
+            asked_again: again,
+            ..asked(Some("a"), 0, WorkerLists::Single(members.lent()))
+        };
+        drop(engine.place(&request).expect("a placement"));
+    };
+    place(false);
+    place(true);
+    assert_eq!(limits_of(engine), [([1, 0, 0, 0, 0], 1)], "one charge");
+    assert_eq!(counted(engine, Some(-100)), (1, 0), "and one judgement");
 }
 
 /// A limit counts a request of every band: the band is the hold's word.

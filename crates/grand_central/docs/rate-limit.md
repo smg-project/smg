@@ -143,6 +143,7 @@ All tenants together may send thirty million tokens a minute: that limit is only
 - **One charge a request.**
   It falls at the request's first decision.
   A retry, a ticket's turn and a pair's decode charge nothing, and a shadow charges nothing.
+  A host that asks a request again inside one attempt says so (`PlaceRequest::asked_again`), and one that does not is charged again.
   A canary's request is charged once, under its binding's admission.
 
 - **Each limit judges alone.**

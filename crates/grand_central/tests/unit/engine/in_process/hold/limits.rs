@@ -103,6 +103,52 @@ async fn a_single_request_is_charged_once_ahead_of_its_hold_whatever_the_hold_an
     drop(placed);
 }
 
+/// An ask that its host states as made again at one attempt passes the
+/// hold's step: where the line is full it takes no ticket, books nothing,
+/// and is neither charged nor counted. The word counts where the request
+/// states no ticket: a request that hands its turned ticket back beside
+/// the word is placed by its ticket, on the part its turn booked.
+#[tokio::test]
+async fn an_ask_made_again_passes_the_hold_and_a_ticket_beside_it_is_the_tickets() {
+    // Two workers of one send each: the line's limit is two.
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let engine = hosted(&limited(stock("round_robin"), 1, lines, 1));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |again: bool, ticket: Option<Ticket>| {
+        let request = PlaceRequest {
+            asked_again: again,
+            ..request(-100, 0, ticket, WorkerLists::Single(members.lent()))
+        };
+        engine.place(&request)
+    };
+    let fitted: Vec<_> = (0..2).map(|_| place(false, None).expect("room")).collect();
+    let waits = place(false, None).map(|_| ());
+    let Err(Unplaced::Held(ticket)) = waits else {
+        panic!("the line is full: {waits:?}");
+    };
+    assert_eq!((held(engine), charged(engine)), ((vec![2.0], 2), 3));
+
+    let again = place(true, None).expect("an ask made again passes the step");
+    assert_eq!(
+        (held(engine), charged(engine)),
+        ((vec![2.0], 2), 3),
+        "nothing booked and nothing charged"
+    );
+
+    drop((fitted, again));
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let placed = place(true, Some(ticket)).expect("its turn came");
+    assert_eq!(
+        (held(engine), charged(engine)),
+        ((vec![1.0], 1), 3),
+        "the turn's part books on, and a turn charges nothing"
+    );
+    drop(placed);
+    assert_eq!(held(engine), (vec![0.0], 0));
+}
+
 /// A pair of a band its admission holds is charged once, ahead of its
 /// hold, whatever the hold answers, as a single request is: where it
 /// books, where it takes a ticket, and where it is shed at the cap. A
