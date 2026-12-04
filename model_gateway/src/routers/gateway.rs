@@ -82,6 +82,9 @@ use crate::{
 struct RouterFamily {
     router: RouterId,
     pools: &'static [RoutingPool],
+    /// The pool of `pools` that only a request with media uses. A request
+    /// without media uses the other pools alone.
+    encode: Option<RoutingPool>,
     /// A family whose weight takes this one's place.
     shadowed_by: Option<RouterId>,
 }
@@ -97,26 +100,31 @@ const ROUTER_FAMILIES: [RouterFamily; 5] = [
             RoutingPool::GrpcPrefill,
             RoutingPool::GrpcDecode,
         ],
+        encode: Some(RoutingPool::GrpcEncode),
         shadowed_by: None,
     },
     RouterFamily {
         router: router_ids::GRPC_PD,
         pools: &[RoutingPool::GrpcPrefill, RoutingPool::GrpcDecode],
+        encode: None,
         shadowed_by: Some(router_ids::GRPC_EPD),
     },
     RouterFamily {
         router: router_ids::HTTP_PD,
         pools: &[RoutingPool::HttpPrefill, RoutingPool::HttpDecode],
+        encode: None,
         shadowed_by: None,
     },
     RouterFamily {
         router: router_ids::GRPC_REGULAR,
         pools: &[RoutingPool::GrpcPipelineRegular],
+        encode: None,
         shadowed_by: None,
     },
     RouterFamily {
         router: router_ids::HTTP_REGULAR,
         pools: &[RoutingPool::HttpRegular],
+        encode: None,
         shadowed_by: None,
     },
 ];
@@ -399,7 +407,7 @@ impl Gateway {
     ///
     /// The weights stand as they were:
     ///
-    /// - With no engine, and for a request that names no model.
+    /// - With no engine.
     /// - Where fewer than two families have weight: the draw has one
     ///   answer, and nothing is asked.
     /// - For a kind of family, regular or pair, that hears no count at its
@@ -418,7 +426,7 @@ impl Gateway {
     /// where the labelled families hold no labelled worker.
     fn by_labelled_workers(
         &self,
-        model: Option<&str>,
+        model: &str,
         snapshot: &ModelWorkerSnapshot,
         weights: [usize; ROUTER_FAMILIES.len()],
     ) -> [usize; ROUTER_FAMILIES.len()] {
@@ -426,7 +434,7 @@ impl Gateway {
             .policies
             .as_ref()
             .and_then(|policies| policies.engine());
-        let (Some(engine), Some(model)) = (engine, model) else {
+        let Some(engine) = engine else {
             return weights;
         };
         if weights.iter().filter(|weight| **weight > 0).count() < 2 {
@@ -459,7 +467,8 @@ impl Gateway {
         let count = |phase: Phase, list: LentList<'_>| engine.labelled_count(model, phase, list);
         // A family's weight by its sides. `None` where its kind's first
         // phase hears nothing: the single phase, or a pair's prefill.
-        let of_sides = |pools: &[RoutingPool]| {
+        let of_sides = |family: &RouterFamily| {
+            let pools = family.pools;
             if let [pool] = *pools {
                 return count(Phase::Single, snapshot.lent(pool));
             }
@@ -476,11 +485,9 @@ impl Gateway {
             // Encoders are a side where the plan places the encode phase.
             // They add to the weight and never empty it: a request with no
             // item is held to its pair alone.
-            let encode = if pools.contains(&RoutingPool::GrpcEncode) {
-                count(Phase::Encode, snapshot.lent(RoutingPool::GrpcEncode))
-            } else {
-                None
-            };
+            let encode = family
+                .encode
+                .and_then(|pool| count(Phase::Encode, snapshot.lent(pool)));
             let held = prefill > 0 && decode > 0;
             Some(if held {
                 prefill + decode + encode.unwrap_or(0)
@@ -497,7 +504,7 @@ impl Gateway {
             if *weight == 0 || unheard[kind] {
                 continue;
             }
-            let asked = of_sides(family.pools);
+            let asked = of_sides(family);
             unheard[kind] = asked.is_none();
             *weight = asked.unwrap_or(*weight);
         }
@@ -509,10 +516,10 @@ impl Gateway {
     }
 
     /// `weights` with 0 for each family that can serve no request: one of
-    /// its pools, other than the encode pool, has no ready worker. A request
-    /// without media uses no encode worker. `ready` tells if a pool has one.
-    /// The routers and Grand Central select only a ready worker
-    /// ([`is_healthy`]), so such a family refuses each request with a 503.
+    /// its pools, other than its encode pool, has no ready worker. `ready`
+    /// tells if a pool has one. The routers and Grand Central select only a
+    /// ready worker ([`is_healthy`]), so such a family refuses each request
+    /// with a 503.
     ///
     /// The other families keep their weights. So for each request, the
     /// share that goes to a router that can serve it does not decrease. A
@@ -525,36 +532,28 @@ impl Gateway {
     /// `--worker-overload-shed`. The circuit breaker is not read, because
     /// the hash policies do not read it.
     ///
-    /// If no family with a mounted router is left, the weights do not
+    /// `weights` come from [`Self::family_weights`], so a family whose
+    /// router is not mounted has 0. If no family is left, the weights do not
     /// change. Then a router of the model refuses the request, not the
     /// default router.
     ///
     /// [`is_healthy`]: smg_worker::identity::basic::Worker::is_healthy
     fn without_unready_families(
-        &self,
         weights: [usize; ROUTER_FAMILIES.len()],
         ready: impl Fn(RoutingPool) -> bool,
     ) -> [usize; ROUTER_FAMILIES.len()] {
-        let mounted = self.family_routers.load();
-        // The families that a draw can give the request to.
-        let drawable = |weights: &[usize; ROUTER_FAMILIES.len()]| {
-            let families = weights.iter().zip(mounted.iter());
-            families
-                .filter(|(weight, router)| **weight > 0 && router.is_some())
-                .count()
-        };
         // One family or none: no family can be dropped, so read no worker.
-        if drawable(&weights) < 2 {
+        if weights.iter().filter(|weight| **weight > 0).count() < 2 {
             return weights;
         }
         let mut kept = weights;
         for (weight, family) in kept.iter_mut().zip(&ROUTER_FAMILIES) {
-            let serves = |pool: &RoutingPool| *pool == RoutingPool::GrpcEncode || ready(*pool);
+            let serves = |pool: &RoutingPool| family.encode == Some(*pool) || ready(*pool);
             if *weight > 0 && !family.pools.iter().all(serves) {
                 *weight = 0;
             }
         }
-        if drawable(&kept) == 0 {
+        if kept.iter().all(|weight| *weight == 0) {
             weights
         } else {
             kept
@@ -624,8 +623,8 @@ impl Gateway {
     ///
     /// For a request that names a model, a family that can serve no request
     /// takes none ([`Self::without_unready_families`]). A request that names
-    /// no model, such as a cancel, keeps the weights: the draw does not know
-    /// if it uses a worker.
+    /// no model, such as a cancel, keeps the pools' sizes: no binding names
+    /// it, and the draw does not know if it uses a worker.
     fn select_router_for_model(&self, model_id: Option<&str>) -> Option<Arc<dyn RouterTrait>> {
         let snapshot = self
             .worker_registry
@@ -636,14 +635,12 @@ impl Gateway {
             }
         }
         let size = |pool: RoutingPool| snapshot.pool(pool).len();
-        let weights = self.family_weights(size);
-        let weights = self.by_labelled_workers(model_id, &snapshot, weights);
-        let weights = if model_id.is_some() {
+        let mut weights = self.family_weights(size);
+        if let Some(model) = model_id {
+            weights = self.by_labelled_workers(model, &snapshot, weights);
             let ready = |pool| snapshot.pool(pool).iter().any(|worker| worker.is_healthy());
-            self.without_unready_families(weights, ready)
-        } else {
-            weights
-        };
+            weights = Self::without_unready_families(weights, ready);
+        }
         self.pick_router_by_weights(&weights).or_else(|| {
             self.incomplete_disaggregated_router(
                 size(RoutingPool::GrpcEncode),
@@ -1264,7 +1261,7 @@ impl RouterTrait for Gateway {
                     pool == RoutingPool::HttpRegular || supports_decisions_worker(worker.as_ref())
                 })
             };
-            let http = decides(RoutingPool::HttpRegular).count();
+            let http = snapshot.pool(RoutingPool::HttpRegular).len();
             let grpc = decides(RoutingPool::GrpcPipelineRegular).count();
             if http == 0 && grpc == 0 {
                 return route_error::not_implemented(
@@ -1272,8 +1269,14 @@ impl RouterTrait for Gateway {
                     "Decisions requires a regular HTTP or SGLang gRPC worker for this model",
                 );
             }
+            // Only the regular families serve decisions.
+            let weights = self.family_weights(|pool| match pool {
+                RoutingPool::HttpRegular => http,
+                RoutingPool::GrpcPipelineRegular => grpc,
+                _ => 0,
+            });
             let ready = |pool| decides(pool).any(|worker| worker.is_healthy());
-            let weights = self.without_unready_families([0, 0, 0, grpc, http], ready);
+            let weights = Self::without_unready_families(weights, ready);
             self.pick_router_by_weights(&weights)
         } else {
             self.select_router_for_request(Some(model_id))

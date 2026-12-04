@@ -98,7 +98,7 @@ impl Gateway {
         let size = |pool| counted(pool).count();
         let weights = self.family_weights(size);
         let ready = |pool| counted(pool).any(|worker| worker.is_healthy());
-        let weights = self.without_unready_families(weights, ready);
+        let weights = Self::without_unready_families(weights, ready);
         self.pick_router_by_weights(&weights).or_else(|| {
             self.incomplete_disaggregated_router(
                 size(RoutingPool::GrpcEncode),
