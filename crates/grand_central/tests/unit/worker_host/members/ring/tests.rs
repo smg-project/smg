@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use smg_worker::{identity::basic::Worker, test_support::ready_worker};
 
-use super::{point_of, MembersRing, MARKED_IN_PLACE, POINTS};
+use super::{carried, merged, point_of, MembersRing, GONE, MARKED_IN_PLACE, POINTS};
 use crate::{
     engine::{FixedFacts, PublishedList, WorkerId},
     policies::consistent_hashing::LentRing,
@@ -21,9 +21,14 @@ const SESSION_A: u64 = 0xf73b_ad05_1bc2_1359;
 
 /// The ring over the workers at `urls`, in one list that states no id.
 fn ring_over(urls: &[&str]) -> MembersRing {
+    laid_over(urls, None)
+}
+
+/// [`ring_over`], laid over the ring `before`.
+fn laid_over(urls: &[&str], before: Option<&MembersRing>) -> MembersRing {
     let workers: Vec<Arc<dyn Worker>> = urls.iter().map(|url| ready_worker(url, MODEL)).collect();
     let list = PublishedList::new(workers.into());
-    MembersRing::over([list.lent()].into_iter())
+    MembersRing::over([list.lent()].into_iter(), before)
 }
 
 /// The addresses a walk from `position` asks about, in its order, where
@@ -156,7 +161,7 @@ fn a_walk_names_a_worker_by_the_id_its_first_list_states() {
         [stated(70), stated(71)].into(),
     );
     let second = PublishedList::new([worker(WORKERS[1]), worker(WORKERS[2])].into());
-    let ring = MembersRing::over([first.lent(), second.lent()].into_iter());
+    let ring = MembersRing::over([first.lent(), second.lent()].into_iter(), None);
 
     let mut named = Vec::new();
     ring.walk_ids(SESSION_A, &mut |id| {
@@ -185,4 +190,64 @@ fn a_walk_over_many_workers_asks_each_once() {
     asked.sort_unstable();
     asked.dedup();
     assert_eq!(asked.len(), many, "no worker is asked about twice");
+}
+
+/// A ring laid over an earlier one is the ring laid over none, point for
+/// point and worker for worker: where a worker joined, where one left,
+/// where both did, where the workers' order turned, where no worker stays,
+/// and where either ring is empty.
+#[test]
+fn a_ring_laid_over_another_is_the_ring_laid_whole() {
+    let urls: Vec<String> = (0..40).map(|at| format!("http://w{at}:8000")).collect();
+    let all: Vec<&str> = urls.iter().map(String::as_str).collect();
+    let turned: Vec<&str> = all.iter().rev().copied().collect();
+    let cases = [
+        ("one joined", &all[..39], &all[..]),
+        ("one left", &all[..], &all[1..]),
+        ("one joined and one left", &all[..39], &all[1..]),
+        ("the order turned", &all[..], &turned[..]),
+        ("no worker stays", &all[..20], &all[20..]),
+        ("over an empty ring", &all[..0], &all[..]),
+        ("an empty ring", &all[..], &all[..0]),
+        ("the same workers", &all[..], &all[..]),
+    ];
+    let named = |ring: &MembersRing| -> Vec<(String, WorkerId)> {
+        let named = |(worker, id): &(Arc<dyn Worker>, WorkerId)| (worker.url().to_owned(), *id);
+        ring.workers.iter().map(named).collect()
+    };
+    for (what, before, after) in cases {
+        let whole = ring_over(after);
+        let carried = laid_over(after, Some(&ring_over(before)));
+        assert_eq!(carried.points, whole.points, "{what}");
+        assert_eq!(named(&carried), named(&whole), "{what}");
+    }
+}
+
+/// The points an earlier ring's workers keep stand under their workers'
+/// new places, and a worker that left keeps none. Two kept points at one
+/// place stand by those new places, though the workers changed their
+/// order.
+#[test]
+fn kept_points_stand_under_their_workers_new_places() {
+    // Three workers stood on the ring: the second left, and the first and
+    // the third changed their order.
+    let moved = [1, GONE, 0];
+    let apart = [(5, 0), (7, 2), (9, 1), (11, 0)];
+    assert_eq!(carried(&apart, &moved), [(5, 1), (7, 0), (11, 1)]);
+    let met = [(5, 0), (7, 0), (7, 2), (9, 1), (11, 2)];
+    assert_eq!(carried(&met, &moved), [(5, 1), (7, 0), (7, 1), (11, 0)]);
+}
+
+/// The kept points and the joined ones stand as one list in the ring's
+/// order, whichever holds the first point and the last, and where either
+/// list is empty.
+#[test]
+fn kept_and_joined_points_stand_in_one_order() {
+    let kept = vec![(2, 0), (4, 0), (9, 0)];
+    let joined = vec![(1, 1), (4, 1), (5, 1), (10, 1)];
+    let both = [(1, 1), (2, 0), (4, 0), (4, 1), (5, 1), (9, 0), (10, 1)];
+    assert_eq!(*merged(kept.clone(), joined.clone()), both);
+    assert_eq!(*merged(joined.clone(), kept.clone()), both);
+    assert_eq!(*merged(Vec::new(), joined.clone()), joined[..]);
+    assert_eq!(*merged(kept.clone(), Vec::new()), kept[..]);
 }

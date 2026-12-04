@@ -68,7 +68,8 @@ fn walked(objects: &Objects<Members>, model: &str, place: u64) -> Vec<String> {
     let generation = objects.registry().model_generation(model);
     let generation = generation.expect("the model's generation");
     let mut asked = Vec::new();
-    objects.ring(&generation).walk(place, &mut |address| {
+    let ring = objects.ring(&generation, model);
+    ring.walk(place, &mut |address| {
         asked.push(address.to_owned());
         false
     });

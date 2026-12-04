@@ -481,7 +481,7 @@ fn ring_under<'a>(
     if !spec.engine().states_key_place(model, phase) {
         return None;
     }
-    let ring: &dyn LentRing = objects.ring(generation);
+    let ring: &dyn LentRing = objects.ring(generation, model);
     Some(ring)
 }
 
