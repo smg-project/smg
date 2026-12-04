@@ -18,6 +18,7 @@ use super::{
 };
 use crate::engine::{
     framework::{DecisionScope, Engine, Scratch},
+    in_process::binding_labels as labels_road,
     view::{Constraints, PoolFacts},
 };
 
@@ -495,6 +496,71 @@ fn a_ruled_request_is_held_to_the_meet_of_its_labels_and_its_rule() {
     assert_eq!(shares(GOLD, &[0, 1, 4]), Err(NONE_CARRIES));
     assert_eq!(shares(ZONED, &[0]), Ok([0, 0, 0, 0, 8, 0]));
     assert_eq!(shares(ZONED, &[0, 4]), Err(NONE_CARRIES));
+}
+
+/// A request its host holds to no place is decided where it stands: for
+/// the decision's time its places are the list's own cut for its
+/// binding's labels, and it is given back as it was made, held to no
+/// place. A request its host holds to places of its own is decided as a
+/// copy held to the meet of the two, and keeps the places its host
+/// stated. Either pick carries the labels.
+#[test]
+fn a_labelled_bindings_request_is_given_back_as_it_was_made() {
+    let engine = labelled();
+    let published = PublishedList::new(six());
+    let members = engine.members_of(published.lent());
+    let document = engine.in_force();
+    let own = engine.under(&document);
+    let now = Instant::now();
+    let asked = |seed| {
+        let facts = RequestFacts {
+            model: GOLD,
+            seed,
+            ..RequestFacts::default()
+        };
+        Request::of(b"labelled", facts)
+    };
+    let first = |decision: Decision| {
+        let pick = decision.pick().expect("a worker carries the labels");
+        pick.targets
+            .as_slice()
+            .first()
+            .map(|target| target.position)
+    };
+    // The gold workers stand at 0, 1 and 4, and the host's own places
+    // meet them at 1 alone.
+    let stated = [1, 2, 3];
+    for seed in 0..6 {
+        let maker = asked(seed);
+        let (mut request, mut said) = (asked(seed), None);
+        let decision = labels_road::decide(
+            own,
+            &mut request,
+            members,
+            &maker,
+            None,
+            None,
+            now,
+            &mut said,
+        );
+        let at = first(decision);
+        assert!(matches!(at, Some(0 | 1 | 4)), "{at:?}");
+        assert_eq!(request.constraints.places, None);
+
+        request.constraints.places = Some(&stated);
+        let decision = labels_road::decide(
+            own,
+            &mut request,
+            members,
+            &maker,
+            None,
+            None,
+            now,
+            &mut said,
+        );
+        assert_eq!(first(decision), Some(1));
+        assert_eq!(request.constraints.places, Some(&stated[..]));
+    }
 }
 
 /// A request with no key under a labelled binding whose profile leaves it

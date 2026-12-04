@@ -2145,6 +2145,13 @@ impl LendsLists for Made<'_, '_> {
 }
 
 impl Made<'_, '_> {
+    /// The lists the ask is lent, where they stand
+    /// ([`LendsLists::workers`] hands the same lists by value): the pass
+    /// that decides a pair reads its two lists of them and copies none.
+    pub(super) fn lists(&self) -> &WorkerLists<'_> {
+        self.lists
+    }
+
     /// The ticket the request's host hands back with it, at the ticket's
     /// turn ([`PlaceRequest::ticket`]).
     pub(super) fn ticket(&self) -> Option<Ticket> {

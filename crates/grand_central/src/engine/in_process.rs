@@ -2175,10 +2175,12 @@ impl Loaded<'_, '_> {
         }
         let mut request = self.made(maker);
         let later = request.constraints.decode_later;
-        let decided = match (request.facts.phase, maker.workers()) {
-            // A single, and a request of a phase its plan pairs no side of:
-            // one profile over its host's one list.
-            (phase, WorkerLists::Single(lent)) if self.stands_alone(request.facts.model, phase) => {
+        // A single, and a request of a phase its plan pairs no side of: one
+        // profile over its host's one list. The list is asked for by
+        // itself, ahead of a pair's two: matched beside them, a single
+        // request copied its maker's lists whole to read its one.
+        if let WorkerLists::Single(lent) = maker.workers() {
+            if self.stands_alone(request.facts.model, request.facts.phase) {
                 // The engine's own value of the list the request was made
                 // for: a maker may name its list while it makes the
                 // request. The cell the pick asked is not asked again.
@@ -2215,9 +2217,25 @@ impl Loaded<'_, '_> {
                 sample::whole(self, maker, &request, now, whole.as_ref(), None);
                 return Ok(None);
             }
+        }
+        // A request the engine's own call made (`late`) is the maker
+        // itself, and lends its lists where they stand
+        // ([`Made::lists`]). A maker asked for them hands them by value:
+        // the whole record of its lists, written once more a pair.
+        let own;
+        let lists = match late {
+            Some(made) => made.lists(),
+            None => {
+                own = maker.workers();
+                &own
+            }
+        };
+        let decided = match (request.facts.phase, lists) {
             // A pair is decided at its prefill, over its host's two
             // lists. An encode request's three hand its pair's two: a
-            // request that states no item here is its pair's alone.
+            // request that states no item here is its pair's alone. The
+            // two lists are read where the maker's answer stands: bound
+            // by value, they were copied into the arm once more.
             (
                 Phase::Prefill,
                 WorkerLists::Pair(lists) | WorkerLists::Encode(EncodeLists { pair: lists, .. }),
@@ -2235,7 +2253,7 @@ impl Loaded<'_, '_> {
                 let unread = late.is_some() && !self.document.reads_best_rows();
                 pair::decided(
                     self,
-                    &lists,
+                    lists,
                     &mut request,
                     loads,
                     now,
