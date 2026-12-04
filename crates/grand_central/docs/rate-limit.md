@@ -143,7 +143,7 @@ All tenants together may send thirty million tokens a minute: that limit is only
   The gateway's limiter counts the same way, so one number means one thing in both.
 
 - **One charge a request.**
-  It falls at the request's first decision, or ahead of the one pick that decides its place.
+  It falls at the request's first decision, or ahead of the one pick or the draw that decides its place.
   A retry, a ticket's turn and a pair's decode charge nothing, and a shadow charges nothing.
   A canary's request is charged once, under its binding's admission.
 
@@ -361,8 +361,9 @@ The request still charges every other limit that has room, so a limit under tria
 ## Cost
 
 - **With no limit written**, no instruction more: that is the bar.
-  A model under a limit takes the engine's whole decision for every request, as under a hold, but for one kind of spec.
+  A model under a limit takes the engine's whole decision for every request, as under a hold, but for two kinds of spec.
   Where one pick decides every single place of the spec but for a limit with no line, a plain request is charged and then picked.
+  Where a draw of two workers decides every such place but for the limit, a plain request is charged and then drawn.
   A host that asks for one pick of a picker gets none for that model.
 
 - **A request under a limit** pays at its first decision alone: one lookup of its counter for each limit, then the refill, two compares and two subtractions.
