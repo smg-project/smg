@@ -338,20 +338,20 @@ impl Step3VLProcessor {
             if let Some((bytes, limit)) =
                 transforms::buffer_over_decoder_limit(square, square, transforms::RGB_PIXEL_BYTES)
             {
-                return Err(TransformError::ShapeError(format!(
+                return Err(TransformError::UnsupportedGeometry(format!(
                     "a {width}x{height} image pads a {side}x{side} square of {bytes} bytes before its resize, above the {limit} bytes the image decoder admits for one decoded image"
                 )));
             }
         }
         if plan.view.0 == 0 || plan.view.1 == 0 {
-            return Err(TransformError::ShapeError(format!(
+            return Err(TransformError::UnsupportedGeometry(format!(
                 "a {width}x{height} image is {}x{} under the {MAX_IMAGE_SIZE} px cap: no side to resize",
                 plan.view.0, plan.view.1
             )));
         }
         let tokens = plan.num_tokens();
         if tokens > MAX_IMAGE_TOKENS {
-            return Err(TransformError::ShapeError(format!(
+            return Err(TransformError::UnsupportedGeometry(format!(
                 "a {width}x{height} image plans {} crops and {tokens} prompt tokens, above the {MAX_IMAGE_TOKENS} the serving engine publishes as its per-image maximum (a {MAX_IMAGE_SIZE}x{MAX_IMAGE_SIZE} image's; a larger item is admitted only under its batched-token budget, a deployment setting)",
                 plan.num_patches()
             )));
@@ -992,11 +992,23 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("3024x0"), "{error}");
-        // The preprocessing refuses the same images, before any tensor is built.
+        // The preprocessing refuses the same images, before any tensor is
+        // built, as the request's geometry.
         let thin = DynamicImage::new_rgb8(6048, 64);
-        assert!(processor.preprocess(&[&thin]).is_err());
+        assert!(matches!(
+            processor.preprocess(&[&thin]),
+            Err(TransformError::UnsupportedGeometry(_))
+        ));
         let edge = DynamicImage::new_rgb8(96_768, 32);
-        assert!(processor.preprocess(&[&edge]).is_err());
+        assert!(matches!(
+            processor.preprocess(&[&edge]),
+            Err(TransformError::UnsupportedGeometry(_))
+        ));
+        let collapsed = DynamicImage::new_rgb8(100_000, 32);
+        assert!(matches!(
+            processor.preprocess(&[&collapsed]),
+            Err(TransformError::UnsupportedGeometry(_))
+        ));
     }
 
     #[test]
@@ -1047,7 +1059,13 @@ mod tests {
         // The preprocessing refuses them before the square is allocated.
         for (width, height) in [(100_000, 31), (65_535, 31), (31, 100_000)] {
             let strip = DynamicImage::new_rgb8(width, height);
-            assert!(processor.preprocess(&[&strip]).is_err(), "{width}x{height}");
+            assert!(
+                matches!(
+                    processor.preprocess(&[&strip]),
+                    Err(TransformError::UnsupportedGeometry(_))
+                ),
+                "{width}x{height}"
+            );
         }
     }
 }

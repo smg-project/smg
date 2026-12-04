@@ -367,7 +367,7 @@ impl Params {
         let (rows, columns) = (tile_h / self.patch, tile_w / self.patch);
         let max_patches = self.max_patches();
         if rows * columns > max_patches {
-            return Err(TransformError::ShapeError(format!(
+            return Err(TransformError::UnsupportedGeometry(format!(
                 "a lfm2_vl tile of {rows} x {columns} patches exceeds {max_patches}"
             )));
         }
