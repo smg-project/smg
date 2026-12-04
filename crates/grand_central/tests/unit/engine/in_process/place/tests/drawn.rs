@@ -2,7 +2,10 @@
 //! maker ([`drawn_ahead`]): which documents have the call ask that draw
 //! first, that the place is the one the decision over the request's bare
 //! facts names first at one seed, over every kind of list, and which
-//! requests are asked their decision as under any document.
+//! requests are asked their decision as under any document. The cases of
+//! a document that matches by a fact of the request stand apart
+//! ([`by_request`]): there the draw is under the binding a request's own
+//! facts find.
 
 use std::collections::BTreeSet;
 
@@ -17,6 +20,8 @@ use crate::{
     },
     tracking::lease::TransportClass,
 };
+
+mod by_request;
 
 /// The `power_of_two` preset as it stands, for a case to edit: its picker
 /// draws two rows for every request, and its count of sends is all that

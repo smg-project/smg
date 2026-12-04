@@ -1973,6 +1973,14 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    It is asked under the size a decision asks its own draw from (step 7) too: with every row kept the draw's pick of a seed is the pass's at any size.
    Over any other list, and where that draw names no worker, the decision runs whole at that seed and its first worker takes the request.
    The worker is read once: one that leaves ready between that read and the call's answer is handed, as under a pick, and no alternate stands behind it.
+
+   A document a binding of which asks a fact of the request in its `match` is asked that draw too, where every single place is such a place but for its match and the document's `view` lists no header.
+   The binding of each single place states no sessions rule and names no shadow, no canary, no label and no admission that is on.
+   No single decision of the document reads who holds a prompt: under a binding that says `override: allowed`, that counts every profile.
+   The call states what a match reads of a plain request with no request built: its model, its phase, its tenant, its priority band and its prompt's size.
+   The binding those facts find names the profile that draws the place.
+   Where the draw is not asked, the decision runs whole over the same facts, under the same binding.
+   A request no binding takes is built and declined as before.
 4. **The binding.**
    The first binding in document order whose model pattern and phase match gives the plan and the profile.
    No match is a refusal, `PolicyDeclined`, naming `binding`.

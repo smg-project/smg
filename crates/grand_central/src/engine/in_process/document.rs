@@ -143,6 +143,20 @@ pub(in crate::engine) struct InForce {
     /// a list ([`SingleFirst`]), read once, here: that call tests this word
     /// and no other of the document ahead of its first ask.
     pub(super) single_first: SingleFirst,
+    /// Whether the draw that call asks first ([`SingleFirst::Drawn`]) is
+    /// asked by the binding a request's own facts find: a binding of the
+    /// document states a fact of the request in its `match`, and every
+    /// single place is drawn but for its match
+    /// ([`Engine::singles_drawn_by_request`](crate::engine::Engine::singles_drawn_by_request)).
+    /// Read once, here. The call reads it behind a list's word that names
+    /// no profile for the request's model alone: a model one binding takes
+    /// whole is drawn by its list's word, as under any document that draws
+    /// first. The document's view shows no header, so the facts that find
+    /// a binding are a request's own, with no list of headers made. And
+    /// no single decision of the document reads who holds a prompt, which
+    /// a list's bare word asks of its document too: the draw names no
+    /// holder.
+    pub(super) drawn_by_request: bool,
     /// The profiles' labels, by their positions in the document
     /// ([`Self::label_at`]): a labelled model's policy, and any other
     /// profile's name ([`labels::of`]), as strings that live as long as
@@ -377,15 +391,19 @@ pub(super) enum SingleFirst {
     /// The request's place by its picker's draw of two rows, ahead of the
     /// request's maker: that draw decides every single place the document
     /// names ([`Engine::singles_drawn`](crate::engine::Engine::singles_drawn)),
+    /// or decides each for the requests its binding takes, under a match
+    /// by a fact of the request ([`InForce::drawn_by_request`]),
     /// no binding names a source of a routing value
     /// ([`AppliedSpec::names_key_source`]), so no request states a key,
     /// and a count of sends is all that takes a word of a lease
     /// ([`InForce::owes_sends_alone`]), so the place owes its send and
     /// nothing of a plain request is built for it. Where the draw is not
     /// asked of a list, or names no worker, the decision the request's
-    /// bare facts are given names the place, with no request made. A
-    /// request that is not plain, or that states a route's rule, is asked
-    /// a decision.
+    /// bare facts are given names the place, with no request made. Under
+    /// a match by a fact of the request those facts state what a match
+    /// reads too, and that decision finds the request's binding by them.
+    /// A request that is not plain, or that states a route's rule, is
+    /// asked a decision.
     Drawn,
 }
 
@@ -474,11 +492,24 @@ impl InForce {
             && !hears.contains(EventKind::Issued);
         let leases_or_samples = hears.intersects(EventSet::LEASE) || samples;
         let owes_sends_alone = engine.owes_sends_alone();
+        let draws = owes_sends_alone && !spec.names_key_source();
+        // Under a match by the request each single place is drawn for the
+        // requests its binding takes. What finds a binding is stated with
+        // no request made where the view shows no header. And what a
+        // list's bare word asks of a model (`bare_stands`) is asked of the
+        // document: no source of a routing value (`draws`), and no single
+        // decision that reads who holds a prompt. A binding that says
+        // `override: allowed` states every profile's needs there, a
+        // profile's that no single place names too.
+        let drawn_by_request = draws
+            && engine.singles_drawn_by_request()
+            && spec.view_headers().next().is_none()
+            && !super::singles_read_holders(&spec);
         let single_first = if spec.names_target() {
             SingleFirst::Target
         } else if !leases_or_samples && engine.singles_alone() {
             SingleFirst::Place
-        } else if owes_sends_alone && !spec.names_key_source() && engine.singles_drawn() {
+        } else if draws && (engine.singles_drawn() || drawn_by_request) {
             SingleFirst::Drawn
         } else {
             SingleFirst::Decision
@@ -489,6 +520,7 @@ impl InForce {
             leases_or_samples,
             owes_sends_alone,
             single_first,
+            drawn_by_request,
             labels: labels::of(&spec),
             signals: needs.signal_cells,
             labels_road: holds_labels || admits,

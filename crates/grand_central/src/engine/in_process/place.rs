@@ -1264,28 +1264,16 @@ impl<'r, 'a> Made<'r, 'a> {
     /// nothing else: its model, its phase, its tenant, its priority band,
     /// the headers the view shows and the prompt's size. Each is stated as
     /// the request's making states it ([`RequestMaker::make`]): the
-    /// headers are the list that making takes, and the size is the count
-    /// of the prompt's token ids, else its text's length in bytes. No
-    /// block is hashed and no character of a text is counted: no match
-    /// reads either. So the binding these facts find is the one the
-    /// request's decision finds by the facts made, with no request made
-    /// for the lookup. A match reads no key and nothing a key changes, so
-    /// the facts are stated ahead of the request's keys too
-    /// ([`Self::sources_by_request`]).
+    /// headers are the list that making takes, and the rest is what the
+    /// request states of it by itself ([`matched_of`]). So the binding
+    /// these facts find is the one the request's decision finds by the
+    /// facts made, with no request made for the lookup. A match reads no
+    /// key and nothing a key changes, so the facts are stated ahead of the
+    /// request's keys too ([`Self::sources_by_request`]).
     fn matched(&self, spec: &AppliedSpec) -> RequestFacts<'_> {
-        let request = self.request;
-        let prompt = request.prompt;
         RequestFacts {
-            model: request.model,
-            phase: request.phase(),
-            tenant: request
-                .tenant
-                .map_or_else(|| Identity::hashed(request.tenant_hash), Identity::plain),
-            priority: request.priority,
             headers: self.shown_unkeyed(spec),
-            prompt_tokens: prompt_tokens_of(prompt.tokens),
-            prompt_bytes: prompt_bytes_of(prompt.tokens, prompt.text),
-            ..RequestFacts::default()
+            ..matched_of(self.request)
         }
     }
 
@@ -1729,6 +1717,35 @@ impl Places {
         } else {
             &self.spilled
         }
+    }
+}
+
+/// What a binding's match reads of `request` but for the headers a view
+/// shows, in facts that hold nothing else: its model, its phase, its
+/// tenant, its priority band and the prompt's size. Each is stated as the
+/// request's making states it ([`RequestMaker::make`]): the size is the
+/// count of the prompt's token ids, else its text's length in bytes. No
+/// block is hashed and no character of a text is counted: no match reads
+/// either.
+///
+/// The one statement of them. A request made states the view's headers
+/// beside these ([`Made::matched`]), and a debug build holds its made
+/// facts to the same binding ([`Made::found_alike`]). A draw ahead of a
+/// making reads these alone, under a view that shows no header
+/// ([`drawn_ahead`]).
+#[inline]
+fn matched_of<'a>(request: &PlaceRequest<'a>) -> RequestFacts<'a> {
+    let prompt = request.prompt;
+    RequestFacts {
+        model: request.model,
+        phase: request.phase(),
+        tenant: request
+            .tenant
+            .map_or_else(|| Identity::hashed(request.tenant_hash), Identity::plain),
+        priority: request.priority,
+        prompt_tokens: prompt_tokens_of(prompt.tokens),
+        prompt_bytes: prompt_bytes_of(prompt.tokens, prompt.text),
+        ..RequestFacts::default()
     }
 }
 
@@ -3510,6 +3527,18 @@ fn behind_pick<'a>(
 /// not plain, one that states a rule, and one of a model the document
 /// names no place for.
 ///
+/// A model whose requests find their bindings by their own facts has no
+/// word of its list. Under a document that draws each of its single
+/// places but for its binding's match
+/// ([`InForce::drawn_by_request`](super::document::InForce::drawn_by_request)),
+/// such a request is drawn under the binding it finds. The binding is
+/// found by what a match reads of the request, with no request made
+/// ([`matched_of`]), by the one lookup a decision of those facts runs.
+/// Those facts are handed to the draw, with the seed and the budget a
+/// bare request's are given. So where the draw is not asked of the list,
+/// or names no worker, the whole decision finds the same binding by them.
+/// A request no binding takes is asked its decision, as before.
+///
 /// Out of line, behind [`first_ahead`]: that test holds no frame of this
 /// ask, so a request that names its worker pays the test alone.
 #[inline(never)]
@@ -3527,19 +3556,38 @@ fn drawn_ahead<'a>(
         // Every single place of such a document is drawn and none names a
         // source of a routing value, so a list's word is the bare one
         // wherever it has one ([`PoolMembers::alone`]): a model no binding
-        // names has none.
+        // names has none, and neither has a model whose requests find
+        // their bindings by their own facts.
         let word = members.alone(&engine.document.spec, request.model);
-        let Some((profile, _)) = word else {
-            return Ok(None);
-        };
-        let now = Instant::now();
-        let mut facts = RequestFacts {
-            model: request.model,
-            phase: plain.phase,
-            budget_micros: super::budget::shown(request.budget_micros),
-            seed: fresh_seed(),
-            prompt_tokens: plain.prompt_tokens,
-            ..RequestFacts::default()
+        let now;
+        let mut facts;
+        let profile = if let Some((profile, _)) = word {
+            now = Instant::now();
+            facts = RequestFacts {
+                model: request.model,
+                phase: plain.phase,
+                budget_micros: super::budget::shown(request.budget_micros),
+                seed: fresh_seed(),
+                prompt_tokens: plain.prompt_tokens,
+                ..RequestFacts::default()
+            };
+            profile
+        } else {
+            // Behind a word that says none, and there alone, the binding
+            // the request's own facts find names the profile. A request
+            // no binding takes draws no seed and reads no clock here.
+            if !engine.document.drawn_by_request {
+                return Ok(None);
+            }
+            facts = matched_of(request);
+            let found = engine.document.spec.engine().drawn_profile_of(&facts);
+            let Some(profile) = found else {
+                return Ok(None);
+            };
+            facts.budget_micros = super::budget::shown(request.budget_micros);
+            facts.seed = fresh_seed();
+            now = Instant::now();
+            profile
         };
         let first = engine.place_drawn(members, profile, &mut facts, now);
         Ok(Some((first, profile, now)))
