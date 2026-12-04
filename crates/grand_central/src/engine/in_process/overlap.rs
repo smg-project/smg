@@ -125,6 +125,7 @@ use crate::{
         affinity_feed::Feed,
         decision::{Decision, Overlap, Target},
         decision_engine::{TextKey, TokenKey},
+        framework::NamedBy,
         lease_events,
         prompt_hashes::PromptHashes,
         view::{
@@ -1196,6 +1197,13 @@ pub struct PoolAffinity {
     /// table of the list is read, then no ([`NO_TREE`]) until a table
     /// finds the side such a tree, and yes from there on ([`A_TREE`]).
     trees: AtomicU8,
+    /// What is kept of the list for each later set of rows the document's
+    /// profiles read ([`Self::of_rows`]): made empty at the first request
+    /// of such a set, and never made under a document that names none.
+    later: OnceLock<Box<[PoolAffinity]>>,
+    /// Whose words the table is read by: zero for the list's own table,
+    /// read by its model's, and a later set's word for that set's.
+    by: u16,
 }
 
 /// A list's word of its side's trees ([`PoolAffinity::trees`]): the list's
@@ -1476,6 +1484,36 @@ fn count(blocks: usize) -> u32 {
     u32::try_from(blocks).unwrap_or(u32::MAX)
 }
 
+/// What the match of a lent token tree counts behind its key's marker, in
+/// tokens: the match's size, then the entry's. A key that states no unit
+/// is of token ids, and an id is a token. Under a unit
+/// ([`TokenKey::page_tokens`]) each whole page behind the marker's pages
+/// stands for that many tokens, by one rule for both counts: the pages
+/// the ids fill, less the marker's. A page the marker ends inside is the
+/// marker's, and a last page the ids do not fill is none, as the tree
+/// holds none of it. Both walks of a lent tree count by this.
+#[inline]
+fn tokens_behind(
+    sent: &TokenTree,
+    key: &TokenKey<'_>,
+    found: &kv_index::TokenMatchResult,
+) -> (usize, usize) {
+    let matched = found.matched_token_count.saturating_sub(key.marker);
+    let of = found.input_token_count.saturating_sub(key.marker);
+    match key.page_tokens as usize {
+        0 => (matched, of),
+        unit => {
+            let page = sent.page_size().max(1);
+            let marker = key.marker.div_ceil(page);
+            let behind = |ids: usize| (ids / page).saturating_sub(marker).saturating_mul(unit);
+            (
+                behind(found.matched_token_count),
+                behind(found.input_token_count),
+            )
+        }
+    }
+}
+
 /// A list's workers by the fingerprint of their address, each with its row,
 /// ascending: where a worker stands that a tree or a placement map names by
 /// its address ([`Table::rows_at`]).
@@ -1503,7 +1541,12 @@ impl Table {
     /// that holds none the table names no warming row. Nor does the table
     /// of a reader of its holders in a tree alone ([`Self::tree_alone`]),
     /// whatever the index holds.
-    fn read(asked: &Asked<'_>) -> Self {
+    ///
+    /// The list's own table is read by its model's words. The table of a
+    /// later set of rows (`LATER`) is read by `by`, the words of that
+    /// set's profiles, where a profile's words name a table. The two are
+    /// two instances: the first holds no test of the second's.
+    fn read<const LATER: bool>(asked: &Asked<'_>, by: Option<&NamedBy>) -> Self {
         let Asked {
             affinity,
             spec,
@@ -1514,7 +1557,9 @@ impl Table {
             now,
         } = *asked;
         let engine = spec.engine();
-        let cap = match engine.affinity_rows_cap(model, phase) {
+        let by = if LATER { by } else { None };
+        let cap = by.map_or_else(|| engine.affinity_rows_cap(model, phase), |by| by.cap);
+        let cap = match cap {
             u32::MAX => usize::MAX,
             cap => cap as usize,
         };
@@ -1583,7 +1628,10 @@ impl Table {
         let named = named.as_deref().unwrap_or(registered);
         let settings = spec.index_for(named);
         let hash = settings.kind == IndexKind::Hash;
-        let record = engine.pool_record_for(model, phase);
+        let record = by.map_or_else(
+            || engine.pool_record_for(model, phase),
+            |by| by.sent.then_some(by.sent_alone),
+        );
         let lent = affinity.indexes.get();
         // Under a hash index the host is asked for its placement map of
         // the place, here and nowhere else, where the profile reads who a
@@ -1706,7 +1754,7 @@ impl Table {
             // block: the classic policy books a dispatch on that road
             // alone, beside that index, and its hash index books none.
             let timed = !hash && table.holds;
-            let within = engine.accounting_for(model, phase);
+            let within = by.map_or_else(|| engine.accounting_for(model, phase), |by| by.accounting);
             table.reader = Reader::of(alone, within, timed);
             let side_alone = engine.side_reads_sent_alone(model, phase);
             let within = engine.side_accounting(model, phase);
@@ -1723,7 +1771,10 @@ impl Table {
             if single {
                 // A reader of its holders in a tree alone is named nothing
                 // by the index: its tree is asked for beside an index too.
-                table.tree_alone = engine.reads_tree_alone_for(model, phase);
+                table.tree_alone = by.map_or_else(
+                    || engine.reads_tree_alone_for(model, phase),
+                    |by| by.tree_alone,
+                );
             }
             if (single || table.side_lent) && (!table.holds || table.tree_alone) {
                 table.sent = lent.and_then(|indexes| indexes.token_tree(named, phase));
@@ -1750,7 +1801,8 @@ impl Table {
         // and no warming row joins its picker's draw. A pair's side reads
         // the list's column, which its stage rules by age and size.
         let warms = table.holds && !table.tree_alone;
-        if let Some(rule) = engine.pool_rule_for(model, phase).filter(|_| warms) {
+        let rule = by.map_or_else(|| engine.pool_rule_for(model, phase), |by| by.rule);
+        if let Some(rule) = rule.filter(|_| warms) {
             let (mut level, mut warming) = (Vec::new(), Vec::new());
             table.ruled = rule.list_warming_rows_grown(
                 &sizes,
@@ -2247,19 +2299,44 @@ impl Table {
         })
     }
 
+    /// Whether a request of token ids holds no whole block: it carries one
+    /// hash, and its host counted fewer ids than one block holds. The size
+    /// is the one that hashed the prompt: the request's own where it states
+    /// one, else the view's ([`RequestFacts::block_size_or`]). The size a
+    /// host's index knows by then is not asked. Such a request's one hash
+    /// is of what it has, which is no block's hash. A request whose host
+    /// states no count of its ids is read as holding a block, and so is
+    /// one that carries a second hash, whatever count its host states.
+    fn under_one_block(&self, facts: &RequestFacts<'_>) -> bool {
+        // The count of hashes stands first: a request that carries a
+        // second hash pays one test here.
+        facts.block_hashes.len() < 2
+            && facts.hash_kind == HashKind::Token
+            && facts.prompt_tokens != 0
+            && facts.prompt_tokens < facts.block_size_or(self.block)
+    }
+
     /// The request's keys of the record of sent prefixes into `keys`: one
-    /// a block ([`PrefixPredictor::fold_into`]). Under a hash index they
-    /// are one a boundary of the view the request reaches, the fold through
-    /// the boundary's last whole block ([`Self::depths`]), as a
+    /// a block ([`PrefixPredictor::fold_into`]). Under either kind of
+    /// index a request of token ids that holds no whole block has no key
+    /// ([`Self::under_one_block`]): the classic policy's tree stores a
+    /// prompt's whole pages and none of a prompt under one page, its
+    /// accounting keys a prompt's whole blocks, and its placement map keys
+    /// no prompt shorter than its first boundary. Under a hash index the
+    /// keys are one a boundary of the view the request reaches, the fold
+    /// through the boundary's last whole block ([`Self::depths`]), as a
     /// consistent-hash stage keys a prefix: the heads the classic policy
     /// keys its placement map by. A boundary counts in whole blocks, where
     /// the classic policy asks for its every token. A request of token ids
     /// reaches a boundary that holds a whole block where it carries a hash
     /// for each block under it. A request that carries fewer hashes than
     /// the first depth counts has no key, and neither has one hashed by
-    /// windows of its text, since such an index keys token ids: the record
-    /// names it nobody and takes no placement for it.
+    /// windows of its text, since such an index keys token ids. The record
+    /// names a request with no key nobody and takes no placement for it.
     fn fold_keys(&self, keys: &mut Vec<u64>, facts: &RequestFacts<'_>) {
+        if self.under_one_block(facts) {
+            return keys.clear();
+        }
         let hashes = facts.block_hashes;
         let Some(boundaries) = self.boundaries.as_deref() else {
             return PrefixPredictor::fold_into(keys, facts.namespace_seed, hashes);
@@ -3176,7 +3253,7 @@ struct Asked<'a> {
 /// record holds for every worker.
 ///
 /// `token_key` names the request's entry in the host's token tree of sent
-/// prefixes ([`TokenKey`]), given the tree's page in tokens. It is called
+/// prefixes ([`TokenKey`]), given the tree's page in ids. It is called
 /// at most once. Under a tree index it is called only where the host lends
 /// the place such a tree ([`CacheIndexes::token_tree`]): its profile reads
 /// a record of sent prefixes and is named rows, and the model has no index
@@ -3270,10 +3347,16 @@ pub fn decide<'p>(
 ) -> Decision {
     // Under a document a binding of which matches by a fact of the request
     // a request is named its holders where the profile that decides it
-    // reads them, and any other takes the whole pass here.
+    // reads them, from the table of that profile's rows, and any other
+    // takes the whole pass here.
     let engine = spec.engine();
-    if engine.matches_requests() && !engine.names_holders(facts) {
-        return decide(facts);
+    let mut pool = pool;
+    if engine.matches_requests() {
+        let rows = engine.names_holders(facts);
+        if rows == 0 {
+            return decide(facts);
+        }
+        pool = pool.of_rows(rows, spec);
     }
     let hashed = || None;
     // No test of the pass's is handed here: a naming stands as made.
@@ -3551,7 +3634,7 @@ fn walk_side<'w>(
     };
     sent.match_and_insert_with(&key.tokens, |found| {
         // The marker is no part of the prompt.
-        let matched = found.matched_token_count.saturating_sub(key.marker);
+        let (matched, _) = tokens_behind(sent, key, found);
         let blocks = table.blocks_of(matched, facts);
         table.fill_sent(&found.matched_tenants, blocks, workers, facts, column);
         next(column.rows(), decided);
@@ -4070,6 +4153,43 @@ impl PoolAffinity {
         self.trees.load(Ordering::Relaxed) == A_TREE
     }
 
+    /// What is kept of the list for the rows a request is named its
+    /// holders from, by the request's word of them
+    /// ([`Engine::names_holders`]): the list's own table under 2, and
+    /// above it the table of that later set of rows. Under a document a
+    /// binding of which matches by a fact of the request, two profiles
+    /// may read rows of their own for one model's requests, and each
+    /// such set has a table of its own beside the list.
+    ///
+    /// [`Engine::names_holders`]: crate::engine::Engine::names_holders
+    #[inline(always)]
+    pub(super) fn of_rows(&self, rows: u16, spec: &AppliedSpec) -> &Self {
+        if rows > 1 {
+            self.later(rows, spec)
+        } else {
+            self
+        }
+    }
+
+    /// [`Self::of_rows`] for a later set. The list keeps one value for
+    /// each set the document's profiles read, all made empty at the first
+    /// request of one, and each read as its own requests ask. A word no
+    /// set of the document has answers the list's own. Out of line: a
+    /// request named from the list's own table never comes here.
+    #[cold]
+    #[inline(never)]
+    fn later(&self, rows: u16, spec: &AppliedSpec) -> &Self {
+        let later = self.later.get_or_init(|| {
+            let sets = 2..=spec.engine().most_rows();
+            sets.map(|by| Self {
+                by,
+                ..Self::default()
+            })
+            .collect()
+        });
+        later.get(usize::from(rows) - 2).unwrap_or(self)
+    }
+
     /// Runs `with` over the list's table for the place asked: the one that
     /// stands, or the one this decision reads.
     fn with_table<T>(&self, asked: &Asked<'_>, with: impl FnOnce(&Table) -> T) -> T {
@@ -4104,7 +4224,12 @@ impl PoolAffinity {
     /// The list's word of its side's trees takes what the table found: a
     /// tree found once stands in the word.
     fn read(&self, asked: &Asked<'_>) -> Arc<Table> {
-        let table = Arc::new(Table::read(asked));
+        // The list's own table is read by its model's words, and a later
+        // set's by the words of that set's profiles.
+        let table = Arc::new(match self.by {
+            0 => Table::read::<false>(asked, None),
+            by => Table::read::<true>(asked, asked.spec.engine().rows_named_by(by)),
+        });
         let found = if table.side_tree().is_some() {
             A_TREE
         } else {
@@ -4276,8 +4401,7 @@ impl Table {
             let walk = |over: &mut Over<'_, '_>| {
                 sent.match_and_insert_with(&key.tokens, |found| {
                     // The marker is no part of the prompt, nor of its size.
-                    let matched = found.matched_token_count.saturating_sub(key.marker);
-                    let of = found.input_token_count.saturating_sub(key.marker);
+                    let (matched, of) = tokens_behind(sent, &key, found);
                     let tree = TreeMatch::new(count(matched), count(of));
                     over(&found.matched_tenants, tree, self.blocks_of(matched, facts))
                 });
@@ -4521,6 +4645,9 @@ impl Table {
     /// two ids nor none, and one that reaches no boundary is named nobody
     /// and writes nothing. No index of cache events, no tree and no record
     /// of hashed prefixes is read or written.
+    /// An entry that states a unit for its pages
+    /// ([`TokenKey::page_tokens`]) is named nobody and writes nothing too:
+    /// the map's boundaries count token ids.
     ///
     /// No pick made here states what its worker holds
     /// ([`Overlap::NONE`](crate::engine::Overlap::NONE)), behind a holder,
@@ -4552,6 +4679,11 @@ impl Table {
         // What the request reaches of the map: its ids behind the marker,
         // and the boundaries at most their number.
         let reached = lent.as_ref().and_then(|(placed, key)| {
+            // The map is keyed by token ids: pages that stand for more
+            // than themselves are none.
+            if key.page_tokens != 0 {
+                return None;
+            }
             let ids = key.tokens.get(key.marker..)?;
             let marker = match *key.tokens.get(..key.marker)? {
                 [] => None,

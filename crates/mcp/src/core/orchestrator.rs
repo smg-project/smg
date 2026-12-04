@@ -41,7 +41,8 @@ use dashmap::DashMap;
 use parking_lot::RwLock;
 use rmcp::{
     model::{CallToolRequestParams, CallToolResult},
-    service::{RunningService, ServiceError},
+    service::{ClientInitializeError, RunningService, ServiceError},
+    transport::streamable_http_client::StreamableHttpError,
     RoleClient,
 };
 use rustls::crypto::{ring, CryptoProvider};
@@ -360,13 +361,70 @@ fn default_request_headers() -> reqwest::header::HeaderMap {
     headers
 }
 
-/// Build HTTP client with default headers.
+/// What the connect of a server entry fails with where its server answers a
+/// redirect outside the origin of the entry. It names no address: where a
+/// redirect points is the server's word.
+const REDIRECT_LEAVES_ORIGIN: &str =
+    "a redirect outside the origin of the server entry is not followed";
+
+/// The redirects a server entry's client follows: only those inside the
+/// origin of the address before them (its scheme, host and port), up to the
+/// hop limit of the library's default policy. A redirect to any other address
+/// is an error that reads [`REDIRECT_LEAVES_ORIGIN`], so no header of the
+/// entry reaches it.
+fn same_origin_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let next = attempt.url();
+        let same_origin = attempt.previous().last().is_some_and(|before| {
+            before.scheme() == next.scheme()
+                && before.host_str() == next.host_str()
+                && before.port_or_known_default() == next.port_or_known_default()
+        });
+        let hops = attempt.previous().len();
+        if !same_origin {
+            attempt.error(REDIRECT_LEAVES_ORIGIN)
+        } else if hops > 10 {
+            attempt.error("too many redirects")
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
+/// The failure of a streamable connect. A redirect the entry's client refused
+/// ([`same_origin_redirects`]) reads as the reason the policy gave: the error
+/// of the HTTP library names only the address the redirect came from.
+fn streamable_connect_failed(context: &str, error: &ClientInitializeError) -> McpError {
+    let refused = if let ClientInitializeError::TransportError { error, .. } = error {
+        match error
+            .error
+            .downcast_ref::<StreamableHttpError<reqwest::Error>>()
+        {
+            Some(StreamableHttpError::Client(error)) if error.is_redirect() => {
+                std::error::Error::source(error)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    match refused {
+        Some(reason) => McpError::ConnectionFailed(format!("{context}: {reason}")),
+        None => McpError::ConnectionFailed(format!("{context}: {error}")),
+    }
+}
+
+/// Build the HTTP client of a server entry, with its proxy and headers. It
+/// follows a redirect only inside the origin of the address before it
+/// ([`same_origin_redirects`]); a redirect to another address is an error.
 fn build_http_client(
     proxy_config: Option<&McpProxyConfig>,
     token: Option<&str>,
     custom_headers: &HashMap<String, String>,
 ) -> McpResult<reqwest::Client> {
-    let mut builder = http_client_builder().connect_timeout(Duration::from_secs(10));
+    let mut builder = http_client_builder()
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(same_origin_redirects());
 
     if let Some(proxy_cfg) = proxy_config {
         builder = super::proxy::apply_proxy_to_builder(builder, proxy_cfg)?;
@@ -908,9 +966,9 @@ impl StaticConnector {
 
                 let transport = StreamableHttpClientTransport::with_client(http_client, cfg);
 
-                Box::pin(handler.serve(transport)).await.map_err(|e| {
-                    McpError::ConnectionFailed(format!("initialize streamable client: {e}"))
-                })
+                Box::pin(handler.serve(transport))
+                    .await
+                    .map_err(|e| streamable_connect_failed("initialize streamable client", &e))
             }
         }
     }
@@ -2104,9 +2162,9 @@ impl McpOrchestrator {
                                     cfg_http,
                                 );
 
-                                Box::pin(().serve(transport)).await.map_err(|e| {
-                                    McpError::ConnectionFailed(format!("streamable: {e}"))
-                                })
+                                Box::pin(().serve(transport))
+                                    .await
+                                    .map_err(|e| streamable_connect_failed("streamable", &e))
                             }
                             McpTransport::Sse { .. } => Err(sse_unsupported(&cfg.name)),
                             McpTransport::Stdio { .. } => Err(McpError::Transport(

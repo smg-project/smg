@@ -567,6 +567,58 @@ fn a_shadow_beside_a_decision_without_a_lease_is_counted_by_its_caller() {
     assert!(unshadowed.in_force().shadow_tables().get().is_none());
 }
 
+/// Under a document that matches by a fact of the request a shadow is its
+/// binding's, and the entry that issues no lease answers its word as the
+/// leasing entry counts it: the entry a controller's deciding thread asks.
+/// Here long prompts are the first binding's, which names no shadow, and
+/// every other request is the second's, which names one. A short prompt's
+/// decision answers the shadow's word under the second binding's position,
+/// and its caller counts it there. A long prompt's answers none. The
+/// leasing entry counts a short prompt's shadow by itself, under the same
+/// position.
+#[test]
+fn a_shadow_beside_a_request_match_is_answered_by_the_entry_that_issues_no_lease() {
+    let text = r#"{"apiVersion":"smg.policy/v1",
+        "profiles":{
+          "live":{"filter":["healthy"],"pick":"round-robin"},
+          "rest":{"filter":["healthy"],"pick":"round-robin"},
+          "twin":{"filter":["healthy"],"pick":"random"}},
+        "bindings":[
+          {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"rest"},
+          {"match":{"model":"*"},"profile":"live","shadow":"twin"}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    let engine = engine_of(document, &StageRegistry::builtin());
+    let list = pool(3);
+    let members = PublishedList::new(Arc::clone(&list));
+    let sized = |seed: u64, tokens: u32| {
+        let mut request = request(seed);
+        request.facts.prompt_tokens = tokens;
+        request
+    };
+    let counted = |binding: u32| kinds_at(&engine, binding).iter().sum::<u64>();
+
+    let short = Asks::of(sized(7, 0), Some(&members));
+    let answer = engine.decide_without_lease(&short, Instant::now());
+    let (decision, said) = answer.expect("a decision");
+    assert!(decision.pick().is_some());
+    let said = said.expect("the shadow's word");
+    assert_eq!(said.binding, 1, "the request's own binding");
+    assert_eq!(counted(1), 0, "nothing counted yet");
+    engine.count_shadow(Some(said));
+    assert_eq!((counted(0), counted(1)), (0, 1));
+
+    let long = Asks::of(sized(7, 8), Some(&members));
+    let answer = engine.decide_without_lease(&long, Instant::now());
+    let (decision, said) = answer.expect("a decision");
+    assert!(decision.pick().is_some());
+    assert_eq!(said, None, "the first binding names no shadow");
+
+    // The leasing entry counts by itself.
+    let _ = placed(&engine, &list, sized(8, 0));
+    let _ = placed(&engine, &list, sized(8, 8));
+    assert_eq!((counted(0), counted(1)), (0, 2));
+}
+
 /// A shadow's word is counted in the tables of the document its decision
 /// ran under, also where another document was put in force between the
 /// decision and its caller's filing: the caller counts through the value

@@ -384,6 +384,77 @@ fn a_generation_of_no_member_lends_empty_lists() {
     assert_eq!(replica.objects.unstated(), 0);
 }
 
+/// A controller's holder lends its own number for the runtime of a row
+/// whose registration stated none: the number of the row's runtime over
+/// its transport, the one it tells with the row. A row that states a
+/// runtime is lent that. A holder that numbers no wires lends each row's
+/// statement whole. So does the holder of an engine in its host's own
+/// process, and so does that of a host that follows a controller: its
+/// rows hold the numbers that controller told, and are lent none of them.
+#[cfg(feature = "controller")]
+#[test]
+fn a_controllers_holder_lends_its_own_number_for_a_row_that_states_no_runtime() {
+    use std::collections::BTreeMap;
+
+    use crate::{
+        engine::{view::WireModes, DemandFacts},
+        worker_host::wire_number,
+    };
+
+    // What a holder lends for the runtime of each of three rows, by the
+    // row's address: two that state no runtime, over gRPC and over no wire
+    // named, and one that states its own. Each row holds `told`.
+    let lent_by = |objects: Objects<Members>, told: u32| {
+        let store = MemoryStore::new();
+        let replica = Replica { store, objects };
+        for (url, kind, modes, runtime) in [
+            (SINGLE_0, "vllm", WireModes::GRPC, 0),
+            (SINGLE_1, "", WireModes::NONE, 0),
+            (STRAY, "vllm", WireModes::GRPC, 7),
+        ] {
+            let facts = WorkerFacts {
+                key: url.to_string(),
+                engine: url.to_string(),
+                incarnation: 1,
+                role: Role::Single,
+                models: vec![MODEL.to_string()],
+                dp_size: 1,
+                engine_kind: kind.to_string(),
+                wire_modes: modes,
+                demand_facts: DemandFacts {
+                    runtime,
+                    ..DemandFacts::default()
+                },
+                wire_number: told,
+                ..WorkerFacts::default()
+            };
+            let written = replica
+                .objects
+                .upsert(&replica.store, facts, Registrant::Control);
+            written.expect("the store takes the write");
+        }
+        let generation = replica.generation();
+        let list = replica.objects.lent(&generation, Role::Single);
+        let facts = list.facts.expect("the holder lends facts");
+        let urls = list.workers.iter().map(|worker| worker.url().to_owned());
+        let lent: BTreeMap<String, u32> = urls
+            .zip(facts.iter().map(|fact| fact.demands.runtime))
+            .collect();
+        [SINGLE_0, SINGLE_1, STRAY].map(|url| lent[url])
+    };
+    let holder = || Objects::new(Arc::new(WorkerRegistry::new()));
+    let over_grpc = wire_number("vllm", WireModes::GRPC);
+    let unnamed = wire_number("", WireModes::NONE);
+    assert_ne!(over_grpc, unnamed);
+    assert_eq!(
+        lent_by(holder().numbering_wires(), 0),
+        [over_grpc, unnamed, 7],
+        "a controller's holder"
+    );
+    assert_eq!(lent_by(holder(), 0), [0, 0, 7], "in a host's own process");
+    assert_eq!(lent_by(holder(), over_grpc), [0, 0, 7], "a following host");
+}
+
 /// The cases of an encode request's columns, in a file of their own.
 mod encode;
 /// The cases of a pair's classes, in a file of their own.

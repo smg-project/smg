@@ -14,7 +14,7 @@ use crate::{
 mod matched;
 
 /// The decline of a request that names a profile its binding cannot take.
-const DECLINED: Unplaced = Unplaced::Shed {
+pub(super) const DECLINED: Unplaced = Unplaced::Shed {
     reason: ShedReason::PolicyDeclined,
     emptied_by: PROFILE_OVERRIDE,
     retry_after_secs: 1,
@@ -24,7 +24,7 @@ const DECLINED: Unplaced = Unplaced::Shed {
 /// A spec of three profiles and one binding, written as `binding` says.
 /// `first` takes the first worker of the list, `turns` the next worker in
 /// rotation, and `shade` is `first` under another name.
-fn spec(binding: &str) -> PolicySpec {
+pub(super) fn spec(binding: &str) -> PolicySpec {
     let text = format!(
         r#"{{
             "apiVersion": "smg.policy/v1",
@@ -43,7 +43,7 @@ fn spec(binding: &str) -> PolicySpec {
 /// `document` in the engine of a host that hands the engine the profile a
 /// request names, as its catalog says. Over the stock catalog the
 /// validator refuses a binding that says `override: allowed`.
-fn naming(document: &PolicySpec) -> InProcess {
+pub(super) fn naming(document: &PolicySpec) -> InProcess {
     let catalog = StageRegistry::builtin().naming_profiles();
     let spec = AppliedSpec::validate_in(document, &catalog, &[]);
     InProcess::new(spec.expect("the document validates"))
@@ -211,6 +211,10 @@ fn a_request_that_names_no_other_profile_is_placed_as_place_places_it() {
         assert_eq!(turns.map(|(_, label)| label), ["turns"; 4], "{binding}");
         let places = turns.map(|(at, _)| at);
         assert!(rotates(&places), "{binding}: {places:?} are one rotation's");
+        // A single request keeps no name of its binding's own profile: no
+        // later decision of it reads one.
+        let own = engine.place_overriding(&request, b"turns");
+        assert!(own.is_ok_and(|own| own.named.is_none()), "{binding}");
         // A locked binding ignores a name: another profile's, and no
         // profile's. Its own profile decides.
         let other = engine.place_overriding(&request, b"first");
@@ -253,7 +257,8 @@ fn a_named_request_is_asked_first_what_its_profiles_spec_asks() {
             let in_force = engine.in_force();
             let named = in_force.named(0, name);
             let named = named.expect("a profile the binding can name");
-            named.map_or(in_force.single_first, |(named, _)| named.single_first)
+            let named = named.and_then(|(named, _)| named);
+            named.map_or(in_force.single_first, |named| named.single_first)
         };
         assert_eq!(first(b"turns"), SingleFirst::Place, "{own}");
         assert_eq!(first(b"whole"), SingleFirst::Decision, "{own}");
@@ -325,7 +330,8 @@ fn a_named_profile_keeps_the_specs_stages_and_its_session_pins() {
         .engine()
         .binding_position(MODEL, Phase::Single);
     let named = in_force.named(binding.expect("the binding"), b"turns");
-    let (named, _) = named.ok().flatten().expect("the named profile's spec");
+    let named = named.ok().flatten().and_then(|(named, _)| named);
+    let named = named.expect("the named profile's spec");
     let (own, kept) = (in_force.spec.engine(), named.spec.engine());
     assert_eq!(own.profiles().len(), kept.profiles().len());
     for (own, kept) in own.profiles().iter().zip(kept.profiles()) {

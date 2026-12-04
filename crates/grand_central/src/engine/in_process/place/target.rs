@@ -363,8 +363,8 @@ pub(super) fn single<'a>(
 /// names none, and `Some(None)` where its text is no number
 /// ([`KeySources::target`](crate::document::KeySources::target)).
 pub(super) fn number(spec: &AppliedSpec, request: &PlaceRequest<'_>) -> Option<Option<u32>> {
-    let sources = spec.key_sources_for(request.model, request.phase())?;
-    sources.target_by(&super::ByKeptName(request.headers))
+    let sources = spec.key_sources_by_lookup(request.model, request.phase())?;
+    sources.target_by(&super::ByKeptName::of(request))
 }
 
 /// What holds a pair to the workers its request names: the number

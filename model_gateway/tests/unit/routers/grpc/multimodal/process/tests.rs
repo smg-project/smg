@@ -145,6 +145,94 @@ fn the_pool_queue_wait_is_recorded_on_the_pool_thread() {
     });
 }
 
+/// A request dropped while its task queues behind a busy pool withdraws its
+/// work: at the drop the closure and what it owns are freed, and once the
+/// pool has drained every task has recorded its wait and none ran its work.
+#[test]
+fn a_dropped_request_withdraws_its_queued_pool_work() {
+    use std::{
+        future::Future,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc as std_mpsc,
+        },
+        task::Poll,
+    };
+
+    use tokio::sync::oneshot;
+
+    const PAYLOAD: usize = 65_536;
+    /// Bytes a queued closure owns, taken off the count when they are freed.
+    struct Held(Vec<u8>, Arc<AtomicUsize>);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.1.fetch_sub(self.0.len(), Ordering::SeqCst);
+        }
+    }
+
+    for requests in [8_usize, 64, 512] {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("a runtime");
+        let ran = Arc::new(AtomicUsize::new(0));
+        let recorded = Arc::new(AtomicUsize::new(0));
+        let held = Arc::new(AtomicUsize::new(0));
+        runtime.block_on(async {
+            // The pool's one thread is held, so every task below queues.
+            let (taken_tx, taken_rx) = oneshot::channel();
+            let (release_tx, release_rx) = std_mpsc::channel::<()>();
+            let hold = tokio::task::spawn_blocking(move || {
+                let _ = taken_tx.send(());
+                let _ = release_rx.recv();
+            });
+            taken_rx.await.expect("the hold took the thread");
+
+            for _ in 0..requests {
+                held.fetch_add(PAYLOAD, Ordering::SeqCst);
+                let payload = Held(vec![7_u8; PAYLOAD], Arc::clone(&held));
+                let ran = Arc::clone(&ran);
+                let recorded = Arc::clone(&recorded);
+                let mut request = Box::pin(on_pool_recording(
+                    move || {
+                        ran.fetch_add(1, Ordering::SeqCst);
+                        payload.0.len()
+                    },
+                    move |_waited| {
+                        recorded.fetch_add(1, Ordering::SeqCst);
+                    },
+                ));
+                // Polled once, so its task is queued behind the hold, then dropped.
+                std::future::poll_fn(|cx| {
+                    let _ = request.as_mut().poll(cx);
+                    Poll::Ready(())
+                })
+                .await;
+                drop(request);
+            }
+            assert_eq!(
+                held.load(Ordering::SeqCst),
+                0,
+                "{requests} dropped requests still hold their work"
+            );
+
+            release_tx.send(()).expect("the hold is waiting");
+            hold.await.expect("the hold ran");
+            // One thread and a queue in order: this task runs behind every one above.
+            tokio::task::spawn_blocking(|| ())
+                .await
+                .expect("the marker ran");
+        });
+        assert_eq!(ran.load(Ordering::SeqCst), 0, "withdrawn work ran");
+        assert_eq!(
+            recorded.load(Ordering::SeqCst),
+            requests,
+            "a withdrawn task records its wait all the same"
+        );
+    }
+}
+
 /// The production wiring: `on_pool` records the wait as the `pool_queue`
 /// stage of the model's histogram. The record happens on the pool thread,
 /// so the test reads the binary's one process-wide recorder

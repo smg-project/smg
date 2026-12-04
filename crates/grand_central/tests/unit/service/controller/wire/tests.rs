@@ -69,6 +69,7 @@ fn plain_spec_answers_keep_each_wire_field() {
         applied: Some(applied),
         retained: vec![2, 4],
         writable: true,
+        audit: false,
     });
     assert_eq!(
         status.encode_to_vec(),
@@ -88,6 +89,7 @@ fn plain_spec_answers_keep_each_wire_field() {
         applied: None,
         retained: Vec::new(),
         writable: false,
+        audit: false,
     });
     assert_eq!(
         empty,
@@ -102,7 +104,32 @@ fn plain_spec_answers_keep_each_wire_field() {
         document: b"the source's bytes\n".to_vec(),
         format: Format::Yaml,
         applied,
+        audit: false,
     });
+    // A generation whose document is an audit's says so in the three
+    // places that state a mode: the status, the read call's document and
+    // the event a standby is sent.
+    let audited = || Document {
+        generation: 8,
+        digest,
+        document: b"an audit's bytes\n".to_vec(),
+        format: Format::Yaml,
+        applied,
+        audit: true,
+    };
+    let audit = i32::from(proto::ApplyMode::Audit);
+    let status = super::spec_status(Status {
+        generation: 8,
+        digest: Some(digest),
+        applied: Some(applied),
+        retained: Vec::new(),
+        writable: true,
+        audit: true,
+    });
+    assert_eq!(status.mode, audit);
+    assert_eq!(super::spec_document(audited()).mode, audit);
+    let event = super::generation_event(audited());
+    assert_eq!(event.status.map(|status| status.mode), Some(audit));
     assert_eq!(
         document.encode_to_vec(),
         proto::PolicySpecDocument {
@@ -516,6 +543,32 @@ fn a_frame_keeps_the_number_its_request_names_its_worker_by() {
     assert_eq!(said(Some(7), proto::Phase::Prefill), (false, Some(7)));
     let widest = Some(u32::MAX);
     assert_eq!(said(widest, single), (false, widest));
+}
+
+/// The profile a frame's request names is kept whole, as its bytes came,
+/// and is one of the words few frames say: a frame that names none reads
+/// as none. The longest name is 256 bytes, and a longer one is refused by
+/// the field's name.
+#[test]
+fn a_frame_keeps_the_profile_its_request_names_inside_its_range() {
+    let naming = |name: &[u8]| {
+        let mut frame = full();
+        frame.named_profile = name.to_vec();
+        Checked::new(frame)
+    };
+    let said = |name: &[u8]| {
+        let frame = naming(name).expect("a name inside its range");
+        let kept = frame.named_profile().to_vec();
+        (frame.says_more(), frame.names_profile(), kept)
+    };
+    assert_eq!(said(b""), (false, false, Vec::new()));
+    assert_eq!(said(b"turns"), (true, true, b"turns".to_vec()));
+    assert_eq!(said(&[0xff, 0]), (true, true, vec![0xff, 0]));
+    let longest = vec![b'n'; 256];
+    assert_eq!(said(&longest), (true, true, longest.clone()));
+    let longer = [longest, vec![b'n']].concat();
+    let refused = naming(&longer).err();
+    assert_eq!(refused, Some(Refusal::OutOfRange("named_profile")));
 }
 
 /// A demand as a case's frame states it, each part a value of its own,

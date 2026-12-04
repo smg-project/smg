@@ -1099,8 +1099,25 @@ pub trait RequestCompletionSink: Send + Sync + fmt::Debug {
     fn request_completed(&self, worker: &dyn Worker);
 }
 
+/// How registration uses the topology of a ZMQ connection. A discovered
+/// rank remembers its original registration so a removal already queued
+/// against that registration can still select it.
+#[derive(Debug, Default, Clone)]
+pub(crate) enum ZmqRankDiscovery {
+    #[default]
+    Disabled,
+    #[cfg(feature = "workflow")]
+    AwaitingHandshake,
+    #[cfg(feature = "workflow")]
+    Expanded {
+        id: crate::registry::WorkerId,
+        revision: u64,
+    },
+}
+
 /// Basic worker implementation
 pub struct BasicWorker {
+    pub(crate) zmq_rank_discovery: ZmqRankDiscovery,
     pub metadata: WorkerMetadata,
     /// The prepared-input capability among the worker's labels, parsed once
     /// by the builder beside the pairing descriptor; `Worker::prepared_input`
@@ -1172,6 +1189,7 @@ impl Clone for BasicWorker {
     fn clone(&self) -> Self {
         Self {
             metadata: self.metadata.clone(),
+            zmq_rank_discovery: self.zmq_rank_discovery.clone(),
             prepared_input: self.prepared_input.clone(),
             completion_sink: Arc::clone(&self.completion_sink),
             metric_handles: Arc::clone(&self.metric_handles),
@@ -1424,6 +1442,22 @@ impl BasicWorker {
 }
 
 impl BasicWorker {
+    /// Rank workers still to be registered once an opted-in endpoint has
+    /// connected. A single engine keeps its original address.
+    #[cfg(feature = "workflow")]
+    pub fn discovered_zmq_ranks(&self) -> Option<usize> {
+        if matches!(self.zmq_rank_discovery, ZmqRankDiscovery::AwaitingHandshake) {
+            return self
+                .engine_connection
+                .load_full()
+                .get()
+                .filter(|connection| connection.is_alive())?
+                .routable_zmq_ranks()
+                .filter(|size| *size > 1);
+        }
+        None
+    }
+
     /// The model cards this worker answers for, read in place: the lazily
     /// discovered list when one was set, the metadata's cards otherwise. The
     /// one place that chooses, so `models` and `any_model` cannot drift

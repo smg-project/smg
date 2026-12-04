@@ -1,0 +1,375 @@
+//! The admission step of the engine over worker lists: where a request is
+//! judged against its admission's pressure lines, and where the lines are
+//! told what they are restated by.
+//!
+//! **The judge.** A request whose binding names an admission that is on
+//! comes to its whole decision, and is judged ahead of it ([`judge`]): a
+//! single request on the road of a request that is asked a word ahead
+//! ([`signals::decide`](super::signals::decide)), a pair at its first
+//! decision. Every decision of the engine over worker lists passes
+//! there. A host that decides over rows of its own, by `Engine::decide`
+//! or `Engine::decide_pair`, has no request judged. This build runs an
+//! admission in an SMG gateway and in a host that links the library, and
+//! the standalone service refuses one that is on. Under `log-only` the
+//! judge counts the answer and places the request at once. Under
+//! `enforce` the answer goes to the step that holds requests
+//! ([`super::hold`]). A document that turns no admission on runs none of
+//! it: a single request's whole decision holds no instruction of an
+//! admission, and neither does the body of a pair's. The entry of the
+//! engine's own call for a pair reads the one byte for its shadows and
+//! for the judge. A pair's entry that issues no lease reads it for the
+//! judge alone: one test.
+//!
+//! **The charge.** Under a document whose admissions state a limit a
+//! request is charged ahead of its judge and of its hold ([`charge`]):
+//! once, at its first decision, in each limit of its own binding's
+//! admission. A single request is charged on the road of a request
+//! asked a word ahead, and a pair in its judge's one call, which every
+//! entry of a pair makes ahead of its decision ([`pair`]). A limit
+//! counts every band, and an admission with no line judges nothing
+//! more. One byte of the document says whether an admission states a
+//! limit ([`InForce::charges`](super::document::InForce::charges)): a
+//! request under an admission of a document that states none tests that
+//! byte, and runs no other instruction of a limit.
+//!
+//! **A list's word.** The lines of an admission and a model are one value
+//! of the document's engine, which outlives every list. A list keeps a
+//! pointer to it, found once a list for the model of its first ask
+//! ([`PoolMembers::lines`]), so a request reaches its model's latch with no
+//! lookup. That first ask enters the list's workers in the pool of its
+//! side ([`Admitted::staffed`]): each of them, or the list's cut for the
+//! labels that the admission's bindings hold their workers to. A request
+//! of another model over the same list is not judged: a gateway's list is
+//! one model's.
+//!
+//! **What restates the lines.** Each load snapshot the engine's task takes
+//! of its host's channel ([`InProcess::admitted_loads`]), each send, by
+//! its dispatch's word ([`Engine::admit`]), and the upkeep, once a second
+//! ([`InProcess::admitted_swept`]). A host that runs no task of the engine
+//! has no entry to the first in this build: a line that reads a report
+//! takes none behind its list's first ask there, and its gate soon reads
+//! closed for the bands it holds.
+//!
+//! [`Admitted::staffed`]: crate::engine::framework::admission::Admitted::staffed
+//! [`Engine::admit`]: crate::engine::Engine::admit
+
+use std::{sync::Arc, time::Instant};
+
+use smg_worker::load::state::LoadSnapshot;
+
+use super::{
+    pair::PairLists,
+    place::{first_ask, Made},
+    InProcess, Loaded, PoolMembers,
+};
+use crate::engine::{
+    framework::admission::{AdmissionCount, AdmissionLineUse, Lines},
+    view::{Phase, RequestFacts, WireModes},
+};
+
+/// A list's word of its model's admission ([`PoolMembers::lines`]): the
+/// model's lines, and whether every binding a request of the model can
+/// take names the admission. `None` where no binding of the model names
+/// one that is on.
+pub(super) type LinesWord = Option<(Arc<Lines>, bool)>;
+
+impl PoolMembers {
+    /// The lines of the admission that the bindings of `model` at `phase`
+    /// name, where it is on, and whether each of those bindings names it
+    /// ([`Engine::admission_for`](crate::engine::Engine::admission_for)).
+    /// Found once a list and a pool, for the model of its first ask, as
+    /// [`Self::alone`] is. That ask enters the list's workers in the
+    /// lines' pool `pool`, each read its report of `loads`, so the request
+    /// that asks first is judged over the pool it reads. Where those
+    /// bindings hold their workers to labels, the workers entered are the
+    /// list's own cut for the labels.
+    fn lines(
+        &self,
+        own: Loaded<'_, '_>,
+        (model, phase): (&str, Phase),
+        pool: usize,
+        loads: Option<&LoadSnapshot>,
+        now: Instant,
+    ) -> Option<(&Arc<Lines>, bool)> {
+        let find = || {
+            let spec = &own.document.spec;
+            let engine = spec.engine();
+            let admitted = engine.admitted()?;
+            let (admission, every, labels) = engine.admission_for(model, phase)?;
+            let lines = admitted.lines(admission, model)?;
+            let records = self.records(spec, &own.clock);
+            // Under bindings that hold their workers to labels the pool is
+            // the list's own cut for their mask.
+            let mut none = Vec::new();
+            let cut = records.carrying_among(labels, None, &mut none);
+            let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
+            admitted.staffed(&lines, pool, list, loads, &own.clock, now);
+            Some((lines, every))
+        };
+        let (named, word) = self.lines.get(pool)?.get_or_init(|| (model.into(), find()));
+        let (lines, every) = word.as_ref().filter(|_| **named == *model)?;
+        Some((lines, *every))
+    }
+}
+
+/// Judges the request `facts` state against its admission's lines, ahead
+/// of its decision: `pools` are the lists of its plan's pools, a single
+/// request's one or a pair's prefills and decodes. A request an admission
+/// holds under `log-only` is judged and counted here. One whose admission
+/// holds requests (`mode: enforce`) is not: the answer is its lines, for
+/// the step that holds it ([`super::hold`]). `None` for every other
+/// request: no admission holds it ([`held_by`]), it is not its call's
+/// first decision, or it was judged here.
+///
+/// A request of a band that is not held pays its lists' words and one
+/// compare of its band. Out of line and cold: a document that turns no
+/// admission on runs none of it, and the decision it stands in keeps its
+/// own registers on the road that does not call it.
+///
+/// Built once for each count of lists, a single request's one and a
+/// pair's two. As one function over a list of any length it walked a
+/// single request's one list by a loop's count: 57 instructions a single
+/// request of an admission that is on, counted with Callgrind.
+#[cold]
+#[inline(never)]
+pub(super) fn judge<'m, const N: usize>(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    pools: &[&'m PoolMembers; N],
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+) -> Option<&'m Arc<Lines>> {
+    let lines = held_by(own, facts, pools, loads, now)?;
+    if lines.hold().enforce {
+        return Some(lines);
+    }
+    let _judged = lines.judge(facts);
+    None
+}
+
+/// The lines of the admission that holds the request `facts` state, over
+/// `pools`, the lists of its plan's pools. `None` for a request no
+/// admission holds: its model's bindings name none that is on, its band
+/// is outside the admission's, or its own binding names none.
+///
+/// In line at its two callers, the judge and a pair's step under an
+/// admission that holds requests ([`super::hold::pair`]): the judge runs
+/// as it did with these lines its own.
+#[inline(always)]
+pub(super) fn held_by<'m>(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    pools: &[&'m PoolMembers],
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+) -> Option<&'m Arc<Lines>> {
+    let loads = loads.map(|loads| &**loads);
+    let place = (facts.model, facts.phase);
+    // Every list is asked: a list's first ask enters its workers. The
+    // walk is a loop of this function's own. As an iterator's fold it was
+    // one function for both callers, out of line: 37 instructions a
+    // request of an admission that is on, counted with Callgrind.
+    let mut found = None;
+    for (pool, members) in pools.iter().enumerate() {
+        let word = members.lines(own, place, pool, loads, now);
+        found = found.or(word);
+    }
+    let (lines, every) = found?;
+    if !lines.holds(facts.priority) {
+        return None;
+    }
+    if !every {
+        // The request's own binding says whether the admission holds it.
+        let engine = own.document.spec.engine();
+        let at = engine.binding_position_of(facts, facts.phase)?;
+        engine.admitted()?.of_binding(at)?;
+    }
+    Some(lines)
+}
+
+/// A pair's judge behind the entry of its first decision, under a
+/// document that turns an admission on
+/// ([`PairBeside`](super::document::PairBeside)): the pair is judged over
+/// its two lists ([`judge`]), which counts one whose admission holds
+/// nothing, and is then decided as any pair is, by its draws where its
+/// binding's pair draws. One whose admission holds requests is the
+/// hold's, behind this call ([`super::hold::pair`]).
+/// `late` is the pair's request as the engine's own call made it. A call
+/// that decides again decides the same request: it is judged at the
+/// call's first ask alone ([`first_ask`]). An entry that is handed no
+/// call's request hands none, and its pair is judged at each first
+/// decision ([`PairLists::decide`]).
+///
+/// Under a document whose admissions state a limit the pair is charged
+/// here first ([`charge`]). Every entry of a pair makes this call ahead
+/// of its decision, and the entry that holds pairs ahead of its hold
+/// too: so a pair is charged once by whichever call decides it, the
+/// lists' own call and the call that takes no lease among them,
+/// whatever band the document holds.
+///
+/// `wires` are the wires the request states, where the entry's decision
+/// declines a request for them: one whose lists are dialed on a wire it
+/// does not state is declined ahead of every test of that decision, and
+/// is neither charged nor judged here. An entry whose decision declines
+/// nobody so hands no wire.
+///
+/// Out of line and cold: a pair of a document that turns no admission on
+/// runs none of it.
+#[cold]
+#[inline(never)]
+pub(super) fn pair(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    lists: &PairLists<'_>,
+    wires: WireModes,
+    late: Option<&Made<'_, '_>>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+) {
+    if first_ask(late) {
+        let sides = [own.members_of(lists.prefill), own.members_of(lists.decode)];
+        let dialed = sides[0].wires().union(sides[1].wires());
+        if !wires.is_empty() && !wires.contains(dialed) {
+            return;
+        }
+        // The limits come first: this call stands ahead of the pair's
+        // decision and of its hold.
+        if own.document.charges {
+            charge(own, facts, super::place::body_tokens(late), late, now);
+        }
+        let _judged = judge(own, facts, &sides, loads, now);
+    }
+}
+
+/// The limits' step: charges the request `facts` state once in each limit
+/// of the admission its own binding names, by one request and
+/// `body_tokens` tokens, at `now` on the engine's clock. Each limit
+/// judges alone, and one with no room takes nothing. A limit counts a
+/// request of every band, whatever its lines answer.
+///
+/// `body_tokens` is the size that the request's host states of its body,
+/// and a limit of tokens charges that word alone: here the placing call's
+/// own ([`body_tokens`](super::place::body_tokens)). Zero states none:
+/// the request is charged one request and no token, whatever its prompt
+/// holds.
+///
+/// It stands ahead of the judge and of the hold, at a request's first
+/// ask: a single request's ([`super::signals::decide`]), and a pair's in
+/// the one call every entry of a pair makes ahead of its decision
+/// ([`pair`]). `late` is the request as the engine's own call made it.
+///
+/// What it skips is said here, once, and no caller tests it. A retry: its
+/// first attempt was charged. A decision that a placing call makes again
+/// ([`first_ask`]): the request was charged at the call's first. A
+/// ticket's turn ([`Made::ticket`]): the request was charged when it took
+/// its ticket. A ticket of another model or admission passes here as
+/// well, though the hold takes its request for a new arrival: this build
+/// charges that request nothing.
+///
+/// A pair's decode reaches no call of it: the decode asked again is
+/// decided behind the first decision its guard lends, and is judged
+/// nowhere. A request whose binding names no admission that states a
+/// limit pays its match and no counter.
+///
+/// Out of line and cold, as the judge is: a document that states no limit
+/// calls it nowhere.
+#[cold]
+#[inline(never)]
+pub(super) fn charge(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    body_tokens: u32,
+    late: Option<&Made<'_, '_>>,
+    now: Instant,
+) {
+    let carried = late.is_some_and(|made| made.ticket().is_some());
+    if facts.attempt != 0 || !first_ask(late) || carried {
+        return;
+    }
+    let engine = own.document.spec.engine();
+    let Some(admitted) = engine.admitted() else {
+        return;
+    };
+    let Some(at) = engine.binding_position_of(facts, facts.phase) else {
+        return;
+    };
+    let limits = admitted.limits_of(at);
+    if limits.is_empty() {
+        return;
+    }
+    let (tenant, now_micros) = (facts.tenant.hash, own.clock.micros(now));
+    for limit in limits {
+        limit.charge(tenant, body_tokens, now_micros);
+    }
+}
+
+impl InProcess {
+    /// Tells `each` every count of the requests the document's admissions
+    /// judged: for each admission that is on, each band its range can
+    /// hold (the contract's four by number, every other as one) by each
+    /// answer, a count of zero too.
+    ///
+    /// A count is its admission's, by the admission's name. It never goes
+    /// down while that name stands in the document in force, whatever
+    /// document is applied: a later document that keeps the name goes on
+    /// from the count. A name that leaves a document and comes back in a
+    /// later one starts at zero. So a host that adds up what a count grew
+    /// by between two reads takes a count that reads under its last read
+    /// whole, as a counter that started again. A request judged under the
+    /// standing document while a later one is applied is counted too: the
+    /// two documents' engines count into the same cells.
+    ///
+    /// The call takes no lock and allocates nothing. Under a document
+    /// that turns no admission on it tells nothing.
+    pub fn admission_counts(&self, each: impl FnMut(AdmissionCount<'_>)) {
+        if let Some(admitted) = self.in_force().spec.engine().admitted() {
+            admitted.counts(each);
+        }
+    }
+
+    /// Tells `each` every pressure line of the document's admissions as
+    /// it stands, for each model whose requests were asked so far: what
+    /// its workers hold, what they can hold and how many of them the line
+    /// counts. A line of a document that is no longer in force is told no
+    /// more.
+    ///
+    /// It takes the lock the lines are restated under, for one read of
+    /// each line: `each` must not ask the engine a decision.
+    pub fn admission_lines(&self, each: impl FnMut(AdmissionLineUse<'_>)) {
+        if let Some(admitted) = self.in_force().spec.engine().admitted() {
+            admitted.uses(each);
+        }
+    }
+
+    /// A load snapshot was published: each worker whose report is new in
+    /// `loads` has its part restated in the lines that count it, and no
+    /// other worker has. The engine's own task calls it at each snapshot
+    /// it takes of its host's channel, and nothing else does in this
+    /// build: a host that runs no such task feeds its lines no report. A
+    /// snapshot told twice restates nothing the second time.
+    ///
+    /// A report may open room: each order of tickets is woken behind it,
+    /// on the lines as the report left them.
+    pub(crate) fn admitted_loads(&self, loads: &LoadSnapshot, now: Instant) {
+        let document = self.in_force();
+        if let Some(admitted) = document.spec.engine().admitted() {
+            admitted.reported(loads, &self.clock, now);
+            self.tickets.reported(&*document, now);
+        }
+    }
+
+    /// The lines' part of the upkeep at `now`: every worker's part is
+    /// restated, so a report that grew stale and a worker that turned not
+    /// ready leave the sums, and so does a worker no standing list names.
+    /// The limits' part follows it: each limit drops the counters that
+    /// have filled again, and says once why it passed a request uncounted.
+    pub(super) fn admitted_swept(&self, now: Instant) {
+        if let Some(admitted) = self.in_force().spec.engine().admitted() {
+            admitted.swept(&self.clock, now);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/engine/in_process/admitted/tests.rs"]
+mod tests;

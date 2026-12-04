@@ -133,6 +133,50 @@ fn a_held_side_that_names_a_decode_past_its_rows_is_shed_under_target_worker() {
     assert_eq!(decodes_of(&decision), [1]);
 }
 
+/// A number its host counts over more places than the side's counts the
+/// rows of the side's classes at those places, in the list's order, and
+/// names the decode it reaches only at one of the side's places. A number
+/// that reaches any other place is shed under `target-worker`, and so is
+/// one past the count: a row of another class is not counted. The places
+/// stand in the decision's scratch, where its door stated them, and the
+/// constraints say that the number counts them. A later decision with the
+/// same scratch whose constraints say no such word counts its side's own
+/// places: it reads no place an earlier decision stated.
+#[test]
+fn a_number_counted_over_more_places_names_a_decode_at_the_sides_places_alone() {
+    let engine = turns();
+    let prefills = [classed(0, 1)];
+    // Decode 1 is of another class: the number passes it by.
+    let decodes = [classed(0, 1), classed(1, 2), classed(2, 1), classed(3, 1)];
+    let mut scratch = Scratch::new();
+    let mut asked = |number, counted: bool| {
+        let named = Constraints {
+            target_worker: Some(number),
+            counted,
+            ..stating(&[2])
+        };
+        let pools = PairPools {
+            prefills: &prefills,
+            decodes: &decodes,
+            ..PairPools::default()
+        };
+        if counted {
+            scratch.count_among(&[0, 1, 2, 3]);
+        }
+        let (pool, prefill_cx) = (of(&decodes), Constraints::default());
+        engine.decide_pair(&facts(1), &pool, pools, &prefill_cx, &named, &mut scratch)
+    };
+    assert_eq!(decodes_of(&asked(1, true)), [2]);
+    for number in [0, 2, 3] {
+        let missed = (ShedReason::NoEndpoints, TARGET_WORKER);
+        assert_eq!(shed_of(&asked(number, true)), missed, "names {number}");
+    }
+    // The side's one place is its number's first.
+    assert_eq!(decodes_of(&asked(0, false)), [2], "its own places");
+    let missed = (ShedReason::NoEndpoints, TARGET_WORKER);
+    assert_eq!(shed_of(&asked(1, false)), missed, "past its own places");
+}
+
 /// A side none of whose rows at its places a filter keeps names the stage
 /// that emptied it, as before, though a row outside the places stands:
 /// the one test of a row keeps none, and the staged pass says the stage.

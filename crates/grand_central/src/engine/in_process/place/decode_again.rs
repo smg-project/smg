@@ -38,8 +38,8 @@ impl InProcess {
     /// call's placement names its own: the key the decision read, under
     /// the binding that takes the request as this call states it.
     ///
-    /// `named` is the number of the profile the pair named, where a named
-    /// profile decided it ([`Self::place_overriding`]): the decision is
+    /// `named` is the number of the profile the pair named, its binding's
+    /// own profile's too ([`Self::place_overriding`]): the decision is
     /// then made under the document held for that name
     /// ([`Self::decode_named`]).
     ///
@@ -140,6 +140,12 @@ impl InProcess {
     /// longer says `override: allowed`, or whose own two sides hold that
     /// profile now, the document in force decides.
     ///
+    /// The binding is the one that takes `request` as this call states it.
+    /// Where no one binding answers for the request's model, it is found
+    /// by what a match reads of the request, off the call's own `maker`
+    /// ([`Self::taker_by`]), as the pair's first call found it. Where none
+    /// takes the request, the document in force decides.
+    ///
     /// A binding that says the word and cannot take the name declines the
     /// call under [`PROFILE_OVERRIDE`]: the request takes the profile it
     /// named or none. `held` is the pair's first decision beside the decode
@@ -148,13 +154,23 @@ impl InProcess {
         &self,
         named: NonZeroU16,
         request: &PlaceRequest<'_>,
-        maker: &impl LendsLists,
+        maker: &Made<'_, '_>,
         held: (&HeldDecision<'_>, Option<u64>),
         now: Instant,
     ) -> Result<DecideOutcome, DecisionRefused> {
         let document = self.in_force();
         let engine = document.spec.engine();
-        let binding = engine.binding_position(request.model, request.phase());
+        let binding = match engine.binding_position(request.model, request.phase()) {
+            // No one binding answers for a model whose first binding asks a
+            // fact of the request: the call's request finds its own. It is
+            // looked up under a document a binding of which says the word.
+            // Under any other the document in force decides, whichever
+            // binding takes the request.
+            None if engine.names_any() && engine.matches_requests() => {
+                self.taker_by(&document, maker)?
+            }
+            found => found,
+        };
         match binding.map(|binding| document.kept(binding, named)) {
             Some(Ok(Some(kept))) => {
                 // The caller may hand this call lists no call has read:

@@ -5,7 +5,10 @@
 use super::*;
 use crate::engine::{framework::InTheWay, view::fingerprint};
 
+mod keys;
+mod rings;
 mod sessions;
+mod shadows;
 
 /// Prompts of eight tokens or more under `long`, every other request
 /// under `short`, with every decision kept as a sample.
@@ -352,9 +355,9 @@ fn two_profiles_named_alike_read_and_write_one_table_of_a_models_holders() {
 /// decides a share of that binding's requests. Here prompts of eight
 /// tokens or more are the first binding's, whose canary takes half of
 /// them, and every other request is the second's, which names none. The
-/// call gives each request a seed of its own, and no session key stands
-/// under such a document: each long prompt is drawn anew, about half fall
-/// to the canary, and one prompt sent again may change sides. The
+/// call gives each request a seed of its own, and this document names no
+/// source of a key: each long prompt is drawn anew, about half fall to
+/// the canary, and one prompt sent again may change sides. The
 /// placement names the profile that decided, and the kept record the
 /// binding the request resolved to. No short prompt is the canary's.
 #[test]
@@ -447,4 +450,148 @@ fn a_ruled_request_of_a_model_bound_by_a_request_fact_is_not_held_ahead() {
     }
     assert_eq!(shares, [0, 400, 200]);
     assert_eq!(asked.get(), 800, "the list is never asked");
+}
+
+/// Two profiles that read who holds a prompt by rows of their own decide
+/// one model's requests through the placing call: the catalog of a host
+/// that asks by its placing calls says that it reads holders by the
+/// profile. Here the cache-aware policy takes prompts of 128 tokens or
+/// more, or the rest, and `indexed` takes the others: the same policy
+/// reading the workers' cache events alone. No event reaches this list,
+/// so `indexed` is named nobody. Each profile stands first in one
+/// document and later in the other, and each request is named its
+/// holders from its own profile's table. A prompt the policy decides goes
+/// back to the worker it was sent to, by the engine's record of sent
+/// prefixes. A prompt `indexed` decides shares its head with that prompt:
+/// it is named no holder, and nothing is kept of where it went.
+///
+/// The record of sent prefixes is the model's: two profiles that both
+/// read it, each by rows of its own, hear each other's sends.
+///
+/// The later binding's canary, named as that binding's profile is, reads
+/// the later table too. So does a pin of the later binding's sessions
+/// rule: the pinned request's prompt is recorded as its own profile
+/// records one, and a request with no key reads its holder.
+#[test]
+fn two_profiles_that_read_rows_of_their_own_each_place_by_their_own_table() {
+    use crate::{
+        document::spec::{AffinitySource, BestParams, PickStage, ScoreSpec, ScoreStage},
+        engine::{decision::OverlapSource, in_process::single::tests::keyed_by_block},
+        tracking::TransportClass,
+    };
+
+    let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    document.generation = 1;
+    let mut document = keyed_by_block(document);
+    document.view.headers = vec!["x-talk".to_owned()];
+    let rest = document.bindings[0].clone();
+    let held = rest.profile.clone().expect("the preset's profile");
+    let mut indexed = document.profiles[&held].clone();
+    for stage in &mut indexed.score {
+        if let ScoreSpec::Params(ScoreStage::PrefixAffinity(params)) = stage {
+            params.source = Some(AffinitySource::Index);
+        }
+    }
+    let mut narrow = document.profiles[&held].clone();
+    narrow.pick = PickStage::Best(BestParams { sample: 1 }).into();
+    let second = document.profiles[&held].clone();
+    for (name, profile) in [("indexed", indexed), ("narrow", narrow), ("second", second)] {
+        document.profiles.insert(name.to_owned(), profile);
+    }
+    document.bindings[0].matcher.prompt_tokens = serde_json::from_str(r#"{"min":128}"#).ok();
+    assert!(document.bindings[0].matcher.prompt_tokens.is_some());
+    document.bindings.push(rest);
+    // The document whose prompts of 128 tokens or more `long` decides and
+    // whose every other request `short` does, and its engine as a host of
+    // the placing calls holds it.
+    let bound = |long: &str, short: &str| {
+        let mut document = document.clone();
+        document.bindings[0].profile = Some(long.to_owned());
+        document.bindings[1].profile = Some(short.to_owned());
+        document
+    };
+    let sum = StageRegistry::builtin().asking_by_placing_calls();
+    let taken = |document: &PolicySpec| {
+        let applied = AppliedSpec::validate_in(document, &sum, &[]);
+        hosted(InProcess::new(applied.expect("the sum takes it")))
+    };
+    // What decided a prompt of `tokens`, sent and ended, under the session
+    // `key` where it states one: the profile's label, the worker, and what
+    // the pick said that worker held.
+    let place = |engine: &'static InProcess, members: &PublishedList, tokens: &[u32], key: &str| {
+        let talk = [("x-talk", key)];
+        let request = PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(tokens),
+                ..Prompt::NONE
+            },
+            headers: if key.is_empty() { &() } else { &talk },
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let mut placed = engine.place(&request).expect("a placement");
+        placed.sent(Side::Single);
+        let read = (placed.profile, placed.id(), placed.overlap);
+        placed.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+        read
+    };
+    let long: Vec<u32> = (0..256).collect();
+    let short = &long[..120];
+
+    // Each profile first, then later: `sent` is the policy's prompt and
+    // `shared` the one `indexed` decides, which shares its head.
+    for (first, later, sent, shared) in [
+        (held.as_str(), "indexed", &long[..], short),
+        ("indexed", held.as_str(), short, &long[..]),
+    ] {
+        let engine = taken(&bound(first, later));
+        let members = PublishedList::new(pool(4));
+        let (profile, holder, miss) = place(engine, &members, sent, "");
+        assert_eq!((profile, miss.blocks), (held.as_str(), 0), "{later} later");
+        let (_, id, hit) = place(engine, &members, sent, "");
+        assert_eq!((id, hit.blocks), (holder, hit.of), "{later} later");
+        assert_eq!(hit.source, OverlapSource::Predictor, "{later} later");
+        for _ in 0..2 {
+            let (profile, _, overlap) = place(engine, &members, shared, "");
+            assert_eq!((profile, overlap.blocks), ("indexed", 0), "{later} later");
+        }
+    }
+
+    // Two profiles that both read the record: the policy reads the holder
+    // of a prompt that `narrow` decided, which its own prompt begins with.
+    let engine = taken(&bound(&held, "narrow"));
+    let members = PublishedList::new(pool(4));
+    let (profile, holder, _) = place(engine, &members, short, "");
+    assert_eq!(profile, "narrow");
+    let (profile, id, overlap) = place(engine, &members, &long, "");
+    assert_eq!((profile, id), (held.as_str(), holder));
+    assert_ne!(overlap.blocks, 0);
+    assert_eq!(overlap.source, OverlapSource::Predictor);
+
+    // The later binding's canary takes each of its requests here.
+    let mut document = bound("indexed", &held);
+    let canary = r#"{"profile":"second","percent":100}"#;
+    document.bindings[1].canary = serde_json::from_str(canary).ok();
+    assert!(document.bindings[1].canary.is_some());
+    let engine = taken(&document);
+    let members = PublishedList::new(pool(4));
+    let (profile, holder, miss) = place(engine, &members, short, "");
+    assert_eq!((profile, miss.blocks), ("second", 0));
+    let (_, id, hit) = place(engine, &members, short, "");
+    assert_eq!((id, hit.blocks), (holder, hit.of));
+
+    // A pin of the later binding's rule: the key's second request is
+    // another prompt, which its pin places and its profile records.
+    let mut document = bound("indexed", &held);
+    let rule = r#"{"sticky_header":"x-talk"}"#;
+    document.bindings[1].sessions = serde_json::from_str(rule).ok();
+    assert!(document.bindings[1].sessions.is_some());
+    let engine = taken(&document);
+    let members = PublishedList::new(pool(4));
+    let fresh: Vec<u32> = (2_000..2_120).collect();
+    let (_, pinned, _) = place(engine, &members, short, "t-1");
+    let (profile, id, miss) = place(engine, &members, &fresh, "t-1");
+    assert_eq!((profile, id, miss.blocks), (held.as_str(), pinned, 0));
+    let (_, id, hit) = place(engine, &members, &fresh, "");
+    assert_eq!((id, hit.blocks), (pinned, hit.of));
+    assert_eq!(hit.source, OverlapSource::Predictor);
 }

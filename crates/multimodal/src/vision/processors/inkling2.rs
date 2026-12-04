@@ -661,6 +661,9 @@ mod tests {
         wrong = config();
         wrong.patch_size.as_mut().expect("patch size").width = Some(20);
         assert!(Inkling2ImageProcessor::validate_config(&wrong).is_err());
+        wrong = config();
+        wrong.patch_size.as_mut().expect("patch size").height = Some(20);
+        assert!(Inkling2ImageProcessor::validate_config(&wrong).is_err());
     }
 
     /// The `image_processor` section of the released `processor_config.json`.

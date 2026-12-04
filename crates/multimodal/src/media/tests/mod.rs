@@ -320,12 +320,12 @@ use futures::stream;
 use super::{
     checked_payload_length, collect_http_body_with_limit, decode_base64_with_limit,
     decoder_unavailable, effective_sample_fps, ensure_input_byte_limit,
-    expected_sampled_frame_count, fallback_failed, fps_filter_for_metadata, is_video_budget_error,
-    parse_ffmpeg_duration_seconds, parse_ffprobe_video_info, parse_ppm_stream,
-    read_file_with_limit, run_video_command_output, split_png_stream, video_metadata_from,
-    video_temp_suffix, write_temp_video_file, FrameSampling, MediaConnector, MediaConnectorConfig,
-    MediaConnectorError, MediaSource, ProbedVideoInfo, VideoFetchConfig, VideoMetadata,
-    VIDEO_COMMAND_TEXT_BYTES,
+    expected_sampled_frame_count, external_decode_failed, fallback_failed, fps_filter_for_metadata,
+    is_video_budget_error, parse_ffmpeg_duration_seconds, parse_ffprobe_video_info,
+    parse_ppm_stream, read_file_with_limit, run_video_command_checked, run_video_command_output,
+    split_png_stream, video_metadata_from, video_temp_suffix, write_temp_video_file, FrameSampling,
+    MediaConnector, MediaConnectorConfig, MediaConnectorError, MediaSource, ProbedVideoInfo,
+    VideoFetchConfig, VideoMetadata, VIDEO_COMMAND_TEXT_BYTES,
 };
 use crate::error::MediaFault;
 
@@ -764,6 +764,22 @@ async fn a_command_is_read_up_to_what_its_caller_can_use() {
         .expect("the run");
     assert!(output.status.success());
     assert_eq!(output.stderr.len(), VIDEO_COMMAND_TEXT_BYTES);
+}
+
+/// A decoder that fails says why in its own text; the client reads one
+/// sentence for a failed external decode, none of that text.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_external_decode_answers_one_sentence() {
+    let mut failing = tokio::process::Command::new("sh");
+    failing.args(["-c", "echo diagnostic >&2; exit 1"]);
+    let error = run_video_command_checked(failing, "ffprobe", 0, VIDEO_COMMAND_TEXT_BYTES, None)
+        .await
+        .expect_err("a failed decode");
+    assert!(
+        matches!(&error, MediaConnectorError::VideoDecode(text) if *text == external_decode_failed("ffprobe")),
+        "{error}"
+    );
 }
 
 /// A decoder this process cannot start is this process's fault, not the

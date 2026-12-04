@@ -485,6 +485,37 @@ fn a_refusal_names_its_place_and_what_a_writer_does() {
     );
 }
 
+/// An admission that writes `key`, a name the read does not know, beside
+/// its required fields. The read refuses it by its path, in the words
+/// any such key gets. The admission is off: an old name is refused in
+/// one that does nothing too.
+fn an_admissions_key_is_unknown(key: &str) {
+    let refusal_of = |key: &str| {
+        let document = format!(
+            "apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\nadmissions:\n  batch:\n    lines:\n    - used: {{sent.requests: 1}}\n      capacity: 4\n    queue_timeout_ms: 60000\n    queue_size: 500\n    retry_after_s: {{min: 10, max: 30}}\n    {key}: 1\n"
+        );
+        refusal(Format::Yaml, document.as_bytes())
+    };
+    let refused = refusal_of(key);
+    let named = format!("not a policy spec in yaml: admissions.batch.{key}: unknown field `{key}`");
+    assert!(refused.starts_with(&named), "{refused}");
+    assert_eq!(refused, refusal_of("another").replace("another", key));
+}
+
+/// `queue_size` was written `max_held`. The read keeps no second name
+/// for it: the old key is one it does not know.
+#[test]
+fn an_admission_that_writes_max_held_is_refused_as_an_unknown_key() {
+    an_admissions_key_is_unknown("max_held");
+}
+
+/// `queue_timeout_ms` was written `max_wait_ms`, and that key is
+/// refused alike.
+#[test]
+fn an_admission_that_writes_max_wait_ms_is_refused_as_an_unknown_key() {
+    an_admissions_key_is_unknown("max_wait_ms");
+}
+
 /// A binding's six blocks are optional, and the key of one with nothing
 /// under it reads as the key left out: in YAML, where the key stands
 /// bare or under `~`, and as a JSON null. The schema file states each

@@ -4,6 +4,12 @@
 //! `<|im_start|>assistant`, so the prompt's replay starts there. Recorded as
 //! `lfm2.5-1.2b-instruct` (LiquidAI/LFM2.5-1.2B-Instruct).
 //!
+//! [`lfm2_5_quoted`] is the same table for a template that writes a string argument between
+//! double quotes as it is, with no escape (`[open(path="C:\tmp\")]`), and every other value as
+//! Python writes it: the text between double quotes reads as written and is always a string
+//! (`"None"` is that word, not null), and a value written bare reads as Python's. Recorded as
+//! `lfm2.5-vl-450m` (LiquidAI/LFM2.5-VL-450M).
+//!
 //! A JSON answer's whitespace is bounded: held to a schema's JSON after a long thought by an
 //! engine that starts the grammar at the first token, the model drifted into runs of tabs and
 //! newlines inside the object until the budget ended, where its own server, which lets no thought
@@ -20,7 +26,19 @@ use crate::{
 
 /// The LFM2.5 table.
 pub fn lfm2_5() -> Format {
-    Format::new("lfm2.5")
+    table("lfm2.5", Dialect::LFM2_5)
+}
+
+/// The LFM2.5 table for a template that writes a string argument between double quotes as it
+/// is, with no escape, and every other value as Python writes it: its calls in
+/// `Values::QuotedStrings`, where the text between double quotes is always a string.
+pub fn lfm2_5_quoted() -> Format {
+    table("lfm2.5_quoted", Dialect::LFM2_5_QUOTED)
+}
+
+/// The LFM2.5 rows under the table's `name`, its calls in `dialect`.
+fn table(name: &str, dialect: Dialect) -> Format {
+    Format::new(name)
         .terminal("think_open", "<think>")
         .terminal("think_close", "</think>")
         .terminal("calls_open", "<|tool_call_start|>")
@@ -32,15 +50,22 @@ pub fn lfm2_5() -> Format {
         .transition("reasoning", "think_close", "content")
         .transition("content", "calls_open", "calls")
         .transition("calls", "calls_close", "content")
-        .calls(CallSyntax::Pythonic(Dialect::LFM2_5))
+        .calls(CallSyntax::Pythonic(dialect))
         .opens_turn("<|im_start|>assistant")
         .bounds_answer_whitespace(32)
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
-    use crate::{engine::Engine, event::Event, testing::drive, Declared};
+    use crate::{
+        engine::Engine,
+        event::Event,
+        testing::{arguments_of, drive, tool},
+        Declared,
+    };
 
     fn run(prompt: &str, output: &str) -> Vec<Event<'static>> {
         drive(
@@ -76,5 +101,53 @@ mod tests {
         assert!(!events
             .iter()
             .any(|event| matches!(event, Event::ToolCallStart { .. })));
+    }
+
+    #[test]
+    fn the_quoted_table_reads_a_string_between_double_quotes_as_written() {
+        // No escape between the quotes: a backslash before the closing quote is the value's last
+        // character, and quotes that pair up inside are the value's own.
+        let output = concat!(
+            r#"<|tool_call_start|>[open(path="C:\tmp\", title="the "draft" copy")]"#,
+            "<|tool_call_end|>",
+        );
+        let events = drive(
+            &mut Engine::new(lfm2_5_quoted(), Declared::default()),
+            "<|im_start|>assistant\n",
+            &[output],
+        );
+        assert_eq!(
+            arguments_of(&events, 0),
+            r#"{"path": "C:\\tmp\\", "title": "the \"draft\" copy"}"#
+        );
+    }
+
+    #[test]
+    fn the_quoted_table_reads_a_value_between_double_quotes_as_a_string() {
+        // The template quotes a string alone, so its quotes are a string's whatever the tool
+        // declares or the text spells, and a value written bare is Python's.
+        let declared = Declared::of(&[tool(
+            "f",
+            json!({"type": "object", "properties": {
+                "note": {"type": ["string", "null"]},
+                "count": {"type": "integer"},
+            }}),
+        )]);
+        let output = concat!(
+            r#"<|tool_call_start|>[f(note="None", alias="null", code="3", "#,
+            r#"count=3, done=True, gone=None)]<|tool_call_end|>"#,
+        );
+        let events = drive(
+            &mut Engine::new(lfm2_5_quoted(), declared),
+            "<|im_start|>assistant\n",
+            &[output],
+        );
+        assert_eq!(
+            arguments_of(&events, 0),
+            concat!(
+                r#"{"note": "None", "alias": "null", "code": "3", "#,
+                r#""count": 3, "done": true, "gone": null}"#
+            )
+        );
     }
 }

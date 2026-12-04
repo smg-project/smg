@@ -243,6 +243,52 @@ fn a_span_recorded_without_end_keeps_a_bounded_text() {
     );
 }
 
+/// A span under `COMPACTED_ABOVE` is never compacted: every record adds its
+/// entry, also where the text outgrows its allocation on the way.
+#[test]
+fn a_span_under_the_bound_keeps_every_entry_it_recorded() {
+    fast_lines_of(|| {
+        let stream = info_span!("stream", piece = tracing::field::Empty);
+        let _entered = stream.enter();
+        let mut stored = stored_bytes(&stream);
+        for piece in 0..64u64 {
+            stream.record("piece", piece);
+            let now = stored_bytes(&stream);
+            assert!(now > stored, "piece {piece}: {stored} bytes, then {now}");
+            stored = now;
+        }
+        assert!(stored <= COMPACTED_ABOVE, "{stored} bytes");
+    });
+}
+
+/// A span past `COMPACTED_ABOVE` is compacted where it outgrows its
+/// allocation, not at a record that fits: with one long value kept, twenty
+/// records cut its text once at most.
+#[test]
+fn a_span_past_the_bound_is_cut_only_where_it_outgrows_its_allocation() {
+    fast_lines_of(|| {
+        let long = "v".repeat(2 * COMPACTED_ABOVE);
+        let stream = info_span!(
+            "stream",
+            kept = long.as_str(),
+            piece = tracing::field::Empty
+        );
+        let _entered = stream.enter();
+        let mut stored = stored_bytes(&stream);
+        assert!(stored > COMPACTED_ABOVE, "{stored} bytes");
+        let mut cuts = 0;
+        for piece in 0..20u64 {
+            stream.record("piece", piece);
+            let now = stored_bytes(&stream);
+            if now <= stored {
+                cuts += 1;
+            }
+            stored = now;
+        }
+        assert!(cuts <= 1, "{cuts} cuts in twenty records");
+    });
+}
+
 #[test]
 fn compacted_entries_write_the_lines_of_the_stock_json_format() {
     let stock = stock_lines_of(stream_scenario);
@@ -529,4 +575,20 @@ fn a_first_field_set_longer_than_the_piece_arrives_whole() {
     piece.write_str("tail é").expect("spills");
     assert!(piece.heap.is_some());
     assert_eq!(piece.as_str().expect("text"), format!("{long}tail é"));
+}
+
+/// A line break inside a message or a field value is spelled out, as the
+/// other control characters are: the event stays one line.
+#[test]
+fn a_line_break_in_a_message_or_a_field_value_is_spelled_out() {
+    fn run() {
+        info!(value = %"a\nb\rc", "message\nwith\rbreaks");
+    }
+    for ansi in [false, true] {
+        let text = fast_text_lines(ansi, run);
+        assert_eq!(text.matches('\n').count(), 1, "{text}");
+        assert!(!text.contains('\r'), "{text}");
+        assert!(text.contains("message\\nwith\\rbreaks"), "{text}");
+        assert!(text.contains("a\\nb\\rc"), "{text}");
+    }
 }

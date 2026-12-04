@@ -7,14 +7,15 @@
 
 use std::path::{Path, PathBuf};
 
-use image::{DynamicImage, Rgb, RgbImage};
+use image::{DynamicImage, GrayImage, Luma, Rgb, RgbImage};
 use llm_multimodal::{
     encoder_inputs::{EncoderDtype, EncoderInput},
     vision::{
         preprocessor_config::PreProcessorConfig,
         processors::{
-            LlavaNextProcessor, LlavaProcessor, NemotronOmniProcessor, Phi3VisionProcessor,
-            PixtralProcessor, Qwen2VLProcessor, Qwen3VLProcessor, Step3VLProcessor,
+            DeepseekV41Processor, Gemma4Processor, Glm53FlashProcessor, LlavaNextProcessor,
+            LlavaProcessor, NemotronOmniProcessor, Phi3VisionProcessor, PixtralProcessor,
+            Qwen2VLProcessor, Qwen3VLProcessor, Step3VLProcessor,
         },
         VisionPreProcessor,
     },
@@ -132,6 +133,38 @@ fn the_float32_wire_of_every_float_tensor_processor_equals_the_written_bytes() {
             "{name} float32 {} bytes {}",
             payload.len(),
             blake3::hash(&payload).to_hex()
+        );
+    }
+}
+
+/// A grey image and its RGB copy give the same encoder input, for the
+/// processors that make a non-RGB image RGB on their own path (a tall image,
+/// so that the transposing path of one of them runs as well).
+#[test]
+fn a_grey_image_and_its_rgb_copy_give_the_same_encoder_input() {
+    let grey = DynamicImage::ImageLuma8(GrayImage::from_fn(48, 80, |x, y| {
+        Luma([((x * 5 + y * 3) % 256) as u8])
+    }));
+    let rgb = DynamicImage::ImageRgb8(grey.to_rgb8());
+    let processors: [(&str, Box<dyn VisionPreProcessor>); 5] = [
+        ("deepseek_v41", Box::new(DeepseekV41Processor::default())),
+        ("gemma4", Box::new(Gemma4Processor::default())),
+        ("glm53_flash", Box::new(Glm53FlashProcessor::default())),
+        ("phi3_vision", Box::new(Phi3VisionProcessor::default())),
+        ("step3_vl", Box::new(Step3VLProcessor::default())),
+    ];
+    for (name, processor) in &processors {
+        let from_grey = processor.preprocess(&[&grey]).unwrap();
+        let from_rgb = processor.preprocess(&[&rgb]).unwrap();
+        assert_eq!(
+            from_grey.encoder_input.shape(),
+            from_rgb.encoder_input.shape(),
+            "{name}"
+        );
+        assert!(
+            from_grey.encoder_input.write_as(EncoderDtype::Float32)
+                == from_rgb.encoder_input.write_as(EncoderDtype::Float32),
+            "{name}: the grey image and its RGB copy give different encoder inputs"
         );
     }
 }

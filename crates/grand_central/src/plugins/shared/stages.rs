@@ -34,7 +34,7 @@ use crate::{
     engine::{
         decision::{Decision, Target, Targets},
         framework::{DecisionScope, Filter, Picker, Scorer, TieBand},
-        view::{Candidate, Constraints, RequestFacts},
+        view::{Candidate, Constraints, RequestFacts, WorkerId},
     },
     stages::{
         lifecycle::Lifecycle,
@@ -216,9 +216,21 @@ impl<B: BoundPlugin> Forwards<B> {
     }
 }
 
+/// Whether the first target of `decision`'s pick names no worker. A
+/// controller lends such a pick with one issue alone: that of a pair's
+/// decode side it restored from a gateway's pages with the prefill ended
+/// there, whose record names no prefill worker.
+fn names_no_prefill(decision: &Decision) -> bool {
+    let first = decision.pick().and_then(|pick| pick.targets.first());
+    first.is_some_and(|first| first.id == WorkerId(0))
+}
+
 impl<B: BoundPlugin> Lifecycle for Forwards<B> {
+    /// An issue whose pick names no prefill worker is not forwarded
+    /// ([`names_no_prefill`]): no word of a plugin's contract reads such a
+    /// target. The plugin still hears that side's dispatch and its end.
     fn on_decision_issued(&self, lease: &Lease, decision: &Decision) {
-        if self.observes.contains(EventKind::Issued) {
+        if self.observes.contains(EventKind::Issued) && !names_no_prefill(decision) {
             self.bound.observe_issued(lease, decision);
         }
     }

@@ -300,6 +300,8 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         "NamedPlugin",
         "Admission",
         "AdmissionLine",
+        "AdmissionLimit",
+        "LimitBy",
         "BindingAdmission",
     ] {
         assert!(defs.contains_key(name), "{name} missing from $defs");
@@ -413,14 +415,19 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         admissions["propertyNames"]["pattern"],
         "^[a-z][a-z0-9_]{0,62}$"
     );
-    // The ranges of an admission's fields and of a line's. No field of an
-    // admission is required where it is read: the validator refuses one
-    // that states no line, no longest wait, no cap or no retry range.
+    // The ranges of an admission's fields, of a line's and of a limit's. No
+    // field of an admission is required where it is read: the validator
+    // refuses one with a line that states no longest wait, no cap or no
+    // retry range, and a limit that states no amount.
     assert_eq!(defs["Admission"].get("required"), None);
+    assert_eq!(defs["AdmissionLimit"].get("required"), None);
     assert_eq!(field("Admission", "lines")["maxItems"], 4);
-    assert_eq!(field("Admission", "max_wait_ms")["minimum"], 1);
-    assert_eq!(field("Admission", "max_wait_ms")["maximum"], 3_599_999);
-    assert_eq!(field("Admission", "max_held")["minimum"], 1);
+    assert_eq!(field("Admission", "limits")["maxItems"], 4);
+    assert_eq!(field("AdmissionLimit", "requests_per_minute")["minimum"], 1);
+    assert_eq!(field("AdmissionLimit", "tokens_per_minute")["minimum"], 1);
+    assert_eq!(field("Admission", "queue_timeout_ms")["minimum"], 1);
+    assert_eq!(field("Admission", "queue_timeout_ms")["maximum"], 3_599_999);
+    assert_eq!(field("Admission", "queue_size")["minimum"], 1);
     assert_eq!(field("Admission", "share")["exclusiveMinimum"], 0);
     assert_eq!(field("Admission", "share")["maximum"], 1);
     assert_eq!(field("AdmissionLine", "used")["minProperties"], 1);

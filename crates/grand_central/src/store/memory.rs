@@ -2494,8 +2494,8 @@ struct Leases {
     /// When a sweep next asks the file, shared with the file so a sweep
     /// can pass it without taking its turn ([`NextDue`]).
     next_due: Arc<NextDue>,
-    /// The leases the dispatch deadline's end took whole, each as that end
-    /// found it: a dispatch said late files one again
+    /// The leases the dispatch deadline's end took off the file, each as
+    /// that end found it: a dispatch said late files one again
     /// ([`Leases::filed_again`]). The file keeps them inside two bounds,
     /// and holds no table while it remembers none ([`Remembered`]).
     remembered: Remembered,
@@ -2620,6 +2620,25 @@ struct FiledDecode {
     /// deadline's door keeps the lease while the prefill waits under that
     /// word ([`Leases::waits_on`]).
     encode_out: bool,
+    /// Whether the deadline's pass ended a side of the lease while its
+    /// other side was in flight, and no word has named that side since
+    /// ([`Leases::abandon_due`]). The side stands released as abandoned on
+    /// file, and its late dispatch takes it up again
+    /// ([`Leases::taken_up`]). The pair's last end reads the word once, for
+    /// what the file remembers of the lease ([`Leases::left_due`]).
+    due_ended: bool,
+    /// Whether the binding's canary decided the pair, as its first
+    /// decision said it
+    /// ([`DecodePlacing::under_canary`](crate::engine::DecodePlacing::under_canary)).
+    /// The door of a pair's decision writes it once
+    /// (`MemoryStore::issue_decided_pair`), and a decode call reads it
+    /// with the pair it holds (`MemoryStore::held_pair`). An issue of
+    /// the side and its undo leave it. The end its dispatch deadline
+    /// gives a pair keeps it with what the file remembers of the pair: a
+    /// pair a dispatch said late files again is filed under it
+    /// ([`Leases::filed_again`]). A pair that any other door files says
+    /// none: its record is filed whole, and no decision is in hand.
+    canary: bool,
 }
 
 /// One issue of a chosen decode side, for a caller that may undo it
@@ -2633,6 +2652,32 @@ struct FiledDecode {
 )]
 pub(crate) struct DecodeIssue(u8);
 
+/// What the store did with a lease a gateway's `Hello` pages list
+/// ([`MemoryStore::remember`]).
+#[cfg(feature = "controller")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Listed {
+    /// Laid among the leases its file remembers while it waits: its own
+    /// dispatch files it.
+    Laid,
+    /// On file under its key already: nothing was written, whatever
+    /// worker its page names. It stands as held, and is counted.
+    OnFile,
+    /// A dispatch is owed, at this place of the pick its file knows: the
+    /// lease is held for that dispatch, or waits for it on file. The
+    /// record's own side comes first, a single's lease or a pair's
+    /// prefill, then a pair's decode side: each where its page says it
+    /// was sent.
+    Sent([Option<u8>; 2]),
+    /// Of a term above the store's, or under an id that names no file. So
+    /// too where its file remembers a single's lease under the key and the
+    /// pages list a pair's, or a pair's where they list a single's, or a
+    /// pick that does not hold a target the pages name. So too where the
+    /// pages list alone the decode of a pair its file remembers with that
+    /// side ended.
+    Refused,
+}
+
 /// What an issue of a chosen decode side replaced: the side and the
 /// lease's dispatch deadline as they stood.
 #[cfg(feature = "controller")]
@@ -2643,10 +2688,12 @@ type Replaced = (DecodeSide, Instant);
 /// then the worker and the rank of the decode its first decision chose,
 /// then the claim that decision made for the decode side: its key, and the
 /// worker it claimed, `WorkerId(0)` where it claimed none. Then comes the
-/// instant the lease was issued at. Last comes the side's own word of
+/// instant the lease was issued at. Then comes the side's own word of
 /// whether it is kept from its profile ([`DecodeSide::untold`]), as its
 /// first decision filed it: a decode decided again keeps that word where
-/// it names the same decode.
+/// it names the same decode. Last comes whether the binding's canary
+/// decided the pair, as that first decision said it: a decode decided
+/// again follows it.
 #[cfg(feature = "controller")]
 pub(crate) type HeldPair = (
     WorkerId,
@@ -2654,12 +2701,14 @@ pub(crate) type HeldPair = (
     (Session, WorkerId),
     u64,
     bool,
+    bool,
 );
 
 impl FiledDecode {
     /// `side` as a door files it with `booked`, the handle of its worker's
-    /// count. Only a live side books a count at filing.
-    fn laid(side: DecodeSide, booked: Option<Count>) -> Self {
+    /// count, under `canary`, its pair's word of the canary
+    /// ([`Self::canary`]). Only a live side books a count at filing.
+    fn laid(side: DecodeSide, booked: Option<Count>, canary: bool) -> Self {
         let booked = booked.filter(|_| side.state.is_live());
         let filed_chosen = side.state.is_chosen();
         Self {
@@ -2670,6 +2719,8 @@ impl FiledDecode {
             taken: 0,
             own_deadline: false,
             encode_out: false,
+            due_ended: false,
+            canary,
         }
     }
 
@@ -2849,6 +2900,30 @@ fn waits(found: &Sides, side: Side) -> bool {
 fn takes_dispatch(found: &Sides, side: Side) -> bool {
     waits(found, side)
         || (side == Side::Decode && found.decode.is_some_and(|decode| decode.state.is_chosen()))
+}
+
+/// The place each listed side's target holds in the pick of `found`, the
+/// lease as its file knows it ([`Sides::place_of`]): the record's own side
+/// first, a single's lease or a pair's prefill, then a pair's decode side.
+/// `page` is the lease as a gateway's pages state it. A pair whose prefill
+/// ended at its gateway lists no prefill, and that side has no place.
+/// `None` where the pick holds no target a listed side names, and where
+/// one of the two is a single's lease and the other a pair's.
+#[cfg(feature = "controller")]
+fn listed_places(found: &Sides, page: &Sides) -> Option<[Option<u8>; 2]> {
+    match (found.decode, page.decode) {
+        (None, None) => Some([Some(found.place_of(page, Side::Single)?), None]),
+        (Some(_), Some(_)) => {
+            let decode = found.place_of(page, Side::Decode)?;
+            let prefill = if page.record.state.is_issued() {
+                Some(found.place_of(page, Side::Prefill)?)
+            } else {
+                None
+            };
+            Some([prefill, Some(decode)])
+        }
+        _ => None,
+    }
 }
 
 /// The lease `found`, both its parts, as the dispatch deadline's end left
@@ -3083,14 +3158,16 @@ impl Leases {
     fn file(&mut self, key: Key, record: LeaseRecord, booked: Option<Count>, pair: Paired) {
         self.remembered.forget(&key);
         // A record filed whole says nothing of its decision: it counts
-        // for its key wherever it has one.
-        self.file_as(key, record, booked, pair, true);
+        // for its key wherever it has one, and a pair says no canary.
+        self.file_as(key, record, booked, pair, true, false);
     }
 
-    /// [`Self::file`] under a word of its own for `keyed`: whether the
-    /// lease's sides book their key's requests in flight
-    /// ([`Held::keyed`]). A lease filed again counts as its first filing
-    /// said ([`Self::filed_again`]).
+    /// [`Self::file`] under words of its own for `keyed` and `canary`:
+    /// whether the lease's sides book their key's requests in flight
+    /// ([`Held::keyed`]), and whether the binding's canary decided the
+    /// pair ([`FiledDecode::canary`]). A lease filed again counts as its
+    /// first filing said, and a pair filed again says what its first
+    /// decision said ([`Self::filed_again`]).
     fn file_as(
         &mut self,
         key: Key,
@@ -3098,10 +3175,11 @@ impl Leases {
         booked: Option<Count>,
         pair: Paired,
         keyed: bool,
+        canary: bool,
     ) {
         self.end(&key);
         let booked = marked(&mut record, booked, &pair);
-        let side = pair.map(|(side, booked)| FiledDecode::laid(side, booked));
+        let side = pair.map(|(side, booked)| FiledDecode::laid(side, booked, canary));
         book_laid(&record, booked.as_deref(), side.as_ref(), keyed);
         self.queue_laid(key, &record, side.as_ref().map(|side| &side.side));
         // A record is laid in the states it is handed: it takes flight
@@ -3414,34 +3492,52 @@ impl Leases {
 
     /// Files again the lease a dispatch names where the file holds none
     /// under `key` and remembers one: a lease its dispatch deadline's end
-    /// took whole ([`Remembered`]). The lease is filed as that end found
-    /// it: each side that waited is issued again and books its worker's
-    /// count, under a deadline counted from `at`, and a decode that stood
-    /// chosen stands chosen. The dispatch is then applied by the door of
-    /// a lease on file ([`Self::dispatched`]), and from there the lease
-    /// lives by the rules of any lease on file.
+    /// took off the file ([`Remembered`]). The lease is filed as that end
+    /// found it: each side that waited is issued again and books its
+    /// worker's count, under a deadline counted from `at`. A decode that
+    /// stood chosen stands chosen, and a side that had ended stands ended
+    /// and books nothing. A pair is filed under its first decision's word
+    /// of the canary ([`Kept::canary`](remembered::Kept::canary)). The
+    /// dispatch is then applied by the door of a lease on file
+    /// ([`Self::dispatched`]), and from there the lease lives by the rules
+    /// of any lease on file.
     ///
-    /// The dispatch names the record's own side: a single's lease, which
-    /// reads no side, or a pair's prefill. A host sends a pair's prefill
-    /// first, so a decode said first of a remembered pair meets no lease.
+    /// The dispatch names the first side that waited. That is the record's
+    /// own side where it waited: a single's lease, which reads no side, or
+    /// a pair's prefill. A host sends a pair's prefill first, so a decode
+    /// said first of such a pair meets no lease. Where a pair's prefill had
+    /// ended, the side is its decode: the one side that waited.
     ///
     /// The answer is the lease as it stood before the frame: as the
     /// deadline's end left it ([`left_whole`]). No lease on file answers a
-    /// dispatch on its record's own side so and is told: its teller reads
-    /// there that the dispatch filed the lease again, and tells each
-    /// side's issue again ahead of the dispatch.
+    /// dispatch so, on a side released as abandoned, and is told: its
+    /// teller reads there that the dispatch filed the lease again, and
+    /// tells the issue of each side that end took again ahead of the
+    /// dispatch.
     ///
     /// `None`, and nothing written, where the file remembers no lease
     /// under `key`, where the lease is at its age, on another side, and at
     /// an index the pick holds no target at: but for the aged one, the
-    /// lease stays remembered. So too where the file holds a lease under
-    /// `key` beside the one it remembers, as it can once the store mints
-    /// an id another door filed before: the dispatch was the lease's on
-    /// file, which took nothing of it. That lease's end finds a side to
-    /// end and asks the file nothing, so a dispatch said behind it under
-    /// the key files the remembered lease again, inside its age. Cold and
-    /// out of line: a dispatch that moved no lease on file alone comes
-    /// here.
+    /// lease stays remembered.
+    ///
+    /// **A lease on file under `key`.** Where the deadline's pass ended a
+    /// side of it beside one in flight, the dispatch takes that side up
+    /// again on file ([`Self::taken_up`]). Any other lease on file took
+    /// nothing of the dispatch, and nothing is filed over it. The file can
+    /// hold such a lease beside one it remembers, once the store mints an
+    /// id another door filed before. That lease's end finds a side to end
+    /// and asks the file nothing, so a dispatch said behind it under the
+    /// key files the remembered lease again, inside its age.
+    ///
+    /// **A remembered lease a side of which reads dispatched**, with no
+    /// lease on file: the pass kept it beside a side in flight, and it
+    /// left the file whole since, by a release, a record filed over it or
+    /// its gateway's end. No send of it is owed: it files nothing, and the
+    /// file remembers it no more. The end of that side by its own word
+    /// would have been written ([`Self::left_due`]).
+    ///
+    /// Cold and out of line: a dispatch that moved no lease on file alone
+    /// comes here.
     #[cold]
     #[inline(never)]
     fn filed_again(
@@ -3453,20 +3549,145 @@ impl Leases {
     ) -> Option<Sides> {
         let found = self.remembered.get(key, at)?.sides;
         if self.records.contains_key(key) {
+            return self.taken_up(counts, key, found, dispatch, at);
+        }
+        // A side that reads dispatched was in flight on file when the
+        // pass kept the lease, and no end of it was written since: the
+        // lease left the file whole. No send of it is owed.
+        let sent = |state: LeaseState| matches!(state, LeaseState::Dispatched { .. });
+        if sent(found.record.state) || found.decode.is_some_and(|side| sent(side.state)) {
+            self.remembered.forget(key);
             return None;
         }
-        if found.decode.is_some() && dispatch.side != Side::Prefill {
+        // The first side that waited: a pair's prefill, or its decode
+        // where that prefill had ended. A single's lease reads no side.
+        let side = match found.decode {
+            Some(_) if found.record.state.is_issued() => Side::Prefill,
+            Some(_) => Side::Decode,
+            None => dispatch.side,
+        };
+        if dispatch.side != side {
             return None;
         }
-        found.record.target_at(dispatch.target_index)?;
+        found.target_of(side, dispatch.target_index)?;
         let kept = self.remembered.take(key)?;
         let mut record = found.record;
         record.dispatch_deadline = at + DISPATCH_TTL;
         let pair = found.decode.map(|side| (side, counts.of_side(&side)));
         let booked = counts.of(record.target);
-        self.file_as(*key, record, booked, pair, kept.keyed);
+        self.file_as(*key, record, booked, pair, kept.keyed, kept.canary);
         self.dispatched(counts, key, dispatch, at)?;
         Some(left_whole(found))
+    }
+
+    /// Takes up again the side the deadline's pass ended on the pair's
+    /// lease on file under `key`, while its other side is in flight
+    /// ([`FiledDecode::due_ended`]). The dispatch names that side, at a
+    /// target of its own pick, inside the age of what the file remembers
+    /// of the lease: `found`, in which that side still reads issued. The
+    /// side stands issued again and books its worker's count, the mark and
+    /// the remembered lease leave, and the dispatch is applied by the door
+    /// of a lease on file ([`Self::dispatched`]). The side's place stands
+    /// as it stood: a decode a call issued keeps its count of issues, and
+    /// the chosen side that call replaced.
+    ///
+    /// The answer is the lease as it stood on file before the frame: the
+    /// side released as abandoned, the other in flight. Its teller reads
+    /// there that the dispatch filed the side again, and tells that side's
+    /// issue again ahead of the dispatch: the other side reads dispatched,
+    /// and is told nothing.
+    ///
+    /// `None`, and nothing written, for a lease on file that bears no
+    /// mark, whatever the file remembers under its key: the dispatch moved
+    /// no side of it, as before. So too on the other side, and at an index
+    /// the side's pick holds no target at: the mark stands.
+    #[cold]
+    #[inline(never)]
+    fn taken_up(
+        &mut self,
+        counts: Counts<'_>,
+        key: &Key,
+        found: Sides,
+        dispatch: Dispatch,
+        at: Instant,
+    ) -> Option<Sides> {
+        let held = self.records.get_mut(key)?;
+        let decode = self.decodes.get_mut(held.decode, key)?;
+        if !decode.due_ended {
+            return None;
+        }
+        let side = if found.record.state.is_issued() {
+            Side::Prefill
+        } else {
+            Side::Decode
+        };
+        if dispatch.side != side {
+            return None;
+        }
+        found.target_of(side, dispatch.target_index)?;
+        let stood = Sides {
+            record: held.record,
+            decode: Some(decode.side),
+        };
+        decode.due_ended = false;
+        if side == Side::Prefill {
+            held.record.state = LeaseState::ISSUED;
+            held.booked = counts.of(held.record.target);
+            if let Some(booked) = &held.booked {
+                book(booked.as_ref(), keyed(held.keyed, &held.record));
+            }
+        } else {
+            decode.side.state = LeaseState::ISSUED;
+            decode.booked = counts.of(decode.side.target);
+            book_decode(decode, held.keyed);
+        }
+        self.remembered.forget(key);
+        self.dispatched(counts, key, dispatch, at)?;
+        Some(stood)
+    }
+
+    /// The side a dispatch read at `now` takes up again on the pair's
+    /// lease on file under `key` ([`Self::taken_up`]): the one the
+    /// deadline's pass ended beside its other side in flight. The lease
+    /// bears that pass's mark, and the file remembers it inside its age,
+    /// with that side read as issued. `None` for any other lease.
+    #[cfg(feature = "controller")]
+    fn due_side(&mut self, key: &Key, now: Instant) -> Option<Side> {
+        let place = self.records.get(key)?.decode;
+        if !self.decodes.get(place, key)?.due_ended {
+            return None;
+        }
+        let kept = self.remembered.get(key, now)?.sides;
+        Some(if kept.record.state.is_issued() {
+            Side::Prefill
+        } else {
+            Side::Decode
+        })
+    }
+
+    /// The pair's lease under `key` left the file at the end of `side`,
+    /// its last side in flight, which ended as `ended`, and the lease bore
+    /// the deadline's mark ([`FiledDecode::due_ended`]). The file remembers
+    /// it since the pass that ended its other side, with `side` read as
+    /// dispatched ([`Self::abandon_due`]). That end is written there
+    /// ([`Remembered::settle`]): the lease is remembered as it left the
+    /// file, and the late dispatch of the side the deadline ended files it
+    /// again ([`Self::filed_again`]).
+    ///
+    /// An end its gateway said as a release for abandonment is not
+    /// written: the file keeps no pair with such a side
+    /// ([`Self::abandon_due`]), and remembers this one no more.
+    ///
+    /// Cold and out of line: the last end of a pair the deadline ended no
+    /// side of never comes here.
+    #[cold]
+    #[inline(never)]
+    fn left_due(&mut self, key: &Key, side: Side, ended: LeaseState) {
+        if ended == LeaseState::Released(ReleaseReason::Abandoned) {
+            self.remembered.forget(key);
+        } else {
+            self.remembered.settle(key, side, ended);
+        }
     }
 
     /// A release or an end found no side to end under `key`. Where the
@@ -3476,9 +3697,11 @@ impl Leases {
     ///
     /// Its caller is the door of such a word, behind its miss: a frame's
     /// ([`MemoryStore::missed`]) and a host's own
-    /// ([`MemoryStore::completed`], [`MemoryStore::released`]). The doors
-    /// of the file itself ([`Self::end_side`], [`Self::released`]) read
-    /// nothing of what the file remembers. Cold and out of line: a word
+    /// ([`MemoryStore::completed`], [`MemoryStore::released`]). One door of
+    /// the file itself calls it too: [`Self::end_side`], for a word on the
+    /// side the deadline's pass ended beside one in flight, which that
+    /// side's mark tells ([`FiledDecode::due_ended`]). No other door of the
+    /// file reads what the file remembers. Cold and out of line: a word
     /// that ended a side never comes here.
     #[cold]
     #[inline(never)]
@@ -3568,6 +3791,15 @@ impl Leases {
 
     /// Returns the prior sides. Any side ends a single. A pair ignores absent or ended sides.
     /// Each side frees its bookings (none for a chosen decode). The last live side removes the pair.
+    ///
+    /// A pair the deadline's pass ended a side of beside one in flight
+    /// bears that pass's mark ([`FiledDecode::due_ended`]), and two words
+    /// read it. A word on the side the pass ended says no send of it will
+    /// come: the mark and what the file remembers of the lease leave
+    /// ([`Self::forgotten`]). The end of the side in flight takes the
+    /// lease off the file, and is written into what the file remembers
+    /// ([`Self::left_due`]). Each read is one byte of the side's place, on
+    /// a word that names an ended side and on a pair's last end.
     #[inline(always)]
     fn end_side(&mut self, key: &Key, side: Side, ended: LeaseState) -> Option<Sides> {
         use std::collections::hash_map::Entry;
@@ -3603,6 +3835,13 @@ impl Leases {
             Side::Single | Side::Encode => return Some(found),
         };
         if !(state.is_live() || state.is_chosen()) {
+            // A word on the side the deadline's pass ended beside one in
+            // flight: no send of that side will come. The mark leaves, and
+            // what the file remembers of the lease with it.
+            if decode.due_ended {
+                decode.due_ended = false;
+                self.forgotten(key);
+            }
             return Some(found);
         }
         *state = ended;
@@ -3611,8 +3850,14 @@ impl Leases {
         }
         let flies = held.record.state.is_live() || decode.side.state.is_live();
         if !flies {
+            // The pass's mark, read before the side's place leaves: what
+            // the file remembers of the lease takes this end.
+            let due = decode.due_ended;
             let held = entry.remove();
             self.gone(held, key, |_, _| ());
+            if due {
+                self.left_due(key, side, ended);
+            }
         }
         // The lease lands where its last side in flight ends. A chosen
         // side that ends beside an ended prefill was in no flight.
@@ -3699,24 +3944,52 @@ impl Leases {
     }
 
     /// [`Self::abandon`] for the deadline's own pass at `now`, which
-    /// remembers what it takes whole: a single's lease, and a pair's each
-    /// side of which waited or stood chosen, so that the end took every
-    /// side and no word had moved one. The lease is kept as the pass found
-    /// it ([`Remembered::keep`]), and a dispatch said late files it again
-    /// ([`Self::filed_again`]). A pair one side of which was sent or had
-    /// ended is not kept: the side that waited ends as it did, and the
-    /// lease stands or leaves by its other side.
+    /// remembers the lease it ends a side of, as the pass found it, a pair
+    /// with its first decision's word of the canary
+    /// ([`Remembered::keep`]): a dispatch said late files it again
+    /// ([`Self::filed_again`]).
+    ///
+    /// - **A lease the pass takes off the file**: a single's lease, and a
+    ///   pair's each side of which waited, stood chosen or had ended. The
+    ///   pass ends the last side that held such a pair on file.
+    /// - **A pair with a side in flight** stays on file by that side. The
+    ///   side the pass ends there is marked on file
+    ///   ([`FiledDecode::due_ended`]): its late dispatch takes it up again
+    ///   ([`Self::taken_up`]). What the file remembers reads the other side
+    ///   as dispatched until the pair's last end writes the end that side
+    ///   took ([`Self::left_due`]).
+    ///
+    /// One pair is not kept: a pair with a side an earlier word released as
+    /// abandoned, which leaves the file here. The teller of a lease filed
+    /// again reads that state as this pass's end
+    /// (`Sides::filed_again_by`), and would tell that side's issue again.
     ///
     /// The first lease a file remembers asks the sweep for the file, as a
     /// new first place of the deadline queue does: the sweep lets the aged
     /// ones go. Cold, as the end it wraps.
     #[cold]
     fn abandon_due(&mut self, key: &Key, now: Instant) -> Option<Sides> {
-        let keyed = self.records.get(key).is_some_and(|held| held.keyed);
+        let held = self.records.get(key);
+        let keyed = held.is_some_and(|held| held.keyed);
+        // A pair's word of its canary stands beside its decode side, and
+        // the end hands the sides alone: it is read ahead of the end.
+        let canary = held
+            .and_then(|held| self.decodes.get(held.decode, key))
+            .is_some_and(|decode| decode.canary);
         let found = self.abandon(key)?;
-        let stood = |decode: DecodeSide| decode.state.is_issued() || decode.state.is_chosen();
-        let whole = found.record.state.is_issued() && found.decode.is_none_or(stood);
-        if whole && self.remembered.keep(*key, found, keyed, now) {
+        let abandoned = |state: LeaseState| state == LeaseState::Released(ReleaseReason::Abandoned);
+        if abandoned(found.record.state) || found.decode.is_some_and(|side| abandoned(side.state)) {
+            return Some(found);
+        }
+        // A pair still on file stands by a side in flight: the side this
+        // pass ended bears the mark from here.
+        if let Some(at) = self.records.get(key).map(|held| held.decode) {
+            let Some(decode) = self.decodes.get_mut(at, key) else {
+                return Some(found);
+            };
+            decode.due_ended = true;
+        }
+        if self.remembered.keep(*key, found, keyed, canary, now) {
             self.next_due.ask();
         }
         Some(found)
@@ -3892,6 +4165,13 @@ impl MemoryStore {
     /// or its dispatch, and a decode call's side books the session its own
     /// frame states, whatever the pair's first frame stated.
     ///
+    /// `canary` is the decision's word of whether the binding's canary
+    /// decided the pair
+    /// ([`DecodePlacing::under_canary`](crate::engine::DecodePlacing::under_canary)).
+    /// The file keeps it beside the decode side, and a decode call reads
+    /// it with the pair it holds ([`Self::held_pair`]): the call's decode
+    /// follows the pair.
+    ///
     /// # Errors
     ///
     /// Those of [`Self::issue_decided`].
@@ -3900,9 +4180,10 @@ impl MemoryStore {
         &self,
         record: LeaseRecord,
         side: DecodeSide,
+        canary: bool,
         issued: impl Fn(&crate::tracking::Lease),
     ) -> Result<crate::tracking::Lease, LeaseRefused> {
-        self.issue_minted(record, Some(side), true, issued)
+        self.issue_minted(record, Some((side, canary)), true, issued)
     }
 
     /// [`MemoryStore::issue_decode`] for a caller that tells the issue:
@@ -4070,9 +4351,13 @@ impl MemoryStore {
     /// Then comes the claim that first decision made for the decode side's
     /// key, by the side's own verdict.
     ///
-    /// Last comes the instant the lease was issued at, as the record's own
+    /// Then comes the instant the lease was issued at, as the record's own
     /// lease states it (`Lease::issued_micros`). Every word of the lease is
     /// told under that date, and a claim the call makes is dated by it.
+    ///
+    /// Last come two words the pair's first decision filed: whether the
+    /// decode side is kept from its profile, and whether the binding's
+    /// canary decided the pair.
     ///
     /// # Errors
     ///
@@ -4094,6 +4379,7 @@ impl MemoryStore {
                     decode.claimed(),
                     issued_micros,
                     decode.side.untold,
+                    decode.canary,
                 )
             })
     }
@@ -4120,14 +4406,16 @@ impl MemoryStore {
 
     /// The one issue behind the doors: a single's lease with no `pair`,
     /// which then reads no decode part and takes no branch of one, and
-    /// with `keyed` a lease that books its key's requests in flight.
+    /// with `keyed` a lease that books its key's requests in flight. A
+    /// pair's decode side comes with its decision's word of the canary,
+    /// which the file keeps beside the side.
     /// Inline in each door, so the single's door is the issue it was and
     /// tests no key.
     #[inline(always)]
     fn issue_minted(
         &self,
         mut record: LeaseRecord,
-        pair: Option<DecodeSide>,
+        pair: Option<(DecodeSide, bool)>,
         keyed: bool,
         issued: impl Fn(&crate::tracking::Lease),
     ) -> Result<crate::tracking::Lease, LeaseRefused> {
@@ -4137,6 +4425,8 @@ impl MemoryStore {
         // before the turn is taken. A side filed chosen asks none.
         let counts = self.counts();
         let booked = counts.of(record.target);
+        let canary = pair.is_some_and(|(_, canary)| canary);
+        let pair = pair.map(|(side, _)| side);
         let told = pair;
         let pair: Paired = pair.map(|side| (side, counts.of_side(&side)));
         // The file of the decider that issues, under its turn: what is
@@ -4155,7 +4445,7 @@ impl MemoryStore {
             return Err(unminted);
         }
         let booked = marked(&mut record, booked, &pair);
-        let side = pair.map(|(side, booked)| FiledDecode::laid(side, booked));
+        let side = pair.map(|(side, booked)| FiledDecode::laid(side, booked, canary));
         let on_file = &mut *leases;
         let key = loop {
             record.lease.id = on_file.mint(&self.blocks, file).ok_or(unminted)?;
@@ -4506,11 +4796,11 @@ impl MemoryStore {
 ///
 /// A lease carries the term of the leader that issued it; a record whose term
 /// is above the store's own is refused, one below is kept (a lease the old
-/// leader issued keeps its lifetime on the new one, learned from the gateway's
-/// `Hello` pages, which restore exactly what they list and release what they
-/// omit). A gateway gone past its grace period releases every lease of its
-/// own. A lease of the `reservation` kind and a pin are replicated; one of
-/// the `credit` kind is rebuilt from `Hello`.
+/// leader issued is learned from the gateway's `Hello` pages: a served
+/// controller lays it among the leases its file remembers,
+/// `MemoryStore::remember`). A gateway gone past its grace period releases
+/// every lease of its own. A lease of the `reservation` kind and a pin are
+/// replicated; one of the `credit` kind is rebuilt from `Hello`.
 impl MemoryStore {
     /// The store's term: the leader's, from the elector; `0` before any.
     pub fn term(&self) -> u64 {
@@ -4595,15 +4885,27 @@ impl MemoryStore {
     /// prefill's own dispatch, a release, or the end of the lease's
     /// gateway. Behind the prefill's dispatch it changes nothing.
     ///
-    /// A lease the dispatch deadline's end took whole is known a while
-    /// longer: its file remembers it inside two bounds, a time from that
-    /// end (`REMEMBERED_FOR`) and a count of such ends (`REMEMBERED`). A
-    /// dispatch said inside both on the record's own side, a single's
-    /// lease or a pair's prefill, files the lease again: each side that
-    /// waited is issued again and books its worker's count, and the
-    /// dispatch moves the lease as it moves one on file. A release or a
-    /// completion that names a remembered lease finds none, and the file
-    /// remembers it no more.
+    /// A lease the dispatch deadline's end took off its file is known a
+    /// while longer: a single's, and a pair's no side of which was in
+    /// flight at that end. Its file remembers it inside two bounds, a time
+    /// from that end (`REMEMBERED_FOR`) and a count of such ends
+    /// (`REMEMBERED`). A dispatch said inside both on the first side that
+    /// waited files the lease again: a single's lease, a pair's prefill,
+    /// or its decode where that prefill had ended. Each side that waited
+    /// is issued again and books its worker's count, and the dispatch
+    /// moves the lease as it moves one on file. A release or a completion
+    /// that names a remembered lease finds none, and the file remembers it
+    /// no more.
+    ///
+    /// A pair with a side in flight at that end stays on file by that
+    /// side, and is remembered inside the same two bounds. A dispatch on
+    /// the side the deadline ended takes that side up again on file: it is
+    /// issued again, books its worker's count and is dispatched. Where the
+    /// side in flight ends first, the lease leaves the file and is
+    /// remembered as it left: the dispatch then files it again, as above.
+    /// A release or a completion that names the side the deadline ended
+    /// says no send of it will come. A pair a side of which was released
+    /// as abandoned by another word is not remembered.
     pub fn dispatched(
         &self,
         gateway: GatewayId,
@@ -4616,7 +4918,19 @@ impl MemoryStore {
         // A pair needs its decode place even to dispatch its prefill.
         let placed = |found: Sides| found.record.decode.is_none() || found.decode.is_some();
         match leases.dispatched(counts, &key, dispatch, at) {
-            Some(found) => placed(found),
+            Some(found) => {
+                // A dispatch that names a side released as abandoned moved
+                // nothing. Where the deadline's pass ended that side
+                // beside one in flight, it is taken up again here.
+                let named = match found.decode {
+                    Some(decode) if dispatch.side == Side::Decode => decode.state,
+                    _ => found.record.state,
+                };
+                if named == LeaseState::Released(ReleaseReason::Abandoned) {
+                    leases.filed_again(counts, &key, dispatch, at);
+                }
+                placed(found)
+            }
             // No lease on file: one the file remembers is filed again.
             None => leases
                 .filed_again(counts, &key, dispatch, at)
@@ -4701,6 +5015,11 @@ impl MemoryStore {
     /// Returns how many stand after it. A record alone is a single's: a
     /// page lists no decode side, and the mark of a pair's lease is
     /// cleared on what it lists.
+    ///
+    /// A host's own door: it ends every lease the gateway holds, a pair's
+    /// among them, and tells no engine. A served controller restores a
+    /// gateway's pages by another road, which does neither
+    /// (`MemoryStore::remember`).
     pub fn restore(&self, gateway: GatewayId, records: &[LeaseRecord]) -> usize {
         // Each lease the pages list books the count its host keeps of its
         // worker, asked under the file's turn.
@@ -4732,6 +5051,199 @@ impl MemoryStore {
             held += leases.of(gateway).len();
         }
         held
+    }
+
+    /// Lays `page`, a lease that a gateway's `Hello` pages list, among the
+    /// leases its file remembers, as one the end of its dispatch deadline
+    /// took at `now` ([`Remembered::keep`]): a served controller's
+    /// restore. A dispatch handed for it then files it by the road of a
+    /// dispatch said late ([`Leases::filed_again`]): the file holds it
+    /// again, booked, and the engine hears its issue ahead of that
+    /// dispatch. A lease listed while it waits for its dispatch stays
+    /// remembered until its own `Dispatched` comes, inside the file's two
+    /// bounds. No engine is told here, and no lease on file is ended.
+    ///
+    /// The lease is a single's, or a pair's with its decode side. A pair's
+    /// sides are laid in the states the page hands: a decode side chosen
+    /// stands chosen, and a prefill that ended at its gateway stands
+    /// ended, so the decode's dispatch files the pair. A page states no
+    /// canary, so a pair laid from one says none.
+    ///
+    /// A lease on file under the record's key stays as its file holds it,
+    /// and so does one the file remembers under it: each knows more of the
+    /// lease than a page says. One word of a page stands over a remembered
+    /// pair: where the page lists the decode alone, a remembered prefill
+    /// that still waits reads ended, and the decode's dispatch files the
+    /// pair. Where the decode the file remembers had ended, the page
+    /// restores nothing ([`Listed::Refused`]). A record of a term above the
+    /// store's, or whose id names no file yet, is laid nowhere.
+    ///
+    /// `sent` is the pages' word that the gateway sent the request: the
+    /// record's own side first, then a pair's decode side. Each dispatch
+    /// is then owed at the place the page's target holds in the pick the
+    /// file knows ([`Listed::Sent`]): the page's own pick of one target,
+    /// or the pick of the lease the file remembers or holds. A remembered
+    /// pick that holds no such target restores nothing
+    /// ([`Listed::Refused`]). On file, a side is owed its dispatch where
+    /// one still moves it: a side that waits, a decode that stands chosen,
+    /// or a side the deadline's pass ended beside one in flight, which its
+    /// dispatch takes up again ([`Leases::taken_up`]). A lease on file
+    /// that is owed none stays as held, and is counted
+    /// ([`Listed::OnFile`]): it stands, whatever its page names.
+    /// Until a dispatch is applied the lease is held outside the bound of
+    /// the file's places ([`Remembered::hold`]), so no later lay lets it
+    /// go: one laid here, and what the file remembers of one on file a
+    /// side of which that dispatch takes up again. One a side of which
+    /// waits on file takes a whole new dispatch deadline from `now`,
+    /// written and queued as a waiting lease's is: no pass ends it into a
+    /// place ahead of its dispatch.
+    ///
+    /// A lease laid while it waits holds the page's one target, as the
+    /// first of its pick. A `Dispatched` at another index finds no target
+    /// there, and files nothing.
+    #[cfg(feature = "controller")]
+    pub(crate) fn remember(&self, page: Sides, sent: [bool; 2], now: Instant) -> Listed {
+        let (record, [sent_own, sent_decode]) = (page.record, sent);
+        // The file the id names for good, asked under a file's turn, as an
+        // issue asks it ([`Self::issue_filed`]).
+        let (id, files) = (record.lease.id, self.files.len());
+        let mut at = self.file_of(id);
+        let (mut leases, settled) = loop {
+            let leases = self.turn_of(at);
+            match self.blocks.settled(id, files) {
+                Some(named) if named != at => at = named,
+                settled => break (leases, settled),
+            }
+        };
+        if record.term > leases.term || settled.is_none() {
+            return Listed::Refused;
+        }
+        let key = (record.gateway, id);
+        let on_file = leases.records.get(&key);
+        if let Some(found) = on_file.map(|held| leases.sides(&key, held)) {
+            let own_side = if found.decode.is_some() {
+                Side::Prefill
+            } else {
+                Side::Single
+            };
+            // A side the deadline's pass ended beside one in flight reads
+            // released on file: its dispatch takes it up again.
+            let due = leases.due_side(&key, now);
+            let moves = |side| takes_dispatch(&found, side) || due == Some(side);
+            let [own, decode] = listed_places(&found, &page).unwrap_or_default();
+            let own = own.filter(|_| sent_own && moves(own_side));
+            let decode = decode.filter(|_| sent_decode && moves(Side::Decode));
+            if own.is_none() && decode.is_none() {
+                return Listed::OnFile;
+            }
+            // A dispatch is owed and handed in this step. A side that
+            // waits has one whole deadline for it from here, so no pass
+            // ends it into a place ahead of that word. A decode that
+            // stands chosen waits under none.
+            let waiting = waits(&found, own_side) || waits(&found, Side::Decode);
+            if let Some(held) = leases.records.get_mut(&key).filter(|_| waiting) {
+                let deadline = now + DISPATCH_TTL;
+                held.record.dispatch_deadline = deadline;
+                leases.queue(deadline, key);
+            }
+            // The dispatch that takes a side up again reads what the file
+            // remembers of the lease: that is held outside the bound of
+            // the file's places until the word is applied.
+            if due.is_some() {
+                if let Some(kept) = leases.remembered.get(&key, now) {
+                    let (sides, keyed, canary) = (kept.sides, kept.keyed, kept.canary);
+                    leases.remembered.hold(key, sides, keyed, canary, now);
+                }
+            }
+            return Listed::Sent([own, decode]);
+        }
+        let known = leases.remembered.get(&key, now);
+        let known = known.map(|kept| (kept.sides, kept.keyed, kept.canary));
+        // A page says no canary.
+        let (mut found, keyed, canary) = known.unwrap_or((page, true, false));
+        let Some([own, decode]) = listed_places(&found, &page) else {
+            return Listed::Refused;
+        };
+        // A page that lists a pair's decode alone says its prefill ended
+        // at the gateway. A remembered prefill that still waits takes that
+        // end, so the decode's dispatch files the pair. Where the decode
+        // the file remembers had ended, no dispatch moves the lease: the
+        // page restores nothing.
+        let ended = page.decode.is_some() && !page.record.state.is_issued();
+        if ended && found.record.state.is_issued() {
+            if !takes_dispatch(&found, Side::Decode) {
+                return Listed::Refused;
+            }
+            found.record.state = page.record.state;
+            leases
+                .remembered
+                .settle(&key, Side::Prefill, page.record.state);
+        }
+        if sent_own || sent_decode {
+            leases.remembered.hold(key, found, keyed, canary, now);
+            let owed = [own.filter(|_| sent_own), decode.filter(|_| sent_decode)];
+            return Listed::Sent(owed);
+        }
+        if known.is_none() && leases.remembered.keep(key, found, true, false, now) {
+            leases.next_due.ask();
+        }
+        Listed::Laid
+    }
+
+    /// The sides of `gateway`'s leases on file that stand dispatched: what
+    /// a served controller's restore asks ahead of its pages' inverse
+    /// rule. A single's lease is named with no side. With `pairs`, each
+    /// dispatched side of a pair's lease is named too: the caller's pages
+    /// list a pair's side, so its gateway's build lists pairs. Without it
+    /// a pair's lease is none of them, since such a gateway's pages list
+    /// none. A side that waits for its dispatch is none either: its
+    /// deadline ends it. A file that holds no lease in flight of the
+    /// gateway is not walked.
+    ///
+    /// **This read takes the turn a decision takes**, a file at a time.
+    /// One hold reads [`on_file::SIDES_A_TURN`] records at most, and the
+    /// turn is let go between two holds. A hold first steps over the
+    /// records behind its place, under the turn and without reading one:
+    /// the file's table is a hash table, and no read goes on where another
+    /// stopped but by that step. So a hold's time grows with its place in
+    /// the file, and the whole read of a file of n records takes n squared
+    /// over 8,192 such steps: 524,288 for a file of 65,536. A file whose
+    /// table moves between two holds can be read twice in part or passed
+    /// over in part. A lease read twice is told once more, and its
+    /// caller's second release finds nothing. A lease passed over stays on
+    /// file, as before this read was made.
+    #[cfg(feature = "controller")]
+    pub(crate) fn dispatched_sides(
+        &self,
+        gateway: GatewayId,
+        pairs: bool,
+    ) -> Vec<(LeaseId, Option<Side>)> {
+        let sent = |state: LeaseState| matches!(state, LeaseState::Dispatched { .. });
+        let mut sides = Vec::new();
+        for at in 0..self.files.len() {
+            for from in (0..).step_by(on_file::SIDES_A_TURN) {
+                let leases = self.turn_of(at);
+                if !leases.in_flight.contains_key(&gateway) || from >= leases.records.len() {
+                    break;
+                }
+                let part = leases.records.iter().skip(from);
+                let part = part.take(on_file::SIDES_A_TURN);
+                for (key, held) in part.filter(|(key, _)| key.0 == gateway) {
+                    let found = leases.sides(key, held);
+                    let Some(decode) = found.decode else {
+                        sides.extend(sent(found.record.state).then_some((key.1, None)));
+                        continue;
+                    };
+                    let live = [
+                        (Side::Prefill, found.record.state),
+                        (Side::Decode, decode.state),
+                    ];
+                    let live = live.into_iter().filter(|(_, state)| pairs && sent(*state));
+                    sides.extend(live.map(|(side, _)| (key.1, Some(side))));
+                }
+            }
+        }
+        sides
     }
 
     /// The gateways are gone past their grace: every lease of each released

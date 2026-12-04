@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 
@@ -885,6 +885,11 @@ if ARGV[1] ~= '' then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
 return {}
 ";
 
+/// [`CREATE_ITEM_SCRIPT`] as the client runs it, built once: its text and
+/// the hash the server knows it by are the same at every item write.
+static CREATE_ITEM: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(CREATE_ITEM_SCRIPT));
+
 #[async_trait]
 impl ConversationItemStorage for RedisConversationItemStorage {
     async fn create_item(
@@ -969,8 +974,7 @@ impl ConversationItemStorage for RedisConversationItemStorage {
             .retention_seconds()
             .map(|seconds| seconds.to_string())
             .unwrap_or_default();
-        let script = redis::Script::new(CREATE_ITEM_SCRIPT);
-        let mut invocation = script.key(&key);
+        let mut invocation = CREATE_ITEM.key(&key);
         invocation.arg(retention);
         for (field, value) in &fields {
             invocation.arg(*field).arg(value);
@@ -1302,8 +1306,7 @@ impl RedisResponseStorage {
         fields: &[(&str, String)],
     ) -> ResponseResult<String> {
         let sr = &self.store.schema.responses;
-        let script = redis::Script::new(&store_if_open_script());
-        let mut invocation = script.key(key);
+        let mut invocation = STORE_IF_OPEN.key(key);
         if !sr.is_skipped("raw_response") {
             for item_id in output_item_ids(raw_response) {
                 invocation.key(self.output_item_key(item_id));
@@ -1919,6 +1922,11 @@ fn server_answered(error: &redis::RedisError) -> bool {
     use redis::ErrorKind;
     matches!(error.kind(), ErrorKind::Server(_) | ErrorKind::Extension)
 }
+
+/// [`store_if_open_script`] as the client runs it, built once: its text and
+/// the hash the server knows it by are the same at every conditional write.
+static STORE_IF_OPEN: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(&store_if_open_script()));
 
 /// The script of [`ResponseStorage::store_response_if_open`]: `KEYS[1]` is
 /// the response's hash and `KEYS[2..]` the output-item keys that point at

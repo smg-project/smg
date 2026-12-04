@@ -580,11 +580,13 @@ impl PolicyRegistry {
         registry.supplied_document = decides && supplied;
         // A request's priority band is read under its tenant's highest
         // class, by the scheduler's settings: handed where the engine
-        // decides and the scheduler is on, and to no other registry. The
-        // start's own check read the settings ahead of this read, so a
-        // failure here is a file that changed in between: no class is
-        // handed, every request is in band 0, and one line says so.
-        if decides && config.priority_scheduler_enabled {
+        // decides, with the scheduler on or off, and to no other registry.
+        // With the scheduler on, or under a spec that reads a band, the
+        // start read the settings ahead of this read, so a failure here is
+        // a file that changed in between. At any other start this is their
+        // first read. Either way no class is handed, every request is in
+        // band 0, and one line says so.
+        if decides {
             match settings_from_config(config) {
                 Ok(settings) => {
                     let classes = StaticTenantPolicyResolver::from_settings(&settings);
@@ -1052,7 +1054,8 @@ impl PolicyRegistry {
     /// Stores again the three answers the registry keeps of the spec in
     /// force on `engine`, behind the start and behind each later spec: what
     /// a pair's two decisions read, what its bindings ask of a request's
-    /// caller ([`Callers::read_spec`]), and the text questions' answer.
+    /// caller with whether it limits tokens ([`Callers::read_spec`]), and
+    /// the text questions' answer.
     /// Nothing else of the spec is kept here: every other read asks the
     /// engine at its call, the pairing word and whether the spec keeps a
     /// sample among them (`InProcess::pairing`, `InProcess::keeps_sample`).
@@ -1060,13 +1063,13 @@ impl PolicyRegistry {
         let spec = engine.spec();
         let pairs = TextNeeds::of_pairs(spec.engine());
         self.pair_text_needs.store(pairs.0, Ordering::Release);
-        self.callers.read_spec(spec.engine());
+        self.callers.read_spec(&spec);
         self.refresh_text_needs();
     }
 
     /// What a route states of a request's caller where Grand Central
     /// decides: the caller's tenant and its priority band, each where the
-    /// spec in force matches by it ([`Callers::states`]).
+    /// spec in force reads it ([`Callers::states`]).
     #[inline]
     pub(crate) fn callers(&self) -> &Callers {
         &self.callers

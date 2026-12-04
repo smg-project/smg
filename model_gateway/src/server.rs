@@ -98,7 +98,10 @@ use crate::{
         discovery::{start_mesh_discovery, MeshDiscoveryConfig},
         MeshAdapters,
     },
-    middleware::{self, inert::InertLayer, AdmissionQueue, AuthConfig},
+    middleware::{
+        self, inert::InertLayer, tenant_resolution::TakenRouteRequestMeta, AdmissionQueue,
+        AuthConfig,
+    },
     observability::{
         heap_profile, history_metrics, inflight_tracker::InFlightRequestTracker, logging,
         logging::LoggingConfig, metrics, metrics::PrometheusConfig, metrics_server, otel_trace,
@@ -747,36 +750,42 @@ async fn v1_realtime_ws(
     state.router.route_realtime_ws(req, &model).await
 }
 
+// A realtime set-up's handler takes the caller's meta off the request and
+// lends it to its route: the set-up charges no tenant, and Grand Central
+// alone reads its caller.
 async fn v1_realtime_session(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    TakenRouteRequestMeta(caller): TakenRouteRequestMeta,
     ValidatedJson(body): ValidatedJson<RealtimeSessionCreateRequest>,
 ) -> Response {
     state
         .router
-        .route_realtime_session(Some(&headers), &body)
+        .route_realtime_session(Some(&headers), caller.as_ref(), &body)
         .await
 }
 
 async fn v1_realtime_client_secret(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    TakenRouteRequestMeta(caller): TakenRouteRequestMeta,
     ValidatedJson(body): ValidatedJson<RealtimeClientSecretCreateRequest>,
 ) -> Response {
     state
         .router
-        .route_realtime_client_secret(Some(&headers), &body)
+        .route_realtime_client_secret(Some(&headers), caller.as_ref(), &body)
         .await
 }
 
 async fn v1_realtime_transcription_session(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    TakenRouteRequestMeta(caller): TakenRouteRequestMeta,
     ValidatedJson(body): ValidatedJson<RealtimeTranscriptionSessionCreateRequest>,
 ) -> Response {
     state
         .router
-        .route_realtime_transcription_session(Some(&headers), &body)
+        .route_realtime_transcription_session(Some(&headers), caller.as_ref(), &body)
         .await
 }
 
@@ -3089,6 +3098,8 @@ pub async fn startup_with(
     let admin_handle_clone = admin_handle.clone();
     let admin_stop = admin_handle.clone();
     let inflight_tracker = app_context.inflight_tracker.clone();
+    // The gateway's own engine, whose admission step the shutdown closes.
+    let engine = app_context.policy_registry.engine();
     let budget = ShutdownBudget::from_grace_secs(
         config.shutdown_grace_period_secs,
         config.shutdown_settle_secs,
@@ -3102,6 +3113,14 @@ pub async fn startup_with(
     )]
     let shutdown = spawn(async move {
         shutdown_signal().await;
+        // The shutdown's first act: the engine closes the admission step of
+        // its policy spec. A request that waits on a ticket is answered the
+        // shutdown's 503 now, and none is held from here on, so no held
+        // request stands in the drain's way. With no engine nothing is
+        // closed, and the shutdown below runs as it did.
+        if let Some(engine) = engine {
+            engine.close_admission();
+        }
         // The mesh hears of the stop first: `Leaving` goes to the live
         // members during the settle window (the broadcast is bounded by 3 s,
         // then a second for propagation, then the gossip loop stops), so

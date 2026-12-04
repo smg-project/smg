@@ -86,6 +86,7 @@ mod records;
 mod reports;
 mod ring;
 mod sessions;
+mod trees;
 mod watches;
 
 /// How long a case waits for a decider before it fails.
@@ -249,7 +250,7 @@ pub(crate) fn preset(name: &str, generation: u64) -> AppliedSpec {
 /// whose view holds a boundary at every block, as deep as a request
 /// carries hashes. A decision that is named its rows can then read and
 /// write the engine's record of sent prefixes. Under a tree index such a
-/// decision reads no record, and a served controller lends no tree, so
+/// decision reads no record, and the bed's store is lent no tree, so
 /// the preset itself is named no holder here
 /// ([`a_served_request_named_its_rows_goes_by_load`]).
 pub(crate) fn keyed_cache_aware(generation: u64) -> AppliedSpec {
@@ -899,11 +900,14 @@ async fn a_served_request_lands_where_its_prefix_was_sent() {
 
 /// Under a tree index a served decision that is named its rows reads and
 /// writes no record of sent prefixes: the `cache_aware` preset's. Its
-/// holders are the index's or a lent tree's, and a served controller lends
-/// no tree (`EventIndexes`). So on workers that publish no cache events
-/// the request is named no holder: the record holds no worker behind it,
-/// and the next request of its prefix goes by load, to another worker than
-/// the one a lease books.
+/// holders are the index's or a lent tree's, and this bed's store is lent
+/// neither, as an engine whose host keeps none. So on workers that publish
+/// no cache events the request is named no holder: the record holds no
+/// worker behind it, and the next request of its prefix goes by load, to
+/// another worker than the one a lease books. A controller's build lends
+/// its store the replica's own tree, and the request then lands where its
+/// prefix was sent
+/// ([`trees::a_served_request_under_a_tree_index_lands_where_its_prefix_was_sent`]).
 #[tokio::test]
 async fn a_served_request_named_its_rows_goes_by_load() {
     let mut bed = bed(Some(preset("cache_aware", 1)), true, (1, 8), []);

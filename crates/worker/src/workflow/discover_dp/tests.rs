@@ -21,7 +21,7 @@ use crate::{
     load::monitor::poll_group_once_for_test,
     model_card::ModelCard,
     settings::RegistrationSettings,
-    test_support::{labels_of, LoadReaders, RefusedAddress, ScriptedConnector},
+    test_support::{labels_of, LoadReaders, RefusedAddress, ScriptedAnswers, ScriptedConnector},
     worker::{WorkerGroupKey, WorkerModels, WorkerStatus},
     workflow::{
         create_worker::CreateLocalWorkerStep,
@@ -255,6 +255,91 @@ async fn a_grpc_worker_with_no_dp_size_passes_with_no_shape() {
 
     assert_eq!(result, StepResult::Success);
     assert!(ctx.data.dp_info.is_none());
+}
+
+#[tokio::test]
+async fn a_grpc_width_hint_needs_pinnable_ranks_and_never_overrides_metadata() {
+    for (runtime, reported, ranks, expected) in [
+        ("vllm", None, &[0, 1][..], Some(2)),
+        ("vllm", None, &[2, 3], None),
+        ("vllm", None, &[], None),
+        ("vllm", Some("4"), &[], Some(4)),
+        ("vllm", Some("1"), &[], Some(1)),
+        ("vllm", Some("invalid"), &[0, 1], None),
+        ("tokenspeed", None, &[0, 1], None),
+        ("sglang", None, &[0, 1], None),
+        ("trtllm", None, &[0, 1], None),
+        ("mlx", None, &[0, 1], None),
+    ] {
+        let mut spec = WorkerSpec::new("grpc://worker:9000");
+        spec.dp_size = Some(2);
+        let mut ctx = local_context(spec, ConnectionMode::Grpc, Some(runtime)).1;
+        let loads = serde_json::from_value(loads_of(ranks)).unwrap();
+        let endpoint = Arc::new(ScriptedAnswers::answering_loads(loads));
+        let connector = ScriptedConnector::default().with_engine(RuntimeType::Vllm, endpoint);
+        let host = ProbingHost::new(false, connector);
+        ctx.data.host = Some(Arc::clone(&host));
+        if let Some(width) = reported {
+            ctx.data.discovered_labels = labels_of(&[("dp_size", width)]);
+        }
+        DiscoverDpInfoStep.execute(&mut ctx).await.unwrap();
+        assert_eq!(
+            ctx.data.dp_info.map(|info| info.dp_size),
+            expected,
+            "{runtime} {reported:?}"
+        );
+        assert_eq!(
+            host.connects(),
+            usize::from(runtime == "vllm" && reported.is_none())
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_http_width_hint_still_requires_loads_for_every_rank() {
+    for ranks in [&[0, 1][..], &[0][..]] {
+        let (base, reads) = engine_with_loads(StatusCode::OK, loads_of(ranks)).await;
+        let mut ctx = http_context(&base, 1);
+        ctx.data.config.dp_size = Some(2);
+        ctx.data.discovered_labels.clear();
+        DiscoverDpInfoStep.execute(&mut ctx).await.unwrap();
+        let width = ctx.data.dp_info.map(|info| info.dp_size);
+        assert_eq!(width, (ranks.len() == 2).then_some(2));
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// A grouped role has no rank workers to read loads for. The engine's DP
+/// report is still available to other metadata consumers.
+#[tokio::test]
+async fn a_grouped_prefill_skips_the_rank_load_probe() {
+    let (base, reads) = engine_with_loads(StatusCode::OK, loads_of(&[0, 1])).await;
+    let mut ctx = http_context(&base, 2);
+    ctx.data.config.worker_type = WorkerType::Prefill;
+    let mut settings = registration_settings();
+    settings.dp_awareness.prefill = false;
+    ctx.data.host = Some(ProbingHost::with_settings(
+        settings,
+        ScriptedConnector::default(),
+    ));
+
+    // Newer SGLang versions can report attention DP separately; the product
+    // is the modulus the scheduler uses. A launch hint cannot replace it.
+    ctx.data.discovered_labels = labels_of(&[("dp_size", "1"), ("attn_dp_size", "4")]);
+    ctx.data.config.dp_size = Some(8);
+    DiscoverDpInfoStep.execute(&mut ctx).await.unwrap();
+    CreateLocalWorkerStep.execute(&mut ctx).await.unwrap();
+    let workers = ctx.data.actual_workers.as_ref().unwrap();
+    assert_eq!(workers.len(), 1);
+    assert_eq!(workers[0].dp_rank(), None);
+    assert_eq!(workers[0].dp_size(), Some(4));
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+    // With no reported width the grouped worker stays unpinned.
+    ctx.data.discovered_labels.clear();
+    DiscoverDpInfoStep.execute(&mut ctx).await.unwrap();
+    assert!(ctx.data.dp_info.is_none());
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
 }
 
 /// A ZMQ worker's shape is its spec's, with the model its labels name.

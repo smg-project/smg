@@ -553,7 +553,7 @@ fn a_pair_s_decode_side_is_told_issued_on_the_decode_worker() {
     decode.tokens = 24;
     let heard = RefCell::new(Vec::new());
     let prefill = store
-        .issue_decided_pair(record, decode, |lease| {
+        .issue_decided_pair(record, decode, false, |lease| {
             heard.borrow_mut().push(*lease);
         })
         .expect("minted under the store's term");
@@ -1059,8 +1059,10 @@ fn the_dispatch_deadline_ends_no_pair_whose_requests_encode_is_out() {
 /// as it takes any pair that waits, and so does the end of its gateway.
 /// The word said behind the prefill's dispatch holds nothing: a decode
 /// issued with that prefill has its one deadline behind the prefill's end
-/// and is then released, as it was. A single's lease reads no side, so
-/// the word dispatches it, as it did.
+/// and is then released, as it was. So it is in the order a client says
+/// the words in: the word, then the prefill's dispatch and its end. The
+/// word holds no decode behind the prefill's dispatch. A single's lease
+/// reads no side, so the word dispatches it, as it did.
 #[test]
 fn the_hold_of_a_pair_whose_encode_is_out_ends_with_the_pairs_own_words() {
     let store = hosted(MemoryStore::new());
@@ -1097,6 +1099,26 @@ fn the_hold_of_a_pair_whose_encode_is_out_ends_with_the_pairs_own_words() {
     let swept = leases.expire(first + DISPATCH_TTL);
     assert_eq!(swept.len(), 1, "and no second one");
     assert_eq!(leases.get(gateway, LeaseId(3)), None);
+    assert_eq!(booked(&store, &[p, d]), [0, 0]);
+
+    // The order a client says them in, to the lease's end: the word
+    // while the prefill waits, then the prefill's dispatch and its end.
+    // The decode issued beside it is never sent. The deadline the hold
+    // wrote last stands first; the pass that finds it due gives the
+    // decode its one whole deadline, and the word holds it no longer.
+    let ordered = again + Duration::from_secs(60);
+    issue_pair(leases, pair(5, p, &[d], ordered)).expect("the key is free");
+    assert!(leases.dispatched(gateway, LeaseId(5), on(Side::Encode, 0), ordered));
+    let sent = ordered + Duration::from_secs(60);
+    assert!(leases.expire(sent).is_empty(), "held through the encode");
+    assert!(leases.dispatched(gateway, LeaseId(5), on(Side::Prefill, 0), sent));
+    assert!(leases.completed(gateway, LeaseId(5), &done(Side::Prefill)));
+    let first = sent + DISPATCH_TTL;
+    assert!(leases.expire(first).is_empty(), "the side's own deadline");
+    assert_eq!(booked(&store, &[p, d]), [0, 1]);
+    let swept = leases.expire(first + DISPATCH_TTL);
+    assert_eq!(swept.len(), 1, "and no second one");
+    assert_eq!(leases.get(gateway, LeaseId(5)), None);
     assert_eq!(booked(&store, &[p, d]), [0, 0]);
 
     // A single's lease is its one lease under any side.
@@ -1169,7 +1191,7 @@ fn the_held_pair_names_the_prefill_and_the_decode_of_the_target_its_dispatch_too
         let held = store.held_pair(owner, LeaseId(id));
         assert!(store.unlocked(), "the turn is given back");
         assert_eq!(file(), before, "the read moves nothing");
-        held.map(|(prefill, decode, _, issued, _)| (prefill, decode, issued))
+        held.map(|(prefill, decode, _, issued, ..)| (prefill, decode, issued))
     };
     // No prefill was sent yet.
     assert_eq!(held(gateway, 1), Err(PrefillNotHeld));
@@ -1201,6 +1223,48 @@ fn the_held_pair_names_the_prefill_and_the_decode_of_the_target_its_dispatch_too
     // target the prefill's dispatch took.
     assert!(store.take_back_decode(gateway, LeaseId(2), ReleaseReason::Abandoned));
     assert_eq!(held(gateway, 2), Ok((p, Some((d2, 5)), 2_000)));
+}
+
+/// Last in the pair a decode call reads comes whether the binding's canary
+/// decided the pair, as the door of the pair's decision filed it: a pair
+/// its canary took says so, and one it left says none. The word is the
+/// first decision's and stands for the lease's life. A call that issues
+/// the side on another decode leaves it, and so does the take-back that
+/// puts the side back: the call behind it follows the pair as the first
+/// did. A pair filed whole, by a door that holds no decision, says none.
+#[cfg(feature = "controller")]
+#[test]
+fn the_held_pair_says_its_decisions_word_of_the_canary_through_an_issue_and_its_take_back() {
+    let store = hosted(MemoryStore::new());
+    let keys = ["http://p:1", "http://d0:1", "http://d1:1"];
+    let [p, d0, d1] = keys.map(|key| ready(&store, key));
+    let (gateway, now) = (GatewayId(1), Instant::now());
+    store.set_term(1);
+    // Two pairs of a decision, the first its canary's, and one filed whole.
+    let decided = |canary: bool| {
+        let (record, decode) = chosen_pair(0, p, &[d0, d1], now);
+        let lease = store.issue_decided_pair(record, decode, canary, |_| ());
+        lease.expect("minted under the store's term").id
+    };
+    let (taken, left, whole) = (decided(true), decided(false), LeaseId(900));
+    issue_pair(&store, chosen_pair(whole.0, p, &[d0, d1], now)).expect("the key is free");
+    for id in [taken, left, whole] {
+        assert!(store.dispatched(gateway, id, on(Side::Prefill, 0), now));
+    }
+    let says = |id: LeaseId| store.held_pair(gateway, id).map(|(.., canary)| canary);
+    assert_eq!(
+        [says(taken), says(left), says(whole)],
+        [Ok(true), Ok(false), Ok(false)]
+    );
+    // A call issues the canary's pair on another decode, and is taken back.
+    let moved = DecodeSide {
+        picked: PickRecord::default(),
+        ..decode_side(d1)
+    };
+    assert_eq!(store.issue_decode(gateway, taken, moved, now), Ok(()));
+    assert_eq!(says(taken), Err(DecodeRefused::DecodeStands));
+    assert!(store.take_back_decode(gateway, taken, ReleaseReason::Abandoned));
+    assert_eq!(says(taken), Ok(true));
 }
 
 /// The test a decode call's issuer runs again where its pick is no member

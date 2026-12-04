@@ -765,8 +765,8 @@ async fn a_spec_file_that_binds_a_sessions_rule_under_a_pair_starts() {
 /// A spec file starts under each source of prefix affinity, and one that
 /// names none states the need of sent prefixes, as `merged` does. The need
 /// is the spec's word: a served decision that is named its rows under a
-/// tree index reads no record of sent prefixes, and its controller lends
-/// no tree.
+/// tree index reads no record of sent prefixes. It reads the tree its
+/// controller keeps and lends.
 #[tokio::test]
 async fn a_spec_file_starts_under_each_source_of_prefix_affinity() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -1247,20 +1247,26 @@ async fn a_document_whose_bindings_differ_on_the_overload_switch_ends_the_start(
     }
 }
 
-/// A start ends on the refusal's words where its document states a pair's
-/// plan beside a match on a fact of the request. A controller finds a
-/// pair's binding by its model alone, and the catalog its bind keeps says
-/// so: neither a spec store whose newest generation is such a document nor
-/// a spec file that holds one starts. The same pair starts with no such
-/// match, and the match starts over bindings of one profile.
+/// A start takes a plan of several sides beside a match on a fact of the
+/// request. A controller finds a pair's binding by the request it decides,
+/// and an encode request's, as a host that links the library does: a spec
+/// store whose newest generation is such a document starts, and so does a
+/// spec file that holds one. A pair's binding may state a sessions rule
+/// too, match by a tenant or by a priority band, or name a canary: the
+/// service states both of every request, a pair's too, and hands a decode
+/// decided again its pair's first decision. An `epd` binding stands there
+/// as a pair's does. What every host refuses under such a plan ends the
+/// start on the refusal's words, by its own path: an `epd` binding's
+/// canary. So does a target source in the key of a binding of one profile
+/// beside the pair, by the source's path.
 #[tokio::test]
-async fn a_pairs_plan_beside_a_match_on_the_request_ends_the_start() {
-    const WORDS: &str = "bindings[0].plan: a plan of several sides in a document that matches by a fact of the request is not in this build";
+async fn a_start_takes_a_plan_of_several_sides_beside_a_match_on_the_request() {
+    const BESIDE: &str = "in a document that matches by a fact of the request";
     let dir = tempfile::tempdir().expect("a directory");
-    let head =
-        "apiVersion: smg.policy/v1\nprofiles:\n  p:\n    pick: random\n  q:\n    pick: random\nbindings:\n";
+    let head = "apiVersion: smg.policy/v1\nview:\n  headers: [x-session-id]\nprofiles:\n  p:\n    pick: random\n  q:\n    pick: random\n  r:\n    pick: random\nbindings:\n";
     let long = "  - match:\n      prompt_tokens:\n        min: 4096\n";
     let pair = "plan: pd-pair\n    profiles:\n      prefill: p\n      decode: q\n";
+    let epd = "plan: epd\n    profiles:\n      encode: r\n      prefill: p\n      decode: q\n";
     let paired = format!("{head}{long}    {pair}  - {pair}");
     let start = |source: SpecSource| {
         let config = parse(&EPHEMERAL).config().expect("the flags are in order");
@@ -1270,42 +1276,65 @@ async fn a_pairs_plan_beside_a_match_on_the_request_ends_the_start() {
     let store = dir.path().join("store");
     std::fs::create_dir(&store).expect("the directory");
     std::fs::write(store.join("00000000000000000004.yaml"), &paired).expect("the file");
-    match start(SpecSource::Store(store.clone())).await {
-        Err(
-            refused @ Error::SpecStore {
-                source: StoreRefused::Rejected { generation: 4, .. },
-                ..
-            },
-        ) => assert_eq!(
-            refused.to_string(),
-            format!("the spec store {}: generation 4: {WORDS}", store.display())
-        ),
-        Err(other) => panic!("the store was refused as {other}"),
-        Ok(_) => panic!("the store's newest generation does not run"),
-    }
+    let started = start(SpecSource::Store(store)).await;
+    assert!(started.is_ok(), "the store: {:?}", started.err());
     let file = dir.path().join("spec.yaml");
-    std::fs::write(&file, &paired).expect("the file");
-    match start(SpecSource::File(file.clone())).await {
-        Err(
-            refused @ Error::SpecFile {
-                source: SpecRejected::Invalid(SpecError::NotInBuild { .. }),
-                ..
-            },
-        ) => assert_eq!(
-            refused.to_string(),
-            format!("the spec file {}: {WORDS}", file.display())
-        ),
-        Err(other) => panic!("the file was refused as {other}"),
-        Ok(_) => panic!("the file's document does not run"),
-    }
-
+    let rule = "    sessions:\n      sticky_header: x-session-id\n      inflight_cap: 65535\n";
+    let (tenant, band) = (
+        "      tenant: acme\n",
+        "      priority:\n        min: 100\n",
+    );
+    let canary = "    canary:\n      percent: 5\n      profiles:\n        prefill: r\n";
     for served in [
+        paired,
+        format!("{head}{long}    {pair}{rule}  - {pair}"),
+        format!("{head}{long}{tenant}    {pair}  - {pair}"),
+        format!("{head}{long}{band}    {pair}  - {pair}"),
+        format!("{head}{long}    {pair}{canary}  - {pair}"),
+        format!("{head}{long}    {epd}  - {epd}"),
+        format!("{head}{long}{tenant}    {epd}  - {epd}"),
         format!("{head}  - {pair}"),
         format!("{head}{long}    profile: p\n  - profile: q\n"),
     ] {
         std::fs::write(&file, &served).expect("the file");
         let started = start(SpecSource::File(file.clone())).await;
         assert!(started.is_ok(), "{served}: {:?}", started.err());
+    }
+
+    // A binding of one profile behind the pair's two, keyed with a target
+    // source: the key is taken there, and the source stays refused.
+    let named = "  - match:\n      model: other\n    profile: r\n    routing_key:\n      sources:\n        - header: x-routing-key\n        - header: x-target\n          target: true\n";
+    let sourced = format!("a target source {BESIDE}");
+    let under_epd = format!("a canary on a binding of the epd plan {BESIDE}");
+    for (refused, path, what) in [
+        (
+            format!("{head}{long}    {epd}{canary}  - {epd}"),
+            "bindings[0].canary",
+            under_epd.as_str(),
+        ),
+        (
+            format!("{head}{long}    {pair}  - {pair}{named}"),
+            "bindings[2].routing_key.sources[1].target",
+            sourced.as_str(),
+        ),
+    ] {
+        std::fs::write(&file, &refused).expect("the file");
+        match start(SpecSource::File(file.clone())).await {
+            Err(
+                ended @ Error::SpecFile {
+                    source: SpecRejected::Invalid(SpecError::NotInBuild { .. }),
+                    ..
+                },
+            ) => assert_eq!(
+                ended.to_string(),
+                format!(
+                    "the spec file {}: {path}: {what} is not in this build",
+                    file.display()
+                )
+            ),
+            Err(other) => panic!("{path}: the file was refused as {other}"),
+            Ok(_) => panic!("{path}: the file's document does not run"),
+        }
     }
 }
 

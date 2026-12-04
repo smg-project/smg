@@ -747,6 +747,11 @@ async fn a_relayed_probe_reaches_its_target_and_brings_back_its_answer() {
     init();
     let (addr_b, handler_b) = plain_node("B").await;
     let (addr_c, handler_c) = plain_node("C").await;
+    // B holds C, as a member of a mesh that has gossiped does.
+    handler_b
+        .state
+        .write()
+        .insert("C".to_string(), node_state("C", addr_c));
 
     let answer = Dialer::new(None)
         .ping(
@@ -797,6 +802,11 @@ async fn a_relayed_answer_from_a_stale_address_is_not_the_peers() {
         stale.clone(),
     )])));
     let dialer = Dialer::new(None);
+    // B holds C where the asker does, at the stale address.
+    handler_b
+        .state
+        .write()
+        .insert("C".to_string(), stale.clone());
 
     let answer = dialer
         .ping(
@@ -826,6 +836,11 @@ async fn a_relayed_answer_from_a_stale_address_is_not_the_peers() {
         assert!(!table.contains_key("X"), "X's answer entered the table");
     }
 
+    // B has learned C's own address.
+    handler_b
+        .state
+        .write()
+        .insert("C".to_string(), node_state("C", addr_c));
     let answer = dialer
         .ping(
             &node_state("B", addr_b),

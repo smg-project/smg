@@ -41,9 +41,10 @@ fast_image_resize = { version = "6.0.0", features = ["image"] }
 # The image containers the crate decodes by default. HEIF/HEIC/AVIF decoding is
 # opt-in via the `heif` feature (`libheif-rs`); without it, those formats are
 # refused with a typed error. TGA is not included: its files carry no signature,
-# so the reader that guesses the format never names one. `rayon` keeps the
-# threads of the OpenEXR decoder.
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp", "ico", "tiff", "webp", "dds", "exr", "ff", "hdr", "pnm", "qoi", "rayon"] }
+# so the reader that guesses the format never names one. Nor are OpenEXR,
+# Radiance HDR and farbfeld, which the reference image loader does not read:
+# such a file is refused the same way.
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp", "ico", "tiff", "webp", "dds", "pnm", "qoi"] }
 libheif-rs = { version = "3.0.0", optional = true, features = ["embedded-libheif"] }
 libloading = "0.8"
 ndarray = "0.17"

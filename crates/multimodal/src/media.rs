@@ -26,7 +26,7 @@ use opencv::{
 };
 use reqwest::{header::LOCATION, redirect, Client, StatusCode};
 use tokio::{fs, io::AsyncReadExt, process::Command, task, time};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use url::Url;
 
 #[cfg(feature = "opencv-video")]
@@ -70,8 +70,9 @@ const DEFAULT_VIDEO_MAX_DECODE_PIXELS: u64 = 1_000_000_000_000;
 const SEEK_PLAN_MIN_FRAMES: usize = 1024;
 const SEEK_PLAN_MIN_FRAMES_PER_PICK: usize = 128;
 /// What is kept of a decoder or probe command's diagnostics, and what is
-/// read of a command that answers on standard output in a short text.
-const VIDEO_COMMAND_TEXT_BYTES: usize = 1024 * 1024;
+/// read of a command that answers on standard output in a short text: of
+/// the audio commands as of the video ones.
+pub(crate) const VIDEO_COMMAND_TEXT_BYTES: usize = 1024 * 1024;
 const DEFAULT_AUDIO_MAX_INPUT_BYTES: usize = 256 * 1024 * 1024;
 const _: () = assert!(DEFAULT_VIDEO_MAX_INPUT_BYTES < DEFAULT_VIDEO_MAX_DECODED_BYTES);
 static VIDEO_DECODE_BACKEND: OnceLock<Option<String>> = OnceLock::new();
@@ -3458,9 +3459,11 @@ async fn decode_selected_video(
         }
     }
     // A failed selection is resampled by rate, a change of sampling rule a
-    // deployment hears of with the decoder's own words rather than by finding
-    // another frame count. A run the decoder refused (or a seek that did not
-    // land) is a property of the build and warns; a selection that came back
+    // deployment hears of from this line rather than by finding another frame
+    // count; the decoder's own words are at the debug level of the run that
+    // failed, as the error reads one fixed sentence. A run the decoder
+    // refused (or a seek that did not land) is a property of the build and
+    // warns; a selection that came back
     // short, a probed frame count past the stream's end, is a property of the
     // clip and informs.
     if is_short_selection(&selected_error) {
@@ -4116,20 +4119,6 @@ async fn run_video_command_output_with_reservation(
     stdout_limit: usize,
     reservation: Option<VideoOutputReservation<'_>>,
 ) -> Result<Output, MediaConnectorError> {
-    async fn read_pipe(
-        pipe: &mut Option<impl AsyncReadExt + Unpin>,
-        bytes: &mut Vec<u8>,
-        limit: usize,
-    ) -> Result<(), MediaConnectorError> {
-        if let Some(pipe) = pipe {
-            pipe.take(u64::try_from(limit).unwrap_or(u64::MAX))
-                .read_to_end(bytes)
-                .await
-                .map_err(MediaConnectorError::DecodeIo)?;
-        }
-        Ok(())
-    }
-
     let mut stdout = Vec::new();
     stdout.try_reserve_exact(stdout_bytes).map_err(|e| {
         out_of_memory(format!(
@@ -4171,21 +4160,7 @@ async fn run_video_command_output_with_reservation(
             }
             Ok(())
         },
-        async {
-            read_pipe(&mut stderr_pipe, &mut stderr, VIDEO_COMMAND_TEXT_BYTES).await?;
-            match &mut stderr_pipe {
-                // A text that fills what is kept may go on: the rest is read
-                // and dropped, as a full pipe nobody reads holds the command
-                // until the timeout.
-                Some(rest) if stderr.len() >= VIDEO_COMMAND_TEXT_BYTES => {
-                    tokio::io::copy(rest, &mut tokio::io::sink())
-                        .await
-                        .map(|_| ())
-                        .map_err(MediaConnectorError::DecodeIo)
-                }
-                _ => Ok(()),
-            }
-        },
+        read_decoder_text(&mut stderr_pipe, &mut stderr),
     );
     let timeout = video_process_timeout();
     let ended = time::timeout(timeout, run).await;
@@ -4203,9 +4178,52 @@ async fn run_video_command_output_with_reservation(
     }
 }
 
+/// Reads `pipe` to its end, or to `limit` bytes, into `bytes`.
+pub(crate) async fn read_pipe(
+    pipe: &mut Option<impl AsyncReadExt + Unpin>,
+    bytes: &mut Vec<u8>,
+    limit: usize,
+) -> Result<(), MediaConnectorError> {
+    if let Some(pipe) = pipe {
+        pipe.take(u64::try_from(limit).unwrap_or(u64::MAX))
+            .read_to_end(bytes)
+            .await
+            .map_err(MediaConnectorError::DecodeIo)?;
+    }
+    Ok(())
+}
+
+/// Reads the diagnostics of a decoder command into `text`: the first
+/// [`VIDEO_COMMAND_TEXT_BYTES`] are kept. A text that fills what is kept may
+/// go on: the rest is read and dropped, as a full pipe nobody reads holds
+/// the command until the timeout.
+pub(crate) async fn read_decoder_text(
+    pipe: &mut Option<impl AsyncReadExt + Unpin>,
+    text: &mut Vec<u8>,
+) -> Result<(), MediaConnectorError> {
+    read_pipe(pipe, text, VIDEO_COMMAND_TEXT_BYTES).await?;
+    match pipe {
+        Some(rest) if text.len() >= VIDEO_COMMAND_TEXT_BYTES => {
+            tokio::io::copy(rest, &mut tokio::io::sink())
+                .await
+                .map(|_| ())
+                .map_err(MediaConnectorError::DecodeIo)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// What a client reads of an external decoder that exited with a failure,
+/// one sentence for a video and an audio input alike. The decoder's own
+/// text stays in the caller's log line.
+pub(crate) fn external_decode_failed(program: &str) -> String {
+    format!("{program} could not decode the input")
+}
+
 /// [`run_video_command_output`] for a command whose exit status is the
 /// decoder's verdict on the clip: a failure is the media's
-/// ([`MediaConnectorError::VideoDecode`]), with the decoder's stderr.
+/// ([`MediaConnectorError::VideoDecode`]) and reads
+/// [`external_decode_failed`]; the decoder's stderr goes to a debug line.
 async fn run_video_command_checked(
     command: Command,
     program: &'static str,
@@ -4222,9 +4240,13 @@ async fn run_video_command_checked(
     )
     .await?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(MediaConnectorError::VideoDecode(format!(
-            "{program} failed: {stderr}"
+        debug!(
+            program,
+            stderr = %String::from_utf8_lossy(&output.stderr),
+            "external video decode failed"
+        );
+        return Err(MediaConnectorError::VideoDecode(external_decode_failed(
+            program,
         )));
     }
     Ok(output)
@@ -6014,7 +6036,9 @@ fn reject_zero_dimensions(
 /// An icon file is read as the PNG its chosen entry holds, when it holds one
 /// (`ico_png_entry`). HEIF/HEIC/AVIF decoding requires the optional `heif`
 /// feature (and matching system codec libraries at build time); otherwise such
-/// files are refused with [`MediaConnectorError::Image`].
+/// files are refused with [`MediaConnectorError::Image`]. OpenEXR, Radiance
+/// HDR and farbfeld are refused the same way: their decoders are left out of
+/// the build.
 ///
 /// `header_orientation` is the tag [`read_image_header`] read from these
 /// bytes, when the caller holds it: the JPEG path then applies it without

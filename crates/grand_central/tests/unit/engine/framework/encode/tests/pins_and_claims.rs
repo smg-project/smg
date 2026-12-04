@@ -310,7 +310,7 @@ impl framework::Filter for ClaimsLater {
                 let seen = table.lookup(session, later, &rule);
                 assert_eq!(seen, [WorkerId(0); 2], "the key idled out");
                 assert_eq!(
-                    table.claim(session, seen, worker, later),
+                    table.claim(session, seen, worker, later, &rule),
                     Claim::Made(worker)
                 );
             }

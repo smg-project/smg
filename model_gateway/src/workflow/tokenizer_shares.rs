@@ -140,14 +140,17 @@ pub(super) struct TokenizerShares {
     slots: DashMap<FilesRead, Slot>,
 }
 
-/// Share a tokenizer across registries with the same remote-code policy.
-pub(super) fn shares(trust_remote_code: bool) -> &'static TokenizerShares {
+/// Share a tokenizer across registries with the same remote-code policy:
+/// `None` is a gateway started without remote code, whose loads read the
+/// files as the release did.
+pub(super) fn shares(trust_remote_code: Option<bool>) -> &'static TokenizerShares {
     static TRUSTED: LazyLock<TokenizerShares> = LazyLock::new(TokenizerShares::default);
     static UNTRUSTED: LazyLock<TokenizerShares> = LazyLock::new(TokenizerShares::default);
-    if trust_remote_code {
-        &TRUSTED
-    } else {
-        &UNTRUSTED
+    static RELEASED: LazyLock<TokenizerShares> = LazyLock::new(TokenizerShares::default);
+    match trust_remote_code {
+        Some(true) => &TRUSTED,
+        Some(false) => &UNTRUSTED,
+        None => &RELEASED,
     }
 }
 

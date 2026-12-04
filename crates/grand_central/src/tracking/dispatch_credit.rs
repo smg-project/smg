@@ -239,7 +239,9 @@ impl DispatchCredit {
     }
 
     /// Counts one send. `present` is asked only where the send would
-    /// enter a rank the count does not know.
+    /// enter a rank the count does not know. Built into each caller, as
+    /// the count's own function is ([`Credits::dispatched`]).
+    #[inline(always)]
     pub(crate) fn dispatched(
         &self,
         lease: &Lease,
@@ -274,11 +276,17 @@ impl DispatchCredit {
     /// [`Self::sent`] by the share the send states of what its worker
     /// holds, as [`Self::dispatched_holding`] counts a lease's dispatch by
     /// its decision's statement: a count that credits a remainder counts
-    /// the send at what is left to prefill ([`Self::remainder`]). The
-    /// engine tells an owed send this way to a count that credits one: the
-    /// count in force at the send may be a later document's than the one
-    /// that decided.
+    /// the send at what is left to prefill ([`Self::remainder`]), and any
+    /// other counts it whole. The engine tells an owed send this way to
+    /// each of its counts where one of them credits a remainder, as it
+    /// tells a lease's dispatch there: the count in force at the send may
+    /// be a later document's than the one that decided.
+    ///
+    /// In line at its two callers, the road of a document with no
+    /// admission and the road of one that turns an admission on: with one
+    /// caller a build had it in line, and with two it stood out of line.
     #[cfg(feature = "in-process")]
+    #[inline(always)]
     pub(crate) fn sent_holding(&self, sent: RankSend, present: impl FnOnce() -> bool) {
         let held = sent.share.held_of(sent.size.tokens());
         self.credits()
@@ -294,6 +302,11 @@ impl DispatchCredit {
     /// [`Self::dispatched`] does. The engine tells a send this way where
     /// one of its counts credits a remainder, and never under a document
     /// that writes no such profile.
+    ///
+    /// In line at its two callers, as [`Self::sent_holding`] is: the road
+    /// of a document with no admission keeps it in line as it had it with
+    /// one caller.
+    #[inline(always)]
     pub(crate) fn dispatched_holding(
         &self,
         lease: &Lease,

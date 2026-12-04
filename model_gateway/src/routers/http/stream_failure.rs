@@ -175,6 +175,11 @@ impl RelaySource {
         self.worker.as_ref()
     }
 
+    /// The route the response answers: its API shapes the answer's usage.
+    pub(crate) fn route(&self) -> &'static str {
+        self.route
+    }
+
     /// Log and count `cut`, the upstream body error that ended the response
     /// after `bytes_relayed` bytes of a successful head: the worker's circuit
     /// breaker samples the status of its class, the worker-error and

@@ -3682,7 +3682,13 @@ fn pil_resample_both<const C: usize>(
 /// Pillow-exact BICUBIC resize (RGB8), matching
 /// `PIL.Image.resize(.., BICUBIC)`.
 pub fn resize_bicubic_pil(image: &DynamicImage, out_w: u32, out_h: u32) -> DynamicImage {
-    resize_pil_image(image, out_w, out_h, PilResizeFilter::Bicubic)
+    resize_pil_image(
+        image,
+        out_w,
+        out_h,
+        PilResizeFilter::Bicubic,
+        Buffers::Fresh,
+    )
 }
 
 /// `image` as RGB8 (read where it stands when it already is), resized the
@@ -3692,16 +3698,15 @@ fn resize_pil_image(
     out_w: u32,
     out_h: u32,
     filter: PilResizeFilter,
+    buffers: Buffers,
 ) -> DynamicImage {
     let (in_w, in_h, rgb) = rgb_bytes(image);
-    let output = resize_pil_bytes::<3>(
+    let output = resize_pil_bytes_in::<3>(
         &rgb,
-        in_w as u32,
-        in_h as u32,
-        out_w,
-        out_h,
-        filter,
-        KernelQuantization::Pillow,
+        (in_w as u32, in_h as u32),
+        (out_w, out_h),
+        (filter, KernelQuantization::Pillow),
+        buffers,
     );
     #[expect(
         clippy::expect_used,
@@ -3863,7 +3868,13 @@ fn mul_div_255(value: u8, alpha: u8) -> u8 {
 /// Pillow-exact LANCZOS resize (RGB8), matching
 /// `PIL.Image.resize(.., LANCZOS)`.
 pub fn resize_lanczos_pil(image: &DynamicImage, out_w: u32, out_h: u32) -> DynamicImage {
-    resize_pil_image(image, out_w, out_h, PilResizeFilter::Lanczos)
+    resize_pil_image(
+        image,
+        out_w,
+        out_h,
+        PilResizeFilter::Lanczos,
+        Buffers::Fresh,
+    )
 }
 
 /// Pillow-exact BILINEAR resize (RGB8), matching
@@ -3873,7 +3884,30 @@ pub fn resize_lanczos_pil(image: &DynamicImage, out_w: u32, out_h: u32) -> Dynam
 /// interpolation, and so what an image processor that resizes the decoded
 /// image before converting it to a tensor runs.
 pub fn resize_bilinear_pil(image: &DynamicImage, out_w: u32, out_h: u32) -> DynamicImage {
-    resize_pil_image(image, out_w, out_h, PilResizeFilter::Bilinear)
+    resize_pil_image(
+        image,
+        out_w,
+        out_h,
+        PilResizeFilter::Bilinear,
+        Buffers::Fresh,
+    )
+}
+
+/// [`resize_bilinear_pil`] with the result and the passes' band buffers
+/// taken from the crate's pool, for a caller that offers the image back to
+/// the pool once it has read it.
+pub(crate) fn resize_bilinear_pil_pooled(
+    image: &DynamicImage,
+    out_w: u32,
+    out_h: u32,
+) -> DynamicImage {
+    resize_pil_image(
+        image,
+        out_w,
+        out_h,
+        PilResizeFilter::Bilinear,
+        Buffers::Pooled,
+    )
 }
 
 /// `data` (`in_w` x `in_h` interleaved pixels of `C` channels) resampled to
@@ -4599,55 +4633,96 @@ pub(crate) fn resize_bicubic_torch_aa_f32(
     out_w: u32,
     out_h: u32,
 ) -> Result<Vec<f32>> {
-    resize_bicubic_torch_aa_f32_strips(data, width, height, out_w, out_h, out_h as usize, |_| ())
+    torch_bicubic_source(data, width as usize, height as usize)?;
+    TorchAaBicubicWeights::new(width, height, out_w, out_h)?.resize(data)
 }
 
-/// [`resize_bicubic_torch_aa_f32`] with its output a strip at a time: the
-/// rows are written into one buffer of `strip` rows, and `full` reads that
-/// buffer each time its rows are done. A `strip` that does not divide `out_h`
-/// is refused. The buffer is returned; it is the whole output when `strip` is
-/// `out_h`.
-pub(crate) fn resize_bicubic_torch_aa_f32_strips(
-    data: &[u8],
-    width: u32,
-    height: u32,
-    out_w: u32,
-    out_h: u32,
-    strip: usize,
-    full: impl FnMut(&[f32]),
-) -> Result<Vec<f32>> {
-    let (in_w, in_h, out_w, out_h) = (
-        width as usize,
-        height as usize,
-        out_w as usize,
-        out_h as usize,
-    );
-    if data.len() != in_w.saturating_mul(in_h).saturating_mul(3) {
+/// The weights of both axes of [`resize_bicubic_torch_aa_f32`] from one size
+/// to another. They depend on the two sizes alone, so the frames of a clip,
+/// which share one size, are resized on one set of weights.
+pub(crate) struct TorchAaBicubicWeights {
+    source: (usize, usize),
+    out_h: usize,
+    x: (Vec<(usize, usize)>, Vec<Vec<f32>>),
+    y: (Vec<(usize, usize)>, Vec<Vec<f32>>),
+}
+
+impl TorchAaBicubicWeights {
+    /// The weights of a resize of `width x height` to `out_w x out_h`. An
+    /// empty size is refused.
+    pub(crate) fn new(width: u32, height: u32, out_w: u32, out_h: u32) -> Result<Self> {
+        if width == 0 || height == 0 || out_w == 0 || out_h == 0 {
+            return Err(TransformError::ShapeError(format!(
+                "torch bicubic RGB resize {width}x{height} -> {out_w}x{out_h} must be non-empty"
+            )));
+        }
+        let (in_w, in_h, out_w, out_h) = (
+            width as usize,
+            height as usize,
+            out_w as usize,
+            out_h as usize,
+        );
+        Ok(Self {
+            source: (in_w, in_h),
+            out_h,
+            x: torch_aa_weights(in_w, out_w, TorchAaFilter::Bicubic),
+            y: torch_aa_weights(in_h, out_h, TorchAaFilter::Bicubic),
+        })
+    }
+
+    /// [`resize_bicubic_torch_aa_f32`] of `data` on these weights.
+    pub(crate) fn resize(&self, data: &[u8]) -> Result<Vec<f32>> {
+        self.resize_strips(data, self.out_h, |_| ())
+    }
+
+    /// [`Self::resize`] with its output a strip at a time: the rows are
+    /// written into one buffer of `strip` rows, and `full` reads that buffer
+    /// each time its rows are done. A `strip` that does not divide the output
+    /// height is refused. The buffer is returned; it is the whole output when
+    /// `strip` is the output height.
+    pub(crate) fn resize_strips(
+        &self,
+        data: &[u8],
+        strip: usize,
+        full: impl FnMut(&[f32]),
+    ) -> Result<Vec<f32>> {
+        let ((in_w, in_h), out_h) = (self.source, self.out_h);
+        torch_bicubic_source(data, in_w, in_h)?;
+        if strip == 0 || out_h % strip != 0 {
+            return Err(TransformError::ShapeError(format!(
+                "torch bicubic strip of {strip} rows must divide the output height {out_h}"
+            )));
+        }
+        let x = TorchAaAxis {
+            bounds: &self.x.0,
+            weights: &self.x.1,
+        };
+        let y = TorchAaAxis {
+            bounds: &self.y.0,
+            weights: &self.y.1,
+        };
+        Ok(torch_aa_resize(
+            data,
+            in_w,
+            &x,
+            y,
+            |_, byte| f32::from(byte),
+            strip,
+            full,
+        ))
+    }
+}
+
+/// Refuses `data` unless it holds `width x height` interleaved RGB bytes.
+fn torch_bicubic_source(data: &[u8], width: usize, height: usize) -> Result<()> {
+    if data.len() != width.saturating_mul(height).saturating_mul(3) {
         return Err(TransformError::ShapeError(format!(
             "torch bicubic RGB source has {} bytes, expected {} for {width}x{height}",
             data.len(),
-            in_w * in_h * 3
+            width * height * 3
         )));
     }
-    if in_w == 0 || in_h == 0 || out_w == 0 || out_h == 0 {
-        return Err(TransformError::ShapeError(format!(
-            "torch bicubic RGB resize {width}x{height} -> {out_w}x{out_h} must be non-empty"
-        )));
-    }
-    if strip == 0 || out_h % strip != 0 {
-        return Err(TransformError::ShapeError(format!(
-            "torch bicubic strip of {strip} rows must divide the output height {out_h}"
-        )));
-    }
-    Ok(torch_aa_resize(
-        data,
-        (in_w, in_h),
-        (out_w, out_h),
-        TorchAaFilter::Bicubic,
-        |_, byte| f32::from(byte),
-        strip,
-        full,
-    ))
+    Ok(())
 }
 
 /// `torch.nn.functional.interpolate(mode="bilinear", antialias=True)` on the
@@ -4685,49 +4760,50 @@ pub(crate) fn resize_bilinear_torch_aa_normalized(
             "torch bilinear RGB resize {width}x{height} -> {out_w}x{out_h} must be non-empty"
         )));
     }
+    let (x_bounds, x_weights) = torch_aa_weights(in_w, out_w, TorchAaFilter::Bilinear);
+    let (y_bounds, y_weights) = torch_aa_weights(in_h, out_h, TorchAaFilter::Bilinear);
+    let x = TorchAaAxis {
+        bounds: &x_bounds,
+        weights: &x_weights,
+    };
+    let y = TorchAaAxis {
+        bounds: &y_bounds,
+        weights: &y_weights,
+    };
     Ok(torch_aa_resize(
         data,
-        (in_w, in_h),
-        (out_w, out_h),
-        TorchAaFilter::Bilinear,
+        in_w,
+        &x,
+        y,
         |channel, byte| table[channel][usize::from(byte)],
         out_h,
         |_| (),
     ))
 }
 
-/// The weights of both axes and the passes of torch's antialiased resize over
-/// `data` (`in_w` x `in_h` interleaved RGB bytes, each read through `sample`
-/// as the float the reference's tensor holds), on the fused multiply-add body
-/// where the processor has the instruction.
+/// The passes of torch's antialiased resize over `data` (rows of `in_w`
+/// interleaved RGB bytes, each read through `sample` as the float the
+/// reference's tensor holds) on the weights of both axes, on the fused
+/// multiply-add body where the processor has the instruction.
 fn torch_aa_resize(
     data: &[u8],
-    (in_w, in_h): (usize, usize),
-    (out_w, out_h): (usize, usize),
-    filter: TorchAaFilter,
+    in_w: usize,
+    x: &TorchAaAxis<'_>,
+    y: TorchAaAxis<'_>,
     sample: impl Fn(usize, u8) -> f32 + Copy,
     strip: usize,
     full: impl FnMut(&[f32]),
 ) -> Vec<f32> {
-    let (x_bounds, x_weights) = torch_aa_weights(in_w, out_w, filter);
-    let (y_bounds, y_weights) = torch_aa_weights(in_h, out_h, filter);
-    let x = TorchAaAxis {
-        bounds: &x_bounds,
-        weights: &x_weights,
-    };
     let mut y = TorchAaRows {
-        axis: TorchAaAxis {
-            bounds: &y_bounds,
-            weights: &y_weights,
-        },
+        axis: y,
         strip,
         full,
     };
     #[cfg(target_arch = "x86_64")]
-    if let Some(out) = torch_aa_passes_with_fma(data, in_w, &x, &mut y, sample) {
+    if let Some(out) = torch_aa_passes_with_fma(data, in_w, x, &mut y, sample) {
         return out;
     }
-    torch_aa_passes(data, in_w, &x, &mut y, sample)
+    torch_aa_passes(data, in_w, x, &mut y, sample)
 }
 
 /// One axis of the torch-style resize: per output sample the first source
@@ -4808,7 +4884,9 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
     let mut sums = plain_f32(out_w * BAND * 4);
     let (sums, _) = sums.as_chunks_mut::<4>();
     let (sums, _) = sums.as_chunks_mut::<BAND>();
-    let mut out = plain_f32(strip * out_w * 3);
+    // The first strip pushes each row by its first tap, so no fill runs
+    // ahead of the rows; a later strip overwrites them in place.
+    let mut out = Vec::with_capacity(strip * out_w * 3);
     // The output rows done, and how many of them the strip holds.
     let (mut written, mut in_strip) = (0, 0);
     for (index, src) in data.chunks(BAND * in_w * 3).enumerate() {
@@ -4858,7 +4936,6 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
             if count != 0 && start + count > held {
                 break;
             }
-            let dst = &mut out[in_strip * row..][..row];
             // The taps' rows run to the window's end and on from its start.
             let first = start % kept;
             let wrapped = (first + count).saturating_sub(kept);
@@ -4867,15 +4944,26 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
                     .chunks_exact(row)
                     .chain(rows[..wrapped * row].chunks_exact(row)),
             );
-            match taps.next() {
-                Some((&weight, src)) => {
-                    for (d, &v) in dst.iter_mut().zip(src) {
-                        *d = weight * v;
-                    }
+            let base = in_strip * row;
+            let first = taps.next();
+            if out.len() == base {
+                match first {
+                    Some((&weight, src)) => out.extend(src.iter().map(|&v| weight * v)),
+                    None => out.resize(base + row, 0.0),
                 }
-                // A strip holds the rows of the strip before.
-                None => dst.fill(0.0),
+            } else {
+                let dst = &mut out[base..][..row];
+                match first {
+                    Some((&weight, src)) => {
+                        for (d, &v) in dst.iter_mut().zip(src) {
+                            *d = weight * v;
+                        }
+                    }
+                    // A strip holds the rows of the strip before.
+                    None => dst.fill(0.0),
+                }
             }
+            let dst = &mut out[base..][..row];
             for (&weight, src) in taps.by_ref().take(torch_aa_plain_until(count)) {
                 for (d, &v) in dst.iter_mut().zip(src) {
                     *d += weight * v;
@@ -7934,11 +8022,41 @@ mod tests {
 
     #[test]
     fn a_torch_bicubic_strip_that_does_not_divide_the_height_is_refused() {
+        let weights = TorchAaBicubicWeights::new(4, 4, 2, 4).unwrap();
         for strip in [0, 3] {
-            let got = resize_bicubic_torch_aa_f32_strips(&[0; 48], 4, 4, 2, 4, strip, |_| ());
+            let got = weights.resize_strips(&[0; 48], strip, |_| ());
             assert!(
                 matches!(got, Err(TransformError::ShapeError(_))),
                 "a strip of {strip} rows"
+            );
+        }
+    }
+
+    #[test]
+    fn the_strips_of_a_torch_bicubic_resize_are_the_rows_of_its_whole_output() {
+        let (width, height, out_w, out_h) = (7_u32, 5_u32, 3_u32, 6_u32);
+        let data: Vec<u8> = (0..width * height * 3)
+            .map(|i| u8::try_from(i * 37 % 251).unwrap())
+            .collect();
+        let weights = TorchAaBicubicWeights::new(width, height, out_w, out_h).unwrap();
+        let whole = weights.resize(&data).unwrap();
+        assert_eq!(whole.len(), (out_w * out_h * 3) as usize);
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        for strip in [1, 2, 3, 6] {
+            let mut strips = Vec::new();
+            let last = weights
+                .resize_strips(&data, strip, |done| strips.extend_from_slice(done))
+                .unwrap();
+            assert_eq!(bits(&strips), bits(&whole), "strips of {strip} rows");
+            assert_eq!(
+                last.len(),
+                strip * (out_w * 3) as usize,
+                "strips of {strip} rows"
+            );
+            assert_eq!(
+                bits(&last),
+                bits(&whole[whole.len() - last.len()..]),
+                "the last strip of {strip} rows"
             );
         }
     }

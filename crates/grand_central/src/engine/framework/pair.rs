@@ -1682,7 +1682,7 @@ impl Engine {
     /// pair with the held `prefill`, on the call's own draw sequence. They
     /// are put to the binding's all-vetoed rule as that call's are, its
     /// liveness tier included ([`Set::ruled`]).
-    /// `at` is the pair binding's position ([`Self::pair_position`]). The
+    /// `at` is the pair binding's position ([`Self::pair_position_of`]). The
     /// run writes the scratch and the shadow profile's stages, and
     /// nothing a commit reads. The shadow is lent the ring its request
     /// lends by the rule of a side's at the pair's decision
@@ -1838,7 +1838,10 @@ impl Engine {
     /// Under a binding that names a canary this entry holds no pair, and
     /// asks the canary again, of this call's request: its key, its tenant,
     /// a header. A call that states another of them than the pair's first
-    /// decision did may so be decided by the other profile. The entry is
+    /// decision did may so be decided by the other profile. Where the
+    /// model's pair bindings match by a fact of the request, the binding
+    /// is the one this call's facts find: a host that states other facts
+    /// at the later call may meet another binding's canary. The entry is
     /// handed no first decision, so a request with no key under a canary
     /// by a share is decided by the binding's own decode profile here. A
     /// caller that holds the first decision's seed asks
@@ -1869,7 +1872,10 @@ impl Engine {
     /// to its side by that seed, and the decode follows it: the seed opens
     /// the canary's stream here and no other draw of this call, which stay
     /// this request's own. A key, a tenant and a header are asked of this
-    /// call's request, as that entry asks them. Under a binding that names
+    /// call's request, as that entry asks them, and of the binding this
+    /// call's facts find, as there: a host that states other facts at the
+    /// later call may meet another binding's canary, and a placement's
+    /// later decode follows what its pair says. Under a binding that names
     /// no canary the seed is read nowhere, and the call is
     /// [`Self::decide_decode`].
     #[expect(
@@ -1920,22 +1926,28 @@ impl Engine {
         // decision found it: the call reads that binding's sessions rule
         // and its byte of a placed side. The decode profile and the word
         // for a pool the overload veto empties a model's pair bindings
-        // state alike. A request none of them takes, as a call may state
-        // one behind a new spec, runs under the first of them: its prefill
-        // has run.
+        // state alike, and their canaries name one decode profile. A
+        // request none of them takes, as a call may state one behind a new
+        // spec, runs under the first of them: its prefill has run.
         let entry = self.pair_entry_of(facts);
         let Some(entry) = entry.or_else(|| self.pair_first_taker(facts.model)) else {
             return shed(ShedReason::PolicyDeclined, BINDING, bare);
         };
         let binding = &entry.binding;
         // The decode side's profile is the binding's own, or its canary's
-        // for a pair the canary took at its first decision. A caller that
+        // for a pair a canary took at its first decision. A caller that
         // holds the pair hands what the pair says, and the canary is asked
-        // nothing here: the pair is its canary's whole, whatever this
-        // call's request states. The spec in force names the profile: a
-        // pair the canary took under a spec that names none now is decided
-        // by the binding's own. The engine's two entries hold no pair, and
-        // ask the canary again. This call's pairs state what decided it.
+        // nothing here: the pair is a canary's whole, whatever this call's
+        // request states. That request may find another binding than the
+        // pair's first decision did. A document's check holds a model's
+        // pair bindings to one decode profile for such a pair, and one
+        // that names no canary to its own: the canary of the binding this
+        // call's request finds names that profile, and the binding's own
+        // is it where the binding names no canary. The spec in force names
+        // the profile: a pair a canary took under a spec that names none
+        // now is decided by the binding's own. The engine's two entries
+        // hold no pair, and ask again the canary of the binding this
+        // call's request finds. This call's pairs state what decided it.
         let canary = entry.canary.as_ref();
         let canary = match follows {
             #[cfg(feature = "in-process")]

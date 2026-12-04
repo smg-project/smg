@@ -1343,7 +1343,7 @@ fn results_read() -> u64 {
 /// [`process_content_format_keyed`] for a caller that holds no table's answer
 /// on a turn with calls.
 #[cfg(test)]
-fn process_content_format_with_order(
+pub(crate) fn process_content_format_with_order(
     messages: &[ChatMessage],
     content_format: ChatTemplateContentFormat,
     placeholder_tokens: Option<&PlaceholderTokens>,

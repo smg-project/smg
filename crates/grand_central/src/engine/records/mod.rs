@@ -1311,8 +1311,7 @@ impl PoolRecords {
         among: Option<&[u32]>,
         kept: &'a mut Vec<u32>,
     ) -> &'a [u32] {
-        let cut = self.carrying.iter().find(|cut| cut.mask == mask);
-        let cut: &[u32] = cut.map_or(&[], |cut| &cut.places);
+        let cut = self.carrying(mask);
         let Some(among) = among else {
             return cut;
         };
@@ -1320,6 +1319,15 @@ impl PoolRecords {
         let of_the_cut = |place: &u32| cut.binary_search(place).is_ok();
         kept.extend(among.iter().copied().filter(of_the_cut));
         kept
+    }
+
+    /// The list's own cut for `mask`, ascending
+    /// ([`Self::carrying_among`]): what a request held to no place yet is
+    /// held to. It is lent for as long as the records are, so a request of
+    /// the list's own time takes it where it stands: nothing is written.
+    pub(crate) fn carrying(&self, mask: u64) -> &[u32] {
+        let cut = self.carrying.iter().find(|cut| cut.mask == mask);
+        cut.map_or(&[], |cut| &cut.places)
     }
 
     /// The list's own cut at `at`, ascending: the places whose worker
@@ -1647,6 +1655,119 @@ impl PoolRecords {
                 self.fixed.is_empty()
             }
         };
+        (rows.as_mut_slice(), self.facts(live, reported))
+    }
+
+    /// The part of its list a decision held to places may name and have
+    /// the records at its places alone written ([`Self::write_held`]): one
+    /// in this many, a third. A record written on its own costs about
+    /// twice a record of the whole write's sweep of the list, so past that
+    /// share the sweep is the cheaper write.
+    const HELD_PART: usize = 3;
+
+    /// [`Self::write_over`] for a decision held to `places` of the list
+    /// ([`Constraints::places`](super::view::Constraints::places)), under a
+    /// profile whose every stage reads a row alone and whose filters the
+    /// engine folds into one test of a row, as its caller has found
+    /// ([`single::decide`]): the records at the places are written, and
+    /// no other worker is read.
+    ///
+    /// Only over rows that stand ([`Standing`]). Where `rows` holds the
+    /// rows this decision would copy, carrying the counts it reads, what
+    /// each place's worker object says and its report's age are written
+    /// over the row at the place, as the whole write writes them over
+    /// every row. A row at no place keeps what the write before left on
+    /// it: its copied half is this decision's own, and what a worker
+    /// object said and the report's age are an earlier decision's. The
+    /// pass that decides a request held to places opens its set with
+    /// them. Its two looks at every row of the list read such a row as it
+    /// was left: whether any row is over its thresholds or doubted, where
+    /// a hard filter refuses every place, and whether every report is
+    /// current, for a caller that reads the first target alone. Under the
+    /// profiles this write is asked for, an older row moves neither
+    /// answer ([`Engine::folds`]). The next write that reads such a row
+    /// writes those values over it first, as every write over rows that
+    /// stand does.
+    ///
+    /// Every other write is the whole one, which leaves its rows standing
+    /// for the decisions behind it: a thread's first over a list, the
+    /// first under a new snapshot of reports, which converts them, and
+    /// one that reads another count of sessions than the rows carry. So
+    /// is the write of a decision held to more than a third of its list
+    /// ([`Self::HELD_PART`]): there the whole write's sweep is the cheaper
+    /// one.
+    ///
+    /// The facts are the whole write's. Whether every record carries a
+    /// report is the word of the list's rows, and no row is read for it.
+    /// A place past the list's end names no row.
+    fn write_held<'a, 'f>(
+        &'f self,
+        workers: &[Arc<dyn Worker>],
+        live: &Live<'f>,
+        rows: &'a mut Vec<Candidate>,
+        stands: &mut Standing,
+        places: &[u32],
+    ) -> (&'a mut [Candidate], PoolFacts<'f>) {
+        debug_assert_eq!(
+            workers.len(),
+            self.fixed.len(),
+            "the records are those of the list they are written from"
+        );
+        if places.len().saturating_mul(Self::HELD_PART) > workers.len() {
+            return self.write_over::<true, false>(workers, live, rows, stands);
+        }
+        // The rows this decision would copy, by their number, with their
+        // word on the reports: the list's rows of its snapshot, or its
+        // fixed rows where it reads no snapshot. A list that holds no rows
+        // of the snapshot is the whole write's, which converts them.
+        let source = match live.loads {
+            Some(loads) => self
+                .reported
+                .load()
+                .as_deref()
+                .filter(|reported| reported.is_of(loads))
+                .map(|reported| (reported.serial, reported.all)),
+            None => Some((self.serial, self.fixed.is_empty())),
+        };
+        let standing = |source| Standing {
+            source: Some(source),
+            keyed: live.counted_key.is_some(),
+            sessions: live.sessions,
+        };
+        let reported = match source {
+            Some((source, reported))
+                if *stands == standing(source) && rows.len() == workers.len() =>
+            {
+                reported
+            }
+            _ => return self.write_over::<true, false>(workers, live, rows, stands),
+        };
+        // Asked once a list, ahead of every row, as the whole write asks:
+        // neither loop asks it of a row.
+        match self.counted(workers) {
+            Some(states) => {
+                for &place in places {
+                    let at = place as usize;
+                    let (Some(row), Some(worker), Some(state)) =
+                        (rows.get_mut(at), workers.get(at), states.get(at))
+                    else {
+                        continue;
+                    };
+                    live.object_as::<false>(Some(state.as_ref()), worker.as_ref(), row);
+                    live.age(row);
+                }
+            }
+            None => {
+                for &place in places {
+                    let at = place as usize;
+                    let (Some(row), Some(worker)) = (rows.get_mut(at), workers.get(at)) else {
+                        continue;
+                    };
+                    live.object_as::<false>(None, worker.as_ref(), row);
+                    live.age(row);
+                }
+            }
+        }
         (rows.as_mut_slice(), self.facts(live, reported))
     }
 
