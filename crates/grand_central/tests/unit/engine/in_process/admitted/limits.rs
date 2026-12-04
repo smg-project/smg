@@ -974,27 +974,39 @@ fn carrying(place: usize, labels: &[(&str, &str)]) -> Arc<dyn Worker> {
     Arc::new(worker)
 }
 
-/// A binding that lists labels may name an admission of limits alone: a
-/// limit reads no pool, so it asks nothing of the workers the labels
-/// hold. Each request of the binding is charged once, and goes to a
-/// worker that carries the label.
-#[test]
-fn a_binding_that_lists_labels_is_charged_under_an_admission_of_limits_alone() {
+/// The engine of a document whose one binding lists the label `tier=gold`
+/// under the crate's own rotation and names an admission of `limits`
+/// alone, with a list whose second worker alone carries the label.
+fn labelled_under(limits: &str) -> (&'static InProcess, Arc<[Arc<dyn Worker>]>) {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"labels":["tier=gold"]},
         "profiles":{"gold":{"filter":["healthy","not-overloaded","not-tried"],
           "pick":"round-robin"}},
-        "admissions":{"batch":{"enabled":true,
-          "limits":[{"by":"admission","requests_per_minute":2}]}},
+        "admissions":{"batch":{"enabled":true,"limits":[LIMITS]}},
         "bindings":[
           {"match":{"model":"*","labels":["tier=gold"]},"profile":"gold",
            "admission":"batch"}]}"#;
-    let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    let text = text.replace("LIMITS", limits);
+    let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
     let catalog = StageRegistry::builtin().holding_labels();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     let engine = hosted_as(applied.expect("the document validates"));
-    let list: Arc<[Arc<dyn Worker>]> =
-        Arc::new([carrying(0, &[]), carrying(1, &[("tier", "gold")])]);
+    (
+        engine,
+        Arc::new([carrying(0, &[]), carrying(1, &[("tier", "gold")])]),
+    )
+}
+
+/// A binding that lists labels may name an admission of limits alone: a
+/// limit reads no pool, so it asks nothing of the workers the labels
+/// hold. Each request of the binding is charged once, and goes to a
+/// worker that carries the label.
+///
+/// Under one of the crate's own pickers no request of it is made: the
+/// call charges the request, and then picks among the labelled workers.
+#[test]
+fn a_binding_that_lists_labels_is_charged_under_an_admission_of_limits_alone() {
+    let (engine, list) = labelled_under(r#"{"by":"admission","requests_per_minute":2}"#);
     let members = PublishedList::new(Arc::clone(&list));
     for _ in 0..3 {
         let request = asked(None, 0, WorkerLists::Single(members.lent()));
@@ -1007,7 +1019,41 @@ fn a_binding_that_lists_labels_is_charged_under_an_admission_of_limits_alone() {
         [([2, 0, 1, 0, 0], 1)],
         "each request is charged once"
     );
-    // The labels stand beside the charge: each request is made.
+    // The labels stand beside the charge, and no pick decides every worker.
     let document = engine.in_force();
     assert!(!document.spec.engine().picks_charged() && !document.picks_charged);
+    assert!(document.picks_labelled && document.charges_labelled);
+    let own = engine.loaded().members_of(members.lent());
+    assert!(own.lines[0].get().is_none(), "no whole decision ran");
+    // The list keeps the place's word apart from an uncharged place's.
+    assert!(own.labelled(&document.spec, MODEL).is_none());
+    let word = own.labelled_charged(&document.spec, MODEL);
+    assert!(word.is_some(), "charged ahead of its pick");
+}
+
+/// A limit in `enforce` refuses a request of a labelled place ahead of its
+/// pick, by the limit's shed. A request whose pick keeps nobody is made:
+/// its whole decision names its shed and charges nothing more.
+#[test]
+fn a_labelled_request_is_refused_ahead_of_its_pick_and_charged_once() {
+    let limit = r#"{"by":"admission","requests_per_minute":1,"mode":"enforce"}"#;
+    let (engine, list) = labelled_under(limit);
+    let members = PublishedList::new(Arc::clone(&list));
+    let lists = WorkerLists::Single(members.lent());
+    drop(engine.place(&asked(None, 0, lists)).expect("a placement"));
+    let refused = engine.place(&asked(None, 0, lists)).err();
+    assert!(
+        matches!(refused, Some(Unplaced::Shed { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(limits_of(engine), [([1, 1, 0, 0, 0], 1)]);
+    let own = engine.loaded().members_of(members.lent());
+    assert!(own.lines[0].get().is_none(), "no whole decision ran");
+
+    let (engine, list) = labelled_under(r#"{"by":"admission","requests_per_minute":9}"#);
+    let members = PublishedList::new(Arc::clone(&list));
+    list[1].set_status(WorkerStatus::NotReady);
+    let request = asked(None, 0, WorkerLists::Single(members.lent()));
+    assert!(engine.place(&request).is_err(), "no worker can be sent to");
+    assert_eq!(limits_of(engine), [([1, 0, 0, 0, 0], 1)], "one charge");
 }

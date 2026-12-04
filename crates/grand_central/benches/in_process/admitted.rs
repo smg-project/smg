@@ -85,7 +85,7 @@ use smg_grand_central::{
     tracking::{Placement, ReleaseReason},
 };
 
-use super::{place, Host, Run, MODEL};
+use super::{place, Host, Run, Shadowed, MODEL};
 
 /// What a run under `--admission` times of a ticket: nothing, its issue
 /// (`enforced-issue`) or its turn (`enforced-turn`).
@@ -215,7 +215,10 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
     if run.admission.is_none() && run.limit.is_none() {
         return;
     }
-    let binding = &document.bindings[run.other_models];
+    // The cell's own binding stands behind the other models' and the one a
+    // shadow of another model put ahead of it.
+    let own = run.other_models + usize::from(run.shadow == Shadowed::Other);
+    let binding = &document.bindings[own];
     let mut written = vec![r#""enabled":true"#.to_owned()];
     if let Some(held) = run.admission {
         // One line a side of the plan: a single request's one pool, or a
@@ -269,7 +272,7 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
     if run.elsewhere {
         // A copy of the cell's binding and of each profile it names, under
         // another model's name and ahead of the cell's own.
-        let mut other = document.bindings[run.other_models].clone();
+        let mut other = document.bindings[own].clone();
         "another-model".clone_into(&mut other.matcher.model);
         for (side, live) in &mut other.profiles {
             let copy = format!("{side}-elsewhere");
@@ -280,7 +283,7 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         other.admission = named;
         document.bindings.insert(0, other);
     } else {
-        document.bindings[run.other_models].admission = named;
+        document.bindings[own].admission = named;
     }
     document.admissions.insert("batch".to_owned(), admission);
 }

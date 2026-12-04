@@ -3248,7 +3248,7 @@ const ASKS: usize = 3;
 /// the word is clear there.
 ///
 /// A charged pick that kept nobody sets it too ([`behind_pick`],
-/// [`charged_made`]): the decision behind that pick charges nothing more
+/// [`charged_then`]): the decision behind that pick charges nothing more
 /// ([`first_ask`]). So that decision is not read as its call's first, and
 /// it names four targets where a first ask may be named fewer
 /// ([`Made::reads_first_target_alone`]).
@@ -3347,7 +3347,7 @@ pub(super) struct Call {
     /// Callgrind. A charged pick that kept nobody sets the word too
     /// ([`behind_pick`]). The field is a cell for the one that stands
     /// inside the decision's pass, which holds the call as its request
-    /// lends it ([`charged_made`]).
+    /// lends it ([`charged_then`]).
     spent: Cell<usize>,
     /// Whether the call's first ask may be named fewer targets than four:
     /// written by that ask's request, where a ring's walk is named its
@@ -3437,7 +3437,7 @@ pub(super) struct Call {
 /// turn, so its request is asked as every ticket's is.
 ///
 /// Nor is the decision behind a charged pick that kept nobody, whose road
-/// set the call's word ([`behind_pick`], [`charged_made`]): its request
+/// set the call's word ([`behind_pick`], [`charged_then`]): its request
 /// was charged ahead of that pick, at a place whose admission states no
 /// line to judge it against.
 pub(super) fn first_ask(late: Option<&Made<'_, '_>>) -> bool {
@@ -3788,14 +3788,59 @@ pub(super) fn charged_made(
     members: &super::PoolMembers,
     whole: &mut Option<(DecideOutcome, bool)>,
 ) -> Option<Option<AlonePick>> {
+    let word = members.alone(&engine.document.spec, made.request.model);
+    let Some((profile, AloneAsks::Charged)) = word else {
+        return None;
+    };
+    charged_then(engine, made, whole, || {
+        super::single::charged(engine, profile, members)
+    })
+}
+
+/// [`charged_made`] at a labelled place under a limit: the charge, and
+/// then the pick among the workers that carry the binding's labels, by
+/// the labelled pick's own body ([`single::labelled`](super::single::labelled)).
+/// The decision's pass asks it behind a labelled pick that named nobody,
+/// under a document that names such a place, and the list's word of such
+/// a place says whether this is one.
+///
+/// `None` charges nothing where the word names no such place, and for a
+/// request that states a wire a worker of the list is not dialed on: the
+/// whole pass declines such a list by name.
+///
+/// Out of line and cold: a request of any other place runs none of it.
+#[cold]
+#[inline(never)]
+pub(super) fn labelled_made(
+    engine: Loaded<'_, '_>,
+    made: &Made<'_, '_>,
+    plain: Plain,
+    members: &super::PoolMembers,
+    whole: &mut Option<(DecideOutcome, bool)>,
+) -> Option<Option<AlonePick>> {
+    if !plain.wires.is_empty() && !plain.wires.contains(members.wires()) {
+        return None;
+    }
+    let model = made.request.model;
+    members.labelled_charged(&engine.document.spec, model)?;
+    charged_then(engine, made, whole, || {
+        super::single::labelled::<true>(engine, model, plain, members)
+    })
+}
+
+/// The one body of [`charged_made`] and [`labelled_made`]: the charge of
+/// a request the call made, and then `pick`.
+#[inline]
+fn charged_then(
+    engine: Loaded<'_, '_>,
+    made: &Made<'_, '_>,
+    whole: &mut Option<(DecideOutcome, bool)>,
+    pick: impl FnOnce() -> Option<AlonePick>,
+) -> Option<Option<AlonePick>> {
     let (request, call) = (made.request, made.of_call?);
     if request.ticket.is_some() {
         return None;
     }
-    let word = members.alone(&engine.document.spec, request.model);
-    let Some((profile, AloneAsks::Charged)) = word else {
-        return None;
-    };
     let (facts, size) = (matched_of(request), request.body_tokens);
     let now = Instant::now();
     if let Some(refused) = super::admitted::charge(engine, &facts, size, FIRST, Some(made), now) {
@@ -3803,7 +3848,7 @@ pub(super) fn charged_made(
         super::single::unleased(refused, false, whole);
         return Some(None);
     }
-    let pick = super::single::charged(engine, profile, members);
+    let pick = pick();
     if pick.is_none() {
         call.spent.set(call.spent.get() | ASKED_AGAIN);
     }
