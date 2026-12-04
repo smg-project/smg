@@ -8,7 +8,7 @@ use std::{cell::Cell, collections::HashMap, fs};
 use serde_json::json;
 use tempfile::TempDir;
 
-use super::super::sanitized::{next_mark, seams_of, Found, MarkWalk};
+use super::super::sanitized::{aligned_steps, next_mark, seams_of, Found, MarkWalk};
 use crate::{
     chat_template::ChatTemplateParams,
     traits::{Decoder as _, Encoder as _, PromptEncoding, Tokenizer as _},
@@ -412,6 +412,31 @@ fn a_token_the_template_writes_right_behind_a_cut_at_its_spelling_reads_as_text(
     assert!(!from_text);
     assert_eq!(ids, as_text(&on, "x<e>"));
     assert_eq!(render(&off, "x<e>x").1, [17, 2]);
+}
+
+/// A template that writes what follows the first `<k>` of each message,
+/// trimmed.
+const TRIMS_BEHIND_A_CUT: &str = "{{ bos_token }}{% for message in messages %}{{ 'U' if message['role'] == 'user' else 'A' }}<t>{{ message['content'].split('<k>')[-1] | trim }}<e>{% endfor %}";
+
+/// A template that trims what follows a cut at a spelling leaves the
+/// whitespace behind the close mark of each message in the marked render,
+/// and the compare moves every mark back across it: it passes each mark and
+/// each drop once, so twice the messages take about twice the steps.
+#[test]
+fn a_compare_across_trimmed_whitespace_passes_each_mark_once() {
+    let on = checkpoint_of(TRIMS_BEHIND_A_CUT, Some(true), false, true);
+    let steps = |count: usize| {
+        let messages = vec![json!({"role": "user", "content": "x<k> x"}); count];
+        let before = aligned_steps();
+        on.tokenizer
+            .apply_chat_template_with_encoding(&messages, ChatTemplateParams::default(), None)
+            .unwrap();
+        aligned_steps() - before
+    };
+    let [one, two, four] = [64, 128, 256].map(steps);
+    // A mark and a drop each message, every one of them read.
+    assert!(one >= 2 * 64, "{one}");
+    assert!(two < 3 * one && four < 3 * two, "{one}, {two}, {four}");
 }
 
 /// [`TEMPLATE`] with every turn written by a macro an output calls.

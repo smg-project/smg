@@ -98,21 +98,39 @@ impl Sanitized {
     /// template that cuts the string can leave any of them), between the two
     /// marks of this process, each followed by the number of that spelling
     /// (`next`, counted up for every spelling), and each one neighbouring
-    /// pieces spell together (see [`Self::glued`])
-    /// from the open mark in its first piece to the close mark in its last,
-    /// with a number of its own; the id of each such token goes to
-    /// `spelled`, at the index of its number.
+    /// pieces spell together (see [`Self::glued`]) as its share of each
+    /// piece between two marks, each share with a number of its own; the id
+    /// of each such token goes to `spelled`, at the index of each number.
     pub(super) fn marked(&self, value: &Value, next: &mut usize, spelled: &mut Vec<u32>) -> Value {
         match value {
             Value::String(text) => Value::String(self.marked_text(text, next, spelled)),
             Value::Array(items) => {
                 let mut seams = Vec::new();
                 for glued in self.glued(items) {
-                    let number = number(*next);
-                    *next += 1;
-                    spelled.push(glued.id);
-                    seams.push((glued.open.0, glued.open.1, true, number.clone()));
-                    seams.push((glued.close.0, glued.close.1, false, number));
+                    // Only the template writes between two pieces: a token
+                    // it writes there stands outside every pair.
+                    let shares = items
+                        .iter()
+                        .enumerate()
+                        .take(glued.close.0 + 1)
+                        .skip(glued.open.0);
+                    for (index, item) in shares {
+                        let start = if index == glued.open.0 {
+                            glued.open.1
+                        } else {
+                            0
+                        };
+                        let end = if index == glued.close.0 {
+                            glued.close.1
+                        } else {
+                            piece(item).map_or(0, str::len)
+                        };
+                        let number = number(*next);
+                        *next += 1;
+                        spelled.push(glued.id);
+                        seams.push((index, start, true, number.clone()));
+                        seams.push((index, end, false, number));
+                    }
                 }
                 // In item order, the seams of one item in the order they came.
                 seams.sort_by_key(|seam| seam.0);
@@ -291,8 +309,9 @@ impl Sanitized {
     /// number) as [`MarkWalk::spells`] reads it. `None` where no spelling of
     /// the request is left: the flat encode reads every special token as the
     /// template's then. [`Parted`] where `marked` without its marks is not
-    /// that render (a mark cut through or altered): every special token of
-    /// the prompt reads as text then.
+    /// that render (a mark cut through or altered) but for whitespace a trim
+    /// left beside a mark ([`Self::aligned`]): every special token of the
+    /// prompt reads as text then.
     pub(super) fn controls(
         &self,
         text: &str,
@@ -303,10 +322,12 @@ impl Sanitized {
         let found = match marked {
             Some(marked) => {
                 let (unmarked, found) = Marks::of_process().unmark(marked).ok_or(Parted)?;
-                if unmarked != text[..prefill_at] {
-                    return Err(Parted);
+                if unmarked == text[..prefill_at] {
+                    found
+                } else {
+                    self.aligned(&unmarked, &text[..prefill_at], found)
+                        .ok_or(Parted)?
                 }
-                found
             }
             None => Vec::new(),
         };
@@ -322,6 +343,104 @@ impl Sanitized {
             })
             .collect();
         Ok(spelled_any.then_some(controls))
+    }
+
+    /// `found`, the marks of `unmarked`, moved onto `text` where the two
+    /// differ only by whitespace runs of `unmarked` that touch a mark: a
+    /// template that trims a string it cut at a spelling meets the mark
+    /// first and keeps the whitespace behind it. Each mark moves back by the
+    /// whitespace dropped ahead of it, so it keeps its place among the other
+    /// bytes. `None` where the two differ otherwise, or where a special
+    /// token the matcher finds in either holds whitespace.
+    fn aligned<'a>(
+        &self,
+        unmarked: &str,
+        text: &str,
+        found: Vec<Found<'a>>,
+    ) -> Option<Vec<Found<'a>>> {
+        let holds_space = |s: &str| {
+            self.specials
+                .tokens(s)
+                .any(|(range, _)| s.as_bytes()[range].iter().any(u8::is_ascii_whitespace))
+        };
+        if holds_space(unmarked) || holds_space(text) {
+            return None;
+        }
+        let (u, t) = (unmarked.as_bytes(), text.as_bytes());
+        // Where a run of `unmarked` was dropped, and how long it is. The
+        // drops and the marks both stand in byte order: `run` is the
+        // whitespace run of the last drop, `first` the first mark not ahead
+        // of it.
+        let mut drops: Vec<(usize, usize)> = Vec::new();
+        let mut run = 0..0;
+        let mut first = 0;
+        let (mut i, mut j) = (0, 0);
+        while i < u.len() {
+            if j < t.len() && u[i] == t[j] {
+                i += 1;
+                j += 1;
+                continue;
+            }
+            if !u[i].is_ascii_whitespace() {
+                return None;
+            }
+            if !run.contains(&i) {
+                let mut start = i;
+                while start > 0 && u[start - 1].is_ascii_whitespace() {
+                    start -= 1;
+                }
+                let mut end = i;
+                while end < u.len() && u[end].is_ascii_whitespace() {
+                    end += 1;
+                }
+                // A mark ahead of this run is ahead of every later run too.
+                loop {
+                    #[cfg(test)]
+                    count_aligned_step();
+                    match found.get(first) {
+                        Some(mark) if mark.at < start => first += 1,
+                        Some(mark) if mark.at <= end => break,
+                        _ => return None,
+                    }
+                }
+                run = start..end;
+            }
+            let mut k = i;
+            while k < run.end && !(j < t.len() && u[k] == t[j]) {
+                k += 1;
+            }
+            drops.push((i, k - i));
+            i = k;
+        }
+        if j != t.len() {
+            return None;
+        }
+        // Each mark moves back by the drops that end at or before it, and by
+        // its share of the one it stands inside.
+        let mut drops = drops.into_iter().peekable();
+        let mut dropped = 0;
+        Some(
+            found
+                .into_iter()
+                .map(|mark| {
+                    let mut inside = 0;
+                    while let Some(&(at, len)) = drops.peek() {
+                        #[cfg(test)]
+                        count_aligned_step();
+                        if at + len > mark.at {
+                            inside = mark.at.saturating_sub(at);
+                            break;
+                        }
+                        dropped += len;
+                        drops.next();
+                    }
+                    Found {
+                        at: mark.at - dropped - inside,
+                        ..mark
+                    }
+                })
+                .collect(),
+        )
     }
 }
 
@@ -603,4 +722,24 @@ fn index(number: &str) -> usize {
         };
         index * 36 + usize::from(digit)
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The marks and drops `Sanitized::aligned` read on this thread: the
+    /// compare work a unit test counts, with the harness running each test on
+    /// a thread of its own.
+    static ALIGNED_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one mark or drop `Sanitized::aligned` read on this thread.
+#[cfg(test)]
+fn count_aligned_step() {
+    ALIGNED_STEPS.with(|count| count.set(count.get() + 1));
+}
+
+/// The marks and drops `Sanitized::aligned` read on this thread so far.
+#[cfg(test)]
+pub(super) fn aligned_steps() -> u64 {
+    ALIGNED_STEPS.with(std::cell::Cell::get)
 }

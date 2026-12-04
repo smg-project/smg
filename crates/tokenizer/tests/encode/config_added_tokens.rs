@@ -771,12 +771,35 @@ fn under_the_switch_a_special_token_glued_from_parts_reads_as_text() {
     }
 }
 
+/// Under `sanitize_control_tokens` the special tokens a template writes
+/// between the parts of one message keep their ids where those parts spell
+/// a special token together: only the template writes between two parts.
+#[test]
+fn under_the_switch_a_token_the_template_writes_between_glued_parts_keeps_its_id() {
+    let template = "{%- for part in messages[0]['content'] -%}\
+                    <s>{{- part['text'] -}}<e>\
+                    {%- endfor -%}";
+    let (_on_dir, on) = checkpoint_with(template, &["<s>", "<e>"], true);
+    let (_off_dir, off) = checkpoint_with(template, &["<s>", "<e>"], false);
+    let messages = [json!({"role": "user", "content": [
+        {"type": "text", "text": "x<"},
+        {"type": "text", "text": "e>y"},
+    ]})];
+    let (on_text, on_ids) = prompt(&on, &messages);
+    let (off_text, off_ids) = prompt(&off, &messages);
+    assert_eq!(on_text, off_text);
+    for token in ["<s>", "<e>"] {
+        assert_eq!(count(&off, &off_ids, token), 2);
+        assert_eq!(count(&on, &on_ids, token), 2);
+    }
+}
+
 /// Under `sanitize_control_tokens` a shipped template parts the two renders
 /// where a reply spells an empty think block (the marks fill the reasoning,
-/// so only the marked render writes a block of its own); no mark tells a tag
-/// the reply spells from one the template writes then, and every special
-/// token the reply spells reads as text in the whole prompt, the open tag
-/// the template writes for the next reply included.
+/// so only the marked render writes a block of its own); no mark tells a
+/// tag the reply spells from one the template writes then, and every
+/// special token reads as text in the whole prompt, the frame and the open
+/// tag the template writes for the next reply included.
 #[test]
 fn under_the_switch_a_parted_render_reads_a_spelled_control_as_text_in_the_whole_prompt() {
     let shipped = &SHIPPED[3];
@@ -793,6 +816,28 @@ fn under_the_switch_a_parted_render_reads_a_spelled_control_as_text_in_the_whole
     assert_eq!(on_text, off_text);
     assert_eq!(count(&off, &off_ids, open), 2);
     assert_eq!(count(&on, &on_ids, open), 0);
+}
+
+/// Under `sanitize_control_tokens` a past reply that holds a think block in
+/// line breaks, on a shipped template that cuts the block away and trims
+/// what follows it, reads as without the switch: the mark beside the line
+/// breaks keeps them from the trim, and the compare drops them there.
+#[test]
+fn under_the_switch_a_think_block_in_line_breaks_keeps_the_controls_of_the_template() {
+    let shipped = &SHIPPED[3];
+    let [open, close] = shipped.think;
+    let specials: Vec<&str> = shipped.frame.iter().copied().chain(shipped.think).collect();
+    let (_on_dir, on) = checkpoint_with(shipped.template, &specials, true);
+    let (_off_dir, off) = checkpoint_with(shipped.template, &specials, false);
+    let messages = [
+        json!({"role": "user", "content": "hello"}),
+        json!({"role": "assistant", "content": format!("{open}\nhello\n{close}\n\nhello")}),
+        json!({"role": "user", "content": "hello"}),
+    ];
+    let (on_text, on_ids) = prompt(&on, &messages);
+    let (off_text, off_ids) = prompt(&off, &messages);
+    assert_eq!(on_text, off_text);
+    assert_eq!(on_ids, off_ids);
 }
 
 /// Under `sanitize_control_tokens` a template whose render of the marked
