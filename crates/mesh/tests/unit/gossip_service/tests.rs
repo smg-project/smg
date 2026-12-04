@@ -333,3 +333,52 @@ async fn a_ping_req_for_an_address_no_member_holds_dials_nothing() {
     }
     assert_eq!(accepted.load(Ordering::SeqCst), 0);
 }
+
+/// A peer's table that names this node leaves this node's own entry as it
+/// stands, whatever version it carries; another member of the same table is
+/// still taken.
+#[test]
+fn a_peer_table_leaves_the_entry_of_this_node_as_it_stands() {
+    use std::{collections::BTreeMap, sync::Arc};
+
+    use parking_lot::RwLock;
+
+    use super::{ClusterState, GossipService, NodeState, NodeStatus};
+
+    let address: SocketAddr = "127.0.0.1:39527".parse().unwrap();
+    let own = NodeState {
+        name: "node-a".to_string(),
+        address: address.to_string(),
+        status: NodeStatus::Alive as i32,
+        version: 1,
+        ..Default::default()
+    };
+    let state: ClusterState = Arc::new(RwLock::new(BTreeMap::from([(own.name.clone(), own)])));
+    let service = GossipService::new(Arc::clone(&state), address, address, "node-a");
+
+    let updated = service.merge_state(vec![
+        NodeState {
+            name: "node-a".to_string(),
+            address: "127.0.0.1:1".to_string(),
+            status: NodeStatus::Leaving as i32,
+            version: u64::MAX,
+            ..Default::default()
+        },
+        NodeState {
+            name: "node-b".to_string(),
+            address: "127.0.0.1:39528".to_string(),
+            status: NodeStatus::Alive as i32,
+            version: 1,
+            ..Default::default()
+        },
+    ]);
+
+    assert!(updated, "the other member joins");
+    let table = state.read();
+    let entry = &table["node-a"];
+    assert_eq!(
+        (entry.status, entry.version, entry.address.as_str()),
+        (NodeStatus::Alive as i32, 1, "127.0.0.1:39527")
+    );
+    assert!(table.contains_key("node-b"));
+}

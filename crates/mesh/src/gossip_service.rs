@@ -251,10 +251,17 @@ impl GossipService {
         })
     }
 
+    /// Takes a peer's table into this node's: a member it does not hold
+    /// joins, a member it holds is replaced by a later version. The entry
+    /// under this node's own name is left as it stands: this node alone
+    /// writes it.
     fn merge_state(&self, incoming_nodes: Vec<NodeState>) -> bool {
         let mut state = self.state.write();
         let mut updated = false;
         for node in incoming_nodes {
+            if node.name == self.self_name {
+                continue;
+            }
             match state.get_mut(&node.name) {
                 None => {
                     log::info!(
