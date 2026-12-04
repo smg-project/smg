@@ -39,7 +39,7 @@ test('monitors interfaces and policy, without treating test and documentation ed
   assert.equal(apiPath('bindings/golang/client_test.go'), false);
   assert.equal(apiPath('model_gateway/tests/api/chat.rs'), false);
   assert.equal(apiPath('bindings/python/README.md'), false);
-  assert.equal(apiPath('crates/radix_tree/src/lib.rs'), false);
+  assert.equal(apiPath('crates/kv_index/src/lib.rs'), false);
 });
 
 test('only a designated non-author approval on the current head counts; comments are not decisions', () => {
