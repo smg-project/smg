@@ -631,6 +631,10 @@ The `client` feature turns on `follower` and `controller` together.
 - A decode asked again, a pair's or an encode request's, is the one exception.
   Its call states no hold, and the gateway holds the answer to the pair's runtime itself.
 
+- The client's call takes a held pair or encode request too, for a host that states one.
+  Its frame demands the one number the service reads the held workers by in every list it reads for the request.
+  It asks nobody where two lists are read by two numbers.
+
 - A realtime session's set-up is asked as a `single` request of its model, with the same wait.
   Its lease is dispatched at the set-up and ends with the session, with no outcome.
   A shed or a queue is the set-up's answer.

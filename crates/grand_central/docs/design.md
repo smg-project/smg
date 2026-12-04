@@ -4752,6 +4752,10 @@ The gateway's own engine decides such a request.
 It also decides a pair or an encode request held to one runtime and transport, and the retry of either.
 A decode asked again, a pair's or an encode request's, is the one exception.
 Its call states no such number, so the controller refuses nothing for it, and the route's own rule holds the answer to the pair's runtime.
+The crate's asked call takes a held pair or encode request all the same, for a host that states one.
+Its frame demands the one number the controller reads the held workers by in every list it reads for the request.
+Those lists are a pair's two, an encode request's encoders too where it states a key, and the decode list at a decode call.
+The call asks nobody where two of those lists are read by two numbers, and it places an answer only on workers of the hold on every side.
 
 A target the gateway passes over for its own circuit breaker says the gateway's veto of that worker on `Session`.
 The veto is of the breaker's kind and stands for what is left of the breaker's open window.
