@@ -1821,6 +1821,16 @@ def test_the_admin_plane_example_renders_arguments_the_launcher_parses():
 
 
 @needs_helm
+def test_the_admin_plane_example_takes_its_keys_from_an_existing_secret():
+    """The example writes no control-plane key: the pod mounts a Secret the operator makes."""
+    assert "apiKeys" not in yaml.safe_load(ADMIN_EXAMPLE.read_text())["auth"]["controlPlane"]
+    _, documents = render(files=(ADMIN_EXAMPLE,))
+    volumes = {v["name"]: v for v in router_pod(documents)["spec"]["volumes"]}
+    assert volumes["control-plane"]["secret"]["secretName"] == "smg-control-plane-keys"
+    assert "smg-control-plane" not in secret_names(documents)
+
+
+@needs_helm
 def test_the_ingress_example_keeps_the_control_plane_off_the_published_port():
     """The Ingress publishes the data port: the example serves the control
     plane on the admin port, which no Ingress names, and the serving routes
