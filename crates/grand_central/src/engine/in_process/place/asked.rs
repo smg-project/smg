@@ -92,6 +92,7 @@ use crate::{
         },
         records::worker_id,
         view::{fingerprint, WorkerId},
+        Role,
     },
     service::{
         client::{reads_demands, reads_names, wire, DecisionUnavailable, Link},
@@ -886,28 +887,52 @@ fn holds<G: Generation>(
         let object = registry.get(&objects.object(target.id)?)?;
         let place = list.cell.place_of(list.workers, &object)?;
         let sent = sends(found, request, target.id, object.as_ref())
-            && on_held_runtime(request, list, place);
+            && on_held_runtime(request, Role::Single, place);
         sent.then_some((index, object, None))
     })
 }
 
-/// Whether the worker at `place` of `list` is one `request` is held to:
-/// every worker, for a request held to no runtime. A request held to one
-/// is held by what its host states of its workers ([`LentList::facts`]):
-/// the worker states the request's own number. Where the list carries no
-/// facts the host states nothing of its workers: its ask went out as
-/// stated ([`Objects::read_by`]), and every worker passes. A list whose
-/// facts name nobody the request is held to passes no worker: a request
-/// over one is asked of nobody, and an answer placed over another list
-/// than it was asked over is held to that list's facts.
-fn on_held_runtime(request: &PlaceRequest<'_>, list: LentList<'_>, place: usize) -> bool {
-    let held = request.demands.runtime;
-    if held == 0 {
-        return true;
-    }
+/// Whether the worker at `place` of the list `request` states for `role`
+/// is one the request is held to: every worker, for a request held to no
+/// runtime. A request held to one is held by what its host states of its
+/// workers ([`states_runtime`]). A request held to no runtime pays this
+/// one test for the hold, on every side.
+fn on_held_runtime(request: &PlaceRequest<'_>, role: Role, place: usize) -> bool {
+    request.demands.runtime == 0 || states_runtime(request, role, place)
+}
+
+/// Whether the host states the runtime `request` is held to of the worker
+/// at `place` of the list the request states for `role`
+/// ([`LentList::facts`]): the worker states the request's own number.
+/// Where the list carries no facts the host states nothing of its
+/// workers: its ask went out as stated ([`Objects::read_by`]), and every
+/// worker passes. A list whose facts name nobody the request is held to
+/// passes no worker: a request over one is asked of nobody, and an answer
+/// placed over another list than it was asked over is held to that list's
+/// facts. A request that states no list for the role holds nobody.
+///
+/// The function stands out of line and reads the list off the request: a
+/// call that handed it a list's fields would read them for every request,
+/// held or not.
+#[cold]
+#[inline(never)]
+fn states_runtime(request: &PlaceRequest<'_>, role: Role, place: usize) -> bool {
+    let list = match (role, &request.lists) {
+        (Role::Single, WorkerLists::Single(list)) => list,
+        (
+            Role::Prefill,
+            WorkerLists::Pair(pair) | WorkerLists::Encode(EncodeLists { pair, .. }),
+        ) => &pair.prefill,
+        (Role::Decode, WorkerLists::Pair(pair) | WorkerLists::Encode(EncodeLists { pair, .. })) => {
+            &pair.decode
+        }
+        (Role::Encode, WorkerLists::Encode(three)) => &three.encoders,
+        _ => return false,
+    };
     let Some(facts) = list.facts else {
         return true;
     };
+    let held = request.demands.runtime;
     facts
         .get(place)
         .is_some_and(|facts| facts.demands.runtime == held)
@@ -950,8 +975,8 @@ fn pair_holds<G: Generation>(
         let both = opens(lists, at, decode_at, false)
             && sends(prefills, request, target.id, prefill.as_ref())
             && sends(decodes, request, decode_row, decode.as_ref())
-            && on_held_runtime(request, lists.prefill, at)
-            && on_held_runtime(request, lists.decode, decode_at);
+            && on_held_runtime(request, Role::Prefill, at)
+            && on_held_runtime(request, Role::Decode, decode_at);
         both.then_some(((index, prefill, Some(decode)), at))
     })
 }
@@ -1099,7 +1124,7 @@ fn encoders_hold<G: Generation>(
             && !among(lists.encoders_stalled, place)
             && takes(place)
             && stands_ready(found, encoder.id, object.as_ref())
-            && on_held_runtime(request, list, place);
+            && on_held_runtime(request, Role::Encode, place);
         if !open {
             return None;
         }
@@ -1563,7 +1588,7 @@ fn decode_holds<G: Generation>(
         Some(link) => sends(found(link), request, row, decode.as_ref()),
         None => sendable(request, decode.as_ref()),
     };
-    let held = || on_held_runtime(request, lists.decode, at);
+    let held = || on_held_runtime(request, Role::Decode, at);
     (opens(lists, prefill, at, true) && sent() && held()).then_some(decode)
 }
 
