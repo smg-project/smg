@@ -4387,14 +4387,17 @@ fn a_render_that_panics_unwinds_in_place_and_answers_an_error_on_the_pool() {
                     || (CallTurns::default, || false),
                 ))
                 .err()
-                .map(|error| error.to_string())
+                .map(|error| (error.to_string(), error.answer().status()))
         }));
         if pooled {
             let error = answered
                 .unwrap_or_else(|_| panic!("{bytes} bytes of text: the panic went on unwinding"));
             assert_eq!(
-                error.as_deref(),
-                Some("tokenizer task failed: the job panicked"),
+                error,
+                Some((
+                    "tokenizer task failed: the job panicked".to_string(),
+                    http::StatusCode::INTERNAL_SERVER_ERROR
+                )),
                 "{bytes} bytes of text"
             );
         } else {

@@ -1610,7 +1610,9 @@ pub fn request_as_rendered(
 /// another template, a filter, a test or a function that is not there. A
 /// template is its deployment's to fix, so this one cause is answered in the
 /// server's class ([`Self::answer`]) and a broken template alerts instead of
-/// reading as its clients' mistakes.
+/// reading as its clients' mistakes. A render job that panicked on the
+/// blocking pool takes this variant too, under its fixed text: the fault is
+/// the gateway's, whatever the request holds.
 ///
 /// Every other cause is [`Self::Failed`], which is also what a bare message
 /// converts into: a failure nobody typed as the request's is the
@@ -1656,7 +1658,8 @@ impl PromptError {
     }
 
     /// The answer to the client, under the failure's own text: a 500
-    /// `chat_template_render_failed` for the template's own failure, the 400
+    /// `chat_template_render_failed` for the template's own failure and a
+    /// render job that panicked, the 400
     /// `process_messages_failed` for every other cause. The one mapping for
     /// the chat stage, the Messages stage and the token count, so the three
     /// answer a conversation alike.
@@ -1988,8 +1991,11 @@ where
         }
         Err(failed) => match failed {
             // A job that panicked fails the render with the fixed text a
-            // pooled encode fails with, and the request is answered.
-            failed if failed.is_panic() => Err(panicked_on_pool(&failed).to_owned().into()),
+            // pooled encode fails with, and the request is answered in the
+            // server's class, as a pooled encode that panicked is.
+            failed if failed.is_panic() => Err(PromptError::TemplateFailed(
+                panicked_on_pool(&failed).to_owned(),
+            )),
             _ => {
                 *rendered = request_as_rendered(request);
                 render_or_prepare_chat(
