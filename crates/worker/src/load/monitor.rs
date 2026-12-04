@@ -253,6 +253,17 @@ impl WorkerLoadManager {
         worker: &dyn Worker,
         increment: isize,
     ) -> Option<isize> {
+        self.select_and_increment_dp_load_within(worker, increment, None)
+    }
+
+    /// As above, within the ranks a caller can dispatch to. A rejected rank
+    /// receives no optimistic load increment.
+    pub fn select_and_increment_dp_load_within(
+        &self,
+        worker: &dyn Worker,
+        increment: isize,
+        width: Option<usize>,
+    ) -> Option<isize> {
         let mut cached = self.dp_cached_loads.write();
         let loads = &mut cached
             .get_mut(worker.url())
@@ -261,9 +272,10 @@ impl WorkerLoadManager {
         let (&dp_rank, _) = loads
             .iter()
             .filter(|(rank, _)| {
-                worker
-                    .dp_rank()
-                    .is_none_or(|pinned| **rank == pinned as isize)
+                width.is_none_or(|width| usize::try_from(**rank).is_ok_and(|r| r < width))
+                    && worker
+                        .dp_rank()
+                        .is_none_or(|pinned| **rank == pinned as isize)
             })
             .min_by_key(|&(rank, load)| (*load, *rank))?;
         if let Some(v) = loads.get_mut(&dp_rank) {
@@ -687,7 +699,12 @@ fn write_sentinel(
     live: impl Fn(Option<&str>, i32, &LoadTest<'_>) -> bool,
 ) {
     let url = worker.url();
-    let width = worker.dp_size().unwrap_or(1).max(1);
+    let mut width = worker.dp_size().unwrap_or(1).max(1);
+    if *worker.connection_mode() == ConnectionMode::Http && worker.dp_rank().is_none() {
+        // A grouped HTTP engine reports its full width for routing. Its load
+        // series only cover the ranks that an unpinned report can publish.
+        width = width.min(value_bounds::MAX_RANKS);
+    }
     let mut ranks: Vec<i32> = (0..width)
         .filter_map(|rank| i32::try_from(rank).ok())
         .chain(

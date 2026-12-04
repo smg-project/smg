@@ -645,6 +645,23 @@ def test_shutdown_settle_option(use_router_prefix, settle):
     assert args.shutdown_grace_period_secs == 180
 
 
+@pytest.mark.parametrize("prefixed", [False, True])
+def test_role_dp_awareness_keeps_its_value_through_the_launcher(prefixed):
+    parser = argparse.ArgumentParser()
+    RouterArgs.add_cli_args(parser, use_router_prefix=prefixed)
+    prefix = "router-" if prefixed else ""
+    roles = ("prefill", "decode", "encode")
+    for role in roles:
+        flag = f"--{prefix}{role}-dp-aware"
+        args = RouterArgs.from_cli_args(
+            parser.parse_args([flag, "false"]), use_router_prefix=prefixed
+        )
+        for candidate in roles:
+            assert getattr(args, f"{candidate}_dp_aware") is (role != candidate)
+        with pytest.raises(SystemExit):
+            parser.parse_args([flag, "sometimes"])
+
+
 def test_the_eviction_interval_default_is_one_value_on_every_surface(rust, launcher):
     """The CLI, the launcher, the Python Router and the chart evict the cache tree
     on one cadence. The launcher's 60 s predated the CLI's 120 s and was never

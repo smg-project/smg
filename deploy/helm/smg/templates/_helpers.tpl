@@ -332,10 +332,10 @@ Called from the router Deployment template.
 {{- /* The role flags of disaggregated serving, typed: a role given without
      its mode would be ignored by the gateway with a warning, so the chart
      refuses it at render; the encode role exists only under epd. */}}
-{{- if and (not $mode) (or .prefillPolicy .decodePolicy .encodePolicy .prefillEngineCount .decodeEngineCount .encodeEngineCount .prefill .decode .encode) -}}
+{{- if and (not $mode) (or .prefillPolicy .decodePolicy .encodePolicy .prefillEngineCount .decodeEngineCount .encodeEngineCount .prefill .decode .encode (ne .prefillDpAware nil) (ne .decodeDpAware nil) (ne .encodeDpAware nil)) -}}
 {{- fail "router.disaggregation names a role (a policy or workers) without router.disaggregation.mode: set mode to pd or epd" -}}
 {{- end }}
-{{- if and (ne $mode "epd") (or .encodePolicy .encodeEngineCount .encode) -}}
+{{- if and (ne $mode "epd") (or .encodePolicy .encodeEngineCount .encode (ne .encodeDpAware nil)) -}}
 {{- fail (printf "router.disaggregation.encodePolicy and router.disaggregation.encode need router.disaggregation.mode=epd (mode is %q)" $mode) -}}
 {{- end }}
 {{- if eq $mode "pd" }}
@@ -366,6 +366,18 @@ Called from the router Deployment template.
 {{- if .encodePolicy }}
 - "--encode-policy"
 - {{ .encodePolicy | quote }}
+{{- end }}
+{{- if ne .prefillDpAware nil }}
+- "--prefill-dp-aware"
+- {{ .prefillDpAware | quote }}
+{{- end }}
+{{- if ne .decodeDpAware nil }}
+- "--decode-dp-aware"
+- {{ .decodeDpAware | quote }}
+{{- end }}
+{{- if ne .encodeDpAware nil }}
+- "--encode-dp-aware"
+- {{ .encodeDpAware | quote }}
 {{- end }}
 {{- range .prefill }}
 - "--prefill"

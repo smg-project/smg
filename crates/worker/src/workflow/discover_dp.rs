@@ -23,7 +23,7 @@ use crate::{
         counts::FetchFailure,
         monitor::{NativeLoads, WorkerMonitor, ENGINE_LOADS_ROUTE},
     },
-    worker::WorkerSpec,
+    worker::{WorkerSpec, WorkerType},
     UNKNOWN_MODEL_ID,
 };
 
@@ -185,10 +185,8 @@ fn plain_worker_warning(url: &str, ranks: usize, read: &str) -> String {
     )
 }
 
-/// Reads a local worker's DP shape into `dp_info`, on every registration:
-/// how many ranks the worker runs, and the model they serve. A worker left
-/// with no shape registers as one plain worker, and nothing the read finds
-/// fails the registration.
+/// Reads a local worker's DP shape when the host exposes ranks for its role.
+/// A grouped role needs no rank pin or rank-specific load probe.
 ///
 /// A gRPC worker's shape stands in the labels the metadata read left. An
 /// HTTP worker's stands there too, and counts where its runtime's row of the
@@ -217,9 +215,26 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
         }
 
         let config = &context.data.config;
+        let host = require_host(context.data.host.as_ref())?;
+        let rank_aware = host
+            .registration_settings()
+            .dp_aware_for(config.worker_type);
         let labels = &context.data.discovered_labels;
-
         let dp_info = match context.data.connection_mode {
+            // HTTP prefill can still choose a rank for a bootstrap room within
+            // a grouped worker. It needs the reported width, without the load
+            // probe that verifies a set of independently registered workers.
+            Some(ConnectionMode::Http)
+                if !rank_aware && config.worker_type == WorkerType::Prefill =>
+            {
+                context
+                    .data
+                    .detected_runtime_type
+                    .as_deref()
+                    .filter(|runtime| reports_dp(runtime))
+                    .and_then(|_| dp_info_of(labels, &config.url, None))
+            }
+            _ if !rank_aware => None,
             // A gRPC worker reports its DP size in its server info, already
             // flattened into the discovered labels. The vLLM wire accepts rank
             // pins independently of its width report. Other servicers either
@@ -234,30 +249,15 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
                             && !labels.contains_key("dp_size")
                             && !labels.contains_key("attn_dp_size") =>
                     {
-                        let host = require_host(context.data.host.as_ref())?;
                         vllm_fallback_width(host.as_ref(), &config.url, count).await
                     }
                     _ => None,
                 };
                 dp_info_of(labels, &config.url, fallback)
             }
-            // A ZMQ worker has no metadata route to read: its DP shape is
-            // the spec's own `dp_size` (N engines dialing one socket set),
-            // which the creation expands into rank workers. Engines that
-            // only declare their count at the handshake are not known yet:
-            // the worker registers as one worker, grouped where they
-            // declare several, and no routing policy chooses among them.
-            Some(ConnectionMode::Zmq) => {
-                if config.dp_size.is_none() {
-                    debug!(
-                        "No DP size for ZMQ worker {}: it registers as one worker; give the \
-                         engine count (--engine-count, or `dp_size` on the worker spec) \
-                         to register one worker per engine",
-                        Endpoint::redacted_str(&config.url)
-                    );
-                }
-                Some(zmq_dp_info(config, labels))
-            }
+            // An explicitly sized ZMQ endpoint can expose its ranks immediately.
+            // A link whose engines declare the count learns it at the handshake.
+            Some(ConnectionMode::Zmq) => Some(zmq_dp_info(config, labels)),
             _ => {
                 // Over HTTP the DP size stands in the server info of the
                 // runtimes whose row of the table says so, which the
@@ -272,7 +272,6 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
                         // keeps its own load source for the engine reads
                         // them there, and the route is not asked.
                         Some(info) if info.dp_size > 1 => {
-                            let host = require_host(context.data.host.as_ref())?;
                             let client = context.data.http_client(DISCOVER_DP_STEP)?;
                             let read = WorkerMonitor::<H::Generation>::read_engine_loads(
                                 host.engine_connector().as_ref(),

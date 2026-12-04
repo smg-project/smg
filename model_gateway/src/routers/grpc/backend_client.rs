@@ -389,6 +389,11 @@ impl BackendClient {
 /// the call cannot resolve to itself.
 #[async_trait]
 impl EngineConnection for BackendClient {
+    fn routable_zmq_ranks(&self) -> Option<usize> {
+        self.connected_engines()
+            .filter(|n| *n > 1 && self.pinnable_ranks() == Some(*n))
+    }
+
     /// Whether the backend answers the admin RPCs (cache flush, profiling):
     /// a gRPC servicer does, a ZMQ engine when its wire carries control calls
     /// (an SGLang scheduler, or a TokenSpeed one that declares them).

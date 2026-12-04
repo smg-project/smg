@@ -106,6 +106,12 @@ def _parse_int_csv(value: str) -> list[int]:
     return [int(item) for item in value.split(",") if item]
 
 
+def _parse_bool(value: str) -> bool:
+    if value not in ("true", "false"):
+        raise argparse.ArgumentTypeError("expected true or false")
+    return value == "true"
+
+
 def _non_negative_int(value: str) -> int:
     """argparse type for the unsigned Rust settings; rejects a minus sign here
     rather than in the binding's conversion after parsing."""
@@ -412,6 +418,7 @@ class RouterArgs:
     cors_allowed_origins: list[str] = dataclasses.field(default_factory=list)
     # Send the debug response headers (x-smg-routed-worker-id, x-smg-parser)
     debug_headers: bool = False
+    decode_dp_aware: bool = True
     decode_engine_count: int | None = None
     decode_expected_workers: int | None = None
     decode_min_ready_percent: int | None = None
@@ -437,14 +444,9 @@ class RouterArgs:
     # The worker discovery provider. service_discovery=True is the legacy
     # spelling of discovery_provider="kubernetes"; set one or the other.
     discovery_provider: str | None = None
-    # Deprecated, accepted and ignored: every registration reads an engine's
-    # data-parallel size and registers one worker per rank (warned at start-up)
+    # Deprecated global DP-awareness switch, accepted and ignored (warned at start-up)
     dp_aware: bool = False
-    # Choose a data-parallel rank per request from the ranks' reported token
-    # loads: the HTTP prefill-decode router, for an engine registered as one
-    # worker. An engine that reports its data-parallel size registers as one
-    # worker per rank and the policy's pick among them is the rank choice, so
-    # this chooses nothing there (warned at start-up)
+    # Pick a rank by token load on a grouped HTTP prefill or decode worker.
     dp_minimum_tokens_scheduler: bool = False
     # Seconds a Ready worker is kept in Draining before it leaves the registry,
     # on every removal (a discovery deletion, an unhealthy worker's removal, the
@@ -458,6 +460,7 @@ class RouterArgs:
     enable_trace: bool = False
     # WASM support
     enable_wasm: bool = False
+    encode_dp_aware: bool = True
     encode_engine_count: int | None = None
     encode_policy: str | None = None  # Specific policy for encode nodes in EPD mode
     encode_selector: dict[str, str] = dataclasses.field(default_factory=dict)
@@ -629,6 +632,7 @@ class RouterArgs:
     postgres_op_timeout_secs: int = 5
     postgres_pool_max: int = 16
     power_of_two_load_metric: str = "expected_wait"
+    prefill_dp_aware: bool = True
     prefill_engine_count: int | None = None
     prefill_expected_workers: int | None = None
     prefill_max_inflight_requests_per_worker: int = -1
@@ -950,6 +954,14 @@ class RouterArgs:
                 " (use brackets for IPv6, e.g., http://[::1]:8000 http://192.168.1.1:8000)"
             ),
         )
+        for role in ("prefill", "decode", "encode"):
+            worker_group.add_argument(
+                f"--{prefix}{role}-dp-aware",
+                type=_parse_bool,
+                metavar="{true,false}",
+                default=True,
+                help=f"Register one worker per routable {role} rank. Set false to route to the whole group.",
+            )
         worker_group.add_argument(
             f"--{prefix}upstream-http2",
             action="store_true",
@@ -1668,10 +1680,7 @@ class RouterArgs:
         routing_group.add_argument(
             f"--{prefix}dp-aware",
             action="store_true",
-            help=(
-                "Deprecated, accepted and ignored: every registration reads an engine's"
-                " data-parallel size and registers one worker per rank (warned at start-up)"
-            ),
+            help="Deprecated global DP-awareness switch, accepted and ignored (warned at start-up)",
         )
         routing_group.add_argument(
             f"--{prefix}routing-key-override",
@@ -1699,26 +1708,19 @@ class RouterArgs:
             choices=["off", "hash"],
             default=RouterArgs.grouped_dp_sticky,
             help=(
-                "Whether, and how, a request that carries a routing key is pinned to one"
-                " engine of a grouped data-parallel worker (a ZMQ worker given no engine"
-                " count, whose socket set as many engines dial as they declare), so a"
-                " conversation keeps one engine's prefix cache. A worker given"
-                " --engine-count registers as one worker per engine, where the routing"
-                " policy picks the engine and this option does nothing. The key is the first valid"
+                "Pin requests with a routing key to an engine of a grouped ZMQ worker so a"
+                " conversation can reuse its prefix cache. Hash uses the first valid"
                 " --routing-key-headers header, or the body rid under --routing-key-override."
-                " hash sends a key's requests to the engine its hash picks; off leaves each"
-                " request to the least-loaded engine"
+                " Off leaves the choice to the connection."
             ),
         )
         routing_group.add_argument(
             f"--{prefix}dp-minimum-tokens-scheduler",
             action="store_true",
             help=(
-                "Choose a data-parallel rank per request from the ranks' reported token"
-                " loads: the HTTP prefill-decode router, for an engine registered as one"
-                " worker. An engine that reports its data-parallel size registers as one"
-                " worker per rank and the policy's pick among them is the rank choice, so"
-                " this flag chooses nothing there (warned at start-up)"
+                "Choose a data-parallel rank from its reported token load when the HTTP"
+                " prefill-decode router selects a grouped worker. Selecting a rank worker"
+                " already pins the request to that rank."
             ),
         )
         routing_group.add_argument(
@@ -2957,10 +2959,9 @@ class RouterArgs:
             f"--{prefix}engine-count",
             type=_positive_int,
             help=(
-                "DP engines per registered endpoint unless its worker spec sets dp_size. "
-                "On HTTP and gRPC this fills a missing width only where the worker can route and report each rank. "
-                "A ZMQ count above one waits for that many engines and registers each rank. "
-                "With no count or a count of one, a ZMQ endpoint stays grouped."
+                "Expected DP engines per endpoint, unless its worker spec sets dp_size. "
+                "Where the engine advertises its topology, SMG discovers the routable ranks. "
+                "The role's DP-aware setting controls whether routing can select each rank."
             ),
         )
         for role in ("prefill", "decode", "encode"):

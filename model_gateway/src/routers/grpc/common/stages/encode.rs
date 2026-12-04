@@ -36,7 +36,6 @@ use async_trait::async_trait;
 use axum::response::Response;
 use futures::future::try_join_all;
 use llm_multimodal::{ImageDetail, MediaContentPart};
-use rand::RngExt;
 use sha2::{Digest, Sha256};
 #[cfg(test)]
 use smg_grpc_client::sglang_managed::proto;
@@ -57,7 +56,11 @@ use smg_worker::{
 use tracing::error;
 use uuid::Uuid;
 
-use super::{helpers::bootstrap_rendezvous, pd_protocol::EncodeHandoff, PipelineStage};
+use super::{
+    helpers::{bootstrap_rendezvous, mint_room},
+    pd_protocol::{DpPlacement, EncodeHandoff},
+    PipelineStage,
+};
 #[cfg(test)]
 use crate::routers::grpc::context;
 use crate::routers::{
@@ -443,11 +446,10 @@ fn build_plan(
             ));
         }
 
-        // 63-bit room: no in-flight dedup, so a 2^31 space birthday-collides
-        // under load (silent embedding cross-wire). See the proto field doc.
-        let bootstrap_room = rand::rng().random_range(0..i64::MAX);
-
         let worker = &assignment.worker;
+        // The encoder and prefill use the same room for the embedding. Its
+        // residue sends a rank-aware assignment to the selected encoder.
+        let bootstrap_room = mint_room(DpPlacement::RoomResidue, worker, i64::MAX);
         let backend = backend_client_if_initialized(worker.as_ref())?;
         let (bootstrap_host, bootstrap_port) = bootstrap_rendezvous(
             worker.bootstrap_host(),

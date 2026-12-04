@@ -1436,6 +1436,22 @@ def test_the_decode_role_renders_its_policy_and_workers():
 
 
 @needs_helm
+def test_role_dp_awareness_preserves_an_explicit_false():
+    _, documents = render(
+        "router.disaggregation.mode=epd",
+        "router.disaggregation.prefillDpAware=false",
+        "router.disaggregation.decodeDpAware=true",
+        "router.disaggregation.encodeDpAware=false",
+    )
+    parsed = launcher_args(router_container(documents)["args"])
+    assert (parsed.prefill_dp_aware, parsed.decode_dp_aware, parsed.encode_dp_aware) == (
+        False,
+        True,
+        False,
+    )
+
+
+@needs_helm
 def test_the_encode_role_renders_under_epd():
     _, documents = render(
         "router.disaggregation.mode=epd",
