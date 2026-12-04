@@ -2453,6 +2453,140 @@ fn non_default_image_and_video_detail_respects_worker_transport_capability() {
     );
 }
 
+/// On a vLLM EPD router (`pixels_go_to == WorkerType::Encode`), a
+/// pipeline-pinned family (`worker_expandable = false`) whose Push encoders
+/// run `mm_processor=smg` (`mm_item_hints` / `mm_item_detail`) and whose
+/// EC-consumer prefill advertises `mm_processor=inprocess` judges the encode
+/// workers consistently in both `fleet_applies_media_hints` and
+/// `fleet_runs_gateway_pipeline`: hinted and detail requests forward cleanly
+/// instead of failing with `ModelNotOptedIn`. When an encoder itself runs
+/// `inprocess`, hinted/detail requests fall back to the router instead.
+#[test]
+fn vllm_epd_pipeline_pinned_fleet_judges_encode_workers_consistently() {
+    let mut pipeline_pinned_resizing = PlaceholderTokens::default();
+    pipeline_pinned_resizing.insert(Modality::Image, "<|image_pad|>".to_string());
+    pipeline_pinned_resizing.set_worker_expandable(Modality::Image, false);
+    pipeline_pinned_resizing.set_resizes_source_images(true);
+
+    let smg_push_encoder: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9951")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Encode)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .health_config(no_health_check())
+            .label("supports_ec_transfer", "true")
+            .label(MM_PROCESSOR_LABEL, GATEWAY_PIPELINE_PROCESSOR)
+            .label(MM_MEDIA_REF_SCHEMES_LABEL, "http,https,data")
+            .label(MM_ITEM_HINTS_LABEL, "true")
+            .label(MM_ITEM_DETAIL_LABEL, "true")
+            .build(),
+    );
+    let inprocess_push_encoder: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9952")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Encode)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .health_config(no_health_check())
+            .label("supports_ec_transfer", "true")
+            .label(MM_PROCESSOR_LABEL, "inprocess")
+            .label(MM_MEDIA_REF_SCHEMES_LABEL, "http,https,data")
+            .build(),
+    );
+    let inprocess_prefill: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9953")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .health_config(no_health_check())
+            .label(MM_PROCESSOR_LABEL, "inprocess")
+            .label(MM_MEDIA_REF_SCHEMES_LABEL, "http,https,data")
+            .build(),
+    );
+
+    let smg_epd_with_inprocess_prefill =
+        registry_with(vec![smg_push_encoder, Arc::clone(&inprocess_prefill)]);
+    let inprocess_epd = registry_with(vec![inprocess_push_encoder, inprocess_prefill]);
+
+    let epd_components = |mode| {
+        let mut comp = components(mode);
+        comp.pixels_go_to = WorkerType::Encode;
+        comp
+    };
+    let hinted = plan(vec![MediaContentPart::ImageUrl {
+        url: "https://a/1.png".to_string().into(),
+        detail: None,
+        uuid: None,
+        max_long_side_pixel: Some(504),
+    }]);
+    let detailed = plan(vec![MediaContentPart::ImageUrl {
+        url: "https://a/1.png".to_string().into(),
+        detail: Some(ImageDetail::High),
+        uuid: None,
+        max_long_side_pixel: None,
+    }]);
+
+    // Worker mode: SMG encoder + inprocess prefill forwards both hinted and
+    // detail-only plans rather than hitting ModelNotOptedIn.
+    let worker_epd = epd_components(MmProcessingMode::Worker);
+    assert_eq!(
+        resolve_mm_processing(
+            &worker_epd,
+            &smg_epd_with_inprocess_prefill,
+            MODEL,
+            &hinted,
+            &pipeline_pinned_resizing,
+        ),
+        Ok(MmProcessing::Worker)
+    );
+    assert_eq!(
+        resolve_mm_processing(
+            &worker_epd,
+            &smg_epd_with_inprocess_prefill,
+            MODEL,
+            &detailed,
+            &pipeline_pinned_resizing,
+        ),
+        Ok(MmProcessing::Worker)
+    );
+    // Auto mode: detail-only plan also forwards via auto_pipeline.
+    let auto_epd = epd_components(MmProcessingMode::Auto);
+    assert_eq!(
+        resolve_mm_processing(
+            &auto_epd,
+            &smg_epd_with_inprocess_prefill,
+            MODEL,
+            &detailed,
+            &pipeline_pinned_resizing,
+        ),
+        Ok(MmProcessing::Worker)
+    );
+    // When the encoder itself runs `inprocess`, hinted and detail plans fall
+    // back to router preprocessing instead of returning ModelNotOptedIn.
+    assert_eq!(
+        resolve_mm_processing(
+            &worker_epd,
+            &inprocess_epd,
+            MODEL,
+            &hinted,
+            &pipeline_pinned_resizing,
+        ),
+        Ok(MmProcessing::Router)
+    );
+    assert_eq!(
+        resolve_mm_processing(
+            &worker_epd,
+            &inprocess_epd,
+            MODEL,
+            &detailed,
+            &pipeline_pinned_resizing,
+        ),
+        Ok(MmProcessing::Router)
+    );
+}
+
 /// A hinted image of a family the engine's processor does not expand is
 /// pinned to the gateway's own pipeline, whose forwarding needs every media
 /// worker on it. A fleet whose media workers all say they apply hints, one

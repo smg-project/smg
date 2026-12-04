@@ -331,13 +331,35 @@ fn plan_needs_gateway_pipeline(plan: &MediaPlan, placeholders: &PlaceholderToken
             .any(|&modality| !placeholders.worker_expandable(modality))
 }
 
+/// The workers of `workers` that forwarded media references actually reach:
+/// on an EPD router (`components.pixels_go_to == WorkerType::Encode`) whose
+/// pool has encode workers, references only ever reach `WorkerType::Encode`
+/// (prefill and decode workers consume the encoder's identity, not the raw
+/// references — e.g. a vLLM EC-consumer prefill that also advertises
+/// `mm_processor=inprocess`); otherwise every worker in `workers`.
+fn ref_target_workers<'a>(
+    components: &MultimodalComponents,
+    workers: &'a [Arc<dyn Worker>],
+) -> impl Iterator<Item = &'a Arc<dyn Worker>> {
+    let epd_encoders_only =
+        components.pixels_go_to == WorkerType::Encode && pool_has_encode_worker(workers.iter());
+    workers
+        .iter()
+        .filter(move |worker| !epd_encoders_only || *worker.worker_type() == WorkerType::Encode)
+}
+
 /// Whether the model's workers that process media references all run the
 /// gateway's own pipeline (and there is at least one): then a family without
-/// the engine-side opt-in forwards to them.
-fn fleet_runs_gateway_pipeline(registry: &WorkerRegistry, model_id: &str) -> bool {
+/// the engine-side opt-in forwards to them. Uses [`ref_target_workers`] so EPD
+/// pools judge the encode workers references actually reach, matching
+/// [`fleet_applies_media_hints`] and [`ensure_selection_supports_media_refs`].
+fn fleet_runs_gateway_pipeline(
+    components: &MultimodalComponents,
+    registry: &WorkerRegistry,
+    model_id: &str,
+) -> bool {
     let workers = registry.get_by_model(model_id);
-    let mut capable = workers
-        .iter()
+    let mut capable = ref_target_workers(components, &workers)
         .filter(|worker| worker_accepts_media_refs(worker.as_ref()))
         .peekable();
     capable.peek().is_some() && capable.all(|worker| worker_runs_gateway_pipeline(worker.as_ref()))
@@ -404,14 +426,14 @@ pub(crate) fn worker_takes_item_detail(worker: &dyn Worker) -> bool {
 /// requested per-item capabilities (`needs_hints` for `max_long_side_pixel` /
 /// `fps`, `needs_detail` for non-`auto` `detail`), and at least one of them is
 /// on the side of the plan's pipeline pin (`pin`, see
-/// [`media_refs_pipeline_pin`]). On an EPD router whose pool has encode
-/// workers, references only ever reach `WorkerType::Encode`, so non-encode
-/// workers (such as SGLang prefill/decode workers also advertising
-/// `mm_processor=smg`) are skipped, matching `Auto`'s `push_encode` check and
-/// `ensure_selection_supports_media_refs`. A plan no such worker may take
-/// (audio, which the gateway's own pipeline does not take) keeps the router's
-/// pipeline. A plan pinned to that pipeline ([`PipelinePin::Only`]) needs
-/// every one of them on it, as the forward branch does
+/// [`media_refs_pipeline_pin`]). Uses [`ref_target_workers`] so on an EPD
+/// router whose pool has encode workers, non-encode workers (such as a vLLM
+/// EC-consumer prefill that also advertises `mm_processor=inprocess`) are
+/// skipped, matching [`fleet_runs_gateway_pipeline`], `Auto`'s `push_encode`
+/// check, and `ensure_selection_supports_media_refs`. A plan no such worker
+/// may take (audio, which the gateway's own pipeline does not take) keeps the
+/// router's pipeline. A plan pinned to that pipeline ([`PipelinePin::Only`])
+/// needs every one of them on it, as the forward branch does
 /// ([`fleet_runs_gateway_pipeline`]): a fleet with a worker off it would
 /// refuse the family the router serves. Every registered worker counts,
 /// healthy or not, so a health flap never flips a model between placements
@@ -425,13 +447,8 @@ fn fleet_applies_media_hints(
     needs_detail: bool,
 ) -> bool {
     let workers = registry.get_by_model(model_id);
-    let epd =
-        components.pixels_go_to == WorkerType::Encode && pool_has_encode_worker(workers.iter());
     let mut admitted = false;
-    for worker in workers.iter() {
-        if epd && *worker.worker_type() != WorkerType::Encode {
-            continue;
-        }
+    for worker in ref_target_workers(components, &workers) {
         if !worker_accepts_media_refs(worker.as_ref()) {
             continue;
         }
@@ -801,7 +818,7 @@ pub(crate) fn resolve_mm_processing_for(
                     return Err(MmRefsError::HintUnsupported);
                 } else {
                     let pipeline_fleet = plan_needs_gateway_pipeline(plan, placeholders)
-                        && fleet_runs_gateway_pipeline(registry, model_id);
+                        && fleet_runs_gateway_pipeline(components, registry, model_id);
                     ensure_worker_expandable(plan, placeholders, pipeline_fleet)?;
                     ensure_fleet_processes_media_refs(registry, model_id)?;
                     if !pins_sglang
@@ -819,7 +836,7 @@ pub(crate) fn resolve_mm_processing_for(
                 // runs the gateway's own pipeline; selection then places the
                 // request on those workers only.
                 let pipeline_fleet = plan_needs_gateway_pipeline(plan, placeholders)
-                    && fleet_runs_gateway_pipeline(registry, model_id);
+                    && fleet_runs_gateway_pipeline(components, registry, model_id);
                 ensure_worker_expandable(plan, placeholders, pipeline_fleet)?;
                 ensure_fleet_processes_media_refs(registry, model_id)?;
                 (
@@ -888,13 +905,12 @@ pub(crate) fn resolve_mm_processing_for(
                     }
                 }
                 let uniform = uniform_with_detail || mixed_detail_forward || drop_detail;
-                // The gateway's own pipeline on every worker expands any
-                // spec's anchor; a fleet mixing it with the engine's
-                // processors keeps the spec's opt-in.
+                // The gateway's own pipeline on every worker references reach
+                // expands any spec's anchor; a fleet mixing it with the
+                // engine's processors keeps the spec's opt-in.
                 let pipeline_fleet = plan_needs_gateway_pipeline(plan, placeholders)
                     && uniform
-                    && workers
-                        .iter()
+                    && ref_target_workers(components, &workers)
                         .all(|worker| worker_runs_gateway_pipeline(worker.as_ref()));
                 if ensure_worker_expandable(plan, placeholders, pipeline_fleet).is_err() {
                     drop_detail = false;
