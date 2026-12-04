@@ -19,8 +19,9 @@ use rustfft::{num_complex::Complex32, Fft, FftPlanner};
 
 use crate::{
     audio::{
+        processor::batch_max_decoded_bytes,
         transforms::{bandlimited_resample, hann_window, mel_bands, mel_basis},
-        AudioPreProcessor, DecodedAudio,
+        AudioDecodeLimits, AudioPreProcessor, DecodedAudio,
     },
     encoder_inputs::{ModelSpecificValue, PreprocessedEncoderInputs},
     error::TransformError,
@@ -140,11 +141,21 @@ impl InklingAudioProcessor {
         &self,
         clips: &[&DecodedAudio],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        self.preprocess_decoded_clips_within(clips, AudioDecodeLimits::default().max_decoded_bytes)
+    }
+
+    /// [`Self::preprocess_decoded_clips`], each resample held to
+    /// `max_decoded_bytes`.
+    fn preprocess_decoded_clips_within(
+        &self,
+        clips: &[&DecodedAudio],
+        max_decoded_bytes: Option<usize>,
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
         TransformError::if_empty(clips)?;
         let frontend = self.frontend()?;
         let mut waveforms: Vec<Cow<'_, [f32]>> = Vec::with_capacity(clips.len());
         for clip in clips {
-            waveforms.push(self.at_frontend_rate(clip)?);
+            waveforms.push(self.at_frontend_rate(clip, max_decoded_bytes)?);
         }
         let n_mels = self.params.n_mels;
         let frame_counts: Vec<usize> = waveforms
@@ -199,7 +210,7 @@ impl InklingAudioProcessor {
     #[cfg(test)]
     fn preprocess_decoded(&self, decoded: &DecodedAudio) -> Result<Array2<f32>, TransformError> {
         let frontend = self.frontend()?;
-        let waveform = self.at_frontend_rate(decoded)?;
+        let waveform = self.at_frontend_rate(decoded, None)?;
         let frames = frontend.frame_count(waveform.len());
         let n_mels = self.params.n_mels;
         let mut scratch = DmelScratch::new(frontend, waveform.len());
@@ -217,6 +228,7 @@ impl InklingAudioProcessor {
     fn at_frontend_rate<'a>(
         &self,
         decoded: &'a DecodedAudio,
+        max_decoded_bytes: Option<usize>,
     ) -> Result<Cow<'a, [f32]>, TransformError> {
         if decoded.sample_rate == 0 {
             return Err(TransformError::ShapeError(
@@ -235,6 +247,7 @@ impl InklingAudioProcessor {
                 &decoded.samples,
                 decoded.sample_rate,
                 self.params.sample_rate,
+                max_decoded_bytes,
             )?))
         }
     }
@@ -256,7 +269,7 @@ impl AudioPreProcessor for InklingAudioProcessor {
         clips: &[Arc<AudioClip>],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         let decoded: Vec<&DecodedAudio> = clips.iter().map(|clip| clip.decoded()).collect();
-        self.preprocess_decoded_clips(&decoded)
+        self.preprocess_decoded_clips_within(&decoded, batch_max_decoded_bytes(clips))
     }
 }
 
@@ -619,6 +632,7 @@ mod tests {
                 &decoded.samples,
                 decoded.sample_rate,
                 processor.params.sample_rate,
+                None,
             )?
         };
         normalize_audio_rms(&mut samples, processor.params.audio_rms_norm_floor)?;

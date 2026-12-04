@@ -8,7 +8,10 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::{
-    audio::{reserve_refused, transforms::bandlimited_resample, AudioPreProcessor, DecodedAudio},
+    audio::{
+        processor::batch_max_decoded_bytes, reserve_refused, transforms::bandlimited_resample,
+        AudioDecodeLimits, AudioPreProcessor, DecodedAudio,
+    },
     encoder_inputs::{ModelSpecificValue, PreprocessedEncoderInputs},
     error::TransformError,
     types::AudioClip,
@@ -190,20 +193,24 @@ impl NemotronTranscribeAudioProcessor {
         &self,
         clips: &[DecodedAudio],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        self.preprocess_refs(clips.iter())
+        self.preprocess_refs(clips.iter(), AudioDecodeLimits::default().max_decoded_bytes)
     }
 
+    /// [`Self::preprocess_decoded`] over borrowed clips, each resample held to
+    /// `max_decoded_bytes`.
     fn preprocess_refs<'a>(
         &self,
         clips: impl ExactSizeIterator<Item = &'a DecodedAudio> + Clone,
+        max_decoded_bytes: Option<usize>,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        self.preprocess_refs_with_budget(clips, NEMOTRON_MAX_PADDED_AUDIO_BYTES)
+        self.preprocess_refs_with_budget(clips, NEMOTRON_MAX_PADDED_AUDIO_BYTES, max_decoded_bytes)
     }
 
     fn preprocess_refs_with_budget<'a>(
         &self,
         clips: impl ExactSizeIterator<Item = &'a DecodedAudio> + Clone,
         max_bytes: usize,
+        max_decoded_bytes: Option<usize>,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         let batch_size = clips.len();
         if batch_size == 0 {
@@ -242,8 +249,12 @@ impl NemotronTranscribeAudioProcessor {
             let waveform = if clip.sample_rate == self.params.sample_rate {
                 &clip.samples
             } else {
-                resampled =
-                    bandlimited_resample(&clip.samples, clip.sample_rate, self.params.sample_rate)?;
+                resampled = bandlimited_resample(
+                    &clip.samples,
+                    clip.sample_rate,
+                    self.params.sample_rate,
+                    max_decoded_bytes,
+                )?;
                 &resampled
             };
             let length = waveform.len().max(self.params.hop_length);
@@ -311,7 +322,10 @@ impl AudioPreProcessor for NemotronTranscribeAudioProcessor {
         &self,
         clips: &[Arc<AudioClip>],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        self.preprocess_refs(clips.iter().map(|clip| clip.decoded()))
+        self.preprocess_refs(
+            clips.iter().map(|clip| clip.decoded()),
+            batch_max_decoded_bytes(clips),
+        )
     }
 }
 
@@ -439,17 +453,17 @@ mod tests {
         let clips = [clip(1, 16000), clip(161, 16000)];
         let required_bytes = 2 * 161 * size_of::<f32>();
         assert!(processor
-            .preprocess_refs_with_budget(clips.iter(), required_bytes)
+            .preprocess_refs_with_budget(clips.iter(), required_bytes, None)
             .is_ok());
         let error = processor
-            .preprocess_refs_with_budget(clips.iter(), required_bytes - 1)
+            .preprocess_refs_with_budget(clips.iter(), required_bytes - 1, None)
             .unwrap_err();
         assert!(error.to_string().contains("output limit"), "{error}");
         // One low-rate sample expands to 16,000 output samples. Budgeting
         // must use the resampled length, before invoking the resampler.
         let clips = [clip(1, 1)];
         let error = processor
-            .preprocess_refs_with_budget(clips.iter(), 640)
+            .preprocess_refs_with_budget(clips.iter(), 640, None)
             .unwrap_err();
         assert!(error.to_string().contains("64000 bytes"), "{error}");
     }

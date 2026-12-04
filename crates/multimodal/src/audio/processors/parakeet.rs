@@ -22,9 +22,10 @@ use rustfft::{num_complex::Complex32, Fft, FftPlanner};
 
 use crate::{
     audio::{
+        processor::batch_max_decoded_bytes,
         reserve_refused,
         transforms::{bandlimited_resample, mel_bands, mel_basis, resampled_len},
-        AudioPreProcessor, DecodedAudio,
+        AudioDecodeLimits, AudioPreProcessor, DecodedAudio,
     },
     encoder_inputs::{ModelSpecificValue, PreprocessedEncoderInputs},
     error::TransformError,
@@ -169,6 +170,16 @@ impl ParakeetAudioProcessor {
         &self,
         audios: &[&DecodedAudio],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        self.preprocess_decoded_clips_within(audios, AudioDecodeLimits::default().max_decoded_bytes)
+    }
+
+    /// [`Self::preprocess_decoded_clips`], each resample held to
+    /// `max_decoded_bytes`.
+    fn preprocess_decoded_clips_within(
+        &self,
+        audios: &[&DecodedAudio],
+        max_decoded_bytes: Option<usize>,
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
         TransformError::if_empty(audios)?;
         let n_mels = self.params.n_mels;
         if self.params.sample_rate == 0 || n_mels == 0 {
@@ -226,7 +237,7 @@ impl ParakeetAudioProcessor {
         let mut frames_per_item = Vec::with_capacity(audios.len());
         let mut row_cursor = 0usize;
         for audio in audios {
-            let samples = self.resampled(audio)?;
+            let samples = self.resampled(audio, max_decoded_bytes)?;
             if samples.len() > max_samples {
                 return Err(too_long());
             }
@@ -279,7 +290,11 @@ impl ParakeetAudioProcessor {
 
     /// The audio's samples at the frontend's rate: borrowed when the audio
     /// is at it already, resampled otherwise.
-    fn resampled<'a>(&self, decoded: &'a DecodedAudio) -> Result<Cow<'a, [f32]>, TransformError> {
+    fn resampled<'a>(
+        &self,
+        decoded: &'a DecodedAudio,
+        max_decoded_bytes: Option<usize>,
+    ) -> Result<Cow<'a, [f32]>, TransformError> {
         if decoded.sample_rate == 0 {
             return Err(TransformError::ShapeError(
                 "decoded audio sample rate must be positive".to_string(),
@@ -297,6 +312,7 @@ impl ParakeetAudioProcessor {
             &decoded.samples,
             decoded.sample_rate,
             self.params.sample_rate,
+            max_decoded_bytes,
         )?))
     }
 }
@@ -313,7 +329,7 @@ impl AudioPreProcessor for ParakeetAudioProcessor {
         clips: &[Arc<AudioClip>],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         let decoded: Vec<&DecodedAudio> = clips.iter().map(|clip| clip.decoded()).collect();
-        self.preprocess_decoded_clips(&decoded)
+        self.preprocess_decoded_clips_within(&decoded, batch_max_decoded_bytes(clips))
     }
 }
 
@@ -703,6 +719,7 @@ mod tests {
                 &decoded.samples,
                 decoded.sample_rate,
                 processor.params.sample_rate,
+                None,
             )
             .expect("resample")
         };

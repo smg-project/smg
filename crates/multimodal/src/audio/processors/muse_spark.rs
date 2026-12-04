@@ -23,7 +23,10 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::{
-    audio::{transforms::bandlimited_resample_exact, AudioPreProcessor, DecodedAudio},
+    audio::{
+        processor::batch_max_decoded_bytes, transforms::bandlimited_resample_exact,
+        AudioDecodeLimits, AudioPreProcessor, DecodedAudio,
+    },
     encoder_inputs::{ModelSpecificValue, PreprocessedEncoderInputs},
     error::TransformError,
     types::AudioClip,
@@ -202,14 +205,16 @@ impl MuseSparkAudioProcessor {
         &self,
         clips: &[DecodedAudio],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        self.preprocess_clips(clips)
+        self.preprocess_clips(clips, AudioDecodeLimits::default().max_decoded_bytes)
     }
 
     /// [`Self::preprocess_decoded`] over owned or borrowed clips, so the trait
-    /// reads the decoded audio of a shared clip in place.
+    /// reads the decoded audio of a shared clip in place, each resample held to
+    /// `max_decoded_bytes`.
     fn preprocess_clips<D: Borrow<DecodedAudio>>(
         &self,
         clips: &[D],
+        max_decoded_bytes: Option<usize>,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         TransformError::if_empty(clips)?;
         let samples_per_token = self.params.samples_per_token;
@@ -242,6 +247,7 @@ impl MuseSparkAudioProcessor {
                     &clip.samples,
                     clip.sample_rate,
                     self.params.sample_rate,
+                    max_decoded_bytes,
                 )?);
             }
             let resampled = samples.len() - start;
@@ -281,7 +287,7 @@ impl AudioPreProcessor for MuseSparkAudioProcessor {
         clips: &[Arc<AudioClip>],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         let decoded: Vec<&DecodedAudio> = clips.iter().map(|clip| clip.decoded()).collect();
-        self.preprocess_clips(&decoded)
+        self.preprocess_clips(&decoded, batch_max_decoded_bytes(clips))
     }
 }
 

@@ -118,6 +118,10 @@ The crate reads fifteen variables. Each is read once, on first use, and kept for
 of the process, so a change takes a restart. A number that is unset, unreadable or zero
 falls back to its default.
 
+The input caps (`SMG_*_MAX_INPUT_BYTES`) and `SMG_AUDIO_MAX_DECODED_BYTES` are the defaults
+of `MediaConnectorConfig`: a host may give each connector its own. The packet listing a
+video seek is planned from stays bounded by a quarter of `SMG_VIDEO_MAX_INPUT_BYTES`.
+
 | Variable | Default | What it sets |
 |---|---|---|
 | `SMG_IMAGE_MAX_INPUT_BYTES` | 256 MiB | The most bytes one image may have as it arrives (fetched, read from a file or decoded from base64), before it is decoded. |

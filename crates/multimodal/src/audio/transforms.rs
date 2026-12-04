@@ -317,29 +317,32 @@ pub(super) fn resampled_len(
 }
 
 /// The length of a resample, refused where its output would hold more bytes
-/// than the decoded clip may (`SMG_AUDIO_MAX_DECODED_BYTES`), ahead of its
+/// than the decoded clip may (`max_bytes`, `None` being no cap), ahead of its
 /// kernel and its allocation: the resampled clip is held to the cap of the
 /// decoded one, and the length that passed it is the one reserved.
 pub(super) fn ensure_resampled_within_cap(
     samples: usize,
     src_sample_rate: usize,
     dst_sample_rate: usize,
+    max_bytes: Option<usize>,
 ) -> Result<usize, TransformError> {
     let resampled = resampled_len(samples, src_sample_rate, dst_sample_rate)?;
     super::decode::ensure_audio_byte_limit(
         "resampled",
         resampled.saturating_mul(size_of::<f32>()),
-        super::decode::audio_max_decoded_bytes(),
+        max_bytes,
     )?;
     Ok(resampled)
 }
 
 /// Match torchaudio's default `functional.resample`: band-limited sinc
-/// interpolation with a Hann window, filter width 6, and rolloff 0.99.
+/// interpolation with a Hann window, filter width 6, and rolloff 0.99. An
+/// output of more than `max_bytes` is refused before it is allocated.
 pub(super) fn bandlimited_resample(
     samples: &[f32],
     src_sample_rate: usize,
     dst_sample_rate: usize,
+    max_bytes: Option<usize>,
 ) -> Result<Vec<f32>, TransformError> {
     const LOWPASS_FILTER_WIDTH: f32 = 6.0;
     const ROLLOFF: f32 = 0.99;
@@ -352,7 +355,8 @@ pub(super) fn bandlimited_resample(
     if samples.is_empty() || src_sample_rate == dst_sample_rate {
         return Ok(samples.to_vec());
     }
-    let target_len = ensure_resampled_within_cap(samples.len(), src_sample_rate, dst_sample_rate)?;
+    let target_len =
+        ensure_resampled_within_cap(samples.len(), src_sample_rate, dst_sample_rate, max_bytes)?;
 
     let gcd = greatest_common_divisor(src_sample_rate, dst_sample_rate);
     let orig_freq = src_sample_rate / gcd;
@@ -580,6 +584,7 @@ pub(super) fn bandlimited_resample_exact(
     samples: &[f32],
     src_sample_rate: usize,
     dst_sample_rate: usize,
+    max_bytes: Option<usize>,
 ) -> Result<Vec<f32>, TransformError> {
     const LOWPASS_FILTER_WIDTH: f64 = 6.0;
     const ROLLOFF: f64 = 0.99;
@@ -592,7 +597,8 @@ pub(super) fn bandlimited_resample_exact(
     if samples.is_empty() || src_sample_rate == dst_sample_rate {
         return Ok(samples.to_vec());
     }
-    let target_len = ensure_resampled_within_cap(samples.len(), src_sample_rate, dst_sample_rate)?;
+    let target_len =
+        ensure_resampled_within_cap(samples.len(), src_sample_rate, dst_sample_rate, max_bytes)?;
 
     let gcd = greatest_common_divisor(src_sample_rate, dst_sample_rate);
     let orig_freq = src_sample_rate / gcd;
@@ -706,7 +712,8 @@ fn greatest_common_divisor(mut lhs: usize, mut rhs: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        bandlimited_resample, bandlimited_resample_exact, build_polyphase_kernel, frexp_exponent,
+        bandlimited_resample, bandlimited_resample_exact, build_polyphase_kernel,
+        ensure_resampled_within_cap, frexp_exponent,
     };
     use crate::error::TransformError;
 
@@ -721,16 +728,16 @@ mod tests {
         ));
     }
 
-    /// A clip whose resampled length holds more bytes than the decoded cap
-    /// (`SMG_AUDIO_MAX_DECODED_BYTES`, 256 MiB by default) is refused before
-    /// any output is built: 4,200 samples at 1 Hz pass it at 16 kHz.
-    /// Both resamplers hold it; a short clip at that rate still resamples.
+    /// A clip whose resampled length holds more bytes than the cap it is given
+    /// is refused before any output is built: 4,200 samples at 1 Hz pass 256
+    /// MiB at 16 kHz. Both resamplers hold it; a short clip at that rate still resamples.
     #[test]
     fn a_resample_past_the_decoded_cap_is_refused_before_its_output() {
         let long = vec![0.0_f32; 4_200];
+        let cap = Some(256 * 1024 * 1024);
         for result in [
-            bandlimited_resample(&long, 1, 16_000),
-            bandlimited_resample_exact(&long, 1, 16_000),
+            bandlimited_resample(&long, 1, 16_000, cap),
+            bandlimited_resample_exact(&long, 1, 16_000, cap),
         ] {
             let error = result.unwrap_err();
             assert!(
@@ -745,14 +752,21 @@ mod tests {
                 "{error}"
             );
         }
+        // With no cap the same length is the one reserved.
+        assert_eq!(
+            ensure_resampled_within_cap(4_200, 1, 16_000, None).unwrap(),
+            67_200_000
+        );
         // A decoded clip over the cap is refused in the words it had.
-        let decoded = super::super::decode::ensure_decoded_byte_limit(12, 8).unwrap_err();
+        let decoded = super::super::decode::ensure_decoded_byte_limit(12, Some(8)).unwrap_err();
         assert_eq!(
             decoded.to_string(),
             "decoded audio payload is 12 bytes, exceeding SMG_AUDIO_MAX_DECODED_BYTES=8"
         );
         assert_eq!(
-            bandlimited_resample(&[0.0; 3], 1, 16_000).unwrap().len(),
+            bandlimited_resample(&[0.0; 3], 1, 16_000, cap)
+                .unwrap()
+                .len(),
             48_000
         );
     }
@@ -781,7 +795,7 @@ mod tests {
             -0.095_786_646,
         ];
 
-        let actual = bandlimited_resample(&input, 8_000, 16_000).unwrap();
+        let actual = bandlimited_resample(&input, 8_000, 16_000, None).unwrap();
 
         assert_eq!(actual.len(), expected.len());
         for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
@@ -800,7 +814,7 @@ mod tests {
             (161, 48_000, 44_100),
         ] {
             let input = vec![0.0; input_len];
-            let output = bandlimited_resample(&input, source_rate, destination_rate).unwrap();
+            let output = bandlimited_resample(&input, source_rate, destination_rate, None).unwrap();
             let expected_len =
                 (input_len as u128 * destination_rate as u128).div_ceil(source_rate as u128);
 
@@ -815,19 +829,22 @@ mod tests {
     #[test]
     fn bandlimited_resample_handles_empty_and_passthrough_inputs() {
         assert_eq!(
-            bandlimited_resample(&[], 8_000, 16_000).unwrap(),
+            bandlimited_resample(&[], 8_000, 16_000, None).unwrap(),
             Vec::<f32>::new()
         );
 
         let input = [0.25, -0.5, 1.0];
-        assert_eq!(bandlimited_resample(&input, 16_000, 16_000).unwrap(), input);
+        assert_eq!(
+            bandlimited_resample(&input, 16_000, 16_000, None).unwrap(),
+            input
+        );
     }
 
     #[test]
     fn bandlimited_resample_rejects_zero_rates() {
         for (source_rate, destination_rate) in [(0, 16_000), (16_000, 0)] {
             assert!(matches!(
-                bandlimited_resample(&[0.0], source_rate, destination_rate),
+                bandlimited_resample(&[0.0], source_rate, destination_rate, None),
                 Err(TransformError::ShapeError(message))
                     if message == "audio resampling rates must be positive"
             ));
@@ -846,7 +863,7 @@ mod tests {
     fn a_rate_with_an_impractical_single_precision_kernel_is_refused_before_it_is_built() {
         let started = std::time::Instant::now();
         for rate in [2_147_491_648_usize, 44_056, 15_999] {
-            let error = bandlimited_resample(&[0.25; 48], rate, 16_000).unwrap_err();
+            let error = bandlimited_resample(&[0.25; 48], rate, 16_000, None).unwrap_err();
             assert!(
                 error
                     .to_string()
@@ -870,7 +887,7 @@ mod tests {
             48_000, 64_000, 88_200, 96_000, 176_400, 192_000, 384_000, 705_600, 768_000, 1_411_200,
             2_822_400,
         ] {
-            bandlimited_resample(&[0.25; 48], rate, 16_000)
+            bandlimited_resample(&[0.25; 48], rate, 16_000, None)
                 .unwrap_or_else(|error| panic!("{rate} Hz: {error}"));
         }
     }
@@ -883,7 +900,7 @@ mod tests {
         // 44.1 kHz NTSC pull-down, to 5 507 : 3 000 (5 531 coefficients, a
         // 16.6 M table). All three are refused before anything is built.
         for rate in [23_999, 23_994, 44_056] {
-            let error = bandlimited_resample_exact(&[0.25; 48], rate, 24_000).unwrap_err();
+            let error = bandlimited_resample_exact(&[0.25; 48], rate, 24_000, None).unwrap_err();
             assert!(
                 error
                     .to_string()
@@ -902,7 +919,7 @@ mod tests {
             48_000, 64_000, 88_200, 96_000, 176_400, 192_000, 384_000, 705_600, 768_000, 1_411_200,
             2_822_400,
         ] {
-            bandlimited_resample_exact(&[0.25; 48], rate, 24_000)
+            bandlimited_resample_exact(&[0.25; 48], rate, 24_000, None)
                 .unwrap_or_else(|error| panic!("{rate} Hz: {error}"));
         }
     }
@@ -918,8 +935,8 @@ mod tests {
             (8_000, 24_000),
             (48_000, 24_000),
         ] {
-            let single = bandlimited_resample(&samples, src, dst).unwrap();
-            let exact = bandlimited_resample_exact(&samples, src, dst).unwrap();
+            let single = bandlimited_resample(&samples, src, dst, None).unwrap();
+            let exact = bandlimited_resample_exact(&samples, src, dst, None).unwrap();
             assert_eq!(single.len(), exact.len(), "{src}->{dst}");
             let max_diff = single
                 .iter()
@@ -931,23 +948,23 @@ mod tests {
             assert!(max_diff < 2e-5, "{src}->{dst}: {max_diff}");
         }
         assert_eq!(
-            bandlimited_resample_exact(&samples, 24_000, 24_000).unwrap(),
+            bandlimited_resample_exact(&samples, 24_000, 24_000, None).unwrap(),
             samples
         );
-        assert!(bandlimited_resample_exact(&samples, 0, 24_000).is_err());
-        assert!(bandlimited_resample_exact(&[], 16_000, 24_000)
+        assert!(bandlimited_resample_exact(&samples, 0, 24_000, None).is_err());
+        assert!(bandlimited_resample_exact(&[], 16_000, 24_000, None)
             .unwrap()
             .is_empty());
         // Scaling the input scales the output exactly: the grid follows the peak.
         let loud: Vec<f32> = samples.iter().map(|s| s * 1024.0).collect();
         let quiet: Vec<f32> = samples.iter().map(|s| s / 1024.0).collect();
-        let base = bandlimited_resample_exact(&samples, 16_000, 24_000).unwrap();
+        let base = bandlimited_resample_exact(&samples, 16_000, 24_000, None).unwrap();
         assert_eq!(
-            bandlimited_resample_exact(&loud, 16_000, 24_000).unwrap(),
+            bandlimited_resample_exact(&loud, 16_000, 24_000, None).unwrap(),
             base.iter().map(|v| v * 1024.0).collect::<Vec<_>>()
         );
         assert_eq!(
-            bandlimited_resample_exact(&quiet, 16_000, 24_000).unwrap(),
+            bandlimited_resample_exact(&quiet, 16_000, 24_000, None).unwrap(),
             base.iter().map(|v| v / 1024.0).collect::<Vec<_>>()
         );
         assert_eq!(frexp_exponent(1.0), 1);
@@ -1055,7 +1072,7 @@ mod tests {
                 })
                 .collect();
             assert_eq!(
-                bits(&bandlimited_resample(&sig, src, dst).unwrap()),
+                bits(&bandlimited_resample(&sig, src, dst, None).unwrap()),
                 bits(&ref32),
                 "{src}->{dst}"
             );
@@ -1093,7 +1110,7 @@ mod tests {
                 })
                 .collect();
             assert_eq!(
-                bits(&bandlimited_resample_exact(&sig, src, dst).unwrap()),
+                bits(&bandlimited_resample_exact(&sig, src, dst, None).unwrap()),
                 bits(&ref64),
                 "{src}->{dst}"
             );

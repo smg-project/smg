@@ -14,3 +14,12 @@ pub trait AudioPreProcessor: Send + Sync {
         clips: &[Arc<AudioClip>],
     ) -> Result<PreprocessedEncoderInputs, TransformError>;
 }
+
+/// The decoded-size cap of a batch: the tightest its clips were decoded
+/// under, `None` where no clip has one.
+pub(super) fn batch_max_decoded_bytes(clips: &[Arc<AudioClip>]) -> Option<usize> {
+    clips
+        .iter()
+        .filter_map(|clip| clip.max_decoded_bytes())
+        .min()
+}

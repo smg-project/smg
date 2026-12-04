@@ -12,12 +12,12 @@ use serde_json::Value;
 
 use crate::{
     audio::{
-        decode::audio_max_decoded_bytes,
+        processor::batch_max_decoded_bytes,
         reserve_refused,
         transforms::{
             bandlimited_resample, ensure_resampled_within_cap, hann_window, mel_bands, mel_basis,
         },
-        AudioPreProcessor, DecodedAudio,
+        AudioDecodeLimits, AudioPreProcessor, DecodedAudio,
     },
     encoder_inputs::{ModelSpecificValue, PreprocessedEncoderInputs},
     error::TransformError,
@@ -187,19 +187,21 @@ impl Qwen3AudioProcessor {
     }
 
     /// The log-mel features of a batch of decoded clips. A batch whose padded
-    /// features would take more bytes than `SMG_AUDIO_MAX_DECODED_BYTES` is
-    /// refused before any clip is resampled or its features allocated.
+    /// features would take more bytes than the default decoded-size cap
+    /// ([`AudioDecodeLimits::default`]) is refused before any clip is resampled or its features allocated.
     pub fn preprocess_decoded_clips(
         &self,
         clips: &[&DecodedAudio],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        self.preprocess_decoded_clips_within(clips, audio_max_decoded_bytes())
+        self.preprocess_decoded_clips_within(clips, AudioDecodeLimits::default().max_decoded_bytes)
     }
 
+    /// [`Self::preprocess_decoded_clips`], each resample and the padded
+    /// features held to `max_decoded_bytes`.
     fn preprocess_decoded_clips_within(
         &self,
         clips: &[&DecodedAudio],
-        max_feature_bytes: usize,
+        max_decoded_bytes: Option<usize>,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         self.validate_params()?;
         TransformError::if_empty(clips)?;
@@ -235,6 +237,7 @@ impl Qwen3AudioProcessor {
                     clip.samples.len(),
                     clip.sample_rate,
                     self.params.sample_rate,
+                    max_decoded_bytes,
                 )?
             };
             if let Some(max_samples) = self.params.max_samples {
@@ -246,7 +249,7 @@ impl Qwen3AudioProcessor {
             clips.len(),
             self.params.n_mels,
             widest / self.params.hop_length,
-            max_feature_bytes,
+            max_decoded_bytes,
         )?;
 
         let mut waveforms: Vec<Cow<'_, [f32]>> = Vec::with_capacity(clips.len());
@@ -258,6 +261,7 @@ impl Qwen3AudioProcessor {
                     &clip.samples,
                     clip.sample_rate,
                     self.params.sample_rate,
+                    max_decoded_bytes,
                 )?)
             };
             if let Some(max_samples) = self.params.max_samples {
@@ -453,7 +457,7 @@ impl AudioPreProcessor for Qwen3AudioProcessor {
         clips: &[Arc<AudioClip>],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         let decoded: Vec<&DecodedAudio> = clips.iter().map(|clip| clip.decoded()).collect();
-        self.preprocess_decoded_clips(&decoded)
+        self.preprocess_decoded_clips_within(&decoded, batch_max_decoded_bytes(clips))
     }
 }
 
@@ -474,12 +478,12 @@ fn all_samples_finite(samples: &[f32]) -> bool {
 }
 
 /// Refuses a batch whose padded `f32` features would take more than
-/// `max_bytes`, from its sizes alone.
+/// `max_bytes` (`None` is no cap), from its sizes alone.
 fn ensure_padded_features_within(
     batch_size: usize,
     n_mels: usize,
     frames: usize,
-    max_bytes: usize,
+    max_bytes: Option<usize>,
 ) -> Result<(), TransformError> {
     let bytes = batch_size
         .checked_mul(n_mels)
@@ -488,7 +492,7 @@ fn ensure_padded_features_within(
         .ok_or_else(|| {
             TransformError::ShapeError("Qwen3 audio feature size overflow".to_string())
         })?;
-    if bytes > max_bytes {
+    if let Some(max_bytes) = max_bytes.filter(|&max_bytes| bytes > max_bytes) {
         return Err(TransformError::ShapeError(format!(
             "padded Qwen3 audio features require {bytes} bytes, exceeding the {max_bytes}-byte output limit"
         )));
@@ -1564,12 +1568,12 @@ mod tests {
         let bound = 2 * 128 * 10 * size_of::<f32>();
 
         let output = processor
-            .preprocess_decoded_clips_within(&[&long, &short], bound)
+            .preprocess_decoded_clips_within(&[&long, &short], Some(bound))
             .unwrap();
         assert_eq!(output.encoder_input.shape(), &[2, 128, 10]);
 
         let error = processor
-            .preprocess_decoded_clips_within(&[&long, &short], bound - 1)
+            .preprocess_decoded_clips_within(&[&long, &short], Some(bound - 1))
             .unwrap_err();
         assert!(matches!(error, TransformError::ShapeError(_)), "{error}");
         assert!(error.to_string().contains("10240 bytes"), "{error}");
@@ -1579,7 +1583,7 @@ mod tests {
         let error = processor
             .preprocess_decoded_clips_within(
                 &[&long, &short, &decoded(100)],
-                3 * 128 * 10 * size_of::<f32>() - 1,
+                Some(3 * 128 * 10 * size_of::<f32>() - 1),
             )
             .unwrap_err();
         assert!(error.to_string().contains("output limit"), "{error}");

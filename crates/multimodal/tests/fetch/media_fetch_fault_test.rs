@@ -54,7 +54,7 @@ async fn fault_of(url: String, fetch_timeout: Duration) -> (MediaFault, String) 
     let connector = MediaConnector::new(
         common::http_client_builder().no_proxy(),
         MediaConnectorConfig {
-            fetch_timeout,
+            image_fetch_timeout: fetch_timeout,
             allow_private_hosts: true,
             ..MediaConnectorConfig::default()
         },

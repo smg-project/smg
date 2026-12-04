@@ -110,7 +110,8 @@ fn connector(allowed: Option<&[&str]>, allow_private_hosts: bool) -> MediaConnec
         MediaConnectorConfig {
             allowed_domains: allowed.map(|hosts| hosts.iter().map(ToString::to_string).collect()),
             allow_private_hosts,
-            fetch_timeout: Duration::from_secs(5),
+            image_fetch_timeout: Duration::from_secs(5),
+            audio_fetch_timeout: Duration::from_secs(5),
             ..MediaConnectorConfig::default()
         },
     )
