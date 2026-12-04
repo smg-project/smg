@@ -976,11 +976,11 @@ impl Tickets {
     /// `model` and its `pools`, whichever admission the document in force
     /// names for the request. It is the test a request that hands a ticket
     /// back passes on ([`Self::admit`]), read here with nothing taken. The
-    /// limits' step asks it ahead of the hold: the request of such a ticket
-    /// was charged when it took the ticket, and every other request is a
-    /// new arrival to the limits. The hold takes it for one too, but where
-    /// its ticket still waits under its own admission: that ticket is
-    /// answered again.
+    /// limits' step asks it ahead of the hold, of a ticket that the
+    /// engine's own call carried: the request of such a ticket was charged
+    /// when it took the ticket, and every other request is a new arrival
+    /// to the limits. The hold takes it for one too, but where its ticket
+    /// still waits under its own admission: that ticket is answered again.
     ///
     /// The admission's name is not asked, as that pass asks none: a request
     /// that had its turn behind an apply that names its admission otherwise
@@ -991,6 +991,43 @@ impl Tickets {
             matches!(ticket.stands, Stands::Turned(..))
                 && *ticket.model == *model
                 && ticket.pools == pools
+        })
+    }
+
+    /// Whether ticket `id` is the own ticket of a request that `gateway`
+    /// asks its controller for, as the hold reads one that such an ask
+    /// states ([`Self::admit`]): `gateway` holds it, it is of the request's
+    /// `model` and its `pools`, and it stands turned, whichever admission
+    /// the document in force names for the request, or it still waits
+    /// under `admission`, the request's own. The hold passes the first and
+    /// answers the second its ticket again: a gateway asks its controller
+    /// again while its ticket waits. It is read here with nothing taken.
+    /// The limits' step asks it ahead of the hold, of a ticket that a
+    /// controller's word of the ask states: the request of such a ticket
+    /// was charged when it took the ticket, and every other request is a
+    /// new arrival to the limits, as it is to the hold.
+    ///
+    /// The admission's name is not asked of a turned ticket, as that pass
+    /// asks none ([`Self::turned_for`]). A ticket that another gateway
+    /// holds is no word of the request: the gateway that states it is
+    /// charged as a new arrival.
+    pub(crate) fn own_for(
+        &self,
+        id: u64,
+        gateway: GatewayId,
+        admission: &str,
+        model: &str,
+        pools: u8,
+    ) -> bool {
+        let file = self.file.lock();
+        file.tickets.get(&id).is_some_and(|ticket| {
+            let plan = *ticket.model == *model && ticket.pools == pools;
+            let stands = match ticket.stands {
+                Stands::Turned(..) => true,
+                Stands::Waiting => *ticket.admission == *admission,
+                Stands::Closed => false,
+            };
+            ticket.gateway == gateway && plan && stands
         })
     }
 

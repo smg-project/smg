@@ -1402,7 +1402,8 @@ fn asked_of_its_admission(
     let (facts, on) = (&request.facts, FIRST | DECODES);
     if own.document.charges {
         let stated = super::place::body_tokens(late);
-        let refused = super::admitted::charge(own, facts, stated, on, late, now);
+        // No asker's word: this road issues no ticket.
+        let refused = super::admitted::charge(own, facts, stated, on, late, None, now);
         if refused.is_some() {
             return refused;
         }

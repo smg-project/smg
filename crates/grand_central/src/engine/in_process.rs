@@ -1779,9 +1779,11 @@ impl Loaded<'_, '_> {
     /// controller, of each ask of a gateway. The step of a made single
     /// request reads it, and so does a pair's ([`Self::pair_asked`]). It
     /// reads the ticket the ask states, the word a new ticket's number is
-    /// minted under, and whether the gateway holds requests. With none the
-    /// asker is a host's own process, which carries no ticket through this
-    /// entry. A pair that step answers leaves the room as it found it: its
+    /// minted under, and whether the gateway holds requests. The limits'
+    /// step reads the ticket the ask states too, and its gateway: an ask
+    /// that states its request's own ticket charges no limit again
+    /// ([`admitted::charge`]). With none the asker is a host's own
+    /// process, which carries no ticket through this entry. A pair that step answers leaves the room as it found it: its
     /// sides' shadows are asked where the pair is decided.
     ///
     /// A pair's first decision is judged here, ahead of that step and of
@@ -1837,7 +1839,8 @@ impl Loaded<'_, '_> {
                     // ([`pair::decided`]). One the decision declines for
                     // its wires is not judged.
                     let (facts, wires) = (&request.facts, request.constraints.wire_modes);
-                    let refused = pair::judge_first(own, &lists, facts, wires, true, loads, now);
+                    let refused =
+                        pair::judge_first(own, &lists, facts, wires, true, asker, loads, now);
                     // A pair that a limit of its admission refuses is
                     // answered that shed: it is neither held nor decided.
                     if let Some(refused) = refused {

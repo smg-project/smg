@@ -342,8 +342,19 @@ fn a_pair_is_charged_by_every_call_under_a_document_that_holds_its_band() {
 /// that holds requests and states no ticket. The entry that takes no
 /// lease decides it, with the controller's word of the ask.
 fn asked_by_a_controller(engine: &InProcess, sides: &Sides, seed: u64) -> Decision {
+    asked_again_by_a_controller(engine, sides, seed, None)
+}
+
+/// [`asked_by_a_controller`] for a gateway that hands `ticket` back beside
+/// its ask: the number of the ticket its pair holds, or none.
+fn asked_again_by_a_controller(
+    engine: &InProcess,
+    sides: &Sides,
+    seed: u64,
+    ticket: Option<u64>,
+) -> Decision {
     let asker = Asker {
-        ticket: None,
+        ticket,
         wait_left: None,
         minted_under: 3 << LeaseId::MINTED_UNDER,
         holds: true,
@@ -367,6 +378,37 @@ fn asked_by_a_controller(engine: &InProcess, sides: &Sides, seed: u64) -> Decisi
     request.facts.seed = seed;
     let asks = Asks {
         members: WorkerLists::Pair(lists),
+        ..Asks::of(request, None)
+    };
+    let document = engine.in_force();
+    let front = engine.under(&document);
+    let decided = front.decide_without_lease_beside(&asks, Some(&asker), Instant::now(), None);
+    decided.expect("a decision").0
+}
+
+/// The decision of the single request of seed `seed` that a controller
+/// asks `engine` for over `members`: a request of the held band, from a
+/// gateway that holds requests and hands `ticket` back, where it holds
+/// one. The entry that takes no lease decides it, with the controller's
+/// word of the ask.
+fn single_asked_by_a_controller(
+    engine: &InProcess,
+    members: &PublishedList,
+    seed: u64,
+    ticket: Option<u64>,
+) -> Decision {
+    let asker = Asker {
+        ticket,
+        wait_left: None,
+        minted_under: 3 << LeaseId::MINTED_UNDER,
+        holds: true,
+        gateway: GatewayId(7),
+    };
+    let mut request = stated();
+    request.facts.priority = -100;
+    request.facts.seed = seed;
+    let asks = Asks {
+        members: WorkerLists::Single(members.lent()),
         ..Asks::of(request, None)
     };
     let document = engine.in_force();
