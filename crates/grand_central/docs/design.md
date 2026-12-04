@@ -5094,11 +5094,12 @@ It is bounded by the tree's size bound and the time between two eviction passes.
   a binding may name a shadow too, asked beside the requests the canary does not decide;
   a request that names another profile (`override: allowed`) is not drawn;
   in a document that matches by a fact of the request a canary decides for its own binding, asked where the decision finds the request's binding, and a share is drawn by the key of a request a routing key or a sessions rule keys there, or by the seed of a request that carries none;
-  under `pd-pair` and `epd`, in the process of a host whose catalog says that a later decode is handed its pair's first decision (`StageRegistry::following_first_decisions`, which an SMG gateway says in the sum of its placing calls) or through a served controller, which says the word of itself, the canary names its profiles by side of the pair (`canary.profiles`) and takes a pair whole, an encode request's pair among them: it is asked once, at the pair's first decision, and a decode decided again follows what its pair says, whatever the later call states, on every road that holds the pair (a placement's later decode, `PairLists::decide` with the pair's first target, a served controller's decode call by the word its file of leases keeps), in a host's process a `pd-pair` binding's also in a document that matches by a fact of the request;
-  under `epd` each item's encoder runs the binding's own encode profile, whichever profile decides the pair;
+  under `pd-pair` and `epd`, in the process of a host whose catalog says that a later decode is handed its pair's first decision (`StageRegistry::following_first_decisions`, which an SMG gateway says in the sum of its placing calls) or through a served controller, which says the word of itself, the canary names its profiles by side of the pair (`canary.profiles`) and takes a pair whole, an encode request's pair among them: it is asked at the pair's first decision, and a decode decided again follows what its pair says, whatever the later call states, on every road that holds the pair (a placement's later decode, `PairLists::decide` with the pair's first target, a served controller's decode call by the word its file of leases keeps), in a host's process a `pd-pair` binding's also in a document that matches by a fact of the request;
+  under `epd` the canary may name a profile for the encode side too (`canary.profiles.encode`), which decides each item's encoder of a request the canary takes: the encode pass asks the canary ahead of the pair's first decision, by the same facts, and the profile is held to the binding's own encode profile as a side's is to its side's;
+  where the canary names none, each item's encoder runs the binding's own encode profile, whichever profile decides the pair;
   such a pair's decode byte says that the canary decided it (`DecodePlacing::under_canary`), and its placement labels each side by the profile that ran it;
   a side's canary profile may hold a plugin stage, asked for the pairs the canary takes, over that side's workers;
-  refused by the field's own path: `tenants` over a catalog that does not say so, a canary profile for the encode side of `epd`, one `profile` under a pair's plan, an `epd` binding's canary in a document that matches by a fact of the request, a canary's decode profile chosen by a fact of the request (the pair bindings one model's requests can take name one for a canary's pairs, a binding that names no canary its own), a pair's canary over a catalog that does not say the word of a later decode, as the stock table is, and a canary profile that would be named affinity rows or a ring place of its own
+  refused by the field's own path: `tenants` over a catalog that does not say so, one `profile` under a pair's plan, an `epd` binding's canary in a document that matches by a fact of the request, a canary's decode profile chosen by a fact of the request (the pair bindings one model's requests can take name one for a canary's pairs, a binding that names no canary its own), a pair's canary over a catalog that does not say the word of a later decode, as the stock table is, and a canary profile that would be named affinity rows or a ring place of its own
 
 - An `admission` switched on: `mode: log-only` runs in an SMG gateway and in a host that links the library: the engine judges and counts, and holds nothing ([the admission step](admission.md));
   the gateway's metrics page shows the counts;
@@ -5399,9 +5400,15 @@ Under `enforce` it runs in a host that says it holds requests: such a host that 
 The standalone service refuses one that is on.
 
 A `pd-pair` binding names its canary's profiles by side (`canary.profiles`), as it names its own, and a side left out keeps the binding's profile.
-An `epd` binding names its canary the same way, for the two sides of its pair: an encode request's pair is decided by the pair's own decision, and each item's encoder runs the binding's own encode profile whichever profile decides the pair.
+An `epd` binding names its canary the same way, for the two sides of its pair and for its encode side.
+An encode request's pair is decided by the pair's own decision.
+Each item's encoder is decided by the profile the canary names for the encode side, for a request the canary takes, and by the binding's own encode profile for every other and under a canary that names none.
+The encode pass reads the encode profile ahead of the pair, so it asks such a canary at its start, by the facts the pair's first decision asks by: a request's items and its pair fall on one side.
+That profile is held to the binding's own encode profile, as a side's is to its side's, and no picker of it places by the sessions rule.
+Where it holds a scorer, a document that stood whole stands whole no more: an encode request's rows are read from the worker objects, and a pair's rows rest as before.
+An item's encoder decided by itself reads no canary.
 The canary takes a pair whole.
-The pair's first decision asks it once, by the session key or by the request's seed, and both sides run under the canary's profiles.
+The pair's first decision asks it, by the session key or by the request's seed, and both sides run under the canary's profiles.
 A decode decided again follows its pair.
 The pair says whether its canary decided it, and a caller that holds the pair's first target asks the canary nothing again, whatever its own call states.
 The spec in force names the profile then: the canary's decode profile where it names a canary, the binding's own where it names none.
@@ -5426,7 +5433,7 @@ The placing calls keep the word by themselves, so their sum says it (`StageRegis
 An SMG gateway says that sum, and so takes a pair's canary.
 A served controller decides a later decode off a file of leases, which keeps beside a pair's decode side whether the canary took the pair: the decode call follows that word.
 So it says the word of itself, over every catalog it is bound over.
-Every host refuses a canary profile for the encode side of `epd`.
+A host that takes a pair's canary takes an `epd` canary's encode profile with it.
 
 | Option | Cost |
 |---|---|

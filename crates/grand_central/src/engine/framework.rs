@@ -6254,6 +6254,16 @@ fn side_reads_another_column(
         PairSide::Prefill => binding.profile,
         PairSide::Decode => binding.decode_profile.unwrap_or(binding.profile),
     };
+    reads_another_column(live, shadow, named_by, needs)
+}
+
+/// [`side_reads_another_column`] by the two profiles alone: whether the
+/// profile at `second` would be handed another column than the one a pool
+/// carries for its live profile at `live`. A binding's canary asks it of
+/// the encode side of an `epd` plan too: the encoders are handed the column
+/// of the binding's own encode profile, where their host hands one
+/// ([`Engine::decides_a_pairs_share`]).
+fn reads_another_column(live: u16, second: u16, named_by: &[NamedBy], needs: &[Needs]) -> bool {
     // The ruling, and the record where the pool keeps one: whether its
     // holders are named ahead of the index's.
     let carried = |index: u16| {
@@ -6261,9 +6271,9 @@ fn side_reads_another_column(
         Some((by.rule, by.sent.then_some(by.sent_alone)))
     };
     let column = needs
-        .get(usize::from(shadow))
+        .get(usize::from(second))
         .is_some_and(|needs| needs.affinity);
-    column && carried(live) != carried(shadow)
+    column && carried(live) != carried(second)
 }
 
 /// Whether a live profile reads the record of sent prefixes for a model
@@ -6519,7 +6529,10 @@ pub struct Engine {
     pairs_drawn_in: [bool; 2],
     /// Whether no stage of any profile and no sessions rule's assignment
     /// reads a count a worker object alone holds
-    /// ([`Self::rows_stand_under`]): the document stands whole.
+    /// ([`Self::rows_stand_under`]): the document stands whole. Read at the
+    /// build, with the bindings' own encode sides. A canary's encode
+    /// profile that rests on no encode side takes the word away behind it
+    /// ([`Self::decides_a_pairs_share`]).
     #[cfg(feature = "in-process")]
     rows_stand: bool,
     /// Each profile's own word of that count ([`rest_under`]), by
@@ -7587,7 +7600,9 @@ struct Entry {
     /// the single plan ([`Engine::decides_a_share`]), whose word no
     /// decision asks. A pair's canary names a profile a side, and each
     /// joins this word where the validator names it
-    /// ([`Engine::decides_a_pairs_share`]). A request that
+    /// ([`Engine::decides_a_pairs_share`]): the one it names for an encode
+    /// side joins the second word alone, by the encode side's rule. A
+    /// request that
     /// names its own profile ([`Engine::allow_override`]) asks this word
     /// of no binding of this engine: the binding's words say nothing of a
     /// profile it does not name. Such a request, a pair's among them, is
@@ -8140,7 +8155,9 @@ impl Engine {
         // a profile of one scorer rests on a pair's sides and under a
         // single request alone. The document stands whole where every
         // profile says yes. A binding answers for the profiles its own
-        // decision runs, below.
+        // decision runs, below. A canary's encode profile is named behind
+        // this build and held to the encode side's rule there
+        // ([`Self::decides_a_pairs_share`]).
         #[cfg(feature = "in-process")]
         let encodes = |at: usize| {
             bindings.iter().any(|binding| match binding.plan {
@@ -8939,7 +8956,8 @@ impl Engine {
     /// the ring bounded by load reads one. So does the ring's profile on
     /// an encode side, by the encode pass's own load bound over the
     /// encoders of a prepared input, and a `bucket` profile on an encode
-    /// side is held to a read with it. The binding's rule places no
+    /// side is held to a read with it. An encode side is a binding's own
+    /// or the one its canary names. The binding's rule places no
     /// new key on the worker with the fewest requests or the fewest keys,
     /// and no rule of the document caps a key's requests. A profile whose
     /// picker leaves the placement to its binding's rule
@@ -9065,7 +9083,9 @@ impl Engine {
     /// pair. It carries the binding's canary profile too: a request of the
     /// binding may be that profile's. A pair's canary holds a profile a
     /// side: the prefill side's word carries its prefill profile, and the
-    /// decode side's word its profile of either side. And it carries the
+    /// decode side's word its profile of either side. The encode side's
+    /// word carries its prefill profile and the one it names for the
+    /// encode side. And it carries the
     /// shadow profile the binding names for the phase, a single's or a
     /// side's of a pair: a shadow reads the rows its live decision read.
     /// Written rows are the safe side.

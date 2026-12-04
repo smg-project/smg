@@ -503,7 +503,7 @@ fn a_decode_a_retry_just_tried_still_partners_its_prefill() {
 fn a_decode_handed_its_pairs_first_seed_follows_the_canary_by_it() {
     let profiles = vec![least_requests_profile(), least_requests_profile()];
     let mut engine = Engine::new(profiles, vec![pair_binding()], 1, Needs::default());
-    let canary = engine.decides_a_pairs_share(0, [Some(1); 2], CanaryBy::Share(50));
+    let canary = engine.decides_a_pairs_share(0, [Some(1), Some(1), None], CanaryBy::Share(50));
     assert_eq!(canary, Ok(()));
     let (prefills, decodes) = (classed_rows(&[1]), classed_rows(&[1, 1]));
     let pools = || PairPools {
@@ -600,7 +600,8 @@ fn a_decode_decision_reads_its_pairs_canarys_decode_profile() {
             [needs.loads, by_reports, row]
         };
         assert_eq!(reads(&engine), [false; 3], "binding {at}");
-        let canary = engine.decides_a_pairs_share(at, [None, Some(1)], CanaryBy::Share(50));
+        let sides = [None, Some(1), None];
+        let canary = engine.decides_a_pairs_share(at, sides, CanaryBy::Share(50));
         assert_eq!(canary, Ok(()));
         assert_eq!(reads(&engine), [true; 3], "binding {at}");
         let at = u32::try_from(at).expect("a small place");
@@ -660,6 +661,7 @@ impl Canaried {
         let stage = Opens(Arc::clone(&opened));
         profiles[shows].filters.push(Box::new(stage));
         let mut engine = Engine::new(profiles, vec![pair_binding()], 1, Needs::default());
+        let sides = [sides[0], sides[1], None];
         let canary = engine.decides_a_pairs_share(0, sides, CanaryBy::Share(50));
         assert_eq!(canary, Ok(()));
         Self {

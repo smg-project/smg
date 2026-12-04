@@ -1847,6 +1847,7 @@ See "On a pair" below.
 A canary names its profiles as its binding does, and exactly one of `percent`, `tenants` and `header`.
 Under `single` that is `profile`, or `profiles` with the key `single`.
 Under `pd-pair` and `epd` it is `profiles` by side of the pair: `prefill`, `decode` or both.
+An `epd` canary can name `encode` too.
 
 - A canary's decision serves its request.
   A shadow's decision is only counted.
@@ -2019,8 +2020,19 @@ A `pd-pair` or an `epd` binding names its canary's profiles by side, as in `cana
   It takes the pair of an encode request at both of its decisions, or at neither.
   A request that books its decode with its prefill has one decision, and the canary decides both sides there.
 
-- Each item's encoder runs the binding's own encode profile, whichever profile decides the pair.
-  So the canary names no profile for the encode side, and the validator refuses `canary.profiles.encode`.
+- An `epd` canary can name a profile for the encode side too, as in `canary: { profiles: { encode: next-e }, percent: 5 }`.
+  That profile places each item of a request the canary takes.
+
+- Every other request's items run the binding's own encode profile.
+  So do all items under a canary that names no encode profile.
+
+- The encode pass asks such a canary too, ahead of the pair's first decision and by the same facts of the request.
+  So a request's items and its pair fall on one side.
+
+- The encode side's canary profile is held to the binding's own encode profile, by the rules of what a canary profile reads.
+  A picker that places by the `sessions` rule is refused there, since no rule places an item.
+
+- A shed of the encode side is traced under the encode profile that decided: the canary's for a request the canary takes.
 
 - It needs a host that asks a pair's later decode with what the pair's first decision held.
   The host says so on its stage catalog: `StageRegistry::following_first_decisions`.
@@ -2036,7 +2048,7 @@ A `pd-pair` or an `epd` binding names its canary's profiles by side, as in `cana
   Under a pair's plan it stays refused, as not in this build.
 
 - The canary takes a pair whole or leaves it whole.
-  It is asked once, at the pair's first decision.
+  It is asked at the pair's first decision, and at no later one.
   It takes by the session key, by the seed of a pair that carries none, by the request's tenant, or by its header.
 
 - A decode decided again follows its pair.
@@ -2092,7 +2104,7 @@ The validator refuses each of these by its own path:
 |---|---|
 | `canary.tenants` | A canary by tenants under a host that states no request's tenant. |
 | `canary` | A canary of one `profile` under a pair's plan. |
-| `canary.profiles.encode` | A canary profile for the encode side of `epd`. |
+| `canary.profiles.encode` | A picker that places by the `sessions` rule on the canary's encode side. |
 | `canary` | A canary on an `epd` binding in a spec that matches on a fact of the request. |
 | `canary.profiles.decode` | A pair's canary whose decode profile differs from that of another `pd-pair` binding the model's requests can take, in a spec that matches on a fact of the request. |
 | `canary` | A canary under `pd-pair` or `epd` over a catalog that does not say `following_first_decisions`. An SMG gateway and the standalone service say it. |
@@ -2104,6 +2116,7 @@ The validator refuses each of these by its own path:
   One call can decide a request three times, each by a seed of its own.
 
 - A prefill or a decode request that is decided by itself under a pair's binding reads no canary.
+  Neither does an item's encoder that is decided by itself.
 
 - The engine over worker lists draws and decides a canary.
   `Engine::decide`, the call of a host that writes its own rows, runs the binding's own profile for every request.

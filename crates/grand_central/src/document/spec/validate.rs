@@ -1437,9 +1437,10 @@ fn check_routing_key(
 
 /// The profile a canary names for each side of its binding's plan, with
 /// the path that names it: the one side of the `single` plan first, else
-/// the prefill's and the decode's. A side left out of a plan of several
-/// sides is `None`: the binding's own profile decides it.
-type CanarySides<'a> = [Option<(&'a str, String)>; 2];
+/// the prefill's, the decode's and, under `epd`, the encode's. A side left
+/// out of a plan of several sides is `None`: the binding's own profile
+/// decides it.
+type CanarySides<'a> = [Option<(&'a str, String)>; 3];
 
 /// The canary's profiles by side, read by the rule of its binding's own
 /// ([`resolve_plan`]): one `profile`, or `profiles.single`, under the
@@ -1481,13 +1482,15 @@ fn canary_sides<'a>(
     let one = (canary.profile.as_str(), at.field("profile"));
     match (plan, (alone || !one.0.is_empty()).then_some(one)) {
         (PlanName::Single, Some(_)) if !alone => Err(fault(SpecError::ProfileTwice { index })),
-        (PlanName::Single, one) => Ok([one.or_else(|| named("single")), None]),
-        (_, Some(one)) if alone => Ok([Some(one), None]),
+        (PlanName::Single, one) => Ok([one.or_else(|| named("single")), None, None]),
+        (_, Some(one)) if alone => Ok([Some(one), None, None]),
         (_, Some(_)) => Err(fault(SpecError::ProfileUnderPlan {
             index,
             plan: plan.name(),
         })),
-        (_, None) => Ok([named("prefill"), named("decode")]),
+        // The key `encode` stands under `epd` alone: the walk above refused
+        // it under every other plan.
+        (_, None) => Ok([named("prefill"), named("decode"), named("encode")]),
     }
 }
 
@@ -1547,10 +1550,6 @@ fn canary_by(canary: &CanarySpec, view: &ViewSpec) -> Option<CanaryBy> {
 const EVERY_REQUEST_BESIDE_A_SHADOW: &str =
     "under 100 beside a shadow: the canary would decide every request and the shadow none";
 
-/// What a canary under the `epd` plan may not name, as its refusal prints
-/// it behind the key's path ([`canary_lacks`]).
-const ENCODE_SIDE_OF_A_CANARY: &str = "a canary profile of the encode side";
-
 /// What this build lacks for the canary of the binding `b`, by the path
 /// that asks it: `None` for the canary of a binding of one profile, in
 /// any host, and for the canary of a binding of a plan of several sides
@@ -1570,13 +1569,17 @@ const ENCODE_SIDE_OF_A_CANARY: &str = "a canary profile of the encode side";
 /// stock table's among them, a pair's canary is not in the build.
 ///
 /// An `epd` binding's canary is its pair's, under the same word of the
-/// host: it decides the pair of an encode request at both decisions, and
-/// each item's encoder runs the binding's own encode profile whichever
-/// profile decides the pair. So such a canary names a profile for the
-/// prefill side, for the decode side or for both, and `profiles.encode`
-/// is refused by its own path. Such a canary by tenants takes the encode
-/// requests of its tenants, under a host that states each request's
-/// tenant: that word is said of an encode request too.
+/// host: it decides the pair of an encode request at both decisions. It
+/// names a profile for the prefill side, for the decode side, for the
+/// encode side, or for several of them. The one it names for the encode
+/// side decides each item's encoder of a request the canary takes. The
+/// encode pass asks the canary for it at its start, by the facts the
+/// pair's first decision asks by: such a request is asked twice, by one
+/// test. Where it names none, each item's encoder runs the binding's own
+/// encode profile whichever profile decides the pair. Such a canary by
+/// tenants takes the encode requests of its tenants, under a host that
+/// states each request's tenant: that word is said of an encode request
+/// too.
 ///
 /// A canary of one `profile` under a plan of several sides is in no build.
 /// A document wrote it so before a canary named its sides, and it is
@@ -1594,10 +1597,8 @@ fn canary_lacks(
         PlanName::Single => return None,
         _ if canary.profiles.is_empty() => "a canary of one profile under a pair plan",
         PlanName::PdPair | PlanName::Epd if cx.follows_first_decisions => {
-            // The `pd-pair` plan holds no encode side: the key is refused
-            // there with the canary's profiles ([`canary_sides`]).
-            let encode = canary.profiles.contains_key("encode");
-            return encode.then(|| (at.sub("profiles").field("encode"), ENCODE_SIDE_OF_A_CANARY));
+            // Such a host takes the canary of a plan of several sides.
+            return None;
         }
         PlanName::PdPair => "a canary under the pd-pair plan",
         PlanName::Epd => "a canary under the epd plan",
@@ -1902,8 +1903,15 @@ fn check_binding(
         if b.profiles.get("encode").is_some_and(by_rule) {
             deferred.note(
                 at.sub("profiles").field("encode"),
-                "a picker that places by the sessions rule on the encode side",
+                BY_RULE_ON_THE_ENCODE_SIDE,
             );
+        }
+        // A canary's profile of the encode side is held to the same.
+        let canary = b.canary.as_ref();
+        let canary = canary.and_then(|canary| canary.profiles.get("encode"));
+        if canary.is_some_and(by_rule) {
+            let at = at.sub("canary").sub("profiles");
+            deferred.note(at.field("encode"), BY_RULE_ON_THE_ENCODE_SIDE);
         }
     }
     if let (Some(binding), Some(sessions)) = (built.as_mut(), &b.sessions) {
@@ -1936,6 +1944,12 @@ fn check_binding(
     }
     Ok(built)
 }
+
+/// What the build lacks where a profile of the encode side holds a picker
+/// that leaves the placement to the sessions rule: no rule places an item.
+/// The binding's own encode profile and its canary's are held to it.
+const BY_RULE_ON_THE_ENCODE_SIDE: &str =
+    "a picker that places by the sessions rule on the encode side";
 
 /// What the build lacks where a rule's `sides` leaves out a side whose
 /// picker leaves the placement to the rule. The binding holds one rule, and
@@ -2401,7 +2415,8 @@ impl PolicySpec {
         }
         // A canary this build takes is one of a binding of one profile or
         // of a binding of a plan of several sides, which names its pair's
-        // two sides: the deferred check above passed every
+        // two sides and, under `epd`, its encode side: the deferred check
+        // above passed every
         // other. The engine takes it where its profiles decide over what
         // the binding's own are handed, and says what it lacks where they
         // do not, by the side that lacks it.
@@ -2428,7 +2443,7 @@ impl PolicySpec {
                         .map_err(|what| (0, what))
                 })
             } else {
-                engine.decides_a_pairs_share(at, [place(0), place(1)], by)
+                engine.decides_a_pairs_share(at, [place(0), place(1), place(2)], by)
             };
             taken.map_err(|(side, what)| SpecError::NotInBuild {
                 path: sides[side]
