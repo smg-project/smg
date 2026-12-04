@@ -1,4 +1,7 @@
-use std::path::{Component, Path, PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Component, Path, PathBuf},
+};
 
 use hf_hub::{
     api::{
@@ -182,6 +185,7 @@ async fn snapshot_from(
                 && is_tokenizer_file(&sib.rfilename)
         })
         .collect();
+    let tokenizer_files = without_nested_copies(tokenizer_files);
 
     if tokenizer_files.is_empty() {
         return Err(anyhow::anyhow!(
@@ -288,6 +292,35 @@ fn tokenizer_dir<'a>(
         Some(folder) if !folder.as_os_str().is_empty() => root.join(folder),
         _ => root,
     }
+}
+
+/// `files` without the nested copies of the tokenizer: where the root lists
+/// `tokenizer.json` or `tokenizer_config.json`, every load reads the root
+/// (see [`tokenizer_dir`]), so a file below a subfolder that lists one of
+/// them itself (a checkpoint folder, say) is read by none and not fetched.
+fn without_nested_copies(files: Vec<&Siblings>) -> Vec<&Siblings> {
+    let own: HashSet<&Path> = files
+        .iter()
+        .copied()
+        .map(|sib| Path::new(sib.rfilename.as_str()))
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name == "tokenizer.json" || name == "tokenizer_config.json")
+        })
+        .filter_map(Path::parent)
+        .collect();
+    if !own.contains(Path::new("")) {
+        return files;
+    }
+    files
+        .into_iter()
+        .filter(|sib| {
+            !Path::new(sib.rfilename.as_str())
+                .ancestors()
+                .skip(1)
+                .any(|folder| !folder.as_os_str().is_empty() && own.contains(folder))
+        })
+        .collect()
 }
 
 async fn snapshot_file(
@@ -800,6 +833,43 @@ mod tests {
 
         drop(snapshot_of(&hub, &cache).await);
 
+        let ordering = Ordering::SeqCst;
+        assert_eq!(hub.size_requests.load(ordering), 0);
+        assert_eq!(hub.file_requests.load(ordering), 0);
+    }
+
+    /// A copy of the tokenizer in each checkpoint folder of a repository
+    /// whose root holds the tokenizer is read by no load: the snapshot
+    /// counts and fetches the files of the root alone.
+    #[tokio::test]
+    async fn a_repository_with_tokenizer_copies_in_its_subfolders_loads_from_its_root() {
+        let names = [
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "special_tokens_map.json",
+            "vocab.json",
+            "merges.txt",
+            "added_tokens.json",
+            "chat_template.jinja",
+        ];
+        let copies = (1..=8).flat_map(|n| names.map(|name| format!("checkpoint-{n}/{name}")));
+        let files: Vec<String> = names.map(String::from).into_iter().chain(copies).collect();
+        assert!(files.len() > MAX_TOKENIZER_FILES);
+        let hub = stub_hub(&files, 1);
+        let cache = tempfile::tempdir().expect("a cache folder");
+        let snapshot = cache
+            .path()
+            .join("models--stub--repo")
+            .join("snapshots")
+            .join("0123456789abcdef0123456789abcdef01234567");
+        std::fs::create_dir_all(&snapshot).expect("the snapshot folder");
+        for file in names.into_iter().chain(super::CONFIG_FILES) {
+            std::fs::write(snapshot.join(file), "{}").expect("a cached file");
+        }
+
+        let loaded = snapshot_of(&hub, &cache).await.expect("the root loads");
+
+        assert_eq!(loaded.dir, snapshot);
         let ordering = Ordering::SeqCst;
         assert_eq!(hub.size_requests.load(ordering), 0);
         assert_eq!(hub.file_requests.load(ordering), 0);
