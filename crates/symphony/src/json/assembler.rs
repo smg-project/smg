@@ -525,10 +525,6 @@ fn returned(text: String, why: MalformedReason, out: &mut Events) {
 }
 
 impl crate::engine::CallAssembler for Assembler {
-    fn in_argument_literal(&self) -> bool {
-        self.scanner.in_argument_literal()
-    }
-
     fn feed<'d>(
         &mut self,
         text: &'d str,

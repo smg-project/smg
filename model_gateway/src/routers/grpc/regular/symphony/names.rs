@@ -5,7 +5,7 @@ use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
 use llm_tokenizer::traits::Tokenizer;
 use symphony::{
-    formats::{detected_channels, for_model_shared, reasoning_table, table_for, Table},
+    formats::{detected_table, for_model_shared, reasoning_table, table_for, Table},
     Emits, Format,
 };
 
@@ -35,11 +35,10 @@ fn names_template(names: &Names) -> bool {
 
 /// The tool selector's table, or the reasoning selector's table when the tool selector is absent.
 fn named_table(names: &Names) -> Option<Table> {
-    names
-        .tool
-        .as_deref()
-        .or(names.reasoning.as_deref())
-        .and_then(answering_to)
+    match names.tool.as_deref() {
+        Some(tool) => answering_to(tool),
+        None => names.reasoning.as_deref().and_then(reasoning_table),
+    }
 }
 
 /// The tokenizer template, a named format, or a source that leaves selection to another source.
@@ -60,9 +59,6 @@ fn selection(names: &Names) -> Selection {
             Selection::Nothing
         }
         Some(table) => Selection::Table(table),
-        None if names.tool.is_none() && !is_passthrough(names.reasoning.as_deref()) => {
-            Selection::Nothing
-        }
         None => Selection::Nothing,
     }
 }
@@ -118,96 +114,32 @@ pub(super) fn decision(names: &ModelNames<'_>, model: &str) -> Decision {
             .then_some(names.flags.reasoning.as_deref())
             .flatten()
     });
-    let known = for_model_shared(model);
-    if tool_name.is_none() && reason_name.is_none() {
-        if let Some(format) = known {
-            return Decision::Table(format);
-        }
-        let (tool, reason) = detected_channels(model);
-        if tool.is_none() && reason.is_none() {
-            if let Some((_, format, _)) = by_alias(names, model) {
-                return Decision::Table(Arc::clone(format));
-            }
-        }
-        return Decision::Table(channels(tool.map(Table::shared), reason.map(Table::shared)));
+    let no_calls = is_passthrough(tool_name);
+    let no_reasoning = is_passthrough(reason_name);
+    if no_calls && no_reasoning {
+        return Decision::Table(Table::Plain.shared());
     }
 
-    let tool = tool_name.and_then(answering_to);
-    let reason = reason_name.and_then(reasoning_table);
-    if is_passthrough(tool_name) || is_passthrough(reason_name) {
-        let (auto_tool, auto_reason) = if known.is_none() {
-            detected_channels(model)
+    // A tool selector names the complete response format, including its reasoning syntax.
+    let format = if let Some(tool) = tool_name.filter(|_| !no_calls).and_then(answering_to) {
+        format_of(tool, model)
+    } else if let Some(reason) = reason_name
+        .filter(|_| !no_reasoning)
+        .and_then(reasoning_table)
+    {
+        // A fleet-wide reasoning selector defers to a known checkpoint's native call syntax.
+        if !no_calls && (labels_select_nothing(labels) || reason_name.is_some_and(gives_way)) {
+            for_model_shared(model).unwrap_or_else(|| reason.shared())
         } else {
-            (None, None)
-        };
-        let format = if !is_passthrough(tool_name) {
-            tool.map(|t| format_of(t, model))
-                .or(known)
-                .or_else(|| auto_tool.map(Table::shared))
-        } else if !is_passthrough(reason_name) {
-            reason
-                .map(|t| format_of(t, model))
-                .or(known)
-                .or_else(|| auto_reason.map(Table::shared))
-        } else {
-            None
-        };
-        return Decision::Table(super::reader::asked(
-            format.unwrap_or_else(|| Table::Plain.shared()),
-            is_passthrough(tool_name),
-            is_passthrough(reason_name),
-        ));
-    }
-    if let Some(tool) = tool {
-        let calls = format_of(tool, model);
-        return Decision::Table(match reason {
-            Some(r) => channels(Some(calls), Some(format_of(r, model))),
-            None => calls,
-        });
-    }
-    // A fleet-wide reasoning selector also used by other model families leaves
-    // an exact checkpoint's native syntax intact. A worker's own label selects
-    // the format of that worker.
-    if let Some(native) = known {
-        if labels_select_nothing(&names.labels) || reason_name.is_some_and(gives_way) {
-            return Decision::Table(native);
+            format_of(reason, model)
         }
-    }
-    Decision::Table(reason.unwrap_or(Table::Plain).shared())
-}
-
-/// Registered format pairs are finite. Compile a mixed pair once and reuse the
-/// same table for grammar generation, prompt replay and decoding on every request.
-fn channels(calls: Option<Arc<Format>>, thought: Option<Arc<Format>>) -> Arc<Format> {
-    match (calls, thought) {
-        (None, None) => Table::Plain.shared(),
-        (Some(calls), None) => super::reader::asked(calls, false, true),
-        (None, Some(thought)) => super::reader::asked(thought, true, false),
-        (Some(calls), Some(thought))
-            if calls.name() == thought.name()
-                || (thought.name() == "base"
-                    && matches!(
-                        calls.name(),
-                        "qwen3" | "glm" | "glm4" | "llama_nemotron" | "kimi_k2"
-                    )) =>
-        {
-            calls
-        }
-        (Some(calls), Some(thought)) => {
-            type Key = (usize, usize);
-            type Entry = (Arc<Format>, Arc<Format>, Arc<Format>);
-            static PAIRS: std::sync::LazyLock<
-                parking_lot::RwLock<rustc_hash::FxHashMap<Key, Entry>>,
-            > = std::sync::LazyLock::new(Default::default);
-            let key = (Arc::as_ptr(&calls) as usize, Arc::as_ptr(&thought) as usize);
-            if let Some((_, _, built)) = PAIRS.read().get(&key) {
-                return Arc::clone(built);
-            }
-            let format = Arc::new((*calls).clone().with_reasoning_from(&thought));
-            let mut pairs = PAIRS.write();
-            Arc::clone(&pairs.entry(key).or_insert((calls, thought, format)).2)
-        }
-    }
+    } else {
+        for_model_shared(model)
+            .or_else(|| detected_table(model).map(Table::shared))
+            .or_else(|| by_alias(names, model).map(|(_, format, _)| Arc::clone(format)))
+            .unwrap_or_else(|| Table::Plain.shared())
+    };
+    Decision::Table(super::reader::asked(format, no_calls, no_reasoning))
 }
 
 /// What the names decide for `model` ahead of the registry ([`decision`]): the labels', else the
@@ -342,8 +274,7 @@ pub(crate) fn read_by_alias<'a>(
     // The map hands out the served names in their order, so the record is sorted by them.
     let mut by_alias = Vec::new();
     for (served, mut aliases) in of_served {
-        let read_by_its_name =
-            table_for(served).is_some() || detected_channels(served) != (None, None);
+        let read_by_its_name = table_for(served).is_some() || detected_table(served).is_some();
         if read_by_its_name {
             continue;
         }

@@ -95,7 +95,7 @@ pub use minimax_m3::minimax_m3;
 pub use mistral::mistral;
 pub use mistral_v13::mistral_v13;
 pub use muse_spark::muse_spark;
-pub use names::{answering_to, detected_channels, parser_names, reasoning_table, ALIASES};
+pub use names::{answering_to, detected_table, parser_names, reasoning_table, ALIASES};
 pub use olmo3::olmo3;
 pub use plain::plain;
 pub use qwen2_5::qwen2_5;

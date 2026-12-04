@@ -619,11 +619,11 @@ async fn byte_fallback_generate_eof_reports_gateway_stop() {
 }
 
 pub(super) fn chat_spec(with_tools: bool) -> ChatResponseSpec {
-    chat_spec_with(with_tools, None)
+    chat_spec_with(with_tools, None, if with_tools { "json" } else { "qwen3" })
 }
 
 /// [`chat_spec`] with a `tool_choice` (`"required"`, a named function, ...).
-fn chat_spec_with(with_tools: bool, tool_choice: Option<Value>) -> ChatResponseSpec {
+fn chat_spec_with(with_tools: bool, tool_choice: Option<Value>, format: &str) -> ChatResponseSpec {
     let mut request = serde_json::json!({
         "model": "eof-test", "messages": [], "stream": true,
         "separate_reasoning": true, "n": 2
@@ -643,13 +643,7 @@ fn chat_spec_with(with_tools: bool, tool_choice: Option<Value>) -> ChatResponseS
         .tool_choice
         .as_ref()
         .is_some_and(|choice| choice.forces_call());
-    chat_with_format(
-        &request,
-        with_tools.then_some("json"),
-        Some("qwen3"),
-        "",
-        forced,
-    )
+    chat_with_format(&request, Some(format), None, "", forced)
 }
 
 pub(super) async fn collect_events(mut rx: SseReceiver) -> Vec<Value> {
@@ -1810,7 +1804,7 @@ async fn chat_stream_opens_a_forced_tool_call_with_a_null_content() {
             chunk(0, r#"{"name": "lookup", "arguments": {}}"#),
             complete(0, "stop"),
         ];
-        let spec = chat_spec_with(true, Some(tool_choice.clone()));
+        let spec = chat_spec_with(true, Some(tool_choice.clone()), "json");
         let (result, events) = chat_events_with_spec(frames, spec, "0").await;
         assert!(result.is_ok(), "{result:?}");
         let first = &events[0]["choices"][0];
@@ -1836,6 +1830,7 @@ async fn chat_empty_decoder_eof_does_not_invent_a_forced_tool_call() {
         let mut spec = chat_spec_with(
             true,
             Some(serde_json::json!({"type":"function", "function":{"name":"lookup"}})),
+            "json",
         );
 
         spec.expected_choices = 1;
@@ -2119,7 +2114,7 @@ async fn chat_stream_keeps_logprobs_on_tool_call_deltas() {
             chat_with_format(&serde_json::from_value(serde_json::json!({
                 "model":"eof-test","messages":[],"separate_reasoning":true,
                 "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]
-            })).unwrap(), Some("qwen"), Some("qwen3"), "", false),
+            })).unwrap(), Some("qwen3"), None, "", false),
             &tx,
             None,
         )
@@ -2206,7 +2201,7 @@ async fn chat_unary_logprobs_cover_every_generated_token() {
 /// content's tokens).
 #[tokio::test]
 async fn chat_unary_logprobs_of_a_tool_call_answer_cover_every_generated_token() {
-    let text = "<think>why</think>{\"name\": \"lookup\", \"arguments\": {}}";
+    let text = r#"<think>why</think><tool_call>{"name":"lookup","arguments":{}}</tool_call>"#;
     let token_ids: Vec<u32> = text.chars().map(u32::from).collect();
     let mut last = complete(0, "stop");
     if let Some(GenerationEvent::Complete(complete)) = &mut last.response {
@@ -2226,7 +2221,7 @@ async fn chat_unary_logprobs_of_a_tool_call_answer_cover_every_generated_token()
                 stream,
                 dispatch_start: Instant::now(),
             },
-            chat_spec(true),
+            chat_spec_with(true, None, "qwen3"),
             dispatch(),
             tokenizer,
             &mut decoder,
@@ -2242,11 +2237,12 @@ async fn chat_unary_logprobs_of_a_tool_call_answer_cover_every_generated_token()
         choice["message"]["tool_calls"][0]["function"]["name"], "lookup",
         "{choice}"
     );
-    assert_eq!(
-        choice["logprobs"]["content"].as_array().map(Vec::len),
-        Some(token_ids.len()),
-        "{choice}"
-    );
+    let logprobs = choice["logprobs"]["content"].as_array().unwrap();
+    assert_eq!(logprobs.len(), token_ids.len(), "{choice}");
+    for (entry, token) in logprobs.iter().zip(text.chars()) {
+        assert_eq!(entry["token"], token.to_string(), "{choice}");
+        assert_eq!(entry["logprob"], -0.5, "{choice}");
+    }
 }
 
 #[tokio::test]
@@ -2727,12 +2723,12 @@ async fn deepseek_does_not_emit_aggregate_usage_without_complete_frames() {
 
 /// The content block starts and stops from `messages_blocks_and_inputs`.
 async fn messages_blocks(
-    formats: (&str, &str),
+    format: &str,
     tool_choice: Option<messages::ToolChoice>,
     texts: &[&str],
     schema_after: Option<&str>,
 ) -> Vec<String> {
-    messages_blocks_and_inputs(formats, tool_choice, texts, schema_after)
+    messages_blocks_and_inputs(format, tool_choice, texts, schema_after)
         .await
         .0
 }
@@ -2743,7 +2739,7 @@ async fn messages_blocks(
 /// block starts only when none is open, and every delta goes to the open
 /// block and matches its type.
 async fn messages_blocks_and_inputs(
-    formats: (&str, &str),
+    format: &str,
     tool_choice: Option<messages::ToolChoice>,
     texts: &[&str],
     schema_after: Option<&str>,
@@ -2760,8 +2756,8 @@ async fn messages_blocks_and_inputs(
     let mut spec = MessagesResponseSpec::from(&request);
     spec.symphony = output_assignment(
         Asks::for_messages(&request, false),
-        Some(formats.0),
-        Some(formats.1),
+        Some(format),
+        None,
         schema_after.unwrap_or_default(),
         schema_after.is_some(),
     );
@@ -2873,7 +2869,7 @@ async fn prefilled_reasoning_tool_events(tool_choice: Value, output: &str) -> Ve
     }))
     .unwrap();
     let forced = matches!(&request.tool_choice, Some(choice) if choice.forces_call());
-    let spec = chat_with_format(&request, Some("qwen_xml"), Some("qwen3"), "<think>", forced);
+    let spec = chat_with_format(&request, Some("qwen_xml"), None, "<think>", forced);
     let mut frames: Vec<_> = output.chars().map(|ch| chunk(0, &ch.to_string())).collect();
     frames.push(complete(0, "stop"));
     let (stream, server) = scripted_stream(frames, "0").await;
@@ -3192,7 +3188,7 @@ async fn gemma4_messages_stream_native_required_and_named_keep_block_order() {
         },
     ] {
         let (blocks, inputs) = messages_blocks_and_inputs(
-            ("gemma4", "gemma4"),
+            "gemma4",
             Some(choice),
             &[
                 "<|channel>thought\nplan",
@@ -3275,7 +3271,7 @@ async fn messages_blocks_do_not_overlap_with_deepseek_parsers() {
     };
     assert_eq!(
         messages_blocks(
-            ("deepseek", "deepseek_r1"),
+            "deepseek_v3",
             Some(tool),
             &["plan", "</think>", "{}"],
             Some("<think>"),
@@ -3291,7 +3287,7 @@ async fn messages_blocks_do_not_overlap_with_deepseek_parsers() {
     // A reasoning parser that enters reasoning again after text.
     assert_eq!(
         messages_blocks(
-            ("deepseek_v41", "deepseek_v41"),
+            "deepseek_v4.1",
             None,
             &[
                 "<think>plan",
@@ -3320,7 +3316,7 @@ async fn messages_blocks_do_not_overlap_with_deepseek_parsers() {
     // before the second thinking block, even when the following chunk opens it.
     assert_eq!(
         messages_blocks(
-            ("json", "deepseek_v41"),
+            "deepseek_v4.1",
             None,
             &["<think>plan", "</think>", "{", "<think>", "more"],
             None,
@@ -3342,7 +3338,7 @@ async fn messages_tool_arguments_precede_text_in_the_same_chunk() {
     // With multi-token chunks, qwen_xml returns the arguments that finish a
     // call together with the text after the call.
     let (blocks, inputs) = messages_blocks_and_inputs(
-        ("qwen_xml", "qwen3"),
+        "qwen_xml",
         None,
         &[
             "<tool_call>\n<function=lookup>\n<parameter=q>\n1",
@@ -3383,8 +3379,7 @@ async fn messages_tool_arguments_precede_text_in_the_same_chunk() {
             serde_json::json!({"a": "x", "b": "y"}),
         ),
     ] {
-        let (blocks, inputs) =
-            messages_blocks_and_inputs(("qwen_xml", "qwen3"), None, &texts, None).await;
+        let (blocks, inputs) = messages_blocks_and_inputs("qwen_xml", None, &texts, None).await;
         assert_eq!(
             blocks,
             [
@@ -3405,7 +3400,7 @@ async fn messages_keep_reasoning_and_function_arguments_in_separate_blocks() {
         disable_parallel_tool_use: None,
     };
     let (blocks, inputs) = messages_blocks_and_inputs(
-        ("qwen", "qwen3"),
+        "qwen3",
         Some(tool),
         &["<thi", "nk>plan", "</think>", "{}"],
         Some(""),
@@ -3442,8 +3437,7 @@ async fn messages_keep_reasoning_and_function_arguments_in_separate_blocks() {
             serde_json::json!({"q":"A", "r":"B <think>x"}),
         ),
     ] {
-        let (blocks, inputs) =
-            messages_blocks_and_inputs(("qwen_xml", "qwen3"), None, &texts, None).await;
+        let (blocks, inputs) = messages_blocks_and_inputs("qwen_xml", None, &texts, None).await;
         assert_eq!(blocks, ["start 0 \"tool_use\"", "stop 0"]);
         assert_eq!(inputs, [input]);
     }

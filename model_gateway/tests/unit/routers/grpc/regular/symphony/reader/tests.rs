@@ -870,10 +870,7 @@ fn a_request_without_tools_is_read_by_every_table_and_its_calls_are_content() {
 
 #[test]
 fn explicit_names_win_over_the_registry() {
-    // A table named for a model the registry does not know reads it; a legacy name reads
-    // with its alias, or with no alias leaves a model the registry knows to the legacy
-    // parsers; a table named for a model the registry reads with another wins, and replays
-    // from its own opener.
+    // An explicit tool format applies to registered and unregistered models alike.
     let unknown = request(json!({"model": "unknown"}));
     let ling = names(Some("ling"), Some("ling"));
     let assigned = assign(&ling, &unknown, None, PROMPT);
@@ -881,11 +878,24 @@ fn explicit_names_win_over_the_registry() {
     let aliased = names(Some("qwen"), Some("qwen3"));
     let assigned = assign(&aliased, &request(json!({})), None, PROMPT);
     assert_eq!(assigned.format.name(), "qwen3");
-    let mixed = names(Some("pythonic"), Some("deepseek_r1"));
-    assert!(assign(&mixed, &request(json!({})), None, PROMPT)
-        .format
-        .call_syntax()
-        .is_none());
+    let with_tools = request(json!({"model": "unknown", "tools": tools()}));
+    for (tool, reasoning, table) in [
+        ("pythonic", "deepseek_r1", Table::Pythonic),
+        ("qwen_xml", "qwen3", Table::Qwen3Tagged),
+        ("glm47_moe", "glm45", Table::Glm),
+    ] {
+        let selectors = pair(Some(tool), Some(reasoning));
+        for names in [
+            ModelNames::labeled(selectors.clone()),
+            ModelNames::flagged(&selectors),
+        ] {
+            let assigned = assign(&names, &with_tools, None, PROMPT);
+            assert!(
+                Arc::ptr_eq(&assigned.format, &table.shared()),
+                "{tool} / {reasoning}"
+            );
+        }
+    }
     let reasoning_only = names(None, Some("deepseek_r1"));
     let assigned = assign(&reasoning_only, &unknown, None, PROMPT);
     assert_eq!(assigned.format.name(), "deepseek_r1");
@@ -904,7 +914,6 @@ fn explicit_names_win_over_the_registry() {
     let by_registry = assign(&ModelNames::default(), &exaone, None, prompt);
     assert_eq!(by_name.prompt, "<|assistant|>\n<think>\n");
     assert_eq!(by_registry.prompt, "<|assistant|>\n<think>\n");
-    // Under legacy the names change nothing.
 }
 
 /// The table Symphony reads `request`'s model with, under the default names and no templates.

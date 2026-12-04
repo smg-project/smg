@@ -1727,13 +1727,18 @@ struct ModelArgs {
     tokenizer_cache_l1_max_memory: usize,
 
     // ==================== Parsers ====================
-    /// Symphony format or alias for reasoning (for example, qwen3); `hf` reads the
-    /// response template from the tokenizer. Worker parser labels take precedence.
+    /// Symphony output format or alias for reasoning (e.g. qwen3). A known checkpoint keeps
+    /// its native format when only this flag names a format. If both flags name formats,
+    /// --tool-call-parser selects the format for both channels. Worker format labels take
+    /// precedence. Use passthrough to leave reasoning in the text, or hf for the tokenizer's
+    /// response template (the other parser flag must be hf or unset).
     #[arg(long, help_heading = "Parsers")]
     reasoning_parser: Option<String>,
 
-    /// Symphony format or alias for tool calls (for example, json or qwen).
-    /// Worker parser labels take precedence; `hf` reads the tokenizer's response template.
+    /// Symphony output format or alias for tool calls (e.g. json or qwen). When both flags
+    /// name formats, this format reads both tool calls and reasoning. Worker format labels
+    /// take precedence. Use passthrough to leave tool calls in the text, or hf for the
+    /// tokenizer's response template (the other parser flag must be hf or unset).
     #[arg(long, help_heading = "Parsers")]
     tool_call_parser: Option<String>,
 
