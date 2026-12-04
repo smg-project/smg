@@ -189,11 +189,7 @@ pub struct CompletionRequest {
 impl Normalizable for CompletionRequest {}
 
 fn validate_completion_prompt(prompt: &CompletionPrompt) -> Result<(), validator::ValidationError> {
-    match prompt {
-        CompletionPrompt::Texts(texts) => validate_batch_len("prompt", texts.len())?,
-        CompletionPrompt::TokenIdBatches(batches) => validate_batch_len("prompt", batches.len())?,
-        CompletionPrompt::Text(_) | CompletionPrompt::TokenIds(_) => {}
-    }
+    validate_batch_len("prompt", prompt.len())?;
     let message = match prompt {
         CompletionPrompt::Text(_) => None,
         CompletionPrompt::Texts(texts) => {
