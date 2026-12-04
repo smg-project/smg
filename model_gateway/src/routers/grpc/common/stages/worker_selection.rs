@@ -640,7 +640,6 @@ impl<'a> SelectionInputs<'a> {
             candidate_filter,
             tried: &[],
             hold: None,
-            asked_again: false,
         }
     }
 }
@@ -1156,7 +1155,6 @@ impl WorkerSelectionStage {
                             candidate_filter: None,
                             tried: &ctx.tried,
                             hold: None,
-                            asked_again: false,
                         };
                         let ask = asking.ask(
                             &self.worker_registry,
@@ -1229,7 +1227,6 @@ impl WorkerSelectionStage {
                     candidate_filter: Some(&pinned),
                     tried: &ctx.tried,
                     hold: None,
-                    asked_again: false,
                 };
                 // What the attempt before stated to Grand Central of its
                 // body, as its decode's answer kept it. The body dropped at
@@ -1498,7 +1495,6 @@ impl WorkerSelectionStage {
             candidate_filter: Some(&takes_the_request),
             tried: request.tried,
             hold: None,
-            asked_again: false,
         };
         let answer = call(placement::DecodeCall {
             registry: &self.worker_registry,
@@ -1615,30 +1611,31 @@ impl WorkerSelectionStage {
         let (stage, model, inputs, wire, demand) = (self, &model_id, &inputs, &wire, &demand);
         let admitted = match asked {
             // A pair nobody was asked for: the admission as it stood. A
-            // pass behind the first asks the engine again, and says so.
+            // pass behind the first asks the engine again, and says so by
+            // a call the engine's arm alone makes.
             None => {
                 let mut ran = false;
                 self.acquire_pd_pair(sticky_key, move |capacity| {
-                    let inputs = inputs.at_run(&mut ran);
-                    stage.placed_pd_pair(model, inputs, *wire, capacity, *demand, restated)
+                    let again = placement::ran_before(&mut ran);
+                    stage.placed_pd_pair(model, *inputs, *wire, capacity, *demand, restated, again)
                 })
                 .await
             }
             // The admission's first pass places the answer. A pair that
             // waits for a slot is the gateway's own: every later pass runs
-            // the selection as it stood, as an ask made again.
+            // the selection as it stood, as an ask made again. The first
+            // pass is its run before: the word stands from the start.
             Some(held) => {
-                let mut held = Some(held);
+                let (mut held, mut ran) = (Some(held), true);
                 self.acquire_pd_pair(sticky_key, move |capacity| match held.take() {
                     Some((answer, stated)) => stage.placed_pd_pair_asked(
                         model, *inputs, *wire, capacity, *demand, stated, answer,
                     ),
                     None => {
-                        let again = PlacementInputs {
-                            asked_again: true,
-                            ..*inputs
-                        };
-                        stage.placed_pd_pair(model, again, *wire, capacity, *demand, restated)
+                        let again = placement::ran_before(&mut ran);
+                        stage.placed_pd_pair(
+                            model, *inputs, *wire, capacity, *demand, restated, again,
+                        )
                     }
                 })
                 .await
@@ -1806,7 +1803,8 @@ impl WorkerSelectionStage {
                 }
             }
         }
-        // A selection made again behind a wait for a slot says so.
+        // A selection made again behind a wait for a slot says so, by a
+        // call the engine's arm alone makes.
         let mut ran = false;
         acquire_prefill(
             self.prefill_admission.as_deref(),
@@ -1815,12 +1813,13 @@ impl WorkerSelectionStage {
             |capacity| {
                 self.placed_encode_prefill_decode_workers(
                     model_id,
-                    inputs.at_run(&mut ran),
+                    inputs,
                     encode_item_hashes,
                     demand,
                     capacity,
                     &stated,
                     answer.take(),
+                    placement::ran_before(&mut ran),
                 )
             },
             // As for a PD pair: what the prefill's answer owes its send goes
@@ -3244,7 +3243,6 @@ impl WorkerSelectionStage {
                 candidate_filter,
                 tried,
                 hold,
-                asked_again: false,
             },
             stated,
             answer,
@@ -3330,11 +3328,18 @@ impl WorkerSelectionStage {
     /// the route makes that side's load guard from it. Grand Central
     /// is told what `restated` answers (see [`Self::admit_pd_pair`]), under
     /// the budget `demand` holds where it holds one, which is the body's.
+    /// `again` says a selection that the admission runs again
+    /// ([`placement::ran_before`]), and a selection made once hands a call
+    /// that answers `false`.
     ///
     /// Out of line, as it stood before it took that call: built into the
     /// admission's selection, as a function over a call would be, it made
     /// a classic first selection dearer.
     #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pair selection's own arguments, and its two calls for the engine"
+    )]
     fn placed_pd_pair(
         &self,
         model_id: &str,
@@ -3343,11 +3348,12 @@ impl WorkerSelectionStage {
         prefill_capacity: Option<&PrefillSelectionContext<'_>>,
         demand: PairDemands,
         restated: impl FnOnce() -> placement::Stated,
+        again: impl FnOnce() -> bool,
     ) -> Result<PlacedPdPair, PdSelectionFailure> {
-        // A pair no answer is held for. Its two calls hold no data: the
-        // stated one borrows the demand, and the answer's is of no size.
-        // The selection so lays nothing down for the engine's road ahead
-        // of the test of who places, as before it took an answer.
+        // A pair no answer is held for. Its calls hold no data of the
+        // request: the stated one borrows the demand, and the answer's is
+        // of no size. The selection so lays nothing down for the engine's
+        // road ahead of the test of who places, as before it took an answer.
         self.pd_pair_placed(
             model_id,
             inputs,
@@ -3356,6 +3362,7 @@ impl WorkerSelectionStage {
             demand,
             || demand.stated(restated),
             || None,
+            again,
         )
     }
 
@@ -3390,6 +3397,8 @@ impl WorkerSelectionStage {
             demand,
             move || stated,
             move || Some(answer),
+            // The admission's first pass: the pair's first ask.
+            || false,
         )
     }
 
@@ -3399,7 +3408,8 @@ impl WorkerSelectionStage {
     /// where one is held. Both are calls: `answer` is made where the
     /// placement is called, and `stated` is handed on unmade, which the
     /// engine's arm alone makes. A caller with no answer hands a call of
-    /// no size, so its selection holds no word of an answer.
+    /// no size, so its selection holds no word of an answer. `again` is
+    /// handed on unmade too ([`placement::select_pair_at`]).
     #[inline(always)]
     #[expect(
         clippy::too_many_arguments,
@@ -3414,6 +3424,7 @@ impl WorkerSelectionStage {
         demand: PairDemands,
         stated: impl FnOnce() -> placement::Stated,
         answer: impl FnOnce() -> Option<placement::AskedPair<'k>>,
+        again: impl FnOnce() -> bool,
     ) -> Result<PlacedPdPair, PdSelectionFailure> {
         // One snapshot answers both: the pair index, and what the windows
         // of its two pools leave of the context demand. Both pools derive
@@ -3436,7 +3447,7 @@ impl WorkerSelectionStage {
             model_id,
         ));
         let pair = Self::with_pd_pair_inputs(model_id, inputs, wire, left, &pairs, |inputs| {
-            placement::select_pair(
+            placement::select_pair_at(
                 &self.worker_registry,
                 &self.policy_registry,
                 model_id,
@@ -3446,6 +3457,7 @@ impl WorkerSelectionStage {
                 inputs,
                 stated,
                 answer(),
+                again,
             )
         })?;
         Ok((pair.prefill, pair.decode, pair.runtime))
@@ -3471,6 +3483,7 @@ impl WorkerSelectionStage {
             prefill_capacity,
             demand,
             placement::Stated::nothing,
+            || false,
         )
         .map(|(prefill, decode, runtime)| (prefill.into_worker(), decode.into_worker(), runtime))
     }
@@ -3699,6 +3712,10 @@ impl WorkerSelectionStage {
     /// ([`Self::ask_encode`]): the engine's arm places the request by it.
     /// The answer for a request with no item is its pair's
     /// ([`Self::ask_pd_pair`]), and the pair's placement places it.
+    /// `ran` says whether the admission ran this selection before
+    /// ([`placement::ran_before`]): a call made where the engine decides,
+    /// which then hears the request as asked again. A selection made once
+    /// hands a call that answers `false`.
     ///
     /// The generation is read here, once, and the selection runs over it
     /// ([`Self::encode_selection_over`]).
@@ -3715,6 +3732,7 @@ impl WorkerSelectionStage {
         prefill_capacity: Option<&PrefillSelectionContext<'_>>,
         stated: impl FnOnce() -> EncodeStated,
         answer: Option<placement::AskedPair<'_>>,
+        ran: impl FnOnce() -> bool,
     ) -> Result<PlacedEpdSelection, EpdSelectionFailure> {
         let snapshot = self.worker_registry.get_routing_snapshot(model_id);
         self.encode_selection_over(
@@ -3727,6 +3745,7 @@ impl WorkerSelectionStage {
             stated,
             None,
             answer,
+            ran,
         )
     }
 
@@ -3797,6 +3816,12 @@ impl WorkerSelectionStage {
     /// classic line names a gap behind it and no ask goes out once more.
     /// The ask made once more is the gateway's own engine's always: a
     /// controller is asked once for a request's first decision.
+    ///
+    /// `ran` says whether the admission ran the selection before
+    /// ([`placement::ran_before`]): the arm's first ask is then one made
+    /// again at the request's attempt. It is the word and not the call:
+    /// the lines this arm hands on to would make the arm one more function
+    /// for each call's type, without end.
     #[inline(never)]
     #[expect(
         clippy::too_many_arguments,
@@ -3813,6 +3838,7 @@ impl WorkerSelectionStage {
         prefill_capacity: Option<&PrefillSelectionContext<'_>>,
         stated: EncodeStated,
         answer: Option<placement::AskedPair<'_>>,
+        ran: bool,
     ) -> Result<PlacedEpdSelection, EpdSelectionFailure> {
         let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
         // The three rules of this route the engine's encode pass does not
@@ -3851,7 +3877,6 @@ impl WorkerSelectionStage {
                 let mut encoders = Vec::new();
                 let asked = PlacementInputs {
                     candidate_filter: Some(rule),
-                    asked_again: again || inputs.asked_again,
                     ..inputs
                 };
                 let pair = placement::pair_and_encoders_by_engine(
@@ -3863,6 +3888,7 @@ impl WorkerSelectionStage {
                     demand.wire,
                     prefill_capacity,
                     asked,
+                    again,
                     || stated.stated,
                     Some(encode),
                     |placement| encoders.extend_from_slice(placement.encoders.workers()),
@@ -3890,13 +3916,15 @@ impl WorkerSelectionStage {
         // the generation's encoders and the request's partition demand: the
         // generation keeps their word of its two lists a demand.
         let cell = snapshot.encode_rule(partition.number());
+        // The arm's first ask is the request's first, but behind an
+        // earlier run of the admission.
         match ask_with(
             &ruled,
             placement::EncodeAsk {
                 kept: cell,
                 ..encode
             },
-            false,
+            ran,
         ) {
             Ok(placed) => Ok(placed),
             // The placement's own four answers are the request's, and so is
@@ -3914,6 +3942,8 @@ impl WorkerSelectionStage {
                 || stated,
                 Some(&ask),
                 None,
+                // The lines' own ask of the pair stands behind this arm's.
+                || true,
             ),
         }
     }
@@ -4008,6 +4038,11 @@ impl WorkerSelectionStage {
     /// these lines name ahead of the pair is the request's answer, and the
     /// controller's is dropped unplaced, which gives its lease up.
     ///
+    /// `ran` says whether the admission ran the selection before
+    /// ([`placement::ran_before`]). It is a call made for the engine's arm
+    /// ([`Self::encode_by_engine`]), or by the pair's placement: a classic
+    /// request's lines never make it.
+    ///
     /// Inlined by force into its two callers, where `again` is a constant:
     /// a classic request's lines hold no test of it.
     #[inline(always)]
@@ -4026,6 +4061,7 @@ impl WorkerSelectionStage {
         stated: impl FnOnce() -> EncodeStated,
         again: Option<AskedAgain<'_>>,
         answer: Option<placement::AskedPair<'_>>,
+        ran: impl FnOnce() -> bool,
     ) -> Result<PlacedEpdSelection, EpdSelectionFailure> {
         let needs_encode = !encode_item_hashes.is_empty();
         if needs_encode && again.is_none() {
@@ -4043,6 +4079,7 @@ impl WorkerSelectionStage {
                     prefill_capacity,
                     stated(),
                     answer,
+                    ran(),
                 );
             }
         }
@@ -4261,7 +4298,12 @@ impl WorkerSelectionStage {
                 Err(_) => {}
             }
         }
-        let pair = placement::select_pair(
+        // Behind the engine's own asks the pair alone is asked again at the
+        // same attempt, and behind an earlier run of the admission. The
+        // call below holds the first word by value: a classic selection
+        // keeps no place for it.
+        let behind_asks = again.is_some();
+        let pair = placement::select_pair_at(
             &self.worker_registry,
             &self.policy_registry,
             model_id,
@@ -4270,9 +4312,6 @@ impl WorkerSelectionStage {
             prefill_capacity,
             PlacementInputs {
                 candidate_filter: Some(&eligible),
-                // Behind the engine's own asks the pair alone is asked
-                // again at the same attempt.
-                asked_again: again.is_some() || inputs.asked_again,
                 ..inputs
             },
             // The request as its caller states it, for Grand Central
@@ -4284,6 +4323,7 @@ impl WorkerSelectionStage {
             // the route asked for its pair. The ask made once more hands
             // none.
             answer,
+            move || behind_asks || ran(),
         )
         .map_err(EpdSelectionFailure::Placement)?;
         if again.is_some() {
@@ -4384,6 +4424,7 @@ impl WorkerSelectionStage {
             prefill_capacity,
             stated,
             None,
+            || false,
         )
         .map(|(assignments, prefill, decode, runtime)| {
             (
@@ -5182,6 +5223,94 @@ mod tests {
             tokio::task::yield_now().await;
         }
         panic!("admission queue never reached {expected} requests");
+    }
+
+    /// An encode stage's request that carries no item and waits for a
+    /// prefill's slot under a limit in `enforce` is placed when the slot
+    /// opens. The first request takes the prefill's one send. The second
+    /// takes the limit's last unit as it arrives, and waits. The stage's
+    /// lines ask the engine for such a request's pair alone, again at the
+    /// queue's head, and say so: its own charge does not refuse the
+    /// request. A third is a new request's, over the budget, and is
+    /// refused. The spec plans its pairs alone: under the plan of an encode
+    /// side this build takes no admission, so no limit shows the word of a
+    /// request that carries an item.
+    #[tokio::test]
+    async fn an_encode_stages_pair_that_waits_for_a_prefills_slot_is_not_refused_under_enforce() {
+        use smg_grand_central::document::{AppliedSpec, BindingAdmission, PolicySpec};
+
+        use crate::routers::common::placement::tests::engine_on;
+
+        let model = "epd-limit";
+        let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+        let limits = serde_json::json!({
+            "enabled": true,
+            "limits": [{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }],
+        });
+        let limits = serde_json::from_value(limits).expect("an admission");
+        document.admissions.insert("batch".to_owned(), limits);
+        document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        engine_on(
+            &policies,
+            AppliedSpec::validate(&document).expect("a valid document"),
+        );
+        let registry = ec_registry(
+            model,
+            &[
+                (8940, WorkerType::Encode, "ECCPUConnector"),
+                (8941, WorkerType::Prefill, "ECCPUConnector"),
+                (8942, WorkerType::Decode, "ECCPUConnector"),
+            ],
+        );
+        let admission = Arc::new(PrefillAdmission::new(1, 1, Duration::from_secs(5)));
+        let stage = WorkerSelectionStage::new(
+            registry,
+            Arc::clone(&policies),
+            WorkerSelectionMode::EncodePrefillDecode,
+            Some(admission),
+        );
+        let admit = || {
+            let demand = EpdDemands {
+                wire: None,
+                encode: MediaDemands {
+                    media_refs: false,
+                    vision: false,
+                    pipeline: PipelinePin::Any,
+                    refs_stripped_decode: false,
+                    hints: false,
+                },
+                decode_vision: false,
+                image_fanout: false,
+                partition: CachePartitionDemand::default(),
+            };
+            stage.admit_encode_prefill_decode_workers(
+                model,
+                PlacementInputs::default(),
+                None,
+                &[],
+                demand,
+                || pictured(0),
+            )
+        };
+        let Ok(held) = admit().await else {
+            panic!("the budget and the prefill have room");
+        };
+
+        // The one prefill's slot is taken: the run at the second request's
+        // arrival is charged the limit's last unit, and the request queues.
+        let waiting = admit();
+        tokio::pin!(waiting);
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+
+        // The slot opens, and the run at the queue's head asks again with
+        // the budget spent.
+        drop(held);
+        let Ok(second) = waiting.await else {
+            panic!("its own charge does not refuse the request that waited");
+        };
+        assert!(admit().await.is_err(), "a new request is over the budget");
+        drop(second);
     }
 
     #[tokio::test]
@@ -7811,7 +7940,9 @@ mod tests {
                 };
                 let demand = PairDemands::new(false, false);
                 let nothing = placement::Stated::nothing;
-                let placed = stage.placed_pd_pair(MODEL, states, Some(wire), None, demand, nothing);
+                let placed =
+                    stage
+                        .placed_pd_pair(MODEL, states, Some(wire), None, demand, nothing, || false);
                 drop(placed.expect("the gateway's own engine places the pair"));
                 assert!(engine.explained(STATED.as_bytes()).is_some());
                 let mut ctx = dispatch_ctx(MODEL, wire);
@@ -8066,6 +8197,7 @@ mod tests {
             None,
             demand,
             placement::Stated::nothing,
+            || false,
         );
         drop(placed.unwrap_or_else(|_| panic!("the engine places the pair")));
         assert_eq!(

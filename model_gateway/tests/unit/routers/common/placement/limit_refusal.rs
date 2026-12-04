@@ -186,7 +186,7 @@ fn pair_under(limits: serde_json::Value) -> (WorkerRegistry, PolicyRegistry) {
 
 /// One request's selection as a pair route hands it to the prefill
 /// admission: the pair placement under `capacity`, with the route's
-/// inputs at that run ([`PlacementInputs::at_run`]).
+/// word of whether it ran before ([`ran_before`]).
 fn selection<'a>(
     registry: &'a WorkerRegistry,
     policies: &'a PolicyRegistry,
@@ -196,10 +196,10 @@ fn selection<'a>(
        + 'a {
     let mut ran = false;
     move |capacity| {
-        let inputs = PlacementInputs::default().at_run(&mut ran);
-        let stated = Stated::nothing;
-        select_pair(
-            registry, policies, MODEL, pairs, None, capacity, inputs, stated, None,
+        let (inputs, stated) = (PlacementInputs::default(), Stated::nothing);
+        let again = ran_before(&mut ran);
+        select_pair_at(
+            registry, policies, MODEL, pairs, None, capacity, inputs, stated, None, again,
         )
     }
 }
@@ -268,13 +268,10 @@ async fn a_pair_that_waits_for_a_prefills_slot_is_charged_once() {
     // The word alone decides. The limit's unit comes back in half a
     // minute, so a new request's count is read on either side.
     let ask = |asked_again: bool| {
-        let inputs = PlacementInputs {
-            asked_again,
-            ..Default::default()
-        };
-        let stated = Stated::nothing;
-        let placed = select_pair(
-            &registry, &policies, MODEL, &pairs, None, None, inputs, stated, None,
+        let (inputs, stated) = (PlacementInputs::default(), Stated::nothing);
+        let again = || asked_again;
+        let placed = select_pair_at(
+            &registry, &policies, MODEL, &pairs, None, None, inputs, stated, None, again,
         );
         assert!(placed.is_ok(), "the pair is placed");
     };

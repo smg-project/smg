@@ -202,26 +202,19 @@ pub(crate) struct PlacementInputs<'a> {
     /// request: a ticket issued to one is given up where the answer is
     /// read.
     pub hold: Option<&'a RequestHold>,
-    /// Whether the route asks Grand Central this request again at one
-    /// attempt: a selection that the prefill admission runs again
-    /// ([`Self::at_run`]), and the encode route's asks behind its first in
-    /// one run. A pair's request then states it, and no ticket
-    /// (`with_pair_request`). A single request is asked once.
-    pub asked_again: bool,
 }
 
-impl PlacementInputs<'_> {
-    /// These inputs at one run of a selection that the prefill admission
-    /// runs as its request arrives and again behind a wait for a slot.
-    /// `ran` is the selection's own word that it ran, which this call
-    /// sets: the first run states the request as it stands, and each
-    /// later one as asked again.
-    pub(crate) fn at_run(self, ran: &mut bool) -> Self {
-        Self {
-            asked_again: std::mem::replace(ran, true) || self.asked_again,
-            ..self
-        }
-    }
+/// Whether a selection ran before, for one that the prefill admission runs
+/// as its request arrives and again behind a wait for a slot: the word a
+/// pair's placement takes of such a route ([`select_pair_at`]). `ran` is
+/// the selection's own word that it ran, which the call sets. The call is
+/// made where the engine decides, and nowhere else: the first run the
+/// engine is asked at states the request as it stands, and each later one
+/// as asked again. A classic selection makes no call and keeps no word of
+/// it in the request's inputs.
+#[inline]
+pub(crate) fn ran_before(ran: &mut bool) -> impl FnOnce() -> bool + '_ {
+    move || std::mem::replace(ran, true)
 }
 
 /// The pool a placement draws from, before the availability filter.
@@ -2683,10 +2676,52 @@ pub(crate) fn select_pair(
     stated: impl FnOnce() -> Stated,
     answer: Option<AskedPair<'_>>,
 ) -> Result<PlacedPair, Box<PairFailure>> {
+    // A request asked once at its attempt: the word is a constant.
+    select_pair_at(
+        registry,
+        policies,
+        model_id,
+        pairs,
+        wire,
+        prefill_capacity,
+        inputs,
+        stated,
+        answer,
+        || false,
+    )
+}
+
+/// [`select_pair`] for a route that may ask Grand Central the request
+/// again at one attempt: a selection that the prefill admission runs again
+/// ([`ran_before`]), and the encode route's asks behind its first in one
+/// run. `again` says whether this ask is such a one. It is a call, as
+/// `stated` is: the engine's arm alone makes it, once, ahead of its ask.
+/// The pair's request then states the word, and no ticket
+/// (`with_pair_request`). A classic pair makes no call, and the request's
+/// inputs hold no word of it: a single request is asked once.
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the pair placement's own arguments, and what the request states for the engine"
+)]
+pub(crate) fn select_pair_at(
+    registry: &WorkerRegistry,
+    policies: &PolicyRegistry,
+    model_id: &str,
+    pairs: &PdPairIndex,
+    wire: Option<WireConstraint>,
+    prefill_capacity: Option<&PrefillSelectionContext<'_>>,
+    inputs: PlacementInputs<'_>,
+    stated: impl FnOnce() -> Stated,
+    answer: Option<AskedPair<'_>>,
+    again: impl FnOnce() -> bool,
+) -> Result<PlacedPair, Box<PairFailure>> {
     if let Some(engine) = policies.engine() {
         // Two callers of the pair's one body, each out of line. A pair no
         // answer is held for runs the engine's own, the code it was: an
-        // argument handed there costs every such pair.
+        // argument handed there costs every such pair. The word `again`
+        // is handed on unmade for the same reason: a request asked once
+        // hands a call of no size.
         return match answer {
             None => pair_by_engine(
                 engine,
@@ -2699,6 +2734,7 @@ pub(crate) fn select_pair(
                 inputs,
                 stated,
                 || None,
+                again,
             ),
             Some(asked) => pair_by_engine(
                 engine,
@@ -2711,6 +2747,7 @@ pub(crate) fn select_pair(
                 inputs,
                 stated,
                 || Some(asked),
+                again,
             ),
         };
     }
@@ -2851,6 +2888,8 @@ impl Asking {
             None,
             None,
             inputs,
+            // A controller is asked once for a request's first decision.
+            false,
             stated,
             encode,
             |request| {
@@ -3171,6 +3210,9 @@ impl From<NoEncode> for EncodeAsk<'_> {
 /// request's three, states its items, its media and its references' pin,
 /// and reads its ring off the generation it holds. It states no place and
 /// no standing veto of an encoder.
+///
+/// `again` says an ask the route makes again at this attempt
+/// ([`select_pair_at`]): the request then states so, and no ticket.
 #[expect(
     clippy::too_many_arguments,
     reason = "the pair placement's own arguments, and the engine it asks"
@@ -3185,6 +3227,7 @@ fn with_pair_request<'e, R>(
     prefill_capacity: Option<&PrefillSelectionContext<'_>>,
     claimed: Option<&WorkerLoadGuard>,
     inputs: PlacementInputs<'_>,
+    again: bool,
     stated: Stated,
     encode: Option<impl Into<EncodeAsk<'e>> + Copy>,
     ask: impl FnOnce(&mut PlaceRequest<'_>) -> R,
@@ -3258,7 +3301,6 @@ fn with_pair_request<'e, R>(
     request.decode_again = true;
     // An ask made again at this attempt says so: the engine then judges
     // and charges the request at its first ask alone.
-    let again = inputs.asked_again;
     request.asked_again = again;
     // The turn the pair holds, where its route waited for one. An ask
     // made again states none: the first ask handed the turn back.
@@ -3315,7 +3357,8 @@ fn with_pair_request<'e, R>(
 /// decode. A decode decided again ([`decode_again`]) observes nothing more.
 ///
 /// The route's call that states the request ([`Stated`]) is made here,
-/// for a pair that can be placed.
+/// for a pair that can be placed. Its call that says an ask made again
+/// ([`select_pair_at`]) is made here too, for every pair, ahead of the ask.
 ///
 /// A traced request's decision record takes the rows a classic pair's two
 /// selections write, the prefill's and then the decode's: each pool as it
@@ -3349,6 +3392,7 @@ fn pair_by_engine<'k>(
     inputs: PlacementInputs<'_>,
     stated: impl FnOnce() -> Stated,
     answer: impl FnOnce() -> Option<AskedPair<'k>>,
+    again: impl FnOnce() -> bool,
 ) -> Result<PlacedPair, Box<PairFailure>> {
     pair_and_encoders_by_engine(
         engine,
@@ -3359,6 +3403,7 @@ fn pair_by_engine<'k>(
         wire,
         prefill_capacity,
         inputs,
+        again(),
         stated,
         None::<NoEncode>,
         |_| {},
@@ -3376,7 +3421,8 @@ fn pair_by_engine<'k>(
 /// `answer` is the controller's answer where the route holds one
 /// ([`AskedPair`]): the request is then placed by it, and by the gateway's
 /// own engine where the route holds none. An arm that asks no controller
-/// hands `None`.
+/// hands `None`. `again` says an ask the route makes again at this attempt
+/// ([`select_pair_at`]).
 ///
 /// An encode request is placed by one call over its three lists: its pair
 /// as the engine places a pair's own, and each item's encoder. `read` reads
@@ -3415,6 +3461,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     wire: Option<WireConstraint>,
     prefill_capacity: Option<&PrefillSelectionContext<'_>>,
     inputs: PlacementInputs<'_>,
+    again: bool,
     stated: impl FnOnce() -> Stated,
     encode: Option<impl Into<EncodeAsk<'e>> + Copy>,
     read: impl FnOnce(&Placement<'_>),
@@ -3447,6 +3494,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
         prefill_capacity,
         None,
         inputs,
+        again,
         stated,
         encode,
         |request| {
@@ -3824,6 +3872,9 @@ impl DecodeCall<'_> {
             None,
             claimed,
             self.inputs,
+            // A decode's call is its request's later decision, and no ask
+            // made again of its first.
+            false,
             stated,
             None::<NoEncode>,
             ask,
@@ -11008,6 +11059,7 @@ pub(crate) mod tests {
             None,
             None,
             PlacementInputs::default(),
+            false,
             Stated::nothing(),
             Some(encode),
             |request| {

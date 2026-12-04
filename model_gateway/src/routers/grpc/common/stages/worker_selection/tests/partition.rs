@@ -494,6 +494,7 @@ async fn decode_asked_again(partition: CachePartitionDemand) -> Option<String> {
             None,
             PairDemands::new(false, false).with_partition(salt()),
             placement::Stated::nothing,
+            || false,
         )
         .expect("a pair");
     assert_eq!(decode.url(), first.url());

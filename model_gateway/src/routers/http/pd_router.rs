@@ -1126,7 +1126,6 @@ impl PDRouter {
                     candidate_filter,
                     tried: &tried_before,
                     hold: None,
-                    asked_again: false,
                 },
                 sticky_key,
                 // The body's output limit and the request's caller, for
@@ -1402,7 +1401,6 @@ impl PDRouter {
                     candidate_filter: Some(&keeps_the_shape),
                     tried: &tried_before,
                     hold: None,
-                    asked_again: false,
                 };
                 let pairs = || self.pd_pairs(model_id);
                 let noted = |(moved, guard): DecodeMoved| {
@@ -3080,10 +3078,10 @@ impl PDRouter {
                 // refusal is the pair's answer there, ahead of any queue. A
                 // selection asked again behind a wait for a slot finds the
                 // slot empty and is the gateway's own: it says that it asks
-                // again.
+                // again, by a call the engine's arm alone makes.
                 |capacity| {
-                    let inputs = inputs.at_run(&mut ran);
-                    self.select_pd_pair(model_id, inputs, capacity, &stated, asked.take())
+                    let again = placement::ran_before(&mut ran);
+                    self.select_pd_pair(model_id, inputs, capacity, &stated, asked.take(), again)
                 },
                 // The prefill's worker goes on behind its load, and what its
                 // answer owes its send goes with that load.
@@ -3247,10 +3245,13 @@ impl PDRouter {
     }
 
     /// Selects the pair over the pair index as it stands now, with no wire
-    /// pinned ([`placement::select_pair`]). `answer` is the controller's
+    /// pinned ([`placement::select_pair_at`]). `answer` is the controller's
     /// answer where this call holds one: the admission's first selection of
     /// a pair its controller was asked for. Every other call hands `None`,
-    /// and the gateway decides the pair by itself.
+    /// and the gateway decides the pair by itself. `again` says a selection
+    /// that the admission runs again ([`placement::ran_before`]): a call
+    /// that the engine's arm alone makes. A selection made once hands a
+    /// call that answers `false`.
     fn select_pd_pair(
         &self,
         model_id: &str,
@@ -3258,10 +3259,11 @@ impl PDRouter {
         prefill_capacity: Option<&PrefillSelectionContext<'_>>,
         stated: impl FnOnce() -> placement::Stated,
         answer: Option<placement::AskedPair<'_>>,
+        again: impl FnOnce() -> bool,
     ) -> Result<(Placed, Placed), Box<PairFailure>> {
         debug!("Selecting PD pair: model_id={:?}", model_id);
         let pairs = self.pd_pairs(model_id);
-        let pair = placement::select_pair(
+        let pair = placement::select_pair_at(
             &self.worker_registry,
             &self.policy_registry,
             model_id,
@@ -3271,6 +3273,7 @@ impl PDRouter {
             inputs,
             stated,
             answer,
+            again,
         )?;
 
         Ok((pair.prefill, pair.decode))
@@ -3947,6 +3950,7 @@ impl RouterTrait for PDRouter {
             None,
             placement::Stated::nothing,
             None,
+            || false,
         ) {
             Ok(pair) => pair,
             // A deep probe that generates gets the same answer routing does:
@@ -4161,7 +4165,6 @@ impl RouterTrait for PDRouter {
                     candidate_filter: None,
                     tried: &[],
                     hold: Some(&hold),
-                    asked_again: false,
                 },
                 placement::stating(
                     &self.policy_registry,
@@ -5705,6 +5708,7 @@ mod tests {
             None,
             placement::Stated::nothing,
             None,
+            || false,
         );
 
         assert!(result.is_ok());
@@ -5736,6 +5740,7 @@ mod tests {
                 None,
                 placement::Stated::nothing,
                 None,
+                || false,
             )
             .expect("alias should select a PD pair");
         assert_eq!(prefill.url(), "http://prefill");
@@ -5748,6 +5753,7 @@ mod tests {
                 None,
                 placement::Stated::nothing,
                 None,
+                || false,
             )
             .is_err());
     }
@@ -5762,6 +5768,7 @@ mod tests {
             None,
             placement::Stated::nothing,
             None,
+            || false,
         );
 
         assert!(result.is_err());

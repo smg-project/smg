@@ -561,7 +561,7 @@ async fn own_pair(
         router.prefill_admission.as_deref(),
         None,
         |(prefill, _): &(Placed, Placed)| prefill,
-        |capacity| router.select_pd_pair(MODEL, inputs, capacity, stated, None),
+        |capacity| router.select_pd_pair(MODEL, inputs, capacity, stated, None, || false),
         |(prefill, decode)| {
             let (prefill, unsent) = prefill.unsent();
             ((prefill, decode), unsent)

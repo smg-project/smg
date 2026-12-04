@@ -200,7 +200,7 @@ fn counted(router: &PDRouter, family: &str, last: &str) -> u64 {
 
 /// The ask behind a held pair's turn states the turned ticket. Each round
 /// of the route's wait counts the runs of its selection anew
-/// ([`PlacementInputs::at_run`]): the first run behind a turn states the
+/// ([`placement::ran_before`]): the first run behind a turn states the
 /// pair as it stands, with its ticket, and the engine takes the turn up.
 /// A run stated as asked again states no ticket. Were the count kept
 /// across the wait, the pair would pass the hold by that word, and its

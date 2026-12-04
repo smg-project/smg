@@ -1274,7 +1274,6 @@ impl Router {
                     candidate_filter,
                     tried: &tried,
                     hold: None,
-                    asked_again: false,
                 };
                 place(inputs, view.request)
             })
@@ -2024,7 +2023,6 @@ impl Router {
                 candidate_filter,
                 tried: &tried,
                 hold: None,
-                asked_again: false,
             })
         })
     }
