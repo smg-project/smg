@@ -2143,6 +2143,9 @@ fn issue_decode_apart(
 /// target's prefill ([`PairLists::decide`]). Both lists' records read their
 /// workers' reports in `loads`, as a single's do.
 ///
+/// The decision holds no judge. Its caller judges a first decision ahead
+/// of it, and ahead of the hold where it asks one ([`judge_first`]).
+///
 /// A request held to wires is its host's to hand lists for. Where a worker
 /// of either list is dialed on a wire the request does not state, the
 /// request is declined under the wires' name, ahead of every test the
@@ -2187,15 +2190,6 @@ pub(super) fn decide<'p>(
     counted: impl FnOnce() -> SessionCountedUnder,
     said: Option<Room<'_, '_>>,
 ) -> Decision {
-    // A first decision is judged here where its document turns an
-    // admission on: the decision below holds no judge. One it declines
-    // for its wires is not judged. A pair that a limit of its admission
-    // refuses is answered here, shed, and is decided no further.
-    let (facts, wires) = (&request.facts, request.constraints.wire_modes);
-    let refused = judge_first(own, lists, facts, wires, target.is_none(), loads, now);
-    if let Some(refused) = refused {
-        return refused;
-    }
     // A host's own maker hashes its request itself, and its caller is
     // handed the decision: its trace may be read.
     let hashed = overlap::no_list;
@@ -2209,7 +2203,8 @@ pub(super) fn decide<'p>(
 
 /// Judges a pair's first decision at an entry that is handed no call's
 /// request: the lists' own decision ([`PairLists::decide_over`]) and the
-/// one a deciding thread asks ([`decide`]). The pair's decision holds no
+/// one a deciding thread asks, ahead of [`decide`] and of the hold that
+/// entry asks ([`Loaded::decide_without_lease_beside`]). The pair's decision holds no
 /// judge, and the entry of the engine's own call judges by the byte it
 /// reads for its shadows ([`decided`]). An entry here reads that byte for
 /// the judge alone: one test, which a pair under a document that turns no
@@ -2227,7 +2222,7 @@ pub(super) fn decide<'p>(
 /// refuses ([`admitted::pair_unleased`]): the entry answers it in the
 /// place of its decision. `None` for every other pair.
 #[inline(always)]
-fn judge_first(
+pub(super) fn judge_first(
     own: Loaded<'_, '_>,
     lists: &PairLists<'_>,
     facts: &RequestFacts<'_>,
@@ -2656,7 +2651,7 @@ fn decided_holding<'p, 'h>(
     late: Option<&Made<'_, '_>>,
 ) -> DecideOutcome {
     let sides = [own.members_of(lists.prefill), own.members_of(lists.decode)];
-    let booking = match hold::pair(own, &request.facts, sides, late, loads, now) {
+    let booking = match hold::pair(own, &request.facts, sides, late, None, loads, now) {
         Step::Go => None,
         Step::Answer(decision) => return issued(own, request, decision, None, now, false),
         Step::Booked(booked) => Some(booked),

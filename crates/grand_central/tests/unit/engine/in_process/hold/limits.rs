@@ -10,13 +10,14 @@ use super::{held, holding, hosted, in_order, pool, request, stated, stock, Asks,
 use crate::{
     document::spec::{Admission, BindingAdmission, DecodePick, PolicySpec},
     engine::{
-        decision::ShedReason,
+        decision::{Decision, ShedReason},
         decision_engine::Request,
-        in_process::{lists::PublishedList, InProcess, WorkerLists},
+        in_process::{lists::PublishedList, Asker, InProcess, WorkerLists},
         view::{Phase, RequestFacts},
         DecisionEngine, PairLists, PlaceRequest, Ticket, Turn, Unplaced,
     },
-    tracking::lease::Side,
+    store::GatewayId,
+    tracking::lease::{LeaseId, Side},
 };
 
 mod enforced;
@@ -334,4 +335,79 @@ fn a_pair_is_charged_by_every_call_under_a_document_that_holds_its_band() {
     let placed = placed.expect("room on both pools");
     assert_eq!(charged(engine), 3, "the placing call, ahead of its hold");
     drop(placed);
+}
+
+/// The decision of the pair of seed `seed` that a controller asks
+/// `engine` for over `sides`: a pair of the held band, from a gateway
+/// that holds requests and states no ticket. The entry that takes no
+/// lease decides it, with the controller's word of the ask.
+fn asked_by_a_controller(engine: &InProcess, sides: &Sides, seed: u64) -> Decision {
+    let asker = Asker {
+        ticket: None,
+        wait_left: None,
+        minted_under: 3 << LeaseId::MINTED_UNDER,
+        holds: true,
+        gateway: GatewayId(7),
+    };
+    let lists = PairLists {
+        prefill: sides.published[0].lent(),
+        decode: sides.published[1].lent(),
+        classes: &sides.classes,
+        admission: &Open,
+        prefill_places: None,
+        decode_places: None,
+        prefill_stalled: &[],
+        prefill_held: &[],
+        decode_stalled: &[],
+        decode_held: &[],
+    };
+    let mut request = stated();
+    request.facts.priority = -100;
+    request.facts.phase = Phase::Prefill;
+    request.facts.seed = seed;
+    let asks = Asks {
+        members: WorkerLists::Pair(lists),
+        ..Asks::of(request, None)
+    };
+    let document = engine.in_force();
+    let front = engine.under(&document);
+    let decided = front.decide_without_lease_beside(&asks, Some(&asker), Instant::now(), None);
+    decided.expect("a decision").0
+}
+
+/// A pair that a controller asks for is charged ahead of its hold, as the
+/// placing call charges one: where it takes a ticket, where it is shed at
+/// the cap, and where it books its part. The entry that takes no lease
+/// judges the pair, and charges it, ahead of the step that the
+/// controller's word of the ask opens.
+#[test]
+fn a_pair_a_controller_asks_for_is_charged_ahead_of_its_hold() {
+    // Two prefills of one send each, and two decodes of four: the
+    // prefills' line holds two pairs.
+    let lines = json!([
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 1 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+    ]);
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let engine = hosted(&limited(presets, 1, lines, 1));
+    let sides = Sides::two();
+    let ask = |seed: u64| asked_by_a_controller(engine, &sides, seed);
+    let fitted: Vec<_> = (0..2)
+        .map(|_| engine.place(&sides.request(false)))
+        .collect();
+    assert!(fitted.iter().all(Result::is_ok), "room on both pools");
+    assert_eq!(charged(engine), 2, "the two pairs the placing call placed");
+
+    let waits = ask(1);
+    assert!(matches!(waits, Decision::Queue(_)), "a ticket: {waits:?}");
+    assert_eq!(charged(engine), 3, "charged where it takes its ticket");
+    let full = ask(2);
+    assert!(matches!(full, Decision::Shed(_)), "at the cap: {full:?}");
+    assert_eq!(charged(engine), 4, "a pair shed at the cap is charged");
+
+    drop(fitted);
+    engine.sweep(Instant::now());
+    let passes = ask(3);
+    assert!(passes.pick().is_some(), "room opened: {passes:?}");
+    assert_eq!(charged(engine), 5, "a pair that books its part");
 }

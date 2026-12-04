@@ -67,8 +67,8 @@ flowchart TD
 
 | Part | On main | Missing |
 |---|---|---|
-| The third answer | `Decision::Queue` carries a ticket and its longest wait. The engine over worker lists issues one, keeps the order and gives each its turn. An SMG gateway holds the request meanwhile. | A controller's order. |
-| The wire | A decision can carry a queue ticket. A gateway can give a ticket up with `Released`. The controller files no ticket. | The controller's word that a turn has come, and the ticket on the ask that follows. |
+| The third answer | `Decision::Queue` carries a ticket and its longest wait. The engine over worker lists issues one, keeps the order and gives each its turn. An SMG gateway holds the request meanwhile. | A gateway that holds a request under a controller. |
+| The wire | A decision can carry a queue ticket, and an ask its request's ticket. A gateway gives one up with `Released`. A controller reads both and tells each turn (`Turns`). | A gateway that reads its ticket's turn and states the ticket on the ask that follows. |
 | The spec's block | The `admissions` section lists each admission with its pressure lines, and a binding names one. A host that links the library runs one, under `enforce` where it holds requests. | An admission that is on in the standalone service, which refuses it. |
 | The class | A request states a priority band, and `match.priority` reads it. The standalone service states bands. The SMG gateway states one, with its priority scheduler on or off. | Nothing more. |
 | Pressure | A worker's load report, named signals, a report's longest age and a latched overload verdict. `has-room` judges one worker. A controller's regime frame sums a model's workers. | The reports' feed under a controller, and in a host that does not spawn the engine's task. |
@@ -619,12 +619,12 @@ It reaches a line at the workers' next report.
 
 | Word | On the wire today | For this step |
 |---|---|---|
-| `Decision.queue`, with `ticket` and `max_wait_micros` | Carried. No controller issues one. | Used as it is. |
-| `Released.ticket`, with a reason | A gateway can send it. The controller reads a ticket as not on file. | Used as it is: the client left, or the gateway gave up. |
+| `Decision.queue`, with `ticket` and `max_wait_micros` | Carried. A controller over a catalog that holds requests issues one. It gives up a ticket whose answer does not leave. The standalone service's catalog holds none yet. | Used as it is. |
+| `Released.ticket`, with a reason | A gateway can send it. The controller gives that ticket up in its engine's file. | Used as it is: the client left, or the gateway gave up. |
 | `RequestFacts.priority` | Carried. | Used as it is. |
-| A turn | Nothing. | New: a `Session` frame from the controller that lists the tickets whose turn has come. |
-| The ticket on an ask | Nothing: `DecideRequest` names no ticket. | New: one field. The ask is that ticket's request, decided again. |
-| A protocol number | 1 and 2. A controller speaks its own and the one before it. | New: the next one says that a gateway holds tickets. It ends the oldest one. |
+| A turn | A controller that issues tickets tells it: a `Session` frame lists the tickets whose turn has come. A session that starts is told each turn that still stands. | Used as it is. |
+| The ticket on an ask | `DecideRequest.ticket` carries it, and a controller reads it. | Used as it is. The ask is that ticket's request, decided again. |
+| A protocol number | 2 and 3. A controller speaks its own and the one before it. | Used as it is. 3 says that a gateway holds tickets, and a controller issues none over a session of 2. |
 
 - The cap's shed crosses the wire by its name.
   The client's door reads every name outside a short list as `controller` today, so that list takes `admission`, as it holds `binding`.
@@ -803,6 +803,9 @@ The engine judges each request of a held band as under `enforce`, counts what it
   That call issues no lease, and only a lease's words end a pair's booking.
   So `would-hold` reads low under a burst of such pairs.
 
+- A controller judges at the whole `share`, whatever the spec states.
+  So no request books its part there under `log-only`, and `would-hold` reads low under a burst.
+
 - No ticket waits under `log-only`, so a request that fits counts `passed`.
   Under `enforce` it would take a ticket behind one that waits for its model.
 
@@ -901,6 +904,11 @@ Log lines come at an edge, and none at a request:
   Of the six `in_process` cells, `least_load` pays 3.0 instructions more a decision and `bucket` 6.0, by the placing call.
   The table under this list names every cell that pays, and a later change takes them back.
 
+- **Under a controller**, a decision it serves pays more with no admission on.
+  Its frame's ticket is checked, its answer keeps the ticket it minted, and its lease keeps the word of a booked part.
+
+- **That price**, by `decide_stream`: 161 instructions more for a single and 100 for a pair, summed over the crate's functions and the copies.
+
 - **Under a binding whose admission is on**, every request takes the engine's whole decision, as under a canary.
   A host that asks for one pick of a picker gets none for that model.
 
@@ -957,9 +965,11 @@ Log lines come at an edge, and none at a request:
 | `sent_cost` | 3.0 by the placing call. |
 | `cache_aware_held_credited` | At 8 workers, 8.0 by the placing call and 4.0 by `decide_at`. At 64, 13.6 by `decide_at`. |
 | `least_load` under a shadow or a canary | 3.0 by the placing call. |
+| A single a controller serves, by `decide_stream` | 161 at 64 members, summed by function. |
+| A pair a controller serves, by `decide_stream` | 100 at 64 members, summed by function. |
 
 A pair cell is counted by the placing call.
-Each row was counted with Callgrind at 8 and 64 workers, for the change that landed the lines.
+Each row was counted with Callgrind, the `in_process` cells at 8 and 64 workers, for the change that landed the lines.
 That count is older than one test on the send of a placement that holds no lease.
 `cache_aware_held_credited` runs that test, so its row reads low by it.
 
@@ -1169,6 +1179,7 @@ Pieces 8 to 10 are proposed with their sections.
 
 6. **Under a controller.**
    The two wire words and the protocol number, the controller's order, and the gateway's ask again.
+   The controller's order is in.
 
 7. **A cluster proof.**
    A batch flood beside interactive traffic on a prefill-decode fleet, with the hold and without.

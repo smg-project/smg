@@ -299,3 +299,35 @@ async fn a_turn_behind_an_apply_that_renames_the_admission_is_charged_once() {
     assert_eq!(judged(engine), (1, 0), "its turn is charged nowhere again");
     drop((unheld, placed));
 }
+
+/// A pair that a controller asks for and a limit in `enforce` refuses
+/// takes no ticket. The entry that takes no lease judges the pair ahead
+/// of the step that the controller's word of the ask opens. It answers
+/// the limits' shed in the place of that step, where the hold would have
+/// held the pair: the refused pair charges no limit, and the hold counts
+/// no second request.
+#[test]
+fn a_pair_a_controller_asks_for_over_a_budget_takes_no_ticket() {
+    // Two prefills of one send each: the prefills' line holds two pairs.
+    let lines = json!([
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 1 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+    ]);
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let engine = hosted(&enforcing(presets, lines, 4, 3));
+    let sides = Sides::two();
+    let fitted: Vec<_> = (0..2)
+        .map(|_| engine.place(&sides.request(false)))
+        .collect();
+    assert!(fitted.iter().all(Result::is_ok), "room on both pools");
+    let waits = asked_by_a_controller(engine, &sides, 1);
+    assert!(matches!(waits, Decision::Queue(_)), "a ticket: {waits:?}");
+    assert_eq!(judged(engine), (3, 0), "the budget of three is spent");
+
+    let refused = asked_by_a_controller(engine, &sides, 2);
+    assert!(shed_over_a_budget(&refused), "{refused:?}");
+    assert_eq!(judged(engine), (3, 1), "refused, and charged nothing");
+    let held = counted(engine, AdmissionResult::Held);
+    assert_eq!(held, 1, "the hold was asked of no second pair");
+    drop(fitted);
+}

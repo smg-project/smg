@@ -131,7 +131,7 @@ impl InProcess {
     ) -> Result<(Decision, Option<Shadowed>), DecisionRefused> {
         let document = self.in_force();
         self.under(&document)
-            .decide_without_lease_beside(maker, now, sides)
+            .decide_without_lease_beside(maker, None, now, sides)
     }
 
     /// [`Loaded::count_sides`] under the document in force, for a case of

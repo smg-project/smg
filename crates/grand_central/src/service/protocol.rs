@@ -35,6 +35,12 @@ pub const PROTOCOL_VERSION: u32 = 3;
 /// and upgrades first.
 pub const PROTOCOL_FLOOR: u32 = PROTOCOL_VERSION - 1;
 
+/// The first protocol version whose gateways hold requests: a session
+/// that speaks it takes a queue ticket. A controller issues no ticket over
+/// an older session, and sheds the request where it would hold it.
+#[cfg(feature = "controller")]
+pub(crate) const TAKES_TICKETS: u32 = 3;
+
 /// The metadata entry a caller states its name in, on a listener that takes
 /// identities as told.
 pub const PRINCIPAL_ENTRY: &str = "x-smg-principal";

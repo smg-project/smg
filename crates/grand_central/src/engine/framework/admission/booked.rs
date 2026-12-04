@@ -15,10 +15,11 @@
 //! once, and a line reads every request that is on its way to its workers.
 //!
 //! A booking is kept by the key of its request ([`Admitted::record`]): a
-//! single request's seed, a pair's lease. The words of the request's
-//! lease end it, a pool at a time and each pool once, whichever word says
-//! so twice. A lease's guard says a word of each side it holds, at its
-//! drop too, so no booking outlives its request.
+//! single request's seed, a pair's lease. The key says which of the two
+//! it is ([`Key`]). The words of the request's lease end it, a pool at a
+//! time and each pool once, whichever word says so twice. A lease's guard
+//! says a word of each side it holds, at its drop too, so no booking
+//! outlives its request.
 
 use std::{
     collections::hash_map::Entry,
@@ -44,7 +45,8 @@ pub(crate) struct Hold {
     /// Whether the admission holds requests (`mode: enforce`). Under
     /// `log-only` it counts what it would hold.
     pub(crate) enforce: bool,
-    /// The part of a line's room this host may use (`share`).
+    /// The part of a line's room this host may use (`share`): the whole
+    /// of it for a host that reads no share.
     pub(crate) share: f64,
     /// The longest a ticket waits, in milliseconds (`queue_timeout_ms`).
     pub(crate) queue_timeout_ms: u32,
@@ -288,15 +290,31 @@ struct Booking {
     pools: u8,
 }
 
+/// The key a booking is kept under: its request's seed, or the number of
+/// its request's lease. The value says which of the two it is. A host
+/// states a request's seed and a store mints a lease's number, so one
+/// number may be both: a booking kept under the one is never found under
+/// the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Key {
+    /// A request's seed: a single request's, and under a controller each
+    /// request's until its lease is filed.
+    Seed(u64),
+    /// The number of a request's lease: a pair's, and under a controller
+    /// each request's from its filing on.
+    Lease(u64),
+}
+
 /// The parts that stand booked under one engine, by the key of each one's
 /// request.
 #[derive(Debug, Default)]
-pub(super) struct Bookings([Mutex<FxHashMap<u64, Booking>>; SHARDS]);
+pub(super) struct Bookings([Mutex<FxHashMap<Key, Booking>>; SHARDS]);
 
 impl Bookings {
-    fn of(&self, key: u64) -> &Mutex<FxHashMap<u64, Booking>> {
-        // A seed's low bits are drawn, and a lease's id counts up.
-        let at = usize::try_from(key % SHARDS as u64).unwrap_or(0);
+    fn of(&self, key: Key) -> &Mutex<FxHashMap<Key, Booking>> {
+        // A seed's low bits are drawn, and a lease's number counts up.
+        let (Key::Seed(number) | Key::Lease(number)) = key;
+        let at = usize::try_from(number % SHARDS as u64).unwrap_or(0);
         &self.0[at % SHARDS]
     }
 }
@@ -325,7 +343,7 @@ impl Admitted {
     /// booking stands under the key already, as under a host that states
     /// one seed for two requests. Its caller ends a booking that is not
     /// kept at once.
-    pub(crate) fn record(&self, key: u64, lines: &Arc<Lines>, part: Part, pools: u8) -> bool {
+    pub(crate) fn record(&self, key: Key, lines: &Arc<Lines>, part: Part, pools: u8) -> bool {
         match self.bookings.of(key).lock().entry(key) {
             Entry::Occupied(_) => false,
             Entry::Vacant(free) => {
@@ -343,7 +361,7 @@ impl Admitted {
     /// its part leaves their lines. A pool ends once, whatever word says
     /// it again, and a key that keeps no booking ends nothing: a lease of
     /// an earlier document's engine, or a request that booked none.
-    pub(crate) fn unbook(&self, key: u64, pools: u8) {
+    pub(crate) fn unbook(&self, key: Key, pools: u8) {
         let mut kept = self.bookings.of(key).lock();
         let Some(booking) = kept.get_mut(&key) else {
             return;
@@ -352,6 +370,31 @@ impl Admitted {
         booking.pools &= !pools;
         if booking.pools == 0 {
             kept.remove(&key);
+        }
+    }
+
+    /// Moves the booking kept under the seed `seed` to the number `lease`
+    /// of its request's lease. A controller keeps a request's booking
+    /// under its seed at the decision ([`Self::record`]). From the filing
+    /// on it keeps it under the lease's number: the words the file tells
+    /// of that lease end it there ([`Self::unbook`]). Nothing moves where
+    /// no booking stands under the seed.
+    ///
+    /// Another request's seed that reads as the lease's number is another
+    /// key ([`Key`]). Its booking stands where it stood, and the words of
+    /// that lease never reach it. A lease whose own number keeps a booking
+    /// already takes no second: the moved one ends at once.
+    #[cfg(feature = "controller")]
+    pub(crate) fn rekey(&self, seed: u64, lease: u64) {
+        let (from, to) = (Key::Seed(seed), Key::Lease(lease));
+        let Some(booking) = self.bookings.of(from).lock().remove(&from) else {
+            return;
+        };
+        match self.bookings.of(to).lock().entry(to) {
+            Entry::Occupied(_) => booking.lines.unbook(booking.part, booking.pools),
+            Entry::Vacant(free) => {
+                free.insert(booking);
+            }
         }
     }
 

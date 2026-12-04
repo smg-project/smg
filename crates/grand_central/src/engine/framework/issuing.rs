@@ -558,7 +558,7 @@ pub(crate) trait Stated {
     /// ([`Targets::book`](crate::engine::decision::Targets::book)).
     #[cfg(feature = "in-process")]
     #[inline(always)]
-    fn booked(&self) -> Option<u64> {
+    fn booked(&self) -> Option<super::admission::booked::Key> {
         None
     }
 }
