@@ -35,7 +35,9 @@ use llm_multimodal::{
 use llm_tokenizer::{Encoding, TokenizerTrait};
 
 use crate::routers::{
-    common::retry::mark_non_retryable, error, grpc::proto_wrapper::VLLM_MROPE_GRID_KEYS,
+    common::{retry::mark_non_retryable, snapshot::WorkerRegistry},
+    error,
+    grpc::proto_wrapper::VLLM_MROPE_GRID_KEYS,
 };
 
 /// The pixel media of a request: its images and its videos. A request
@@ -94,6 +96,27 @@ pub(crate) fn model_media_carries_mrope_grids(
             && ((pixels.images && lays_out_grids(Modality::Image))
                 || (pixels.videos && lays_out_grids(Modality::Video))),
     )
+}
+
+/// Whether the router's own pipeline has a media spec for `model_id`, found
+/// from its `tokenizer` and `config` as preparation finds it
+/// ([`plan::router_spec`]): every gRPC worker of the model in `registry`
+/// reads the spec's encoder input format ([`fleet_reads_format`]).
+pub(crate) fn model_has_router_spec(
+    specs: &ModelRegistry,
+    registry: &WorkerRegistry,
+    model_id: &str,
+    tokenizer: &dyn TokenizerTrait,
+    config: &MultimodalModelConfig,
+) -> bool {
+    let tokenizer = RegistryTokenizer(tokenizer);
+    let metadata = ModelMetadata {
+        model_id,
+        tokenizer: &tokenizer,
+        config: &config.config,
+    };
+    let reads_format = |format| fleet_reads_format(registry, model_id, format);
+    plan::router_spec(specs, &metadata, reads_format).is_some()
 }
 
 /// Bridges the gateway's tokenizer to the model registry's local tokenizer
@@ -170,8 +193,8 @@ pub(crate) use refs::{
     media_refs_pipeline_pin, media_refs_pipeline_pin_of, models_without_media_processing,
     pipeline_admits, plan_has_hints, pool_processes_media_refs,
     registration_lacks_media_processing, resolve_mm_processing_for, worker_accepts_media_refs,
-    worker_applies_hints, worker_supports_ec_transfer, MediaHints, MmProcessing, MmRefsError,
-    GATEWAY_PIPELINE_PROCESSOR,
+    worker_applies_hints, worker_supports_ec_transfer, HintsOutcome, MediaHints, MmProcessing,
+    MmRefsError, GATEWAY_PIPELINE_PROCESSOR,
 };
 #[cfg(test)]
 pub(crate) use refs::{MM_ITEM_HINTS_LABEL, MM_PROCESSOR_LABEL};

@@ -7,6 +7,7 @@ use anyhow::Result;
 use llm_multimodal::{
     registry::{modality_limit_override, ModelRegistryError},
     EncoderInputFormat, FetchSourceKind, MediaContentPart, MediaPartOrder, Modality, ModelMetadata,
+    ModelProcessorSpec, ModelRegistry,
 };
 use llm_tokenizer::{traits::PromptEncoding, TokenizerTrait};
 use openai_protocol::worker::MmProcessingMode;
@@ -490,6 +491,22 @@ impl fmt::Display for DeploymentFault {
 
 impl std::error::Error for DeploymentFault {}
 
+/// The media spec by which the router's own pipeline serves the model of
+/// `metadata`: the spec that matches the model, if the engines that would
+/// receive the request read its encoder input format (`reads_format`).
+/// Without one, the model's placeholders are its workers' own
+/// ([`PlaceholderTokens::worker_only`]). Preparation finds the spec so, and
+/// so does the gateway's family draw.
+pub(crate) fn router_spec<'a>(
+    specs: &'a ModelRegistry,
+    metadata: &ModelMetadata<'_>,
+    reads_format: impl Fn(EncoderInputFormat) -> bool,
+) -> Option<&'a dyn ModelProcessorSpec> {
+    specs
+        .lookup(metadata)
+        .filter(|spec| reads_format(spec.encoder_input_format()))
+}
+
 /// `prepare_placeholder_tokens` with the deployment-wide limit override (the
 /// `SMG_*_MAX_COUNT` variables, read once per process) passed in: a test
 /// passes `|_| None` and holds the spec default under test whatever the shell
@@ -520,11 +537,7 @@ async fn prepare_placeholder_tokens_with_env(
         tokenizer: &registry_tokenizer,
         config: &model_config.config,
     };
-    let Some(spec) = components
-        .model_registry
-        .lookup(&metadata)
-        .filter(|spec| reads_format(spec.encoder_input_format()))
-    else {
+    let Some(spec) = router_spec(&components.model_registry, &metadata, reads_format) else {
         anyhow::ensure!(
             components.processing != MmProcessingMode::Router,
             RequestRefusal(format!(

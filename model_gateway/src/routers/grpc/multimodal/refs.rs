@@ -388,13 +388,37 @@ pub(crate) enum MediaHints {
     None,
     /// The hints keep the gateway's pipeline. The request is pinned to
     /// SGLang, whose workers apply no hints, or an image sets a `detail`,
-    /// for which a reference has no field.
-    KeepPipeline,
+    /// for which a reference has no field. `router_preprocesses` tells if
+    /// that pipeline preprocesses every modality of the plan
+    /// ([`router_preprocesses`]).
+    KeepPipeline { router_preprocesses: bool },
     /// The hints go with the references if every worker of the model that
     /// processes references applies them, and one of them may take the plan
     /// (`pin`). A plan pinned to the gateway's pipeline needs every one of
-    /// them on it ([`fleet_applies_hints`]).
-    IfFleetApplies(PipelinePin),
+    /// them on it ([`fleet_applies_hints`]). If not, they keep the
+    /// gateway's pipeline, as for [`Self::KeepPipeline`].
+    IfFleetApplies {
+        pin: PipelinePin,
+        router_preprocesses: bool,
+    },
+}
+
+/// What preparation does with a request's hints under `--mm-processing
+/// worker` ([`MediaHints::outcome`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HintsOutcome {
+    /// The request forwards its references, with its hints if it has some.
+    Forward,
+    /// The hints keep the gateway's own pipeline, which preprocesses every
+    /// modality of the plan. The pipeline serves the request only if it has
+    /// a media spec for the model ([`router_spec`](super::plan::router_spec)).
+    /// If it has none, preparation refuses the request with
+    /// `HintUnsupported`.
+    Pipeline,
+    /// The hints keep the gateway's own pipeline, which does not preprocess
+    /// a modality of the plan: preparation refuses the request with
+    /// `HintUnsupported`.
+    Refused,
 }
 
 impl MediaHints {
@@ -402,21 +426,42 @@ impl MediaHints {
     /// request that can run on SGLang alone if `pins_sglang`.
     pub(crate) fn of(plan: &MediaPlan, pin: PipelinePin, pins_sglang: bool) -> Self {
         if !plan_has_hints(plan) {
-            Self::None
-        } else if pins_sglang || plan_sets_image_detail(plan) {
-            Self::KeepPipeline
+            return Self::None;
+        }
+        let router_preprocesses = router_preprocesses(plan);
+        if pins_sglang || plan_sets_image_detail(plan) {
+            Self::KeepPipeline {
+                router_preprocesses,
+            }
         } else {
-            Self::IfFleetApplies(pin)
+            Self::IfFleetApplies {
+                pin,
+                router_preprocesses,
+            }
         }
     }
 
-    /// Whether the hints keep the gateway's own pipeline for a request to
-    /// `model_id`.
-    pub(crate) fn keep_pipeline(self, registry: &WorkerRegistry, model_id: &str) -> bool {
-        match self {
-            Self::None => false,
-            Self::KeepPipeline => true,
-            Self::IfFleetApplies(pin) => !fleet_applies_hints(registry, model_id, pin),
+    /// What preparation does with the hints of a request to `model_id`.
+    pub(crate) fn outcome(self, registry: &WorkerRegistry, model_id: &str) -> HintsOutcome {
+        let router_preprocesses = match self {
+            Self::None => return HintsOutcome::Forward,
+            Self::KeepPipeline {
+                router_preprocesses,
+            } => router_preprocesses,
+            Self::IfFleetApplies {
+                pin,
+                router_preprocesses,
+            } => {
+                if fleet_applies_hints(registry, model_id, pin) {
+                    return HintsOutcome::Forward;
+                }
+                router_preprocesses
+            }
+        };
+        if router_preprocesses {
+            HintsOutcome::Pipeline
+        } else {
+            HintsOutcome::Refused
         }
     }
 }
@@ -577,17 +622,17 @@ pub(crate) fn media_refs_pipeline_pin_of(plan: &MediaPlan) -> PipelinePin {
     }
 }
 
-/// Whether the router's own pipeline can serve `plan` for a vLLM worker: it has
-/// a spec for the model, and every modality is one it preprocesses for that
-/// runtime (audio is the worker's own processor's alone). Checked before the
-/// hint fallback, so a request the pipeline would refuse at worker selection
-/// keeps the cheap refusal instead of a fetch and a decode first.
-fn router_serves(plan: &MediaPlan, placeholders: &PlaceholderTokens) -> bool {
-    !placeholders.is_worker_only()
-        && plan
-            .modalities()
-            .iter()
-            .all(|&modality| runtime_supports_modality(RuntimeType::Vllm, modality))
+/// Whether the router's own pipeline preprocesses every modality of `plan`
+/// for a vLLM worker (audio is the worker's own processor's alone). With a
+/// spec for the model ([`router_spec`](super::plan::router_spec)), the
+/// pipeline then serves the plan.
+/// Checked before the hint fallback ([`MediaHints::outcome`]), so a request
+/// the pipeline would refuse at worker selection keeps the cheap refusal
+/// instead of a fetch and a decode first.
+fn router_preprocesses(plan: &MediaPlan) -> bool {
+    plan.modalities()
+        .iter()
+        .all(|&modality| runtime_supports_modality(RuntimeType::Vllm, modality))
 }
 
 /// Under worker-side placement, a model whose registered workers include none
@@ -649,30 +694,34 @@ pub(crate) fn resolve_mm_processing_for(
             // process the image at the default. So does one of a request
             // pinned to SGLang, whose workers apply no hints.
             let pin = media_refs_pipeline_pin(plan, placeholders);
-            if MediaHints::of(plan, pin, pins_sglang).keep_pipeline(registry, model_id) {
-                if !router_serves(plan, placeholders) {
+            // The pipeline serves the plan only with a spec for the model.
+            match MediaHints::of(plan, pin, pins_sglang).outcome(registry, model_id) {
+                HintsOutcome::Pipeline if !placeholders.is_worker_only() => {
+                    (MmProcessing::Router, "hint_fallback")
+                }
+                HintsOutcome::Pipeline | HintsOutcome::Refused => {
                     return Err(MmRefsError::HintUnsupported);
                 }
-                (MmProcessing::Router, "hint_fallback")
-            } else {
-                // A family the engine's processor does not expand still
-                // forwards when every media-processing worker of the model
-                // runs the gateway's own pipeline; selection then places the
-                // request on those workers only.
-                let pipeline_fleet = plan_needs_gateway_pipeline(plan, placeholders)
-                    && fleet_runs_gateway_pipeline(registry, model_id);
-                ensure_worker_expandable(plan, placeholders, pipeline_fleet)?;
-                ensure_fleet_processes_media_refs(registry, model_id)?;
-                (
-                    MmProcessing::Worker,
-                    if hinted {
-                        "hints_forwarded"
-                    } else if pipeline_fleet {
-                        "pipeline_workers"
-                    } else {
-                        "config"
-                    },
-                )
+                HintsOutcome::Forward => {
+                    // A family the engine's processor does not expand still
+                    // forwards when every media-processing worker of the
+                    // model runs the gateway's own pipeline; selection then
+                    // places the request on those workers only.
+                    let pipeline_fleet = plan_needs_gateway_pipeline(plan, placeholders)
+                        && fleet_runs_gateway_pipeline(registry, model_id);
+                    ensure_worker_expandable(plan, placeholders, pipeline_fleet)?;
+                    ensure_fleet_processes_media_refs(registry, model_id)?;
+                    (
+                        MmProcessing::Worker,
+                        if hinted {
+                            "hints_forwarded"
+                        } else if pipeline_fleet {
+                            "pipeline_workers"
+                        } else {
+                            "config"
+                        },
+                    )
+                }
             }
         }
         MmProcessingMode::Auto => {

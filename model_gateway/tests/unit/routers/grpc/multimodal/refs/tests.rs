@@ -1214,14 +1214,15 @@ fn a_hinted_plan_carries_the_requests_video_rate_on_each_clip_without_one() {
 
 /// The gateway's family draw reads a request's hints by the rule that
 /// preparation applies under `worker` placement ([`MediaHints`]). For each
-/// fleet and plan, preparation forwards the references exactly where the
-/// draw finds that the hints do not keep the router's pipeline. The engine's
+/// model spec, fleet and plan, preparation forwards the references exactly
+/// where the draw finds that the hints do not keep the router's pipeline.
+/// Where they keep it, preparation preprocesses the request if the model
+/// has a spec, and refuses it with `HintUnsupported` if not. The engine's
 /// processor expands these plans, so the pin of the plan alone, which the
 /// draw reads, is the pin that preparation reads.
 #[test]
 fn the_draw_reads_a_requests_hints_as_preparation_does() {
     let components = components(MmProcessingMode::Worker);
-    let placeholders = image_and_video_placeholders();
     let detailed = plan(vec![MediaContentPart::ImageUrl {
         url: "https://a/1.png".to_string().into(),
         detail: Some(ImageDetail::Low),
@@ -1250,36 +1251,53 @@ fn the_draw_reads_a_requests_hints_as_preparation_does() {
             ]),
         ),
     ];
-    let mut forwarded = 0;
-    for (fleet_name, fleet) in &fleets {
-        for (plan_name, plan, pins_sglang) in &plans {
-            let resolved = resolve_mm_processing_for(
-                &components,
-                fleet,
-                MODEL,
-                plan,
-                &placeholders,
-                *pins_sglang,
-            )
-            .expect("resolves");
-            assert_eq!(
-                media_refs_pipeline_pin_of(plan),
-                media_refs_pipeline_pin(plan, &placeholders),
-                "{plan_name}"
-            );
-            let hints = MediaHints::of(plan, media_refs_pipeline_pin_of(plan), *pins_sglang);
-            let forwards = !hints.keep_pipeline(fleet, MODEL);
-            assert_eq!(
-                resolved == MmProcessing::Worker,
-                forwards,
-                "{fleet_name}, {plan_name}"
-            );
-            forwarded += usize::from(forwards);
+    let specs = [
+        ("a spec", image_and_video_placeholders()),
+        ("no spec", PlaceholderTokens::worker_only()),
+    ];
+    let (mut forwarded, mut preprocessed, mut refused) = (0, 0, 0);
+    for (spec_name, placeholders) in &specs {
+        for (fleet_name, fleet) in &fleets {
+            for (plan_name, plan, pins_sglang) in &plans {
+                let resolved = resolve_mm_processing_for(
+                    &components,
+                    fleet,
+                    MODEL,
+                    plan,
+                    placeholders,
+                    *pins_sglang,
+                );
+                assert_eq!(
+                    media_refs_pipeline_pin_of(plan),
+                    media_refs_pipeline_pin(plan, placeholders),
+                    "{spec_name}, {plan_name}"
+                );
+                let hints = MediaHints::of(plan, media_refs_pipeline_pin_of(plan), *pins_sglang);
+                let outcome = hints.outcome(fleet, MODEL);
+                let has_spec = !placeholders.is_worker_only();
+                let agrees = match (outcome, &resolved) {
+                    (HintsOutcome::Forward, Ok(MmProcessing::Worker)) => true,
+                    (HintsOutcome::Pipeline, Ok(MmProcessing::Router)) => has_spec,
+                    (HintsOutcome::Pipeline, Err(MmRefsError::HintUnsupported)) => !has_spec,
+                    (HintsOutcome::Refused, Err(MmRefsError::HintUnsupported)) => true,
+                    _ => false,
+                };
+                assert!(
+                    agrees,
+                    "{spec_name}, {fleet_name}, {plan_name}: {outcome:?}, {resolved:?}"
+                );
+                match resolved {
+                    Ok(MmProcessing::Worker) => forwarded += 1,
+                    Ok(MmProcessing::Router) => preprocessed += 1,
+                    Err(_) => refused += 1,
+                }
+            }
         }
     }
     // Plain media goes out under both fleets, and hints only to the fleet
-    // that applies them.
-    assert_eq!(forwarded, 3);
+    // that applies them. The other hinted plans keep the router's pipeline,
+    // which refuses them without a spec.
+    assert_eq!((forwarded, preprocessed, refused), (6, 5, 5));
 }
 
 /// A hinted request pinned to SGLang (a LoRA adapter, scoring) stays with

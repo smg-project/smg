@@ -28,7 +28,7 @@ use axum::{
 };
 use dashmap::{mapref::entry::Entry, DashMap};
 use llm_multimodal::ModelRegistry;
-use llm_tokenizer::registry::TokenizerRegistry;
+use llm_tokenizer::{registry::TokenizerRegistry, TokenizerTrait};
 use openai_protocol::{
     chat::ChatCompletionRequest,
     classify::ClassifyRequest,
@@ -82,8 +82,9 @@ use crate::{
             },
             multimodal::{
                 media_plan_chat, media_plan_messages, media_refs_pipeline_pin_of, mm_settings,
-                model_media_carries_mrope_grids, worker_language_model_only, MediaHints, MediaPlan,
-                MultimodalConfigRegistry, PixelMedia,
+                model_has_router_spec, model_media_carries_mrope_grids, worker_language_model_only,
+                HintsOutcome, MediaHints, MediaPlan, MultimodalConfigRegistry,
+                MultimodalModelConfig, PixelMedia,
             },
             regular::stages::{
                 decisions::supports_worker as supports_decisions_worker,
@@ -395,26 +396,64 @@ impl MediaGrids {
     }
 }
 
+/// What the family draw reads of a model's media spec.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpecRead<T> {
+    /// The answer read from the model's tokenizer and cached config.
+    Read(T),
+    /// The model's config loads, so the draw cannot read it yet.
+    Loading,
+    /// The draw cannot read the config, and starts no load to change that:
+    /// the gateway has no media specs, the model has no tokenizer entry, or
+    /// its config failed to load.
+    Unknown,
+}
+
 impl MediaSpecs {
     /// What the draw knows of whether the `pixels` of a request to
     /// `model_id` carry mRoPE grids ([`model_media_carries_mrope_grids`]). If
     /// the model's config is not cached, this starts a load of it
     /// ([`Self::load_config`]).
     fn grids(&self, model_id: &str, pixels: PixelMedia) -> MediaGrids {
-        // The tokenizer entry, found as the gRPC pipeline finds it.
+        let grids = self.read(model_id, |tokenizer, config| {
+            model_media_carries_mrope_grids(&self.specs, model_id, tokenizer, config, pixels)
+        });
+        match grids {
+            SpecRead::Read(grids) => grids.map_or(MediaGrids::Unknown, MediaGrids::Known),
+            SpecRead::Loading => MediaGrids::Loading,
+            SpecRead::Unknown => MediaGrids::Unknown,
+        }
+    }
+
+    /// Whether the router's own pipeline has a media spec for `model_id`
+    /// whose encoder input format the model's gRPC workers in `registry`
+    /// read ([`model_has_router_spec`]). If the model's config is not
+    /// cached, this starts a load of it ([`Self::load_config`]).
+    fn router_spec(&self, registry: &WorkerRegistry, model_id: &str) -> SpecRead<bool> {
+        self.read(model_id, |tokenizer, config| {
+            model_has_router_spec(&self.specs, registry, model_id, tokenizer, config)
+        })
+    }
+
+    /// `read` of the tokenizer and cached config of `model_id`, found as the
+    /// gRPC pipeline finds them. If the config is not cached, this starts a
+    /// load of it ([`Self::load_config`]).
+    fn read<T>(
+        &self,
+        model_id: &str,
+        read: impl FnOnce(&dyn TokenizerTrait, &MultimodalModelConfig) -> T,
+    ) -> SpecRead<T> {
         let entry = self
             .tokenizers
             .get_by_name(model_id)
             .or_else(|| self.tokenizers.get_by_id(model_id));
         let Some(entry) = entry else {
-            return MediaGrids::Unknown;
+            return SpecRead::Unknown;
         };
         let Some(config) = self.configs.get(&entry.id) else {
             return self.load_config(&entry.id, &entry.source);
         };
-        let tokenizer = entry.tokenizer.as_ref();
-        model_media_carries_mrope_grids(&self.specs, model_id, tokenizer, &config, pixels)
-            .map_or(MediaGrids::Unknown, MediaGrids::Known)
+        SpecRead::Read(read(entry.tokenizer.as_ref(), &config))
     }
 
     /// Starts a load of the config of tokenizer `id` from `source`, as the
@@ -422,12 +461,12 @@ impl MediaSpecs {
     /// `Loading` while a load runs, and `Unknown` after a load failed or
     /// when no runtime can run one. The load runs in the background, so no
     /// request waits on it.
-    fn load_config(&self, id: &str, source: &str) -> MediaGrids {
+    fn load_config<T>(&self, id: &str, source: &str) -> SpecRead<T> {
         let load = match self.loads.get(id) {
             Some(load) => *load,
             None => {
                 let Ok(runtime) = Handle::try_current() else {
-                    return MediaGrids::Unknown;
+                    return SpecRead::Unknown;
                 };
                 match self.loads.entry(id.to_string()) {
                     Entry::Occupied(load) => *load.get(),
@@ -440,8 +479,8 @@ impl MediaSpecs {
             }
         };
         match load {
-            ConfigLoad::Running => MediaGrids::Loading,
-            ConfigLoad::Failed => MediaGrids::Unknown,
+            ConfigLoad::Running => SpecRead::Loading,
+            ConfigLoad::Failed => SpecRead::Unknown,
         }
     }
 
@@ -535,6 +574,16 @@ impl Gateway {
         self.media_specs
             .as_ref()
             .map_or(MediaGrids::Unknown, |media| media.grids(model_id, pixels))
+    }
+
+    /// What the draw reads of whether the router's own pipeline has a media
+    /// spec for `model_id` ([`MediaSpecs::router_spec`]).
+    fn router_spec(&self, model_id: &str) -> SpecRead<bool> {
+        self.media_specs
+            .as_ref()
+            .map_or(SpecRead::Unknown, |media| {
+                media.router_spec(&self.worker_registry, model_id)
+            })
     }
 
     /// The gateway with its message threads in a store bounded as the
@@ -791,6 +840,11 @@ impl Gateway {
         epd: EpdDemand,
         takes: impl Fn(RoutingPool, &dyn Worker) -> bool,
     ) -> Option<Arc<dyn RouterTrait>> {
+        // With one family or none, the registered weights decide, as before,
+        // and the draw reads no worker.
+        if registered.iter().filter(|weight| **weight > 0).count() <= 1 {
+            return self.pick_router_by_weights(registered);
+        }
         // A router reads the model by its canonical id, not by the alias
         // that the request can name. So the draw asks the engine and the
         // media specs by that id too. It resolves the alias only if it asks.
@@ -815,6 +869,21 @@ impl Gateway {
             }
         };
         let vision = pixels.any();
+        // Under `--mm-processing worker`, the items' hints can keep the
+        // gateway's own media pipeline (`MediaHints`). Preparation refuses
+        // the request with `400` if that pipeline cannot serve it: it does
+        // not preprocess a modality of the request, or it has no media spec
+        // for the model. Every gRPC router prepares the request in the same
+        // way, so then no gRPC family takes it.
+        let hinted = if self.forwards_media_refs {
+            hints.outcome(&self.worker_registry, canonical_model_id())
+        } else {
+            HintsOutcome::Forward
+        };
+        let spec =
+            (hinted == HintsOutcome::Pipeline).then(|| self.router_spec(canonical_model_id()));
+        let pipeline_refuses =
+            hinted == HintsOutcome::Refused || spec == Some(SpecRead::Read(false));
         // Under Grand Central the EPD router refuses a request with media if
         // the policy spec in force binds the model no encode plan.
         let engine = self
@@ -822,6 +891,7 @@ impl Gateway {
             .as_ref()
             .and_then(|policies| policies.engine());
         let epd = match epd {
+            EpdDemand::PairAndEncoder { .. } if pipeline_refuses => EpdDemand::GrpcRefused,
             EpdDemand::PairAndEncoder { .. }
                 if engine.is_some_and(|engine| {
                     !engine_binds_encode_plan(engine, canonical_model_id())
@@ -861,8 +931,7 @@ impl Gateway {
         // the gateway's own pipeline.
         let refs = media
             && (self.prepared_input
-                || (self.forwards_media_refs
-                    && !hints.keep_pipeline(&self.worker_registry, canonical_model_id())));
+                || (self.forwards_media_refs && hinted == HintsOutcome::Forward));
         // Whether the EPD router uses an overloaded encode worker when it
         // has no other. Only a request with media asks.
         let overloaded = media
@@ -964,14 +1033,17 @@ impl Gateway {
         for can_serve in checks {
             let weights = weights_of(can_serve, &|| media_grids().assumed());
             // While the config loads, the draw cannot tell if a decode worker
-            // that does not take grids can serve the media. If that changes
-            // the weights, each family that can serve gets its registered
-            // weight, so no more requests fail than in a draw by registered
-            // workers. Here a stalled worker can serve, and the media carry
-            // no grids.
-            if matches!(grids.get(), Some(MediaGrids::Loading))
-                && weights != weights_of(can_serve, &|| false)
-            {
+            // that does not take grids can serve the media, or if the
+            // gateway's own pipeline can serve a request whose hints keep it.
+            // If that changes the weights, each family that can serve gets
+            // its registered weight, so no more requests fail than in a draw
+            // by registered workers. Here a stalled worker can serve, the
+            // media carry no grids, and the pipeline serves the request.
+            let grids_load = matches!(grids.get(), Some(MediaGrids::Loading))
+                && weights != weights_of(can_serve, &|| false);
+            let spec_load = spec == Some(SpecRead::Loading)
+                && weights != EpdDemand::GrpcRefused.admit(&weights);
+            if grids_load || spec_load {
                 let serving = weights_of(routable_but_for_veto, &|| false);
                 let shares: [usize; ROUTER_FAMILIES.len()] =
                     std::array::from_fn(|i| if serving[i] > 0 { registered[i] } else { 0 });
@@ -4368,8 +4440,19 @@ mod tests {
             "max_long_side_pixel": 504,
         }});
         for (lora, hints) in [
-            (None, MediaHints::IfFleetApplies(PipelinePin::Any)),
-            (Some("adapter"), MediaHints::KeepPipeline),
+            (
+                None,
+                MediaHints::IfFleetApplies {
+                    pin: PipelinePin::Any,
+                    router_preprocesses: true,
+                },
+            ),
+            (
+                Some("adapter"),
+                MediaHints::KeepPipeline {
+                    router_preprocesses: true,
+                },
+            ),
         ] {
             let mut request =
                 json!({"model": "m", "messages": [{"role": "user", "content": [hinted.clone()]}]});
@@ -4716,18 +4799,22 @@ mod tests {
             ),
             (WorkerType::Prefill, MM_ITEM_HINTS_LABEL, "true"),
         ];
+        let keep = |router_preprocesses| MediaHints::KeepPipeline {
+            router_preprocesses,
+        };
+        let if_fleet_applies = MediaHints::IfFleetApplies {
+            pin: PipelinePin::Any,
+            router_preprocesses: true,
+        };
+        // The gateway has no media specs, so the draw cannot tell if the
+        // pipeline has a spec for the model, and takes it to have one. A
+        // pipeline that does not preprocess a modality of the request
+        // refuses it, so no gRPC family takes it.
         for (hints, prefill, media) in [
-            (MediaHints::KeepPipeline, &[][..], "grpc_epd"),
-            (
-                MediaHints::IfFleetApplies(PipelinePin::Any),
-                &[][..],
-                "grpc_epd",
-            ),
-            (
-                MediaHints::IfFleetApplies(PipelinePin::Any),
-                &applies_hints[..],
-                "http",
-            ),
+            (keep(true), &[][..], "grpc_epd"),
+            (keep(false), &[][..], "http"),
+            (if_fleet_applies, &[][..], "grpc_epd"),
+            (if_fleet_applies, &applies_hints[..], "http"),
         ] {
             let mut gateway = Gateway::new(Arc::new(WorkerRegistry::new()));
             gateway.forwards_media_refs = true;
@@ -4787,6 +4874,81 @@ mod tests {
             let fleet = ("and an available one with no media processor", encoder);
             assert_drawn(&gateway, image, fleet, &[("grpc_epd", 0.8), ("http", 0.2)]);
         }
+    }
+
+    /// Under `--mm-processing worker`, hints that keep the gateway's own
+    /// pipeline need a media spec for the model: without one, preparation
+    /// refuses the request with `400` in every gRPC router. The fleet: 1
+    /// ready and 1 not-ready HTTP worker, a vLLM EPD fleet whose workers
+    /// process no references, and a gRPC regular worker. While the model's
+    /// config loads, the draw cannot tell, so a hinted image goes to each
+    /// family by its registered workers, as in a draw by registered workers.
+    /// When the load ends, the hinted image of a model with no spec goes to
+    /// HTTP. So does that of a Muse Spark model, whose spec the vLLM workers
+    /// do not read. That of a `llava` model goes to each family by its
+    /// workers that can serve. A request that names the model's alias reads
+    /// the same spec. Text goes by those workers all along. While the config
+    /// loads, a draw that gives no gRPC family weight does not change: a
+    /// stalled gRPC worker gets no hinted image.
+    #[tokio::test]
+    async fn a_hinted_image_goes_to_no_grpc_family_if_the_pipeline_has_no_spec() {
+        use crate::routers::common::placement::PipelinePin;
+
+        let hinted = EpdDemand::PairAndEncoder {
+            pixels: AN_IMAGE,
+            samples: 1,
+            hints: MediaHints::IfFleetApplies {
+                pin: PipelinePin::Any,
+                router_preprocesses: true,
+            },
+        };
+        let by_registered = [
+            ("http", 2.0 / 6.0),
+            ("grpc_epd", 3.0 / 6.0),
+            ("grpc", 1.0 / 6.0),
+        ];
+        let by_serving = [("http", 0.2), ("grpc_epd", 0.6), ("grpc", 0.2)];
+        for (model_type, spec, image) in [
+            ("gpt2", false, &[("http", 1.0)][..]),
+            ("muse_spark", false, &[("http", 1.0)]),
+            ("llava", true, &by_serving[..]),
+        ] {
+            let model = model_dir(Some(model_type));
+            let mut gateway = media_spec_gateway(model.path()).await;
+            gateway.forwards_media_refs = true;
+            let workers = [
+                (HTTP, WorkerType::Regular, Serving::Yes),
+                (HTTP, WorkerType::Regular, Serving::NotReady),
+                (GRPC, WorkerType::Regular, Serving::Yes),
+            ];
+            let gateway = named_families_over(gateway, &workers);
+            register_vllm_epd_labelled(&gateway, "true", &[], &[]);
+            let fleet = format!("{model_type} while its config loads");
+            assert_drawn(&gateway, hinted, &fleet, &by_registered);
+            assert_eq!(gateway.router_spec("m"), SpecRead::Loading, "{model_type}");
+            assert_drawn(&gateway, EpdDemand::Pair, &fleet, &by_serving);
+            config_loads_end(&gateway).await;
+            assert_eq!(
+                gateway.router_spec("m"),
+                SpecRead::Read(spec),
+                "{model_type}"
+            );
+            let fleet = format!("{model_type} once its config load ended");
+            assert_drawn(&gateway, hinted, &fleet, image);
+            assert_drawn_for(&gateway, "alias", hinted, &fleet, image);
+            assert_drawn(&gateway, EpdDemand::Pair, &fleet, &by_serving);
+        }
+        let model = model_dir(Some("gpt2"));
+        let mut gateway = media_spec_gateway(model.path()).await;
+        gateway.forwards_media_refs = true;
+        let workers = [
+            (HTTP, WorkerType::Regular, Serving::Yes),
+            (GRPC, WorkerType::Regular, Serving::Stalled),
+        ];
+        let gateway = named_families_over(gateway, &workers);
+        let fleet = "a stalled gRPC worker while the config loads";
+        assert_drawn(&gateway, hinted, fleet, &[("http", 1.0)]);
+        assert_eq!(gateway.router_spec("m"), SpecRead::Loading);
     }
 
     /// A gRPC regular worker and the prefill worker of a gRPC PD pair run
