@@ -358,7 +358,7 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
   A send told across the end of a push that changes its settings misses it.
 
 - **Two rarer sends count on too.**
-  One is decided ahead of a membership change that names its worker and sent behind it, as across a leave and a return or a resize.
+  One is decided ahead of a membership change that names its worker and sent behind it: a leave and a return, or a resize.
   The other is told across the end of a push that states the first line and keeps the tally's settings.
 
 - **Each of those two stands** until its worker's next report, or its next membership change.
