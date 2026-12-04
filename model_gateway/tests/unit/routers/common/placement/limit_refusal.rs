@@ -368,6 +368,74 @@ fn a_request_larger_than_a_whole_budget_is_answered_429_with_no_hint() {
     assert!(fits.is_ok(), "a body of the whole budget passes");
 }
 
+/// A gateway of two regular workers whose engine runs the stock single
+/// document, whose one profile takes turns: under `limits`, the limits of
+/// its one admission, or under no admission.
+fn turns_under(limits: Option<serde_json::Value>) -> (WorkerRegistry, PolicyRegistry) {
+    let registry = pd_registry(&[
+        ("http://w:1", WorkerType::Regular, None),
+        ("http://w:2", WorkerType::Regular, None),
+    ]);
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let document = PolicySpec::preset("round_robin").expect("a stock preset");
+    let spec = match limits {
+        Some(limits) => limited_by(document, limits),
+        None => AppliedSpec::validate(&document).expect("a valid document"),
+    };
+    engine_on(&policies, spec);
+    (registry, policies)
+}
+
+/// A limit beside a pick leaves a plain single request to the pick. The
+/// stock document's one profile takes turns, and its binding's admission
+/// states a limit in `enforce` and no line: four tokens a minute. The
+/// requests the limit passes take the rotation's turns over the two
+/// workers, as the same requests do through a gateway under no admission,
+/// and their placements tell the engine their end as little as those do.
+///
+/// A body over the whole budget is refused for good, and a body over what
+/// is left is refused with a hint. Neither takes a turn of the list: the
+/// request behind each goes to the worker whose turn it is. The limit
+/// counts each request it passed once, and each refusal once.
+#[test]
+fn a_limit_beside_a_pick_leaves_a_request_to_the_rotations_turn() {
+    let limited = turns_under(Some(enforced("tokens_per_minute", 4)));
+    let free = turns_under(None);
+    let asked = |gateway: &(WorkerRegistry, PolicyRegistry), tokens: u32| {
+        single_asked(gateway, || Stated::nothing().sized(tokens))
+            .map(|placed| (placed.worker().url().to_owned(), placed.tells_end()))
+    };
+    let (mut here, mut there) = (Vec::new(), Vec::new());
+    for (tokens, passes) in [
+        (1, true),
+        (5, false),
+        (1, true),
+        (1, true),
+        (2, false),
+        (1, true),
+    ] {
+        if passes {
+            here.push(asked(&limited, tokens).expect("the budget has room"));
+            there.push(asked(&free, tokens).expect("no limit stands"));
+        } else {
+            let Err(verdict) = asked(&limited, tokens) else {
+                panic!("a body of {tokens} is over the budget");
+            };
+            let answer = refusal(*verdict);
+            assert_eq!(hint(&answer).is_some(), tokens <= 4, "{tokens}");
+        }
+    }
+    for placed in [&here, &there] {
+        let turns: Vec<_> = placed.iter().map(|(url, _)| url.as_str()).collect();
+        assert_ne!(turns[0], turns[1], "{turns:?}");
+        assert_eq!(turns[..2], turns[2..], "the rotation's turns: {turns:?}");
+    }
+    let ends = |placed: &[(String, bool)]| placed.iter().map(|(_, end)| *end).collect::<Vec<_>>();
+    assert_eq!(ends(&here), ends(&there), "as under no admission");
+    let counted = counted_as(&limited.1, "refused");
+    assert_eq!(counted, [4, 2], "one count a request passed and a refusal");
+}
+
 /// Under a limit in `enforce` a pair that waits for a prefill's slot is
 /// not refused by its own charge. Two requests a minute pass, and the
 /// second pair takes the last unit as it arrives. The run at the queue's
