@@ -1792,7 +1792,8 @@ impl Places {
 /// beside these ([`Made::matched`]), and a debug build holds its made
 /// facts to the same binding ([`Made::found_alike`]). A draw ahead of a
 /// making reads these alone, under a view that shows no header
-/// ([`drawn_ahead`]).
+/// ([`drawn_ahead`]), and so does a pick ahead of one
+/// ([`picked_by_request`]).
 #[inline]
 fn matched_of<'a>(request: &PlaceRequest<'a>) -> RequestFacts<'a> {
     let prompt = request.prompt;
@@ -3509,13 +3510,21 @@ fn worker_picked<'l>(
 /// ([`DecisionRefused::Faulted`]).
 ///
 /// Every other request is asked as under any document. One that is not
-/// plain is asked a decision at once ([`single`]), and so is one that
-/// states a rule: where its rule is asked is its call's asks' to say. One
-/// whose pick keeps nobody is asked its first decision behind the pick
-/// ([`behind_pick`]), which asks no pick again: a rotation hands a request
-/// one turn of its list. The pick names no place of a model whose place
-/// is a charged one: such a request is charged and picked behind it
-/// ([`charged_ahead`]).
+/// plain is asked a decision at once ([`single`]). One that states a rule
+/// is asked its decision ahead of this ask, by the call's own test
+/// ([`placed_under`]), and never comes here: where its rule is asked is
+/// its call's asks' to say. One whose pick keeps nobody is asked its
+/// first decision behind the pick ([`behind_pick`]), which asks no pick
+/// again: a rotation hands a request one turn of its list. The pick names
+/// no place of a model whose place is a charged one: such a request is
+/// charged and picked behind it ([`charged_ahead`]).
+///
+/// A model whose requests find their bindings by their own facts has no
+/// word of its list, so its request is named no pick here. Under a
+/// document that picks each of its single places but for its binding's
+/// match, such a request is picked under the binding it finds
+/// ([`picked_by_request`]). No place of such a document is a charged
+/// one.
 ///
 /// A request that states a budget has the budget's instant read ahead of
 /// the pick, where its first ask reads it under any document
@@ -3530,8 +3539,8 @@ fn place_ahead<'a>(
     request: &PlaceRequest<'a>,
     list: LentList<'_>,
 ) -> Result<Placement<'a>, Unplaced> {
-    let unruled = request.admits.is_none();
-    let Some(plain) = plain_of(request, &[], None).filter(|_| unruled) else {
+    debug_assert!(request.admits.is_none(), "a rule is asked of a decision");
+    let Some(plain) = plain_of(request, &[], None) else {
         return single(engine, request, Some(list), &mut Call::default());
     };
     let began = (request.budget_micros != 0).then(Instant::now);
@@ -3546,12 +3555,75 @@ fn place_ahead<'a>(
             |_, _, _| true,
         ))
     });
-    let Ahead::Place(pick) = pick.map_err(Unplaced::Refused)? else {
-        return behind_pick(engine, request, list, began);
+    let pick = match pick.map_err(Unplaced::Refused)? {
+        Ahead::Place(pick) => pick,
+        // No pick by the list's word. Under a document that picks each
+        // single place but for its match, the binding the request's own
+        // facts find names the pick. Under any other, and where that
+        // pick keeps nobody too, the request is asked its decision.
+        Ahead::Bare | Ahead::Made => {
+            let found = if engine.document.picked_by_request {
+                picked_by_request(engine, request, list)?
+            } else {
+                None
+            };
+            let Some(pick) = found else {
+                return behind_pick(engine, request, list, began);
+            };
+            pick
+        }
     };
     let worker = worker_picked(engine, Some(list), pick).ok_or(Unplaced::NoWorkers)?;
     let label = engine.label_at(pick.profile);
     Ok(Placement::alone(Arc::clone(worker), label))
+}
+
+/// The pick of a plain single request over `list` whose list's word
+/// named none ([`place_ahead`]), under a document that picks each of its
+/// single places but for its binding's match
+/// ([`InForce::picked_by_request`](super::document::InForce::picked_by_request)).
+/// A model whose requests find their bindings by their own facts has no
+/// word of its list. The binding is found by what a match reads of the
+/// request, with no request made ([`matched_of`]), by the one lookup a
+/// decision of those facts runs, and one pick of that binding's profile
+/// is the request's whole answer, as the pick of a list's word is
+/// ([`Loaded::pick_ahead`]). Its caller places the pick where it places
+/// the word's.
+///
+/// `None` where the list's word stands: the pick it named kept nobody,
+/// and the request is asked its first decision behind that pick
+/// ([`behind_pick`]), as under any document. `None` too for a request no
+/// binding takes, and for one whose pick here keeps nobody: that
+/// decision asks no pick again.
+///
+/// The lookup and the pick run under the engine's catch, as the pick of
+/// a list's word does. Out of line: that pick holds none of this.
+#[inline(never)]
+fn picked_by_request(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'_>,
+    list: LentList<'_>,
+) -> Result<Option<AlonePick>, Unplaced> {
+    let pick = engine.caught(|| {
+        let members = engine.members_of(list);
+        let spec = &engine.document.spec;
+        if members.alone(spec, request.model).is_some() {
+            return Ok(None);
+        }
+        let facts = matched_of(request);
+        let Some(profile) = spec.engine().drawn_profile_of(&facts) else {
+            return Ok(None);
+        };
+        let eligible = |state: RoutingState| state.eligible();
+        let position = engine.pick_ahead(profile, members, eligible);
+        let place = position.and_then(|position| u32::try_from(position).ok());
+        Ok(place.map(|place| AlonePick {
+            place,
+            profile: profile.0,
+            generation: spec.generation(),
+        }))
+    });
+    pick.map_err(Unplaced::Refused)
 }
 
 /// The first decision of a call whose pick ahead of it kept nobody
@@ -4639,13 +4711,22 @@ fn placed_under<'a>(
         // its own.
         WorkerLists::Single(list) => match own.document.single_first {
             SingleFirst::Decision => single(own, request, Some(list), &mut Call::default()),
+            // A request that states a rule of its route is asked a decision
+            // under a document that asks a place first too: where its rule
+            // is asked is its call's asks' to say. It pays this test of its
+            // rule, which it paid inside that ask, and no frame of the ask.
+            // The arm names the place's word alone: each ask that stands
+            // out of line tests its own request's rule.
+            SingleFirst::Place if request.admits.is_some() => {
+                single(own, request, Some(list), &mut Call::default())
+            }
             SingleFirst::Place => place_ahead(own, request, list),
             // The three other firsts stand out of line behind one arm: a
             // request that is asked a decision first, or its place, pays
-            // the two tests it paid. The arm names no word: one that names
-            // its three is built as a test of their range ahead of those
-            // two, three instructions more on every request asked a
-            // decision first. `asked_out_of_line` names each of the three.
+            // the two tests of the word it paid. The arm names no word: one
+            // that names its three is built as a test of their range ahead
+            // of those two, three instructions more on every request asked
+            // a decision first. `asked_out_of_line` names each of the three.
             first => first_ahead(own, request, list, first),
         },
         WorkerLists::None => single(own, request, None, &mut Call::default()),

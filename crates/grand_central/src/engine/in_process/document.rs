@@ -162,6 +162,20 @@ pub(in crate::engine) struct InForce {
     /// a list's bare word asks of its document too: the draw names no
     /// holder.
     pub(super) drawn_by_request: bool,
+    /// Whether the place that call asks first ([`SingleFirst::Place`]) is
+    /// picked under the binding a request's own facts find: a binding of
+    /// the document states a fact of the request in its `match`, and one
+    /// pick decides every single place but for its match
+    /// ([`Engine::singles_alone_by_request`](crate::engine::Engine::singles_alone_by_request)).
+    /// Read once, here. The call reads it behind a list's word that names
+    /// no pick: a model one binding takes whole is picked by its list's
+    /// word, as under any document that asks a place first. The
+    /// document's view shows no header, so the facts that find a binding
+    /// are a request's own, with no list of headers made. And no binding
+    /// names a source of a routing value
+    /// ([`AppliedSpec::names_key_source`]): the placement of a request
+    /// made names the request's key, and a pick's names none.
+    pub(super) picked_by_request: bool,
     /// The profiles' labels, by their positions in the document
     /// ([`Self::label_at`]): a labelled model's policy, and any other
     /// profile's name ([`labels::of`]), as strings that live as long as
@@ -394,6 +408,8 @@ pub(super) enum SingleFirst {
     /// The request's place, ahead of the request's maker. One pick decides
     /// every single place the document names
     /// ([`Engine::singles_alone`](crate::engine::Engine::singles_alone)),
+    /// or decides each for the requests its binding takes, under a match
+    /// by a fact of the request ([`InForce::picked_by_request`]),
     /// and the pick is the whole of what the document asks of a plain
     /// request ([`InForce::leases_or_samples`]). So nothing of such a
     /// request is built for its pick. A request that is not plain, or that
@@ -540,9 +556,21 @@ impl InForce {
             && engine.singles_drawn_by_request()
             && spec.view_headers().next().is_none()
             && !super::singles_read_holders(&spec);
+        // Under a match by the request one pick decides each single place
+        // for the requests its binding takes, and the pick is the whole of
+        // what the document asks of a plain request, as under a document
+        // that asks a place first with no match. What finds a binding is
+        // stated with no request made where the view shows no header.
+        // And no binding names a source of a routing value: a request
+        // made states its key, which its placement names, and a pick
+        // names none.
+        let picked_by_request = !leases_or_samples
+            && engine.singles_alone_by_request()
+            && spec.view_headers().next().is_none()
+            && !spec.names_key_source();
         let single_first = if spec.names_target() {
             SingleFirst::Target
-        } else if !leases_or_samples && engine.singles_alone() {
+        } else if picked_by_request || (!leases_or_samples && engine.singles_alone()) {
             SingleFirst::Place
         } else if draws && (engine.singles_drawn() || drawn_by_request) {
             SingleFirst::Drawn
@@ -561,6 +589,7 @@ impl InForce {
             owes_sends_alone,
             single_first,
             drawn_by_request,
+            picked_by_request,
             labels: labels::of(&spec),
             signals: needs.signal_cells,
             labels_road: holds_labels || admits,
