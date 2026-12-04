@@ -463,6 +463,74 @@ def test_preflight_explicit_ucx_net_devices_and_mc_force_hca_port_selection(tmp_
     )
     assert "No ACTIVE RDMA HCA verified for MC_FORCE_HCA='mlx5_1'" in err_mc_bad.getvalue()
 
+    # Portless UCX_NET_DEVICES (e.g. 'mlx5_0' without ':port') is rejected because UCX
+    # matches full '<dev>:<port>' resource names.
+    out_portless, err_portless = io.StringIO(), io.StringIO()
+    assert (
+        preflight.run_preflight(
+            {
+                "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
+                "UCX_TLS": "all",
+                "UCX_NET_DEVICES": "mlx5_0",
+            },
+            "nvidia",
+            sysfs_root=sysfs_p1_up,
+            memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+            run_cmd=_ibv_runner(active={"mlx5_0"}),
+            out=out_portless,
+            err=err_portless,
+        )
+        == 1
+    )
+    assert "No ACTIVE RDMA HCA verified for UCX_NET_DEVICES='mlx5_0'" in err_portless.getvalue()
+
+    # On NVIDIA with MC_FORCE_HCA set and UCX_TLS unset (so workers install non-IB
+    # DEFAULT_NVIDIA_UCX_TLS), a TCP UCX_NET_DEVICES='eth0' must not fail preflight.
+    out_mc_tcp_ucx, err_mc_tcp_ucx = io.StringIO(), io.StringIO()
+    assert (
+        preflight.run_preflight(
+            {
+                "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
+                "MC_FORCE_HCA": "mlx5_0",
+                "UCX_NET_DEVICES": "eth0",
+            },
+            "nvidia",
+            sysfs_root=sysfs_p1_up,
+            memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+            run_cmd=_ibv_runner(active={"mlx5_0"}),
+            out=out_mc_tcp_ucx,
+            err=err_mc_tcp_ucx,
+        )
+        == 0
+    )
+    assert err_mc_tcp_ucx.getvalue() == ""
+
+    # Mooncake RDMA cannot be bypassed by UCX_NET_DEVICES pointing at an active management NIC
+    # when the RDMA fabric HCA is down (worker.py still configures Mooncake to use fabric HCAs).
+    sysfs_mc_fabric_down = _make_ib_sysfs(
+        tmp_path / "mc_fabric_down",
+        {"mlx5_0": "eth0", "mlx5_1": "rdma0"},
+        port_states={"mlx5_0": {"1": "4: ACTIVE\n"}, "mlx5_1": {"1": "1: DOWN\n"}},
+    )
+    for available in (True, False):
+        out_mc_bypass, err_mc_bypass = io.StringIO(), io.StringIO()
+        rc_mc_bypass = preflight.run_preflight(
+            {
+                "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
+                "E2E_VLLM_KV_BACKEND": "mooncake",
+                "E2E_PD_REQUIRE_RDMA": "1",
+                "UCX_NET_DEVICES": "mlx5_0:1",
+            },
+            "nvidia",
+            sysfs_root=sysfs_mc_fabric_down,
+            memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+            run_cmd=_ibv_runner(active={"mlx5_0"}, available=available),
+            out=out_mc_bypass,
+            err=err_mc_bypass,
+        )
+        assert rc_mc_bypass == 1
+        assert "No ACTIVE RDMA HCA verified for Mooncake fabric" in err_mc_bypass.getvalue()
+
 
 def test_preflight_dual_port_validates_worker_port_1_in_ibv_and_sysfs(tmp_path):
     # Port 1 DOWN + Port 2 ACTIVE must fail because workers pin UCX_NET_DEVICES to <HCA>:1.

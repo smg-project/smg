@@ -303,15 +303,54 @@ def inspect_infiniband_devices(
     }
 
 
+def _active_kv_backends(env: Mapping[str, str]) -> set[str]:
+    """Return the KV transfer backend names active for the current lane."""
+    backends: set[str] = set()
+    kv = env.get("E2E_KV_BACKEND", "").strip().lower()
+    vllm_kv = env.get("E2E_VLLM_KV_BACKEND", "").strip().lower()
+    sglang_kv = env.get("E2E_SGLANG_TRANSFER_BACKEND", "").strip().lower()
+    engine = env.get("E2E_ENGINE", "").strip().lower()
+
+    if kv:
+        backends.add(kv)
+    elif engine == "sglang":
+        backends.add(sglang_kv or "nixl")
+    elif engine == "vllm":
+        backends.add(vllm_kv or "nixl")
+    else:
+        if vllm_kv:
+            backends.add(vllm_kv)
+        if sglang_kv:
+            backends.add(sglang_kv)
+        if not backends:
+            backends.add("nixl")
+
+    for tok in env.get("E2E_VLLM_EXTRA_KV_BACKENDS", "").split(","):
+        if tok.strip():
+            backends.add(tok.strip().lower())
+
+    test_targets = f"{env.get('E2E_TEST_DIRS', '')} {env.get('E2E_TEST_FILES', '')}".lower()
+    if "test_pd_mooncake" in test_targets:
+        backends.add("mooncake")
+    if "test_pd_nixl" in test_targets:
+        backends.add("nixl")
+    return backends
+
+
 def _match_device_specs(
     spec_str: str,
     active_ports: Mapping[str, list[str]],
     present: list[str],
+    *,
+    portless_matches_any: bool = True,
 ) -> list[str]:
     """Return active ``<dev>:<port>`` entries allowed by a comma-separated device spec.
 
     Supports ``all``, negation lists (``^mlx5_0:1,mlx5_1``), explicit ``<dev>:<port>``
-    specs, and portless ``<dev>`` specs (which accept any active port on that HCA).
+    specs, and (when ``portless_matches_any`` is True) portless ``<dev>`` specs.
+    UCX ``UCX_NET_DEVICES`` matches full ``<dev>:<port>`` names and must pass
+    ``portless_matches_any=False``, whereas ``MC_FORCE_HCA`` accepts HCA names without
+    a port suffix and passes ``portless_matches_any=True``.
     """
     raw = spec_str.strip()
     if not raw:
@@ -328,7 +367,7 @@ def _match_device_specs(
             if ":" in entry:
                 dev, port = (part.strip() for part in entry.split(":", 1))
                 denied_pairs.add((dev, port))
-            else:
+            elif portless_matches_any:
                 denied_devs.add(entry)
         return [
             f"{dev}:{port}"
@@ -350,7 +389,7 @@ def _match_device_specs(
                 if spec not in seen:
                     seen.add(spec)
                     matched.append(spec)
-        else:
+        elif portless_matches_any:
             for port in active_ports.get(entry, []):
                 spec = f"{entry}:{port}"
                 if spec not in seen:
@@ -364,17 +403,35 @@ def _validate_active_rdma_devices(
     gpu_vendor: str,
     ib_info: Mapping[str, Any],
 ) -> tuple[list[str], list[str]]:
-    """Validate that the RDMA device/port selection used by workers has an active link."""
+    """Validate active RDMA links per KV backend so UCX settings cannot mask Mooncake/MoRIIO."""
     present: list[str] = ib_info["present"]
     fabric: list[str] = ib_info["fabric"]
     active_ports: Mapping[str, list[str]] = ib_info.get("active_ports", {})
     context = f"(present={present}, fabric={fabric}, ibv_devinfo={ib_info['ibv_available']})."
 
-    ucx_net_devices = env.get("UCX_NET_DEVICES", "").strip()
+    pd_require_rdma = env.get("E2E_PD_REQUIRE_RDMA", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
     ucx_tls = env.get("UCX_TLS", "").strip()
-    ucx_uses_ib = _ucx_tls_allows_ib(ucx_tls)
-    has_ucx_rdma_spec = bool(ucx_net_devices and ucx_uses_ib)
+    ucx_net_devices = env.get("UCX_NET_DEVICES", "").strip()
     mc_force_hca = env.get("MC_FORCE_HCA", "").strip()
+    moriio_backend = env.get("E2E_VLLM_MORIIO_BACKEND", "").strip().lower() or "rdma"
+    is_pd = _is_pd_scope(env)
+    backends = _active_kv_backends(env)
+
+    # Effective UCX IB enablement matches e2e_test/infra/worker.py:1184-1194.
+    ucx_uses_ib = (
+        _ucx_tls_allows_ib(ucx_tls) if ucx_tls else (gpu_vendor != "nvidia" or pd_require_rdma)
+    )
+    nixl_needs_rdma = ("nixl" in backends and pd_require_rdma and ucx_uses_ib) or (
+        is_pd and gpu_vendor == "nvidia" and bool(ucx_tls) and _ucx_tls_allows_ib(ucx_tls)
+    )
+    mooncake_needs_rdma = bool(mc_force_hca) or ("mooncake" in backends and pd_require_rdma)
+    moriio_needs_rdma = "moriio" in backends and moriio_backend != "xgmi"
+
     failures: list[str] = []
     verified: list[str] = []
 
@@ -383,30 +440,18 @@ def _validate_active_rdma_devices(
             if item not in verified:
                 verified.append(item)
 
-    if has_ucx_rdma_spec:
-        ucx_active = _match_device_specs(ucx_net_devices, active_ports, present)
-        if ucx_active:
-            _record(ucx_active)
-        else:
-            failures.append(
-                f"No ACTIVE RDMA HCA verified for UCX_NET_DEVICES={ucx_net_devices!r} {context}"
+    if nixl_needs_rdma:
+        if ucx_net_devices:
+            ucx_active = _match_device_specs(
+                ucx_net_devices, active_ports, present, portless_matches_any=False
             )
-
-    if mc_force_hca:
-        mc_active = _match_device_specs(mc_force_hca, active_ports, present)
-        if mc_active:
-            _record(mc_active)
-        else:
-            failures.append(
-                f"No ACTIVE RDMA HCA verified for MC_FORCE_HCA={mc_force_hca!r} {context}"
-            )
-
-    ucx_ib_default = not has_ucx_rdma_spec and (
-        env.get("E2E_PD_REQUIRE_RDMA", "").strip().lower() in ("1", "true", "yes", "on")
-        or (_is_pd_scope(env) and gpu_vendor == "nvidia" and bool(ucx_tls) and ucx_uses_ib)
-    )
-    if (not has_ucx_rdma_spec and not mc_force_hca) or ucx_ib_default:
-        if fabric:
+            if ucx_active:
+                _record(ucx_active)
+            else:
+                failures.append(
+                    f"No ACTIVE RDMA HCA verified for UCX_NET_DEVICES={ucx_net_devices!r} {context}"
+                )
+        elif fabric:
             default_active = ib_info["active_fabric"]
             if default_active:
                 _record(default_active)
@@ -418,6 +463,41 @@ def _validate_active_rdma_devices(
                 _record(default_active)
             else:
                 failures.append(f"No ACTIVE RDMA HCA verified {context}")
+
+    if mooncake_needs_rdma:
+        if mc_force_hca:
+            mc_active = _match_device_specs(
+                mc_force_hca, active_ports, present, portless_matches_any=True
+            )
+            if mc_active:
+                _record(mc_active)
+            else:
+                failures.append(
+                    f"No ACTIVE RDMA HCA verified for MC_FORCE_HCA={mc_force_hca!r} {context}"
+                )
+        else:
+            candidates = fabric if fabric else present
+            mc_fabric_active = [dev for dev in candidates if active_ports.get(dev)]
+            if mc_fabric_active:
+                _record(mc_fabric_active)
+            else:
+                failures.append(f"No ACTIVE RDMA HCA verified for Mooncake fabric {context}")
+
+    if moriio_needs_rdma:
+        candidates = fabric if fabric else present
+        moriio_active = [dev for dev in candidates if active_ports.get(dev)]
+        if moriio_active:
+            _record(moriio_active)
+        else:
+            failures.append(f"No ACTIVE RDMA HCA verified for MoRIIO fabric {context}")
+
+    if not (nixl_needs_rdma or mooncake_needs_rdma or moriio_needs_rdma):
+        candidates = fabric if fabric else present
+        fallback_active = [dev for dev in candidates if active_ports.get(dev)]
+        if fallback_active:
+            _record(fallback_active)
+        else:
+            failures.append(f"No ACTIVE RDMA HCA verified {context}")
 
     return verified, failures
 
