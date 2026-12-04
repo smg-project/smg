@@ -88,8 +88,7 @@ use crate::{
         available_cpus, bind_socket_addr, dp_aware_deprecation_warning,
         dp_minimum_tokens_scheduler_scope_warning, redacted,
         runtime_worker_threads_oversubscription, unused_credentials_warnings,
-        validate_mesh_listener_port, validation::ConfigValidator, ConfigError, ParserChoice,
-        RouterConfig,
+        validate_mesh_listener_port, validation::ConfigValidator, ConfigError, RouterConfig,
     },
     endpoints::{
         conversations, messages::MessagesHeaders, models, parse, responses as response_handlers,
@@ -109,11 +108,8 @@ use crate::{
         runtime_metrics,
     },
     routers::{
-        common::realtime::ws::RealtimeQueryParams,
-        error as route_error,
-        gateway::Gateway,
-        grpc::{common::responses::spawn_unstored_sweeper, regular::symphony::telemetry},
-        http::router::StreamBodyState,
+        common::realtime::ws::RealtimeQueryParams, error as route_error, gateway::Gateway,
+        grpc::common::responses::spawn_unstored_sweeper, http::router::StreamBodyState,
         RouterTrait,
     },
     secrets::{reload_logged, start_auto_reload, BadFile, KeySets, SecretFiles, SecretReloader},
@@ -150,18 +146,12 @@ pub struct AppState {
     pub secrets: Option<Arc<SecretReloader>>,
 }
 
-async fn parse_function_call(
-    State(state): State<Arc<AppState>>,
-    AdminJson(req): AdminJson<ParseFunctionCallRequest>,
-) -> Response {
-    parse::parse_function_call(&state.context, &req).await
+async fn parse_function_call(AdminJson(req): AdminJson<ParseFunctionCallRequest>) -> Response {
+    parse::parse_function_call(&req)
 }
 
-async fn parse_reasoning(
-    State(state): State<Arc<AppState>>,
-    AdminJson(req): AdminJson<SeparateReasoningRequest>,
-) -> Response {
-    parse::parse_reasoning(&state.context, &req).await
+async fn parse_reasoning(AdminJson(req): AdminJson<SeparateReasoningRequest>) -> Response {
+    parse::parse_reasoning(&req)
 }
 
 /// An unknown URL: a JSON envelope, never an empty body.
@@ -1870,9 +1860,7 @@ fn pushed_request_id_layer(
 /// routes ran outside all of them: no log line, no metric (the metrics layer
 /// already labels them `other`), no `x-request-id`, no CORS headers.
 ///
-/// `debug_headers` keeps the debug headers on the responses (the routed
-/// worker's and the parser's, `--debug-headers`); without it they leave no
-/// response.
+/// `debug_headers` exposes the routed worker ID on responses.
 fn attach_edge_layers<S>(
     app: Router<S>,
     max_payload_size: usize,
@@ -1891,7 +1879,7 @@ where
         // once per layer call and a request clones the boxed stack at every
         // level, so one call costs one level where seven cost seven (and
         // their clones). Outermost first: the request id; the HTTP metrics;
-        // the debug headers (the routed worker, the parser), removed unless
+        // the routed worker ID, removed unless
         // `debug_headers` (outside the access log, which reads the worker
         // first); the access log; the trace
         // context on the response; the Messages
@@ -2765,11 +2753,6 @@ pub async fn startup_with(
             warn!("Histogram families stay with the exporter: one registered there first");
         }
         metrics::init_startup_series();
-        // Under Symphony the series of a request no table reads exist at zero
-        // from the start; a table's own follow its model's first registration.
-        if config.router_config.parser == ParserChoice::Symphony {
-            telemetry::init_startup_series();
-        }
         handle
     });
 
@@ -4447,14 +4430,10 @@ mod tests {
         }
     }
 
-    /// The headers a router describes its serving by (the worker's address,
-    /// the parser that read the answer) leave the gateway only under
-    /// `--debug-headers`; the edge removes them otherwise, whatever route set
-    /// them. A client's `X-SMG-Parser` request header still reaches the route.
+    /// Even a proxied parser identity is stripped. The routed worker ID follows the debug flag.
     #[tokio::test]
     async fn the_debug_headers_leave_only_under_debug_headers() {
-        use axum::{body::Body, http::HeaderMap, response::IntoResponse};
-        use http_body_util::BodyExt;
+        use axum::{body::Body, response::IntoResponse};
         use tower::ServiceExt;
 
         const WORKER: &str = "grpc://10.0.0.7:8080@3";
@@ -4462,15 +4441,13 @@ mod tests {
             let app = attach_edge_layers(
                 Router::new().route(
                     "/v1/chat/completions",
-                    post(|headers: HeaderMap| async move {
-                        // The route answers with the parser the request asked for.
-                        let asked = headers["x-smg-parser"].to_str().unwrap().to_owned();
+                    post(|| async {
                         (
                             [
-                                ("x-smg-routed-worker-id", WORKER.to_owned()),
-                                ("x-smg-parser", "symphony".to_owned()),
+                                ("x-smg-routed-worker-id", WORKER),
+                                ("x-smg-parser", "upstream"),
                             ],
-                            asked,
+                            "ok",
                         )
                             .into_response()
                     }),
@@ -4487,7 +4464,6 @@ mod tests {
                     http::Request::builder()
                         .method("POST")
                         .uri("/v1/chat/completions")
-                        .header("x-smg-parser", "legacy")
                         .body(Body::empty())
                         .unwrap(),
                 )
@@ -4505,13 +4481,7 @@ mod tests {
                 debug_headers.then(|| WORKER.to_owned()),
                 "debug_headers {debug_headers}"
             );
-            assert_eq!(
-                header("x-smg-parser"),
-                debug_headers.then(|| "symphony".to_owned()),
-                "debug_headers {debug_headers}"
-            );
-            let body = response.into_body().collect().await.unwrap().to_bytes();
-            assert_eq!(body, "legacy", "the request header reached the route");
+            assert!(header("x-smg-parser").is_none());
         }
     }
 

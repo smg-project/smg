@@ -36,7 +36,7 @@ use crate::{
         common::json_response,
         error,
         grpc::common::responses::{
-            ensure_mcp_connection, load_history, naming_parser, BackgroundStream, ResponsesContext,
+            ensure_mcp_connection, load_history, BackgroundStream, ResponsesContext,
         },
     },
     tenant::storage_tenant,
@@ -92,9 +92,7 @@ pub(crate) async fn route_responses_background(
         response_id: Some(response_id),
         tenant_request_meta,
     };
-    non_streaming::route_responses_internal(ctx, request, params)
-        .await
-        .map(|(responses_response, _parser)| responses_response)
+    non_streaming::route_responses_internal(ctx, request, params).await
 }
 
 /// A background response the client streams: the stream runs under the id
@@ -120,18 +118,14 @@ pub(crate) async fn route_responses_background_stream(
 // Synchronous Entry Point
 // ============================================================================
 
-/// Execute synchronous responses request; the answer names the parser that
-/// read it, as the chat route does.
+/// Execute a synchronous Responses request.
 async fn route_responses_sync(
     ctx: &ResponsesContext,
     request: Arc<ResponsesRequest>,
     params: ResponsesCallContext,
 ) -> Response {
     match non_streaming::route_responses_internal(ctx, request, params).await {
-        Ok((responses_response, parser)) => naming_parser(
-            json_response(&responses_response),
-            parser.map(|parser| http::HeaderValue::from_static(parser.name())),
-        ),
+        Ok(responses_response) => json_response(&responses_response),
         Err(response) => response, // Already a Response with proper status code
     }
 }

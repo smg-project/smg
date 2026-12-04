@@ -143,6 +143,15 @@ tables! {
     LongCat => "longcat", longcat;
     /// [`muse_spark()`].
     MuseSpark => "muse_spark", muse_spark;
+    /// A thought delimited by explicit think tags.
+    Base => "base", || thought("base", false);
+    /// A prompt that opens the thought before the model starts generating.
+    DeepSeekR1 => "deepseek_r1", || thought("deepseek_r1", true);
+    /// Bare Python function-call lists.
+    Pythonic => "pythonic", || Format::new("pythonic").state("calls", crate::Emits::Arguments)
+        .calls(CallSyntax::Pythonic(crate::pythonic::Dialect::LFM2_5));
+    /// Sarashina's Python list of function-call dictionaries.
+    Sarashina => "sarashina", super::sarashina;
     /// [`plain()`].
     Plain => "plain", plain;
     /// [`deepseek_v3()`].
@@ -173,6 +182,26 @@ tables! {
     Zaya => "zaya", zaya;
     /// [`step5()`].
     Step5 => "step5", step5;
+}
+
+fn thought(name: &str, opened: bool) -> Format {
+    let format = Format::new(name)
+        .terminal("open", "<think>")
+        .terminal("close", "</think>")
+        .state("content", crate::Emits::Content)
+        .state("reasoning", crate::Emits::Reasoning)
+        .transition("content", "open", "reasoning")
+        .transition("reasoning", "open", "reasoning")
+        .transition("reasoning", "close", "content")
+        .with_layout(crate::shape::Layout {
+            thought: super::thought_layout("</think>", "", "").thought,
+            ..Default::default()
+        });
+    if opened {
+        format.starts_in("reasoning").thinks_first()
+    } else {
+        format.explicit_thought_markers()
+    }
 }
 
 /// A table's row in the registry: the table, its name and the function that builds it. The rows

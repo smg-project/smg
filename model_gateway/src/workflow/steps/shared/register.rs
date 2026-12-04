@@ -226,8 +226,7 @@ fn after_write(workers: &[Arc<dyn Worker>], symphony_table: Option<&'static str>
     // workers' model exist at zero from here, once every worker of the
     // batch is in the registry: a registration refused before leaves no
     // series behind. The table was resolved where the model card and the
-    // names are (none for an HTTP worker, the legacy parsers or a model
-    // no table reads).
+    // names are (none for an HTTP worker).
     if let Some(table) = symphony_table {
         telemetry::init_table_series(table);
     }

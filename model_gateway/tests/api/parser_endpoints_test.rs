@@ -9,14 +9,14 @@ use reqwest::Client;
 use serde_json::json;
 use smg::{
     app_context::AppContext,
-    config::{ParserChoice, RouterConfig, RoutingMode},
+    config::{RouterConfig, RoutingMode},
     routers::{grpc::utils::ALIASES, RouterFactory, RouterTrait},
 };
 use symphony::formats::Table;
 use tower::ServiceExt;
 
 use crate::common::{
-    create_test_context_with_parsers,
+    create_test_context,
     mock_worker::{MockWorker, MockWorkerConfig},
     test_app::create_test_app_with_context,
 };
@@ -92,8 +92,7 @@ impl ParserTestContext {
             .build()
             .unwrap();
 
-        // Create app context with parser factories initialized
-        let app_context = create_test_context_with_parsers(config.clone()).await;
+        let app_context = create_test_context(config.clone()).await;
 
         // Create router
         let router = RouterFactory::create_router(&app_context).await.unwrap();
@@ -645,49 +644,6 @@ mod api_routing_tests {
         ctx.shutdown().await;
     }
 
-    /// Under the legacy parser choice both routes read with the older parsers, as a chat
-    /// completion does then: the two names of the case above, which only a table answers to, are
-    /// refused as unknown names, and `json` on the function-call route reads the call list
-    /// inside `<TOOLCALL>` tags that its table reads as text. A text over the size limit of a
-    /// table's read is refused as an unknown name too, not with its size: no table would have
-    /// read it under this choice.
-    #[tokio::test]
-    async fn under_the_legacy_parser_choice_both_routes_read_with_the_older_parsers() {
-        let mut config = ParserTestContext::config();
-        config.parser = ParserChoice::Legacy;
-        let ctx = ParserTestContext::new_with_config(config, vec![]).await;
-        let app = ctx.create_app();
-        let text = "<think>plan</think>Checking.";
-        let list = "<TOOLCALL>[{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}]</TOOLCALL>";
-        let tools = weather_tools();
-
-        let payload = json!({"text": text, "tool_call_parser": "qwen3", "tools": tools});
-        let (status, body) = answer(&app, "/parse/function_call", payload).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["error"], json!("Unknown tool parser: qwen3"));
-
-        let payload = json!({"text": text, "reasoning_parser": "qwen"});
-        let (status, body) = answer(&app, "/parse/reasoning", payload).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["error"], json!("Unknown reasoning parser: qwen"));
-
-        let payload = json!({"text": list, "tool_call_parser": "json", "tools": tools});
-        let (status, body) = answer(&app, "/parse/function_call", payload).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            body["tool_calls"][0]["function"]["name"],
-            json!("get_weather")
-        );
-        assert_eq!(body["remaining_text"], json!("<TOOLCALL></TOOLCALL>"));
-
-        let over = "a".repeat(4 * 1024 * 1024 + 1);
-        let payload = json!({"text": over, "tool_call_parser": "qwen3", "tools": tools});
-        let (status, body) = answer(&app, "/parse/function_call", payload).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["error"], json!("Unknown tool parser: qwen3"));
-        ctx.shutdown().await;
-    }
-
     /// The one tool the cases declare.
     fn weather_tools() -> serde_json::Value {
         json!([{
@@ -869,13 +825,8 @@ mod api_routing_tests {
         ctx.shutdown().await;
     }
 
-    /// The reasoning route under six names, each with a thought between its tags, with the
-    /// closing tag alone and with no tag; a route carries no prompt to say where a text begins.
-    /// `deepseek_r1`, `qwen3_thinking` and `step3` are names no table answers to: their older
-    /// parsers begin inside the thought, so a text with no tag is a thought whole. The tables of
-    /// `qwen3` and `kimi_thinking` begin inside the thought where the closing tag comes first,
-    /// and a text with no tag is the answer. `minimax` reads with the table of its family's
-    /// current line, whose thought has other tags: these tags are text.
+    /// Implicit-thought selectors treat untagged text as reasoning. Other
+    /// selectors use the recorded family's markers when no prompt accompanies the text.
     #[tokio::test]
     async fn a_thought_name_reads_its_tag_pair_the_closing_tag_alone_and_no_tag() {
         let ctx = ParserTestContext::new(vec![]).await;
@@ -915,13 +866,34 @@ mod api_routing_tests {
     }
 
     /// The size limit of a table's read, on the reasoning route under `qwen3`. A text of exactly
-    /// 4 MiB is read by the table, which ends a thought at a closing tag alone. One byte more and
-    /// the route answers as it did before: the older parser of that name refuses a text of that
-    /// size. A name that only a table answers to (`qwen3` on the function-call route, `json` on
-    /// the reasoning route) is refused with the size then, not as an unknown name. A name
-    /// nothing answers to stays an unknown name at that size.
     #[tokio::test]
-    async fn a_text_over_four_mebibytes_is_left_to_the_older_parser_or_refused_with_its_size() {
+    async fn explicitly_delimited_thought_and_literal_content_keep_their_text() {
+        let ctx = ParserTestContext::new(vec![]).await;
+        let app = ctx.create_app();
+        for (route, payload, field, expected) in [
+            (
+                "/parse/reasoning",
+                json!({"text":"literal</think>tail","reasoning_parser":"base"}),
+                "normal_text",
+                "literal</think>tail",
+            ),
+            (
+                "/parse/function_call",
+                json!({"text":" \n ", "tool_call_parser":"passthrough","tools":[]}),
+                "remaining_text",
+                " \n ",
+            ),
+        ] {
+            let (status, body) = answer(&app, route, payload).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body[field], json!(expected));
+        }
+        ctx.shutdown().await;
+    }
+
+    /// All names use one byte limit. Unknown names are reported as such.
+    #[tokio::test]
+    async fn a_text_over_four_mebibytes_is_refused_with_its_size() {
         let ctx = ParserTestContext::new(vec![]).await;
         let app = ctx.create_app();
         let limit = 4 * 1024 * 1024;
@@ -964,13 +936,9 @@ mod api_routing_tests {
         ctx.shutdown().await;
     }
 
-    /// The function-call route under two older tool-call parser names a table answers to.
-    /// `qwen`: the arguments of a call come back as the model spelled them. `json`: the table
-    /// reads a JSON answer, and a call list inside `<TOOLCALL>` tags, which the older parser of
-    /// that name found anywhere in a text, is text. A text over the size limit of a table's read
-    /// is not refused under such a name: the older parser of `qwen` reads it.
+    /// Aliases preserve argument bytes and enforce the same size limit as named tables.
     #[tokio::test]
-    async fn an_older_call_name_a_table_answers_to_is_read_by_the_table() {
+    async fn an_alias_and_a_table_name_read_their_calls_on_the_function_route() {
         let ctx = ParserTestContext::new(vec![]).await;
         let app = ctx.create_app();
         let tools = weather_tools();
@@ -1005,10 +973,11 @@ mod api_routing_tests {
         let over = "a".repeat(4 * 1024 * 1024 + 1);
         let payload = json!({"text": over, "tool_call_parser": "qwen", "tools": tools});
         let (status, body) = answer(&app, "/parse/function_call", payload).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["tool_calls"], json!([]));
-        let rest = body["remaining_text"].as_str().map(str::len);
-        assert_eq!(rest, Some(over.len()));
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body["error"]
+            .as_str()
+            .unwrap()
+            .contains("4194305 bytes exceeds the maximum"));
         ctx.shutdown().await;
     }
 

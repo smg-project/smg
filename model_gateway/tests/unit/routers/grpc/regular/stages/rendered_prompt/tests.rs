@@ -75,11 +75,7 @@ async fn context_of(
         .load("tokenizer-id", "m", "test", || async move { Ok(loaded) })
         .await
         .unwrap();
-    let components = components_over(
-        tokenizer_registry,
-        Arc::new(registry),
-        crate::config::ParserChoice::Legacy,
-    );
+    let components = components_over(tokenizer_registry, Arc::new(registry));
     let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
     (
         RequestContext::for_chat(Arc::new(request), None, "m".into(), components),

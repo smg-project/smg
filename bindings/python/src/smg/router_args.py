@@ -416,7 +416,7 @@ class RouterArgs:
     control_plane_api_keys_file: str | None = None
     control_plane_audit_enabled: bool = False
     cors_allowed_origins: list[str] = dataclasses.field(default_factory=list)
-    # Send the debug response headers (x-smg-routed-worker-id, x-smg-parser)
+    # Include the routed worker ID in responses.
     debug_headers: bool = False
     decode_dp_aware: bool = True
     decode_engine_count: int | None = None
@@ -620,11 +620,6 @@ class RouterArgs:
     overload_token_usage_threshold: float = 1.0
     # Kubernetes Pod label containing the worker's prefill/decode pairing protocol
     pairing_protocol_label: str = "smg.ai/pairing-protocol"
-    # Which parser reads a chat completion's reasoning and tool calls: Symphony ("symphony",
-    # the default) for the models its registry knows, or the per-model parsers ("legacy"; a
-    # model whose cards mark a table is read by that table under either choice); a request's
-    # X-SMG-Parser header overrides it
-    parser: str = "symphony"
     # Seconds a PD dispatch waits for a slot in the decode engine's running
     # window before shedding; 0 sheds immediately
     pd_admission_wait_secs: int = 30
@@ -2101,11 +2096,8 @@ class RouterArgs:
             action="store_true",
             default=RouterArgs.debug_headers,
             help=(
-                "Send the response headers that describe how a request was served: the worker"
-                " it went to (x-smg-routed-worker-id) and the parser that read the answer"
-                " (x-smg-parser). Off by default: the worker's header is its address, which a"
-                " client outside the deployment should not see. The access log records the"
-                " worker either way under --access-log-fields worker."
+                "Include the routed worker address in x-smg-routed-worker-id. "
+                "Use --access-log-fields worker to record it in the access log."
             ),
         )
 
@@ -2335,8 +2327,7 @@ class RouterArgs:
                 " minimax-*, ...) also gives the served model that vendor's"
                 " contract profile under both names. An alias that is the name"
                 " of a checkpoint Symphony lists gives the served model that"
-                " checkpoint's table, where the served name is not listed, the"
-                " legacy parsers detect no parser by it and no parser name is"
+                " checkpoint's table where the served name has no format and no parser name is"
                 " set for the model; of several such aliases the first in"
                 " sorted order gives its table."
             ),
@@ -2894,23 +2885,6 @@ class RouterArgs:
             "Use this when tokenizers are not needed (e.g., pure load balancing).",
         )
         tokenizer_group.add_argument(
-            f"--{prefix}parser",
-            type=str,
-            default=RouterArgs.parser,
-            choices=["legacy", "symphony"],
-            help="Which parser reads a chat completion's reasoning and tool calls: Symphony "
-            "(symphony, the default) or the per-model parsers (legacy); a model whose cards mark "
-            "a table is read by it under either choice. With Symphony, a model's "
-            "worker labels decide, "
-            "else --tool-call-parser and --reasoning-parser, else Symphony's registry for a model it knows "
-            "(a reasoning name alone that a table answers to comes after the registry): "
-            "a Symphony table's name reads with that table, and so does a legacy parser's name whose format "
-            "a table reads (qwen for qwen3, qwen_xml for qwen3_tagged: the table's aliases, so existing flags "
-            "keep a working parser); any other legacy parser's name keeps the legacy parsers (the Symphony "
-            "crate lists each with the reason, passthrough among them), and no name leaves the legacy parsers "
-            "to detect. A request's X-SMG-Parser header overrides the flag for that request.",
-        )
-        tokenizer_group.add_argument(
             f"--{prefix}tokenizer-cache-enable-l0",
             action="store_true",
             default=RouterArgs.tokenizer_cache_enable_l0,
@@ -2948,14 +2922,10 @@ class RouterArgs:
             type=str,
             default=None,
             choices=reasoning_parser_choices,
-            help="Specify the parser for reasoning models (e.g., deepseek_r1, qwen3). Under --parser symphony, "
-            "a worker's labels decide for its model, else this flag and --tool-call-parser, before Symphony's "
-            "registry, for every model; a name here alone that a table answers to leaves a model the registry "
-            "knows to the registry and reads only the models it does not know: a Symphony table's name here "
-            "(and in "
-            "--tool-call-parser, or here alone) reads them with that table, and so does a legacy parser's "
-            "name whose format a table reads (the table's aliases); any other legacy parser's name keeps "
-            "the legacy parsers for them",
+            help=(
+                "Symphony reasoning format or alias (for example, qwen3). Worker labels take precedence. "
+                "Use hf for the tokenizer response template."
+            ),
         )
         tool_call_parser_choices = get_available_tool_call_parsers()
         parser_group.add_argument(
@@ -2963,13 +2933,10 @@ class RouterArgs:
             type=str,
             default=None,
             choices=tool_call_parser_choices,
-            help="Specify the parser for tool-call interactions (e.g., json, qwen). Under --parser symphony, "
-            "a worker's labels decide for its model, else this flag, for every model, before Symphony's "
-            "registry, which reads a model it knows only where the flags select nothing: a Symphony table's "
-            "name here (and in "
-            "--reasoning-parser, or here alone) reads them with that table, and so does a legacy parser's "
-            "name whose format a table reads (the table's aliases); any other legacy parser's name keeps "
-            "the legacy parsers for them",
+            help=(
+                "Symphony tool-call format or alias (for example, json or qwen). Worker labels take precedence. "
+                "Use hf for the tokenizer response template."
+            ),
         )
         parser_group.add_argument(
             f"--{prefix}mcp-config-path",

@@ -537,6 +537,10 @@ impl Assembler {
 }
 
 impl crate::engine::CallAssembler for Assembler {
+    fn in_argument_literal(&self) -> bool {
+        matches!(&self.stage, Stage::Object(object) if object.in_argument_literal())
+    }
+
     fn feed<'d>(
         &mut self,
         text: &'d str,

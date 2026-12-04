@@ -47,7 +47,7 @@ async fn placed_by(
     let port = spawn_stub(scheduler).await;
     let registry = Arc::new(WorkerRegistry::new());
     let worker = register_worker(&registry, port, WorkerType::Regular);
-    let deps = PipelineDeps::pair(
+    let deps = PipelineDeps::new(
         registry.clone(),
         policies,
         None,

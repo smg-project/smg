@@ -38,7 +38,7 @@ use crate::{
                 utils::{add_model_call_usage, resolve_function_identity, tool_call_overflow},
             },
             context::SharedComponents,
-            regular::{stages::reading, symphony},
+            regular::stages::reading,
         },
     },
 };
@@ -171,9 +171,7 @@ impl ToolLoopState {
 /// The final turn allows the request's own tools only, the ones
 /// `is_server_tool` does not name: the prompt renders the allowed tools, so
 /// the model is offered no server tool, while the response is read against
-/// the whole list as on every turn. A legacy streaming parser takes a call to
-/// a tool outside that list for text, so a list without the server tools
-/// would leave a repeated server call's markup in the message.
+/// the whole list so a repeated server call can still be recognized.
 pub(super) fn prepare_tool_choice(
     chat_request: &mut ChatCompletionRequest,
     state: &ToolLoopState,
@@ -380,21 +378,13 @@ pub(super) fn record_mcp_call(
 }
 
 /// The key the table that reads `model` names for the thought of a turn with
-/// calls (`Format::thought_key_beside_calls`), by the rule that reads every
-/// turn of the loop: the parser the flag and the request's header choose,
-/// as the chat stage of each turn chooses it (a header no parser reads is
-/// refused there, before the loop asks).
+/// calls (`Format::thought_key_beside_calls`), using the same table as the chat stages.
 pub(super) fn thought_key_beside_calls(
     components: &SharedComponents,
     params: &ResponsesCallContext,
     model: &str,
 ) -> Option<&'static str> {
-    reading::thought_key_beside_calls(
-        components,
-        symphony::choice(components.parser, params.headers.as_ref()).ok(),
-        &params.model_id,
-        model,
-    )
+    reading::thought_key_beside_calls(components, &params.model_id, model)
 }
 
 pub(super) fn convert_mcp_tools_to_chat_tools(session: &McpToolSession<'_>) -> Vec<Tool> {

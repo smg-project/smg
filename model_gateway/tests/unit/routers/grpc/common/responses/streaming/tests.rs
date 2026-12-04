@@ -579,7 +579,7 @@ async fn signal_stream_startup_returns_sse_after_success() {
     let (_sse_tx, sse_rx) = sse_channel();
     let mut startup = Some(startup_tx);
 
-    assert!(signal_stream_startup(&mut startup, Ok(None)));
+    assert!(signal_stream_startup(&mut startup, Ok(())));
     assert!(startup.is_none());
 
     let response = await_stream_startup(startup_rx, sse_rx).await;
@@ -590,21 +590,4 @@ async fn signal_stream_startup_returns_sse_after_success() {
             "text/event-stream; charset=utf-8"
         ))
     );
-}
-
-/// A started stream's answer names the parser the barrier brought, as the
-/// chat answer it relays does; a start without one names none.
-#[tokio::test]
-async fn a_started_stream_names_the_parser_the_barrier_brought() {
-    for parser in [Some(HeaderValue::from_static("symphony")), None] {
-        let (startup_tx, startup_rx) = stream_startup_channel();
-        let (_sse_tx, sse_rx) = sse_channel();
-        let mut startup = Some(startup_tx);
-
-        assert!(signal_stream_startup(&mut startup, Ok(parser.clone())));
-
-        let response = await_stream_startup(startup_rx, sse_rx).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers().get(symphony::HEADER), parser.as_ref());
-    }
 }

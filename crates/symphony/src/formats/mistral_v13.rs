@@ -12,7 +12,7 @@
 //!
 //! The table is named after the tokenizer version that brought `[ARGS]`, and apart from the
 //! [`mistral`](super::mistral()) table, which reads 7B v0.3's list, the gateway's older `mistral`
-//! parser's format: an operator naming `mistral` reads with that table under `--parser symphony`,
+//! parser's format: an operator naming `mistral` selects that table,
 //! and the registry picks this one for the groups above.
 //!
 //! Notes on this table, and on what it leaves open: `docs/tables.md`.

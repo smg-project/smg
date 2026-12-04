@@ -1,31 +1,26 @@
 //! Test support of the regular stages: the shared components of a gateway
-//! with no parser names (with `--parser symphony` and no worker, or over given
+//! with no parser names (without a worker, or over given
 //! registries and parser), and a builder client on a mock engine.
 
 use std::sync::Arc;
 
 use llm_tokenizer::{traits::Tokenizer, TokenizerRegistry};
 use openai_protocol::worker::MmProcessingMode;
-use reasoning_parser::ParserFactory as ReasoningParserFactory;
 use smg_grpc_client::{vllm_proto, VllmEngineClient};
 use tokio::task::JoinHandle;
-use tool_parser::ParserFactory as ToolParserFactory;
 
-use crate::{
-    config::ParserChoice,
-    routers::{
-        common::snapshot::WorkerRegistry,
-        grpc::{
-            backend_client::BackendClient,
-            client::GrpcClient,
-            common::stages::helpers::{IdStamp, SamplingBaseline, ToolConstraintStamp},
-            context::{AttemptStamp, ExecutionPlan, SharedComponents},
-            multimodal::{MultimodalComponents, MultimodalConfigRegistry, MultimodalSettings},
-            proto_wrapper::{ProtoGenerateRequest, ProtoRequest},
-            regular::symphony::template::Templates,
-            test_engine::mock_engine,
-            utils::ParserResolver,
-        },
+use crate::routers::{
+    common::snapshot::WorkerRegistry,
+    grpc::{
+        backend_client::BackendClient,
+        client::GrpcClient,
+        common::stages::helpers::{IdStamp, SamplingBaseline, ToolConstraintStamp},
+        context::{AttemptStamp, ExecutionPlan, SharedComponents},
+        multimodal::{MultimodalComponents, MultimodalConfigRegistry, MultimodalSettings},
+        proto_wrapper::{ProtoGenerateRequest, ProtoRequest},
+        regular::symphony::template::Templates,
+        test_engine::mock_engine,
+        utils::ParserResolver,
     },
 };
 
@@ -35,28 +30,24 @@ use crate::{
 pub(crate) fn components_over(
     tokenizer_registry: Arc<TokenizerRegistry>,
     worker_registry: Arc<WorkerRegistry>,
-    parser: ParserChoice,
 ) -> Arc<SharedComponents> {
     Arc::new(SharedComponents {
         templates: Arc::new(Templates::new(Arc::clone(&tokenizer_registry))),
         tokenizer_registry,
         worker_registry,
-        tool_parser_factory: ToolParserFactory::default(),
-        reasoning_parser_factory: ReasoningParserFactory::default(),
+
         parser_resolver: ParserResolver::disabled(),
         multimodal: None,
         tokenizer_autoload: true,
         tokenizer_load_failures: Arc::default(),
-        parser,
     })
 }
 
-/// The gateway with `--parser symphony`, no parser names and no worker.
+/// A gateway with no parser names and no worker.
 pub(crate) fn components() -> Arc<SharedComponents> {
     components_over(
         Arc::new(TokenizerRegistry::new()),
         Arc::new(WorkerRegistry::new()),
-        ParserChoice::Symphony,
     )
 }
 
@@ -90,7 +81,6 @@ pub(crate) async fn components_forwarding_media_of(
     let components = Arc::into_inner(components_over(
         tokenizer_registry,
         Arc::new(WorkerRegistry::new()),
-        ParserChoice::Legacy,
     ))
     .expect("the only handle");
     let components = SharedComponents {
@@ -166,19 +156,12 @@ pub(crate) fn assert_fixed_request_plan(
         Some(SamplingBaseline::Vllm(_))
     ));
     assert!(!stamp.inject_pd_metadata);
-    let Some(ToolConstraintStamp::Registry {
-        constraint,
-        parser,
-        first_token,
-        require_reasoning: _,
+    let Some(ToolConstraintStamp::Fixed {
+        tag, first_token, ..
     }) = &stamp.tool_constraint
     else {
         panic!("the unshaped constraint on the stamp")
     };
-    assert_eq!(
-        *constraint,
-        ("structural_tag".to_string(), FORCED_CALL_TAG.to_string())
-    );
-    assert_eq!(*parser, None);
+    assert_eq!(tag, FORCED_CALL_TAG);
     assert!(!first_token);
 }

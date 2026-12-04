@@ -908,14 +908,11 @@ pub(crate) fn test_capability(role: WorkerType, tp_size: u32) -> proto::Capabili
 pub(crate) fn test_components() -> Arc<context::SharedComponents> {
     use llm_tokenizer::TokenizerRegistry;
 
-    use crate::{
-        config::ParserChoice,
-        routers::{
-            common::snapshot::WorkerRegistry,
-            grpc::{
-                context::SharedComponents, regular::symphony::template::Templates,
-                utils::ParserResolver,
-            },
+    use crate::routers::{
+        common::snapshot::WorkerRegistry,
+        grpc::{
+            context::SharedComponents, regular::symphony::template::Templates,
+            utils::ParserResolver,
         },
     };
     let tokenizers = Arc::new(TokenizerRegistry::new());
@@ -923,13 +920,10 @@ pub(crate) fn test_components() -> Arc<context::SharedComponents> {
         templates: Arc::new(Templates::new(Arc::clone(&tokenizers))),
         tokenizer_registry: tokenizers,
         worker_registry: Arc::new(WorkerRegistry::new()),
-        tool_parser_factory: Default::default(),
-        reasoning_parser_factory: Default::default(),
         parser_resolver: ParserResolver::disabled(),
         multimodal: None,
         tokenizer_autoload: true,
         tokenizer_load_failures: Arc::default(),
-        parser: ParserChoice::Legacy,
     })
 }
 

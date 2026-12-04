@@ -39,7 +39,7 @@ use crate::{
             sse::{SseEncodeError, SseEncoder, SseReceiver, SseSender},
         },
         error,
-        grpc::{context::LoadGuards, regular::symphony},
+        grpc::context::LoadGuards,
     },
 };
 
@@ -1974,16 +1974,10 @@ impl ResponseStreamEventEmitter {
     }
 }
 
-/// The `x-smg-parser` value of the chat answer a Responses stream relays,
-/// which the stream's own answer carries; `None` where no parser read it.
-pub(crate) type StreamParser = Option<HeaderValue>;
-
 /// One-shot signal used by streaming `/v1/responses` handlers to avoid
 /// returning HTTP 200 until the first backend request has actually started.
-/// A start brings the [`StreamParser`] of the chat answer that opened the
-/// stream, so the Responses answer built at the barrier names its reader.
-pub(crate) type StreamStartupSender = oneshot::Sender<Result<StreamParser, Response>>;
-pub(crate) type StreamStartupReceiver = oneshot::Receiver<Result<StreamParser, Response>>;
+pub(crate) type StreamStartupSender = oneshot::Sender<Result<(), Response>>;
+pub(crate) type StreamStartupReceiver = oneshot::Receiver<Result<(), Response>>;
 
 pub(crate) fn stream_startup_channel() -> (StreamStartupSender, StreamStartupReceiver) {
     oneshot::channel()
@@ -1992,7 +1986,7 @@ pub(crate) fn stream_startup_channel() -> (StreamStartupSender, StreamStartupRec
 #[must_use]
 pub(crate) fn signal_stream_startup(
     startup: &mut Option<StreamStartupSender>,
-    result: Result<StreamParser, Response>,
+    result: Result<(), Response>,
 ) -> bool {
     let Some(startup) = startup.take() else {
         return true;
@@ -2006,23 +2000,13 @@ pub(crate) async fn await_stream_startup(
     rx: SseReceiver,
 ) -> Response {
     match startup.await {
-        Ok(Ok(parser)) => naming_parser(build_sse_response(rx), parser),
+        Ok(Ok(())) => build_sse_response(rx),
         Ok(Err(response)) => response,
         Err(_) => error::internal_error(
             "responses_stream_startup_failed",
             "Streaming response failed before backend request startup",
         ),
     }
-}
-
-/// `response` naming the parser that read the chat answer it relays, as the
-/// chat route names it in `x-smg-parser`: a client reading a Responses turn
-/// tells the two readers apart as it does on chat. Unchanged where none did.
-pub(crate) fn naming_parser(mut response: Response, parser: StreamParser) -> Response {
-    if let Some(parser) = parser {
-        response.headers_mut().insert(symphony::HEADER, parser);
-    }
-    response
 }
 
 /// Build a Server-Sent Events (SSE) response

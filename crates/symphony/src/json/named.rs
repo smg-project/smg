@@ -235,6 +235,10 @@ impl Body {
 }
 
 impl crate::engine::CallAssembler for Assembler {
+    fn in_argument_literal(&self) -> bool {
+        matches!(&self.body, Some(Body::Object(object)) if object.in_argument_literal())
+    }
+
     fn feed<'d>(
         &mut self,
         text: &'d str,

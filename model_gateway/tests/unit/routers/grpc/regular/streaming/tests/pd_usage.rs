@@ -81,7 +81,7 @@ async fn stream_pd(
     continuous_usage: bool,
 ) -> Vec<Value> {
     let (tx, rx) = sse_channel();
-    let result = processor(false)
+    let result = processor()
         .process_prefill_decode_streaming_chunks(
             prefill,
             decode,
@@ -213,7 +213,7 @@ async fn a_single_engines_answer_keeps_its_own_cache_hit() {
     )
     .await;
     let (tx, rx) = sse_channel();
-    let result = processor(false)
+    let result = processor()
         .process_streaming_chunks(
             stream,
             dispatch(),

@@ -65,7 +65,7 @@ packages_of() {
         bindings)   echo smg-python smg-golang ;;
         tokenizer)  echo llm-tokenizer ;;
         multimodal) echo llm-multimodal ;;
-        symphony)   echo smg-symphony tool-parser reasoning-parser smg-response-template ;;
+        symphony)   echo smg-symphony smg-response-template ;;
         agentic)    echo data-connector smg-mcp smg-wasm wfaas ;;
         protocols)  echo openai-protocol smg-worker smg-external-router smg-service-discovery smg-gateway-api smg-auth smg-rl smg-client openapi-gen ;;
         engine)     echo smg-grpc-client engine-zmq-client engine-zmq-adapter engine-servicer mock-worker gateway-perf ;;
@@ -127,7 +127,7 @@ commands_of() {
         symphony)
             # Nothing else in the shard depends on the template crate, so its feature set here is exactly
             # its symphony feature: a second invocation of it alone would build and run the same units again.
-            echo "-p smg-symphony -p tool-parser -p reasoning-parser -p smg-response-template --features smg-response-template/symphony" ;;
+            echo "-p smg-symphony -p smg-response-template --features smg-response-template/symphony" ;;
         agentic)
             echo "-p data-connector -p smg-mcp -p smg-wasm -p wfaas --features smg-wasm/storage-hooks"
             # Opt-in (#[ignore]) cases against the database the workflow creates for the job.
