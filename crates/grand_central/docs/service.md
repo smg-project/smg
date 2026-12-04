@@ -518,7 +518,7 @@ The `client` feature turns on `follower` and `controller` together.
   It asks ahead of the route's prefill admission, and the answer is read as the pair arrives there.
   Each side's dispatch and end are reported on the session.
 
-- Its gRPC pair stage asks alike, for a first attempt held to no runtime or transport.
+- Its gRPC pair stage asks alike, for a first attempt and for a retry, held to one runtime and transport or to none.
 
 - A pair the service refused, by a shed or a queue, is answered there and takes no place in that queue.
   A pick is placed where a target holds and its prefill has a slot.
@@ -573,9 +573,9 @@ The `client` feature turns on `follower` and `controller` together.
   The first answer's encoders stand.
   A decode the gateway's own engine placed asks the service nothing.
 
-- An encode request that names a LoRA adapter, or asks for selected-token scores, is held to the one runtime that serves it and is not asked.
-  Nor is one that carries an item and names its worker.
-  A retry selects its pair alone, and the gateway's own engine decides it.
+- An encode request that names a LoRA adapter, or asks for selected-token scores, is held to the one runtime that serves it, and is asked under that hold.
+  One with an item that names its worker is not asked.
+  A retry selects its pair alone and is asked too.
 
 - With no session, no answer in time or no target it can send to, the gateway's own engine decides over the followed list, under the policy spec the service pushes.
   Until the first push it runs the spec its own flags mean.

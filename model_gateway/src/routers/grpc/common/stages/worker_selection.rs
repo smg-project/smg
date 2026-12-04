@@ -7224,7 +7224,9 @@ mod tests {
         /// decode none, so no one number names the pinned workers of both
         /// lists. Each retry lands on the followed pair by the gateway's
         /// own engine, in one poll of its future: an ask that leaves waits
-        /// for its answer, a poll more at least.
+        /// for its answer, a poll more at least. The engine's placement
+        /// tells the controller each side's end, as it does of a single
+        /// request nobody is asked for under a session that stands.
         #[tokio::test]
         async fn a_grpc_pairs_retry_read_by_two_numbers_is_the_gateways_own() {
             const PAIR: [&str; 2] = ["grpc://127.0.0.1:8403", "grpc://127.0.0.1:8404"];
@@ -7271,6 +7273,10 @@ mod tests {
                     assert_eq!(polls, 1, "the retry waited for nobody");
                     let (prefill, decode) = selected_pair(ctx.workers.take());
                     assert_eq!([prefill.as_str(), decode.url()], PAIR);
+                    assert!(
+                        decode.tells_end(),
+                        "the own engine's pair tells its end under the session"
+                    );
                 }
 
                 stop.send(()).expect("the controller still serves");
