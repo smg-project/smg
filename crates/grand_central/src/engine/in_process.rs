@@ -333,6 +333,11 @@ type ShadowWord = (u32, ShadowRows);
 /// ahead of that decision ([`AloneAsks`]).
 type AloneWord = (AloneProfile, AloneAsks);
 
+/// What a list keeps of its first single request's model
+/// ([`PoolMembers::alone_at`]): the model, the document's word of its
+/// single place, and the place of its binding in the document's order.
+type AloneKept = (Box<str>, Option<AloneWord>, Option<u32>);
+
 /// A labelled place as a list keeps it ([`PoolMembers::labelled`]): its
 /// profile, the place of the list's cut for its binding's mask, and the
 /// kind of its profile's picker, which says how one pick is made among
@@ -412,8 +417,10 @@ pub(crate) struct PoolMembers {
     /// of their registrations at the first whole decision over the list.
     wires: OnceLock<WireModes>,
     /// The model of the list's first single request and what one pick
-    /// decides of that model's single place ([`Self::alone`]).
-    alone: OnceLock<(Box<str>, Option<AloneWord>)>,
+    /// decides of that model's single place ([`Self::alone`]). Beside
+    /// them, the place of that model's binding in the document's order
+    /// ([`Self::alone_at`]).
+    alone: OnceLock<AloneKept>,
     /// The model of the list's first single request that asked it, and
     /// that model's labelled place where it has one ([`Self::labelled`]).
     labelled: OnceLock<(Box<str>, Option<LabelledWord>)>,
@@ -523,16 +530,55 @@ impl PoolMembers {
     /// request's profile by the request's own facts, behind this word's
     /// `None` (`place::drawn_ahead`).
     fn alone(&self, spec: &AppliedSpec, model: &str) -> Option<AloneWord> {
-        let find = || {
-            let word = spec.engine().alone_for(model, Phase::Single)?;
-            (word.1 != AloneAsks::Bare || bare_stands(spec, model)).then_some(word)
+        self.alone_at(spec, model).0
+    }
+
+    /// [`Self::alone`], and beside it the place of the model's binding in
+    /// the document's order, where the list keeps it: `None` where the
+    /// list's word is of another model, and where the model has no
+    /// binding. The short path asks a request's key by that place where it
+    /// holds no maker of the request ([`single::alone_by`]): the sources
+    /// are the binding's, and a request of the list's model finds its
+    /// binding no second time. A caller that is handed no place finds the
+    /// binding by the model.
+    ///
+    /// A request of the list's model reads what the list keeps, and
+    /// nothing is built for the two roads beside that read: the list's
+    /// first request ([`Self::alone_keep`]) and a request of another model
+    /// ([`Self::alone_found`]) each stand out of line.
+    #[inline]
+    fn alone_at(&self, spec: &AppliedSpec, model: &str) -> (Option<AloneWord>, Option<u32>) {
+        let (named, alone, at) = match self.alone.get() {
+            Some(kept) => kept,
+            None => self.alone_keep(spec, model),
         };
-        let (named, alone) = self.alone.get_or_init(|| (model.into(), find()));
         if **named == *model {
-            *alone
+            (*alone, *at)
         } else {
-            find()
+            (Self::alone_found(spec, model), None)
         }
+    }
+
+    /// The document's word of the single place of `model`, asked of the
+    /// document: what [`Self::alone`] answers where the list keeps no word
+    /// of that model. Out of line: a gateway's list is one model's.
+    #[cold]
+    #[inline(never)]
+    fn alone_found(spec: &AppliedSpec, model: &str) -> Option<AloneWord> {
+        let word = spec.engine().alone_for(model, Phase::Single)?;
+        (word.1 != AloneAsks::Bare || bare_stands(spec, model)).then_some(word)
+    }
+
+    /// Keeps the word of `model` for the list, with the place of the
+    /// model's binding: asked once a list, at its first single request
+    /// ([`Self::alone_at`]).
+    #[cold]
+    #[inline(never)]
+    fn alone_keep(&self, spec: &AppliedSpec, model: &str) -> &AloneKept {
+        self.alone.get_or_init(|| {
+            let at = spec.engine().binding_position(model, Phase::Single);
+            (model.into(), Self::alone_found(spec, model), at)
+        })
     }
 
     /// The labelled place of a single request of `model` over this list
@@ -2226,11 +2272,10 @@ impl Loaded<'_, '_> {
             // The session table alone takes a word, and it has none for the
             // pick, made under a binding that states no rule or for a
             // request that states no key of its rule: the place is the
-            // whole answer where its worker reads ready a second time, as a
-            // noted pick's target is read at its walk. A worker that turned
-            // not ready behind the pick is noted.
-            if !document.hears_leases_of(SessionVerdict::None) && single::still_ready(pick, members)
-            {
+            // whole answer with no second read of its worker, as under a
+            // document that takes no word. A held request's pick over a
+            // list at rest read none, there and here.
+            if !document.hears_leases_of(SessionVerdict::None) {
                 if document.samples {
                     sample::place(self, maker, pick, members, clock);
                 }

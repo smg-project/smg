@@ -1937,10 +1937,14 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    A turn the rule refuses there goes to the next target (section 14).
 2. If no stage of the document needs lease events, that is all.
    No request is built, no clock is read, no lease exists, and the host owes the engine nothing more.
-   Where the session table alone takes them, that is all too once the worker picked reads ready a second time: the table is told nothing of such a pick, whose binding states no sessions rule or whose request states no key.
+   Where the session table alone takes them, that is all too: the table is told nothing of such a pick, whose binding states no sessions rule or whose request states no key.
+   Under both the worker is handed with no second read of it.
 
    The one call for a request (`InProcess::place`) asks that pick ahead of its own maker, so that nothing of the request is gathered for it.
    It does so where one pick decides every single place of the document, no binding names a target source, no stage, count of sends or session table takes a lease's events and no sample is kept.
+   Where the session table alone takes a lease's events, no sample is kept and one pick decides every single place for a request that states no key, the call asks first whether its request states one, by the sources its binding names.
+   A request that states none is picked there.
+   One that states a key is made with the key that word derived, and its rule decides it: no source is read twice.
    Under any other document the call reads a named target, asks a draw of two (step 3) or asks a decision first, and that decision asks the pick, as every other entry's does.
    A request that names its profile (`InProcess::place_overriding`) is asked what the document that decides it asks.
 
@@ -2225,7 +2229,7 @@ A count that credits a send's remainder (`spill.uncached_credit`) reads one thin
 A send owed under no lease states that share too, so a request the call built holds no lease under such a count either, and a count of a later document that credits a remainder counts what is left of it.
 Every other pick of a document whose counts alone take a lease event has a lease: a pair's, a request decided beside a shadow profile, and the pick of a host that takes its own decisions.
 Where the session table alone takes one, a pick the table is told nothing of has none, a request with no session key among them.
-The short path's pick is one of them where its worker reads ready a second time, and has a lease where it does not (section 5.6).
+The short path's pick is one of them (section 5.6).
 A pair's first pick has one where a stage or a count of sends takes a lease event, where the session table takes one and the request states a session key, or where its request states a later decode.
 An encode request's pick always has one.
 On a controller every pick it answers has one on file: the leases on file are its count of requests in flight (section 4.2).
