@@ -208,12 +208,14 @@ pub struct InProcess {
     /// last ([`Self::in_force`]). Written behind the document where a new
     /// one is put in force ([`Self::apply`]).
     applied: AtomicU64,
-    /// Three words of the document in force, in one byte
+    /// Four words of the document in force, in one byte
     /// ([`InForce::words`]): its pairing ([`Self::pairing`]), whether it
-    /// keeps a sample ([`Self::keeps_sample`]) and whether a binding of it
-    /// issues a session id ([`Self::issues_session_ids`]). Written behind
-    /// the number where a document is put in force ([`Self::apply`]), and
-    /// nowhere else: a host reads each word by one load.
+    /// keeps a sample ([`Self::keeps_sample`]), whether a binding of it
+    /// issues a session id ([`Self::issues_session_ids`]) and whether one
+    /// lets a request name its profile ([`Self::takes_profile_names`]).
+    /// Written behind the number where a document is put in force
+    /// ([`Self::apply`]), and nowhere else: a host reads each word by one
+    /// load.
     words: AtomicU8,
     /// Held while a change of membership is told and while a new document
     /// is put in force ([`Self::apply`]), so no word is told to a document
@@ -993,6 +995,17 @@ impl InProcess {
     #[must_use]
     pub fn issues_session_ids(&self) -> bool {
         document::issues_of(self.words.load(Ordering::Acquire))
+    }
+
+    /// Whether a binding of the document in force lets a request name the
+    /// profile that decides it: it says `override: allowed`. A host reads
+    /// the name its client states for a request under such a document, and
+    /// under no other: where no binding says the word,
+    /// [`Self::place_overriding`] ignores every name. One load, and the
+    /// word turns where [`Self::pairing`] turns.
+    #[must_use]
+    pub fn takes_profile_names(&self) -> bool {
+        document::names_of(self.words.load(Ordering::Acquire))
     }
 
     /// Whether some decision of one of `phases` places by a ring under the

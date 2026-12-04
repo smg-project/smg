@@ -126,6 +126,9 @@ Start the SMG gateway with `--grand-central on` to route by Grand Central, in th
 Add `--policy-spec FILE` to run a policy spec of your own.
 A gateway whose every router is a third-party provider's starts no engine: see [the options](docs/design.md#93-the-options).
 
+A request can name the profile that decides it in the header `x-smg-policy-profile`, where its binding says `override: allowed`.
+[The policy spec](docs/policy-spec.md#a-request-that-names-its-profile) has the rules.
+
 ### In a host process
 
 A host program links the library and decides in its own process.
@@ -255,13 +258,11 @@ It still calls the policy spec "the policy document".
 
 - An admission's hold in an SMG gateway under a controller.
 
-- An admission's `share` under 1 beside `log-only`, a line that reads a signal, the `epd` plan and a binding's labels.
+- The `epd` plan under an admission.
 
-- An admission beside a `rule_placed: untold` sessions rule.
+- A `share` under 1 with `log-only` and a `rule_placed: untold` sessions rule, each beside an admission's line.
 
-- An admission's rate limits: [the rate limit](docs/rate-limit.md) is the design.
-
-- `override: allowed` in an SMG gateway and in the standalone service.
+- A refusal by an admission's rate limit: [the rate limit](docs/rate-limit.md) is the design.
 
 - A `canary` under `epd` in a spec that matches on a prompt size, a header, a tenant or a priority.
 

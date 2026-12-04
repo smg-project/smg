@@ -7,7 +7,7 @@ use engine_zmq_client::{
     codec::tensor::{checked_numel, WireTensor},
     connector::TokenSpeedStream,
     protocol::{
-        handshake::EngineCoreReadyResponse,
+        handshake::{EngineCoreReadyResponse, REQUEST_KIND_ENCODE},
         sglang::output::SglangOutput,
         tokenspeed::{
             multimodal::{
@@ -17,9 +17,10 @@ use engine_zmq_client::{
             output::{SlimOutputLayout, TokenSpeedOutput},
             request::{TokenSpeedEncodeRequest, TokenizedGenerateReqInput},
             sampling::SamplingParams as TokenSpeedSamplingParams,
+            TokenSpeedProtocol,
         },
     },
-    ConnectedEngine,
+    ConnectedEngine, EngineId,
 };
 use futures::Stream;
 use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerType};
@@ -39,15 +40,29 @@ use crate::{
 };
 
 mod mrope;
+pub(crate) mod session_cache;
 
 use mrope::{flag_set, grid_rows, seconds_per_grid, GridItem, GridKind};
 pub use mrope::{qwen35_lineage, MropeLayout, OmniLayout, PositionFacts, PositionRule, RuleFamily};
+
+/// Cache ownership supplied by a trusted gateway on a regular generation.
+#[derive(Clone, Copy)]
+pub enum TokenSpeedCacheSession<'a> {
+    /// Attach the owner to the worker request.
+    Tag(&'a str),
+    /// Also lower the eviction priority of idle children when their parent returns.
+    DemoteIdleChildren {
+        id: &'a str,
+        parent: Option<&'a str>,
+    },
+}
 
 /// Streaming generate output for one TokenSpeed sub-request, mapping each
 /// `TokenSpeedOutput` to a vLLM-proto `GenerateResponse`, tagged with this
 /// sub's choice `index`.
 pub struct TokenSpeedGenerateStream {
     inner: TokenSpeedStream,
+    session: Option<session_cache::SessionUse>,
     state: StreamState,
     /// Choice index stamped on every chunk/complete (0 for n=1; the fan-out
     /// position for n>1) — the proto field the pipeline demuxes choices by.
@@ -62,9 +77,14 @@ pub struct TokenSpeedGenerateStream {
 }
 
 impl TokenSpeedGenerateStream {
-    pub(crate) fn new(inner: TokenSpeedStream, index: u32) -> Self {
+    pub(crate) fn new(
+        inner: TokenSpeedStream,
+        index: u32,
+        session: Option<session_cache::SessionUse>,
+    ) -> Self {
         Self {
             inner,
+            session,
             state: StreamState::default(),
             index,
             pending: None,
@@ -203,6 +223,11 @@ impl MappedGenerateStream for TokenSpeedGenerateStream {
         }
         if output.finish_reason.as_deref() == Some("abort") {
             return Err(engine_abort(output.finish_status, output.finish_message));
+        }
+        if output.finish_reason.is_some() {
+            if let Some(session) = self.session.take() {
+                session.complete();
+            }
         }
         // No matched_stop on this wire: TokenSpeed reports the finish reason
         // only, and the router-side stop machinery owns string matching.
@@ -691,11 +716,14 @@ impl RankIndices {
 /// connection, so this is read once, when the connection is made.
 #[derive(Debug)]
 pub(crate) struct TokenSpeedHandshakes {
+    pub(crate) can_tag_sessions: bool,
     /// Whether any rank takes generate requests; a disaggregated encode
     /// worker lists `encode` alone and runs no language model.
     pub(crate) takes_generate: bool,
     /// How the ranks are reached ([`RankIndices`]).
     pub(crate) ranks: RankIndices,
+    /// Encode destinations in the order a bootstrap room selects them.
+    pub(crate) encoders: Vec<EngineId>,
     /// The logprob columns every rank reports ([`LogprobColumns`]).
     pub(crate) logprobs: LogprobColumns,
     /// What a multimodal item's grid tensors are by the facts the first rank
@@ -707,11 +735,40 @@ pub(crate) struct TokenSpeedHandshakes {
 impl TokenSpeedHandshakes {
     /// Read off the handshakes of `engines`.
     pub(crate) fn declared(engines: &[ConnectedEngine]) -> Self {
+        let ranks = RankIndices::of(engines);
+        let takes_encode = |engine: &ConnectedEngine| {
+            engine
+                .ready_response
+                .lists_request_kind(REQUEST_KIND_ENCODE)
+        };
+        // A registered encoder group consists entirely of encoders. A room
+        // minted for a rank must follow its declared rank even if the ZMQ
+        // identities are numbered in a different order. A mixed connection
+        // still distributes unpinned rooms over its encode-capable engines.
+        let encoders = if ranks.len() == engines.len() && engines.iter().all(takes_encode) {
+            ranks
+                .indices
+                .iter()
+                .copied()
+                .map(EngineId::from_engine_index)
+                .collect()
+        } else {
+            engines
+                .iter()
+                .filter(|engine| takes_encode(engine))
+                .map(|engine| engine.engine_id.clone())
+                .collect()
+        };
         Self {
+            can_tag_sessions: !engines.is_empty()
+                && engines.iter().all(|engine| {
+                    TokenSpeedProtocol::supports_cache_session_id(&engine.ready_response)
+                }),
             takes_generate: engines
                 .iter()
                 .any(|engine| engine.ready_response.takes_generate()),
-            ranks: RankIndices::of(engines),
+            ranks,
+            encoders,
             logprobs: LogprobColumns::of(engines),
             grid_tensors: engines.first().map_or(GridTensors::Positions, |engine| {
                 GridTensors::declared(&engine.ready_response)
@@ -1277,6 +1334,130 @@ mod tests {
 
     use super::*;
     use crate::test_support::{connected_pair, two_logprob_chunks_then_the_complete};
+
+    fn cache_ready() -> EngineCoreReadyResponse {
+        let mut ready = default_ready_response();
+        let fields = "rid http_worker_ipc input_text input_ids sampling_params return_logprob logprob_start_len top_logprobs_num token_ids_logprob stream input_embeds session_params custom_logit_processor return_hidden_states created_time bootstrap_host bootstrap_port bootstrap_room input_multi_ids input_extra_infos input_ids_unpadded multimodal_inputs validation_error data_parallel_rank cache_session_id";
+        ready.positional_layouts.insert(
+            "TokenizedGenerateReqInput".into(),
+            fields.split_whitespace().map(str::to_owned).collect(),
+        );
+        ready.positional_layouts.insert(
+            "ControlReplySlim".into(),
+            ["call_id", "success", "message", "engine_index"]
+                .map(str::to_owned)
+                .to_vec(),
+        );
+        ready
+    }
+
+    #[test]
+    fn mixed_session_capabilities_keep_ordinary_generation_available() {
+        use engine_zmq_client::EngineId;
+
+        let ranks = [default_ready_response(), cache_ready()]
+            .into_iter()
+            .enumerate()
+            .map(|(i, ready_response)| ConnectedEngine {
+                engine_id: EngineId::from_engine_index(i as u32),
+                ready_response,
+            })
+            .collect::<Vec<_>>();
+        let declared = TokenSpeedHandshakes::declared(&ranks);
+        assert!(declared.takes_generate);
+        assert!(!declared.can_tag_sessions);
+    }
+
+    #[tokio::test]
+    async fn parent_add_follows_the_idle_child_hint_without_waiting_for_its_reply() {
+        use engine_zmq_client::{
+            codec::{decode_msgpack, encode_msgpack},
+            protocol::tokenspeed::{output::BatchTokenIDOutSlim, request::TokenSpeedRequestType},
+        };
+
+        use crate::test_support::connected_pair_declaring;
+
+        let (client, engine, _dir) =
+            connected_pair_declaring(RuntimeType::TokenSpeed, cache_ready()).await;
+        let (mut input, mut output) = engine.split();
+        let child = TokenSpeedCacheSession::DemoteIdleChildren {
+            id: "child",
+            parent: Some("parent"),
+        };
+        let parent = TokenSpeedCacheSession::DemoteIdleChildren {
+            id: "parent",
+            parent: None,
+        };
+        let mut child_stream = client
+            .generate_tokenspeed_with_session(ts_tokenized_req(Default::default()), Some(child))
+            .await
+            .unwrap();
+        let read_add = |frames: &[bytes::Bytes], rid: &str, owner: &str| {
+            assert_eq!(
+                TokenSpeedRequestType::from_frame(&frames[0]),
+                Some(TokenSpeedRequestType::Add)
+            );
+            let fields = engine_zmq_client::codec::decode_value(&frames[1]).unwrap();
+            assert_eq!(fields[1].as_str(), Some(rid));
+            assert_eq!(fields[25].as_str(), Some(owner));
+        };
+        read_add(&input.recv_frames().await.unwrap(), "r1", "child");
+        let done = BatchTokenIDOutSlim {
+            rids: vec!["r1".into()],
+            output_ids: vec![vec![2]],
+            finished_reasons: vec!["length".into()],
+            prompt_tokens: vec![3],
+            completion_tokens: vec![1],
+            cached_tokens: vec![0],
+            output_token_logprobs_val: vec![vec![]],
+            output_token_logprobs_idx: vec![vec![]],
+            ..Default::default()
+        };
+        output
+            .send_frames(vec![encode_msgpack(&done).unwrap().into()])
+            .await
+            .unwrap();
+        while let Some(item) = child_stream.next().await {
+            item.unwrap();
+        }
+
+        // Withhold the control reply: the parent must still reach the input socket.
+        let parent_request = tokenspeed_proto::GenerateRequest {
+            request_id: "r2".into(),
+            ..ts_tokenized_req(Default::default())
+        };
+        let _parent_stream = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.generate_tokenspeed_with_session(parent_request, Some(parent)),
+        )
+        .await
+        .expect("parent submit waited for the control reply")
+        .unwrap();
+        let hint = input.recv_frames().await.unwrap();
+        assert_eq!(
+            TokenSpeedRequestType::from_frame(&hint[0]),
+            Some(TokenSpeedRequestType::Control)
+        );
+        let (_, method, args): (i64, String, serde_json::Value) = decode_msgpack(&hint[1]).unwrap();
+        assert_eq!(method, "demote_sessions");
+        assert_eq!(
+            args,
+            serde_json::json!([{"session_ids":["child"],"ended":false}])
+        );
+        read_add(&input.recv_frames().await.unwrap(), "r2", "parent");
+    }
+
+    #[tokio::test]
+    async fn tagged_admission_requires_a_worker_that_declares_the_field() {
+        let (client, _engine, _dir) = connected_pair(RuntimeType::TokenSpeed).await;
+        let result = client
+            .generate_tokenspeed_with_session(
+                ts_tokenized_req(Default::default()),
+                Some(TokenSpeedCacheSession::Tag("s")),
+            )
+            .await;
+        assert!(matches!(result, Err(status) if status.code() == tonic::Code::FailedPrecondition));
+    }
 
     /// The translation under the mock scheduler's context window, one rank.
     fn translate_for(
@@ -2143,7 +2324,19 @@ mod tests {
                 ..default_ready_response()
             },
         };
-        let swapped = RankIndices::of(&[engine(0, 1), engine(1, 0)]);
+        let mut encoders = [engine(0, 1), engine(1, 0)];
+        for encoder in &mut encoders {
+            encoder.ready_response.request_types = vec![REQUEST_KIND_ENCODE.to_string()];
+        }
+        let handshakes = TokenSpeedHandshakes::declared(&encoders);
+        assert_eq!(
+            handshakes.encoders,
+            [
+                EngineId::from_engine_index(1),
+                EngineId::from_engine_index(0)
+            ]
+        );
+        let swapped = handshakes.ranks;
         assert_eq!(swapped, RankIndices::new(vec![1, 0]));
         assert_eq!(
             (swapped.len(), swapped.index_of(1), swapped.index_of(2)),

@@ -163,6 +163,12 @@ impl ModelProcessorSpec for Step3VLVisionSpec {
         }
     }
 
+    // `step5_vl` shares the processor, but its engines' rule at the
+    // boundary is not known: it reads as its configs stand.
+    fn reads_inclusive_window_selector(&self, model_config: &Value) -> bool {
+        model_config.get("model_type").and_then(Value::as_str) == Some("step3_vl")
+    }
+
     fn placeholder_token(&self, _metadata: &ModelMetadata) -> RegistryResult<String> {
         Ok(IMAGE_TOKEN.to_string())
     }
@@ -181,17 +187,21 @@ impl ModelProcessorSpec for Step3VLVisionSpec {
         Ok(HashMap::from([(Modality::Image, MAX_IMAGES_PER_REQUEST)]))
     }
 
-    /// The processor reads the model config's `vision_config.enable_patch`
-    /// and nothing from a preprocessor config: the family ships none and its
-    /// serving engine builds the processor from its constants.
+    /// The processor reads the model config's `vision_config.enable_patch`;
+    /// the family ships no preprocessor config and its serving engine builds
+    /// the processor from its constants. Of a preprocessor config it reads
+    /// the gateway's selector of the inclusive crop window boundary alone.
     fn vision_processor(
         &self,
         model_config: &Value,
-        _preprocessor_config: &PreProcessorConfig,
+        preprocessor_config: &PreProcessorConfig,
         modality: Modality,
     ) -> RegistryResult<Box<dyn VisionPreProcessor>> {
         match modality {
-            Modality::Image => Ok(Box::new(Step3VLProcessor::from_model_config(model_config))),
+            Modality::Image => Ok(Box::new(Step3VLProcessor::from_configs(
+                model_config,
+                preprocessor_config,
+            ))),
             _ => Err(ModelRegistryError::unsupported(self.name(), modality)),
         }
     }
@@ -214,6 +224,7 @@ mod tests {
     use crate::{
         registry::{test_helpers::TestTokenizer, ModelRegistry},
         types::ImageSize,
+        vision::processors::step3_vl::INCLUSIVE_WINDOW_KEY,
     };
 
     const IMAGE_START_ID: TokenId = 128000;
@@ -459,6 +470,57 @@ mod tests {
                 modality: Modality::Video,
             })
         ));
+    }
+
+    /// The crop window boundary in both of its readings: a 728 px long side
+    /// takes the 504 px window by default, and the rule of the smaller images
+    /// under the inclusive selector; 727 and 729 px read alike in both. Per
+    /// image, the crops and the prompt tokens by default, then inclusive.
+    #[test]
+    fn a_728_px_long_side_takes_the_crop_window_of_its_reading() {
+        let tokenizer = tokenizer();
+        let config = config("step3_vl");
+        let metadata = metadata(&tokenizer, &config);
+        let default = PreProcessorConfig::default();
+        let mut inclusive = PreProcessorConfig::default();
+        inclusive
+            .extra
+            .insert(INCLUSIVE_WINDOW_KEY.to_string(), true.into());
+        for (width, height, by_default, when_inclusive) in [
+            (727, 727, (0, 171), (0, 171)),
+            (728, 728, (4, 504), (0, 171)),
+            (729, 729, (4, 504), (4, 504)),
+            (727, 300, (3, 420), (3, 420)),
+            (728, 300, (2, 337), (3, 420)),
+            (300, 728, (2, 338), (3, 422)),
+            (729, 300, (2, 337), (2, 337)),
+        ] {
+            let image =
+                image::DynamicImage::ImageRgb8(RgbImage::from_pixel(width, height, Rgb([9; 3])));
+            for (preprocessor_config, (crops, tokens)) in
+                [(&default, by_default), (&inclusive, when_inclusive)]
+            {
+                let processor = Step3VLVisionSpec
+                    .vision_processor(&config, preprocessor_config, Modality::Image)
+                    .unwrap();
+                let out = processor.preprocess(&[&image]).unwrap();
+                let replacements = Step3VLVisionSpec
+                    .prompt_replacements(&metadata, &out)
+                    .unwrap();
+                let num_patches = Step3VLVisionSpec::int_field(&out, NUM_PATCHES).unwrap();
+                assert_eq!(
+                    (num_patches[0], replacements[0].tokens.len()),
+                    (crops, tokens),
+                    "{width}x{height}"
+                );
+                // The count taken before any pixel moves reads the same rule.
+                assert_eq!(
+                    processor.calculate_num_tokens(width, height).unwrap(),
+                    crops as usize * PATCH_FEATURE_TOKENS + IMAGE_FEATURE_TOKENS,
+                    "{width}x{height}"
+                );
+            }
+        }
     }
 
     /// The processor the spec builds and the replacements it writes agree:

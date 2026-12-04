@@ -226,7 +226,7 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | `smg_cache_aware_prefix_margin_held_total` | — | Open. An embedded successor requires the scorer to report whether the margin held without an extra read. Otherwise the counter ends with classic routing. |
 | — | `smg_policy_shadow_decisions_total{binding,side,kind}` | New with the engine: shadow decisions beside live ones. See [Shadow decisions](#shadow-decisions). |
 | — | `smg_policy_faults_total{kind}` | New with the engine: panics the engine held and counted. See [Faults of the engine](#faults-of-the-engine). |
-| — | `smg_policy_admission_requests_total{admission,band,result}`, `smg_policy_admission_tickets_total{admission,band,end}`, `smg_policy_admission_held{admission}`, `smg_policy_admission_wait_seconds{admission}`, `smg_policy_admission_line_use_ratio{admission,model,line}`, `smg_policy_admission_line_workers{admission,model,line}` | New with the engine: what a spec's admissions count. See [Admissions](#admissions). |
+| — | `smg_policy_admission_requests_total{admission,band,result}`, `smg_policy_admission_tickets_total{admission,band,end}`, `smg_policy_admission_held{admission}`, `smg_policy_admission_wait_seconds{admission}`, `smg_policy_admission_line_use_ratio{admission,model,line}`, `smg_policy_admission_line_workers{admission,model,line}`, `smg_policy_admission_limit_requests_total{admission,limit,result}`, `smg_policy_admission_limit_counters{admission,limit}` | New with the engine: what a spec's admissions count. See [Admissions](#admissions). |
 | — | — | Planned additions. Embedded writers are pending for `smg_policy_leases{kind,state}`, `smg_policy_spec_generation`, and `smg_policy_spec_apply_total{result}`. |
 | — | — | Planned renames of the standalone controller's `smg_grand_central_decide_busy_total` to `smg_policy_fallback_total{reason}` for fallback and of its `smg_grand_central_decide_budget_outlasted_total` to `smg_policy_deadline_misses_total` for decision deadlines. No code writes the new names yet. |
 | `smg_router_requests_total`, `smg_router_request_errors_total`, `smg_router_request_duration_seconds`, `smg_router_tokens_total`, `smg_router_ttft_seconds`, `smg_router_dispatch_wait_seconds`, `smg_router_dispatch_wait_after_body_seconds`, `smg_router_tpot_seconds`, `smg_http_responses_total`, `smg_http_request_duration_seconds`, `smg_http_inflight_request_age_count`, `smg_http_connections_active` | Same | Kept. Request and HTTP metrics. |
@@ -383,7 +383,7 @@ It is read from the engine at each scrape.
 
 ### Admissions
 
-Six families show what a spec's admissions count.
+Eight families show what a spec's admissions count.
 The engine writes them as text at each scrape (`InProcess::render_series`), and the gateway appends that text to its page.
 
 - `smg_policy_admission_requests_total{admission,band,result}` counts the requests of a held band by their first answer.
@@ -397,17 +397,48 @@ The engine writes them as text at each scrape (`InProcess::render_series`), and 
 - `smg_policy_admission_line_workers{admission,model,line}` is the workers the line counts.
   Zero says its reports are stale.
 
-- `smg_policy_admission_tickets_total{admission,band,end}`, `smg_policy_admission_held{admission}` and the histogram `smg_policy_admission_wait_seconds{admission}` read zero under `log-only`, where no ticket is issued.
-  An admission that holds requests has no row of the three yet: the engine counts no ticket's end.
+- `smg_policy_admission_tickets_total{admission,band,end}` counts the tickets that ended, each once.
+  `end` is `turn`, `waited`, `closed`, `client` or `abandoned`.
+
+- `turn` is a turn that the request's next ask took up, and `abandoned` one that no ask took up within the turn's bound.
+  `waited` is a ticket past its longest wait, `closed` one that was on file at the host's shutdown, and `client` one its host gave up.
+
+- A turn that no ask took up before the shutdown counts as `closed` there, by the wait to its turn.
+  The ask that takes it up counts none.
+
+- A ticket that a later spec holds no more gets its turn at once, and counts as `turn` there, under its admission's name.
+
+- `smg_policy_admission_held{admission}` is the tickets that wait now: the count that `queue_size` bounds.
+  A ticket whose turn came is not in it, taken up or not.
+
+- The histogram `smg_policy_admission_wait_seconds{admission}` holds one wait a ticket, from its issue to the instant its waiting ended.
+  Its count equals the sum of the admission's ticket rows.
+
+- Its buckets end at 0.01, 0.05, 0.1, 0.5, 1, 5, 10, 30, 60, 300, 900 and 3600 seconds, and at `+Inf`.
+
+- Under `log-only` no ticket is issued, so the three families count nothing more there.
+  They read zero where the admission never held a request.
+
+- `smg_policy_admission_limit_requests_total{admission,limit,result}` counts the requests at their first decision by a limit's answer.
+  `result` is `passed`, `would-refuse`, `no-tenant` or `past-bound`.
+  `refused` reads zero: no limit refuses a request yet.
+
+- `smg_policy_admission_limit_counters{admission,limit}` is the counters the limit holds now.
+  A limit by admission holds one.
+  A limit by tenant holds one for each tenant whose budget is not full again, a minute behind its last charge at the most.
 
 - `admission` is the admission's name.
   `band` is `200`, `100`, `0`, `-100` or `other`.
-  `line` is the line's place in the admission's list, from 0.
+  `line` is the line's place in the admission's list, from 0, and `limit` is the limit's place in its list.
+  No label names a tenant.
+
+- A band has its rows while the admission's range holds it.
+  Its ticket rows stay behind that where one of its tickets ended.
 
 - Each admission that is on has its series from the first scrape.
-  A line has its two from the first request of its model.
+  A line has its two from the first request of its model, and a limit has its two from the first scrape.
 
-- A count never goes down while its admission's name stands in the spec in force.
+- A count never goes down while its admission's name stands in the spec in force, and a limit's while its place keeps its `by`.
   A name that leaves the spec leaves the page, and one that comes back starts at zero.
 
 - A classic gateway publishes no such family.
@@ -417,9 +448,11 @@ The engine also writes a log line where a line turns, and none at a request: eac
 It warns where a line counts no worker, and says where it counts one again.
 Such a line stands crossed from the warning until its clearing is said.
 It says where a line crosses and where it clears, with the use and the limit.
+It warns where a limit by tenant passes requests uncounted, once a spec for each cause: a request that states no tenant, and a new tenant past the limit's 65,536.
 
 A request that finds a line at its limit leaves the telling to the next restate, within a second.
 A crossing that is gone at that restate leaves no line.
 A new spec's engine starts each line anew: it says again a line it finds crossed, and says no clearing of one the spec before left crossed.
 
-Under a spec that turns an admission on, the engine writes the step's close to the log once, with the requests the close refuses.
+A host's `InProcess::close_admission` writes the step's close to the log once, with the requests the close refuses.
+It writes the line under a spec that turns an admission on, and wherever the close ended a ticket.

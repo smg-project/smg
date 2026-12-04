@@ -51,11 +51,22 @@
 //! none for the next places both by one call ([`InProcess::place_by`]): by
 //! the answer as this second half places it, and by its own engine's call
 //! where it holds none.
+//!
+//! **A request that names its profile.** Its host hands the name beside
+//! the request ([`InProcess::place_asked_overriding`]). The frame states it
+//! over a session that reads one, and the controller decides the frame
+//! under the document its engine holds for the name. The answer keeps the
+//! name for its second half: where the host's own engine decides the
+//! request, it decides it by that name
+//! ([`InProcess::place_overriding`]). A pair's placement keeps the name by
+//! its number, and its decode call states the name again.
 
 use std::{
     fmt,
     future::Future,
-    iter, ptr,
+    iter,
+    num::NonZeroU16,
+    ptr,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -83,9 +94,9 @@ use crate::{
         view::{fingerprint, WorkerId},
     },
     service::{
-        client::{reads_demands, wire, DecisionUnavailable, Link},
+        client::{reads_demands, reads_names, wire, DecisionUnavailable, Link},
         proto,
-        protocol::frame_ranges::MAX_REQUEST_ID,
+        protocol::frame_ranges::{MAX_NAMED_PROFILE, MAX_REQUEST_ID},
     },
     store::{EncodeHandoff, GatewayId},
     tracking::{
@@ -132,6 +143,12 @@ pub struct Asked<'k, G> {
     /// no controller of. The cause stands in the answer's place: the
     /// value is one word larger for it, and nothing is allocated.
     answer: Result<Held, Option<DecisionUnavailable>>,
+    /// The profile the request names, as its host handed it
+    /// ([`InProcess::place_asked_overriding`]): empty for a request that
+    /// names none, which allocates nothing. The second half decides by it
+    /// where the host's own engine decides, and numbers it for a placement
+    /// the answer made.
+    named: Box<[u8]>,
 }
 
 /// A controller's answer as [`Asked`] holds it: the decision, and where
@@ -234,10 +251,59 @@ impl InProcess {
         request: &PlaceRequest<'_>,
         wait: Duration,
     ) -> impl Future<Output = Asked<'k, G>> + Send + use<'k, G> {
+        self.place_asked_overriding(link, objects, request, &[], wait)
+    }
+
+    /// [`Self::place_asked`] for a request that names the profile to decide
+    /// it: the asked road's form of [`Self::place_overriding`]. `profile`
+    /// is that name, as the document writes a profile's. A host reads it
+    /// where its client states it and hands it here. An empty name names
+    /// none: [`Self::place_asked`] is this call with an empty name.
+    ///
+    /// A host that calls this says so on the catalog its documents are
+    /// validated over
+    /// ([`StageRegistry::naming_profiles`](crate::stages::StageRegistry::naming_profiles)).
+    ///
+    /// - The frame states the name (`DecideRequest.named_profile`) over a
+    ///   session of protocol 3 or later. The controller decides the frame
+    ///   under the document its engine holds for the name, where the
+    ///   binding that takes the frame says `override: allowed`. Under any
+    ///   other binding it ignores the name. A name that binding cannot
+    ///   take is the request's decline under
+    ///   [`PROFILE_OVERRIDE`](crate::engine::PROFILE_OVERRIDE), as in
+    ///   process.
+    /// - Over a session of an older protocol the frame states no name. A
+    ///   controller of that protocol takes no document that says the
+    ///   word, and decides each request by its binding's own profile.
+    /// - A name longer than a frame carries, 256 bytes, is not asked: the
+    ///   host's engine decides the request by the name.
+    /// - The answer keeps the name ([`Asked`]). Where the host's own
+    ///   engine decides the request ([`Asked::place`]), it decides it by
+    ///   [`Self::place_overriding`] under that name.
+    /// - A pair's placement the answer made keeps the name by its number
+    ///   in the process, where a binding of the host's document in force
+    ///   at the second half lets the request name it. The pair's decode
+    ///   call ([`Placement::decode_asked`]) states the name again, as the
+    ///   document in force at that call writes the name of that number.
+    ///   The call states none where that document writes no such name, or
+    ///   where the placement kept no number.
+    ///
+    /// The name is copied once, into the value the future answers. A
+    /// request that names none copies and allocates nothing.
+    pub fn place_asked_overriding<'k, G: Generation>(
+        &'static self,
+        link: &'k Link,
+        objects: &'k Objects<G>,
+        request: &PlaceRequest<'_>,
+        profile: &[u8],
+        wait: Duration,
+    ) -> impl Future<Output = Asked<'k, G>> + Send + use<'k, G> {
         // The handle counts its lease's span from the instant the ask
         // leaves: read here, for a request that is asked and for no other.
-        let ask = frame(self, link, objects, request, wait, None);
+        let names = Names::Stated(profile);
+        let ask = frame(self, link, objects, request, wait, None, names);
         let ask = ask.map(|frame| (frame, Instant::now()));
+        let named = Box::<[u8]>::from(profile);
         async move {
             let answer = match ask {
                 Ok((frame, now)) => {
@@ -263,6 +329,7 @@ impl InProcess {
                 objects,
                 link,
                 answer,
+                named,
             }
         }
     }
@@ -274,6 +341,35 @@ impl InProcess {
     pub(crate) fn own_id(&self) -> LeaseId {
         LeaseId(self.leases.0.fetch_add(1, Ordering::Relaxed) + 1)
     }
+}
+
+/// The host's own engine's answer for `request`, which names the profile
+/// `named`: [`InProcess::place`] for a request that names none, behind one
+/// test, and [`InProcess::place_overriding`] under the name.
+#[inline(always)]
+fn own<'a>(
+    engine: &'static InProcess,
+    request: &PlaceRequest<'a>,
+    named: &[u8],
+) -> Result<Placement<'a>, Unplaced> {
+    if named.is_empty() {
+        engine.place(request)
+    } else {
+        engine.place_overriding(request, named)
+    }
+}
+
+/// The profile a frame's request names, as the frame's maker is handed it
+/// ([`frame`]).
+#[derive(Clone, Copy)]
+enum Names<'n> {
+    /// The name's own text, as a first ask's host hands it: empty for a
+    /// request that names none.
+    Stated(&'n [u8]),
+    /// The number a pair's placement kept the name by, where it kept one:
+    /// a decode call's. Its frame states the name the document in force
+    /// writes under that number.
+    Kept(Option<NonZeroU16>),
 }
 
 /// What the host's own engine answers a request its controller was to
@@ -293,15 +389,17 @@ impl InProcess {
 /// read: no id is drawn for it and nothing is made. The engine's answer
 /// is made where it is returned: a placement is moved nowhere for its
 /// tell. It stands out of line: an answered request and one with no
-/// session hold none of it.
+/// session hold none of it. A request that names its profile is decided by
+/// `named`, that name ([`own`]).
 #[inline(never)]
 fn decided_itself<'a, G: Generation>(
     engine: &'static InProcess,
     link: &Link,
     objects: &Objects<G>,
     request: &PlaceRequest<'a>,
+    named: &[u8],
 ) -> Result<Placement<'a>, Unplaced> {
-    let mut answer = engine.place(request);
+    let mut answer = own(engine, request, named);
     let Ok(placement) = &mut answer else {
         return answer;
     };
@@ -332,6 +430,12 @@ fn decided_itself<'a, G: Generation>(
 /// no controller of such a request. The request is made once, under the
 /// document in force, with every block its document reads hashed here: a
 /// controller reads no tree its asker lends.
+///
+/// The frame states the profile the request names, as `profile` says it
+/// (`DecideRequest.named_profile`), over a session that reads one
+/// ([`reads_names`]). A request whose name is longer than a frame carries
+/// is not asked, by the call's own rule: its host's engine decides it by
+/// that name.
 fn frame<G: Generation>(
     engine: &'static InProcess,
     link: &Link,
@@ -339,6 +443,7 @@ fn frame<G: Generation>(
     request: &PlaceRequest<'_>,
     wait: Duration,
     decode_of: Option<LeaseId>,
+    profile: Names<'_>,
 ) -> Result<(proto::DecideRequest, usize), Option<DecisionUnavailable>> {
     let lists = match &request.lists {
         WorkerLists::Single(list) => [Some(*list), None, None],
@@ -362,8 +467,10 @@ fn frame<G: Generation>(
         (None, WorkerLists::Encode(three)) => !columns_fit(three, request.encode.as_ref()),
         (None, _) => request.encode.is_some(),
     };
+    // A name past the field's range crosses in no frame.
+    let long = matches!(profile, Names::Stated(name) if name.len() > MAX_NAMED_PROFILE);
     // The call's own rule states no cause, whatever the link's state.
-    if declined {
+    if declined || long {
         return Err(None);
     }
     // A wait past the field's range is the longest the field states.
@@ -437,6 +544,21 @@ fn frame<G: Generation>(
         // A pair asks its decode later where the link's frames state the
         // word: the rule is the link's, and a handle's own ask goes by it.
         None => asked.decode_later = link.states_later(stated.constraints.decode_later),
+    }
+    // A decode call states the name its pair's placement kept, as the
+    // document in force writes the name of that number: a lease keeps none.
+    let name = match profile {
+        Names::Stated(name) => name,
+        Names::Kept(number) => {
+            let kept = number.and_then(|number| document.name_of(number));
+            kept.map_or(&[][..], str::as_bytes)
+        }
+    };
+    // The link holds the same for the session that takes the frame, under
+    // its lock: the read here spares the copy of a name that would not
+    // leave.
+    if !name.is_empty() && reads_names(link.welcome().protocol) {
+        asked.named_profile = name.to_vec();
     }
     Ok((asked, left_out))
 }
@@ -1120,13 +1242,14 @@ impl<G: Generation> Asked<'_, G> {
             objects,
             link,
             answer,
+            named,
         } = self;
         let (mut held, beside) = match answer {
             Ok(answered) => answered,
             // The link said no session stood for the ask: nothing is told
             // of the request, and its link is read no second time.
-            Err(Some(DecisionUnavailable::Ended)) => return engine.place(request),
-            Err(_) => return decided_itself(engine, link, objects, request),
+            Err(Some(DecisionUnavailable::Ended)) => return own(engine, request, &named),
+            Err(_) => return decided_itself(engine, link, objects, request, &named),
         };
         // An answer held past its lease's dispatch deadline is not placed:
         // its controller ends such a lease, and a dispatch said from here
@@ -1136,7 +1259,7 @@ impl<G: Generation> Asked<'_, G> {
         if let Some((_, now)) = read.filter(|(due, now)| due <= now) {
             held.released(ReleaseReason::Abandoned, now);
             *gave_up = Some(GivenUp::PastDeadline);
-            return decided_itself(engine, link, objects, request);
+            return decided_itself(engine, link, objects, request, &named);
         }
         let no_item = |taken| (taken, Encoders::default());
         let pick = picked(held.decision());
@@ -1167,14 +1290,14 @@ impl<G: Generation> Asked<'_, G> {
                 held.released(ReleaseReason::CommitFailed, now);
             }
             *gave_up = picks.then_some(GivenUp::NoTargetHeld);
-            return decided_itself(engine, link, objects, request);
+            return decided_itself(engine, link, objects, request, &named);
         };
         held.hosted_by(engine);
         let Some(mut placement) = Placement::linked(held, index, worker, decode) else {
             // The pick held no target at the place its own read found a
             // line above: no target of it was taken.
             *gave_up = Some(GivenUp::NoTargetHeld);
-            return decided_itself(engine, link, objects, request);
+            return decided_itself(engine, link, objects, request, &named);
         };
         placement.encoders = encoders;
         // The items of an encode request go out from here, ahead of its
@@ -1189,6 +1312,18 @@ impl<G: Generation> Asked<'_, G> {
         let spec = &engine.under(&document).document.spec;
         let keys = Made::new(engine, request, &[]).keys(spec, |_, _| None);
         placement.routing_key = keys.session.and_then(|derived| derived.key.plain);
+        if !named.is_empty() && placement.decode.is_some() {
+            // A pair's name by its number, as the document in force here
+            // numbers it under the request's binding: the pair's decode
+            // call states it again. The binding's own profile is kept by
+            // its number too: the controller's document may write another
+            // profile on that binding, and a call that states no name is
+            // decided by that one. A name that document cannot number is
+            // kept nowhere, and the call then states none. No later call
+            // of a single request reads its name.
+            let binding = engine.naming_binding(&document, request).ok().flatten();
+            placement.named = binding.and_then(|binding| document.number_of(binding, &named));
+        }
         Ok(placement)
     }
 }
@@ -1260,12 +1395,15 @@ impl<'k, G: Generation> DecodeAsked<'k, G> {
     /// is the engine's own call. One a controller's answer made has its
     /// turn read ([`DecisionGuard::decode_call`]), and its frame written
     /// as its first ask's was, under the lease the call names and with no
-    /// item.
+    /// item. `named` is the number the placement kept the profile its
+    /// request names by, where it kept one: the frame states that name
+    /// again.
     pub(crate) fn of(
         held: Option<&mut DecisionGuard<&'static InProcess>>,
         objects: &'k Objects<G>,
         request: &PlaceRequest<'_>,
         wait: Duration,
+        named: Option<NonZeroU16>,
     ) -> Self {
         let Some(held) = held.filter(|held| held.door().is_none()) else {
             return Self::refused(objects, None);
@@ -1276,7 +1414,8 @@ impl<'k, G: Generation> DecodeAsked<'k, G> {
         };
         // Why a decode call's frame is not written is read by nobody: the
         // first decision's decode stands.
-        let ask = frame(engine, &link, objects, request, wait, Some(lease)).ok();
+        let names = Names::Kept(named);
+        let ask = frame(engine, &link, objects, request, wait, Some(lease), names).ok();
         Self {
             objects,
             over: Some((link, lease)),

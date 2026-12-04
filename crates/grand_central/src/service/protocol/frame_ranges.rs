@@ -58,6 +58,12 @@ pub(crate) const HELLO_LEASES: u32 = 65_536;
 /// its own, so the contract does.
 pub(crate) const MAX_ITEMS: usize = 256;
 
+/// The longest name a frame states for the profile its request names
+/// (`DecideRequest.named_profile`), in bytes: a longer one is out of the
+/// field's range. A document bounds no profile's name, so the contract
+/// does.
+pub(crate) const MAX_NAMED_PROFILE: usize = 256;
+
 /// The lease a frame asks the decode side of (`DecideRequest.decode_of`),
 /// `0` where it asks none. An id of 0 is no lease's and out of the field's
 /// range. The check of a frame received reads the field here, and so does
@@ -152,6 +158,19 @@ pub(crate) fn stated_items(
         Some(stated) if stated.keys.len() > MAX_ITEMS => Err(Refusal::OutOfRange("encode.keys")),
         _ => Ok(()),
     }
+}
+
+/// The range of the profile a frame's request names
+/// (`DecideRequest.named_profile`): [`MAX_NAMED_PROFILE`] bytes at most. An
+/// empty field names none, on any frame. The check of a frame received
+/// reads the field here (`Checked::new`), and so does a sender whose
+/// callers share one stream, as both read [`ranges`].
+#[inline(always)]
+pub(crate) fn named_profile(named: &[u8]) -> Result<(), Refusal> {
+    if named.len() > MAX_NAMED_PROFILE {
+        return Err(Refusal::OutOfRange("named_profile"));
+    }
+    Ok(())
 }
 
 /// The hard demands a frame states (`DecideRequest.demands`), or the field

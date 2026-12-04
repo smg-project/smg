@@ -28,7 +28,7 @@ ignore = [
     # without it. Review by 2027-01-15.
     "RUSTSEC-2025-0057",
     # RUSTSEC-2024-0436: paste 1.0, a complete proc macro under malachite-bigint (rustpython-parser,
-    # used by crates/tool_parser), oracle 0.6 (crates/data_connector), tokenizers, rav1e, pulp,
+    # used by crates/tool_parser), oracle 0.6 (crates/data_connector), tokenizers,
     # tikv-jemalloc-ctl and tk-encode; it leaves the graph only when every one of them has a
     # release without it, and none has one today. Review by 2027-01-15.
     "RUSTSEC-2024-0436",

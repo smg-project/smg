@@ -577,9 +577,13 @@ class _FakeSmg:
         self.output_address = f"ipc://{os.path.join(tmp, 'out.sock')}"
         self.output.bind(self.output_address)
 
-    def accept(self):
+    def accept(self, expected_engines):
         identity, hello = self.handshake.recv_multipart()
-        assert msgspec.msgpack.decode(hello)["status"] == "HELLO"
+        hello_message = msgspec.msgpack.decode(hello)
+        assert (hello_message["status"], hello_message["engine_count"]) == (
+            "HELLO",
+            expected_engines,
+        )
         init = wire.WireHandshakeInitMessage(
             addresses=wire.WireHandshakeAddresses(
                 inputs=[self.input_address], outputs=[self.output_address]
@@ -587,7 +591,12 @@ class _FakeSmg:
         )
         self.handshake.send_multipart([identity, wire.encode(init)])
         identity2, ready = self.handshake.recv_multipart()
-        assert identity2 == identity and msgspec.msgpack.decode(ready)["status"] == "READY"
+        ready_message = msgspec.msgpack.decode(ready)
+        assert identity2 == identity
+        assert (ready_message["status"], ready_message["engine_count"]) == (
+            "READY",
+            expected_engines,
+        )
         reg_identity, registration = self.input.recv_multipart()
         assert reg_identity == identity
         return identity, msgspec.msgpack.decode(registration)
@@ -610,7 +619,11 @@ def test_loopback_handshake_requests_outputs_and_rejections():
         smg = _FakeSmg(context, tmp)
         sender = wire.MsgpackSendSocket()
         ready = wire.WireEngineCoreReadyResponse(
-            max_model_len=4096, num_gpu_blocks=100, block_size=64, vllm_version="sglang-test"
+            max_model_len=4096,
+            num_gpu_blocks=100,
+            block_size=64,
+            vllm_version="sglang-test",
+            data_parallel_size=4,
         )
         result = {}
 
@@ -621,7 +634,7 @@ def test_loopback_handshake_requests_outputs_and_rejections():
 
         thread = threading.Thread(target=engine_side)
         thread.start()
-        identity, registration = smg.accept()
+        identity, registration = smg.accept(expected_engines=4)
         thread.join(timeout=10)
         assert identity == struct.pack("<H", 3)
         assert registration["max_model_len"] == 4096 and registration["block_size"] == 64

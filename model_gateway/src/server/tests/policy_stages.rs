@@ -578,8 +578,9 @@ async fn the_start_runs_under_a_spec_that_reads_no_band_where_it_reads_none() {
 
 /// An admission of limits alone holds no request, so it reads no band:
 /// one that is on ends no start for the band where the scheduler's
-/// settings are not read. The spec's own check speaks instead, at the
-/// admission's `limits`: no build counts a limit yet.
+/// settings are not read. The spec's own check ends none either: a
+/// gateway counts the admission's limits. So the gateway runs, and every
+/// request is in band 0.
 #[tokio::test]
 async fn the_start_asks_no_band_of_an_admission_of_limits_alone() {
     let folder = tempdir().expect("a folder");
@@ -591,8 +592,8 @@ async fn the_start_asks_no_band_of_an_admission_of_limits_alone() {
     let limits: Admission = serde_json::from_value(limits).expect("an admission");
     let document = config.policy_spec.as_mut().expect("a supplied spec");
     document.admissions.insert(ADMISSION.to_owned(), limits);
-    let ended = refusal(config, Extensions::new()).await;
-    let lacks = "a limit of an admission that is on is not in this build";
-    let named = format!("Grand Central: admissions.{ADMISSION}.limits: {lacks}");
-    assert_eq!(ended, named);
+    let app = build_app_context(&ServerConfig::minimal(config), Extensions::new())
+        .await
+        .expect("a gateway counts a limit of an admission that is on");
+    assert_eq!(stated_by(&app).priority, 0);
 }

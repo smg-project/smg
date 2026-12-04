@@ -9,9 +9,7 @@ use std::{
 
 use async_trait::async_trait;
 use dashmap::DashSet;
-use openai_protocol::worker::{
-    ConnectionMode, RuntimeType, WorkerSpec, WorkerType, WorkerUpdateRequest,
-};
+use openai_protocol::worker::{RuntimeType, WorkerSpec, WorkerType, WorkerUpdateRequest};
 pub use queue::{JobOutcomeError, JobQueueConfig};
 use smg_mcp::McpConfig;
 use smg_worker::{
@@ -1034,8 +1032,7 @@ impl JobHost for AppContext {
     }
 }
 
-/// Stamp the router-config-derived fields onto a startup worker's spec: the
-/// pinned runtime, the grouped-ZMQ engine count, and the connection budget.
+/// Apply the pinned runtime and connection budget to a startup worker.
 /// Identity fields (url, worker type, api key, bootstrap port) are the
 /// caller's.
 fn apply_startup_worker_config(spec: &mut WorkerSpec, router_config: &RouterConfig) {
@@ -1044,19 +1041,6 @@ fn apply_startup_worker_config(spec: &mut WorkerSpec, router_config: &RouterConf
     // `--backend` — keeps auto-detection in detect_backend.
     if let Some(runtime) = router_config.startup_worker_runtime_type {
         spec.runtime_type = runtime;
-    }
-    // A ZMQ worker given an engine count: the handshake awaits this many DP
-    // engines on one socket set, and the worker registers as one worker per
-    // engine. Only ZMQ URLs — dp_size on an HTTP/gRPC startup worker would
-    // misread as a rank worker's.
-    let engine_count = match (spec.worker_type, router_config.decode_zmq_engine_count) {
-        (WorkerType::Decode, Some(count)) => Some(count),
-        _ => router_config.zmq_engine_count,
-    };
-    if let Some(count) = engine_count.filter(|&n| n > 1) {
-        if ConnectionMode::from_url(&spec.url) == Some(ConnectionMode::Zmq) {
-            spec.dp_size = Some(count);
-        }
     }
     // Health config is resolved at worker build time from router defaults +
     // per-worker overrides (spec.health). No need to set spec.health here since

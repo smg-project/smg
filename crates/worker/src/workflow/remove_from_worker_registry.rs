@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use rustc_hash::FxHashSet;
 use tracing::{debug, warn};
 use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
@@ -146,14 +147,14 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for RemoveFromW
         }
 
         if !standing.is_empty() {
-            let kept: Vec<Arc<dyn Worker>> = context
-                .data
-                .actual_workers_to_remove
-                .iter()
-                .flatten()
-                .filter(|worker| !standing.contains(&worker.url()))
-                .map(Arc::clone)
-                .collect();
+            let kept = not_standing(
+                context
+                    .data
+                    .actual_workers_to_remove
+                    .as_deref()
+                    .unwrap_or_default(),
+                &standing,
+            );
             context.data.keep_only(kept);
         }
         context.data.removed_workers = removed;
@@ -164,6 +165,28 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for RemoveFromW
     fn is_retryable(&self, _error: &WorkflowError) -> bool {
         false
     }
+}
+
+/// Up to this many URLs left standing, each worker is searched in the list
+/// itself; above it, in a set of the list, so that a removal that leaves
+/// many URLs standing does not compare every pair.
+const STANDING_LIST_MAX: usize = 32;
+
+/// The workers whose URL is not among the URLs left `standing`.
+fn not_standing(workers: &[Arc<dyn Worker>], standing: &[&str]) -> Vec<Arc<dyn Worker>> {
+    if standing.len() <= STANDING_LIST_MAX {
+        return workers
+            .iter()
+            .filter(|worker| !standing.contains(&worker.url()))
+            .map(Arc::clone)
+            .collect();
+    }
+    let standing: FxHashSet<&str> = standing.iter().copied().collect();
+    workers
+        .iter()
+        .filter(|worker| !standing.contains(worker.url()))
+        .map(Arc::clone)
+        .collect()
 }
 
 #[cfg(test)]
@@ -530,5 +553,78 @@ mod tests {
             Arc::ptr_eq(&ctx.data.removed_workers[0], &fresh),
             "the worker removed is the one under the URL"
         );
+    }
+
+    /// A removal that leaves more URLs standing than the list bound keeps
+    /// the workers it removed, and only those, as one below the bound does.
+    #[tokio::test]
+    async fn a_removal_that_leaves_many_urls_standing_keeps_the_workers_it_removed() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let found: Vec<Arc<dyn Worker>> = (0..2 * (STANDING_LIST_MAX + 8))
+            .map(|n| build_worker(&format!("http://w{n}:8080")))
+            .collect();
+        let mut pins = HashMap::new();
+        for worker in &found {
+            let id = registry
+                .register(Arc::clone(worker))
+                .expect("the worker registers");
+            pins.insert(id.as_str().to_string(), Some(worker.revision()));
+        }
+        let mut ctx = make_context(
+            make_host(Arc::clone(&registry)),
+            "http://w0:8080",
+            found.clone(),
+            Some(pins),
+        );
+        // Every other URL takes a new registration since the selection.
+        for worker in found.iter().step_by(2) {
+            let id = registry.get_id_by_url(worker.url()).expect("registered");
+            assert!(registry.remove(&id).is_some(), "the worker found leaves");
+            registry
+                .register(build_worker(worker.url()))
+                .expect("the fresh registration lands");
+        }
+
+        let result = RemoveFromWorkerRegistryStep
+            .execute(&mut ctx)
+            .await
+            .unwrap();
+
+        assert_eq!(result, StepResult::Success);
+        let removed: Vec<&str> = found.iter().skip(1).step_by(2).map(|w| w.url()).collect();
+        assert_eq!(ctx.data.removed_workers.len(), removed.len());
+        assert_eq!(
+            ctx.data.worker_urls, removed,
+            "the job keeps what it removed"
+        );
+        let kept: Vec<&str> = ctx
+            .data
+            .actual_workers_to_remove
+            .iter()
+            .flatten()
+            .map(|w| w.url())
+            .collect();
+        assert_eq!(kept, removed);
+    }
+
+    /// Every worker of a URL left standing leaves the job, also where the
+    /// URL repeats, whether the URLs are searched as a list or as a set.
+    #[test]
+    fn a_repeated_url_left_standing_takes_each_worker_of_it() {
+        let workers = vec![
+            build_worker("http://a:8080"),
+            build_worker("http://b:8080"),
+            build_worker("http://a:8080"),
+        ];
+        let others: Vec<String> = (0..STANDING_LIST_MAX)
+            .map(|n| format!("http://other{n}:8080"))
+            .collect();
+        for count in [0, STANDING_LIST_MAX] {
+            let mut standing = vec!["http://a:8080"];
+            standing.extend(others.iter().take(count).map(String::as_str));
+            let kept = not_standing(&workers, &standing);
+            let kept: Vec<&str> = kept.iter().map(|w| w.url()).collect();
+            assert_eq!(kept, ["http://b:8080"], "{} URLs standing", standing.len());
+        }
     }
 }

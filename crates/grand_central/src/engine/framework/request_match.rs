@@ -1359,7 +1359,9 @@ impl Engine {
     /// a request's priority band. A binding reads each by its match
     /// (`match.tenant`, `match.priority`), and a canary reads the tenant
     /// where it names its requests by their tenants (`canary.tenants`). An
-    /// admission that is on reads the band: it judges a request by it. A
+    /// admission that is on reads the band where it states a line: it
+    /// judges a request by it. One that states a limit by tenant reads
+    /// the tenant: the limit counts a request by it. A
     /// host whose catalog says it states the two facts may read each at a
     /// cost of its own only where this says the document reads it, and
     /// state none of it elsewhere: nothing of the document reads what such
@@ -1372,6 +1374,8 @@ impl Engine {
         let asked = asked.map_or(&[][..], |table| &table.asked);
         let canary = |entry: &Entry| entry.canary.as_ref().is_some_and(super::Canary::by_tenants);
         let tenant = asked.iter().any(|asks| asks.tenant.is_some());
+        #[cfg(feature = "in-process")]
+        let tenant = tenant || self.limits_by_tenant();
         let priority = asked.iter().any(|asks| asks.priority.is_some());
         let priority = priority || self.seat_flags & super::ADMISSIONS != 0;
         (tenant || self.bindings.iter().any(canary), priority)

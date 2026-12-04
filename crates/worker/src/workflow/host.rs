@@ -31,6 +31,11 @@ pub trait WorkflowHost: Send + Sync + 'static {
     /// What the host fixes for every registration it runs.
     fn registration_settings(&self) -> &RegistrationSettings;
 
+    /// Whether this host's label-refresh job can publish a connected ZMQ group's ranks.
+    fn discovers_zmq_ranks(&self) -> bool {
+        false
+    }
+
     /// The connector for gRPC probes and the workers a registration builds.
     fn engine_connector(&self) -> Arc<dyn EngineConnector>;
 }
@@ -65,6 +70,7 @@ pub(crate) mod testing {
     /// Settings shared by the test hosts.
     pub(crate) fn registration_settings() -> RegistrationSettings {
         RegistrationSettings {
+            dp_awareness: Default::default(),
             upstream_http2: false,
             health_check_timeout_secs: 5,
             startup_timeout_secs: 1,

@@ -576,3 +576,19 @@ fn a_first_field_set_longer_than_the_piece_arrives_whole() {
     assert!(piece.heap.is_some());
     assert_eq!(piece.as_str().expect("text"), format!("{long}tail é"));
 }
+
+/// A line break inside a message or a field value is spelled out, as the
+/// other control characters are: the event stays one line.
+#[test]
+fn a_line_break_in_a_message_or_a_field_value_is_spelled_out() {
+    fn run() {
+        info!(value = %"a\nb\rc", "message\nwith\rbreaks");
+    }
+    for ansi in [false, true] {
+        let text = fast_text_lines(ansi, run);
+        assert_eq!(text.matches('\n').count(), 1, "{text}");
+        assert!(!text.contains('\r'), "{text}");
+        assert!(text.contains("message\\nwith\\rbreaks"), "{text}");
+        assert!(text.contains("a\\nb\\rc"), "{text}");
+    }
+}

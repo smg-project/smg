@@ -107,6 +107,7 @@ class WireReadyMessage(msgspec.Struct):
     local: bool | None = None
     headless: bool | None = None
     parallel_config_hash: str | None = None
+    engine_count: int | None = None
 
 
 class WireHandshakeAddresses(msgspec.Struct):
@@ -1168,9 +1169,12 @@ def connect_msgpack_engine(
     handshake.setsockopt(zmq.IDENTITY, identity)
     handshake.connect(handshake_address)
     logger.info("zmq msgpack handshake: dialing %s", handshake_address)
-    handshake.send(encode(WireReadyMessage(status="HELLO", local=True, headless=True)))
+    hello = WireReadyMessage(
+        status="HELLO", local=True, headless=True, engine_count=ready_response.data_parallel_size
+    )
+    handshake.send(encode(hello))
     init = decode_init(_recv_init_with_timeout(handshake)[-1])
-    handshake.send(encode(WireReadyMessage(status="READY", local=True, headless=True)))
+    handshake.send(encode(msgspec.structs.replace(hello, status="READY")))
     if not init.addresses.inputs or not init.addresses.outputs:
         raise ValueError(
             "zmq msgpack handshake: INIT carried no input/output addresses: "

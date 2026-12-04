@@ -397,39 +397,24 @@ pub fn runtime_worker_threads_oversubscription(threads: usize, cpus: usize) -> O
     })
 }
 
-/// The deprecation line for `dp_aware` set (`--dp-aware`, the settings
-/// field, a binding's argument), `None` where it is left out. The setting is
-/// accepted and does nothing: every registration reads an engine's
-/// data-parallel size and registers one worker per rank, with it or without.
-/// Pure over the setting so the rule is testable; start-up logs it with the
-/// configuration's other warnings.
+/// The global DP-awareness switch is deprecated. Each disaggregated role now
+/// controls whether its routable ranks register as separate workers.
 pub fn dp_aware_deprecation_warning(dp_aware: bool) -> Option<String> {
     dp_aware.then(|| {
-        "dp_aware (--dp-aware) is deprecated and does nothing: every registration reads an \
-         engine's data-parallel size and registers one worker per rank; remove the setting"
+        "dp_aware (--dp-aware) is deprecated and does nothing. Registration exposes one worker per rank \
+         by default. Set --prefill-dp-aware, --decode-dp-aware or --encode-dp-aware to false to group that role."
             .to_string()
     })
 }
 
-/// The warning for `--dp-minimum-tokens-scheduler` set, `None` where it is
-/// not. The scheduler chooses a data-parallel rank for a request from the
-/// ranks' reported token loads where an engine is registered as one worker
-/// (the HTTP prefill-decode router's rank choice). An engine that reports
-/// its data-parallel size registers as one worker per rank, the routing
-/// policy's pick among those workers is the rank choice, and the scheduler,
-/// asked about a worker that is one rank, can only answer that rank: it
-/// chooses nothing there, and its cache of per-rank token loads is kept up
-/// for nothing. It still chooses for an engine that registered as one worker
-/// because the registration read no size. Advice at start-up, not a
-/// refusal. Pure over the setting so the rule is testable; start-up logs it
-/// with the configuration's other warnings.
+/// The HTTP PD router's token-load scheduler chooses among a grouped worker's
+/// ranks. A policy that selects a rank worker has already made that choice.
 pub fn dp_minimum_tokens_scheduler_scope_warning(
     dp_minimum_tokens_scheduler: bool,
 ) -> Option<String> {
     dp_minimum_tokens_scheduler.then(|| {
-        "dp_minimum_tokens_scheduler chooses nothing for an engine that reports its \
-         data-parallel size: the engine's ranks are registered as workers and the routing \
-         policy's pick among them is the rank choice; the scheduler applies to the HTTP \
+        "dp_minimum_tokens_scheduler chooses nothing for an engine registered as separate rank \
+         workers: the routing policy picks the rank; the scheduler applies to the HTTP \
          prefill-decode router for an engine registered as one worker"
             .to_string()
     })
@@ -693,6 +678,40 @@ impl ConfigValidator {
         let invalid = |field: &str, value: &str, reason: &str| {
             ConfigError::invalid_value(field, value, reason)
         };
+        for (field, count) in [
+            ("engine_count", config.engine_count),
+            ("zmq_engine_count", config.zmq_engine_count),
+            ("decode_zmq_engine_count", config.decode_zmq_engine_count),
+            ("prefill_engine_count", config.prefill_engine_count),
+            ("decode_engine_count", config.decode_engine_count),
+            ("encode_engine_count", config.encode_engine_count),
+        ] {
+            if let Some(count) = count {
+                require_positive(field, count)?;
+            }
+        }
+        for (field, count, legacy, old) in [
+            (
+                "engine_count",
+                config.engine_count,
+                "zmq_engine_count",
+                config.zmq_engine_count,
+            ),
+            (
+                "decode_engine_count",
+                config.decode_engine_count,
+                "decode_zmq_engine_count",
+                config.decode_zmq_engine_count,
+            ),
+        ] {
+            if let (Some(value), Some(_)) = (count, old) {
+                return Err(ConfigError::invalid_value(
+                    field,
+                    value,
+                    format!("also set through {legacy}"),
+                ));
+            }
+        }
         for name in config.request_id_headers.iter().flatten() {
             if HeaderName::try_from(name.as_str()).is_err() {
                 return Err(invalid(

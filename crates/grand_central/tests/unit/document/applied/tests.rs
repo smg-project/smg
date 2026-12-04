@@ -1396,9 +1396,8 @@ fn the_applied_document_says_whether_a_binding_names_a_target() {
 
 /// A generation limits tokens where an admission that is on writes a limit
 /// of `tokens_per_minute`. A limit of requests alone is none, and neither
-/// is a limit of an admission that is off. No document that validates
-/// holds a limit of an admission that is on yet, so a preset's generation
-/// says no, as the generation no document was applied to does.
+/// is a limit of an admission that is off. A preset's generation says no,
+/// as the generation no document was applied to does.
 #[test]
 fn a_generation_limits_tokens_where_an_admission_that_is_on_writes_such_a_limit() {
     let limits = |admissions: &[&str]| {
@@ -1422,9 +1421,8 @@ fn a_generation_limits_tokens_where_an_admission_that_is_on_writes_such_a_limit(
     assert!(!AppliedSpec::unbound().limits_tokens());
 }
 
-/// The word is stored where a generation is made. No document whose
-/// admission is on and writes a limit validates yet, so this generation is
-/// made of a preset's engine, with the limit written behind the validation.
+/// The word is stored where a generation is made: this one is made of a
+/// preset's engine, with the limit written behind the validation.
 #[test]
 fn a_generation_stores_its_limits_word_where_it_is_made() {
     let mut limited = PolicySpec::preset("random").expect("a preset of this build");

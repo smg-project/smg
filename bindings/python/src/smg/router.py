@@ -362,15 +362,12 @@ class Router:
             cycle trims every tree back toward this bound, and writes take a
             tree past it until the next cycle.
             Default: 2^26
-        dp_aware: Deprecated, accepted and ignored: every registration reads an
-            engine's data-parallel size and registers one worker per rank (warned at
-            start-up). Default: False
-        dp_minimum_tokens_scheduler: Choose a data-parallel rank per request from the
-            ranks' reported token loads: the HTTP prefill-decode router, for an engine
-            registered as one worker. An engine that reports its data-parallel size
-            registers as one worker per rank and the policy's pick among them is the
-            rank choice, so this chooses nothing there (warned at start-up).
-            Default: False
+        dp_aware: Deprecated global DP-awareness switch, accepted and ignored.
+        prefill_dp_aware, decode_dp_aware, encode_dp_aware: Register each routable
+            data-parallel rank as a worker in that role. False keeps its ranks
+            behind a single worker. Each defaults to True.
+        dp_minimum_tokens_scheduler: Choose a rank by token load when the HTTP
+            prefill-decode router selects a grouped worker. Default: False
         upstream_http2: Speak HTTP/2 to workers via prior knowledge (h2c on
             cleartext), multiplexing every request to a worker over one
             connection. Negotiated per worker at registration: a worker that

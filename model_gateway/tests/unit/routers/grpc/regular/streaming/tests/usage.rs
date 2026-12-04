@@ -687,6 +687,52 @@ async fn completion_usage_is_the_same_streamed_and_not() {
     }
 }
 
+/// A clean transport EOF preserves delivered text, but without the engine's
+/// Complete it must not advertise partial counters as the request's usage.
+#[tokio::test]
+async fn completion_clean_eof_without_complete_does_not_emit_authoritative_usage() {
+    let request: CompletionRequest = serde_json::from_value(json!({
+        "model": "eof-test", "prompt": "hi", "stream": true,
+        "ignore_eos": true, "max_tokens": 16,
+        "stream_options": {"include_usage": true}
+    }))
+    .expect("completion request");
+    let counters = Counters {
+        prompt: 3,
+        cached: 0,
+        spec_accepted: 0,
+        spec_drafted: 0,
+    };
+    for completed in [true, false] {
+        let mut data = frames(&["ok"], 1, counters);
+        if !completed {
+            data.pop().expect("the Complete frame");
+        }
+        let events = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            streamed_completion_events(engine_stream(data).await, &request, None),
+        )
+        .await
+        .expect("the bounded completion stream");
+        let text: String = events
+            .iter()
+            .filter_map(|event| event["choices"][0]["text"].as_str())
+            .collect();
+        assert_eq!(text, "ok", "completed={completed}: {events:?}");
+        if completed {
+            assert_eq!(usage_chunk(&events)["completion_tokens"], 2);
+        } else {
+            assert!(
+                events.iter().all(|event| !event["usage"].is_object()),
+                "clean EOF without Complete must not advertise final usage: {events:?}"
+            );
+            assert!(events
+                .iter()
+                .all(|event| event["choices"][0]["finish_reason"].is_null()));
+        }
+    }
+}
+
 /// Under `stream_options.include_usage` every chunk before the usage chunk
 /// carries `"usage": null`, as the public API writes it and a chat stream
 /// does; without the option no chunk carries the key.

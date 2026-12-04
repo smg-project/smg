@@ -393,12 +393,17 @@ See [Name a plugin in a spec](extending.md#name-a-plugin-in-a-spec).
 An *admission* is a hold, a list of rate limits, or both, and bindings name it.
 `admissions` lists up to 16 of them, each under a name written as a signal's name is.
 The validator checks each one's shape.
-No build counts a limit yet: an admission that is on and states one is refused.
 
 One that is on under `log-only` runs in an SMG gateway and in a host that links the library.
 The engine judges each request of a held band against the lines and counts it as `passed` or `would-hold`.
 It places the request at once.
 The standalone service still refuses one that is on.
+
+A limit of one that is on is counted in the same two hosts.
+The engine charges each request once, at its first decision: one request, and the size its host states of its body.
+It counts the request by each limit's answer: `passed`, `would-refuse`, `no-tenant` or `past-bound`.
+No build refuses a request by a limit yet, so a limit's `enforce` is refused.
+The standalone service refuses a limit that is on.
 
 Under `log-only` a judged request books no part of a line: its part reaches the line at its send.
 So requests that arrive together are judged against the same room, and `would-hold` reads low under a burst.
@@ -423,14 +428,14 @@ It also refuses the admission at which the `queue_size` of the admissions under 
 
 | Field | What it holds | Default |
 |---|---|---|
-| `enabled` | The switch. `true` needs a host that states each request's priority band. | `false` |
+| `enabled` | The switch. `true` with a line needs a host that states each request's priority band. | `false` |
 | `mode` | `log-only` judges and counts. `enforce` also holds. | `log-only` |
 | `priority` | The priority bands the admission may hold, from `min` to `max`. Write one bound or both. | `{ max: -1 }` |
 | `lines` | The pressure lines of the hold, at most 4. With none, the admission holds no request. | None |
 | `queue_timeout_ms` | The longest a ticket waits, from 1 to 3599999. | Required with a line |
 | `queue_size` | The most requests the admission holds in one host, from 1 to 65535. | Required with a line |
 | `retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`, each 1 to 65535 seconds. | Required with a line |
-| `share` | The part of a line's room one host may use: above 0, at most 1. A value under 1 is refused under `log-only`, where nothing reads it. | `1` |
+| `share` | The part of a line's room and of a limit's budget one host may use: above 0, at most 1. Under 1 it is refused beside a line under `log-only`. | `1` |
 | `limits` | The rate limits, at most 4. An empty list reads as left out. | None |
 
 A line reads one pool as the filter `has-room` reads one worker:
@@ -468,7 +473,7 @@ A limit is a budget for a minute:
 - With no line, `mode` and `priority` stay at their defaults, and `queue_timeout_ms`, `queue_size` and `retry_after_s` stay unwritten.
 
 - A limit states one amount or both.
-  No build counts a limit yet: an admission that is on and states one is refused.
+  A request that states no tenant passes a limit by tenant uncounted, and so does a new tenant past 65,536 of one limit.
 
 - A binding names an admission of the section: `admission: NAME`.
 
@@ -494,27 +499,29 @@ A limit is a budget for a minute:
 
 An admission that is on is refused as not in this build in these cases:
 
-- Under a host that states no priority band.
+- Under a host that states no priority band, where the admission has a line.
   The example below shows that refusal.
 
 - Under the standalone service.
-  Its load reports restate no line yet, so it keeps the refusal.
+  Its load reports restate no line yet, and it counts no limit yet, so it keeps the refusal.
 
 - In a build without the `in-process` feature, which holds no engine over worker lists.
 
 - `mode: enforce`, under a host that does not hold requests.
 
-- A `share` under 1, under `mode: log-only`.
+- A limit's `mode: enforce`.
+
+- A `share` under 1, under `mode: log-only` where the admission has a line.
+  A limit's budget is its amount times the share.
 
 - A binding of the `epd` plan that names it.
 
-- Two bindings that name it whose profiles of one side state another `sent_ttl_ms` or `sent_report_delay_ms`.
+- Two bindings that name it whose profiles of one side state another `sent_ttl_ms` or `sent_report_delay_ms`, where it has a line.
 
-- A spec where a binding's `sessions.rule_placed` is `untold`.
+- A spec where a binding's `sessions.rule_placed` is `untold`, where the admission has a line.
   No count takes the send of a pick that such a rule keeps from its profile, and an admission's lines count sends.
 
-- A limit in its `limits`.
-  No build counts one yet.
+- A limit by `tenant`, under a host that states no tenant.
 
 ```yaml
 apiVersion: smg.policy/v1
@@ -603,7 +610,7 @@ bindings:
 
 [The admission step](admission.md) is the hold's design.
 This section is five of its pieces: its shape, the lines under `log-only`, a gateway's reads, the hold under `enforce`, and the gateway's hold.
-[The rate limit](rate-limit.md) is the limit's design, and this section is the shape of its list.
+[The rate limit](rate-limit.md) is the limit's design, and this section is the shape of its list and its counter under `log-only`.
 
 ## Bindings
 
@@ -2152,8 +2159,8 @@ A binding's `override` says whether a request may name the profile that decides 
 | `allowed` | A request that names a profile of the spec is decided by that profile. |
 
 The word runs in a host that hands the engine the name a request states.
-No shipped host does yet.
-An SMG gateway and the standalone controller refuse a spec that writes it, in these words:
+An SMG gateway and the standalone controller do.
+A host whose stage catalog does not say so refuses a spec that writes it, in these words:
 
 <!-- refused -->
 ```yaml
@@ -2176,7 +2183,7 @@ bindings:
 bindings[0].override: the profile override header is not in this build
 ```
 
-A host that links the library says that it hands names when it validates the spec.
+A host that hands names says so when it validates the spec.
 There a request that names `spread` takes the next worker in rotation.
 A request that names no profile is decided by `chat`.
 
@@ -2261,13 +2268,30 @@ The binding that takes the request says whether its name counts.
   It does so where the model's first binding states a request field, and makes no request for it.
   A request that names no profile pays nothing.
 
+- A frame carries a name of 256 bytes at most.
+  A host's engine decides a request with a longer name itself.
+  An SMG gateway hands a longer header value as one byte that no name holds, so its engine and its controller answer alike.
+
+- A pair's decode call states the name again, as the spec in force at that call writes it.
+  Where that spec lets no request name the profile, the call states none, and the binding's decode side decides.
+
+- A controller of a protocol older than 3 reads no name.
+  It decides each request by its binding's own profile.
+
+- A gateway older than this word refuses a pushed spec that says it, by `bindings[N].override`.
+  It keeps the spec it ran.
+
+- An SMG gateway answers a declined name with a 503, as it answers any request the engine sheds by name.
+  The refusal line names `profile-override`.
+
 **Who can name a profile today.**
 
 | Host | What it does |
 |---|---|
 | A host that links the library and decides in its own process | It says that it hands names (`StageRegistry::naming_profiles`). It hands the engine one with `InProcess::place_overriding`. |
-| An SMG gateway | It refuses a spec that says `override: allowed`. It reads no name from a request yet. |
-| The standalone controller | It refuses a spec that says `override: allowed`. Its frame carries no name. |
+| A host that asks a controller | It hands the name with `InProcess::place_asked_overriding`. The frame states it (`DecideRequest.named_profile`) over a session of protocol 3. |
+| An SMG gateway | It says the word. The header `x-smg-policy-profile` names a request's profile: its bytes are the name. It is read only under `override: allowed`, and no worker is sent it. |
+| The standalone controller | It says the word. It decides a frame by the profile the frame names. |
 | A host that decides over its own rows | It has no call that takes a name. Over the stock catalog it refuses the word. |
 
 This is not the gateway's routing-key override (`--routing-key-override`).
@@ -2285,11 +2309,12 @@ The validator checks each reserved field for shape and refuses its active use.
 | `canary.tenants` | Any value, under a host that states no tenant. | Tenant ids, each once. |
 | `override` | `allowed` in a host that hands the engine no name. | See [A request that names its profile](#a-request-that-names-its-profile). |
 | A binding's `admission.enabled` | `true`. Name an admission of `admissions` instead. | The block v1 reserved: `{ enabled: false }` names no admission. |
-| `admissions.NAME.enabled` | `true`, under a host that states no band, or under the standalone service. | See [Admissions](#admissions). |
+| `admissions.NAME.enabled` | `true`, with a line under a host that states no band, or under the standalone service. | See [Admissions](#admissions). |
 | `admissions.NAME.mode` | `enforce`, under a host that does not hold requests. | `log-only`. |
-| `admissions.NAME.share` | A value under 1, on an admission that is on under `log-only`. | Above 0, at most 1. |
-| `admissions.NAME.limits` | A limit of an admission that is on. No build counts a limit yet. | See [Admissions](#admissions). |
+| `admissions.NAME.share` | A value under 1, on an admission that is on under `log-only` and has a line. | Above 0, at most 1. |
+| `admissions.NAME.limits` | A limit of an admission that is on, under the standalone service or in a build without the `in-process` feature. | See [Admissions](#admissions). |
 | `admissions.NAME.limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant. | `tenant` or `admission`. |
+| `admissions.NAME.limits[N].mode` | `enforce`, in an admission that is on. No build refuses a request by a limit yet. | `log-only`. |
 | `sessions.issue_session_id` | `true` in a host that issues no id. | See [A session id the engine issues](#a-session-id-the-engine-issues). |
 
 ## Plans

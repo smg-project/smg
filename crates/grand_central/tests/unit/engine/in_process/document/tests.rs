@@ -540,6 +540,40 @@ fn the_two_words_a_host_reads_by_one_load_turn_where_a_document_is_put_in_force(
     assert_eq!(said(&engine), (Pairing::Strict, true), "what stood");
 }
 
+/// The fourth word a host reads by that load: whether a binding of the
+/// document in force lets a request name its profile
+/// ([`InProcess::takes_profile_names`]). An engine says it as the document
+/// it was made with says it, and it turns each way where a document is put
+/// in force, which a spec a controller pushed is too. A refused apply
+/// leaves the word.
+#[test]
+fn the_word_on_profile_names_turns_where_a_document_is_put_in_force() {
+    use crate::{document::spec::Override, stages::registry::StageRegistry};
+
+    let catalog = StageRegistry::builtin().naming_profiles();
+    let worded = |number: u64, allowed: bool| {
+        let mut document = PolicySpec::preset("random").expect("a built-in preset");
+        document.generation = number;
+        if allowed {
+            document.bindings[0].profile_override = Override::Allowed;
+        }
+        let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+        spec.expect("the document validates")
+    };
+    let engine = InProcess::new(worded(1, false));
+    assert!(!engine.takes_profile_names(), "as it was made");
+    for (number, allowed) in [(2, true), (3, false), (4, true)] {
+        let applied = engine.apply(worded(number, allowed));
+        applied.expect("a number above the standing one");
+        assert_eq!(engine.takes_profile_names(), allowed, "document {number}");
+    }
+    let refused = engine.apply(worded(4, false));
+    assert!(refused.is_err(), "a number not above the standing one");
+    assert!(engine.takes_profile_names(), "what stood");
+    let made = InProcess::new(worded(1, true));
+    assert!(made.takes_profile_names(), "made under the word");
+}
+
 /// Whether some decision of one of a request's phases places by a ring
 /// under the document in force ([`InProcess::needs_ring`]). The whole
 /// document's word is read first: under a document with no ring picker no

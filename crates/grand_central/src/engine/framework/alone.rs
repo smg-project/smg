@@ -116,7 +116,8 @@ pub enum InTheWay {
     Labels,
     /// The binding's admission, where it is on: a request of a band it
     /// holds is judged against its pressure lines ahead of its decision,
-    /// and one pick reads no band.
+    /// and one pick reads no band. A request is charged in the
+    /// admission's limits there too, and one pick charges none.
     Admission,
 }
 
@@ -829,7 +830,7 @@ impl Engine {
     #[cfg(feature = "in-process")]
     fn admitted_at(&self, at: u32) -> bool {
         let admitted = self.admitted.as_ref();
-        admitted.is_some_and(|admitted| admitted.of_binding(at).is_some())
+        admitted.is_some_and(|admitted| admitted.named_at(at))
     }
 
     /// No build without the engine over worker lists turns an admission

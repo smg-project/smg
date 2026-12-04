@@ -161,15 +161,35 @@ impl RouterConfigBuilder {
         self
     }
 
-    /// DP engines per startup ZMQ worker (grouped worker; see
-    /// `RouterConfig::zmq_engine_count`).
+    #[doc(hidden)]
     pub fn zmq_engine_count(mut self, count: Option<usize>) -> Self {
         self.config.zmq_engine_count = count;
         self
     }
 
+    #[doc(hidden)]
     pub fn decode_zmq_engine_count(mut self, count: Option<usize>) -> Self {
         self.config.decode_zmq_engine_count = count;
+        self
+    }
+
+    pub fn engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.engine_count = count;
+        self
+    }
+
+    pub fn prefill_engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.prefill_engine_count = count;
+        self
+    }
+
+    pub fn decode_engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.decode_engine_count = count;
+        self
+    }
+
+    pub fn encode_engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.encode_engine_count = count;
         self
     }
 
@@ -795,10 +815,27 @@ impl RouterConfigBuilder {
     // ==================== Boolean Setters ====================
     // Accept bool parameters to conditionally set flags without if statements
 
-    /// Deprecated, accepted and ignored: every registration reads an
-    /// engine's data-parallel size and registers one worker per rank.
+    /// Deprecated global DP-awareness switch, kept for existing callers.
     pub fn dp_aware(mut self, enable: bool) -> Self {
         self.config.dp_aware = enable;
+        self
+    }
+
+    /// Whether the prefill pool exposes each routable DP rank as a worker.
+    pub fn prefill_dp_aware(mut self, enabled: bool) -> Self {
+        self.config.prefill_dp_aware = enabled;
+        self
+    }
+
+    /// Whether the decode pool exposes each routable DP rank as a worker.
+    pub fn decode_dp_aware(mut self, enabled: bool) -> Self {
+        self.config.decode_dp_aware = enabled;
+        self
+    }
+
+    /// Whether the encode pool exposes each routable DP rank as a worker.
+    pub fn encode_dp_aware(mut self, enabled: bool) -> Self {
+        self.config.encode_dp_aware = enabled;
         self
     }
 

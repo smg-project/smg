@@ -264,3 +264,72 @@ fn overlapping_streams_of_one_dialer_add_up() {
         "two streams were open:\n{while_both_open}"
     );
 }
+
+/// A relayed probe goes only to a member this node holds, at the address it
+/// holds that member at: a PingReq that names a member it does not hold, or a
+/// held member at another address, is refused, and nothing is dialed there.
+#[tokio::test]
+async fn a_ping_req_for_an_address_no_member_holds_dials_nothing() {
+    use std::{
+        collections::BTreeMap,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+    };
+
+    use crate::service::gossip::{
+        gossip_message::Payload, gossip_server::Gossip, GossipMessage, NodeState, PingReq,
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the named address");
+    let named = listener.local_addr().expect("the named address");
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&accepted);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the listener lives for the duration of the case"
+    )]
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+
+    let member = NodeState {
+        name: "member".to_string(),
+        address: "127.0.0.1:1".to_string(),
+        ..Default::default()
+    };
+    let state = Arc::new(parking_lot::RwLock::new(BTreeMap::from([(
+        member.name.clone(),
+        member,
+    )])));
+    let own: SocketAddr = "127.0.0.1:0".parse().expect("an address");
+    let service = super::GossipService::new(state, own, own, "self");
+
+    // A name no member holds, then the held member's name at another address.
+    for name in ["elsewhere", "member"] {
+        let ask = GossipMessage {
+            payload: Some(Payload::PingReq(PingReq {
+                node: Some(NodeState {
+                    name: name.to_string(),
+                    address: named.to_string(),
+                    ..Default::default()
+                }),
+            })),
+        };
+        let answer = tokio::time::timeout(
+            Duration::from_secs(10),
+            service.ping_server(tonic::Request::new(ask)),
+        )
+        .await
+        .expect("an answer inside the bound");
+        let status = answer.expect_err("a refusal");
+        assert_eq!(status.code(), tonic::Code::NotFound, "{name}");
+    }
+    assert_eq!(accepted.load(Ordering::SeqCst), 0);
+}

@@ -102,6 +102,11 @@ pub trait EngineConnection: Any + Send + Sync {
     /// reconnect in place answers `false` once its engine is gone.
     fn is_alive(&self) -> bool;
 
+    /// Size of a connected ZMQ group when a request can address every rank.
+    fn routable_zmq_ranks(&self) -> Option<usize> {
+        None
+    }
+
     /// Ask the engine whether it is healthy: its whole answer. An answer of
     /// either verdict says the engine speaks this connection's wire.
     async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status>;

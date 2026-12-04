@@ -1095,7 +1095,25 @@ impl<G: Generation> Objects<G> {
     /// facts. The facts are compared beside it, read back off the object. A row that
     /// stands so may still be another life, made by another or admitted at
     /// another time: its object stays, and its entry is stated again.
+    ///
+    /// A row that went whose URL a row of the cut takes is not dropped
+    /// first. It leaves at that row's put, behind the build of the object
+    /// laid in its place ([`Self::put_beside`]). So a cut that names every
+    /// address under another id leaves a model of two workers or more one
+    /// of them at every write of the registry. One that no put ended is
+    /// dropped behind the lays: no object outlives the cut that dropped
+    /// its row.
     fn reconcile(&self, rows: &[WorkerRow], gone: Vec<WorkerId>) {
+        let taken: HashSet<&str> = if gone.is_empty() {
+            HashSet::new()
+        } else {
+            rows.iter().map(|row| row.facts.key.as_str()).collect()
+        };
+        let replaced = |id: &WorkerId| {
+            let object = self.object_of(*id);
+            object.is_some_and(|object| taken.contains(object.url()))
+        };
+        let (replaced, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(replaced);
         for id in gone {
             self.end(id);
         }
@@ -1107,6 +1125,9 @@ impl<G: Generation> Objects<G> {
             } else {
                 self.lay(row);
             }
+        }
+        for id in replaced {
+            self.end(id);
         }
     }
 

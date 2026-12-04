@@ -887,9 +887,10 @@ fn plan_lacks_beside_request_match(plan: PlanName, by_request: bool) -> Option<&
 /// its path ([`plan_lacks_beside_request_match`]). A canary is taken: the
 /// engine asks it of a request where the decision finds the request's
 /// binding. The binding a named profile stands in is found by the request
-/// too, where the call that takes a name places it
-/// (`InProcess::place_overriding`), so a binding of one profile may let a
-/// request name its profile beside a match.
+/// too, where a call that takes a name places it
+/// (`InProcess::place_overriding`, `InProcess::place_asked_overriding`)
+/// and where a controller decides its frame. So a binding of one profile
+/// may let a request name its profile beside a match.
 ///
 /// A sessions rule is taken. The engine reads the rule's pin where the
 /// decision finds the request's binding, on a binding of the `pd-pair`
@@ -1750,11 +1751,12 @@ fn check_binding_rules(
             deferred.note(path, what);
         }
     }
-    // The name reaches the engine through the call of a host that decides
-    // in its own process (`InProcess::place_overriding`), and such a host
-    // says on its catalog that it hands names. One that hands none refuses
-    // the word under every plan: it would take a word that does nothing
-    // there. One name speaks for both sides of a pair.
+    // The name reaches the engine through a host's call that takes one
+    // (`InProcess::place_overriding`, `InProcess::place_asked_overriding`),
+    // or in the frame a controller decides. Such a host says on its catalog
+    // that it hands names. One that hands none refuses the word under every
+    // plan: it would take a word that does nothing there. One name speaks
+    // for both sides of a pair.
     if b.profile_override == Override::Allowed && !cx.names_profiles {
         deferred.note(at.field("override"), "the profile override header");
     }
@@ -2252,12 +2254,13 @@ impl PolicySpec {
             build.push(built, asked);
         }
         // The admissions, behind the profiles and ahead of the bindings
-        // that name them. One that is on asks four words of the host.
+        // that name them. One that is on asks five words of the host.
         let host = Host {
             states_bands: stated.priorities,
             holds_requests: catalog.holds_requests(),
             restates_lines: catalog.restates_lines(),
             states_tenants: stated.tenants,
+            counts_limits: catalog.counts_limits(),
         };
         check_admissions(self, &signal_columns, host, &mut deferred)?;
         // A binding addresses its profile by position in the built vector,

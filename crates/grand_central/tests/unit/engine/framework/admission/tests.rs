@@ -17,8 +17,8 @@ use smg_worker::{
 };
 
 use super::{
-    AdmissionCount, AdmissionResult, Admitted, Hold, Judged, LineRule, Lines, Part, Sums, BETWEEN,
-    FIRST,
+    AdmissionCount, AdmissionResult, Admitted, Hold, Judged, LineRule, Lines, Part, Sums,
+    TicketEnd, BETWEEN, ENDS, FIRST,
 };
 use crate::{
     engine::{
@@ -33,6 +33,7 @@ use crate::{
     },
 };
 
+mod limited;
 mod signals;
 
 const MODEL: &str = "model-a";
@@ -450,6 +451,90 @@ fn a_later_engine_goes_on_from_the_counts_of_a_name_that_stands() {
     back.admit("batch", (i32::MIN, -1), rules(), LOG_ONLY, [0]);
     back.succeed(&other);
     assert_eq!(passed(&back), [("batch".to_owned(), 0)]);
+}
+
+/// An admission's tickets as a scrape reads them. Each end is counted
+/// under the ticket's band, and its wait in the first bucket whose bound
+/// it does not pass: a wait at a bound is under it, and one past the last
+/// bound is behind them all. A band the range can hold is told at zero. A
+/// band it cannot hold is told once a ticket of it was counted, so the
+/// waits told are as many as the ends told. A later engine that keeps the
+/// name reads the same cells.
+#[test]
+fn an_admissions_tickets_are_told_by_band_and_by_end_with_their_waits() {
+    let rules = || vec![line(&[(QUEUED, 1.0)], 2.0, None)];
+    let standing = room(rules(), 1);
+    let told = |admitted: &Admitted| {
+        let mut told = Vec::new();
+        admitted.tickets(|tickets| {
+            let name = tickets.admission.to_owned();
+            told.push((name, tickets.ended, tickets.waits, tickets.waited_micros));
+        });
+        told
+    };
+    let zero = [0; ENDS];
+    let held = [
+        None,
+        None,
+        None,
+        Some((Some(-100), zero)),
+        Some((None, zero)),
+    ];
+    assert_eq!(
+        told(&standing.admitted),
+        [("batch".to_owned(), held, [0; 13], 0)],
+        "each band the range holds, at zero, under log-only too"
+    );
+
+    let lines = &standing.lines;
+    let ended = |band, end, micros| lines.ended(band, end, Duration::from_micros(micros));
+    ended(-100, TicketEnd::Turn, 10_000);
+    ended(-100, TicketEnd::Waited, 30_000_000);
+    ended(-50, TicketEnd::Client, 10_001);
+    ended(0, TicketEnd::Abandoned, 7_200_000_000);
+    ended(0, TicketEnd::Closed, 0);
+    ended(0, TicketEnd::Closed, 50_000);
+    let counted = [
+        None,
+        None,
+        Some((Some(0), [0, 0, 2, 0, 1])),
+        Some((Some(-100), [1, 1, 0, 0, 0])),
+        Some((None, [0, 0, 0, 1, 0])),
+    ];
+    let waits = [2, 2, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    let sum = 10_000 + 30_000_000 + 10_001 + 7_200_000_000 + 50_000;
+    let all = [("batch".to_owned(), counted, waits, sum)];
+    assert_eq!(told(&standing.admitted), all);
+    let ends: u64 = counted.iter().flatten().flat_map(|(_, ends)| ends).sum();
+    assert_eq!(ends, waits.iter().sum::<u64>(), "one wait an end");
+
+    let later = room(rules(), 1);
+    later.admitted.succeed(&standing.admitted);
+    assert_eq!(told(&later.admitted), all, "the name stands");
+}
+
+/// A ticket that a document holds no more is counted under its
+/// admission's name, where an admission of that name is on: under
+/// `log-only` too, since a name keeps its counts through a push that ends
+/// a hold. A name no admission bears counts nothing.
+#[test]
+fn a_ticket_the_document_holds_no_more_counts_under_its_admissions_name() {
+    let room = room(vec![line(&[(QUEUED, 1.0)], 2.0, None)], 1);
+    let waited = Duration::from_secs(2);
+    let (batch, other) = ("batch", "other");
+    room.admitted
+        .ticket_ended(batch, -100, TicketEnd::Turn, waited);
+    room.admitted
+        .ticket_ended(other, -100, TicketEnd::Turn, waited);
+    let mut told = Vec::new();
+    room.admitted.tickets(|tickets| {
+        let name = tickets.admission.to_owned();
+        told.push((name, tickets.ended[3], tickets.waits, tickets.waited_micros));
+    });
+    // Two seconds stand under the bound of five.
+    let waits = [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+    let turn = Some((Some(-100), [1, 0, 0, 0, 0]));
+    assert_eq!(told, [(batch.to_owned(), turn, waits, 2_000_000)]);
 }
 
 /// A worker that registers again at its address is a new object under the

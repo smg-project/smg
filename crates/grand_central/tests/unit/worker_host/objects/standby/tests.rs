@@ -7,7 +7,9 @@ use std::{
 };
 
 use smg_worker::{
-    identity::basic::Worker, kv_events::port::BatchOutcome, registry::WorkerRegistry,
+    identity::basic::Worker,
+    kv_events::port::BatchOutcome,
+    registry::{event::WorkerEvent, WorkerRegistry},
     worker::WorkerStatus as ObjectStatus,
 };
 
@@ -1191,6 +1193,84 @@ fn a_watch_snapshots_rows_have_their_objects_when_it_returns() {
     assert!(Arc::ptr_eq(&stood, &stands().1), "the object that stood");
     assert!(watching.object(B).is_some(), "the row the snapshot brings");
     assert_eq!(objects.len(), 2);
+}
+
+/// A leader started anew numbers its workers anew, so its snapshot names
+/// each standing address under another id. The lay hands each address
+/// from the row that went to the row that takes it: between two writes of
+/// the registry a model that keeps its two workers never stands with
+/// none. A host that lets a model's tokenizer go with its last worker
+/// keeps it through such a snapshot.
+#[test]
+fn a_snapshot_that_names_every_address_under_a_new_id_leaves_no_model_with_no_worker() {
+    let (told, watching) = (Replica::new(), Replica::new());
+    told.upsert(facts(1, "gold"));
+    told.upsert(WorkerFacts {
+        key: B.to_owned(),
+        engine: B.to_owned(),
+        ..facts(1, "gold")
+    });
+    let (store, objects) = (&watching.store, &watching.objects);
+    assert!(objects.watch_from(store, told.objects.checkpoint(&told.store)));
+    let registry = objects.registry();
+    assert_eq!(registry.len(), 2, "the model's two workers");
+    let mut events = registry.subscribe_events();
+    // The same two workers, as a leader that numbers them anew tells them.
+    let mut cut = told.objects.checkpoint(&told.store);
+    for row in &mut cut.rows {
+        row.id = WorkerId(row.id.0 ^ 0x5a5a_5a5a);
+    }
+    assert!(objects.watch_from(store, cut));
+    assert_eq!(registry.len(), 2, "each address under its new id");
+    // The registry's writes in their order: how many of the model's
+    // workers stand behind each.
+    let (mut order, mut standing) = (Vec::new(), 2_usize);
+    while let Ok(event) = events.try_recv() {
+        match event {
+            WorkerEvent::Registered { .. } => standing += 1,
+            WorkerEvent::Removed { .. } => standing -= 1,
+            WorkerEvent::Replaced { .. } | WorkerEvent::StatusChanged { .. } => continue,
+        }
+        order.push(standing);
+    }
+    assert!(
+        order.iter().all(|&standing| standing >= 1),
+        "the model stood with no worker between two writes"
+    );
+    // A removal and a registration for one address, then for the other.
+    assert_eq!(order, [1, 2, 1, 2]);
+}
+
+/// A row the snapshot drops can hold an object the registry holds no
+/// more: another writer took it out. The row that takes its address then
+/// finds nothing to end at its put, and the dropped row's entry leaves
+/// behind the lays all the same. No entry outlives the snapshot that
+/// dropped its row.
+#[test]
+fn a_row_the_snapshot_drops_leaves_where_no_put_ended_its_object() {
+    let (told, watching) = (Replica::new(), Replica::new());
+    told.upsert(facts(1, "gold"));
+    let (store, objects) = (&watching.store, &watching.objects);
+    assert!(objects.watch_from(store, told.objects.checkpoint(&told.store)));
+    let registry = objects.registry();
+    let first = registry.get_id_by_url_or_reservation(A);
+    let first = first.expect("the address holds an object");
+    assert!(
+        registry.remove(&first).is_some(),
+        "another writer's removal"
+    );
+    let mut cut = told.objects.checkpoint(&told.store);
+    for row in &mut cut.rows {
+        row.id = WorkerId(row.id.0 ^ 0x5a5a_5a5a);
+    }
+    assert!(objects.watch_from(store, cut));
+    assert_eq!(
+        (objects.len(), registry.len()),
+        (1, 1),
+        "one entry, one object"
+    );
+    let laid = registry.get_id_by_url_or_reservation(A);
+    assert_ne!(laid, Some(first), "the address takes a new id");
 }
 
 /// A leader, and a standby whose holder was handed the KV tables that

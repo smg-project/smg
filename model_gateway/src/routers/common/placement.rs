@@ -65,7 +65,7 @@ use crate::{
             header_utils, overload,
             pair_index::PdPairIndex,
             pd_admission,
-            place_request::{place_request, tried_ids, TriedIds},
+            place_request::{named_profile, place_request, tried_ids, TriedIds},
             prefill_admission::{PrefillCandidateError, PrefillSelectionContext},
             retry::mark_non_retryable,
             snapshot::{
@@ -786,12 +786,14 @@ fn observe_match_ratio(blocks: u16, of: u16) {
 /// `answer` is what the gateway's controller answered for the request,
 /// where the route asked it ([`Asking::ask`]) and holds the answer. The
 /// request is then placed by that answer, over the request as it is
-/// stated here: the crate's one placing call takes the answer, or none
+/// stated here: the crate's one placing call takes the answer
 /// ([`InProcess::place_by`]). Its word on an answer that was given up is
-/// dropped: no line and no series tell it. No other place knows who
-/// answers. The answer is one pointer wide ([`AskedSingle`]): a selection
-/// that may hold one is handed one word, and pays one test of it where its
-/// two roads part ([`OwnPlacer::select_single_of`]).
+/// dropped: no line and no series tell it. A request that holds no answer
+/// is placed by the gateway's own engine, under the profile it names
+/// ([`place_named`]). No other place knows who answers. The answer is one
+/// pointer wide ([`AskedSingle`]): a selection that may hold one is handed
+/// one word, and pays one test of it where its two roads part
+/// ([`OwnPlacer::select_single_of`]).
 ///
 /// A caller that asked nobody hands [`Unasked`], a type of no size, and
 /// the engine places the request. This body is built once for each of the
@@ -831,11 +833,34 @@ fn placed_by_engine<'k, const COUNTED: bool>(
             held.map(|asked| match asked.0 {});
         // The placement goes on behind one look at a miss: a ticket of the
         // admission step is left for the route's hold there. A copy of
-        // this body built with no answer holds the engine's own call alone.
-        let placed = engine.place_by(request, held).0;
+        // this body built with no answer holds the engine's own call alone,
+        // under the profile the request names ([`place_named`]). An answer
+        // keeps the name its ask stated.
+        let placed = if held.is_some() {
+            engine.place_by(request, held).0
+        } else {
+            place_named(engine, request, inputs.headers)
+        };
         let placed = placed.inspect_err(|miss| RequestHold::keep(inputs.hold, engine, miss));
         placed_of::<COUNTED>(policies, model_id, seen, placed)
     })
+}
+
+/// The gateway's own engine's placement of `request`, under the profile its
+/// `headers` name ([`named_profile`]). A request that names none is placed
+/// by [`InProcess::place`], as it was before the header was read: under a
+/// spec that lets no request name its profile, that is one test of the
+/// engine's word more.
+#[inline(always)]
+fn place_named<'a>(
+    engine: &'static InProcess,
+    request: &PlaceRequest<'a>,
+    headers: Option<&HeaderMap>,
+) -> Result<Placement<'a>, Unplaced> {
+    match named_profile(engine, headers) {
+        [] => engine.place(request),
+        profile => engine.place_overriding(request, profile),
+    }
 }
 
 /// Makes the engine's request for a single placement over `lent` and hands
@@ -1407,8 +1432,9 @@ pub(crate) struct AskedSingle<'k>(std::convert::Infallible, std::marker::Phantom
 /// Asks the controller this gateway is under for a single request's worker:
 /// the request is made over the pool's list of `snapshot` and its frame
 /// written, and the wait that is answered holds nothing of the request
-/// ([`InProcess::place_asked`]). The ring crosses in no frame: it is read
-/// where the answer is placed.
+/// ([`InProcess::place_asked_overriding`]). The frame states the profile
+/// the request names, where it names one ([`named_profile`]). The ring
+/// crosses in no frame: it is read where the answer is placed.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[expect(
     clippy::too_many_arguments,
@@ -1425,8 +1451,9 @@ fn single_ask<'k>(
     stated: Stated,
 ) -> Ask<'k> {
     let lent = snapshot.lent(pool);
+    let named = named_profile(engine, inputs.headers);
     let ask = with_single_request(model_id, lent, None, wire, inputs, stated, |request| {
-        engine.place_asked(&under.link, &under.objects, request, CONTROLLER_WAIT)
+        engine.place_asked_overriding(&under.link, &under.objects, request, named, CONTROLLER_WAIT)
     });
     Box::pin(async move { AskedSingle(Box::new(ask.await)) })
 }
@@ -2687,9 +2714,10 @@ impl Asking {
     /// The first half of a pair's placement for a route under a controller:
     /// the controller is asked for both workers at once, over `pairs` as
     /// the index stands now, and the wait that is answered holds nothing of
-    /// the request ([`InProcess::place_asked`]). The route waits,
-    /// [`CONTROLLER_WAIT`] at most, and hands the answer to its own
-    /// selection ([`select_pair`]).
+    /// the request ([`InProcess::place_asked_overriding`]). The frame states
+    /// the profile the request names, where it names one
+    /// ([`named_profile`]). The route waits, [`CONTROLLER_WAIT`] at most,
+    /// and hands the answer to its own selection ([`select_pair`]).
     ///
     /// It answers `None`, and nothing of the request is stated, for a pair
     /// the index cannot pair at all: the route's own placement refuses it
@@ -2730,6 +2758,7 @@ impl Asking {
             return None;
         }
         let (engine, under) = (self.engine, &*self.under);
+        let profile = named_profile(engine, inputs.headers);
         let ask = with_pair_request(
             engine,
             registry,
@@ -2742,7 +2771,10 @@ impl Asking {
             inputs,
             stated,
             encode,
-            |request| engine.place_asked(&under.link, &under.objects, request, CONTROLLER_WAIT),
+            |request| {
+                let (link, objects) = (&under.link, &under.objects);
+                engine.place_asked_overriding(link, objects, request, profile, CONTROLLER_WAIT)
+            },
         );
         Some(Box::pin(async move { AskedPair(Box::new(ask.await)) }))
     }
@@ -3317,6 +3349,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     let decode_seen = prefill_seen
         .as_ref()
         .and_then(|_| cache_trace::observe(&pairs.decode_pool));
+    let headers = inputs.headers;
     let placed = with_pair_request(
         engine,
         registry,
@@ -3330,13 +3363,17 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
         stated,
         encode,
         |request| {
-            // Who answers: the crate's one placing call. It places by the
-            // controller's answer where the route holds one, on the
-            // gateway's own objects of its workers, and by the gateway's own
-            // engine where it holds none. Why an answer was given up is let
-            // go: no series and no log line reads it. A ticket of the
-            // admission step is left for the route's hold.
-            let (answered, _) = engine.place_by(request, answer.map(|asked| *asked.0));
+            // Who answers: the crate's one placing call, by the controller's
+            // answer where the route holds one, on the gateway's own objects
+            // of its workers. Why an answer was given up is let go: no series
+            // and no log line reads it. A request that holds none is placed
+            // by the gateway's own engine, under the profile it names
+            // ([`place_named`]). A ticket of the admission step is left for
+            // the route's hold.
+            let answered = match answer {
+                Some(asked) => engine.place_by(request, Some(*asked.0)).0,
+                None => place_named(engine, request, headers),
+            };
             let answered =
                 answered.inspect_err(|miss| RequestHold::keep(inputs.hold, engine, miss));
             answered.map(|placement| {
@@ -10763,6 +10800,12 @@ pub(crate) mod tests {
     /// The gateway lends a pair's decision its ring, which reads no block,
     /// so the settings bind the pair beside either size and each pair goes
     /// where the classic policies send it.
+    ///
+    /// The gateway's table of stages says that it lends its ring, and the
+    /// settings then bind both families under the named size: the pairs,
+    /// and a single request under the main policy. A table that did not
+    /// say the word would bind the pairs alone, which the rings place all
+    /// the same: the two bindings are what holds the word here.
     #[test]
     fn the_engine_places_a_pair_by_its_rings_beside_any_block_size() {
         let prefix = PolicyConfig::PrefixHash {
@@ -10776,7 +10819,9 @@ pub(crate) mod tests {
             if let PolicyConfig::CacheAware { block_size, .. } = &mut main {
                 *block_size = blocks;
             }
-            pairs_go_where_the_classic_rings_send_them(main, &prefix);
+            let document = pairs_go_where_the_classic_rings_send_them(main, &prefix);
+            let bound = (document.bindings.len(), document.view.block_size);
+            assert_eq!(bound, (2, u32::try_from(blocks).ok()), "blocks of {blocks}");
         }
     }
 
@@ -10784,8 +10829,11 @@ pub(crate) mod tests {
     /// `prefix_hash` policy, under the main policy `main`: the engine
     /// places each pair where the two classic policies place its sides,
     /// under the document the settings mean, checked as the gateway's
-    /// start checks it.
-    fn pairs_go_where_the_classic_rings_send_them(main: PolicyConfig, prefix: &PolicyConfig) {
+    /// start checks it. It answers that document.
+    fn pairs_go_where_the_classic_rings_send_them(
+        main: PolicyConfig,
+        prefix: &PolicyConfig,
+    ) -> PolicySpec {
         use crate::{
             config::{RouterConfig, RoutingMode},
             policies::PolicyFactory,
@@ -10848,6 +10896,7 @@ pub(crate) mod tests {
         assert!(sides.len() > 8, "the pairs spread: {sides:?}");
         assert!(registry.get_routing_snapshot(MODEL).hash_ring_is_filled());
         assert_eq!(engine.classic_made_or_asked(), 0);
+        settings.policy_document().expect("the settings' document")
     }
 
     /// An encode request's ring is its generation's own. The request holds
@@ -11682,6 +11731,146 @@ pub(crate) mod tests {
         assert!(of_long.len() > 1, "{of_long:?}");
         assert!(of_short.len() > 1, "{of_short:?}");
         assert_eq!(sent(&registry, &policies, &long, &session), owner);
+    }
+
+    /// A request names the profile that decides it by its
+    /// `x-smg-policy-profile` header, under a spec whose binding says
+    /// `override: allowed`. The gateway's check takes that spec: its table
+    /// of stages says that it hands the engine the name
+    /// (`RouterConfig::stage_table`). A request that states no such header
+    /// goes to the binding's own profile's one worker, and one that names
+    /// `turns` takes that profile's turns over the list. A name the binding
+    /// cannot take is the request's miss under the engine's name for it.
+    /// The name is the header's bytes, whole: one of other letters, one
+    /// that goes on behind a profile's name and one too long to be a name
+    /// are each no profile's.
+    ///
+    /// Under a spec that says no such word the header is not read, and with
+    /// Grand Central off no line reads it: a request that names a profile
+    /// nobody wrote is placed as any other.
+    #[test]
+    fn a_request_names_its_profile_by_its_header() {
+        use std::collections::BTreeSet;
+
+        use crate::config::RouterConfig;
+
+        let spec = |binding: &str| -> PolicySpec {
+            let text = format!(
+                r#"{{"apiVersion":"smg.policy/v1",
+                    "profiles":{{
+                      "first":{{"filter":["healthy"],"pick":"passthrough"}},
+                      "turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
+                    "bindings":[{{"match":{{"model":"*"}},{binding}}}]}}"#
+            );
+            serde_json::from_str(&text).expect("a policy spec")
+        };
+        let under = |document: &PolicySpec| {
+            let policies = supplied_with(document, false);
+            let settings = RouterConfig::default();
+            let spec = settings.hosted_policy(document, &settings.stage_table(None));
+            engine_on(&policies, spec.expect("the gateway's check takes the spec"));
+            policies
+        };
+        let naming = |name: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-smg-policy-profile", name.parse().expect("a value"));
+            headers
+        };
+        let registry = http_registry(&["http://h:1", "http://h:2", "http://h:3"]);
+        let placed = |policies: &PolicyRegistry, headers: &HeaderMap| {
+            let inputs = PlacementInputs {
+                headers: Some(headers),
+                ..Default::default()
+            };
+            let pool = RoutingPool::HttpRegular;
+            let stated = Stated::nothing;
+            select_single(&registry, policies, MODEL, pool, None, inputs, stated)
+                .map(|placed| placed.worker().url().to_owned())
+        };
+        let turns = |policies: &PolicyRegistry, headers: &HeaderMap| -> BTreeSet<String> {
+            let sent = |_| placed(policies, headers).expect("a worker");
+            (0..6).map(sent).collect()
+        };
+
+        let allowed = under(&spec(r#""profile":"first","override":"allowed""#));
+        let own = turns(&allowed, &HeaderMap::new());
+        assert_eq!(own.len(), 1, "{own:?}: the binding's own profile");
+        assert_eq!(turns(&allowed, &naming("first")), own, "its own by name");
+        let turned = turns(&allowed, &naming("turns"));
+        assert_eq!(turned.len(), 3, "{turned:?}: the named profile's turns");
+        let long = "n".repeat(257);
+        for name in ["nobody", "Turns", "turns .", long.as_str()] {
+            let miss = placed(&allowed, &naming(name));
+            assert_eq!(miss, Err(SingleMiss::Shed("profile-override")), "{name}");
+        }
+
+        let locked = under(&spec(r#""profile":"first""#));
+        assert_eq!(turns(&locked, &naming("turns")).len(), 1, "not read");
+        assert_eq!(turns(&locked, &naming("nobody")).len(), 1, "not read");
+        let classic = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        assert!(classic.engine().is_none(), "Grand Central is off");
+        assert!(
+            placed(&classic, &naming("nobody")).is_ok(),
+            "no line reads it"
+        );
+    }
+
+    /// A pair's request names its profile by the same header, and the one
+    /// name decides both of its sides. Under a pair's binding that says
+    /// `override: allowed`, a request that states no such header takes the
+    /// binding's own profile's one pair, and one that names `turns` takes
+    /// that profile's turns over both lists. A name the binding cannot take
+    /// is the pair's miss.
+    #[test]
+    fn a_pair_names_its_profile_by_its_header() {
+        use std::collections::BTreeSet;
+
+        use crate::config::RouterConfig;
+
+        let text = r#"{"apiVersion":"smg.policy/v1",
+            "profiles":{
+              "first":{"filter":["healthy"],"pick":"passthrough"},
+              "turns":{"filter":["healthy"],"pick":"round-robin"}},
+            "bindings":[{"match":{"model":"*"},"plan":"pd-pair",
+              "profiles":{"prefill":"first","decode":"first"},
+              "override":"allowed"}]}"#;
+        let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
+        let policies = supplied_with(&document, true);
+        let settings = RouterConfig::default();
+        let spec = settings.hosted_policy(&document, &settings.stage_table(None));
+        engine_on(&policies, spec.expect("the gateway's check takes the spec"));
+        let registry = pd_registry(&[
+            ("grpc://p:1", WorkerType::Prefill, Some("NixlConnector")),
+            ("grpc://p:2", WorkerType::Prefill, Some("NixlConnector")),
+            ("grpc://d:1", WorkerType::Decode, Some("NixlConnector")),
+            ("grpc://d:2", WorkerType::Decode, Some("NixlConnector")),
+        ]);
+        let index = pairs_of(&registry, &policies);
+        let placed = |headers: &HeaderMap| {
+            let inputs = PlacementInputs {
+                headers: Some(headers),
+                ..Default::default()
+            };
+            let stated = Stated::nothing;
+            select_pair(
+                &registry, &policies, MODEL, &index, None, None, inputs, stated, None,
+            )
+            .ok()
+            .map(|pair| (pair.prefill.url().to_owned(), pair.decode.url().to_owned()))
+        };
+        let naming = |name: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-smg-policy-profile", name.parse().expect("a value"));
+            headers
+        };
+        let turns = |headers: &HeaderMap| -> BTreeSet<(String, String)> {
+            (0..6).map(|_| placed(headers).expect("a pair")).collect()
+        };
+        let own = turns(&HeaderMap::new());
+        assert_eq!(own.len(), 1, "{own:?}: the binding's own profile");
+        let turned = turns(&naming("turns"));
+        assert!(turned.len() > 1, "{turned:?}: the named profile's turns");
+        assert!(placed(&naming("nobody")).is_none(), "no profile's name");
     }
 
     /// A traced single request Grand Central placed records one row, as

@@ -2148,7 +2148,7 @@ fn a_short_selection_is_told_from_a_refused_run() {
         "video decode error: ffmpeg produced 9 selected frames, expected 10"
     );
     assert!(!is_short_selection(&MediaConnectorError::VideoDecode(
-        "ffmpeg failed: Unrecognized option 'vsync'.".to_string()
+        external_decode_failed("ffmpeg")
     )));
 }
 

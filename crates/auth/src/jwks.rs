@@ -10,6 +10,7 @@
 //! - Response size limits to prevent DoS
 //! - Redirect prevention
 //! - Rate-limited refresh on an unknown `kid`
+//! - One fetch of the key set at a time, and a doubling wait behind a failed one
 
 use std::{
     collections::HashMap,
@@ -38,8 +39,14 @@ const MAX_JWKS_RESPONSE_SIZE: u64 = 1024 * 1024;
 /// made-up `kid` costs the issuer one request.
 const UNKNOWN_KID_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
+/// The wait behind a failed fetch of the key set before the next fetch may go
+/// out. Each failure in a row doubles it, up to [`RETRY_WAIT_CAP`]; a fetch
+/// that succeeds ends it.
+const FIRST_RETRY_WAIT: Duration = Duration::from_secs(1);
+const RETRY_WAIT_CAP: Duration = Duration::from_secs(60);
+
 /// Error types for JWKS operations.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum JwksError {
     #[error("Failed to fetch OIDC discovery document: {0}")]
     DiscoveryFetch(String),
@@ -357,8 +364,29 @@ pub(crate) struct JwksProvider {
     /// Cache TTL
     ttl: Duration,
     /// When the key set was last requested, whether or not the fetch succeeded;
-    /// gates the refresh on an unknown `kid`.
-    last_fetch_attempt: Mutex<Option<Instant>>,
+    /// gates the refresh on an unknown `kid`. Read on the runtime clock.
+    last_fetch_attempt: Mutex<Option<tokio::time::Instant>>,
+    /// Held across a fetch of the key set, so one runs at a time: lookups that
+    /// miss together wait for it and read its result. Holds the last fetch
+    /// while it stands failed.
+    renewal: tokio::sync::Mutex<Option<FailedFetch>>,
+}
+
+/// A fetch of the key set that failed: until its wait has passed, a lookup
+/// that needs the set reads its error and does not fetch again.
+struct FailedFetch {
+    at: tokio::time::Instant,
+    wait: Duration,
+    error: JwksError,
+}
+
+impl FailedFetch {
+    /// The wait behind the failure that follows this one.
+    fn next_wait(last: Option<&Self>) -> Duration {
+        last.map_or(FIRST_RETRY_WAIT, |last| {
+            last.wait.saturating_mul(2).min(RETRY_WAIT_CAP)
+        })
+    }
 }
 
 /// Installs `ring` as the process-level TLS crypto provider unless one is
@@ -453,6 +481,7 @@ impl JwksProvider {
             cache: RwLock::new(None),
             ttl,
             last_fetch_attempt: Mutex::new(None),
+            renewal: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -517,6 +546,7 @@ impl JwksProvider {
             cache: RwLock::new(None),
             ttl,
             last_fetch_attempt: Mutex::new(None),
+            renewal: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -524,7 +554,7 @@ impl JwksProvider {
     /// Response size is limited to prevent DoS attacks.
     async fn fetch_jwks(&self) -> Result<JwkSet, JwksError> {
         debug!("Fetching JWKS from: {}", self.jwks_uri);
-        *self.last_fetch_attempt.lock() = Some(Instant::now());
+        *self.last_fetch_attempt.lock() = Some(tokio::time::Instant::now());
 
         let response = self
             .client
@@ -546,24 +576,49 @@ impl JwksProvider {
     }
 
     /// Fetch the key set and make it the cached one: the step behind an expiry
-    /// refresh and an unknown-`kid` refresh alike.
-    async fn refresh(&self) -> Result<(), JwksError> {
-        let jwks = self.fetch_jwks().await?;
-        *self.cache.write() = Some(CachedJwks::new(jwks, self.ttl));
-        Ok(())
+    /// refresh and an unknown-`kid` refresh alike, run with the renewal lock
+    /// held. A failure is kept with the wait before the next fetch.
+    async fn refresh(&self, failed: &mut Option<FailedFetch>) -> Result<(), JwksError> {
+        match self.fetch_jwks().await {
+            Ok(jwks) => {
+                *self.cache.write() = Some(CachedJwks::new(jwks, self.ttl));
+                *failed = None;
+                Ok(())
+            }
+            Err(error) => {
+                *failed = Some(FailedFetch {
+                    at: tokio::time::Instant::now(),
+                    wait: FailedFetch::next_wait(failed.as_ref()),
+                    error: error.clone(),
+                });
+                Err(error)
+            }
+        }
     }
 
-    /// Fetch the key set when none is cached or the cached one has expired.
-    async fn ensure_fresh(&self) -> Result<(), JwksError> {
-        if self
-            .cache
+    /// Whether a key set is cached and has not expired.
+    fn has_fresh_set(&self) -> bool {
+        self.cache
             .read()
             .as_ref()
             .is_some_and(|cached| !cached.is_expired())
-        {
+    }
+
+    /// Fetch the key set when none is cached or the cached one has expired:
+    /// one fetch at a time, and none inside the wait behind a failed one.
+    async fn ensure_fresh(&self) -> Result<(), JwksError> {
+        if self.has_fresh_set() {
             return Ok(());
         }
-        self.refresh().await
+        let mut failed = self.renewal.lock().await;
+        // A fetch that ran while this lookup waited for the lock settles it.
+        if self.has_fresh_set() {
+            return Ok(());
+        }
+        if let Some(last) = failed.as_ref().filter(|last| last.at.elapsed() < last.wait) {
+            return Err(last.error.clone());
+        }
+        self.refresh(&mut failed).await
     }
 
     /// The cached set's key of this `kid`: a shared entry, nothing copied.
@@ -593,7 +648,7 @@ impl JwksProvider {
             return Err(JwksError::KeyNotFound(kid.to_string()));
         }
         warn!("Key {} not found in cached JWKS, refreshing...", kid);
-        self.refresh().await?;
+        self.refresh(&mut *self.renewal.lock().await).await?;
         self.cached_key(kid)
             .ok_or_else(|| JwksError::KeyNotFound(kid.to_string()))
     }
@@ -606,7 +661,7 @@ impl JwksProvider {
         if last_attempt.is_some_and(|at| at.elapsed() < UNKNOWN_KID_REFRESH_INTERVAL) {
             return false;
         }
-        *last_attempt = Some(Instant::now());
+        *last_attempt = Some(tokio::time::Instant::now());
         true
     }
 }
