@@ -18,6 +18,14 @@ fn read(limits: &[Limit]) -> Vec<([u64; 5], usize)> {
     limits.iter().map(Limit::read).collect()
 }
 
+/// What the limits of `limits` answer one request
+/// ([`judge`](crate::engine::framework::limits::judge)), under the word
+/// the engine keeps of a list: whether a limit of it enforces.
+fn judge(limits: &[Limit], tenant: u64, tokens: u32, now: u64) -> Option<u16> {
+    let enforces = limits.iter().any(Limit::enforces);
+    super::judge(limits, enforces, tenant, tokens, now)
+}
+
 /// A limit that enforces refuses the request it has no room for, with the
 /// seconds until it has: what the request lacks, at the budget's refill,
 /// rounded up. The refused request takes nothing, so the wait runs down

@@ -934,6 +934,9 @@ struct Admission {
 struct Limited {
     name: Box<str>,
     limits: Box<[Limit]>,
+    /// Whether a limit of the list enforces ([`Limit::enforces`]): said
+    /// once, where the list is turned on.
+    enforces: bool,
 }
 
 /// The admissions of a document that are on, and what the engine keeps of
@@ -997,16 +1000,26 @@ impl Admitted {
         }
         self.limited.push(Limited {
             name: name.into(),
+            enforces: limits.iter().any(Limit::enforces),
             limits: limits.into(),
         });
     }
 
     /// The limits of the admission the binding at `at` names, where that
+    /// one is on and states a limit, and whether one of them enforces
+    /// ([`Limit::enforces`]). The judge is handed that word
+    /// ([`limits::judge`]): under a list where no limit enforces it
+    /// skips the walk of the limits that enforce.
+    pub(crate) fn limited_of(&self, at: u32) -> Option<(&[Limit], bool)> {
+        let limited = self.limited_of_binding.get(at as usize).copied();
+        let limited = limited.flatten().and_then(|at| self.limited.get(at))?;
+        Some((&limited.limits, limited.enforces))
+    }
+
+    /// The limits of the admission the binding at `at` names, where that
     /// one is on: none where it states none.
     pub(crate) fn limits_of(&self, at: u32) -> &[Limit] {
-        let limited = self.limited_of_binding.get(at as usize).copied();
-        let limited = limited.flatten().and_then(|at| self.limited.get(at));
-        limited.map_or(&[], |limited| &limited.limits)
+        self.limited_of(at).map_or(&[], |(limits, _)| limits)
     }
 
     /// Whether the binding at `at` names an admission that is on: one that

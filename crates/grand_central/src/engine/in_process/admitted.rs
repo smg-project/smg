@@ -281,6 +281,11 @@ pub(super) fn pair(
 /// for a request that goes on. A limit counts a request of every band,
 /// whatever its lines answer.
 ///
+/// The admission's list says in one word whether a limit of it enforces
+/// ([`Admitted::limited_of`]), and the judge is handed that word. Under a
+/// list where none does it skips the walk of the limits that enforce: the
+/// request is charged limit by limit.
+///
 /// `body_tokens` is the size that the request's host states of its body,
 /// and a limit of tokens charges that word alone: here the placing call's
 /// own ([`body_tokens`](super::place::body_tokens)). Zero states none:
@@ -320,6 +325,8 @@ pub(super) fn pair(
 ///
 /// Out of line and cold, as the judge is: a document that states no limit
 /// calls it nowhere.
+///
+/// [`Admitted::limited_of`]: crate::engine::framework::admission::Admitted::limited_of
 #[cold]
 #[inline(never)]
 pub(super) fn charge(
@@ -336,10 +343,7 @@ pub(super) fn charge(
     let engine = own.document.spec.engine();
     let admitted = engine.admitted()?;
     let at = engine.binding_position_of(facts, facts.phase)?;
-    let list = admitted.limits_of(at);
-    if list.is_empty() {
-        return None;
-    }
+    let (list, enforces) = admitted.limited_of(at)?;
     if let Some(ticket) = late.and_then(Made::ticket) {
         // The ticket's own turn: its request was charged when it took the
         // ticket, under the admission its document named then. Any other
@@ -349,7 +353,7 @@ pub(super) fn charge(
         }
     }
     let (tenant, now_micros) = (facts.tenant.hash, own.clock.micros(now));
-    let retry_after_secs = limits::judge(list, tenant, body_tokens, now_micros)?;
+    let retry_after_secs = limits::judge(list, enforces, tenant, body_tokens, now_micros)?;
     let generation = own.document.spec.generation();
     Some(limited(retry_after_secs, facts.seed, generation))
 }
