@@ -743,16 +743,20 @@ impl Tickets {
     }
 
     /// Whether ticket `id` stands turned and is a request's own: of its
-    /// `admission`, its `model` and its `pools`. It is the test a request
-    /// that hands a ticket back passes on ([`Self::admit`]), read here
-    /// with nothing taken. The limits' step asks it ahead of the hold: the
-    /// request of such a ticket was charged when it took the ticket, and
-    /// every other request is the new arrival the hold takes it for.
-    pub(crate) fn turned_for(&self, id: u64, admission: &str, model: &str, pools: u8) -> bool {
+    /// `model` and its `pools`, whichever admission the document in force
+    /// names for the request. It is the test a request that hands a ticket
+    /// back passes on ([`Self::admit`]), read here with nothing taken. The
+    /// limits' step asks it ahead of the hold: the request of such a ticket
+    /// was charged when it took the ticket, and every other request is the
+    /// new arrival the hold takes it for.
+    ///
+    /// The admission's name is not asked, as that pass asks none: a request
+    /// that had its turn behind an apply that names its admission otherwise
+    /// is held by no admission again, and is charged by none again.
+    pub(crate) fn turned_for(&self, id: u64, model: &str, pools: u8) -> bool {
         let file = self.file.lock();
         file.tickets.get(&id).is_some_and(|ticket| {
             matches!(ticket.stands, Stands::Turned(..))
-                && *ticket.admission == *admission
                 && *ticket.model == *model
                 && ticket.pools == pools
         })

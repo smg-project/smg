@@ -291,13 +291,14 @@ pub(super) fn pair(
 /// request was charged when it took its ticket. The turn is the one the
 /// file of tickets passes a request on
 /// ([`Tickets::turned_for`](super::tickets::Tickets::turned_for)): the
-/// ticket stands turned, and it is of the request's admission, its model
-/// and its pools. A request that hands back any other ticket is the new
-/// arrival the hold takes it for, and is judged and charged as one. The
-/// file is read here and the hold takes the ticket behind: a host that
-/// hands a ticket back ahead of its turn may have that request charged
-/// twice, where the turn comes between the two, and two requests that
-/// hand one turned ticket back at once both pass here uncharged.
+/// ticket stands turned, and it is of the request's model and its pools,
+/// whichever admission the document in force names for it. A request that
+/// hands back any other ticket is the new arrival the hold takes it for,
+/// and is judged and charged as one. The file is read here and the hold
+/// takes the ticket behind: a host that hands a ticket back ahead of its
+/// turn may have that request charged twice, where the turn comes between
+/// the two, and two requests that hand one turned ticket back at once
+/// both pass here uncharged.
 ///
 /// A pair's decode reaches no call of it: the decode asked again is
 /// decided behind the first decision its guard lends, and is judged
@@ -328,10 +329,9 @@ pub(super) fn charge(
     }
     if let Some(ticket) = late.and_then(Made::ticket) {
         // The ticket's own turn: its request was charged when it took the
-        // ticket. Any other ticket leaves its request a new arrival.
-        let name = admitted.limited_name_of(at);
-        let (id, model) = (ticket.id, facts.model);
-        if name.is_some_and(|name| own.tickets.turned_for(id, name, model, pools)) {
+        // ticket, under the admission its document named then. Any other
+        // ticket leaves its request a new arrival.
+        if own.tickets.turned_for(ticket.id, facts.model, pools) {
             return None;
         }
     }
