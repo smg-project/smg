@@ -267,7 +267,7 @@ impl RequestMaker for Asks<'_> {
     fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {
         self.keyed.set(self.keyed.get() + 1);
         let tokens = Cow::Borrowed(self.key?);
-        Some(TokenKey { tokens, marker: 0 })
+        Some(TokenKey::of(tokens, 0))
     }
 
     fn text_key(&self) -> Option<TextKey<'_>> {

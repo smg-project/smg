@@ -86,21 +86,9 @@ use crate::{
     tracking::lease::{Lease, LeaseId, ReleaseReason, Said, Side},
 };
 
-/// The most ids of blocks a frame's entry in its controller's tree of sent
-/// prefixes holds, behind its partition's page ([`Checked::entry_ids`]):
-/// the longest list of block hashes a frame carries, at sixteen ids a
-/// block, fits under it. A frame states its block's size and no range
-/// bounds it, so the entry's length is bounded here: 512 KiB of ids at
-/// most, made anew for the decision that walks them.
-pub(crate) const MAX_ENTRY_IDS: usize = 1 << 17;
-
 /// The ids that lead a frame's entry and are no part of its prompt: the
 /// one page of its cache partition ([`Checked::entry_ids`]).
 pub(crate) const ENTRY_MARKER_IDS: usize = crate::worker_host::SentTrees::PAGE;
-
-/// The pages [`Checked::entry_ids`] lays at a step: the pages of one block
-/// of sixteen tokens.
-const ENTRY_RUN: usize = 8;
 
 /// A hash as one page of a controller's tree of sent prefixes
 /// ([`SentTrees::PAGE`](crate::worker_host::SentTrees::PAGE)): its low
@@ -395,15 +383,16 @@ impl Checked {
     }
 
     /// The ids the frame's prompt is named by in its controller's tree of
-    /// sent prefixes, by the first `depth` of its blocks: `None` where it
-    /// names no entry. A controller holds no token id of a prompt, so each
-    /// block stands as its hash. The hash's two halves are one page of that
-    /// tree ([`SentTrees::PAGE`](crate::worker_host::SentTrees::PAGE)), and
-    /// every page that begins inside a block holds the block's hash. So a
-    /// block holds as many ids as it has tokens, one more or one less where
-    /// that count is odd, and a match ends where a block ends. The engine
-    /// reads the match as a count of tokens, as it reads any tree's, and the
-    /// whole blocks it counts in it are the blocks the two prompts share.
+    /// sent prefixes, by the first `depth` of its blocks, and how many
+    /// tokens one page of them stands for: `None` where it names no entry.
+    /// A controller holds no token id of a prompt, so each block stands as
+    /// its hash. The hash's two halves are one page of that tree
+    /// ([`SentTrees::PAGE`](crate::worker_host::SentTrees::PAGE)), and a
+    /// block is one page, whatever its size. So a match ends where a block
+    /// ends, and its pages are the blocks the two prompts share. The engine
+    /// counts each page as the tokens of one block: the request that names
+    /// the entry states that size as the key's unit
+    /// ([`TokenKey::page_tokens`](crate::engine::TokenKey::page_tokens)).
     ///
     /// A block's size is the one the frame states, and `block`, the
     /// document's, where the frame states none.
@@ -419,54 +408,44 @@ impl Checked {
     /// key's marker.
     ///
     /// A frame of which no block is read names no entry: it carries no
-    /// hash, or `depth` is zero. Four frames more name none, and each is
-    /// decided as a request no tree holds. One hashed by windows of text:
-    /// the engine reads the match of a text request in characters, which a
-    /// string tree counts and a tree of ids does not. One whose block is a
-    /// single token: two of its blocks would share a page. One whose block
-    /// alone is longer than [`MAX_ENTRY_IDS`]. And one that holds no whole
-    /// block: it carries one hash and states fewer tokens than one block,
-    /// so that hash is of what the prompt has and is no block's. The
-    /// engine's record of sent prefixes keys nothing of such a prompt
-    /// under a tree index either. A frame whose blocks are longer than
-    /// [`MAX_ENTRY_IDS`] together names the leading whole blocks under it.
-    pub(crate) fn entry_ids(&self, depth: usize, block: u32) -> Option<Vec<u32>> {
+    /// hash, or `depth` is zero. Nor does one whose block has no size, by
+    /// its own word and by the document's: a page states its block's size.
+    /// Two frames more name none, and each is decided as a request no tree
+    /// holds. One hashed by windows of text: the engine reads the match of
+    /// a text request in characters, which a string tree counts and a tree
+    /// of ids does not. And one that holds no whole block: it carries one
+    /// hash and states fewer tokens than one block, so that hash is of what
+    /// the prompt has and is no block's. The engine's record of sent
+    /// prefixes keys nothing of such a prompt under a tree index either.
+    ///
+    /// An entry holds one page a hash read, and a frame carries
+    /// [`MAX_BLOCK_HASHES`](crate::document::spec::MAX_BLOCK_HASHES) of
+    /// them at most: no other bound holds its length. A frame states its
+    /// block's size and no range bounds it, so its blocks' tokens together
+    /// can pass what 32 bits hold: the engine reads such a count as the
+    /// most they hold.
+    pub(crate) fn entry_ids(&self, depth: usize, block: u32) -> Option<(Vec<u32>, u32)> {
         if self.hash_kind != HashKind::Token {
             return None;
         }
         let stated = self.facts.block_size;
         let size = if stated == 0 { block } else { stated };
-        let page = crate::worker_host::SentTrees::PAGE;
-        let size = usize::try_from(size).ok().filter(|&size| size >= page)?;
         let hashes = &self.facts.block_hashes;
-        // One hash beside a count under one block is no block's hash.
-        let counted = usize::try_from(self.facts.prompt_tokens).unwrap_or(usize::MAX);
-        if hashes.len() < 2 && counted != 0 && counted < size {
+        // One hash beside a count under one block is no block's hash, and a
+        // block of no size has none for its page to state.
+        let counted = self.facts.prompt_tokens;
+        if size == 0 || (hashes.len() < 2 && counted != 0 && counted < size) {
             return None;
         }
-        let blocks = depth.min(hashes.len()).min(MAX_ENTRY_IDS / size);
-        if blocks == 0 {
+        let read = hashes.get(..depth).unwrap_or(hashes);
+        if read.is_empty() {
             return None;
         }
-        // The pages through a count of blocks, behind the partition's page:
-        // the pages that begin in them.
-        let through = |blocks: usize| 1 + (blocks * size).div_ceil(page);
-        // Each page is written once, a run of pages at a step: no id is
-        // cleared ahead of it.
-        let mut entry = Vec::with_capacity(through(blocks));
+        // The partition's page, then a page a block.
+        let mut entry = Vec::with_capacity(1 + read.len());
         entry.push(halves(self.facts.namespace_seed));
-        for (number, hash) in (1..=blocks).zip(hashes) {
-            let run = [halves(*hash); ENTRY_RUN];
-            let mut left = through(number) - entry.len();
-            while left >= ENTRY_RUN {
-                entry.extend_from_slice(&run);
-                left -= ENTRY_RUN;
-            }
-            if left > 0 {
-                entry.extend_from_slice(&run[..left]);
-            }
-        }
-        Some(entry.into_flattened())
+        entry.extend(read.iter().map(|hash| halves(*hash)));
+        Some((entry.into_flattened(), size))
     }
 
     /// The request's id as its frame carried it: its lease's record keeps

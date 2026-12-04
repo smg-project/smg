@@ -222,10 +222,7 @@ fn a_holder_the_samples_draw_leaves_out_states_a_miss() {
     let (mut named_picks, mut left_out) = (0, 0);
     for seed in 0..32 {
         for row in 0..8 {
-            let key = TokenKey {
-                tokens: Cow::Borrowed(asked.as_slice()),
-                marker: 0,
-            };
+            let key = TokenKey::of(Cow::Borrowed(asked.as_slice()), 0);
             let mut named = Vec::new();
             let returned = decide(
                 &bed.affinity,
@@ -276,10 +273,7 @@ fn a_tree_pick_of_a_request_with_no_hashes_is_counted_by_the_documents_block() {
         prompt_tokens: 4 * BLOCK,
         ..RequestFacts::default()
     };
-    let key = || TokenKey {
-        tokens: Cow::Borrowed(asked.as_slice()),
-        marker: 0,
-    };
+    let key = || TokenKey::of(Cow::Borrowed(asked.as_slice()), 0);
     let answer = picked(1, bed.ids[1]);
     let miss = holds(0, 4, OverlapSource::None);
     assert_eq!(bed.stated(&facts, Some(key()), answer), miss);

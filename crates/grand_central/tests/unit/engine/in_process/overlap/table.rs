@@ -248,10 +248,7 @@ fn a_host_that_hands_no_empty_index_learns_of_a_block_with_the_next_table() {
     let hashes = hashed(&asked);
     // What the request is named at `now`, decided by a shed.
     let named_at = |now: u64| {
-        let key = TokenKey {
-            tokens: Cow::Borrowed(&asked[..]),
-            marker: 0,
-        };
+        let key = TokenKey::of(Cow::Borrowed(&asked[..]), 0);
         let named = bed.decide_keyed(&request(&hashes, 7, now), Some(key), None);
         named.expect("rows named").holders
     };

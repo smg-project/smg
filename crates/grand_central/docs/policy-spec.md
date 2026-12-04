@@ -233,8 +233,9 @@ At a `sweep_s` of 4294967295 it starts no sweep, and a tree under that entry is 
 The engine's record keeps its bound at any cadence.
 
 The stock controller reads them the same way for the token tree it keeps of each model.
-There `max_size` counts ids: as many for a block as the block has tokens, to within one.
-That tree takes no request whose block is one token, none that holds no whole block, and none hashed by its text.
+There a block is one page of the tree, and each sweep holds the tree to `max_size` divided by the spec's `block_size`, in pages.
+A request whose gateway states another block size is counted at the spec's there.
+That tree takes no request that holds no whole block, and none hashed by its text.
 
 The gateway's flags write an index they never sweep with that cadence.
 A `tree` then states the largest size, 18446744073709551615, and a `hash` keeps the size the flags name.

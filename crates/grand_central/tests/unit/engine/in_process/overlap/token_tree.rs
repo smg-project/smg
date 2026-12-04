@@ -31,10 +31,7 @@ fn a_tree_of_another_page_is_counted_in_the_requests_blocks() {
         prompt_tokens: 8 * BLOCK,
         ..RequestFacts::default()
     };
-    let key = || TokenKey {
-        tokens: Cow::Borrowed(&asked),
-        marker: 0,
-    };
+    let key = || TokenKey::of(Cow::Borrowed(&asked), 0);
     let named = bed.decide_keyed(&unhashed, Some(key()), None);
     assert_eq!(named.expect("rows named").holders, [(1, 0, 8)]);
     // Hashed by blocks of 32 tokens, the size the model's workers reported:
@@ -44,6 +41,70 @@ fn a_tree_of_another_page_is_counted_in_the_requests_blocks() {
         PromptHashes::under_document(&spec, Some(2 * BLOCK), Some(&asked), None, HashSeeds::PLAIN);
     let named = bed.decide_keyed(&request(&wide, 7, NOW), Some(key()), None);
     assert_eq!(named.expect("rows named").holders, [(1, 0, 4)]);
+}
+
+/// A host whose ids are no token ids states how many tokens one page of
+/// its tree stands for ([`TokenKey::page_tokens`]), and the engine counts
+/// a match by it: the tree's whole pages behind the marker, each as that
+/// many tokens, and the entry's size the same way. So a host that names
+/// each block of sixteen tokens by one page of two ids has its match read
+/// in the request's own blocks, as a host of token ids has. With no unit
+/// the same ids are tokens: the match of eight pages is sixteen tokens,
+/// one block.
+///
+/// Under a unit the marker is a whole number of pages: one that ends
+/// inside a page takes that page off with it. A count past what 32 bits
+/// hold is read as the most they hold, the match's and the entry's alike.
+#[test]
+fn a_key_that_states_a_unit_is_counted_by_its_pages() {
+    const PAGE: u32 = 2;
+    let (affinity, _tree) = lending_by(PAGE as usize, false);
+    let bed = Bed::new(affinity, preset("cache_aware"), 4);
+    // A request of eight blocks of sixteen tokens, and the entries its host
+    // names it by: one page of a partition counted from `first`, then
+    // `blocks` pages counted from 7,000, a page a block.
+    let hashes = prompt(1_000, 8);
+    let paged = |first: u32, blocks: u32| -> Vec<u32> {
+        let marker = first..first + PAGE;
+        marker.chain(7_000..7_000 + blocks * PAGE).collect()
+    };
+    let named = |ids: &[u32], marker: usize, unit: u32, target: Option<u32>| {
+        let mut key = TokenKey::of(Cow::Borrowed(ids), marker);
+        key.page_tokens = unit;
+        let named = bed.decide_keyed(&request(&hashes, 7, NOW), Some(key), target);
+        named.expect("rows named")
+    };
+    let marker = PAGE as usize;
+    let whole = paged(100, 8);
+    assert!(named(&whole, marker, BLOCK, Some(1)).holders.is_empty());
+    let again = named(&whole, marker, BLOCK, None);
+    assert_eq!(again.holders, [(1, 0, 8)]);
+    assert_eq!(again.tree, Some(TreeMatch::new(8 * BLOCK, 8 * BLOCK)));
+    // Its first five blocks, then three others.
+    let turned = [&whole[..12], &paged(100, 11)[18..]].concat();
+    let partly = named(&turned, marker, BLOCK, None);
+    assert_eq!(partly.holders, [(1, 0, 5)]);
+    assert_eq!(partly.tree, Some(TreeMatch::new(5 * BLOCK, 8 * BLOCK)));
+    // The same entry with no unit: sixteen ids, sixteen tokens.
+    let plain = named(&whole, marker, 0, None);
+    assert_eq!(plain.holders, [(1, 0, 1)]);
+    assert_eq!(plain.tree, Some(TreeMatch::new(8 * PAGE, 8 * PAGE)));
+    // A marker of one id ends inside the first page: that page is no page
+    // of the prompt, and seven of the entry's eight pages behind it are.
+    let short = &whole[2..];
+    assert!(named(short, 1, BLOCK, Some(2)).holders.is_empty());
+    let inside = named(short, 1, BLOCK, None);
+    assert_eq!(inside.holders, [(2, 0, 7)]);
+    assert_eq!(inside.tree, Some(TreeMatch::new(7 * BLOCK, 7 * BLOCK)));
+    // Three pages of the largest unit pass 32 bits, and so do two of them.
+    let (huge, most) = (paged(200, 3), u32::MAX);
+    assert!(named(&huge, marker, most, Some(3)).holders.is_empty());
+    let passed = named(&huge, marker, most, None);
+    assert_eq!(passed.holders, [(3, 0, most / BLOCK)]);
+    assert_eq!(passed.tree, Some(TreeMatch::new(most, most)));
+    let two = [&huge[..6], &[1, 2][..]].concat();
+    let passed = named(&two, marker, most, None);
+    assert_eq!(passed.tree, Some(TreeMatch::new(most, most)));
 }
 
 /// Two conversations that begin alike for longer than a host hashes are each
@@ -231,10 +292,7 @@ fn a_reader_of_a_tree_alone_asked_a_sides_phase_is_decided_in_that_phases_tree()
     }
     let asked = tokens(1_000, 4);
     let hashes = hashed(&asked);
-    let key = || TokenKey {
-        tokens: Cow::Borrowed(&asked[..]),
-        marker: 0,
-    };
+    let key = || TokenKey::of(Cow::Borrowed(&asked[..]), 0);
     for (side, other) in [
         (Phase::Decode, Phase::Prefill),
         (Phase::Prefill, Phase::Decode),
