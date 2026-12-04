@@ -187,6 +187,7 @@ pub(crate) async fn prepare_rendered_prompt(
                 wire.dtype,
                 wire.cap,
                 wire.transparency,
+                wire.runtime,
                 encoder_budget,
             )
             .await

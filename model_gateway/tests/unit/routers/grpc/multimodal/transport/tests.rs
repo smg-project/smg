@@ -701,7 +701,55 @@ fn each_wire_answer_reads_the_pools_to_its_own_end() {
             dtype: None,
             cap: None,
             transparency: TransparencyPolicy::KeepAlpha,
+            runtime: None,
         },
         "the TRT-LLM worker behind the mixed pair ends the dtype and the byte bound"
     );
+}
+
+/// The runtime the router's pipeline lays its configs for is the one every
+/// worker of the pools runs: SGLang pools answer SGLang, vLLM pools vLLM, and
+/// a pair that mixes the two answers none.
+#[test]
+fn the_pools_answer_the_one_runtime_their_workers_run() {
+    use openai_protocol::worker::WorkerSpec;
+    use smg_worker::identity::basic::ConnectionMode;
+
+    use crate::routers::{common::snapshot::WorkerRegistry, grpc::mode::Mode};
+
+    let pools = Mode::Regular.multimodal_wire_pools();
+    for (fleet, runtime) in [
+        (
+            [RuntimeType::Sglang, RuntimeType::Sglang],
+            Some(RuntimeType::Sglang),
+        ),
+        (
+            [RuntimeType::Vllm, RuntimeType::Vllm],
+            Some(RuntimeType::Vllm),
+        ),
+        ([RuntimeType::Sglang, RuntimeType::Vllm], None),
+    ] {
+        let registry = WorkerRegistry::new();
+        for (i, runtime_type) in fleet.into_iter().enumerate() {
+            let url = format!("grpc://pool-{i}:8000");
+            registry
+                .register(Arc::new(
+                    BasicWorkerBuilder::from_spec(WorkerSpec {
+                        connection_mode: ConnectionMode::Grpc,
+                        runtime_type,
+                        ..WorkerSpec::new(url.as_str())
+                    })
+                    .model(ModelCard::new("qwen3-vl"))
+                    .worker_type(WorkerType::Regular)
+                    .health_config(no_health_check())
+                    .build(),
+                ))
+                .expect("register");
+        }
+        assert_eq!(
+            image_wire_facts_over(&registry, "qwen3-vl", pools, None, &|| false).runtime,
+            runtime,
+            "{fleet:?}"
+        );
+    }
 }

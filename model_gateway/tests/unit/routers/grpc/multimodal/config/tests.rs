@@ -49,6 +49,49 @@ fn image_fingerprint_is_hashed_once_per_request_shape() {
     assert_eq!(hashes.get(), 5);
 }
 
+/// On SGLang pools only a family whose processor reads the inclusive crop
+/// window selector takes configs of its own: another family's request looks
+/// nothing up and builds nothing, while the reader's first request builds
+/// the one overlay a later request shares, and vLLM pools take none.
+#[test]
+fn only_a_family_that_reads_the_window_selector_builds_an_overlay() {
+    use llm_multimodal::ModelMetadata;
+    use llm_tokenizer::mock::MockTokenizer;
+
+    let mock = MockTokenizer::new();
+    let tokenizer = super::super::RegistryTokenizer(&mock);
+    let registry = ModelRegistry::default();
+    let loaded = |model_type: &str| {
+        let config = serde_json::json!({ "model_type": model_type });
+        let spec = registry
+            .lookup(&ModelMetadata {
+                model_id: "test",
+                tokenizer: &tokenizer,
+                config: &config,
+            })
+            .unwrap();
+        let config = MultimodalModelConfig::new(config, PreProcessorConfig::default(), None);
+        (spec, config)
+    };
+
+    let (spec, other) = loaded("qwen2_vl");
+    assert!(other.for_runtime(spec, RuntimeType::Sglang).is_none());
+    assert!(other.runtime_overlays.read().is_empty());
+
+    let (spec, reader) = loaded("step3_vl");
+    let first = reader.for_runtime(spec, RuntimeType::Sglang).unwrap();
+    assert_eq!(
+        first
+            .preprocessor_config
+            .get_extra::<bool>(INCLUSIVE_WINDOW_KEY),
+        Some(true)
+    );
+    let second = reader.for_runtime(spec, RuntimeType::Sglang).unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert!(reader.for_runtime(spec, RuntimeType::Vllm).is_none());
+    assert_eq!(reader.runtime_overlays.read().len(), 1);
+}
+
 #[test]
 fn a_config_builds_its_audio_processor_once_and_keeps_its_refusal() {
     use bytes::Bytes;
