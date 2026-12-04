@@ -45,8 +45,9 @@
 //! prefill of a pair's cell with the decodes of its own parity: two
 //! partner classes a side. `--shadow twin` names a
 //! copy of the cell's profile as its binding's shadow, so each decision is
-//! followed by its shadow profile's. On a pair's cell it names a copy of
-//! each side's profile as that side's shadow. `--shadow other` names that
+//! followed by its shadow profile's. On a pair's cell and on an encode
+//! request's it names a copy of each side's profile as that side's
+//! shadow. `--shadow other` names that
 //! shadow at
 //! a binding of another model: the cell's decisions then have no shadow,
 //! under a document that names one. `--canary N` names a copy of the
@@ -214,8 +215,9 @@ use parking_lot::{Condvar, Mutex};
 use smg_grand_central::{
     document::{AppliedSpec, IndexKind, PolicySpec, RulePlaced, ScoreSpec, ShadowSpec},
     engine::{
-        Decided, FixedFacts, Identity, InProcess, LendsLists, Phase, Plain, PromptEntry,
-        PublishedList, Request, RequestFacts, RequestMaker, TokenKey, WorkerId, WorkerLists,
+        Decided, FixedFacts, Identity, InProcess, InTheWay, LendsLists, Phase, Place, Plain,
+        PromptEntry, PublishedList, Request, RequestFacts, RequestMaker, TokenKey, WorkerId,
+        WorkerLists,
     },
     policies::{
         consistent_hashing::{Head, LentRing},
@@ -1029,6 +1031,11 @@ const CELLS: &[Cell] = &[
         ..Cell::PLAIN
     },
     Cell {
+        name: "round_robin_cost",
+        document: round_robin_cost,
+        ..Cell::PLAIN
+    },
+    Cell {
         name: "round_robin_on_runtime",
         document: || preset("round_robin"),
         behind: states_runtimes,
@@ -1062,6 +1069,22 @@ const CELLS: &[Cell] = &[
     Cell {
         name: "round_robin_sessions_no_key",
         document: || sessions_over("round_robin", RulePlaced::Untold),
+        ..Cell::PLAIN
+    },
+    // Round robin under the stock sessions rule, a routing key to each
+    // seed. A turn whose seed no earlier request took is the first of its
+    // key: the key holds no pin, the profile places the request and the
+    // rule claims its worker. From the draw's floor of rows on, the
+    // engine draws and claims behind the draw. A smaller list is decided
+    // whole.
+    //
+    // The list's first requests take the first caller's first seeds, and
+    // its turns under their count meet their keys pinned. Count the cell
+    // with two values of `--decisions` above that count.
+    Cell {
+        name: "round_robin_sessions_first",
+        document: || sessions_over("round_robin", RulePlaced::Told),
+        request: first_of_its_key,
         ..Cell::PLAIN
     },
     Cell {
@@ -1320,6 +1343,21 @@ fn credited() -> PolicySpec {
     document
 }
 
+/// The `round_robin_cost` cell's document: the `round_robin` preset with a
+/// `least-cost` scorer over the tokens a worker's report says wait in its
+/// queue. The rotation reads no score, and the scorer only scores: a plain
+/// request of the cell is decided by one pick, with the scorer left
+/// unasked.
+fn round_robin_cost() -> PolicySpec {
+    let mut document = preset("round_robin");
+    let cost = r#"{"least-cost":{"terms":{"load.waiting_uncached_tokens":1},
+        "unreported":"missing-as-zero"}}"#;
+    let profile = document.profiles.get_mut("round_robin");
+    let profile = profile.expect("the preset's profile");
+    profile.score = vec![serde_json::from_str(cost).expect("a scorer")];
+    document
+}
+
 /// The `sent_cost` cell's document: the `least_load` preset costed by its
 /// profile's count of sends. Each decision reads every row's count, the
 /// requests the row was sent and their prompt tokens, and each leased
@@ -1393,6 +1431,14 @@ fn keeps_sessions() -> bool {
 fn session_key(seed: u64) -> &'static str {
     let sessions = SESSIONS.get().expect("the cell's sessions");
     &sessions[(seed % sessions.len() as u64) as usize].0
+}
+
+/// [`plain`]'s request with a routing key of its own, by its seed: the
+/// first request of its key where no earlier request took the seed.
+fn first_of_its_key(seed: u64) -> Request<'static> {
+    let mut request = plain(seed);
+    request.facts.session_key = Identity::hashed(mix(seed) | 1);
+    request
 }
 
 /// A plain single request of 1,024 prompt tokens: it asks only a worker.
@@ -2169,7 +2215,23 @@ fn measure(
         }
         black_box(decide(mix(probe)));
     }
-    assert!(read(), "the engine's task keeps the reports at hand");
+    // One pick reads no report. Where it decides the cell's request, or
+    // nothing but the binding's labels stands between the two, a spec may
+    // state loads for a whole decision that no request of the cell asks.
+    // No request then converts the list's reports, and none is waited for.
+    let spec = host.engine.spec();
+    let one_pick = matches!(
+        spec.place_for(MODEL, Phase::Single),
+        Place::Alone(_)
+            | Place::NotAlone {
+                in_the_way: InTheWay::Labels,
+                ..
+            }
+    );
+    assert!(
+        read() || one_pick,
+        "the engine's task keeps the reports at hand"
+    );
     let _upkeep = turned(run, upkeep);
     // The list's first requests, untimed: what they build once.
     for turn in 0..(run.workers as u64 * 8).max(4_096) {

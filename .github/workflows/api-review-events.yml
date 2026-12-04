@@ -1,0 +1,17 @@
+name: API Review Events
+
+on:
+  pull_request:
+    types: [opened, reopened, closed, synchronize, edited, ready_for_review, labeled, unlabeled]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+
+permissions: {}
+
+jobs:
+  event:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      # No checkout, PR code, artifacts, or write token in this event relay.
+      - run: echo 'API review evaluation requested.'

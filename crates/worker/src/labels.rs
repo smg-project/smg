@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 
+pub use crate::inference_pool::INFERENCE_POOL_LABEL;
+
 /// Which discovery provider owns the worker: `kubernetes`, `file`, `slurm` or
 /// `consul`. A provider's registration carries it, and the health checker
 /// reads it to tell a worker that discovery registers again from one that

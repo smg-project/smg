@@ -69,8 +69,7 @@ pub(crate) fn asking(class: &'static str) -> HeaderMap {
     headers
 }
 
-/// The catalog of a gateway whose scheduler is on: it states a request's
-/// tenant and its band.
+/// The catalog of a gateway: it states a request's tenant and its band.
 fn catalog() -> StageRegistry {
     StageRegistry::builtin()
         .stating_tenants()
@@ -175,7 +174,13 @@ fn reading(matcher: &str, highest: Class) -> Callers {
             "bindings":[{{"match":{{"model":"*"{matcher}}},"profile":"p"}},
                         {{"match":{{"model":"*"}},"profile":"p"}}]}}"#
     );
-    let document: PolicySpec = serde_json::from_str(&text).expect("a policy spec");
+    read_off(&text, highest)
+}
+
+/// What [`Callers`] reads off the spec that `text` writes, with every
+/// tenant's highest class at `highest`.
+fn read_off(text: &str, highest: Class) -> Callers {
+    let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
     let spec = AppliedSpec::validate_in(&document, &catalog(), &[]).expect("a valid spec");
     let callers = Callers::default();
     callers.read_spec(&spec);
@@ -308,6 +313,34 @@ fn a_request_states_the_facts_of_its_caller_the_spec_matches_by() {
     assert_eq!(by_band.states(stated, Some(&headers), None), stated);
 }
 
+/// An admission that is on judges a request by its band, so a request
+/// states its band under such a spec though no binding matches by one:
+/// here a request that asks `bulk`. Under the same spec with the
+/// admission off a request states no caller.
+#[test]
+fn a_request_states_its_band_to_an_admission_that_is_on() {
+    let reading = |enabled: bool| {
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
+                "admissions":{{"batch":{{"enabled":{enabled},
+                    "lines":[{{"used":{{"sent.requests":1}},"capacity":2}}],
+                    "queue_timeout_ms":1000,"queue_size":8,
+                    "retry_after_s":{{"min":1,"max":2}}}}}},
+                "bindings":[{{"match":{{"model":"*"}},"profile":"p",
+                              "admission":"batch"}}]}}"#
+        );
+        read_off(&text, Class::System)
+    };
+    let meta = RouteRequestMeta::new(TenantKey::new(OWN_TENANT));
+    let headers = asking("bulk");
+    let stated = Stated::of_limit(Some(64));
+    let answer = reading(true).states(stated, Some(&headers), Some(&meta));
+    assert_eq!(answer, stated.of_caller(0, -100));
+    let answer = reading(false).states(stated, Some(&headers), Some(&meta));
+    assert_eq!(answer, stated);
+}
+
 /// The band a request states is the class of its priority header under
 /// its tenant's highest class, by its number: no header lifts a request
 /// over its tenant's clamp, and an unknown word is `default`'s. With no
@@ -358,9 +391,9 @@ fn a_routes_call_states_its_own_words_with_its_callers() {
 }
 
 /// The registry of a gateway whose engine decides takes the scheduler's
-/// word of each tenant's highest class at its start, where the scheduler
-/// is on: a band is read under it. With the scheduler off it takes none,
-/// and every request is in band zero.
+/// word of each tenant's highest class at its start, with the scheduler on
+/// or off: a band is read under it either way. Here a request that asks
+/// `system` is held to its tenant's `interactive`.
 #[test]
 fn the_registry_reads_a_band_under_the_schedulers_classes() {
     let band = |scheduler: bool| {
@@ -379,34 +412,45 @@ fn the_registry_reads_a_band_under_the_schedulers_classes() {
         stated.priority
     };
     assert_eq!(band(true), 100);
-    assert_eq!(band(false), 0);
+    assert_eq!(band(false), 100);
 }
 
 /// Where the registry's read of the scheduler's settings fails, it takes no
 /// classes: every request is in band zero, and one warning line says so,
-/// with the field at fault. The start's own check read the settings ahead
-/// of this read, so the failure is a file that changed in between: here a
-/// settings file that is gone.
+/// with the field at fault. With the scheduler on, or under a spec that
+/// reads a band, the start read the settings ahead of this read, so the
+/// failure is a file that changed in between. At any other start this read
+/// is their first. Here a settings file that is gone, either way, and each
+/// of the two starts says its line.
 #[test]
 #[traced_test]
 fn a_failed_read_of_the_schedulers_settings_is_said_in_one_line() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let gone = dir.path().join("priority-scheduler.yaml");
-    let config = RouterConfig {
-        grand_central: true,
-        priority_scheduler_enabled: true,
-        priority_scheduler_config: Some(gone.to_string_lossy().into_owned()),
-        ..RouterConfig::default()
-    };
-    let policies = PolicyRegistry::of_config(&config);
-    engine_on(&policies, callers_spec(&Said::default(), false));
-    let meta = RouteRequestMeta::new(TenantKey::new("auth:other"));
-    let headers = asking("system");
-    let callers = policies.callers();
-    let stated = callers.states(Stated::nothing(), Some(&headers), Some(&meta));
-    assert_eq!(stated.priority, 0);
-    assert!(logs_contain(
-        "every request is in priority band 0 until the gateway starts again"
-    ));
-    assert!(logs_contain("priority_scheduler_config"));
+    for scheduler in [true, false] {
+        let config = RouterConfig {
+            grand_central: true,
+            priority_scheduler_enabled: scheduler,
+            priority_scheduler_config: Some(gone.to_string_lossy().into_owned()),
+            ..RouterConfig::default()
+        };
+        let policies = PolicyRegistry::of_config(&config);
+        engine_on(&policies, callers_spec(&Said::default(), false));
+        let meta = RouteRequestMeta::new(TenantKey::new("auth:other"));
+        let headers = asking("system");
+        let callers = policies.callers();
+        let stated = callers.states(Stated::nothing(), Some(&headers), Some(&meta));
+        assert_eq!(stated.priority, 0, "{scheduler}");
+    }
+    logs_assert(|lines: &[&str]| {
+        let said = "every request is in priority band 0 until the gateway starts again";
+        let said = lines.iter().filter(|line| line.contains(said));
+        match said
+            .filter(|line| line.contains("priority_scheduler_config"))
+            .count()
+        {
+            2 => Ok(()),
+            said => Err(format!("{said} lines of two starts")),
+        }
+    });
 }

@@ -2362,6 +2362,60 @@ fn issue_session_id_runs_in_the_build_of_a_host_that_issues_ids() {
     assert!(ruled(silent).validate_in(&stock, &[]).is_ok());
 }
 
+/// A sessions rule that never expires (`ttl_s: 4294967295`) takes no
+/// `issue_session_id`, in the build of a host that issues ids. A client
+/// that never sends its id back leaves one pin a request, and no sweep
+/// takes such a pin out of the table. The rule is refused by the word's
+/// name, whatever its sweep says and whatever the binding's key reads. A
+/// rule one second short of for ever takes the word, and a rule for ever
+/// that leaves the word out validates.
+///
+/// A host that issues none refuses the word in the words it was refused in
+/// before, whatever the rule's `ttl_s` says.
+#[test]
+fn issue_session_id_is_refused_beside_a_rule_that_never_expires() {
+    let ruled = |rules: &str| spec_with_binding(&format!(r#"{{"profile":"p",{rules}}}"#));
+    let lasting = |ttl_s: u32, issue: bool| {
+        let rule = r#""sticky_header":"x-session-id""#;
+        format!(r#""sessions":{{{rule},"ttl_s":{ttl_s},"issue_session_id":{issue}}}"#)
+    };
+    let for_ever = lasting(u32::MAX, true);
+    let silent = lasting(u32::MAX, false);
+    let unswept = r#""sessions":{"sticky_header":"x-session-id","ttl_s":4294967295,"sweep_s":4294967295,"issue_session_id":true}"#;
+    // A key whose one header takes no id's 32 bytes: the word is refused
+    // there for two reasons, and the rule's own is the one it is told.
+    let keyed = r#""routing_key":{"sources":[{"header":"x-conversation","max_bytes":31}]},"sessions":{"ttl_s":4294967295,"issue_session_id":true}"#;
+    let rules = [for_ever.as_str(), unswept, keyed];
+    #[cfg(feature = "in-process")]
+    {
+        let issuing = StageRegistry::builtin().issuing_session_ids();
+        let reason = "left out while ttl_s is 4294967295: an issued id's pin would never leave";
+        let refused = SpecError::BadSessions {
+            index: 0,
+            name: "issue_session_id",
+            reason,
+        };
+        for rules in rules {
+            let said = ruled(rules).validate_in(&issuing, &[]).err();
+            assert_eq!(said.as_ref(), Some(&refused), "{rules}");
+        }
+        let short = lasting(u32::MAX - 1, true);
+        assert!(ruled(&short).validate_in(&issuing, &[]).is_ok());
+        assert!(ruled(&silent).validate_in(&issuing, &[]).is_ok());
+    }
+    // A host that issues none: the words of the build before.
+    let stock = StageRegistry::builtin();
+    for rules in rules {
+        let refused = match ruled(rules).validate_in(&stock, &[]) {
+            Err(SpecError::NotInBuild { path, what }) => (path, what),
+            other => panic!("{rules}: validated as {other:?}"),
+        };
+        let at = "bindings[0].sessions.issue_session_id".to_owned();
+        assert_eq!(refused, (at, "issuing a session id"), "{rules}");
+    }
+    assert!(ruled(&silent).validate_in(&stock, &[]).is_ok());
+}
+
 /// A binding that says `override: allowed` validates under every plan in
 /// the build of a host that hands the engine the profile a request names,
 /// as its catalog says (`StageRegistry::naming_profiles`): one name speaks
@@ -2977,24 +3031,23 @@ fn a_canary_names_its_profiles_as_its_binding_does() {
     let refused = third.validate_in(&says, &[]).err();
     assert_eq!(refused, Some(SpecError::NotInBuild { path, what }));
     assert_eq!(not_in_build(&third), (at(""), lacks));
-    // An encode request states no caller yet. So under `epd` a canary by
-    // tenants is refused by the list's own path, also over a catalog that
-    // states a request's tenant. A pair's is taken there.
+    // A canary by tenants under `epd` is taken as a pair's is, over a
+    // catalog that states a request's tenant: an encode request states its
+    // caller as a pair does. Over a catalog that states none, the list is
+    // refused by its own path, as under every plan.
+    let listed = r#"{"profiles":{"decode":"q"},"tenants":["acme"]}"#;
+    let (path, what) = (at(".tenants"), "a canary by tenants");
+    let refused = epd(listed).validate_in(&says, &[]).err();
+    assert_eq!(refused, Some(SpecError::NotInBuild { path, what }));
     let stated = StageRegistry::builtin().following_first_decisions();
     let stated = stated.stating_tenants();
-    let listed = r#"{"profiles":{"decode":"q"},"tenants":["acme"]}"#;
-    let (path, what) = (
-        at(".tenants"),
-        "a canary by tenants on a binding of the epd plan",
-    );
-    let refused = epd(listed).validate_in(&stated, &[]).err();
-    assert_eq!(refused, Some(SpecError::NotInBuild { path, what }));
+    assert_eq!(epd(listed).validate_in(&stated, &[]).err(), None);
     assert_eq!(pair(listed).validate_in(&stated, &[]).err(), None);
     // The list is a lack the check notes: a fault of the document's shape
     // answers ahead of it, as ahead of every `epd` canary before.
     let stray = r#"{"profiles":{"decode":"nope"},"tenants":["acme"]}"#;
     let (path, name) = (at(".profiles.decode"), "nope".to_owned());
-    let refused = epd(stray).validate_in(&stated, &[]).err();
+    let refused = epd(stray).validate_in(&says, &[]).err();
     assert_eq!(refused, Some(SpecError::UnknownProfileAt { path, name }));
     // Not in this build under any catalog: one profile under a pair's
     // plan, also where the catalog says the word.

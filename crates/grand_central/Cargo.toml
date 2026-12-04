@@ -238,10 +238,13 @@ discovery = ["controller", "dep:smg-service-discovery"]
 # runtime. The engine's own task takes Tokio's timer, which that runtime
 # builds already. The owner of the trees a host lends starts a task and a
 # blocking task for its host (`tokio/rt`), which that runtime builds too.
+# The log lines of an admission's pressure lines go through the optional
+# tracing, which that runtime builds as well.
 in-process = [
     "dep:http",
     "dep:smg-worker",
     "dep:tokio",
+    "dep:tracing",
     "smg-worker/runtime",
     "tokio/macros",
     "tokio/rt",

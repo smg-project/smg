@@ -275,7 +275,7 @@ message RequestFacts {
   fixed64 namespace_seed = 2;
   Identity tenant = 3;
   // A signed band (system 200, interactive 100, default 0, bulk -100); 0
-  // without a scheduler; negative is sheddable.
+  // where the host states none; negative is sheddable.
   sint32 priority = 4;
   bool streaming = 5;
   uint32 max_output_tokens = 6;

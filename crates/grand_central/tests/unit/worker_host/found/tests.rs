@@ -20,8 +20,8 @@ use crate::{
     store::{
         encoding::{EncodeHandoff, EncodeOffer},
         pairing::{mismatch, Member, PairingDescriptor, LAYOUT_FACTS},
-        GatewayId, HealthPolicy, Overload, Reachability, Registrant, Signals, WorkerFacts,
-        WorkerRow, WorkerStatus,
+        GatewayId, HealthPolicy, HttpVersion, Overload, Reachability, Registrant, Signals,
+        WorkerFacts, WorkerRow, WorkerStatus,
     },
     worker_host::{membership_writer::Over, object},
 };
@@ -690,5 +690,50 @@ fn a_specs_constrained_decoding_is_laid_among_the_rows_labels() {
         assert_eq!(of_row, read, "{policy:?} {label:?}");
         let back = facts(built.as_ref(), Some(&stated));
         assert_eq!(back.labels, stated.labels, "{policy:?} {label:?}");
+    }
+}
+
+/// A registration's write states the HTTP version its worker answered, of
+/// the worker it built: a write that names no verb, and a replacement by
+/// id, whatever the standing row states. That is HTTP/2 where the worker
+/// was built on that word, and HTTP/1.1 where it was not, on a clear-text
+/// URL it speaks HTTP on. A worker on another wire states none, and
+/// neither does one under `https://`. An update in place dialed no worker:
+/// it keeps the standing row's version, as the reading every door shares
+/// does.
+#[test]
+fn a_registrations_write_states_the_http_version_and_an_update_keeps_the_rows() {
+    let built = |url: &str, mode, http2| {
+        let spec = WorkerSpec {
+            connection_mode: mode,
+            ..WorkerSpec::new(url.to_owned())
+        };
+        <BasicWorkerBuilder>::from_spec(spec).http2(http2).build()
+    };
+    let (http, grpc) = (ConnectionMode::Http, ConnectionMode::Grpc);
+    let object: Arc<dyn Worker> = Arc::new(built(URL, http, false));
+    let standing = WorkerFacts {
+        http_version: HttpVersion::Http2,
+        ..WorkerFacts::default()
+    };
+    let cases = [
+        (URL, http, true, HttpVersion::Http2),
+        (URL, http, false, HttpVersion::Http11),
+        (URL, grpc, true, HttpVersion::Unknown),
+        ("https://worker:8000", http, true, HttpVersion::Unknown),
+    ];
+    for (url, mode, http2, answered) in cases {
+        let worker = built(url, mode, http2);
+        let said = |standing, verb| stated(&worker, standing, verb).http_version;
+        for verb in [None, Some(Over::Replaced(&object))] {
+            assert_eq!(said(None, verb), answered, "{url} {mode:?} {http2}");
+            assert_eq!(said(Some(&standing), verb), answered, "{url} {mode:?}");
+        }
+        let updated = Some(Over::Updated(&object));
+        assert_eq!(said(Some(&standing), updated), HttpVersion::Http2);
+        assert_eq!(said(None, updated), HttpVersion::Unknown);
+        let read = |standing| facts(&worker, standing).http_version;
+        assert_eq!(read(Some(&standing)), HttpVersion::Http2);
+        assert_eq!(read(None), HttpVersion::Unknown);
     }
 }

@@ -333,6 +333,10 @@ struct RoutingArgs {
     #[arg(long, value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
     zmq_engine_count: Option<usize>,
 
+    /// DP engines per startup ZMQ decode endpoint. Overrides --zmq-engine-count for decode.
+    #[arg(long, value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
+    decode_zmq_engine_count: Option<usize>,
+
     /// Seconds any one stage of a ZMQ engine's startup handshake (its HELLO,
     /// its READY, its input registration) may stay silent before the router
     /// gives the handshake up and binds again. The router did not launch the
@@ -935,6 +939,10 @@ struct WorkerArgs {
     /// gated
     #[arg(long, default_value_t = 30, help_heading = "Load Monitoring")]
     pd_admission_wait_secs: u64,
+
+    /// Let the decode engine admit PD requests without a gateway limit on its running window.
+    #[arg(long, help_heading = "Load Monitoring")]
+    disable_pd_admission: bool,
 
     // ==================== Multimodal ====================
     /// Multimodal tensor transport mode: `inline` (default), `shm` (same-host
@@ -2919,6 +2927,24 @@ mod tests {
         assert!(paired.is_empty(), "{paired:?}");
     }
 
+    /// The scheduler's file with the scheduler off. With Grand Central off
+    /// the launcher's note reads as it always read, word for word, with
+    /// the option written out or left at its default. With Grand Central
+    /// on the note is not said: the engine reads the file's classes for a
+    /// request's priority band there.
+    #[test]
+    fn the_schedulers_file_is_named_ignored_with_grand_central_off_alone() {
+        let file = ["--priority-scheduler-config", "/dev/null"];
+        let noted = |option: &[&str]| {
+            let flags = [option, &file].concat();
+            cli_args_from(&flags).ignored_companions(&[], &[])
+        };
+        let note = "--priority-scheduler-config is ignored without --priority-scheduler-enabled";
+        assert_eq!(noted(&[]), [note]);
+        assert_eq!(noted(&["--grand-central", "off"]), [note]);
+        assert_eq!(noted(&["--grand-central", "on"]), [""; 0]);
+    }
+
     /// The arguments of `smg launch ...`, the form a deployment uses.
     fn launch_args_from(args: &[&str]) -> CliArgs {
         let argv: Vec<String> = ["smg", "launch"]
@@ -3592,14 +3618,16 @@ mod tests {
     /// `RouterConfig`, where the dispatch path latches it at startup.
     #[test]
     fn pd_admission_wait_flag_flows_into_router_config() {
-        let cli = cli_args_from(&["--pd-admission-wait-secs", "5"]);
+        let cli = cli_args_from(&["--pd-admission-wait-secs", "5", "--disable-pd-admission"]);
         let router_config = cli.to_router_config(vec![], vec![]).unwrap();
         assert_eq!(router_config.pd_admission_wait_secs, 5);
         let server_config = cli.to_server_config(router_config).unwrap();
         assert_eq!(server_config.router_config.pd_admission_wait_secs, 5);
+        assert!(server_config.router_config.disable_pd_admission);
 
         let defaults = cli_args_from(&[]).to_router_config(vec![], vec![]).unwrap();
         assert_eq!(defaults.pd_admission_wait_secs, 30);
+        assert!(!defaults.disable_pd_admission);
     }
 
     /// The streamed-body stall timeout is a router-only setting and must

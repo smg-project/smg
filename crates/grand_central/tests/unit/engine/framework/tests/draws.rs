@@ -1118,7 +1118,9 @@ fn a_draw_that_loses_its_claim_leads_with_the_claimed_worker_or_answers_nothing(
             }
             asked += 1;
             if asked == 2 {
-                let claim = engine.sessions.claim(key, [WorkerId(0); 2], other, 0);
+                let claim = engine
+                    .sessions
+                    .claim(key, [WorkerId(0); 2], other, 0, &rule);
                 assert_eq!(claim, Claim::Made(other));
             }
         };

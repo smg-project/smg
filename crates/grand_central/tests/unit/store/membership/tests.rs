@@ -146,36 +146,43 @@ fn equal_facts_move_nothing_a_label_changes_in_place_and_a_role_a_wire_or_a_mode
 }
 
 /// What a worker states for a request's hard demands says which
-/// requests it can take at all, as its wires do: a registration that
-/// changes it starts another life, whichever way the number moves.
+/// requests the same worker takes. A registration that changes it
+/// changes the row in place, whichever way a number moves: the runtime,
+/// and the context window.
 #[test]
-fn a_changed_demand_fact_is_another_life() {
-    let stating = |runtime| WorkerFacts {
+fn a_changed_demand_fact_changes_the_row_in_place() {
+    let stating = |runtime, window| WorkerFacts {
         demand_facts: DemandFacts {
             runtime,
+            window,
             ..DemandFacts::default()
         },
         ..WorkerFacts::default()
     };
     for (standing, fresh) in [(7, 9), (7, 0), (0, 7)] {
         assert_eq!(
-            stating(fresh).compare_to_standing(&stating(standing)),
-            WorkerFactsChange::Another,
-            "{standing} to {fresh}"
+            stating(fresh, 0).compare_to_standing(&stating(standing, 0)),
+            WorkerFactsChange::InPlace,
+            "a runtime of {standing} to {fresh}"
+        );
+        assert_eq!(
+            stating(0, fresh).compare_to_standing(&stating(0, standing)),
+            WorkerFactsChange::InPlace,
+            "a window of {standing} to {fresh}"
         );
     }
     assert_eq!(
-        stating(7).compare_to_standing(&stating(7)),
+        stating(7, 7).compare_to_standing(&stating(7, 7)),
         WorkerFactsChange::Unmoved
     );
 }
 
-/// Whether a worker takes images says which requests it can take at
-/// all, as a demand fact does: the door reads the bit for a request
-/// that needs vision. A registration that changes it starts another
-/// life, whichever way it turns.
+/// Whether a worker takes images says which requests the same worker
+/// takes, as a demand fact does: the door reads the bit for a request
+/// that needs vision. A registration that changes it changes the row in
+/// place, whichever way it turns.
 #[test]
-fn a_changed_vision_is_another_life() {
+fn a_changed_vision_changes_the_row_in_place() {
     let seeing = |vision| WorkerFacts {
         vision,
         ..WorkerFacts::default()
@@ -183,7 +190,7 @@ fn a_changed_vision_is_another_life() {
     for (standing, fresh) in [(true, false), (false, true)] {
         assert_eq!(
             seeing(fresh).compare_to_standing(&seeing(standing)),
-            WorkerFactsChange::Another,
+            WorkerFactsChange::InPlace,
             "{standing} to {fresh}"
         );
     }

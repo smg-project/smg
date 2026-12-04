@@ -235,4 +235,35 @@ impl InProcess {
         let mut none = Vec::new();
         Some(records.carrying_among(mask, None, &mut none).len())
     }
+
+    /// Whether the document in force places the request a host's route
+    /// makes of `model` at `phase`: a binding that such a request can take
+    /// states a plan with a side for it. A single request is placed under
+    /// the single plan, a pair's prefill and its decode under `pd-pair`
+    /// and under `epd`, and an encode request under `epd`. A host that
+    /// sends a model's requests down more routes than one reads it ahead
+    /// of them, as an SMG gateway does where it draws a router family: a
+    /// route none of whose requests a binding places would decline each
+    /// one.
+    ///
+    /// At a pair's phase it answers for a side of a pair, and at the
+    /// encode's for an encode request. A lone request of such a phase,
+    /// which a plan of one profile decides, is another call's
+    /// ([`SpecHandle::place_for`](crate::engine::SpecHandle::place_for)).
+    ///
+    /// False where no binding names the model for the phase. It is asked
+    /// ahead of a request's facts: where they choose among the model's
+    /// bindings, it is true where any of those bindings has the side.
+    ///
+    /// One load of the document the thread keeps and one lookup of a
+    /// binding: no reference of the document is counted, and nothing is
+    /// allocated. Under a document that states a request field, a model
+    /// whose first binding has no side for the request costs a walk of
+    /// the bindings behind it.
+    #[must_use]
+    pub fn plan_places(&self, model: &str, phase: Phase) -> bool {
+        let document = self.in_force();
+        let own = self.under(&document);
+        own.document.spec.engine().plan_places(model, phase)
+    }
 }

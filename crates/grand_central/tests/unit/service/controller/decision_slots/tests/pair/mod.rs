@@ -803,3 +803,41 @@ async fn the_service_tells_no_stage_the_issue_of_a_pairs_side_its_rule_keeps() {
         }
     }
 }
+
+/// A served pair's side counts a whole block of a prompt by the size its
+/// frame states, the size its gateway hashed the prompt by, and not by
+/// the controller's own word of the model's blocks. Under the pair presets
+/// of `cache_aware` the bed's workers register no block size, so the
+/// controller's own size is the view's 16 tokens. A frame of one hash that
+/// states 48 tokens and blocks of 64 holds no whole block: the record of
+/// sent prefixes takes no place for it, though 48 tokens are three of the
+/// controller's blocks. A frame of one hash that states 12 tokens and
+/// blocks of 8 holds a block: each side's worker takes a place, though 12
+/// tokens are under one of the controller's blocks.
+#[tokio::test]
+async fn a_served_pairs_side_counts_a_whole_block_by_its_frames_own_size() {
+    let pair = PolicySpec::pair_presets("cache_aware", "cache_aware");
+    let mut document = pair.expect("the pair presets");
+    document.generation = 1;
+    let mut bed = bed(Some(applied(&document)), true, (1, 8), []);
+    let mut sides = [side_of(&bed, Role::Prefill), side_of(&bed, Role::Decode)];
+    sides.sort_unstable();
+    // A pair's frame of one hash that states `tokens` and blocks of `size`.
+    let stating = |id: u8, tokens: u32, size: u32| {
+        let mut frame = pair_frame(id, false);
+        let facts = frame.facts.as_mut().expect("the case's frame has facts");
+        facts.block_hashes = vec![u64::from(id)];
+        facts.prompt_tokens = tokens;
+        facts.block_size = size;
+        frame
+    };
+    let answer = bed.ask(stating(1, 48, 64)).await;
+    assert!(matches!(outcome(&answer), Outcome::Pick(_)), "{answer:?}");
+    let held = sent_prefixes(&bed).unwrap_or_default();
+    assert_eq!(held, Vec::new(), "no whole block of 64 tokens");
+    let answer = bed.ask(stating(2, 12, 8)).await;
+    assert!(matches!(outcome(&answer), Outcome::Pick(_)), "{answer:?}");
+    let mut held = sent_prefixes(&bed).expect("the model's record");
+    held.sort_unstable();
+    assert_eq!(held, sides, "a whole block of 8 tokens");
+}

@@ -4,13 +4,14 @@
 //! engine's task takes, its upkeep and a later document.
 
 use std::{
+    cell::Cell,
     collections::HashMap,
     fmt,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, OnceLock,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::{json, Value};
@@ -29,17 +30,20 @@ use crate::{
     },
     engine::{
         decision::Targets,
+        decision_engine::{Decides, Request, RequestMaker},
         framework::{admission::AdmissionResult, InTheWay, Picker, Place, TieBand},
         in_process::{
             lists::PublishedList,
             task::tests::{monitor, settle, url, MODEL},
-            InProcess, WorkerLists,
+            InProcess, LendsLists, WorkerLists,
         },
-        view::{Candidate, Phase, RequestFacts},
+        records::RECORDS_WRITTEN,
+        view::{Candidate, Phase, RequestFacts, WireModes},
         PairAdmission, PairLists, PartnerClasses, PlaceRequest,
     },
     policies::consistent_hashing::target_source,
     stages::{pickers::push_drawn, registry::StageRegistry, Lifecycle},
+    store::GatewayId,
     tracking::lease::Side,
 };
 
@@ -258,6 +262,191 @@ fn a_pair_is_judged_once_over_the_pool_of_each_side() {
     );
     assert_eq!(lines_of(engine), [(3.0, 2.0, 2), (3.0, 4.0, 2)]);
     drop((first, third));
+}
+
+/// The lists of a pair's caller over `published`, the prefills' list and
+/// then the decodes': every worker is admitted, and its host holds
+/// neither side to places.
+fn paired<'a>(published: &'a [PublishedList; 2], classes: &'a PartnerClasses) -> PairLists<'a> {
+    PairLists {
+        prefill: published[0].lent(),
+        decode: published[1].lent(),
+        classes,
+        admission: &Open,
+        prefill_places: None,
+        decode_places: None,
+        prefill_stalled: &[],
+        prefill_held: &[],
+        decode_stalled: &[],
+        decode_held: &[],
+    }
+}
+
+/// A pair whose binding names an admission that is on is judged behind
+/// its entry, ahead of its decision and not in it, and is then decided as
+/// any pair is: by its draws where its binding's pair draws. The binding
+/// keeps its word of the draw. A pair decided by its draws over 8 and 8
+/// under a pick of two writes the rows they ask about, some and never
+/// all, where a whole pass writes sixteen.
+#[test]
+fn a_pair_under_an_admission_is_judged_once_and_keeps_its_draws() {
+    let lines = json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 }]);
+    let presets = PolicySpec::pair_presets("power_of_two", "power_of_two").expect("presets");
+    let draws = |document: &PolicySpec| applied(document).engine().pairs_drawn();
+    assert!(draws(&presets), "a pair that picks of two draws");
+    let admitted = admitting(presets, 1, lines);
+    assert!(draws(&admitted), "and draws under an admission that is on");
+    let engine = hosted(&admitted);
+    let prefills = side("prefill", WorkerType::Prefill, 8);
+    let decodes = side("decode", WorkerType::Decode, 8);
+    let published = [&prefills, &decodes].map(|list| PublishedList::new(Arc::clone(list)));
+    let all: Vec<u32> = (0..8).collect();
+    let classes = PartnerClasses::number(8, (0..8).map(|_| all.as_slice()));
+    let written = || {
+        let request = request(-100, 0, WorkerLists::Pair(paired(&published, &classes)));
+        RECORDS_WRITTEN.with(|written| written.set(0));
+        drop(engine.place(&request).expect("a placement"));
+        RECORDS_WRITTEN.with(Cell::get)
+    };
+    // The lists' first decision fills their cells.
+    let _filled = written();
+    assert_eq!(counted(engine, Some(-100)), (1, 0), "judged, once");
+    assert!((1..16).contains(&written()), "its draws, behind the judge");
+    assert_eq!(counted(engine, Some(-100)), (2, 0), "one answer a pair");
+}
+
+/// A pair of a band its admission does not hold is counted in no row, and
+/// its first decision enters its lists' workers in the lines all the same:
+/// the lines are told from the model's first request on, whatever its
+/// band.
+#[test]
+fn a_pair_of_a_band_not_held_enters_its_lists_in_the_lines() {
+    let lines = json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 }]);
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let engine = hosted(&admitting(presets, 1, lines));
+    let prefills = side("prefill", WorkerType::Prefill, 2);
+    let decodes = side("decode", WorkerType::Decode, 2);
+    let published = [&prefills, &decodes].map(|list| PublishedList::new(Arc::clone(list)));
+    let classes = PartnerClasses::number(2, [&[0_u32, 1][..], &[0, 1][..]]);
+    assert!(lines_of(engine).is_empty(), "no request of the model yet");
+    let request = request(0, 0, WorkerLists::Pair(paired(&published, &classes)));
+    drop(engine.place(&request).expect("a placement"));
+    assert_eq!(
+        counted(engine, Some(0)),
+        (0, 0),
+        "no row for a band not held"
+    );
+    assert_eq!(counted(engine, Some(-100)), (0, 0));
+    assert_eq!(
+        lines_of(engine),
+        [(0.0, 200.0, 2)],
+        "the prefills are entered"
+    );
+}
+
+/// A pair's request stated ahead with the lists its host hands for it, as
+/// a deciding thread hands the engine one.
+struct Hands<'a>(Request<'a>, PairLists<'a>);
+
+impl RequestMaker for Hands<'_> {
+    fn model(&self) -> &str {
+        self.0.facts.model
+    }
+
+    fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
+        self.0
+    }
+}
+
+impl LendsLists for Hands<'_> {
+    fn workers(&self) -> WorkerLists<'_> {
+        WorkerLists::Pair(self.1)
+    }
+}
+
+/// A pair's first decision is judged at the entries that issue no lease
+/// too: the lists' own decision ([`PairLists::decide`]) and the one a
+/// deciding thread asks ([`InProcess::decide_without_lease`]). No call
+/// says there that it decides again, so each first decision is judged,
+/// once.
+#[test]
+fn a_pair_decided_with_no_lease_is_judged_at_each_first_decision() {
+    let lines = json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 }]);
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let engine = hosted(&admitting(presets, 1, lines));
+    let prefills = side("prefill", WorkerType::Prefill, 2);
+    let decodes = side("decode", WorkerType::Decode, 2);
+    let published = [&prefills, &decodes].map(|list| PublishedList::new(Arc::clone(list)));
+    let classes = PartnerClasses::number(2, [&[0_u32, 1][..], &[0, 1][..]]);
+    let lists = paired(&published, &classes);
+    let facts = RequestFacts {
+        model: MODEL,
+        phase: Phase::Prefill,
+        priority: -100,
+        ..RequestFacts::default()
+    };
+    let stated = Request::of(b"request", facts);
+    let now = Instant::now();
+    let mut request = stated;
+    let own = lists.decide(engine, None, now, &mut request, None);
+    assert!(own.pick().is_some(), "no pick: {own:?}");
+    assert_eq!(
+        counted(engine, Some(-100)),
+        (1, 0),
+        "the lists' own decision"
+    );
+    let asked = engine.decide_without_lease(&Hands(stated, lists), now);
+    let (asked, _) = asked.expect("a decision");
+    assert!(asked.pick().is_some(), "no pick: {asked:?}");
+    assert_eq!(
+        counted(engine, Some(-100)),
+        (2, 0),
+        "a deciding thread's first decision"
+    );
+}
+
+/// A pair that its decision declines for its wires is not judged: the
+/// decline stands ahead of every test of the decision, at the entry that
+/// issues a lease and at a deciding thread's. The same request with no
+/// wire stated is judged at the entry that issues a lease.
+#[test]
+fn a_pair_declined_for_its_wires_is_not_judged() {
+    let lines = json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 }]);
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let engine = hosted(&admitting(presets, 1, lines));
+    let prefills = side("prefill", WorkerType::Prefill, 2);
+    let decodes = side("decode", WorkerType::Decode, 2);
+    let published = [&prefills, &decodes].map(|list| PublishedList::new(Arc::clone(list)));
+    let classes = PartnerClasses::number(2, [&[0_u32, 1][..], &[0, 1][..]]);
+    let lists = paired(&published, &classes);
+    let facts = RequestFacts {
+        model: MODEL,
+        phase: Phase::Prefill,
+        priority: -100,
+        ..RequestFacts::default()
+    };
+    let stated = Request::of(b"request", facts);
+    // No worker of either list is dialed on the wire the request states.
+    let mut undialed = stated;
+    undialed.constraints.wire_modes = WireModes::ZMQ;
+    let now = Instant::now();
+    let asked = engine.decide_without_lease(&Hands(undialed, lists), now);
+    let (asked, _) = asked.expect("an answer");
+    assert!(asked.pick().is_none(), "not declined: {asked:?}");
+    let leased = engine.decide_under(GatewayId::LOCAL, &Hands(undialed, lists), now);
+    assert!(leased.is_ok(), "an answer");
+    assert_eq!(
+        counted(engine, Some(-100)),
+        (0, 0),
+        "declined ahead of the judge"
+    );
+    let leased = engine.decide_under(GatewayId::LOCAL, &Hands(stated, lists), now);
+    assert!(leased.is_ok(), "an answer");
+    assert_eq!(
+        counted(engine, Some(-100)),
+        (1, 0),
+        "judged where no wire is stated"
+    );
 }
 
 /// One report a worker of the list: the worker at each place with that

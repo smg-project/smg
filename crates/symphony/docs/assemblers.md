@@ -451,7 +451,9 @@ What the syntax says, and what the assembler does with it:
   same rule (their sections): no assembler of this module closes a call its syntax refused bytes
   in, with one reading of their own: a bare closing tag between members carries no member the
   client could lose, so there it is refused and counted but costs the call nothing, where this
-  assembler reads it as any tag out of its place.
+  assembler reads it as any tag out of its place. The keyed and Qwen tagged assemblers count it
+  as a tag out of its place all the same (`TagOutOfPlace`); the XML assembler alone counts it
+  under a reason of its own (`StrayClosingTag`, which says the tag carried nothing).
 - **Every byte of the call lands in exactly one event.**
 
 ## The XML assembler (`tagged::xml`)
@@ -576,10 +578,18 @@ What the syntax says, and what the assembler does with it:
   where a parameter was written, every element the model opened is closed, no tag is begun and
   nothing was refused that costs the call (a stray closing tag costs nothing) is the call's
   end: the call ends `CallEnd::Closed`, as at its closing tag, which carries nothing of the
-  arguments (`Assembler::whole_but_its_close`). The object closes as at any ending and the one
-  `Malformed { OpenAtTheStop }` event of no bytes still says the closing tag was missing. A stop
-  inside an element (a string, a held value, a container), or right after the invoke tag before
-  any parameter, still finds the call open, `Stop`, and a cut is a cut. A stop sequence of the
+  arguments (`Assembler::whole_but_its_close`), where the arguments also hold every parameter
+  the function's schema lists as `required` (`Assembler::wrote_required`). The object closes as
+  at any ending and the one `Malformed { OpenAtTheStop }` event of no bytes still says the
+  closing tag was missing. A stop inside an element (a string, a held value, a container),
+  right after the invoke tag before any parameter, or before a required parameter (a name the
+  `required` list holds that the arguments object does not, a key inside a value counting for
+  none) still finds the call open, `Stop`, and a cut is a cut. So a stop can take only optional
+  parameters from a call it closes, which no reader can tell from a model that left them out. A
+  schema with no `required` list or an empty one, and a function no tool declares, have nothing
+  to miss; a request that forces the function reads the same. The list is read from the
+  request's tools where the stop is decided (`Declared::required`), never per byte. The
+  invoke's own closing tag ends a call whatever it holds. A stop sequence of the
   request's is no stop here: a driver hands it over as another finish, which ends the call as
   a cut does (the stop row in `format`). The decision falls at the stop, so nothing streamed
   before it changes.

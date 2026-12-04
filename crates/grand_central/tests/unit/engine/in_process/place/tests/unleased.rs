@@ -879,6 +879,80 @@ fn a_send_under_the_uncached_credit_holds_no_lease_and_counts_what_is_left() {
     }
 }
 
+/// A document of two counts of sends, one of which credits a send's
+/// remainder, counts a send that no lease states in both, each as it
+/// counts a lease's dispatch: the count that credits takes what is left to
+/// prefill, and the count with no floor takes the prompt whole. The second
+/// profile, `late`, has the preset's stages without the credit, under a
+/// time limit of its own and bound to a model no request asks for: it
+/// keeps a count of its own.
+#[test]
+fn a_send_under_no_lease_counts_whole_in_the_count_beside_one_that_credits() {
+    use super::prompt_entry::{stating, Entry};
+    use crate::{
+        document::spec::{BindingSpec, Match},
+        engine::in_process::single::tests::lending,
+        stages::DEFAULT_MEAN_PREFILL_TOKENS,
+    };
+    let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    document.generation = 1;
+    let mut late = document.profiles["cache_aware"].clone();
+    late.sent_ttl_ms = Some(60_000);
+    document.profiles.insert("late".into(), late);
+    // The credit is a word of the profile `cache_aware` alone.
+    credit(&mut document, true);
+    let elsewhere = BindingSpec {
+        matcher: Match {
+            model: "elsewhere".into(),
+            ..Match::default()
+        },
+        profile: Some("late".into()),
+        ..BindingSpec::default()
+    };
+    document.bindings.insert(0, elsewhere);
+    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let engine = hosted(lending(spec).0);
+    let owes = engine.loaded().document.owes_sends_alone;
+    assert!(owes, "a count alone takes a lease's word");
+    let tokens: Vec<u32> = (0..PROMPT).collect();
+    let members = PublishedList::new(pool(2));
+    let entry = Entry::of(&tokens);
+    let request = stating(&members, &entry, None);
+    let send = || {
+        let mut placement = engine.place(&request).expect("a placement");
+        placement.sent(Side::Single);
+        placement.id()
+    };
+    // Each count's tokens for a worker, with whether the count credits.
+    let read = |worker: WorkerId| -> Vec<(bool, u64)> {
+        let row = Candidate {
+            id: worker,
+            ..Candidate::default()
+        };
+        let spec = engine.standing_spec();
+        let counts = spec.engine().sent_credits.iter();
+        counts
+            .map(|count| {
+                let held = count.read(&RequestFacts::default(), &row);
+                (count.credits_remainder(), held.tokens)
+            })
+            .collect()
+    };
+    // The prompt's first send is a miss, and each count takes it whole.
+    let holder = send();
+    let first = read(holder);
+    assert_eq!(first.len(), 2, "a count a time limit");
+    assert_eq!(send(), holder, "the prompt goes back to its worker");
+    for ((credits, before), (_, after)) in first.into_iter().zip(read(holder)) {
+        let left = if credits {
+            DEFAULT_MEAN_PREFILL_TOKENS
+        } else {
+            PROMPT
+        };
+        assert_eq!(after - before, u64::from(left), "credits {credits}");
+    }
+}
+
 /// The `cache_aware` preset of `generation`, under a hash index where
 /// `hashed` ([`cache_aware_hashed`]'s document). Where `credits`, its
 /// `prefix-affinity` writes the uncached credit. Where `sample`, the

@@ -159,3 +159,49 @@ fn a_pairs_frame_is_decided_among_the_workers_of_each_side_that_carry_its_labels
     let shed = shed_of(&decided(49));
     assert_eq!(shed, Some((ShedReason::NoEndpoints, "binding-labels")));
 }
+
+/// A gateway's veto holds its worker back from a frame that worker alone
+/// can take by its binding's labels, to the veto's own end. One worker of
+/// the binding's tier stands beside one of another tier. With no veto a
+/// frame is answered the tier's worker. While the gateway's veto stands on
+/// it, the frame is shed with no endpoint under `healthy`: the binding
+/// holds the request to that worker, and the filter that reads the veto
+/// takes it. At the veto's end the frame is answered the worker again.
+///
+/// The veto ends by its length alone, and a controller reads no breaker of
+/// its gateway. So a gateway whose breaker lets a request through ahead of
+/// its veto's end is answered the shed until then, where its own engine,
+/// which holds the labels too, would place the request on the worker.
+#[test]
+fn a_veto_sheds_the_frame_its_bindings_one_worker_alone_can_take_until_the_veto_ends() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    let gold = of_tier(&store, &objects, "g0", "gold");
+    of_tier(&store, &objects, "s0", "silver");
+    let applied = store.apply(held_to("gold", 1));
+    applied.expect("above the unbound start");
+    let now = Instant::now();
+    let end = now + Duration::from_secs(60);
+    // The workers that eight answers at `at` name, alternates too, or the
+    // one shed each of them was.
+    let answered = |at: Instant| -> Result<BTreeSet<WorkerId>, Shed> {
+        let picks = together((1..=8).map(|id: u8| {
+            let frame = frame_for(MODEL, id, u64::from(id));
+            let decision = served(&store, &objects, frame, GATEWAY, (at, at), None);
+            let Some(pick) = decision.pick() else {
+                return Err(shed_of(&decision));
+            };
+            let targets = pick.targets.as_slice().iter();
+            Ok(targets.map(|target| target.id).collect::<Vec<_>>())
+        }))?;
+        Ok(picks.into_iter().flatten().collect())
+    };
+    let only: Result<BTreeSet<WorkerId>, Shed> = Ok(BTreeSet::from([gold]));
+    let shed = Err(Some((ShedReason::NoEndpoints, "healthy")));
+    assert_eq!(answered(now), only, "with no veto");
+    store.gateway_veto(GATEWAY, gold, Some(end));
+    assert_eq!(answered(now), shed, "while the veto stands");
+    let last = end - Duration::from_millis(1);
+    assert_eq!(answered(last), shed, "to the veto's last instant");
+    assert_eq!(answered(end), only, "at the veto's end");
+}

@@ -330,6 +330,80 @@ fn a_sides_shadow_alone_walks_the_lent_ring() {
     );
 }
 
+/// An encode request the one call places asks each side's shadow of its
+/// pair at its first decision, and lends it the ring its request states,
+/// as the call does for a pair. Under [`ring_shadowed`] with an encode
+/// side beside it, each live side takes the idle worker and each side's
+/// shadow the ring's owner, on the lent ring: a request with no item
+/// walks it once a side, and one with an item no less.
+#[test]
+fn an_encode_requests_sides_shadows_walk_the_ring_its_call_lends() {
+    use crate::{document::spec::PlanName, engine::EncoderFacts};
+
+    // The lent ring's walks under one request of `keys`, and what each
+    // side's shadow said.
+    let walks = |keys: &[Identity<'_>]| {
+        let plain = "consistent_hashing";
+        let mut document = ring_shadowed(plain, plain, false);
+        let encode = PolicySpec::preset("least_load").expect("a built-in preset");
+        let encode = encode.profiles.into_values().next();
+        let encode = encode.expect("the preset's profile");
+        document.profiles.insert("encode".into(), encode);
+        let binding = &mut document.bindings[0];
+        binding.plan = Some(PlanName::Epd);
+        binding.profiles.insert("encode".into(), "encode".into());
+        let engine = hosted(engine_of(&document));
+        let list = pool(2);
+        let members = PublishedList::new(Arc::clone(&list));
+        let encoder = [ready_worker("http://encoder-0:8000", MODEL)];
+        let encoder: Arc<[Arc<dyn Worker>]> = encoder.into_iter().collect();
+        let encoders = PublishedList::new(encoder);
+        let classes = PartnerClasses::number(2, [&[0_u32, 1][..], &[0, 1][..]]);
+        let addresses = list.iter().map(|worker| worker.url().to_owned());
+        let ring = Walked(Lent(addresses.collect()), AtomicU32::new(0));
+        // The key stands at the second address: the ring's owner is the
+        // busy worker, and each live side takes the idle one.
+        assert_eq!(ring.position("conv-1") % 2, 1, "the key's owner");
+        for _ in 0..8 {
+            list[1].increment_load();
+        }
+        let said = [EncoderFacts {
+            class: 1,
+            ..EncoderFacts::default()
+        }];
+        let lists = EncodeLists {
+            pair: pair_of(&members, &classes),
+            encoders: encoders.lent(),
+            encoders_places: None,
+            encoders_stalled: &[],
+            encoders_held: &[],
+            facts: &said,
+            prefill_classes: &[1, 1],
+        };
+        let headers = [("x-smg-routing-key", "conv-1")];
+        let items = EncodeItems {
+            keys,
+            ..EncodeItems::default()
+        };
+        let request = PlaceRequest {
+            headers: &headers,
+            ring: Some(&ring),
+            encode: Some(items),
+            ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
+        };
+        let placement = engine.place(&request).expect("a placement");
+        assert!(Arc::ptr_eq(&placement.worker, &list[0]), "the idle worker");
+        assert_eq!(placement.encoders.workers().len(), keys.len());
+        (ring.1.load(atomic::Ordering::Relaxed), sides_said(engine))
+    };
+    let another = [0, 1, 0, 0];
+    let said = [another, another, [0; 4]];
+    assert_eq!(walks(&[]), (2, said), "a request with no item");
+    let (walked, with_an_item) = walks(&[Identity::plain("item")]);
+    assert!(walked >= 2, "once a side: {walked}");
+    assert_eq!(with_an_item, said, "a request with an item");
+}
+
 /// [`ring_shadowed`] with the prefix form as both sides' shadows, the
 /// decode's `depth` tokens deep where one is named: the prefill's cuts a
 /// request by the stock depth, 256 tokens. The stock weight keeps the

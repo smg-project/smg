@@ -110,6 +110,7 @@ use std::{
     cell::{Cell, OnceCell, RefCell},
     fmt,
     future::Future,
+    num::NonZeroU16,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::Arc,
     time::Instant,
@@ -122,6 +123,7 @@ use smg_worker::{identity::basic::Worker, registry::Generation, runtime::Routing
 #[cfg(feature = "follower")]
 pub use self::asked::{Asked, DecodeAsked};
 use self::issued::IssuedSession;
+pub use self::pair::RuleCell;
 use super::{
     document::SingleFirst,
     encode::{splits, EncodeLists},
@@ -136,7 +138,8 @@ use crate::{
     },
     engine::{
         decision::{
-            Decision, PairSide, Pick, ShedReason, Target, ADMITS, BUDGET, ENCODE_ITEMS, MAX_TARGETS,
+            Decision, PairSide, Pick, ShedReason, Target, ADMISSION_LIMIT, ADMITS, BUDGET,
+            ENCODE_ITEMS, MAX_TARGETS,
         },
         decision_engine::{
             AlonePick, DecideOutcome, DecisionRefused, Plain, Request, RequestMaker, TextKey,
@@ -258,6 +261,20 @@ impl<'a> SourceRead<'a> for ByKeptName<'a> {
     }
 }
 
+/// A request's headers as a view's walk reads them: the headers alone, by
+/// the name the document keeps parsed and by its text where it keeps none.
+/// A view lists headers, and no name of it is an issued id's source: this
+/// read tests no name for one and holds no lent value.
+impl<'a> SourceRead<'a> for &'a dyn HeaderRead {
+    fn by_name(&self, name: &str) -> Option<&'a [u8]> {
+        self.header(name)
+    }
+
+    fn by_parsed(&self, name: &http::HeaderName) -> Option<&'a [u8]> {
+        self.header_by(name)
+    }
+}
+
 /// The headers of `spec`'s view that a request carries, each named by its
 /// place in the view's list: what `own` answers for a header's name, and
 /// else the header's value where it is text. A value that is not text is
@@ -269,8 +286,6 @@ fn shown<'a>(
     read: &'a dyn HeaderRead,
     own: impl Fn(&str) -> Option<&'a str>,
 ) -> Vec<Header<'a>> {
-    // A view lists headers alone: no name of it is an issued id's.
-    let read = ByKeptName(read, None);
     let stated = |((name, kept), at): ((&str, &KeptName), u8)| {
         let value = match own(name) {
             Some(text) => text,
@@ -699,6 +714,15 @@ pub struct PlaceRequest<'a> {
     /// For an encode request the rule is its pair's: it is asked of the
     /// pair's two workers and of the pair's two lists, and of no encoder.
     pub admits: Option<WorkerRule<'a>>,
+    /// The cell the host keeps beside [`Self::admits`], where that rule
+    /// answers of a worker's construction alone ([`RuleCell`]). The
+    /// engine keeps in it the places of a pair's two lists the rule
+    /// takes, and asks the rule of neither list ahead again while the
+    /// cell stands. The promise is the host's, and the cell's text states
+    /// it: one rule a cell, over the lists of one generation. `None` asks
+    /// the rule ahead at every request. A request that states no rule, a
+    /// single request and one that names its worker read no cell.
+    pub admits_kept: Option<&'a RuleCell>,
     /// The ticket the request waited on, where an admission held it
     /// ([`Unplaced::Held`]) and its turn came ([`InProcess::turn`]): the
     /// request is placed again by the same call, with its ticket. `None`
@@ -739,6 +763,7 @@ impl<'a> PlaceRequest<'a> {
             counted_on_decode: false,
             ring: None,
             admits: None,
+            admits_kept: None,
             ticket: None,
         }
     }
@@ -1975,7 +2000,7 @@ impl RequestMaker for Made<'_, '_> {
         if self.of_call.is_some_and(|call| call.unkeyed) {
             return false;
         }
-        let Some(sources) = spec.key_sources_for(request.model, request.phase()) else {
+        let Some(sources) = spec.key_sources_by_lookup(request.model, request.phase()) else {
             return false;
         };
         let session = sources.session(&ByKeptName::of(request), request.request_id);
@@ -1999,7 +2024,7 @@ impl RequestMaker for Made<'_, '_> {
         if self.of_call.is_some_and(|call| call.unkeyed) {
             return false;
         }
-        let Some(sources) = spec.key_sources_for(request.model, request.phase()) else {
+        let Some(sources) = spec.key_sources_by_lookup(request.model, request.phase()) else {
             return false;
         };
         let client = sources.client(&ByKeptName::of(request));
@@ -2276,8 +2301,9 @@ pub enum Unplaced {
         /// A caller answers by two of these names, each a constant of
         /// the crate: [`BINDING`](crate::engine::decision::BINDING), and
         /// [`TARGET_WORKER`](crate::engine::decision::TARGET_WORKER),
-        /// under which a shed is a decline whatever its reason. A
-        /// caller's refusal line can name it.
+        /// under which a shed is a decline whatever its reason. The name
+        /// of a limit's refusal is read as a type instead
+        /// ([`Unplaced::refusal`]). A caller's refusal line can name it.
         emptied_by: &'static str,
         /// The seconds after which a retry may find room: a caller's
         /// retry hint.
@@ -2376,6 +2402,43 @@ pub enum Unplaced {
     Refused(DecisionRefused),
 }
 
+/// What a caller answers by where the name a request was shed under says
+/// more than its reason ([`Unplaced::refusal`]). A later name of the engine
+/// joins here, and a caller that reads this type reads no name itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Refusal {
+    /// A limit of the spec in force refused the request: the engine shed
+    /// it under [`ADMISSION_LIMIT`]. A caller answers that the request is
+    /// over a rate limit.
+    Limit {
+        /// The seconds after which a retry may pass the limit: a caller's
+        /// retry hint. `None` where no retry helps, which the engine says
+        /// as a hint of zero under this name.
+        retry_after: Option<NonZeroU16>,
+    },
+}
+
+impl Unplaced {
+    /// The engine's typed word of this refusal, where the name the request
+    /// was shed under has one. The name alone decides: a shed for the same
+    /// reason under another name answers `None`, as every other answer
+    /// does, and its caller answers by the reason.
+    #[must_use]
+    pub fn refusal(&self) -> Option<Refusal> {
+        match *self {
+            Self::Shed {
+                emptied_by: ADMISSION_LIMIT,
+                retry_after_secs,
+                ..
+            } => Some(Refusal::Limit {
+                retry_after: NonZeroU16::new(retry_after_secs),
+            }),
+            _ => None,
+        }
+    }
+}
+
 /// Whether `worker` can be sent to now: ready, and let through by its
 /// circuit breaker, on one read of its state. What a caller alone knows of
 /// a worker at the instant of a send. The overload veto and the liveness
@@ -2432,6 +2495,17 @@ const fn declined(stated: &'static str) -> Unplaced {
 /// whose place no one pick decides. A request held ahead to the workers
 /// its route's rule takes is not plain: the decision asks `made` of the
 /// hold, and picks among those workers ([`Made::held`]).
+///
+/// The engine's catch is built into each ask of the call
+/// ([`InProcess::caught`]), and the decision's pass stands behind it in
+/// one function of its own ([`decide_pass`]), which takes its words as a
+/// function's arguments. Where the catch held the pass as its closure,
+/// the compiler's own count of the pass's size said where the pass
+/// stood. Built into this function it kept the catch's words beside its
+/// own: 11 to 18 instructions more on a decision the call placed. A pass
+/// that grew past the count stood out of line as the closure and read its
+/// words out of its ask's frame: 18 to 34 instructions more. Both are
+/// counted with Callgrind.
 #[inline]
 pub(super) fn decide(
     engine: Loaded<'_, '_>,
@@ -2440,13 +2514,30 @@ pub(super) fn decide(
     whole: &mut Option<(DecideOutcome, bool)>,
 ) -> Result<(Option<AlonePick>, Option<Instant>), DecisionRefused> {
     let dated = Cell::new(None);
+    let alone = engine.caught(|| decide_pass(engine, made, plain, &dated, whole))?;
+    Ok((alone, dated.get()))
+}
+
+/// The pass of [`decide`] behind its catch ([`Loaded::placed_or`]), over
+/// the request as the engine's own call made it. `dated` takes the instant
+/// the decision is dated at, where the pass reads the clock.
+///
+/// Out of line, whatever its size: the one function the call's asks
+/// share.
+#[inline(never)]
+fn decide_pass(
+    engine: Loaded<'_, '_>,
+    made: &Made<'_, '_>,
+    plain: Option<Plain>,
+    dated: &Cell<Option<Instant>>,
+    whole: &mut Option<(DecideOutcome, bool)>,
+) -> Result<Option<AlonePick>, DecisionRefused> {
     let clock = || {
         let now = Instant::now();
         dated.set(Some(now));
         now
     };
-    let alone = engine.decide_into(made, Some(made), || plain, clock, whole)?;
-    Ok((alone, dated.get()))
+    engine.placed_or(made, Some(made), || plain, clock, whole)
 }
 
 /// The pick of a whole decision, or why the decision placed nothing: its
@@ -2948,6 +3039,13 @@ fn taken_by_none(
 /// it names ([`Call::alone`]).
 const ASKS: usize = 3;
 
+/// The bit of [`Call::spent`] that says the call has asked again
+/// ([`Call::again`]): the highest, above every count of asks. A write of
+/// the whole field clears the word. The two that stand are made ahead of
+/// a call's first ask, for a request that names its worker ([`target`]):
+/// the word is clear there.
+const ASKED_AGAIN: usize = 1 << (usize::BITS - 1);
+
 /// The workers of its pair a call is held to ahead of its first ask: at
 /// the places its request's number reached ([`target::pair`], and an
 /// encode request's pair by [`target::encode`]), or the workers its
@@ -3029,15 +3127,17 @@ pub(super) struct Call {
     /// made where that lookup first asks, once a call, and `None` under a
     /// document that reads no block.
     whole: OnceCell<Option<PromptHashes>>,
-    /// The asks of the call that took no target.
+    /// The asks of the call that took no target, and above their count
+    /// the word that the call has asked again ([`ASKED_AGAIN`], set by
+    /// [`Self::again`]). An ask behind the first decides the same
+    /// request, and a request is judged against its admission once a
+    /// call ([`first_ask`]). The count does not say it: a request that
+    /// names its worker spends asks ahead of its one decision
+    /// ([`target`]), and is judged at that one. The word stands in this
+    /// field, which a call's start writes already: as a field of its own
+    /// it cost every placing call one instruction, counted with
+    /// Callgrind.
     spent: usize,
-    /// Whether the call has asked again ([`Self::again`]). An ask behind
-    /// the first decides the same request, and a request is judged
-    /// against its admission once a call ([`first_ask`]). The word is no
-    /// count of the call's asks ([`Self::spent`]): a request that names
-    /// its worker spends them ahead of its one decision ([`target`]), and
-    /// is judged at that one.
-    later: bool,
     /// Whether the call's first ask may be named fewer targets than four:
     /// written by that ask's request, where a ring's walk is named its
     /// first target alone and where a rank may leave rows in front, down
@@ -3110,7 +3210,7 @@ pub(super) struct Call {
 /// a host asks by itself: the one a request is judged against its
 /// admission at. `late` is the request as the engine's own call made it,
 /// which names its call, and the call says where it asks again
-/// ([`Call::later`]), off the road of a first ask. A single's decision
+/// ([`ASKED_AGAIN`]), off the road of a first ask. A single's decision
 /// and a pair's are each handed that request. A host's own maker hands
 /// none: its decision is judged.
 ///
@@ -3119,7 +3219,8 @@ pub(super) struct Call {
 /// that request is judged at the first ask of its own call, inside
 /// another call's later ask too.
 pub(super) fn first_ask(late: Option<&Made<'_, '_>>) -> bool {
-    !late.is_some_and(|made| made.of_call.is_some_and(|call| call.later))
+    let again = |call: &Call| call.spent & ASKED_AGAIN != 0;
+    !late.is_some_and(|made| made.of_call.is_some_and(again))
 }
 
 impl Call {
@@ -3196,8 +3297,8 @@ impl Call {
             self.alone.set(false);
         }
         self.spent += 1;
-        if self.spent < ASKS + usize::from(self.alone.get()) {
-            self.later = true;
+        if (self.spent & !ASKED_AGAIN) < ASKS + usize::from(self.alone.get()) {
+            self.spent |= ASKED_AGAIN;
             ask(self)
         } else {
             Err(Unplaced::NoWorkers)

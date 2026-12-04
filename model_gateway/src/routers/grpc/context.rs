@@ -2105,14 +2105,18 @@ impl ExecutionResult {
     /// meets stands, and the worker's 200 is told once every stream ended well.
     /// A batch of pairs shares it among its decode streams. An embedding is its
     /// answers, in hand and all good. The worker's 200 is told here, the status
-    /// the circuit breaker sampled for them. An embedding of no answer tells
-    /// nothing: the breaker took no sample of it.
+    /// the circuit breaker sampled for them, behind their prompt counts summed:
+    /// an embedding has no output, and a classification's answers are the same
+    /// message. An embedding of no answer tells nothing: the breaker took no
+    /// sample of it.
     pub(crate) fn report_through(&mut self, end: RequestEnd) {
         match self {
             Self::Single { stream, .. } => stream.report_through(end),
             Self::PrefillDecode { decode, .. } => decode.report_through(end),
             Self::Embedding { responses } => {
                 if !responses.is_empty() {
+                    let prompts = responses.iter().map(ProtoEmbedComplete::prompt_tokens);
+                    end.add_tokens(prompts.fold(0, u32::saturating_add), 0);
                     end.report(200, || true);
                 }
             }

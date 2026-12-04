@@ -2627,6 +2627,18 @@ struct FiledDecode {
     /// ([`Leases::taken_up`]). The pair's last end reads the word once, for
     /// what the file remembers of the lease ([`Leases::left_due`]).
     due_ended: bool,
+    /// Whether the binding's canary decided the pair, as its first
+    /// decision said it
+    /// ([`DecodePlacing::under_canary`](crate::engine::DecodePlacing::under_canary)).
+    /// The door of a pair's decision writes it once
+    /// (`MemoryStore::issue_decided_pair`), and a decode call reads it
+    /// with the pair it holds (`MemoryStore::held_pair`). An issue of
+    /// the side and its undo leave it. The end its dispatch deadline
+    /// gives a pair keeps it with what the file remembers of the pair: a
+    /// pair a dispatch said late files again is filed under it
+    /// ([`Leases::filed_again`]). A pair that any other door files says
+    /// none: its record is filed whole, and no decision is in hand.
+    canary: bool,
 }
 
 /// One issue of a chosen decode side, for a caller that may undo it
@@ -2670,10 +2682,12 @@ type Replaced = (DecodeSide, Instant);
 /// then the worker and the rank of the decode its first decision chose,
 /// then the claim that decision made for the decode side: its key, and the
 /// worker it claimed, `WorkerId(0)` where it claimed none. Then comes the
-/// instant the lease was issued at. Last comes the side's own word of
+/// instant the lease was issued at. Then comes the side's own word of
 /// whether it is kept from its profile ([`DecodeSide::untold`]), as its
 /// first decision filed it: a decode decided again keeps that word where
-/// it names the same decode.
+/// it names the same decode. Last comes whether the binding's canary
+/// decided the pair, as that first decision said it: a decode decided
+/// again follows it.
 #[cfg(feature = "controller")]
 pub(crate) type HeldPair = (
     WorkerId,
@@ -2681,12 +2695,14 @@ pub(crate) type HeldPair = (
     (Session, WorkerId),
     u64,
     bool,
+    bool,
 );
 
 impl FiledDecode {
     /// `side` as a door files it with `booked`, the handle of its worker's
-    /// count. Only a live side books a count at filing.
-    fn laid(side: DecodeSide, booked: Option<Count>) -> Self {
+    /// count, under `canary`, its pair's word of the canary
+    /// ([`Self::canary`]). Only a live side books a count at filing.
+    fn laid(side: DecodeSide, booked: Option<Count>, canary: bool) -> Self {
         let booked = booked.filter(|_| side.state.is_live());
         let filed_chosen = side.state.is_chosen();
         Self {
@@ -2698,6 +2714,7 @@ impl FiledDecode {
             own_deadline: false,
             encode_out: false,
             due_ended: false,
+            canary,
         }
     }
 
@@ -3111,14 +3128,16 @@ impl Leases {
     fn file(&mut self, key: Key, record: LeaseRecord, booked: Option<Count>, pair: Paired) {
         self.remembered.forget(&key);
         // A record filed whole says nothing of its decision: it counts
-        // for its key wherever it has one.
-        self.file_as(key, record, booked, pair, true);
+        // for its key wherever it has one, and a pair says no canary.
+        self.file_as(key, record, booked, pair, true, false);
     }
 
-    /// [`Self::file`] under a word of its own for `keyed`: whether the
-    /// lease's sides book their key's requests in flight
-    /// ([`Held::keyed`]). A lease filed again counts as its first filing
-    /// said ([`Self::filed_again`]).
+    /// [`Self::file`] under words of its own for `keyed` and `canary`:
+    /// whether the lease's sides book their key's requests in flight
+    /// ([`Held::keyed`]), and whether the binding's canary decided the
+    /// pair ([`FiledDecode::canary`]). A lease filed again counts as its
+    /// first filing said, and a pair filed again says what its first
+    /// decision said ([`Self::filed_again`]).
     fn file_as(
         &mut self,
         key: Key,
@@ -3126,10 +3145,11 @@ impl Leases {
         booked: Option<Count>,
         pair: Paired,
         keyed: bool,
+        canary: bool,
     ) {
         self.end(&key);
         let booked = marked(&mut record, booked, &pair);
-        let side = pair.map(|(side, booked)| FiledDecode::laid(side, booked));
+        let side = pair.map(|(side, booked)| FiledDecode::laid(side, booked, canary));
         book_laid(&record, booked.as_deref(), side.as_ref(), keyed);
         self.queue_laid(key, &record, side.as_ref().map(|side| &side.side));
         // A record is laid in the states it is handed: it takes flight
@@ -3446,9 +3466,11 @@ impl Leases {
     /// found it: each side that waited is issued again and books its
     /// worker's count, under a deadline counted from `at`. A decode that
     /// stood chosen stands chosen, and a side that had ended stands ended
-    /// and books nothing. The dispatch is then applied by the door of a
-    /// lease on file ([`Self::dispatched`]), and from there the lease
-    /// lives by the rules of any lease on file.
+    /// and books nothing. A pair is filed under its first decision's word
+    /// of the canary ([`Kept::canary`](remembered::Kept::canary)). The
+    /// dispatch is then applied by the door of a lease on file
+    /// ([`Self::dispatched`]), and from there the lease lives by the rules
+    /// of any lease on file.
     ///
     /// The dispatch names the first side that waited. That is the record's
     /// own side where it waited: a single's lease, which reads no side, or
@@ -3523,7 +3545,7 @@ impl Leases {
         record.dispatch_deadline = at + DISPATCH_TTL;
         let pair = found.decode.map(|side| (side, counts.of_side(&side)));
         let booked = counts.of(record.target);
-        self.file_as(*key, record, booked, pair, kept.keyed);
+        self.file_as(*key, record, booked, pair, kept.keyed, kept.canary);
         self.dispatched(counts, key, dispatch, at)?;
         Some(left_whole(found))
     }
@@ -3873,7 +3895,8 @@ impl Leases {
     }
 
     /// [`Self::abandon`] for the deadline's own pass at `now`, which
-    /// remembers the lease it ends a side of, as the pass found it
+    /// remembers the lease it ends a side of, as the pass found it, a pair
+    /// with its first decision's word of the canary
     /// ([`Remembered::keep`]): a dispatch said late files it again
     /// ([`Self::filed_again`]).
     ///
@@ -3897,7 +3920,13 @@ impl Leases {
     /// ones go. Cold, as the end it wraps.
     #[cold]
     fn abandon_due(&mut self, key: &Key, now: Instant) -> Option<Sides> {
-        let keyed = self.records.get(key).is_some_and(|held| held.keyed);
+        let held = self.records.get(key);
+        let keyed = held.is_some_and(|held| held.keyed);
+        // A pair's word of its canary stands beside its decode side, and
+        // the end hands the sides alone: it is read ahead of the end.
+        let canary = held
+            .and_then(|held| self.decodes.get(held.decode, key))
+            .is_some_and(|decode| decode.canary);
         let found = self.abandon(key)?;
         let abandoned = |state: LeaseState| state == LeaseState::Released(ReleaseReason::Abandoned);
         if abandoned(found.record.state) || found.decode.is_some_and(|side| abandoned(side.state)) {
@@ -3911,7 +3940,7 @@ impl Leases {
             };
             decode.due_ended = true;
         }
-        if self.remembered.keep(*key, found, keyed, now) {
+        if self.remembered.keep(*key, found, keyed, canary, now) {
             self.next_due.ask();
         }
         Some(found)
@@ -4087,6 +4116,13 @@ impl MemoryStore {
     /// or its dispatch, and a decode call's side books the session its own
     /// frame states, whatever the pair's first frame stated.
     ///
+    /// `canary` is the decision's word of whether the binding's canary
+    /// decided the pair
+    /// ([`DecodePlacing::under_canary`](crate::engine::DecodePlacing::under_canary)).
+    /// The file keeps it beside the decode side, and a decode call reads
+    /// it with the pair it holds ([`Self::held_pair`]): the call's decode
+    /// follows the pair.
+    ///
     /// # Errors
     ///
     /// Those of [`Self::issue_decided`].
@@ -4095,9 +4131,10 @@ impl MemoryStore {
         &self,
         record: LeaseRecord,
         side: DecodeSide,
+        canary: bool,
         issued: impl Fn(&crate::tracking::Lease),
     ) -> Result<crate::tracking::Lease, LeaseRefused> {
-        self.issue_minted(record, Some(side), true, issued)
+        self.issue_minted(record, Some((side, canary)), true, issued)
     }
 
     /// [`MemoryStore::issue_decode`] for a caller that tells the issue:
@@ -4265,9 +4302,13 @@ impl MemoryStore {
     /// Then comes the claim that first decision made for the decode side's
     /// key, by the side's own verdict.
     ///
-    /// Last comes the instant the lease was issued at, as the record's own
+    /// Then comes the instant the lease was issued at, as the record's own
     /// lease states it (`Lease::issued_micros`). Every word of the lease is
     /// told under that date, and a claim the call makes is dated by it.
+    ///
+    /// Last come two words the pair's first decision filed: whether the
+    /// decode side is kept from its profile, and whether the binding's
+    /// canary decided the pair.
     ///
     /// # Errors
     ///
@@ -4289,6 +4330,7 @@ impl MemoryStore {
                     decode.claimed(),
                     issued_micros,
                     decode.side.untold,
+                    decode.canary,
                 )
             })
     }
@@ -4315,14 +4357,16 @@ impl MemoryStore {
 
     /// The one issue behind the doors: a single's lease with no `pair`,
     /// which then reads no decode part and takes no branch of one, and
-    /// with `keyed` a lease that books its key's requests in flight.
+    /// with `keyed` a lease that books its key's requests in flight. A
+    /// pair's decode side comes with its decision's word of the canary,
+    /// which the file keeps beside the side.
     /// Inline in each door, so the single's door is the issue it was and
     /// tests no key.
     #[inline(always)]
     fn issue_minted(
         &self,
         mut record: LeaseRecord,
-        pair: Option<DecodeSide>,
+        pair: Option<(DecodeSide, bool)>,
         keyed: bool,
         issued: impl Fn(&crate::tracking::Lease),
     ) -> Result<crate::tracking::Lease, LeaseRefused> {
@@ -4332,6 +4376,8 @@ impl MemoryStore {
         // before the turn is taken. A side filed chosen asks none.
         let counts = self.counts();
         let booked = counts.of(record.target);
+        let canary = pair.is_some_and(|(_, canary)| canary);
+        let pair = pair.map(|(side, _)| side);
         let told = pair;
         let pair: Paired = pair.map(|side| (side, counts.of_side(&side)));
         // The file of the decider that issues, under its turn: what is
@@ -4350,7 +4396,7 @@ impl MemoryStore {
             return Err(unminted);
         }
         let booked = marked(&mut record, booked, &pair);
-        let side = pair.map(|(side, booked)| FiledDecode::laid(side, booked));
+        let side = pair.map(|(side, booked)| FiledDecode::laid(side, booked, canary));
         let on_file = &mut *leases;
         let key = loop {
             record.lease.id = on_file.mint(&self.blocks, file).ok_or(unminted)?;
@@ -5034,7 +5080,8 @@ impl MemoryStore {
             leases.remembered.hold(key, found, keyed, now);
             return Listed::Sent(place);
         }
-        if known.is_none() && leases.remembered.keep(key, found, true, now) {
+        // A page's lease is a single's: it says no canary.
+        if known.is_none() && leases.remembered.keep(key, found, true, false, now) {
             leases.next_due.ask();
         }
         Listed::Laid

@@ -55,7 +55,8 @@ use super::{
     kv_tables::KvTables,
     membership_writer::RowRevision,
     object::{
-        builder, dial_address, dials_http, external, status, takes_default, thresholds, unchecked,
+        answers_http2, builder, dial_address, dials_http, external, status, takes_default,
+        thresholds, unchecked,
     },
     remainder::RowRemainder,
     steps::DISCOVERY,
@@ -657,9 +658,11 @@ impl<G: Generation> Objects<G> {
     /// `clients`, the host's own cache, when it is built: so a worker of
     /// another's list is dialed with the host's request timeout, its pooled
     /// connection's idle timeout and its private CAs, as a worker the host
-    /// registers is. A row states no pool and no HTTP version of its own:
-    /// its client is the cache's for the default pool, over HTTP/1.1 on a
-    /// clear-text URL.
+    /// registers is. A row states no pool of its own: its client is the
+    /// cache's for the default pool. On a clear-text URL that client speaks
+    /// HTTP/2 by prior knowledge where the row states that its worker
+    /// answered it ([`WorkerFacts::http_version`]) and the cache is built
+    /// for HTTP/2 upstreams, and HTTP/1.1 else.
     ///
     /// The cache carries what the host built it with. Where that holds a
     /// client certificate, every such worker is presented it: a host that
@@ -913,6 +916,39 @@ impl<G: Generation> Objects<G> {
     )]
     pub(crate) fn row_standing(&self, object: &Arc<dyn Worker>) -> Option<WorkerId> {
         self.held.read().by_object.get(&place_of(object)).copied()
+    }
+
+    /// The reach the row `row` states, as the row's entry holds it: the
+    /// wires its worker states, and who dials it. `None` for a row the
+    /// holder keeps no entry of. An entry that stands alone answers its
+    /// row's reach too: no list holds its worker. A host under a
+    /// controller reads by it what its controller takes of a worker for
+    /// that host.
+    #[cfg(feature = "in-process")]
+    #[cfg_attr(
+        not(any(test, feature = "follower")),
+        expect(dead_code, reason = "a host under a controller reads it")
+    )]
+    pub(crate) fn reach_of(&self, row: WorkerId) -> Option<Reach> {
+        let held = self.held.read();
+        held.objects
+            .get(&row)
+            .map(|(_, laid)| Reach::of(&laid.remainder))
+    }
+
+    /// [`Self::row_standing`] with the reach that row states
+    /// ([`Self::reach_of`]): the two in one turn of the entry's read lock,
+    /// so they are of one lay.
+    #[cfg(feature = "in-process")]
+    #[cfg_attr(
+        not(any(test, feature = "follower")),
+        expect(dead_code, reason = "a host under a controller reads it")
+    )]
+    pub(crate) fn reach_standing(&self, object: &Arc<dyn Worker>) -> Option<(WorkerId, Reach)> {
+        let held = self.held.read();
+        let row = *held.by_object.get(&place_of(object))?;
+        let (_, laid) = held.objects.get(&row)?;
+        Some((row, Reach::of(&laid.remainder)))
     }
 
     /// The registry's id of the object that stands for `row`. For a row
@@ -1373,12 +1409,15 @@ impl<G: Generation> Objects<G> {
         // The one cache the object's HTTP client comes from: the found
         // clients for a row the host's own discovery made, where the host
         // handed them, else the host's own where the row dials over HTTP. A
-        // row states no pool and no HTTP version of its own.
+        // row states no pool of its own. It states the HTTP version its
+        // worker answered, and a cache built for HTTP/2 upstreams dials by
+        // it: the host's own switch stands over the row's word.
         let found_clients = self.found_clients.as_ref().filter(|_| found);
         let host_clients = || self.http_clients.as_ref().filter(|_| dials_http(row));
         if let Some(clients) = found_clients.or_else(host_clients) {
-            match clients.get(&HttpPoolConfig::default(), false) {
-                Ok(client) => worker = worker.http_client(client),
+            let http2 = clients.upstream_http2() && answers_http2(row);
+            match clients.get(&HttpPoolConfig::default(), http2) {
+                Ok(client) => worker = worker.http_client(client).http2(http2),
                 Err(reason) if found_clients.is_some() => warn!(
                     worker = ?row.id,
                     reason,
@@ -1652,12 +1691,14 @@ impl Objects<Members> {
     /// ask is one read. A generation keeps what its first ask read for as
     /// long as it stands, and a membership change publishes another.
     ///
-    /// A fact these lists carry does not move within a row's life: every
-    /// registration path starts another life where the image bit or a
-    /// demand fact differs, which publishes. A raw store write that moves
-    /// either in place publishes where a cut laid whole lays the row
-    /// again: its new object takes the standing one's place in the
-    /// registry.
+    /// A fact these lists carry moves within a row's life: a registration
+    /// that states another image bit or another demand fact changes the
+    /// row in place. The holder then lays the row's new object in the
+    /// standing one's place in the registry, which publishes a generation,
+    /// and that generation's first ask reads the facts as written. So the
+    /// first decision behind the write's answer reads them, and the store
+    /// publishes nothing for the write. A raw store write that moves either
+    /// publishes where a cut laid whole lays the row again.
     ///
     /// A member the holder holds no row's object for is left out of the
     /// lists and counted ([`Self::unstated`]). So every worker lent states

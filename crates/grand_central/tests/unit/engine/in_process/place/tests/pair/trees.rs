@@ -382,3 +382,105 @@ fn a_pair_one_side_of_which_holds_a_tree_is_hashed_at_its_making() {
         assert_eq!(held, [walker], "{side:?}");
     }
 }
+
+/// A host that lends no tree: an index of cache events that holds no
+/// block, and its size of the model's blocks where it states one. A
+/// served controller lends a pair's sides so ahead of any stored block.
+struct NoTree(Arc<kv_index::ChainIndex>, Option<u32>);
+
+impl CacheIndexes for NoTree {
+    fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {
+        Some(Arc::clone(&self.0) as Arc<dyn CacheIndex>)
+    }
+
+    fn block_size(&self, _: &str) -> Option<u32> {
+        self.1
+    }
+}
+
+/// The pairs three requests of `prompts` are placed on, in order, under
+/// the pair presets with a view of `page` tokens a block and a host that
+/// lends no tree and states `size` ([`NoTree`]). Each pair stays in flight,
+/// and each of its workers holds one request more by its host's count.
+fn pairs_lent_no_tree(size: Option<u32>, page: u32, prompts: [&[u32]; 3]) -> [(usize, usize); 3] {
+    let pair = PolicySpec::pair_presets("cache_aware", "cache_aware");
+    let mut document = pair.expect("the pair presets");
+    document.generation = 1;
+    document.view.block_size = Some(page);
+    let engine = hosted(engine_of(&document));
+    let lists = Lists::of(2, 2);
+    let index = Arc::new(kv_index::ChainIndex::new());
+    for worker in lists.prefills.iter().chain(lists.decodes.iter()) {
+        index.intern_worker(worker.url()).expect("a number");
+    }
+    engine.affinity().set_indexes(Arc::new(NoTree(index, size)));
+    let classes = lists.every();
+    let mut in_flight = Vec::new();
+    prompts.map(|tokens| {
+        let request = PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(tokens),
+                ..Prompt::NONE
+            },
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        };
+        let mut placement = engine.place(&request).expect("a placement");
+        let (prefill, decode) = lists.places(&placement);
+        placement.sent(Side::Prefill);
+        placement.sent(Side::Decode);
+        lists.prefills[prefill].increment_load();
+        lists.decodes[decode].increment_load();
+        in_flight.push(placement);
+        (prefill, decode)
+    })
+}
+
+/// Under a host that lends no tree a pair's side is held to its worker by
+/// the record of sent prefixes, at the whole blocks its prompt was hashed
+/// by: the host's size of the model, and the view's where the host states
+/// none. Hashed by blocks of 16 tokens, a prompt of 48 sent three times
+/// stays on its first pair, and so do three prompts of 80 that share their
+/// first 48. Hashed by blocks of 64, the prompt of 48 holds no whole block
+/// and has no key, and the prompts of 80 share no block. The second pair
+/// is then the two other workers, by load, as it is under every size for
+/// three prompts that share nothing.
+///
+/// The classic policy reads its tree by the configured page alone, the
+/// view's size here, and stores a prompt's whole pages
+/// (`model_gateway/src/policies/cache_aware.rs`). The two answer alike
+/// where the host's size is the page, and where the host states none.
+/// Where the two sizes differ they part, which is a stated limit: under a
+/// size of 16 and a page of 64 this side sticks where classic goes by
+/// load, and under 64 and 16 the reverse.
+#[test]
+fn a_pairs_side_lent_no_tree_sticks_by_the_whole_blocks_its_prompt_was_hashed_by() {
+    let run = |first: u32, count: u32| -> Vec<u32> { (first..first + count).collect() };
+    let headed = |tail: u32| [run(1, 48), run(tail, 32)].concat();
+    let one = run(1, 48);
+    let heads = [run(1, 80), headed(2_001), headed(3_001)];
+    let apart = [run(1, 48), run(1_001, 48), run(2_001, 48)];
+    // The host's size of the model, the view's, and whether the record
+    // holds a prompt to its pair.
+    let rows = [
+        (Some(16), 16, true),
+        (Some(16), 64, true),
+        (Some(64), 16, false),
+        (Some(64), 64, false),
+        (None, 16, true),
+        (None, 64, false),
+    ];
+    let others = |(prefill, decode): (usize, usize)| (1 - prefill, 1 - decode);
+    for (size, page, sticks) in rows {
+        let again = pairs_lent_no_tree(size, page, [&one[..]; 3]);
+        let shared = pairs_lent_no_tree(size, page, heads.each_ref().map(Vec::as_slice));
+        for (frame, pairs) in [("one prompt", again), ("a shared head", shared)] {
+            if sticks {
+                assert_eq!(pairs, [pairs[0]; 3], "{size:?}, {page}: {frame}");
+            } else {
+                assert_eq!(pairs[1], others(pairs[0]), "{size:?}, {page}: {frame}");
+            }
+        }
+        let spread = pairs_lent_no_tree(size, page, apart.each_ref().map(Vec::as_slice));
+        assert_eq!(spread[1], others(spread[0]), "{size:?}, {page}: by load");
+    }
+}

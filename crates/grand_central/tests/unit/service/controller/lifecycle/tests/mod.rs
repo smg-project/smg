@@ -22,11 +22,11 @@ use super::{
     class, dispatch, dispatched, outcome, reason, release, released, side, tells, told, OwnFailed,
 };
 use crate::{
-    document::spec::{AppliedSpec, PolicySpec},
+    document::spec::{AppliedSpec, Assignment, PolicySpec, Recovery, RulePlaced},
     engine::{
         decision::{Decision, Pair, Target, Targets},
         framework::{Picker, TieBand},
-        sticky_sessions::SessionVerdict,
+        sticky_sessions::{SessionRule, SessionSides, SessionVerdict},
         view::{Candidate, Health, Phase, RequestFacts, Role, Session, WireModes, WorkerId},
         Constraints, PoolFacts, Scratch,
     },
@@ -61,6 +61,19 @@ const A: GatewayId = GatewayId(11);
 const B: GatewayId = GatewayId(12);
 /// The session of the keyed leases.
 const KEY: Session = Session::from_raw(41);
+/// The sessions rule under which a case claims a key itself, at the
+/// engine's table: the cases' documents state none. Its keys idle out
+/// after an hour: an entry such a claim makes ends then, and no key of
+/// these cases leaves the table before.
+const IDLES: SessionRule = SessionRule {
+    assignment: Assignment::Delegate,
+    inflight_cap: 0,
+    ttl_micros: Some(3_600_000_000),
+    sweep_micros: 60_000_000,
+    recovery: Recovery::Original,
+    rule_placed: RulePlaced::Told,
+    sides: SessionSides::Any,
+};
 /// The lease whose release the hearing stage panics at.
 const BURSTS: u64 = 99;
 

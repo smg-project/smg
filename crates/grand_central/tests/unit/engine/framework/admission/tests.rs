@@ -702,8 +702,9 @@ fn a_judgment_between_two_lines_writes_reads_them_one_restate_apart() {
     assert_eq!(room.lines.judge(&request(-100)), held, "14 and 7, over 20");
     // The next report lowers the first line to 7 and raises the second to
     // its limit of 20: the request fits the first then, and not the
-    // second. A request is judged inside each line's write, and at each
-    // line's read as the latch is set.
+    // second. A request is judged inside each line's write, at each
+    // line's read as the latch is set, and at the log's read of the
+    // second line, whose crossing the restate says.
     let judged = Rc::new(RefCell::new(Vec::new()));
     let (lines, inside) = (Arc::clone(&room.lines), Rc::clone(&judged));
     between(move || inside.borrow_mut().push(lines.judge(&request(-100))));
@@ -713,7 +714,7 @@ fn a_judgment_between_two_lines_writes_reads_them_one_restate_apart() {
     drop(BETWEEN.with(RefCell::take));
     // Inside the first line's write both lines read as they stood. Inside
     // the second's the first reads 7, and the second reads 12 still.
-    assert_eq!(*judged.borrow(), [held, passed, held, held]);
+    assert_eq!(*judged.borrow(), [held, passed, held, held, held]);
     assert_eq!(room.lines.judge(&request(-100)), held, "the second, at 20");
 }
 

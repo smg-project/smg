@@ -42,7 +42,7 @@ use tracing::{debug, info};
 use crate::{
     admin::worker_service::WorkerService,
     config::{validation::ConfigValidator, ParserChoice, RouterConfig},
-    middleware::{AuthConfig, TokenBucket},
+    middleware::{scheduler::settings_from_config, AuthConfig, TokenBucket},
     observability::inflight_tracker::InFlightRequestTracker,
     policies::{kv_index::event_monitor::KvEventMonitor, EngineCaches, PolicyRegistry},
     rate_limit::RateLimitManager,
@@ -106,7 +106,8 @@ impl std::error::Error for AppContextBuildError {}
 /// follows the controller's worker list on that link's channel, and which
 /// keeps the reader of the policy specs the controller pushes over it
 /// ([`LinkKeeper::read_pushes`]). Dropped unstopped, the keeper ends
-/// without a wait. The crate's client builds on Linux and macOS (the
+/// without a wait, and empties the cell the gateway's requests ask
+/// through. The crate's client builds on Linux and macOS (the
 /// manifest says why). On any other target no such thing exists, and the
 /// validator refuses a controller's address there.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1188,7 +1189,7 @@ impl AppContextBuilder {
         }
         // PD dispatch waits here, not in the decode engine's queue, when the
         // pair's running window is full.
-        pd_admission::set_pd_admission_wait_secs(config.pd_admission_wait_secs);
+        pd_admission::configure(config.pd_admission_wait_secs, config.disable_pd_admission);
         self.worker_monitor = Some(monitor);
         Ok(self)
     }
@@ -1205,6 +1206,19 @@ impl AppContextBuilder {
     ///
     /// A document that is refused ends the start with the refusal's own
     /// words, before a store is opened and before the gateway listens.
+    ///
+    /// A document that reads a request's priority band ends the start too
+    /// where the priority scheduler's settings are not read, with that
+    /// scheduler on or off. An admission that is on and states a line
+    /// judges a request by its band, under log-only as well: one of
+    /// limits alone reads no band. A binding that matches by a priority
+    /// takes a request by it. This gateway reads a band's class by those
+    /// settings. The refusal names such an admission, or with none the
+    /// first such binding's field, and the settings' own fault: the
+    /// field, its value, which is the file's path for a fault of the file,
+    /// and the reason. It stands ahead of the document's check. Under any
+    /// other document this test ends no start, and the policy registry
+    /// says in one warning that every request is in band 0.
     ///
     /// The classic policies stay in place with the option off, and with it
     /// on in a gateway whose every router is one provider's
@@ -1261,6 +1275,22 @@ impl AppContextBuilder {
         let document = config
             .policy_document_in_force_over(stages)
             .map_err(|refused| format!("Grand Central: {refused}"))?;
+        // A spec that reads a request's band needs one this gateway can
+        // state: an admission that is on and states a line reads it, and
+        // so does a binding that matches by a priority. An admission of
+        // limits alone holds no request and reads none. The scheduler's
+        // settings are read here for that one question.
+        let mut admissions = document.admissions.iter();
+        let on = admissions.find(|(_, admission)| admission.enabled && !admission.lines.is_empty());
+        let on = on.map(|(name, _)| format!("admissions.{name}.enabled = true"));
+        let mut bindings = document.bindings.iter();
+        let banded = bindings.position(|binding| binding.matcher.priority.is_some());
+        let banded = banded.map(|at| format!("bindings[{at}].match.priority"));
+        if let Some(reads) = on.or(banded) {
+            settings_from_config(config).map_err(|unread| {
+                format!("Grand Central: {reads} needs a request's priority band, and this gateway reads none: {unread}")
+            })?;
+        }
         let checked = config.hosted_policy(&document, stages);
         let spec = checked.map_err(|refused| format!("Grand Central: {refused}"))?;
         // A hash entry keys a pair's side at the view's boundaries by the
@@ -1538,6 +1568,9 @@ impl AppContextBuilder {
             // made, as the start's own spec is.
             let stages = stages.unwrap_or_else(|| config.stage_table(None));
             let denied = config.denied_view_headers().map(str::to_owned);
+            // Where an answer names a worker this gateway's own circuit
+            // breaker refuses, the link says the gateway's veto of it.
+            keeper.link().say_breaker_vetoes();
             // The registry's cell is the keeper's: a request's ask of the
             // controller goes through the link, and names each worker by
             // the holder's record. The keeper empties it where it stops.

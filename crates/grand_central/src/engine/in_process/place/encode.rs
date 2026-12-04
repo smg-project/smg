@@ -71,7 +71,7 @@ use crate::{
     engine::{
         framework::{EncodeItems, EncodePlaced, PAIR_CANARIES},
         in_process::Loaded,
-        prefills_full, EncodeLists, WorkerLists,
+        prefills_full, EncodeLists, PairLists, WorkerLists,
     },
     tracking::{Encoders, Placement},
 };
@@ -290,7 +290,12 @@ pub(super) fn place<'a>(
         // Under a document none of whose pickers takes turns no call is
         // held ahead: one read of the build's mark, and the asks at once.
         if engine.document.spec.engine().some_take_turns() {
-            return held_first(engine, request, lists, items, call);
+            // A request that lends a cell with its rule has an instance of
+            // its own: one that lends none runs the lines it ran.
+            if request.admits_kept.is_some() {
+                return held_first::<true>(engine, request, lists, items, call);
+            }
+            return held_first::<false>(engine, request, lists, items, call);
         }
         return asks::<true, false>(engine, request, lists, items, &request.lists, call);
     }
@@ -312,20 +317,63 @@ pub(super) fn place<'a>(
 /// turn of a list of the pair ([`asks_turnless`]). The hold's time is the
 /// request's, as a pair's is ([`pair::Ahead::of`]). Out of line: a request
 /// with no rule runs none of it.
+///
+/// Under `LENT` the request lends a cell with its rule: it is held to the
+/// places the cell keeps of the pair's two lists, and marked by the cell's
+/// word of them ([`pair::kept_held`]). Where that word is that nobody the
+/// rule takes can be paired, its first decision takes no turn of a list
+/// of the pair, as with no cell. The request that fills the cell asks the
+/// rule there, and that time is its own, as the hold's is. A request that
+/// lends none has the other instance, which holds no line of the cell's.
 #[inline(never)]
-fn held_first<'a>(
+fn held_first<'a, const LENT: bool>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
     lists: &EncodeLists<'_>,
     items: EncodeItems<'_>,
     call: &mut Call,
 ) -> Result<Placement<'a>, Unplaced> {
+    if LENT {
+        if let Some(kept) = pair::kept_held(engine, request, &lists.pair, call) {
+            if kept.takes_of_both {
+                call.named = super::Named::ByRule;
+            }
+            return held_asks(engine, request, lists, items, kept.held, kept.nobody, call);
+        }
+    }
     let ahead = pair::Ahead::of(engine, request, &lists.pair, call);
     if ahead.takes_of_both {
         call.named = super::Named::ByRule;
     }
-    let Some(pair) = ahead.held(&lists.pair) else {
-        if ahead.nobody {
+    held_asks(
+        engine,
+        request,
+        lists,
+        items,
+        ahead.held(&lists.pair),
+        ahead.nobody,
+        call,
+    )
+}
+
+/// The asks of a held call ([`held_first`]): over the three lists with
+/// the places its hold kept beside the pair's two, or over `lists` as
+/// they stand where it kept none. Where it kept none because nobody the
+/// rule takes can be paired (`nobody`), the call's first decision takes
+/// no turn of a list of the pair ([`asks_turnless`]). Laid into each of
+/// its sites.
+#[inline(always)]
+fn held_asks<'a>(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+    lists: &EncodeLists<'_>,
+    items: EncodeItems<'_>,
+    pair: Option<PairLists<'_>>,
+    nobody: bool,
+    call: &mut Call,
+) -> Result<Placement<'a>, Unplaced> {
+    let Some(pair) = pair else {
+        if nobody {
             return asks_turnless(engine, request, lists, items, call);
         }
         return asks::<true, false>(engine, request, lists, items, &request.lists, call);

@@ -22,7 +22,9 @@
 //! limit, as one restate left the two. No request walks a pool, and a
 //! request outside those bands reads nothing. Under `log-only` the engine
 //! counts what it would hold and holds no request. Under `enforce` it
-//! holds one, by the words of the admission's hold ([`Hold`]).
+//! holds one, by the words of the admission's hold ([`Hold`]). A line's
+//! turn is written to the log by the restate that finds it ([`edges`]),
+//! and never by a request.
 //!
 //! **A send against a restate.** A send is told to the side's count of
 //! sends first and added here second, and a restate takes what was added
@@ -134,6 +136,7 @@ use crate::{
 };
 
 pub(crate) mod booked;
+mod edges;
 
 pub(crate) use booked::{Hold, DECODES, FIRST};
 
@@ -599,15 +602,16 @@ impl Lines {
     /// ends here. A request may mark a line while this pass runs
     /// ([`Self::fits`]), and the pass writes neither word over a mark
     /// that set its flag. It stores a line's flag only where its own
-    /// word differs from the flag it read, by an exchange from that
-    /// value: one that fails found a mark, and the line counts as
-    /// crossed. Behind its open it reads the flags once more, and closes
-    /// the latch where one is set.
+    /// word differs from the flag it read: where the two agree it stores
+    /// nothing, so a mark laid behind that read stands. Behind its open
+    /// it reads the flags once more, and closes the latch where one is
+    /// set.
     fn latched(&self) {
         let mut crossed = false;
         for (rule, sums) in self.rules.iter().zip(&self.sums) {
-            // The flag is read ahead of the line: a mark laid behind this
-            // read is found by the exchange below.
+            // The flag is read ahead of the line: where the pass's word is
+            // the flag it read, it stores nothing, and a mark laid behind
+            // this read stands.
             let was = sums.crossed.load(Relaxed);
             let (used, limit) = self.used(rule, sums);
             let mut is = sums.workers.load(Relaxed) == 0
@@ -617,7 +621,10 @@ impl Lines {
                     used >= limit
                 };
             // Beside this pass a request alone writes the flag, and it only
-            // sets it: an exchange that fails found its mark.
+            // sets it: the exchange fails only where the pass sets a flag
+            // that a mark set first, and its arm changes nothing then. It
+            // is the guard against a later writer that clears a flag: the
+            // line counts as crossed for this pass.
             if is != was
                 && sums
                     .crossed
@@ -761,6 +768,8 @@ struct Known {
     model: Box<str>,
     lines: Arc<Lines>,
     lists: [Vec<Listed>; 2],
+    /// What the log last said of each line ([`Lines::say`]).
+    said: Box<[edges::Said]>,
 }
 
 /// What the restates keep, under one lock that no request waits for
@@ -880,6 +889,7 @@ impl Admitted {
             model: model.into(),
             lines: Arc::clone(&lines),
             lists: Default::default(),
+            said: vec![edges::Said::default(); of.rules.len()].into(),
         });
         Some(lines)
     }
@@ -1084,8 +1094,14 @@ impl Admitted {
                 held.restate(*key, now_micros, self.max_age_micros);
             }
         }
-        for known in known.iter() {
+        for known in known.iter_mut() {
             known.lines.latched();
+            // A line's turn is said here, where every restate ends, and
+            // under the restates' lock: its turns reach the log in order.
+            if let Some(admission) = self.admissions.get(known.admission) {
+                let (lines, said) = (&known.lines, &mut known.said);
+                lines.say(said, &admission.name, &known.model);
+            }
         }
     }
 

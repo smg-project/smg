@@ -945,9 +945,9 @@ fn the_worker_rows_page_states_the_bounds_of_its_table_as_the_crate_holds_them()
             table.join("\n")
         ));
     }
-    // The weights a row is charged by the store's measure: each sentence
-    // whole, at its line's end. A number, a unit or a condition that moves
-    // fails it.
+    // The weights a row is charged by the store's measure: each text whole,
+    // at the end of a list item, which is read with the lines that continue
+    // it. A number, a unit or a condition that moves fails it.
     let weights = [
         format!(
             "Its numbers weigh {} bytes, and each text it counts weighs its bytes and {} more.",
@@ -965,11 +965,20 @@ fn the_worker_rows_page_states_the_bounds_of_its_table_as_the_crate_holds_them()
             grouped(WorkerFacts::PRIORITY),
             grouped(WorkerFacts::DRAIN_WINDOW)
         ),
+        format!(
+            "- A row that states the HTTP version its worker answered weighs {} bytes more.",
+            grouped(WorkerFacts::HTTP_VERSION)
+        ),
     ];
+    let items: Vec<String> = prose(&page)
+        .into_iter()
+        .filter(|read| read.item)
+        .map(|read| format!("- {}", read.text))
+        .collect();
     lost.extend(
         weights
             .into_iter()
-            .filter(|said| !page.lines().any(|line| line.ends_with(said.as_str()))),
+            .filter(|said| !items.iter().any(|item| item.ends_with(said.as_str()))),
     );
     assert!(
         lost.is_empty(),

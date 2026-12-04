@@ -45,7 +45,7 @@ use smg_worker::{
     settings::{
         RegistrationSettings, RetryConfig, UnhealthyRemovalScope, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     },
-    worker::HealthCheckConfig,
+    worker::{ConnectionMode, HealthCheckConfig, WorkerSpec},
     workflow::{
         find_workers_by_url, RegistrationGates, WorkerKind, WorkerRegistrationWorkflowData,
         WorkerRemovalRequest, WorkerRemovalWorkflowData, WorkflowHost,
@@ -79,13 +79,19 @@ type Removal = WorkerRemovalWorkflowData<Jobs>;
 /// dropped, and no row reads them. The other is `timing`: a found worker
 /// is left alone for its delay, and is then polled every check interval
 /// until its timeout.
-/// The rest is fixed here. A worker that speaks HTTP is dialed over
-/// HTTP/1.1. Its row states the worker crate's default health checks where
-/// its registration states none.
+/// The rest is fixed here. A worker's row states the worker crate's
+/// default health checks where its registration states none.
+///
+/// A registration finds the HTTP version of a worker whose address states
+/// `http://`, as a gateway's does under its HTTP/2 switch: it probes
+/// HTTP/2 by prior knowledge beside HTTP/1.1, and the row states what the
+/// worker answered. An address that states no scheme is probed over
+/// HTTP/1.1 alone ([`probed`]). The controller has no such switch of its
+/// own. Each host that follows the row dials by it under its own.
 fn settings(overload: OverloadThresholds, timing: StartTiming) -> RegistrationSettings {
     let health = HealthCheckConfig::default();
     RegistrationSettings {
-        upstream_http2: false,
+        upstream_http2: true,
         health_check_timeout_secs: health.timeout_secs,
         startup_timeout_secs: timing.timeout_secs,
         startup_delay_secs: timing.delay_secs,
@@ -106,9 +112,28 @@ fn settings(overload: OverloadThresholds, timing: StartTiming) -> RegistrationSe
     }
 }
 
+/// `spec` as a controller's registration probes it. An address that states
+/// no scheme is probed for HTTP and for gRPC together, and HTTP takes the
+/// worker where its probe is answered. A gRPC server answers the probe of
+/// HTTP/2 by prior knowledge with a status of success, so that probe would
+/// take a gRPC worker for an HTTP one. Such an address is probed over
+/// HTTP/1.1 alone, as it was before a registration found the version: its
+/// spec declares that version, and its row states HTTP/1.1 where the worker
+/// speaks HTTP. A spec that declares a version keeps its own.
+fn probed(mut spec: WorkerSpec) -> WorkerSpec {
+    if spec.http_pool.http2.is_none() && ConnectionMode::from_url(&spec.url).is_none() {
+        spec.http_pool.http2 = Some(false);
+    }
+    spec
+}
+
 /// The HTTP clients a controller dials a found worker with, at its
-/// registration and behind it: over HTTP/1.1, with the client identity and
-/// the private CAs of `dial` where the start gave any.
+/// registration and behind it, with the client identity and the private
+/// CAs of `dial` where the start gave any. They are not built for HTTP/2
+/// upstreams. A registration whose probe was answered over HTTP/2 keeps
+/// the prior-knowledge client, and its own reads of that worker go over
+/// it. The object that stands for the worker's row is dialed over
+/// HTTP/1.1.
 pub(super) fn clients(dial: &ClientTls) -> WorkerHttpClientCache {
     WorkerHttpClientCache::new(WorkerHttpClientSettings {
         client_identity: dial.identity().map(<[u8]>::to_vec),
@@ -296,7 +321,7 @@ impl JobHost for Jobs {
                     return Err(format!("the registration ended ahead of its dial: {why}"));
                 }
                 let mut data = Registration::new(
-                    (**spec).clone(),
+                    probed((**spec).clone()),
                     mode.clone(),
                     Arc::clone(self),
                     asker.clone(),
