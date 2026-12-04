@@ -32,6 +32,13 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   block: `messages.1.content.0.tool_use.input: Input should be a valid dictionary (the tool_use
   block toolu_... for calc carries an array)`, so a caller who replays a streamed answer sees which
   block and what it carries.
+- A batch of more than 2,048 prompts is refused with the code `array_above_max_length`: the
+  `prompt` of a `CompletionRequest` given as an array of texts or of token id arrays, the `input`
+  of an `EmbeddingRequest` given as an array of strings, of token id arrays or of objects, and the
+  `input` of a `ClassifyRequest` given as an array of strings or of token id arrays. One array of
+  token ids is one prompt and takes no such bound. Each prompt of a batch is one more prompt the
+  workers serve (on the gRPC router its own request to a worker), so the bound settles how many
+  prompts one batch can ask of the workers.
 
 ### Added
 
