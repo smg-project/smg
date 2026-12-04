@@ -121,10 +121,9 @@ pub(in crate::engine) struct InForce {
     /// Under a sessions rule beside which no stage and no count of sends
     /// takes a word on a lease, such a pick of a whole pass costs its
     /// request no lease either ([`super::single::issued`]), and a place one
-    /// pick decided is its request's whole answer where its worker reads
-    /// ready a second time ([`super::single::still_ready`]). Where it does
-    /// not, the pick is noted and takes its lease. A decision asks it by the
-    /// table's word of its pick ([`Self::hears_leases_of`]).
+    /// pick decided is its request's whole answer, with no second read of
+    /// its worker. A decision asks it by the table's word of its pick
+    /// ([`Self::hears_leases_of`]).
     hears_beside_table: EventSet,
     /// Whether a place one pick decided may not be the whole of what the
     /// document asks of its request: a stage, a count of sends or the
@@ -133,7 +132,6 @@ pub(in crate::engine) struct InForce {
     /// once, here: a place tests this word once, and under a document that
     /// asks neither it is the whole answer behind that test. Under one whose
     /// table alone takes a word, a place is the whole answer all the same
-    /// where its worker reads ready a second time
     /// ([`Self::hears_beside_table`]).
     pub(super) leases_or_samples: bool,
     /// Whether a count of sends is all that takes a word of a lease under
@@ -395,6 +393,22 @@ pub(super) enum SingleFirst {
     /// target source ([`AppliedSpec::names_target`]), and the request's
     /// number is read ahead of a decision.
     Target,
+    /// Whether the request states a key of its place's sessions rule,
+    /// ahead of the request's maker. One pick decides every single place
+    /// the document names for a request that states none
+    /// ([`Engine::singles_alone_unkeyed`](crate::engine::Engine::singles_alone_unkeyed)),
+    /// the session table alone takes a word of a lease
+    /// ([`InForce::hears_beside_table`]), and the document keeps no sample.
+    /// The table has no word for a request that states no key, so its pick
+    /// is the whole of what the document asks of it, and nothing of it is
+    /// built. A request that states a key is its rule's: it is made with
+    /// the key that test derived, and decided. A request that is not plain,
+    /// or that states a route's rule, is asked a decision.
+    ///
+    /// It stands between the two words beside it: the call's out-of-line
+    /// arm reads the three by one comparison with the middle one
+    /// (`place::first_ahead`).
+    Key,
     /// The request's place by its picker's draw of two rows, ahead of the
     /// request's maker: that draw decides every single place the document
     /// names ([`Engine::singles_drawn`](crate::engine::Engine::singles_drawn)),
@@ -518,6 +532,11 @@ impl InForce {
             SingleFirst::Place
         } else if draws && (engine.singles_drawn() || drawn_by_request) {
             SingleFirst::Drawn
+        } else if !samples
+            && !hears_beside_table.intersects(EventSet::LEASE)
+            && engine.singles_alone_unkeyed()
+        {
+            SingleFirst::Key
         } else {
             SingleFirst::Decision
         };

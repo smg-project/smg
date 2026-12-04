@@ -379,10 +379,10 @@ pub(crate) fn waited_past_timeout(
     (waited > timeout).then_some(waited)
 }
 
-/// The wait of a pair that an admission holds, as the stage awaits it in
-/// its pair mode and in its encode mode: the hold of the next ask, and the
-/// pair's acceptance stamp moved on by the wait. A ticket's time is no
-/// part of the queue bound.
+/// The wait of a request that an admission holds, as the stage awaits it
+/// in each of its modes: the hold of the next ask, and the request's
+/// acceptance stamp moved on by the wait. A ticket's time is no part of
+/// the queue bound.
 async fn held_turn(
     turn: placement::Turning,
     accepted: Option<Instant>,
@@ -738,7 +738,7 @@ impl WorkerSelectionStage {
                     )
                 } else {
                     let decider = own.decider(&self.policy_registry);
-                    let answer = match &decider {
+                    let mut answer = match &decider {
                         // Under a controller the request is asked, by its
                         // plain facts and no rule of this stage: no rule
                         // crosses in a frame. A request its route pins to a
@@ -771,13 +771,10 @@ impl WorkerSelectionStage {
                     };
                     // The one selection, handed the answer: it holds the
                     // answer to the stage's rules over the pool as it
-                    // stands behind the wait. Where the gateway's own
-                    // engine decides, a request an admission holds waits
-                    // for its turn here and is asked again with its
-                    // ticket. No check of the queue bound stands behind
-                    // that wait: a ticket's time is no part of the bound.
-                    let lends = matches!(decider, placement::Decider::Here(_));
-                    let (mut answer, mut hold) = (answer, placement::RequestHold::default());
+                    // stands behind the wait. A request an admission holds
+                    // waits for its turn here, whoever decides, and is
+                    // asked again with its ticket.
+                    let mut hold = placement::RequestHold::default();
                     loop {
                         let selected = self.select_regular(
                             model_id,
@@ -795,15 +792,47 @@ impl WorkerSelectionStage {
                             caller,
                             own,
                             answer.take(),
-                            lends.then_some(&hold),
+                            Some(&hold),
                         );
                         let Some(turn) = placement::turn(hold) else {
                             break selected;
                         };
-                        // Nothing of the ask waits with the request: the
-                        // stage's future keeps the wait alone.
                         drop(selected);
-                        hold = turn.await?;
+                        // The wait, and a controller's ask behind it, are a
+                        // held request's alone. They run in a future of
+                        // their own, made at a hold: the stage's future
+                        // keeps one pointer to it, and a request that is
+                        // not held makes none. A ticket's time is no part
+                        // of the queue bound, which that ask checks: the
+                        // acceptance stamp moves on by it ([`held_turn`]).
+                        // The ask is lent the hold, and no frame states a
+                        // ticket yet. Its answer falls where the request
+                        // is held past the bound, and its lease is given
+                        // up.
+                        let turned = Box::pin(async {
+                            let (hold, accepted) = held_turn(turn, accepted).await?;
+                            let placement::Decider::Controller(asking) = &decider else {
+                                return Ok((hold, accepted, None));
+                            };
+                            let ask = asking.ask(
+                                &self.worker_registry,
+                                model_id,
+                                RoutingPool::GrpcPipelineRegular,
+                                wire,
+                                &PlacementInputs {
+                                    hold: Some(&hold),
+                                    ..inputs.placement(None)
+                                },
+                                caller().limited(context_requirements.output_tokens()),
+                            );
+                            let answer = ask.await;
+                            let expired = accepted.and_then(|at| self.refuse_if_expired(ctx, at));
+                            if let Some(refused) = expired {
+                                return Err(refused);
+                            }
+                            Ok((hold, accepted, Some(answer)))
+                        });
+                        (hold, accepted, answer) = turned.await?;
                     }
                 };
                 match selected {
@@ -821,11 +850,10 @@ impl WorkerSelectionStage {
                 }
             }
             WorkerSelectionMode::PrefillDecode => {
-                // Where the gateway's own engine decides, a pair an
-                // admission holds waits for its turn ahead of the prefill
-                // admission, and is asked again with its ticket. A
-                // ticket's time is no part of the queue bound: the
-                // acceptance stamp moves on by it ([`held_turn`]).
+                // A pair an admission holds waits for its turn ahead of the
+                // prefill admission, whoever decides, and is asked again
+                // with its ticket. A ticket's time is no part of the queue
+                // bound: the acceptance stamp moves on by it ([`held_turn`]).
                 let mut hold = placement::RequestHold::default();
                 let (pair, guard) = loop {
                     // Made of the request's inputs for each ask, with who
@@ -1645,16 +1673,14 @@ impl WorkerSelectionStage {
         (own.0.is_some() && wire.is_none()).then(|| own.decider(&self.policy_registry))
     }
 
-    /// Whether a pair's first selection is lent its request's hold: where
-    /// the gateway's own engine decides, which alone issues a ticket this
-    /// stage can wait on. A pair pinned to a wire is lent one too: the
-    /// gateway's engine places it. A gateway that started no engine reads
-    /// the registry's engine and no more.
+    /// Whether a pair's selection is lent its request's hold: where the
+    /// gateway runs an engine, whoever decides. A ticket this stage waits
+    /// on is the gateway's own engine's, where it decides the pair. A
+    /// gateway that started no engine reads the registry's engine and no
+    /// more.
     #[inline]
     fn lends_a_pair_hold(&self) -> bool {
-        let own = placement::OwnPlacer(self.policy_registry.engine());
-        let decides = || own.decider(&self.policy_registry);
-        own.0.is_some() && matches!(decides(), placement::Decider::Here(_))
+        self.policy_registry.engine().is_some()
     }
 
     /// The ask of a pair's two workers where a controller decides
@@ -1664,6 +1690,10 @@ impl WorkerSelectionStage {
     /// and the ask goes out ahead of the selection's own narrowing: the
     /// admission's selection holds the answer to each, over the lists as
     /// they stand behind the wait. `None` where the index pairs nothing.
+    ///
+    /// The encode stage makes this ask for a request that carries no item
+    /// ([`Self::admit_encode_prefill_decode_workers`]): such a request is
+    /// its pair alone, and its frame states nothing of an encode request.
     ///
     /// Out of line and cold: a pair that no controller is asked for runs
     /// none of it.
@@ -1729,15 +1759,19 @@ impl WorkerSelectionStage {
     /// makes that call where the engine decides, once a pass of the
     /// admission, and a classic selection never makes it.
     ///
-    /// A gateway under a controller asks it for a request that carries an
-    /// item, here, ahead of the admission, and waits for the answer
-    /// ([`Self::ask_encode`]): the admission selects under its lock and
-    /// waits for nobody. Its first selection places the answer, as the
-    /// request arrives there, and a selection made again behind a wait for
-    /// a slot is the gateway's own. A request with no item is not asked,
-    /// nor is one pinned to a wire. Who decides is read for a request with
-    /// an item alone ([`placement::OwnPlacer::decider`]): one cell for a classic
-    /// gateway, and the controller's under an engine.
+    /// A gateway under a controller asks it here, ahead of the admission,
+    /// and waits for the answer: the admission selects under its lock and
+    /// waits for nobody. A request that carries an item is asked for its
+    /// pair and its items' encoders ([`Self::ask_encode`]). A request with
+    /// no item is its pair alone, and is asked as a pair is
+    /// ([`Self::ask_pd_pair`]). The first selection places the answer, as
+    /// the request arrives there, and a selection made again behind a wait
+    /// for a slot is the gateway's own. A request pinned to a wire is not
+    /// asked. Who decides is read for a request pinned to no wire
+    /// ([`placement::OwnPlacer::decider`]): one cell for a classic
+    /// gateway, and the controller's under an engine. A classic request
+    /// with no item reads that cell once more than its selection does, as
+    /// a classic pair does at the pair stage ([`Self::pair_decider`]).
     async fn admit_encode_prefill_decode_workers(
         &self,
         model_id: &str,
@@ -1751,18 +1785,22 @@ impl WorkerSelectionStage {
         // the ask borrows it.
         let decider;
         let mut answer = None;
-        if !encode_item_hashes.is_empty() && demand.wire.is_none() {
+        if demand.wire.is_none() {
             let own = placement::OwnPlacer(self.policy_registry.engine());
             decider = own.decider(&self.policy_registry);
             if let placement::Decider::Controller(asking) = &decider {
-                let ask = self.ask_encode(
-                    asking,
-                    model_id,
-                    inputs,
-                    encode_item_hashes,
-                    demand,
-                    stated(),
-                );
+                let ask = if encode_item_hashes.is_empty() {
+                    self.ask_pd_pair(asking, model_id, inputs, stated().stated)
+                } else {
+                    self.ask_encode(
+                        asking,
+                        model_id,
+                        inputs,
+                        encode_item_hashes,
+                        demand,
+                        stated(),
+                    )
+                };
                 if let Some(ask) = ask {
                     answer = Some(ask.await);
                 }
@@ -3659,6 +3697,8 @@ impl WorkerSelectionStage {
     /// nowhere else. `answer` is the gateway's controller's, where the
     /// route waited for one ahead of its admission
     /// ([`Self::ask_encode`]): the engine's arm places the request by it.
+    /// The answer for a request with no item is its pair's
+    /// ([`Self::ask_pd_pair`]), and the pair's placement places it.
     ///
     /// The generation is read here, once, and the selection runs over it
     /// ([`Self::encode_selection_over`]).
@@ -3961,7 +4001,12 @@ impl WorkerSelectionStage {
     /// `answer` is the gateway's controller's, where the route waited for
     /// one ([`Self::ask_encode`]): it is handed to the engine's
     /// arm, which a gateway under a controller always takes. A classic
-    /// request's lines read nothing of it.
+    /// request's lines read nothing of it. The answer for a request with
+    /// no item is its pair's ([`Self::ask_pd_pair`]): these lines hand it
+    /// to the pair's placement under their own filter, and a pair the
+    /// filter refuses is passed over ([`placement::AskedPair`]). A gap
+    /// these lines name ahead of the pair is the request's answer, and the
+    /// controller's is dropped unplaced, which gives its lease up.
     ///
     /// Inlined by force into its two callers, where `again` is a constant:
     /// a classic request's lines hold no test of it.
@@ -4235,7 +4280,10 @@ impl WorkerSelectionStage {
             // request that carries no item, and of one the engine placed
             // nobody for.
             || stated().stated,
-            None,
+            // The controller's answer for a request with no item, where
+            // the route asked for its pair. The ask made once more hands
+            // none.
+            answer,
         )
         .map_err(EpdSelectionFailure::Placement)?;
         if again.is_some() {
@@ -6567,6 +6615,106 @@ mod tests {
             served.expect("the controller stops clean");
         }
 
+        /// A controller's shed is the answer of a gRPC single request
+        /// pinned to a wire too: a first attempt that names an adapter,
+        /// and a retry. The worker on the adapter's wire fails the gateway
+        /// until the breaker of the gateway's own object opens. An answer
+        /// that names that worker is then passed over, and the gateway
+        /// says its veto: the worker of the other runtime stands beside
+        /// it. The breaker is reset, so the gateway's own engine would
+        /// place the worker again. Until the veto's end the controller
+        /// answers that worker to this gateway no more, and it sheds a
+        /// request pinned to that wire. The stage answers the shed 503
+        /// under `no_available_workers`: the gateway's own engine is not
+        /// asked.
+        ///
+        /// An answer that comes behind the wait says no veto, and a
+        /// request decided here behind the reset takes the worker. So the
+        /// case opens the breaker and asks again, sixty-four times at
+        /// most. It then asks a retry until one is shed, a thousand times
+        /// at most.
+        #[tokio::test]
+        async fn a_controllers_shed_is_the_answer_of_a_grpc_request_pinned_to_a_wire() {
+            // Boxed: the turns below and the controller they run beside
+            // make a future past the lint's bound.
+            Box::pin(over_two_wires(|app, stage| async move {
+                let workers = app.worker_registry.get_all();
+                let on_wire = workers.iter().find(|worker| worker.url() == ON_WIRE);
+                let on_wire = on_wire.expect("the gateway's own object of the wire's worker");
+                let naming_an_adapter = || {
+                    let body = serde_json::json!({
+                        "model": MODEL,
+                        "text": "Hello",
+                        "lora_path": "an-adapter",
+                    });
+                    ctx_of(&app, body)
+                };
+
+                let first = async {
+                    for _ in 0..64 {
+                        // The worker fails the gateway until its breaker
+                        // opens. A request asked under the open breaker
+                        // is refused, whoever decides it.
+                        let mut failures = 0;
+                        while on_wire.circuit_breaker_can_execute() {
+                            assert!(failures < 64, "the breaker opens");
+                            on_wire.record_circuit_breaker_outcome(false);
+                            failures += 1;
+                        }
+                        let mut ctx = naming_an_adapter();
+                        let refused = stage.execute(&mut ctx).await;
+                        let refused = refused.expect_err("the breaker refuses the wire's worker");
+                        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+                        // The breaker lets the worker through again.
+                        on_wire.reset_circuit_breaker();
+                        let mut ctx = naming_an_adapter();
+                        match stage.execute(&mut ctx).await {
+                            Err(refusal) => return refusal,
+                            // No veto stood yet, or the answer came
+                            // behind the wait.
+                            Ok(()) => {
+                                assert_eq!(selected(ctx.state.workers.take()).url(), ON_WIRE);
+                            }
+                        }
+                    }
+                    panic!("the controller shed none of sixty-four pinned requests");
+                };
+                let first = tokio::time::timeout(Duration::from_secs(10), first)
+                    .await
+                    .expect("a shed of the controller's");
+
+                // A retry is pinned to its retained plan's wire: while the
+                // veto stands the controller sheds it too.
+                let wire = grpc_wire(RuntimeType::Sglang);
+                let retry = async {
+                    for _ in 0..1_000 {
+                        let mut ctx = dispatch_ctx(MODEL, wire);
+                        match stage.reselect(&mut ctx, &retained_plan(&[1, 2, 3])).await {
+                            Err(refusal) => return refusal,
+                            // An answer behind the wait: decided here.
+                            Ok(()) => {
+                                assert_eq!(selected(ctx.workers.take()).url(), ON_WIRE);
+                            }
+                        }
+                    }
+                    panic!("the controller shed none of a thousand retries");
+                };
+                let retry = tokio::time::timeout(Duration::from_secs(10), retry)
+                    .await
+                    .expect("a shed of the controller's");
+
+                for refusal in [first, retry] {
+                    assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
+                    assert_eq!(
+                        error::extract_error_code_from_response(&refusal),
+                        placement::NO_AVAILABLE_WORKERS_CODE
+                    );
+                }
+            }))
+            .await;
+        }
+
         /// The wait for a controller's answer counts against the queue
         /// bound. The controller here hangs, so a request waits the whole
         /// wait, and the bound ends half-way through it: the request
@@ -6583,6 +6731,40 @@ mod tests {
         #[tokio::test]
         async fn a_request_the_controllers_wait_carries_past_the_queue_bound_is_refused() {
             const URL: &str = "grpc://127.0.0.1:8395";
+            carried_past_the_queue_bound(
+                URL,
+                |holder, store| tell_over(store, holder, URL, Role::Single, MODEL, WireModes::GRPC),
+                &serde_json::json!({"model": MODEL, "text": "Hello"}),
+            )
+            .await;
+        }
+
+        /// The wait counts against the queue bound for a first attempt
+        /// pinned to a wire too. The controller is told a worker on the
+        /// adapter's wire and hangs. A request that names an adapter is
+        /// asked of it as any other: it waits the whole wait, and the
+        /// stage refuses it past the bound, under the bound's own code. A
+        /// stage that asked nobody for it would place it on the followed
+        /// worker at once.
+        #[tokio::test]
+        async fn a_pinned_first_attempt_the_wait_carries_past_the_queue_bound_is_refused() {
+            const URL: &str = "grpc://127.0.0.1:8397";
+            carried_past_the_queue_bound(
+                URL,
+                |holder, store| tell_engine(holder, store, URL, "sglang"),
+                &serde_json::json!({"model": MODEL, "text": "Hello", "lora_path": "an-adapter"}),
+            )
+            .await;
+        }
+
+        /// The turns of the two cases above. `tell` tells the controller
+        /// the one worker the gateway follows, at `url`, and each turn
+        /// sends `body`.
+        async fn carried_past_the_queue_bound(
+            url: &str,
+            tell: impl FnOnce(&Objects<Members>, &Arc<MemoryStore>),
+            body: &serde_json::Value,
+        ) {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -6616,8 +6798,8 @@ mod tests {
             let (address, mut readiness, store, holder) =
                 told.await.expect("the controller is bound");
             assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
-            tell_over(&store, &holder, URL, Role::Single, MODEL, WireModes::GRPC);
-            let app = gateway_following(address, URL).await;
+            tell(&holder, &store);
+            let app = gateway_following(address, url).await;
             let stage = stage_of(&app).with_queue_timeout(placement::CONTROLLER_WAIT / 2);
 
             // The controller's one thread is held still: its session
@@ -6634,7 +6816,7 @@ mod tests {
             let held_past = async {
                 loop {
                     let accepted = Some(AcceptedAt::clock_now());
-                    let body = serde_json::json!({"model": MODEL, "text": "Hello"});
+                    let body = body.clone();
                     let mut ctx = prepared_ctx_of(Arc::clone(&app.worker_registry), accepted, body);
                     ctx.input.model_id = MODEL.to_string();
                     let began = Instant::now();

@@ -13,6 +13,8 @@
 //! set-up's answer. No set-up writes a row of the selection metric,
 //! whoever decides it. A set-up states its caller, at the ask and where
 //! its answer is placed.
+//! A set-up that an admission holds waits in its route under a
+//! controller's address too.
 //!
 //! The cases stand on the two targets that build the controller's client.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
@@ -37,11 +39,12 @@ use tokio::sync::Notify;
 use super::*;
 use crate::{
     app_context::worker_follower_tests::{
-        binding_the_tenant_alone, controller_config, link, until, MODEL, PUSHED,
+        binding_the_tenant_alone, controller_config, gateway_no_controller_answers, link, until,
+        MODEL, PUSHED,
     },
     config::types::RouterConfig,
     observability::cache_trace,
-    routers::grpc::backend_client::BasicWorkerBuilder,
+    routers::{common::placement::hold::holding_spec_by, grpc::backend_client::BasicWorkerBuilder},
     tenant::TenantKey,
 };
 
@@ -581,4 +584,27 @@ async fn an_asked_set_up_is_taken_by_the_binding_its_caller_names() {
         unbound().await;
     };
     under_a_controller(&binding_the_tenant_alone("auth:acme"), case).await;
+}
+
+/// A set-up that an admission holds waits in its route under a
+/// controller's address too. Nobody serves the address here, so the ask
+/// finds no answer and the gateway's own engine decides the set-up, lent
+/// its hold. The spec's line reads a load report, and none reaches a
+/// gateway under a controller: the line stands crossed. The set-up takes a
+/// ticket of the gateway's own, whose turn never comes, waits its whole
+/// wait and is answered the hold's 429 with the admission's retry hint.
+#[tokio::test]
+async fn a_set_up_no_controller_answers_waits_its_whole_wait() {
+    let spec = holding_spec_by(true, 300, false);
+    let app = gateway_no_controller_answers(RouterConfig::default(), spec).await;
+    hold_here(&app);
+    let router = Router::new(&app).await.expect("the HTTP router");
+    let asked = Instant::now();
+    let answer = router.select_realtime_worker(MODEL, None, || None).await;
+    let waited = asked.elapsed();
+    let late = answer.expect_err("a held set-up gets no turn");
+    assert_eq!(late.status(), StatusCode::TOO_MANY_REQUESTS);
+    let hint = late.headers().get(RETRY_AFTER);
+    assert_eq!(hint.and_then(|sent| sent.to_str().ok()), Some("3"));
+    assert!(waited >= Duration::from_millis(300), "{waited:?}");
 }

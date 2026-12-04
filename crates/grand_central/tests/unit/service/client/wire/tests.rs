@@ -554,6 +554,7 @@ fn told(decision: Decision, lease: Option<Leased>) -> proto::Decision {
         decision,
         lease,
         encode: None,
+        minted: None,
     }
     .frame();
     let Some(Answer::Decision(told)) = answer.answer else {

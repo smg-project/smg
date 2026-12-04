@@ -230,7 +230,7 @@ It still calls the policy spec "the policy document".
 
 ## Not built yet
 
-- An SMG gateway that asks a standalone service for an encode request that names its worker or carries no item.
+- An SMG gateway that asks a standalone service for an encode request with an item that names its worker.
 
 - An SMG gateway that asks a standalone service for a gRPC pair or encode request at its retry, or held to one runtime and transport.
 
@@ -248,7 +248,9 @@ It still calls the policy spec "the policy document".
 
 - A pair plan beside such a match on the road of an SMG gateway under a standalone service: no case checks that road yet.
 
-- An `overload` block or labels chosen by the request, and a decode profile chosen by it beside a canary.
+- An `overload` block chosen by the request, and a decode profile chosen by it beside a canary.
+
+- Labels chosen by the request under `epd`.
 
 - A canary's decode profile chosen by the request.
 

@@ -20,7 +20,10 @@ use axum::{
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use serial_test::serial;
-use smg::{config::TenantApiKeyEntry, observability::metrics_server::start_metrics_server};
+use smg::{
+    config::TenantApiKeyEntry, observability::metrics_server::start_metrics_server,
+    server::connection_timeouts::ConnectionTimeouts,
+};
 use tower::ServiceExt;
 
 use crate::{
@@ -67,9 +70,15 @@ async fn send_json(
 #[serial(chat_response_row)]
 async fn full_stack_auth_to_metrics_records_only_named_tenant_keys_when_enabled() {
     let handle = recorder();
-    let (metrics_addr, _server) = start_metrics_server(handle, "127.0.0.1".to_string(), 0, None)
-        .await
-        .expect("metrics server binds an ephemeral port");
+    let (metrics_addr, _server) = start_metrics_server(
+        handle,
+        "127.0.0.1".to_string(),
+        0,
+        None,
+        ConnectionTimeouts::disabled(),
+    )
+    .await
+    .expect("metrics server binds an ephemeral port");
 
     let mut config = TestRouterConfig::round_robin(0);
     config.tenant_token_metrics_enabled = true;
@@ -202,9 +211,15 @@ async fn full_stack_auth_to_metrics_records_only_named_tenant_keys_when_enabled(
 #[serial(chat_response_row)]
 async fn full_stack_auth_to_metrics_stays_silent_when_flag_disabled() {
     let handle = recorder();
-    let (metrics_addr, _server) = start_metrics_server(handle, "127.0.0.1".to_string(), 0, None)
-        .await
-        .expect("metrics server binds an ephemeral port");
+    let (metrics_addr, _server) = start_metrics_server(
+        handle,
+        "127.0.0.1".to_string(),
+        0,
+        None,
+        ConnectionTimeouts::disabled(),
+    )
+    .await
+    .expect("metrics server binds an ephemeral port");
 
     let mut config = TestRouterConfig::round_robin(0);
     assert!(!config.tenant_token_metrics_enabled);

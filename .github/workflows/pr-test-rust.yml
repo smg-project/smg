@@ -727,7 +727,7 @@ jobs:
     # so whoever asks for the numbers gets them, whatever the commit changed.
     if: github.event_name == 'workflow_dispatch' && inputs.benchmarks
     runs-on: ${{ vars.SMG_RUNNER_GPU_4 || '4-gpu-h100' }}
-    container: ${{ vars.SMG_CI_GPU_CONTAINER_IMAGE }}
+    container: ${{ vars.SMG_CI_GPU_CONTAINER_IMAGE != '' && fromJSON(format('{{"image":{0},"options":"--ulimit memlock=-1:-1"}}', toJSON(vars.SMG_CI_GPU_CONTAINER_IMAGE))) || '' }}
     continue-on-error: true
     timeout-minutes: 36
     permissions:
@@ -1663,7 +1663,7 @@ jobs:
       servicer_unit_tests: true
       gpu_vendor: amd
       container_image: vllm/vllm-openai-rocm:v0.31.0@sha256:749f6f3f944f12af49966ac523c1f8573e4b229594b541954bd5f879b4496b1f
-      container_options: ${{ vars.SMG_AMD_CONTAINER_OPTIONS || '--device=/dev/kfd --device=/dev/dri --group-add video --ipc=host --shm-size=32g --volume /models:/models --env HF_HOME=/models --env HF_TOKEN' }}
+      container_options: ${{ vars.SMG_AMD_CONTAINER_OPTIONS || '--device=/dev/kfd --device=/dev/dri --group-add video --ipc=host --shm-size=32g --ulimit memlock=-1:-1 --volume /models:/models --env HF_HOME=/models --env HF_TOKEN' }}
     secrets: inherit
 
   # The chat cases against the deprecated Python gRPC servicer
@@ -2031,6 +2031,7 @@ jobs:
       timeout: ${{ matrix.timeout }}
       test_timeout: ${{ matrix.test_timeout || 34 }}
       test_dirs: e2e_test/router
+      pd_scope: "true"
       vllm_kv_backend: ${{ matrix.kv_backend || 'nixl' }}
       # The rank-pin cases read the servicer's per-request line.
       worker_log_filter: info,engine_servicer::request=debug
@@ -2119,6 +2120,7 @@ jobs:
       timeout: 25
       test_dirs: e2e_test/router
       test_filter: "-k TestIGWMixedWorkerClassification"
+      pd_scope: "false"
       provider_api_keys: true
     secrets: inherit
 
@@ -2558,7 +2560,7 @@ jobs:
       && (github.event_name != 'pull_request' || needs.detect-changes.result == 'success')
       && needs.detect-changes.outputs.skip-go-bindings != 'true'
     runs-on: ${{ vars.SMG_RUNNER_GPU_1 || '1-gpu-h100' }}
-    container: ${{ vars.SMG_CI_GPU_CONTAINER_IMAGE }}
+    container: ${{ vars.SMG_CI_GPU_CONTAINER_IMAGE != '' && fromJSON(format('{{"image":{0},"options":"--ulimit memlock=-1:-1"}}', toJSON(vars.SMG_CI_GPU_CONTAINER_IMAGE))) || '' }}
     # 19 min on a quiet host (SGLang setup ~6.5 min, Go ~4 min, tests ~6.5
     # min); under runner contention the setup step reached 10 min and the
     # job was cancelled as the last test passed. Keep ~35% headroom.
@@ -2629,7 +2631,7 @@ jobs:
     needs: [build-wheel, build-go-ffi]
     if: false  # Disabled
     runs-on: ${{ vars.SMG_RUNNER_GPU || 'k8s-runner-gpu' }}
-    container: ${{ vars.SMG_CI_GPU_CONTAINER_IMAGE }}
+    container: ${{ vars.SMG_CI_GPU_CONTAINER_IMAGE != '' && fromJSON(format('{{"image":{0},"options":"--ulimit memlock=-1:-1"}}', toJSON(vars.SMG_CI_GPU_CONTAINER_IMAGE))) || '' }}
     timeout-minutes: 32
     permissions:
       contents: read

@@ -125,7 +125,7 @@ falls back to its default.
 | `SMG_VIDEO_MAX_DECODE_PIXELS` | 10^12 | The most pixels one video decode may run through: the source frames it has to decode, times the clip's width and height. A decode past it is refused before a decoder starts. |
 | `SMG_AUDIO_DECODE_BACKEND` | `auto` | The audio decoder: `auto` (the in-process decoder first, then `ffmpeg`), `symphonia` or `ffmpeg`. Any other value fails every audio decode with an error that names it. |
 | `SMG_AUDIO_PROCESS_TIMEOUT_SECS` | 30 | The time one decoder may spend on a clip, in seconds; a fraction is allowed. Under `auto` a clip the in-process decoder fails on, a timeout included, gets the same budget again in `ffmpeg`. |
-| `SMG_AUDIO_MAX_DECODED_BYTES` | 256 MiB | The most bytes the decoded samples of one clip may take. |
+| `SMG_AUDIO_MAX_DECODED_BYTES` | 256 MiB | The most bytes the decoded samples of one clip may take, and the samples a resample of it builds. |
 | `SMG_MM_THREADS` | the machine's parallelism, at most 8 | The threads of the dedicated pool where the host names no size (see Parallelism). |
 | `SMG_LOG_MM_TIMING` | off | `1`, `true`, `yes` or `on` logs how long each video decode took. A host that calls `init_log_video_decode_timing` before the first decode decides instead. |
 

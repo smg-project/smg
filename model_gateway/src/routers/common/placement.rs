@@ -196,7 +196,7 @@ pub(crate) struct PlacementInputs<'a> {
     /// The route's hold for the request ([`RequestHold`]): where Grand
     /// Central's admission step leaves a ticket for the route, and the
     /// turn the request holds on a later ask. A route that waits lends one
-    /// where its gateway's own engine decides. `None` for every other
+    /// under an engine, whoever decides. `None` for every other
     /// request: a ticket issued to one is given up where the answer is
     /// read.
     pub hold: Option<&'a RequestHold>,
@@ -2104,7 +2104,7 @@ pub(crate) type Turning = Pin<Box<dyn Future<Output = Result<RequestHold, Respon
 /// for an admission of the policy spec ([`RequestHold`]): the one way a
 /// gateway route holds a request on an admission's ticket. A route that
 /// can wait makes an empty hold, lends it with the request's inputs
-/// ([`PlacementInputs::hold`]) where the gateway's own engine decides, and
+/// ([`PlacementInputs::hold`]) under an engine, whoever decides, and
 /// asks here behind each ask whether the request waits.
 ///
 /// `None` where the admission step held nothing: the route goes on with

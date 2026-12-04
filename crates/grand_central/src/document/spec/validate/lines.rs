@@ -73,6 +73,9 @@ fn names(binding: &BindingSpec, name: &str) -> bool {
 /// count, as a `least-cost` with such a term does. A line that names a
 /// signal, in its sum or as its capacity, has the engine keep the
 /// document's signals ([`Admitted::name_signals`]).
+/// `reads_share` is the host's word of an admission's `share`: for a
+/// host that reads none each hold is built at the whole share, whatever
+/// the document states.
 ///
 /// # Errors
 ///
@@ -83,6 +86,7 @@ pub(super) fn admitted_of(
     spec: &PolicySpec,
     signals: &[SignalColumn],
     mut sent: impl FnMut(SentSettings) -> Arc<DispatchCredit>,
+    reads_share: bool,
     deferred: &mut Deferred,
 ) -> Result<Option<Admitted>, SpecError> {
     let max_age = spec.view.max_report_age_ms;
@@ -178,7 +182,7 @@ pub(super) fn admitted_of(
             let most = retry.and_then(|retry| retry.max).unwrap_or(least);
             let hold = Hold {
                 enforce,
-                share: admission.share,
+                share: if reads_share { admission.share } else { 1.0 },
                 queue_timeout_ms: admission.queue_timeout_ms.unwrap_or(0),
                 queue_size: admission.queue_size.unwrap_or(0),
                 retry_after_s: (least, most.max(least)),

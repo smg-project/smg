@@ -437,6 +437,8 @@ async fn forget_unowned_protects_live_owner_and_notifies_while_draining() {
     assert!(saw_forget, "expected forget notification while draining");
 }
 
+/// Managed encoder accepts valid positional `item_options` (`low`/`high`/`auto`/`default`)
+/// for both images and videos, and rejects length, modality, or detail mismatches.
 #[tokio::test]
 async fn item_options_forward_to_processor_and_reject_mismatches() {
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -468,10 +470,12 @@ async fn item_options_forward_to_processor_and_reject_mismatches() {
             Box::new(|r: &mut EncodeRequest| r.modality = "audio".into()),
         ),
         (
-            "video-with-opts",
+            "video-bad-detail",
             Box::new(|r: &mut EncodeRequest| {
                 r.modality = "video".into();
-                r.item_options.push(ep::ImageOption::default());
+                r.item_options.push(ep::ImageOption {
+                    detail: "bogus".into(),
+                });
             }),
         ),
     ] {
@@ -507,7 +511,7 @@ async fn item_options_forward_to_processor_and_reject_mismatches() {
                 detail: "high".into(),
             },
             ep::ImageOption {
-                detail: "auto".into(),
+                detail: "default".into(),
             },
         ],
         modality: "image".into(),
@@ -537,7 +541,9 @@ async fn item_options_forward_to_processor_and_reject_mismatches() {
         part_idx: 1,
         prefill_host: "127.0.0.1".into(),
         embedding_port: vec![],
-        item_options: vec![],
+        item_options: vec![ep::ImageOption {
+            detail: "low".into(),
+        }],
         modality: "video".into(),
     };
     let video_task = tokio::spawn({
@@ -577,7 +583,7 @@ async fn item_options_forward_to_processor_and_reject_mismatches() {
                     },
                     EncoderMediaItem {
                         url: "https://example.test/b.png".into(),
-                        detail: Some("auto".into()),
+                        detail: Some("default".into()),
                     },
                 ],
             ),
@@ -585,7 +591,7 @@ async fn item_options_forward_to_processor_and_reject_mismatches() {
                 EncoderModality::Video,
                 vec![EncoderMediaItem {
                     url: "https://example.test/clip.mp4".into(),
-                    detail: None,
+                    detail: Some("low".into()),
                 }],
             ),
         ]

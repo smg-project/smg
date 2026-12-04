@@ -65,12 +65,21 @@
 //! nothing ([`acked`]). The controller waits for no answer: a gateway that
 //! reads no push is pushed all the same.
 //!
+//! The turns of the tickets a gateway holds are told on its session too,
+//! as `Turns`. The engine lists each ticket whose turn came for the
+//! gateway that holds it, and the session takes the list where the engine
+//! says so ([`tell_turns`]). Only a session of protocol 3 or later is
+//! told: over an older one no ticket is issued. A session that starts is
+//! told every turn that stands for its gateway: a session before it may
+//! have taken a turn that its stream never carried. A session that a
+//! newer one replaced tells none.
+//!
 //! The session's loop is polled with the stream it answers on, so no task
 //! outlives its stream: a gateway that stops reading its stream stops its
 //! own frames, and a stream that is dropped ends its session.
 
 use std::{
-    future::Future,
+    future::{self, Future},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -94,10 +103,10 @@ use super::{
     PROTOCOL_FLOOR, PROTOCOL_VERSION,
 };
 use crate::{
-    engine::view::WorkerId,
+    engine::{in_process::Turned, view::WorkerId},
     service::{
         proto::{self, controller_frame, gateway_frame::Frame},
-        protocol::{frame_ranges::VETOES_MAX, SESSION_REPLACED},
+        protocol::{frame_ranges::VETOES_MAX, SESSION_REPLACED, TAKES_TICKETS},
     },
     tracking::lease::DISPATCH_TTL,
 };
@@ -136,6 +145,10 @@ const LEADER_POLL: Duration = Duration::from_secs(1);
 /// the document behind it, or a `NotLeader`, and the status the stream ends
 /// with. A frame past them waits for room.
 const OUT_QUEUE: usize = 4;
+
+/// The tickets one `Turns` frame names at most: eight thousand bytes of
+/// them.
+const TURNS_MAX: usize = 1_024;
 
 type Out = Result<proto::ControllerFrame, Status>;
 
@@ -577,6 +590,10 @@ async fn session(
     // states: no generation was pushed on this session yet.
     let mut pushed = push(shared, term, 0, answers).await;
 
+    // The turns of the tickets the gateway holds, on a session that takes
+    // tickets: over an older one no ticket is issued.
+    let turns = (protocol >= TAKES_TICKETS).then(|| shared.turned_of(gateway));
+
     let status = loop {
         tokio::select! {
             frame = inbound.message() => {
@@ -610,6 +627,22 @@ async fn session(
                     pushed = push(shared, term, pushed, answers).await;
                 }
             }
+            () = told(turns.as_deref()), if turns.is_some() => {
+                if handed_on(turns.as_deref(), seat.replaced()) {
+                    break Some(replaced());
+                }
+                if let Some(status) = fenced(shared, term, Instant::now(), answers).await {
+                    // A replica that leads no more under the session's term
+                    // tells no turn: the session ends as at a step.
+                    break Some(status);
+                }
+                // The seat is asked once more where the list is taken,
+                // under the list's lock: a newer session may have taken
+                // the seat since the question above.
+                if !tell_turns(turns.as_deref(), || seat.replaced(), term, answers).await {
+                    break Some(replaced());
+                }
+            }
             () = seat.superseded() => break Some(replaced()),
         }
     };
@@ -618,6 +651,61 @@ async fn session(
     // The seat's drop starts the gateway's grace period.
     drop(seat);
     status
+}
+
+/// Ends where a turn was listed for the session's gateway ([`Turned`]),
+/// and never on a session that takes no ticket.
+async fn told(turns: Option<&Turned>) {
+    match turns {
+        Some(turns) => turns.told().await,
+        None => future::pending().await,
+    }
+}
+
+/// Whether a session that its gateway's list woke leaves the list to the
+/// session in its place: a newer session `replaced` it. It tells no turn
+/// then, since a frame on its stream may reach no reader. The list's word
+/// is said again, and the newer session tells the list.
+fn handed_on(turns: Option<&Turned>, replaced: bool) -> bool {
+    if let (Some(turns), true) = (turns, replaced) {
+        turns.again();
+    }
+    replaced
+}
+
+/// Tells the turns listed for the session's gateway, [`TURNS_MAX`] tickets
+/// a frame, in the order the turns came. The frames leave under `term`,
+/// the session's own: its caller read the fence. A list that holds no
+/// ticket tells nothing. A frame that the stream never carries is told
+/// again: the gateway's next session is told every turn that still
+/// stands.
+///
+/// `replaced` is the seat's word, asked where the list is taken and
+/// under the list's lock ([`Turned::take_unless`]). `false` where a newer
+/// session took the seat by then: this one takes nothing and writes no
+/// frame, says the list's word again for the newer session, and ends.
+/// So no order of a replacement and a wake leaves a turn on a stream
+/// that may reach no reader while the newer session finds its list
+/// empty.
+async fn tell_turns(
+    turns: Option<&Turned>,
+    replaced: impl FnOnce() -> bool,
+    term: u64,
+    answers: &mut Answers,
+) -> bool {
+    let Some(turns) = turns else {
+        return true;
+    };
+    let Some(taken) = turns.take_unless(replaced) else {
+        turns.again();
+        return false;
+    };
+    for tickets in taken.chunks(TURNS_MAX) {
+        let tickets = tickets.to_vec();
+        let frame = controller_frame::Frame::Turns(proto::Turns { tickets });
+        answers.frame(term, frame).await;
+    }
+    true
 }
 
 /// The fence's verdict at `now` on a session welcomed under `term`:

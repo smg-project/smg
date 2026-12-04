@@ -432,6 +432,11 @@ impl Controller {
     /// validator refuses through it a limit of an admission that is on,
     /// by the limits' path.
     ///
+    /// It reads no admission's `share`: it keeps one room for every
+    /// gateway, and a share is the part of a room that a gateway may use
+    /// where it decides alone. So the validator builds each hold through
+    /// it at the whole share, whatever the document states.
+    ///
     /// It hands a decode decided again its pair's first decision, by its
     /// file of leases: a decode call names a lease, and the file keeps
     /// beside the pair's decode side whether the binding's canary decided
@@ -454,6 +459,7 @@ impl Controller {
             .issuing_no_session_id()
             .without_restated_lines()
             .without_counted_limits()
+            .reading_no_share()
     }
 
     /// Validates the configuration, installs the process crypto provider,

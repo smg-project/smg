@@ -185,7 +185,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 
 - A decode profile chosen by a fact of the request beside a canary.
   The bindings that can take one model's requests state one plan.
-  Under `pd-pair` or `epd` they state one `overload` block and one set of labels.
+  Under `pd-pair` or `epd` they state one `overload` block, and under `epd` one set of labels.
   Two `pd-pair` bindings one of which names a canary state one decode profile.
   The canaries of `pd-pair` bindings name one decode profile too: a canary that leaves its decode side out names its binding's own, and so does a binding that names no canary.
   One that differs is refused by that field's path, with the binding it differs from.
@@ -196,10 +196,6 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The engine takes each field from a host whose stage catalog says it states that fact: `StageRegistry::stating_tenants` and `StageRegistry::stating_priorities`.
   The stock controller says both: its clients' frames state the two facts.
   An SMG gateway says both, with its priority scheduler on or off.
-
-- A pair's shadows beside a side its sessions rule or its picker's assignment places.
-  A served controller asks each side's shadow at a pair's first decision and at an encode request's, and counts it behind the filing of the pair's leases.
-  At a decode call it asks the decode side's shadow beside the decode decided again, and counts it behind that side's issue.
 
 - An admission that is on in the standalone service, and an admission's hold in an SMG gateway under a controller.
   A document lists its admissions under `admissions`, and a binding names one: `admission: NAME`.
@@ -314,7 +310,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   A prefill-decode pair with `manual` on one side beside a side the sticky override places would need one.
   The routing settings refuse that pair, and the refusal names three ways out: `manual` on both sides, `consistent_hashing` in the manual side's place, or the override off.
 
-- A gateway that asks a standalone controller for an encode request that names its worker or carries no item.
+- A gateway that asks a standalone controller for an encode request with an item that names its worker.
   Its regular HTTP router asks for a single request, typed or streamed through, for a multipart transcription and for a realtime session's set-up.
   Its HTTP pair router asks for a pair, and for the pair's decode again behind its prefill.
   Its gRPC routes ask for a single request's first attempt and retry.

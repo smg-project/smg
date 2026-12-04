@@ -472,6 +472,10 @@ pub struct StageRegistry {
     /// change that builds it. So a limit of an admission that is on is in
     /// no build of that host.
     counts_limits: bool,
+    /// Whether the host reads an admission's `share`. The standalone
+    /// controller reads none: it keeps one room for every gateway, so
+    /// each hold of its engine is built at the whole share.
+    reads_share: bool,
     /// The host's own judge of a document, where it handed one
     /// ([`Self::judged_by`]).
     judge: Option<Judge>,
@@ -573,6 +577,7 @@ impl StageRegistry {
             reads_holders_by_profile: false,
             restates_lines: true,
             counts_limits: true,
+            reads_share: true,
             judge: None,
             callers: None,
             asks_singles_at_the_single_phase: false,
@@ -1106,6 +1111,22 @@ impl StageRegistry {
         self.counts_limits
     }
 
+    /// The catalog of a host that reads no admission's `share`, as the
+    /// standalone controller reads none: it keeps one room for every
+    /// gateway. The validator builds each hold through it at the whole
+    /// share, whatever the document states.
+    #[cfg(any(feature = "controller", all(test, feature = "in-process")))]
+    pub(crate) fn reading_no_share(mut self) -> Self {
+        self.reads_share = false;
+        self
+    }
+
+    /// Whether the host reads an admission's `share`.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn reads_share(&self) -> bool {
+        self.reads_share
+    }
+
     /// Adds a filter under `name`: a document names it as it names a
     /// built-in. It takes no parameter: a map written under its name is
     /// refused. Refused when the name is held or is not the filter's own.
@@ -1420,6 +1441,7 @@ impl fmt::Debug for StageRegistry {
             .field("reads_holders_by_profile", &self.reads_holders_by_profile)
             .field("restates_lines", &self.restates_lines)
             .field("counts_limits", &self.counts_limits)
+            .field("reads_share", &self.reads_share)
             .field("judged", &self.judge.is_some())
             .field("resolves_callers", &self.callers.is_some())
             .field(

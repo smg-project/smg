@@ -431,6 +431,9 @@ class TestMmSettings:
             mm_turbojpeg=None,
             mm_fetch_timeout_ms=None,
             mm_video_fetch_timeout_ms=None,
+            mm_fetch_max_retries=None,
+            mm_fetch_initial_backoff_ms=None,
+            mm_fetch_max_backoff_ms=None,
             mm_allow_private_media_hosts=None,
             model="m",
         )
@@ -1334,3 +1337,94 @@ def test_fetch_timeout_precedence_and_validation(name, default, caplog):
     for raw in ("0", "-1"):
         with pytest.raises(ValueError, match=flag):
             mm_processor.MmSettings.from_args(parser.parse_args([flag, raw])).resolve(env={})
+
+
+def test_fetch_retry_precedence_and_validation(caplog):
+    """Fetch retry settings default to disabled (0 retries), resolve as flag > env > default,
+    and reject invalid or inverted backoff bounds."""
+    parser = argparse.ArgumentParser()
+    mm_processor.add_mm_arguments(parser)
+    requested = mm_processor.MmSettings.from_args(parser.parse_args([]))
+
+    defaults = requested.resolve(env={})
+    assert defaults.fetch_max_retries == 0
+    assert defaults.fetch_initial_backoff_ms == 50
+    assert defaults.fetch_max_backoff_ms == 5000
+
+    blank = requested.resolve(
+        env={
+            "SMG_VLLM_MM_FETCH_MAX_RETRIES": " ",
+            "SMG_VLLM_MM_FETCH_INITIAL_BACKOFF_MS": " ",
+            "SMG_VLLM_MM_FETCH_MAX_BACKOFF_MS": " ",
+        }
+    )
+    assert blank.fetch_max_retries == 0
+    assert blank.fetch_initial_backoff_ms == 50
+    assert blank.fetch_max_backoff_ms == 5000
+
+    from_env = requested.resolve(
+        env={
+            "SMG_VLLM_MM_FETCH_MAX_RETRIES": "3",
+            "SMG_VLLM_MM_FETCH_INITIAL_BACKOFF_MS": "100",
+            "SMG_VLLM_MM_FETCH_MAX_BACKOFF_MS": "2000",
+        }
+    )
+    assert from_env.fetch_max_retries == 3
+    assert from_env.fetch_initial_backoff_ms == 100
+    assert from_env.fetch_max_backoff_ms == 2000
+    assert not [r for r in caplog.records if "deprecated" in r.getMessage()]
+
+    explicit = mm_processor.MmSettings.from_args(
+        parser.parse_args(
+            [
+                "--mm-fetch-max-retries",
+                "0",
+                "--mm-fetch-initial-backoff-ms",
+                "25",
+                "--mm-fetch-max-backoff-ms",
+                "25",
+            ]
+        )
+    ).resolve(
+        env={
+            "SMG_VLLM_MM_FETCH_MAX_RETRIES": "bad",
+            "SMG_VLLM_MM_FETCH_INITIAL_BACKOFF_MS": "bad",
+            "SMG_VLLM_MM_FETCH_MAX_BACKOFF_MS": "bad",
+        }
+    )
+    assert explicit.fetch_max_retries == 0
+    assert explicit.fetch_initial_backoff_ms == 25
+    assert explicit.fetch_max_backoff_ms == 25
+
+    assert requested.resolve(env={"SMG_VLLM_MM_FETCH_MAX_RETRIES": "0"}).fetch_max_retries == 0
+    for raw in ("-1", "invalid", "1.5"):
+        with pytest.raises(ValueError, match="SMG_VLLM_MM_FETCH_MAX_RETRIES"):
+            requested.resolve(env={"SMG_VLLM_MM_FETCH_MAX_RETRIES": raw})
+    with pytest.raises(ValueError, match="--mm-fetch-max-retries"):
+        mm_processor.MmSettings.from_args(
+            parser.parse_args(["--mm-fetch-max-retries", "-1"])
+        ).resolve(env={})
+
+    for name in ("fetch_initial_backoff_ms", "fetch_max_backoff_ms"):
+        flag = "--mm-" + name.replace("_", "-")
+        env_name = "SMG_VLLM_MM_" + name.upper()
+        for raw in ("0", "-1", "invalid", "1.5"):
+            with pytest.raises(ValueError, match=env_name):
+                requested.resolve(env={env_name: raw})
+        for raw in ("0", "-1"):
+            with pytest.raises(ValueError, match=flag):
+                mm_processor.MmSettings.from_args(parser.parse_args([flag, raw])).resolve(env={})
+
+    with pytest.raises(ValueError, match="--mm-fetch-max-backoff-ms"):
+        mm_processor.MmSettings.from_args(
+            parser.parse_args(
+                ["--mm-fetch-initial-backoff-ms", "500", "--mm-fetch-max-backoff-ms", "200"]
+            )
+        ).resolve(env={})
+    with pytest.raises(ValueError, match="SMG_VLLM_MM_FETCH_MAX_BACKOFF_MS"):
+        requested.resolve(
+            env={
+                "SMG_VLLM_MM_FETCH_INITIAL_BACKOFF_MS": "500",
+                "SMG_VLLM_MM_FETCH_MAX_BACKOFF_MS": "200",
+            }
+        )

@@ -922,6 +922,98 @@ async fn components_enforce_media_fetch_timeouts() {
     }
 }
 
+/// The shared router connector wires the configured retry settings: disabled by
+/// default (fails on the first 503) and retrying when `mm_fetch_max_retries` is
+/// set.
+#[tokio::test]
+async fn components_enforce_media_fetch_retries() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use llm_multimodal::{MediaFault, MediaSource};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use crate::config::RouterConfig;
+
+    let spawn_flaky_server = || async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_for_task = Arc::clone(&hits);
+        #[expect(clippy::disallowed_methods, reason = "local loopback test server")]
+        tokio::spawn(async move {
+            for attempt in 0..3usize {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_for_task.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let response: &[u8] = if attempt == 0 {
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy"
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                };
+                let _ = stream.write_all(response).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://{addr}/media.bin"), hits)
+    };
+
+    // Default (max_retries = 0) fails after one attempt.
+    let (url, hits) = spawn_flaky_server().await;
+    let default_settings = MultimodalSettings::resolve_with(
+        &RouterConfig {
+            mm_allow_private_media_hosts: true,
+            ..RouterConfig::default()
+        },
+        |_| Ok(None),
+    )
+    .unwrap();
+    let default_components = MultimodalComponents::new(
+        Arc::new(MultimodalConfigRegistry::new()),
+        None,
+        None,
+        &default_settings,
+    )
+    .unwrap();
+    let err = default_components
+        .media_connector
+        .fetch_image_bytes(MediaSource::Url(url.into()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.fault(), MediaFault::Transient);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Explicit retry configuration recovers on the second attempt.
+    let (url, hits) = spawn_flaky_server().await;
+    let retry_settings = MultimodalSettings::resolve_with(
+        &RouterConfig {
+            mm_allow_private_media_hosts: true,
+            mm_fetch_max_retries: Some(2),
+            mm_fetch_initial_backoff_ms: Some(1),
+            mm_fetch_max_backoff_ms: Some(5),
+            ..RouterConfig::default()
+        },
+        |_| Ok(None),
+    )
+    .unwrap();
+    let retry_components = MultimodalComponents::new(
+        Arc::new(MultimodalConfigRegistry::new()),
+        None,
+        None,
+        &retry_settings,
+    )
+    .unwrap();
+    let media = retry_components
+        .media_connector
+        .fetch_image_bytes(MediaSource::Url(url.into()))
+        .await
+        .unwrap();
+    assert_eq!(media.bytes.as_ref(), b"ok");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
 /// Under `require` the components come up exactly when the library did:
 /// a host without it is refused with the library and the gauge named, a
 /// host with it starts as before.

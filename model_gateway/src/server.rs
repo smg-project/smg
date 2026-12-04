@@ -68,6 +68,7 @@ use smg_service_discovery::{export_manifest, start_service_discovery, RuntimeDis
 // with them; callers read them as `server::http_client()` and its siblings.
 pub use smg_worker::connection::client_factory::{
     blocking_http_client, http_client, http_client_builder, install_crypto_provider,
+    worker_client_builder,
 };
 use smg_worker::{
     connection::engine::EngineConnector,
@@ -2008,12 +2009,20 @@ async fn start_observability(
         config.router_config.clone(),
     );
 
+    // The metrics and probe listeners take the bounds the data listener holds
+    // on a connection that carries no request (see `serve_listeners`).
+    let side_timeouts = ConnectionTimeouts::from_secs(
+        config.router_config.header_read_timeout_secs,
+        config.router_config.idle_connection_timeout_secs,
+    );
+
     if let (Some(handle), Some(prometheus_config)) = (metrics_handle, &config.prometheus_config) {
         let (_metrics_addr, _server_handle) = metrics_server::start_metrics_server(
             handle,
             prometheus_config.host.clone(),
             prometheus_config.port,
             app_context.policy_registry.engine(),
+            side_timeouts,
         )
         .await?;
         runtime_metrics::spawn_observer();
@@ -2025,8 +2034,12 @@ async fn start_observability(
     );
 
     if let Some(probe_port) = config.router_config.health_check_port {
-        let probe_addr =
-            start_probe_listener(&config.router_config.host, probe_port, probe_state.clone())?;
+        let probe_addr = start_probe_listener(
+            &config.router_config.host,
+            probe_port,
+            probe_state.clone(),
+            side_timeouts,
+        )?;
         info!("Probe listener started on {probe_addr} (--health-check-port {probe_port})");
     }
     Ok(probe_state)
@@ -4124,8 +4137,9 @@ mod serve_together_tests {
 /// small streaming writes need not wait for outstanding data to be
 /// acknowledged, and the connections that carry no request bounded (see
 /// [`connection_timeouts`]). This changes no HTTP payload; the separately
-/// configured TLS listener gets the same through [`tls_acceptor`].
-fn http_acceptor(
+/// configured TLS listener gets the same through [`tls_acceptor`], and the
+/// metrics and probe listeners serve through this one.
+pub(crate) fn http_acceptor(
     timeouts: ConnectionTimeouts,
 ) -> ConnectionTimeoutAcceptor<axum_server::accept::NoDelayAcceptor> {
     ConnectionTimeoutAcceptor::new(axum_server::accept::NoDelayAcceptor::new(), timeouts)

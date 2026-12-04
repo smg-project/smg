@@ -486,7 +486,8 @@ message ControllerFrame {
     Preempt preempt = 5;
     SpecPush spec = 6;
     // The tickets whose turn has come. Told only on a session whose
-    // Welcome chose protocol 3 or later. No build tells it yet.
+    // Welcome chose protocol 3 or later, by a controller that issues
+    // tickets.
     Turns turns = 7;
   }
 }
@@ -495,9 +496,10 @@ message ControllerFrame {
 // queued its request under (Queue.ticket in policy_plugin.proto), and its
 // gateway asks that request again under it (DecideRequest.ticket). The
 // leading controller tells the frame on the session of the gateway that
-// holds the tickets. An empty list says nothing. A ticket its gateway does
-// not hold says nothing to it. A reader that knows no such frame reads
-// its term and nothing more of it.
+// holds the tickets. A session that starts is told each turn that still
+// stands, so a turn can be told twice. An empty list says nothing. A
+// ticket its gateway does not hold says nothing to it. A reader that
+// knows no such frame reads its term and nothing more of it.
 message Turns {
   repeated fixed64 tickets = 1;
 }
@@ -780,10 +782,15 @@ message DecideRequest {
   // The ticket this request holds, where an earlier answer queued it
   // (Queue.ticket in policy_plugin.proto): the frame asks that ticket's
   // request again. Absent, the request is a new arrival, as before the
-  // field. A host states the field only on a session whose Welcome chose
-  // protocol 3 or later: a controller of an older protocol reads no such
-  // field, and takes the request as a new arrival. No build states or
-  // reads it yet.
+  // field. A ticket of 0 is out of the field's range, and so is a ticket
+  // on a frame that states decode_of. A host states the field only on a
+  // session whose Welcome chose protocol 3 or later: a controller of an
+  // older protocol reads no such field, and takes the request as a new
+  // arrival. A controller reads the field on such a session. A host
+  // states it on an ask whose attempt is 0: a later attempt is not asked
+  // of the admission. The wait's bound is the host's own: a ticket taken
+  // again waits the admission's longest wait from its own issue. No build
+  // states it yet.
   optional fixed64 ticket = 11;
 }
 
