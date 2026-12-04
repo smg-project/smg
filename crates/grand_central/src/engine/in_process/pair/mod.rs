@@ -2161,7 +2161,8 @@ fn issue_decode_apart(
 /// caller counts each word behind its own filing of the pick's leases
 /// ([`Loaded::count_sides`]). Lent none, the decision asks no side's
 /// shadow: nobody would count what one said. The caller of a decode
-/// decided again lends none.
+/// decided again lends room where its own caller lent it
+/// ([`Loaded::decide_decode_without_lease_beside`]).
 ///
 /// [`RequestMaker::sends_to`]: crate::engine::RequestMaker::sends_to
 /// [`RequestMaker::session_counted_under`]: crate::engine::RequestMaker::session_counted_under
@@ -2355,14 +2356,18 @@ impl Loaded<'_, '_> {
     /// ([`Self::count_shadow`]). A caller whose filing fails calls nothing,
     /// so that decision's shadows count none. A decision that left no word
     /// counts nothing, behind one test.
+    ///
+    /// `again` says that the words are of a decode decided again
+    /// ([`Self::decide_decode_without_lease_beside`]): the decode's word is
+    /// then counted apart from a pair's first decision's.
     #[cfg_attr(
         not(any(test, feature = "controller")),
         expect(dead_code, reason = "a controller's deciding thread calls it")
     )]
     #[inline]
-    pub(crate) fn count_sides(self, said: SidesSaid) {
+    pub(crate) fn count_sides(self, said: SidesSaid, again: bool) {
         if said != [None; 2] {
-            count_sides(self, said, false);
+            count_sides(self, said, again);
         }
     }
 }

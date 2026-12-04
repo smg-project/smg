@@ -1735,6 +1735,37 @@ impl Loaded<'_, '_> {
         issued_micros: u64,
         now: Instant,
     ) -> Result<super::decision::Decision, DecisionRefused> {
+        self.decide_decode_without_lease_beside(maker, held, claimed, issued_micros, now, None)
+    }
+
+    /// [`Self::decide_decode_without_lease`], lent `sides` for what the
+    /// decode side's shadow says beside the decode decided again: under a
+    /// document that names a shadow, a decode side whose binding names one
+    /// is decided once more by it, behind the live decode
+    /// ([`pair::decide`]), and its word is left in the decode's place. It
+    /// is counted nowhere here: the caller counts it once its own filing of
+    /// the decode side's issue stands, and a shed's all the same
+    /// ([`Self::count_sides`]). A call that hands no pair's lists leaves
+    /// the room as it found it, and so does every call under a document
+    /// that names no shadow, which pays one test of that word. An entry
+    /// lent no room is the entry above.
+    ///
+    /// In line in its callers: the entry lent no room keeps the code it
+    /// had.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::decide_decode_without_lease`].
+    #[inline(always)]
+    pub(crate) fn decide_decode_without_lease_beside(
+        self,
+        maker: &impl LendsLists,
+        held: &super::decision::Target,
+        claimed: (super::view::Session, WorkerId),
+        issued_micros: u64,
+        now: Instant,
+        sides: Option<&mut [Option<Shadowed>; 2]>,
+    ) -> Result<super::decision::Decision, DecisionRefused> {
         let own = self;
         self.caught(|| {
             let mut request = own.made(maker);
@@ -1745,7 +1776,15 @@ impl Loaded<'_, '_> {
                     // The decode asked again is asked which decode it is sent to.
                     let sends_to = |target: &_| maker.sends_to(target);
                     let counted = || maker.session_counted_under();
-                    // No room is lent for the decode side's shadow yet.
+                    // The room for the decode side's shadow is the caller's,
+                    // lent on under a document that names a shadow, with
+                    // what the request lends a side's shadow profile.
+                    let spec = &own.document.spec;
+                    let lends: super::records::with_shadow::Lends<'_> =
+                        &|shadow| maker.shadow_ring(spec, shadow);
+                    let room = sides
+                        .filter(|_| own.document.any_shadow)
+                        .map(|said| (said, lends));
                     pair::decide(
                         own,
                         &lists,
@@ -1756,7 +1795,7 @@ impl Loaded<'_, '_> {
                         |page| maker.token_key(page),
                         sends_to,
                         counted,
-                        None,
+                        room,
                     )
                 }
                 _ => single::over_none(own, &request),

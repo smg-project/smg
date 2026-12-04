@@ -5137,7 +5137,7 @@ It is bounded by the tree's size bound and the time between two eviction passes.
   not built: the word on an `epd` binding in a document that matches on a fact of the request, and on a `pd-pair` binding of one whose `pd-pair` bindings name a canary
 
 - `shadow`, `explain.sample`: the engine runs a single request's shadow, but not one that reads affinity rows of its own;
-  it runs a pair's shadows by side at the pair's first decision, in a host's own process and through a served controller, and at an encode request's first decision and the decode side's at a decode decided again, in a host's own process alone;
+  it runs a pair's shadows by side at the pair's first decision and the decode side's at a decode decided again, in a host's own process and through a served controller, and at an encode request's first decision in a host's own process alone;
   a gateway takes a document that names them, and `explain.sample` is kept by the served controller and, for a single request and a pair's first decision, by the engine in a gateway's process, where the gateway answers a record at `GET /policy/explain/{request_id}` (decision 7)
 
 - A worker's `policy` label names its model's policy: section 3.3: built: the builder of the settings' document takes a label and binds its model, the gateway hands it its labels and the engine's table of the labels puts the document in force, a document put in force keeps the stages of a profile that did not change, the trees the engine is lent are made where a label's document first reads sent prefixes, and each labelled model runs a profile of its own;
@@ -5391,12 +5391,15 @@ A gateway shows them at each scrape of its metrics endpoint, as the series `smg_
 A served controller shows its own under that name at each scrape of its endpoint.
 A gateway takes a document that names a pair's shadows.
 A served controller asks each side's shadow at a pair's first decision, and counts it behind the filing of the pair's leases.
-At a decode call's decode decided again, and at an encode request's first decision, it asks none yet.
+At a decode call it asks the decode side's shadow beside the decode decided again, and counts it behind the issue of that side.
+It counts a pair's words and a call's beside a shed too, and counts none of a decision whose filing the store refuses.
+At an encode request's first decision it asks none yet.
 A pair is answered ahead of the pair's decision there where a list holds no worker, or none that its gateway dials.
 So is a pair whose wire modes or subset hint leave it none of those workers.
 Such a pair counts no side.
-A pair whose workers its gateway vetoes is decided by its profiles.
-Where they shed it, each side is counted as skipped.
+A decode call is answered ahead of its decision in the same cases, by its decodes' list alone, and counts none.
+A pair or a decode call whose workers its gateway vetoes is decided by its profiles.
+Where they shed it, its shadows are counted as skipped.
 The explain sample is kept by the served controller, and by the engine in a gateway's process for a single request and a pair's first decision.
 There an encode request decided with its items, a decode decided again and a pair's shadows are in no record.
 The gateway answers a kept record at `GET /policy/explain/{request_id}`, in the JSON the crate writes one in.

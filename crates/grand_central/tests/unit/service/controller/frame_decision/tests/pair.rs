@@ -825,7 +825,7 @@ fn a_served_pairs_prefill_sent_to_a_holder_counts_the_prompt_left_to_prefill() {
 /// The stock pair of the presets `live`, the prefills' then the decodes',
 /// as generation 1 with this build's own stages. A twin of the `random`
 /// preset's profile is named as each side's shadow.
-fn shadowed_pair(live: [&str; 2]) -> AppliedSpec {
+pub(super) fn shadowed_pair(live: [&str; 2]) -> AppliedSpec {
     let [prefill, decode] = live;
     let mut document = PolicySpec::pair_presets(prefill, decode).expect("presets of this build");
     document.generation = 1;
@@ -838,23 +838,33 @@ fn shadowed_pair(live: [&str; 2]) -> AppliedSpec {
     staged(&document, &StageRegistry::builtin())
 }
 
-/// The counts of the shadows of each side of the first binding's pairs as
-/// the store's scrape reads them (`MemoryStore::shadow_growth`), the
-/// prefill's then the decode's: agreed, another target, another outcome,
-/// skipped. No other table counts in a case here: not the singles', nor
-/// the one of a decode decided again.
-fn side_kinds(store: &MemoryStore) -> [[u64; 4]; 2] {
-    let mut kinds = [[0; 4]; 2];
+/// The counts of the shadows of the first binding's pairs as the store's
+/// scrape reads them (`MemoryStore::shadow_growth`): the prefill's and the
+/// decode's beside a pair's first decision, then the decode's beside a
+/// decode decided again. Each is agreed, another target, another outcome,
+/// skipped. The singles' table counts in no case here.
+pub(super) fn shadow_kinds(store: &MemoryStore) -> [[u64; 4]; 3] {
+    let mut kinds = [[0; 4]; 3];
     store.shadow_growth(&mut ShadowsRead::default(), |count, _| {
         let side = match count.side {
             ShadowSide::Prefill => 0,
             ShadowSide::Decode => 1,
+            ShadowSide::DecodeAgain => 2,
             other => return assert_eq!(count.count, 0, "{other:?} counts none"),
         };
         assert_eq!(count.binding, 0, "the one binding's");
         kinds[side][count.kind.index()] = count.count;
     });
     kinds
+}
+
+/// [`shadow_kinds`] of a pair's first decisions, the prefill's then the
+/// decode's, in a case that decides no decode again: that table counts
+/// none.
+fn side_kinds(store: &MemoryStore) -> [[u64; 4]; 2] {
+    let [prefill, decode, again] = shadow_kinds(store);
+    assert_eq!(again, [0; 4], "no decode is decided again");
+    [prefill, decode]
 }
 
 /// The store's word on the filing of a pair's answer: the prefill side's

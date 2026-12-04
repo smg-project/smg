@@ -122,9 +122,30 @@ impl InProcess {
 
     /// [`Loaded::count_sides`] under the document in force, for a case of
     /// an engine by itself.
-    pub(crate) fn count_sides(&self, said: [Option<Shadowed>; 2]) {
+    pub(crate) fn count_sides(&self, said: [Option<Shadowed>; 2], again: bool) {
         let document = self.in_force();
-        self.under(&document).count_sides(said);
+        self.under(&document).count_sides(said, again);
+    }
+
+    /// [`Loaded::decide_decode_without_lease_beside`] under the document in
+    /// force, for a case of an engine by itself. The case states no date of
+    /// the pair's lease.
+    pub(crate) fn decide_decode_without_lease_beside(
+        &self,
+        maker: &impl LendsLists,
+        held: &Target,
+        now: Instant,
+        sides: Option<&mut [Option<Shadowed>; 2]>,
+    ) -> Result<Decision, DecisionRefused> {
+        let document = self.in_force();
+        self.under(&document).decide_decode_without_lease_beside(
+            maker,
+            held,
+            Default::default(),
+            0,
+            now,
+            sides,
+        )
     }
 }
 

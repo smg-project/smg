@@ -1541,7 +1541,7 @@ pub(crate) fn issue_pair(
         // The engine makes no pick of a pair whose first target names no
         // decode: one that did would file nothing, and is counted as none.
         debug_assert!(decision.pick().is_none(), "a pair's pick: {decision:?}");
-        front.count_sides(said);
+        front.count_sides(said, false);
         return Ok(None);
     };
     let stages = world.spec().engine();
@@ -1605,7 +1605,7 @@ pub(crate) fn issue_pair(
     // the decode side: a decode call's decision follows it.
     let canary = chosen.decode_placing.under_canary();
     let lease = store.issue_decided_pair(record, side, canary, told)?;
-    front.count_sides(said);
+    front.count_sides(said, false);
     Ok(Some((lease, (!later).then(|| side.lease(&lease)))))
 }
 
@@ -1657,8 +1657,12 @@ pub(crate) fn issue_pair(
 /// engine's decision judges them, and no prefill. The lease keeps no
 /// demand, so a call states its request's again.
 ///
-/// `Ok` is the decision with what its side's lease takes of the frame: the
-/// request's session of the decode phase and the prompt's tokens.
+/// `Ok` is the decision with what its side's lease takes of the frame
+/// ([`DecodeBooked`]).
+///
+/// The decode side's shadow is asked where the engine is asked over the
+/// decodes the gateway dials, and nowhere else: a call answered ahead of
+/// that lends no room, and its words stand empty.
 ///
 /// # Errors
 ///
@@ -1677,7 +1681,7 @@ pub(crate) fn decide_decode(
     buffers: &mut FrameBuffers,
     loads: &Arc<LoadSnapshot>,
     own: &Part,
-) -> Result<(Decision, (Session, u32)), DecisionRefused> {
+) -> Result<(Decision, DecodeBooked), DecisionRefused> {
     let DecisionCall {
         request: frame,
         gateway,
@@ -1693,7 +1697,7 @@ pub(crate) fn decide_decode(
     let lists = &mut buffers.lists;
     let under = deciding(world, objects, frame, Phase::Prefill, left, lists);
     let Some((front, spec)) = under else {
-        return Ok((declined(frame, world), (Session::NONE, 0)));
+        return Ok((declined(frame, world), (Session::NONE, 0, [None; 2])));
     };
     let model = frame.model();
     if frame.hashes() > frame.hashes_read(spec) {
@@ -1742,6 +1746,9 @@ pub(crate) fn decide_decode(
         let records = front.members_of(lent).records(spec, front.clock());
         (generation, lent, records)
     });
+    // The room for what the decode side's shadow says beside the decode
+    // decided again: the call's booking takes it to the side's issue.
+    let mut said = [None; 2];
     let decision = match listed.filter(|(.., records)| !records.is_empty()) {
         Some((generation, decode, records)) => {
             let reach = objects.reach(generation, Role::Decode);
@@ -1768,7 +1775,14 @@ pub(crate) fn decide_decode(
                     } else {
                         maker
                     };
-                    front.decide_decode_without_lease(&maker, &held, claimed, issued_micros, now)
+                    front.decide_decode_without_lease_beside(
+                        &maker,
+                        &held,
+                        claimed,
+                        issued_micros,
+                        now,
+                        Some(&mut said),
+                    )
                 }
                 Taken::Emptied(stage) => {
                     let (seed, generation) = (frame.seed(), spec.generation());
@@ -1796,15 +1810,23 @@ pub(crate) fn decide_decode(
     };
     // What the side's lease takes of its request, read where the frame's
     // lists still stand: a decode call's frame is read at the decode phase.
+    // What the side's shadow said goes with a pick and with a shed alike.
     let booked = match decision.pick() {
         Some(_) => {
             let facts = frame.facts(&read, 0, 0);
-            (facts.session(), facts.prompt_tokens)
+            (facts.session(), facts.prompt_tokens, said)
         }
-        None => (Session::NONE, 0),
+        None => (Session::NONE, 0, said),
     };
     Ok((decision, booked))
 }
+
+/// What a decode call's side takes of its frame, beside the decision
+/// ([`decide_decode`]): the request's session of the decode phase and the
+/// prompt's tokens. Last comes what the pair's shadows said beside the
+/// decode decided again, in a pair's order: the decode side's word alone,
+/// for no prefill is decided there.
+pub(crate) type DecodeBooked = (Session, u32, [Option<Shadowed>; 2]);
 
 /// Why a decode call's issue filed nothing for its pick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1864,6 +1886,11 @@ fn filed_decode(
 /// ([`issued_later`]). A stage that panics there is held and counted, as
 /// under a report, and the caller still gets the pick the file holds.
 ///
+/// What the decode side's shadow said beside the decode decided again is
+/// counted as a pair's two words are ([`issue_pair`]): behind an issue of
+/// the side that stands, and behind a shed all the same. An issue that is
+/// refused counts none.
+///
 /// # Errors
 ///
 /// [`DecodeUnissued`]: the lease moved since the call's first test, or
@@ -1874,8 +1901,9 @@ pub(crate) fn issue_decode(
     taken: &DecisionCall<'_, Checked>,
     lease: LeaseId,
     decision: &Decision,
-    (session, tokens): (Session, u32),
+    (session, tokens, said): DecodeBooked,
 ) -> Result<Option<(Lease, DecodeIssue)>, DecodeUnissued> {
+    let front = world.front();
     // Each target of the decode decided again names its decode.
     let named = decision
         .pick()
@@ -1887,6 +1915,7 @@ pub(crate) fn issue_decode(
             decision.pick().is_none(),
             "a decode call's pick: {decision:?}"
         );
+        front.count_sides(said, true);
         return Ok(None);
     };
     let hears = lease_events::stages_hear(decision, Side::Decode);
@@ -1943,7 +1972,9 @@ pub(crate) fn issue_decode(
         }
     };
     let issued = store.issue_decided_decode(taken.gateway, lease, side, taken.now, told);
-    issued.map(Some).map_err(DecodeUnissued::Lease)
+    let issued = issued.map_err(DecodeUnissued::Lease)?;
+    front.count_sides(said, true);
+    Ok(Some(issued))
 }
 
 #[cfg(test)]

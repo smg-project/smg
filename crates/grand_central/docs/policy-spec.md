@@ -1672,15 +1672,21 @@ An apply in audit mode names such shadows itself: [An audit](guarantees.md#an-au
 
 - A served controller shadows a pair's sides at the pair's first decision.
   It counts each side's word once the pair's leases are filed, and for a pair its profiles shed too.
-  A decode call it serves shadows no side yet.
+
+- At a decode call a served controller shadows the decode side beside the decode decided again.
+  It counts the word once the decode side is issued, and for a call its profile sheds too.
+  A decode call behind an encode request is such a call.
 
 - A served pair is answered ahead of the pair's decision where a list holds no worker, or none that its gateway dials.
   So is a pair whose wire modes or subset hint leave it none of those workers.
   Such a pair counts no side.
 
+- A decode call is answered ahead of its decision in the same cases, by its decodes' list alone.
+  Such a call counts none.
+
 - A host's own process counts each side as `skipped` beside a list that holds no worker.
-  A served pair whose workers its gateway vetoes is decided by its profiles.
-  Where they shed it, each side is counted as `skipped`.
+  A served pair or decode call whose workers its gateway vetoes is decided by its profiles.
+  Where they shed it, its shadows are counted as `skipped`.
 
 - A request placed with an encode side shadows its pair's sides at its first decision, as a pair does.
   The placing call and `InProcess::decide_encode_at` ask them, each side behind the decision.
@@ -1690,7 +1696,7 @@ An apply in audit mode names such shadows itself: [An audit](guarantees.md#an-au
 - A side's shadow is counted once for each decision its pair's profiles made.
   Where an item then finds no encoder, the request is turned away and each side is counted as `skipped`.
 
-- `EncodeLists::decide` and `Engine::decide_encode_pair` ask no side's shadow, and a served controller asks none of an encode request.
+- `EncodeLists::decide` and `Engine::decide_encode_pair` ask no side's shadow, and a served controller asks none at an encode request's first decision.
 
 - One limit stands over a pair's list that holds no worker.
   There an encode request can be answered as its pair alone, ahead of its pair's decision, and count no side.
