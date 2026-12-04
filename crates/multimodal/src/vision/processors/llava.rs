@@ -329,6 +329,28 @@ impl LlavaProcessor {
         }
     }
 
+    /// Refuses the float tensor of a `width` x `height` image (twelve bytes a
+    /// pixel) where it passes the allocation limit of the image decoder. A
+    /// config under which the tensor of a 1x1 image, the smallest it gives,
+    /// passes the limit admits no image: the config's error. Else the size
+    /// comes from the image, the request's geometry.
+    fn hold_tensor_to_decoder_limit(&self, width: u32, height: u32) -> Result<(), TransformError> {
+        let over_limit = |(width, height): (u32, u32)| {
+            buffer_over_decoder_limit(u64::from(width), u64::from(height), TENSOR_PIXEL_BYTES)
+        };
+        let Some((bytes, limit)) = over_limit((width, height)) else {
+            return Ok(());
+        };
+        let refusal = format!(
+            "a {width}x{height} image becomes a float tensor of {bytes} bytes, above the {limit} bytes the image decoder admits for one decoded image"
+        );
+        Err(if over_limit(self.emitted_size(1, 1)).is_some() {
+            TransformError::ShapeError(refusal)
+        } else {
+            TransformError::UnsupportedGeometry(refusal)
+        })
+    }
+
     /// The image tokens of a tensor of `width` x `height`: its whole patch
     /// rows times its whole patch columns.
     fn grid_tokens(&self, width: u32, height: u32) -> usize {
@@ -373,7 +395,7 @@ impl LlavaProcessor {
                 {
                     // It emits the float tensor of the target square at once:
                     // that tensor is held to the limit before anything runs.
-                    hold_tensor_to_decoder_limit(new_w, new_w)?;
+                    self.hold_tensor_to_decoder_limit(new_w, new_w)?;
                     let rows = buffer_over_decoder_limit(
                         u64::from(new_w),
                         u64::from(side),
@@ -479,7 +501,7 @@ impl LlavaProcessor {
                         // crop is filled below, behind the whole resize. It
                         // emits the float tensor of the crop at once: that
                         // tensor is held to the limit before the resize runs.
-                        hold_tensor_to_decoder_limit(crop_w, crop_h)?;
+                        self.hold_tensor_to_decoder_limit(crop_w, crop_h)?;
                         let crop = (crop_w, crop_h);
                         let origin = ((new_w - crop_w) / 2, (new_h - crop_h) / 2);
                         let cropped =
@@ -506,19 +528,8 @@ impl LlavaProcessor {
         // resize off it takes the size of the source, at twelve bytes a pixel
         // where the decoded source may hold one.
         let (width, height) = processed.dimensions();
-        hold_tensor_to_decoder_limit(width, height)?;
+        self.hold_tensor_to_decoder_limit(width, height)?;
         Ok(to_tensor_by_table(&processed, &transforms.table))
-    }
-}
-
-/// Refuses the float tensor of a `width` x `height` image (twelve bytes a
-/// pixel) where it passes the allocation limit of the image decoder.
-fn hold_tensor_to_decoder_limit(width: u32, height: u32) -> Result<(), TransformError> {
-    match buffer_over_decoder_limit(u64::from(width), u64::from(height), TENSOR_PIXEL_BYTES) {
-        Some((bytes, limit)) => Err(TransformError::ShapeError(format!(
-            "a {width}x{height} image becomes a float tensor of {bytes} bytes, above the {limit} bytes the image decoder admits for one decoded image"
-        ))),
-        None => Ok(()),
     }
 }
 
@@ -555,8 +566,17 @@ impl VisionPreProcessor for LlavaProcessor {
             })
             .collect();
 
-        // Stack into batch: one image is its batch, with no copy.
-        let encoder_input = stack_batch(tensors)?;
+        // Stack into batch: one image is its batch, with no copy. Tensors of
+        // different sizes come only from images whose own size or aspect the
+        // processor keeps (the center crop off, or the pad mode unresized):
+        // the request's geometry, which the reference's stacking refuses
+        // alike.
+        let encoder_input = stack_batch(tensors).map_err(|error| match error {
+            TransformError::InvalidShape { .. } => TransformError::UnsupportedGeometry(format!(
+                "LLaVA images of different processed sizes make no batch: {error}"
+            )),
+            other => other,
+        })?;
 
         Ok(PreprocessedEncoderInputs::new(
             encoder_input,
@@ -576,7 +596,7 @@ impl VisionPreProcessor for LlavaProcessor {
             return Ok(self.grid_tokens(side, side));
         }
         let (width, height) = self.emitted_size(width, height);
-        hold_tensor_to_decoder_limit(width, height)?;
+        self.hold_tensor_to_decoder_limit(width, height)?;
         Ok(self.grid_tokens(width, height))
     }
 
@@ -1278,6 +1298,33 @@ mod tests {
         assert_eq!(result.width().unwrap(), 336);
     }
 
+    /// With the center crop off, each image keeps the aspect of its resize:
+    /// one image makes its tensor, two of different aspects make no batch,
+    /// which is the request's geometry; a patch size of zero stays a config
+    /// error.
+    #[test]
+    fn images_of_different_sizes_without_the_crop_are_the_requests_geometry() {
+        let mut config = reference_config();
+        config.do_center_crop = Some(false);
+        let processor = LlavaProcessor::new().with_preprocessor_config(&config);
+        let wide = create_test_image(400, 300, Rgb([128, 128, 128]));
+        let tall = create_test_image(300, 400, Rgb([128, 128, 128]));
+        assert!(processor.preprocess(&[&wide]).is_ok());
+        assert!(processor.preprocess(&[&wide, &wide]).is_ok());
+        let result = processor.preprocess(&[&wide, &tall]);
+        assert!(
+            matches!(&result, Err(TransformError::UnsupportedGeometry(_))),
+            "{result:?}"
+        );
+
+        let mut no_patch = processor;
+        no_patch.patch_size = 0;
+        assert!(matches!(
+            no_patch.validate(),
+            Err(TransformError::ShapeError(_))
+        ));
+    }
+
     /// The pad mode holds each path to the buffer it builds, against the
     /// allocation limit of the image decoder: the square path refuses a
     /// square past it, and the x86-64 path of an RGB image, whose rows have
@@ -1356,10 +1403,10 @@ mod tests {
         cropless.transforms.do_resize = false;
         cropless.transforms.do_center_crop = false;
         for processor in [&padded, &cropless] {
-            let error = processor.preprocess(&[&gray]).unwrap_err().to_string();
+            let error = processor.preprocess(&[&gray]).unwrap_err();
             assert!(
-                error.contains("6689x6689 image becomes a float tensor of 536912652 bytes"),
-                "{error}"
+                matches!(&error, TransformError::UnsupportedGeometry(message) if message.contains("6689x6689 image becomes a float tensor of 536912652 bytes")),
+                "{error:?}"
             );
         }
     }
@@ -1389,10 +1436,10 @@ mod tests {
         processor.transforms.target_size = Some((6_700, 6_700));
         processor.transforms.filter = FilterType::CatmullRom;
         let wide = DynamicImage::new_rgb8(2, 1);
-        let error = processor.preprocess(&[&wide]).unwrap_err().to_string();
+        let error = processor.preprocess(&[&wide]).unwrap_err();
         assert!(
-            error.contains("6700x6700 image becomes a float tensor of 538680000 bytes"),
-            "{error}"
+            matches!(&error, TransformError::ShapeError(message) if message.contains("6700x6700 image becomes a float tensor of 538680000 bytes")),
+            "{error:?}"
         );
     }
 
@@ -1409,10 +1456,10 @@ mod tests {
         processor.transforms.do_center_crop = true;
         processor.transforms.filter = FilterType::CatmullRom;
         let wide = DynamicImage::new_rgb8(2, 1);
-        let error = processor.preprocess(&[&wide]).unwrap_err().to_string();
+        let error = processor.preprocess(&[&wide]).unwrap_err();
         assert!(
-            error.contains("6700x6700 image becomes a float tensor of 538680000 bytes"),
-            "{error}"
+            matches!(&error, TransformError::ShapeError(message) if message.contains("6700x6700 image becomes a float tensor of 538680000 bytes")),
+            "{error:?}"
         );
     }
 
@@ -1432,21 +1479,32 @@ mod tests {
                 processor.calculate_num_tokens(6_688, 6_688).unwrap(),
                 processor.grid_tokens(6_688, 6_688)
             );
-            let error = processor
-                .calculate_num_tokens(6_689, 6_689)
-                .unwrap_err()
-                .to_string();
+            let error = processor.calculate_num_tokens(6_689, 6_689).unwrap_err();
             assert!(
-                error.contains("6689x6689 image becomes a float tensor of 536912652 bytes"),
-                "{error}"
+                matches!(&error, TransformError::UnsupportedGeometry(message) if message.contains("6689x6689 image becomes a float tensor of 536912652 bytes")),
+                "{error:?}"
             );
+        }
+        // Uncropped, the shortest edge of 336 sizes a strip past the limit,
+        // and one of 6700 passes it for every image.
+        cropless.transforms.do_resize = true;
+        assert!(matches!(
+            cropless.calculate_num_tokens(1, 397),
+            Err(TransformError::UnsupportedGeometry(_))
+        ));
+        cropless.transforms.target_size = Some((6_700, 6_700));
+        for width in [1, 2] {
+            assert!(matches!(
+                cropless.calculate_num_tokens(width, 1),
+                Err(TransformError::ShapeError(_))
+            ));
         }
         let mut target = LlavaProcessor::new_with_pad();
         target.transforms.target_size = Some((6_700, 6_700));
-        let error = target.calculate_num_tokens(2, 1).unwrap_err().to_string();
+        let error = target.calculate_num_tokens(2, 1).unwrap_err();
         assert!(
-            error.contains("6700x6700 image becomes a float tensor of 538680000 bytes"),
-            "{error}"
+            matches!(&error, TransformError::ShapeError(message) if message.contains("6700x6700 image becomes a float tensor of 538680000 bytes")),
+            "{error:?}"
         );
     }
 
