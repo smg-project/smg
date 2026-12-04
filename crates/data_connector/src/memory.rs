@@ -1131,7 +1131,7 @@ impl ResponseStorage for MemoryResponseStorage {
         max_depth: Option<usize>,
     ) -> ResponseResult<ResponseChain> {
         let mut chain = ResponseChain::new();
-        let max_depth = max_depth.unwrap_or(100); // Default max depth to prevent infinite loops
+        let max_depth = max_depth.unwrap_or(CHAIN_DEPTH_LIMIT);
 
         // Single lock acquisition: walk the chain and collect responses atomically
         // to prevent concurrent writers from causing silent data loss between reads.
