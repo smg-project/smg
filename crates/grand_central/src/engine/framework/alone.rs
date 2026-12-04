@@ -222,6 +222,11 @@ pub(crate) enum AloneAsks {
     /// a request its seed and the instant alone, so that decision may run
     /// over the bare facts of a plain request, with no request made.
     Bare,
+    /// Nothing, and the request is charged ahead of the pick in the limits
+    /// of the binding's admission ([`OnePick::Charged`]). The short path
+    /// picks nothing there: the call that places a request charges a
+    /// request it states itself, and then asks the profile's picker.
+    Charged,
 }
 
 /// One place a binding names: the binding with its position in the
@@ -368,12 +373,17 @@ impl Engine {
     /// one of the crate's own pickers that pick among a part of a list
     /// ([`OnePick::Labelled`]), is answered apart
     /// ([`Self::labelled_for`]): it reads `None` here, as before, so the
-    /// short path is the one it was. So is a place where the charge of
-    /// the binding's admission alone stands in the way
-    /// ([`OnePick::Charged`], [`Self::charged_for`]), and one whose
-    /// decision reads no request but for that charge
+    /// short path is the one it was. So is a place whose decision reads no
+    /// request but for the charge of the binding's admission
     /// ([`OnePick::UnreadCharged`], [`Self::drawn_charged_for`]): a request
     /// of it is charged, and no decision over its bare facts charges one.
+    ///
+    /// A place where the charge of the binding's admission alone stands in
+    /// the way is answered here, with its profile
+    /// ([`OnePick::Charged`], [`AloneAsks::Charged`]). So a request of any
+    /// other place reads no second word for it. The short path picks
+    /// nothing at such a place: the call that places a request charges a
+    /// request it states itself, and then asks the profile's picker.
     #[cfg(feature = "in-process")]
     pub(crate) fn alone_for(&self, model: &str, phase: Phase) -> Option<(AloneProfile, AloneAsks)> {
         let place = self.named(model, phase).ok()?;
@@ -384,10 +394,8 @@ impl Engine {
             OnePick::NoKeyByPicker(_) => Some((profile, AloneAsks::SessionKeyByPicker)),
             OnePick::NoRingKey(_) => Some((profile, AloneAsks::RingKey)),
             OnePick::Unread(_) => Some((profile, AloneAsks::Bare)),
-            OnePick::Labelled(_)
-            | OnePick::Charged(_)
-            | OnePick::UnreadCharged(_)
-            | OnePick::No(_) => None,
+            OnePick::Charged(_) => Some((profile, AloneAsks::Charged)),
+            OnePick::Labelled(_) | OnePick::UnreadCharged(_) | OnePick::No(_) => None,
         }
     }
 
@@ -417,20 +425,6 @@ impl Engine {
         let by = self.own_picker(place.index)?;
         let at = self.mask_place(self.labels_at(place.at));
         Some((AloneProfile(place.index), u8::try_from(at).ok()?, by))
-    }
-
-    /// The profile of the place of `model` and `phase` where nothing but
-    /// the charge of its binding's admission stands between it and one
-    /// pick ([`OnePick::Charged`]). The call that places a request charges
-    /// a request it states itself and picks such a place for it. `None`
-    /// for any other place: the request is made.
-    #[cfg(feature = "in-process")]
-    pub(crate) fn charged_for(&self, model: &str, phase: Phase) -> Option<AloneProfile> {
-        let place = self.named(model, phase).ok()?;
-        let OnePick::Charged(_) = self.one_pick(place) else {
-            return None;
-        };
-        Some(AloneProfile(place.index))
     }
 
     /// The profile of the place of `model` and `phase` where nothing but
@@ -589,7 +583,7 @@ impl Engine {
 
     /// Whether one pick decides a single place the document names but for
     /// the charge of its binding's admission, which states a limit and no
-    /// pressure line ([`OnePick::Charged`], [`Self::charged_for`]). The
+    /// pressure line ([`OnePick::Charged`], [`Self::alone_for`]). The
     /// engine of a gateway's own process asks it once, where a document
     /// is put in force: under a document that names no such place the call
     /// that places a request asks no charged pick.

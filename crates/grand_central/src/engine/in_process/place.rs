@@ -147,7 +147,7 @@ use crate::{
             TokenKey,
         },
         demands::Demands,
-        framework::{admission::FIRST, EncodeItems},
+        framework::{admission::FIRST, AloneAsks, EncodeItems},
         in_process::lists::LentList,
         prompt_hashes::{
             prompt_bytes_of, prompt_chars_of, prompt_tokens_of, HashSeeds, PromptHashes,
@@ -1068,7 +1068,7 @@ impl<'r, 'a> Made<'r, 'a> {
     /// a whole decision reads where no stage of its profile reads a
     /// request beside its seed and the instant, and its binding asks
     /// nothing beside the profile
-    /// ([`AloneAsks::Bare`](crate::engine::framework::AloneAsks::Bare)).
+    /// ([`AloneAsks::Bare`]).
     /// These are the model and the phase, which name the binding, the seed,
     /// the budget, and what a lease states of a request: the size `plain`
     /// states and the two lengths of its text. The id is the request's own,
@@ -1109,7 +1109,7 @@ impl<'r, 'a> Made<'r, 'a> {
     /// rule may refuse the first target of every decision: both read the
     /// targets behind the first.
     pub(super) fn reads_first_target_alone(&self) -> bool {
-        self.request.admits.is_none() && self.of_call.is_some_and(|call| call.spent == 0)
+        self.request.admits.is_none() && self.of_call.is_some_and(|call| call.spent.get() == 0)
     }
 
     /// [`Self::reads_first_target_alone`], asked where a ring's walk is
@@ -3244,6 +3244,12 @@ const ASKS: usize = 3;
 /// the whole field clears the word. The two that stand are made ahead of
 /// a call's first ask, for a request that names its worker ([`target`]):
 /// the word is clear there.
+///
+/// A charged pick that kept nobody sets it too ([`behind_pick`],
+/// [`charged_made`]): the decision behind that pick charges nothing more
+/// ([`first_ask`]). So that decision is not read as its call's first, and
+/// it names four targets where a first ask may be named fewer
+/// ([`Made::reads_first_target_alone`]).
 const ASKED_AGAIN: usize = 1 << (usize::BITS - 1);
 
 /// The workers of its pair a call is held to ahead of its first ask: at
@@ -3336,8 +3342,11 @@ pub(super) struct Call {
     /// ([`target`]), and is judged at that one. The word stands in this
     /// field, which a call's start writes already: as a field of its own
     /// it cost every placing call one instruction, counted with
-    /// Callgrind.
-    spent: usize,
+    /// Callgrind. A charged pick that kept nobody sets the word too
+    /// ([`behind_pick`]). The field is a cell for the one that stands
+    /// inside the decision's pass, which holds the call as its request
+    /// lends it ([`charged_made`]).
+    spent: Cell<usize>,
     /// Whether the call's first ask may be named fewer targets than four:
     /// written by that ask's request, where a ring's walk is named its
     /// first target alone and where a rank may leave rows in front, down
@@ -3424,8 +3433,13 @@ pub(super) struct Call {
 /// was judged at the ask before it. The word counts where the request
 /// states no ticket. A ticket handed back is the hold's to take at its
 /// turn, so its request is asked as every ticket's is.
+///
+/// Nor is the decision behind a charged pick that kept nobody, whose road
+/// set the call's word ([`behind_pick`], [`charged_made`]): its request
+/// was charged ahead of that pick, at a place whose admission states no
+/// line to judge it against.
 pub(super) fn first_ask(late: Option<&Made<'_, '_>>) -> bool {
-    let again = |call: &Call| call.spent & ASKED_AGAIN != 0;
+    let again = |call: &Call| call.spent.get() & ASKED_AGAIN != 0;
     let stated = |request: &PlaceRequest<'_>| request.asked_again && request.ticket.is_none();
     !late.is_some_and(|made| stated(made.request) || made.of_call.is_some_and(again))
 }
@@ -3509,12 +3523,13 @@ impl Call {
     ) -> Result<Placement<'a>, Unplaced> {
         // Behind its first ask a call has missed the targets that ask
         // named, and no other worker.
-        if self.spent == 0 && self.missed.len() >= MAX_TARGETS {
+        if self.spent.get() == 0 && self.missed.len() >= MAX_TARGETS {
             self.alone.set(false);
         }
-        self.spent += 1;
-        if (self.spent & !ASKED_AGAIN) < ASKS + usize::from(self.alone.get()) {
-            self.spent |= ASKED_AGAIN;
+        let spent = self.spent.get() + 1;
+        self.spent.set(spent);
+        if (spent & !ASKED_AGAIN) < ASKS + usize::from(self.alone.get()) {
+            self.spent.set(spent | ASKED_AGAIN);
             ask(self)
         } else {
             Err(Unplaced::NoWorkers)
@@ -3640,8 +3655,9 @@ fn place_ahead<'a>(
         // No pick by the list's word. Under a document that picks each
         // single place but for its match, the binding the request's own
         // facts find names the pick. Under any other, and where that
-        // pick keeps nobody too, the request is asked its decision.
-        Ahead::Bare | Ahead::Made => {
+        // pick keeps nobody too, the request is asked its decision. A
+        // charged place is charged and picked on that road.
+        Ahead::Bare | Ahead::Charged | Ahead::Made => {
             let found = if engine.document.picked_by_request {
                 picked_by_request(engine, request, list)?
             } else {
@@ -3738,11 +3754,58 @@ fn behind_pick<'a>(
                 let label = engine.label_at(pick.profile);
                 return Ok(Placement::alone(Arc::clone(worker), label));
             }
-            Charged::Nobody => call.spent |= ASKED_AGAIN,
+            Charged::Nobody => call.spent.set(ASKED_AGAIN),
             Charged::No => {}
         }
     }
     ask::<false, true>(engine, request, Some(list), &mut call)
+}
+
+/// [`charged_ahead`] for a request the call made: the charge and the pick
+/// of a plain request at a charged place, inside the decision's pass and
+/// under its catch ([`Loaded::placed_or`]). That road is a spec's that
+/// mixes such a place with a place of another kind. The list's word named
+/// the place, and it is read again here for the profile.
+///
+/// `Some` is the pass's answer: the request's pick, with none made, or no
+/// place behind the shed of a limit in `enforce`, which is written into
+/// `whole` and takes no turn of the list. The charge is the step's own,
+/// under its own rules ([`admitted::charge`](super::admitted::charge)).
+///
+/// `None` leaves the request to its making. Its pick kept nobody, and
+/// its call is marked as one that asked again ([`ASKED_AGAIN`]): the
+/// whole decision charges nothing more. Or it carries a ticket, or no
+/// call made it: nothing was charged.
+///
+/// Out of line and cold: a request of any other place runs none of it.
+#[cold]
+#[inline(never)]
+pub(super) fn charged_made(
+    engine: Loaded<'_, '_>,
+    made: &Made<'_, '_>,
+    members: &super::PoolMembers,
+    whole: &mut Option<(DecideOutcome, bool)>,
+) -> Option<Option<AlonePick>> {
+    let (request, call) = (made.request, made.of_call?);
+    if request.ticket.is_some() {
+        return None;
+    }
+    let word = members.alone(&engine.document.spec, request.model);
+    let Some((profile, AloneAsks::Charged)) = word else {
+        return None;
+    };
+    let (facts, size) = (matched_of(request), request.body_tokens);
+    let now = Instant::now();
+    if let Some(refused) = super::admitted::charge(engine, &facts, size, FIRST, Some(made), now) {
+        // The limit's shed, as a whole decision answers it.
+        super::single::unleased(refused, false, whole);
+        return Some(None);
+    }
+    let pick = super::single::charged(engine, profile, members);
+    if pick.is_none() {
+        call.spent.set(call.spent.get() | ASKED_AGAIN);
+    }
+    pick.map(Some)
 }
 
 /// What [`charged_ahead`] answers of a call's plain request.
@@ -3777,7 +3840,10 @@ enum Charged {
 /// ticket: the call's first decision answers, and charges by its own
 /// rules.
 ///
-/// The pick runs under the engine's catch, as [`place_ahead`]'s does.
+/// The list's value, its word, the charge and the pick run under the
+/// engine's catch, as a whole decision's do ([`decide`]): a failure in
+/// any of them costs its request alone and is counted
+/// ([`DecisionRefused::Faulted`]).
 #[inline(never)]
 fn charged_ahead(
     engine: Loaded<'static, '_>,
@@ -3787,23 +3853,24 @@ fn charged_ahead(
     if request.ticket.is_some() {
         return Ok(Charged::No);
     }
-    let members = engine.members_of(list);
-    let word = members.charged(&engine.document.spec, request.model);
-    let Some(profile) = word else {
-        return Ok(Charged::No);
-    };
-    if !request.asked_again {
-        let (facts, size) = (matched_of(request), request.body_tokens);
-        let now = Instant::now();
-        if let Some(refused) = super::admitted::charge(engine, &facts, size, FIRST, None, now) {
-            // The limit's shed, as a whole decision answers it.
-            picked(&refused)?;
+    let charged = engine.caught(|| {
+        let members = engine.members_of(list);
+        let word = members.alone(&engine.document.spec, request.model);
+        let Some((profile, AloneAsks::Charged)) = word else {
+            return Ok(Ok(Charged::No));
+        };
+        if !request.asked_again {
+            let (facts, size) = (matched_of(request), request.body_tokens);
+            let now = Instant::now();
+            if let Some(refused) = super::admitted::charge(engine, &facts, size, FIRST, None, now) {
+                // The limit's shed, as a whole decision answers it.
+                return Ok(picked(&refused).map(|_| Charged::Nobody));
+            }
         }
-    }
-    let pick = engine.caught(|| Ok(super::single::charged(engine, profile, members)));
-    Ok(pick
-        .map_err(Unplaced::Refused)?
-        .map_or(Charged::Nobody, Charged::Picked))
+        let pick = super::single::charged(engine, profile, members);
+        Ok(Ok(pick.map_or(Charged::Nobody, Charged::Picked)))
+    });
+    charged.map_err(Unplaced::Refused)?
 }
 
 /// The charge of a call's plain request at a place whose draw is charged,
