@@ -7387,6 +7387,15 @@ struct ByModel {
     /// lookup's miss asks the bindings by this list. Empty under every
     /// other document.
     asked: Box<[RequestMatch]>,
+    /// Whether a miss answers the question of a model's decode profile by
+    /// the first binding that names the model ([`Self::first_decoding`]):
+    /// under a document that states a request field, until the engine is
+    /// told that two `pd-pair` bindings name a decode profile each for one
+    /// request ([`Engine::decode_by_request`]). That miss tests this one
+    /// word where another question's miss tests the list
+    /// ([`Self::first_named`]).
+    #[cfg(feature = "in-process")]
+    decode_by_first: bool,
 }
 
 impl ByModel {
@@ -7422,6 +7431,8 @@ impl ByModel {
             places: ids.iter().map(|&(_, at)| at).collect(),
             patterns: patterns.into_iter().map(|(at, _)| at).collect(),
             asked: Box::default(),
+            #[cfg(feature = "in-process")]
+            decode_by_first: false,
         }
     }
 
@@ -9062,7 +9073,10 @@ impl Engine {
     /// Where the model's first binding asks a fact of the request, its
     /// requests can take more than one binding: the answer is the union
     /// over those bindings, with what each field they state reads of a
-    /// request.
+    /// request. The pair bindings among them may name a decode profile
+    /// each: the decode answer then carries the needs of every one's. A
+    /// pair's decision runs the decode profile of its request's own
+    /// binding, and reads no more than that profile reads.
     ///
     /// Under a binding that says `override: allowed` the answer holds every
     /// profile's needs: a request of the binding reads what the profile it
@@ -9080,7 +9094,11 @@ impl Engine {
     /// beside a side that shows its rows: for a decode decision of a model
     /// that also pairs, the word carries the pair's decode side too, as the
     /// needs do, and for an encode decision the encode side of its `epd`
-    /// pair. It carries the binding's canary profile too: a request of the
+    /// pair. Where a request's facts choose among the model's pair
+    /// bindings, it carries the decode side of each: the word is true
+    /// where one of their decode profiles shows its rows, and a host then
+    /// writes its rows for every decode decision of the model. It carries
+    /// the binding's canary profile too: a request of the
     /// binding may be that profile's. A pair's canary holds a profile a
     /// side: the prefill side's word carries its prefill profile, and the
     /// decode side's word its profile of either side. The encode side's
@@ -9544,42 +9562,64 @@ impl Engine {
     /// no pair binding, and for the encode side of a `pd-pair` binding,
     /// which names none. One lookup of the binding answers both. Under
     /// `SHADOWED` the marks hold a scope to open where the side's shadow
-    /// holds one ([`Self::with_shadow_scope`]). Where a request's facts
-    /// choose among a model's pair bindings, the first of them answers
-    /// ([`Self::pair_first_taker`]): they name one profile for each of
-    /// these sides, and none of them names a shadow.
+    /// holds one ([`Self::with_shadow_scope`]).
+    ///
+    /// Where a request's facts choose among a model's pair bindings, no
+    /// one binding answers for the model: the answer is the union over
+    /// the pair bindings its requests can take
+    /// ([`Self::asked_pair_side`]). Those bindings may name a decode
+    /// profile each. A pair's decision runs the profile of its request's
+    /// own binding ([`Self::pair_entry_of`]), and a host that asks ahead
+    /// of a request is told what any of them reads. A decision whose own
+    /// profile reads less is handed more than it reads: a decode
+    /// worker's events, a prompt's overlap, the signal cells and the rows
+    /// of vetoes are made for the union. Bindings that name one decode
+    /// profile answer as one binding does.
     ///
     /// Under a pair binding that says `override: allowed` the decode side
     /// holds every profile's needs and marks: a pair that names its
     /// profile is decided by it on that side, whatever binding covers the
-    /// decode phase first. The encode side stays the binding's own. No
-    /// binding says the word where a request's facts choose among the
-    /// bindings: a document's check refuses it there.
+    /// decode phase first. The encode side stays the binding's own.
     ///
     /// Under a pair binding that names a canary the side holds the reads of
     /// the canary's profiles too ([`Self::with_canary_reads`]): a pair the
     /// canary takes is decided by them, whatever binding covers the decode
     /// phase first.
     fn pair_side<const SHADOWED: bool>(&self, model: &str, side: Phase) -> (Needs, Marks) {
-        let held = self.pair_first_taker(model).and_then(|entry| {
-            let binding = &entry.binding;
-            let index = usize::from(profile_index(binding, side)?);
-            let needs = self.profile_needs.get(index).copied().unwrap_or_default();
-            let marks = self.marks.get(index).copied().unwrap_or_default();
-            let marks = if SHADOWED {
-                self.with_shadow_scope(binding, side, marks)
-            } else {
-                marks
-            };
-            let reads = (needs.or(self.shadow_needs(binding, side)), marks);
-            let reads = self.with_canary_reads(entry.canary.as_ref(), side, reads);
-            if entry.override_allowed && side == Phase::Decode {
-                Some(self.with_every_profile(reads))
-            } else {
-                Some(reads)
-            }
-        });
-        held.unwrap_or_default()
+        match self.entry(model, Phase::Prefill) {
+            Some(entry) => self
+                .pair_side_of::<SHADOWED>(entry, side)
+                .unwrap_or_default(),
+            None => self.asked_pair_side::<SHADOWED>(model, side),
+        }
+    }
+
+    /// [`Self::pair_side`] of one binding: what `entry` holds for `side`
+    /// where its plan pairs. `None` where it does not, and for a side its
+    /// plan names no profile for.
+    #[inline(always)]
+    fn pair_side_of<const SHADOWED: bool>(
+        &self,
+        entry: &Entry,
+        side: Phase,
+    ) -> Option<(Needs, Marks)> {
+        let entry = paired(entry)?;
+        let binding = &entry.binding;
+        let index = usize::from(profile_index(binding, side)?);
+        let needs = self.profile_needs.get(index).copied().unwrap_or_default();
+        let marks = self.marks.get(index).copied().unwrap_or_default();
+        let marks = if SHADOWED {
+            self.with_shadow_scope(binding, side, marks)
+        } else {
+            marks
+        };
+        let reads = (needs.or(self.shadow_needs(binding, side)), marks);
+        let reads = self.with_canary_reads(entry.canary.as_ref(), side, reads);
+        if entry.override_allowed && side == Phase::Decode {
+            Some(self.with_every_profile(reads))
+        } else {
+            Some(reads)
+        }
     }
 
     /// The pair binding of `model` where one binding takes the model's
@@ -9619,13 +9659,16 @@ impl Engine {
     /// The pair binding that answers for `model` whatever a request of it
     /// states: the first binding its prefill lookup can take
     /// ([`Self::first_taker`]), where that binding's plan pairs. It answers
-    /// for what a model's pair bindings state alike: the plan, the decode
-    /// profile, the encode profile of the `epd` plan and the word for a
-    /// pool the overload veto empties. Every question of a pair's decode
-    /// side or of its encode side asked ahead of a request runs under it.
-    /// A decode decided after its prefill finds its request's own binding
-    /// first ([`Self::pair_entry_of`]), and runs under this one where none
-    /// of the model's pair bindings takes that request.
+    /// for what a model's pair bindings state alike: the plan, the labels,
+    /// the encode profile of the `epd` plan and the word for a pool the
+    /// overload veto empties. Under the `epd` plan they state one decode
+    /// profile too. Under the `pd-pair` plan their decode profiles may
+    /// differ, and no question of a decode profile is asked of it ahead of
+    /// a request ([`Self::pair_side`]). A decode decided after its prefill
+    /// finds its request's own binding first ([`Self::pair_entry_of`]), and
+    /// runs under this one where none of the model's pair bindings takes
+    /// that request: its decode profile may then be another than the one
+    /// its first decision ran.
     fn pair_first_taker(&self, model: &str) -> Option<&Entry> {
         self.first_taker(model, Phase::Prefill).and_then(paired)
     }
@@ -9647,15 +9690,36 @@ impl Engine {
         one.into_iter().chain(asked)
     }
 
-    /// The profile that picks the decode side of a pair of `model`, by
+    /// The profile that picked the decode side of a pair of `model`, by
     /// position: the decode profile of the first binding the model's
     /// prefill lookup can take ([`Self::first_taker`]), and that binding's
     /// one profile where it names no other. `None` where no binding names
     /// the model. A host asks it behind a pair's pick, to name the profile
-    /// of the decode side: a model's pair bindings name one.
+    /// of the decode side.
+    ///
+    /// Where a request's facts choose among the model's pair bindings, the
+    /// first of them answers where those name one decode profile: under
+    /// the `epd` plan, and under a document no two `pd-pair` bindings of
+    /// which name one each for one request. Under any other document a
+    /// `pd-pair` model is answered `None` ([`Self::decode_by_request`]),
+    /// and the pair's request says which binding decided it
+    /// ([`Self::decode_profile_by`]). The lookup is this question's own
+    /// ([`Self::first_decoder`]): it finds a binding as every question of
+    /// a model does, and only its miss reads the document's word.
     #[cfg(feature = "in-process")]
     pub(crate) fn decode_profile_of(&self, model: &str) -> Option<u16> {
-        let binding = &self.first_taker(model, Phase::Prefill)?.binding;
+        let binding = &self.first_decoder(model)?.binding;
+        Some(binding.decode_profile.unwrap_or(binding.profile))
+    }
+
+    /// [`Self::decode_profile_of`] by a pair's request, where no one
+    /// binding answers for its model: the decode profile of the binding
+    /// the request of `facts` takes at its prefill, which decided the
+    /// pair ([`Self::asked_decode_binding`]). `None` where no binding
+    /// names the model.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn decode_profile_by(&self, facts: &RequestFacts<'_>) -> Option<u16> {
+        let binding = &self.asked_decode_binding(facts)?.binding;
         Some(binding.decode_profile.unwrap_or(binding.profile))
     }
 

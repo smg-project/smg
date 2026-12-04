@@ -179,17 +179,19 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   A binding of either plan stands beside any of the request fields.
   `match.tenant` and `match.priority` need a host that states the fact, as on a binding of one profile.
 
-- `override: allowed` on a `pd-pair` or an `epd` binding of such a document.
+- `override: allowed` on an `epd` binding of such a document, and on a `pd-pair` binding where a `pd-pair` binding of the document names a canary.
   A side of either plan whose profile reads who holds a prompt is refused there too, the encode side among them.
   So is a side whose profile reads a hash ring, a canary's side among them.
   Each refusal names its path.
 
-- A decode profile or an encode profile chosen by a fact of the request.
+- An encode profile chosen by a fact of the request, and a decode profile chosen by one under `epd` or beside a canary.
   The bindings that can take one model's requests state one plan.
-  Under `pd-pair` or `epd` they state one decode profile, one encode profile, one `overload` block and one set of labels.
+  Under `pd-pair` or `epd` they state one `overload` block and one set of labels, and under `epd` one decode profile and one encode profile.
+  Two `pd-pair` bindings one of which names a canary state one decode profile.
   The canaries of `pd-pair` bindings name one decode profile too: a canary that leaves its decode side out names its binding's own, and so does a binding that names no canary.
   One that differs is refused by that field's path, with the binding it differs from.
   Such bindings can differ in the rest of `match`, in the prefill profile and in `sessions`.
+  Two `pd-pair` bindings that name no canary may name a decode profile each: each of a pair's decisions runs the decode profile of its request's own binding.
 
 - A binding that matches on a tenant or a priority band (`match.tenant`, `match.priority`) under a host that states no such fact.
   The engine takes each field from a host whose stage catalog says it states that fact: `StageRegistry::stating_tenants` and `StageRegistry::stating_priorities`.

@@ -75,30 +75,61 @@ use crate::{
     tracking::{Encoders, Placement},
 };
 
-/// The label of the profile that picks a pair's decode side under the
-/// decision's document: the decode profile of the binding `model` resolves
-/// to, and that binding's one profile where it names no other. Where a
-/// request's facts choose among the model's pair bindings, the first of
-/// them answers: they name one decode profile
+/// The label of the profile that picked a pair's decode side under the
+/// decision's document: the decode profile of the binding the model of
+/// `request` resolves to, and that binding's one profile where it names no
+/// other
 /// ([`Engine::decode_profile_of`](crate::engine::framework::Engine::decode_profile_of)).
-/// The empty label where no binding matches.
-fn decode_label(engine: Loaded<'_, '_>, model: &str) -> &'static str {
-    let position = engine.document.spec.engine().decode_profile_of(model);
+/// Where a request's facts choose among the model's `pd-pair` bindings,
+/// each may name a decode profile of its own: the label is that of the
+/// binding `request` takes, found by the facts a binding's match reads
+/// ([`decode_asked`]). It is looked up under a document two `pd-pair`
+/// bindings of which name a decode profile each for one request, and
+/// under no other: a model that one binding answers for pays nothing for
+/// it, and neither does one whose bindings name one decode profile, as
+/// those of the `epd` plan do. The empty label where no binding matches.
+///
+/// Drawn into its caller, with [`decode_label_under`]: the lookup by the
+/// request stands out of line, so a pair's call holds the one lookup of
+/// its model and nothing else of the label.
+#[inline(always)]
+fn decode_label(engine: Loaded<'_, '_>, request: &PlaceRequest<'_>) -> &'static str {
+    let own = engine.document.spec.engine();
+    let position = own.decode_profile_of(request.model);
+    let position = position.or_else(|| decode_asked(engine, request));
     position.map_or("", |position| engine.label_at(position))
+}
+
+/// The profile that picked the decode side of the pair of `request`, by
+/// position, where its model's first binding answers none
+/// ([`Engine::decode_profile_of`](crate::engine::framework::Engine::decode_profile_of)):
+/// the decode profile of the binding `request` takes, found by the facts
+/// a binding's match reads ([`Made::matched`]). No request is made for
+/// it.
+///
+/// Cold and out of line: a pair whose model's first binding answers
+/// never comes here, and its label stays one lookup of its model.
+#[cold]
+#[inline(never)]
+fn decode_asked(engine: Loaded<'_, '_>, request: &PlaceRequest<'_>) -> Option<u16> {
+    let spec = &engine.document.spec;
+    let asked = Made::new(engine.object, request, &[]);
+    spec.engine().decode_profile_by(&asked.matched(spec))
 }
 
 /// [`decode_label`] of a pair that says whether the binding's canary decided
 /// it (`canary`: [`under_canary`]): for a pair it decided, the canary's
 /// profile of the decode side. An encode request's pair is labelled by it
 /// too.
+#[inline(always)]
 pub(super) fn decode_label_under(
     engine: Loaded<'_, '_>,
-    model: &str,
+    request: &PlaceRequest<'_>,
     canary: bool,
 ) -> &'static str {
     let spec = engine.document.spec.engine();
-    let canary = canary.then(|| spec.canary_decode(model)).flatten();
-    canary.map_or_else(|| decode_label(engine, model), |at| engine.label_at(at))
+    let canary = canary.then(|| spec.canary_decode(request.model)).flatten();
+    canary.map_or_else(|| decode_label(engine, request), |at| engine.label_at(at))
 }
 
 /// Whether the binding's canary decided the pairs of the decision `first`:
@@ -263,7 +294,7 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
     let placement = walk_naming_side(engine, &decided, later, now, missed, unsent, no_send, held)?;
     Ok(placement.map(|mut placement| {
         placement.routing_key = key;
-        placement.decode_profile = Some(decode_label_under(engine, request.model, canary));
+        placement.decode_profile = Some(decode_label_under(engine, request, canary));
         placement
     }))
 }

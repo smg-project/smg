@@ -226,10 +226,23 @@ impl InProcess {
         request: &PlaceRequest<'_>,
     ) -> Result<Option<u32>, Unplaced> {
         let maker = Made::new(self, request, &[]);
-        let found = self.caught(|| {
-            let (engine, phase) = (document.spec.engine(), request.phase());
-            Ok(engine.binding_position_of(&maker.matched(&document.spec), phase))
-        });
+        let found = self.taker_by(document, &maker);
         found.map_err(Unplaced::Refused)
+    }
+
+    /// [`Self::taker_of`] for a call that holds its request's maker: the
+    /// facts are stated off `maker`, under the engine's catch. A pair's
+    /// decode decided again finds its request's binding so
+    /// (`Self::decode_named`), as the pair's first call found it.
+    pub(super) fn taker_by(
+        &self,
+        document: &InForce,
+        maker: &Made<'_, '_>,
+    ) -> Result<Option<u32>, DecisionRefused> {
+        self.caught(|| {
+            let facts = maker.matched(&document.spec);
+            let engine = document.spec.engine();
+            Ok(engine.binding_position_of(&facts, facts.phase))
+        })
     }
 }

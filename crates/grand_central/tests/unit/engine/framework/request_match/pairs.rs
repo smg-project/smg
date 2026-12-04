@@ -291,6 +291,185 @@ fn a_call_that_holds_no_pair_asks_the_canary_of_the_binding_its_request_finds() 
     }
 }
 
+/// Long prompts of the `chat-` models pair under the decode profile
+/// `first`, and their other requests under `third`. Both name the prefill
+/// profile `second`.
+const DECODES_BY_SIZE: &str = r#"
+    {"match":{"model":"chat-*","prompt_tokens":{"min":4096}},
+     "plan":"pd-pair","profiles":{"prefill":"second","decode":"first"}},
+    {"match":{"model":"chat-*"},
+     "plan":"pd-pair","profiles":{"prefill":"second","decode":"third"}}"#;
+
+/// A fact of the request chooses a pair's decode profile. A decode decided
+/// after its prefill runs the decode profile of the binding its call's
+/// request takes, which may be another than the one its first decision
+/// ran: the call's trace names it. The profile that picked a pair's decode
+/// side is asked by the pair's request, and of no model alone.
+#[test]
+fn a_fact_of_the_request_chooses_a_pairs_decode_profile() {
+    let engine = engine_of(DECODES_BY_SIZE);
+    let (prefills, decodes) = (side(3), side(3));
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    let pools = || PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        ..PairPools::default()
+    };
+    for (first, again, decode) in [(4096, 4096, 0), (9, 9, 2), (4096, 9, 2), (9, 4096, 0)] {
+        let mut scratch = Scratch::new();
+        let facts = sized("chat-1", first);
+        let decided = engine.decide_pair(&facts, &pool, pools(), &cx, &cx, &mut scratch);
+        let pick = decided.pick().expect("a pair");
+        assert_eq!(pick.trace.profile, 1, "{first} token ids");
+        let held = pick.targets.first().expect("a target").id;
+
+        let facts = sized("chat-1", again);
+        let called = engine.decide_decode(&facts, &pool, pools(), held, None, &cx, &mut scratch);
+        let pick = called.pick().expect("a decode");
+        assert_eq!(pick.trace.profile, decode, "{first} then {again} token ids");
+    }
+    #[cfg(feature = "in-process")]
+    {
+        assert_eq!(engine.decode_profile_of("chat-1"), None);
+        assert_eq!(engine.decode_profile_by(&sized("chat-1", 4096)), Some(0));
+        assert_eq!(engine.decode_profile_by(&sized("chat-1", 9)), Some(2));
+    }
+}
+
+/// The profile that picked a pair's decode side is answered for a model
+/// alone by the first binding its requests can take, under a document no
+/// two pair bindings of which name a decode profile each for one request:
+/// no request is asked for it. Here the two bindings of the `chat-` models
+/// name `third` and the two of the `code-` models name `first`, and no
+/// request can be taken by one of each. With a decode profile of its own
+/// on the long `code-` prompts' binding, a fact of the request chooses
+/// one: under that document a model alone is answered `None`, and a
+/// pair's request says which decided it.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_models_decode_profile_is_its_first_bindings_where_no_request_chooses_one() {
+    let stated = |long: &str| {
+        engine_of(&format!(
+            r#"{PAIRS_BY_SIZE},
+               {{"match":{{"model":"code-*","prompt_tokens":{{"min":4096}}}},
+                "plan":"pd-pair","profiles":{{"prefill":"second","decode":"{long}"}}}},
+               {{"match":{{"model":"code-*"}},
+                "plan":"pd-pair","profiles":{{"prefill":"second","decode":"first"}}}}"#
+        ))
+    };
+    let alike = stated("first");
+    assert_eq!(alike.decode_profile_of("chat-1"), Some(2));
+    assert_eq!(alike.decode_profile_of("code-1"), Some(0));
+    let apart = stated("third");
+    assert_eq!(apart.decode_profile_of("chat-1"), None);
+    assert_eq!(apart.decode_profile_of("code-1"), None);
+    for (model, tokens, decode) in [("chat-1", 9, 2), ("code-1", 4096, 2), ("code-1", 9, 0)] {
+        let asked = sized(model, tokens);
+        assert_eq!(apart.decode_profile_by(&asked), Some(decode), "{model}");
+    }
+}
+
+/// What a host asks of a pair's decode side ahead of a request is answered
+/// for every pair binding the model's requests can take: the union of what
+/// each one's decode profile reads. A binding of the decode phase stands
+/// ahead here, so the decode phase's own answer is that binding's, and the
+/// pair's decode side joins it. One decode profile reads load reports and
+/// the other nothing a host feeds: the answer carries the reports
+/// whichever pair binding stands first. Two pair bindings that name one
+/// decode profile answer as one binding does.
+#[test]
+fn a_pairs_decode_side_is_answered_for_each_decode_profile_of_its_model() {
+    let ahead = |long: &str, rest: &str| {
+        engine_of(&format!(
+            r#"{{"match":{{"model":"chat-*","phase":["decode"]}},"profile":"third"}},
+               {{"match":{{"model":"chat-*","prompt_tokens":{{"min":4096}}}},
+                "plan":"pd-pair","profiles":{{"prefill":"second","decode":"{long}"}}}},
+               {{"match":{{"model":"chat-*"}},
+                "plan":"pd-pair","profiles":{{"prefill":"second","decode":"{rest}"}}}}"#
+        ))
+    };
+    for (long, rest, loads) in [
+        ("first", "third", true),
+        ("third", "first", true),
+        ("first", "first", true),
+        ("third", "third", false),
+        ("second", "third", false),
+    ] {
+        let engine = ahead(long, rest);
+        assert_eq!(engine.binding_position("chat-1", Phase::Decode), Some(0));
+        let needs = engine.needs_for("chat-1", Phase::Decode);
+        assert_eq!(needs.loads, loads, "{long} and {rest}");
+        let (read, _, _) = engine.reads_for("chat-1", Phase::Decode);
+        assert_eq!(read.loads, loads, "{long} and {rest}");
+        // The prefill's answer holds no decode profile's needs.
+        assert!(!engine.needs_for("chat-1", Phase::Prefill).loads);
+        // A model no binding names is answered nothing.
+        assert!(!engine.needs_for("embed-1", Phase::Decode).loads);
+    }
+}
+
+/// A host writes its rows for a decode decision where the profile that
+/// decides it shows its rows to a plugin. A model's pair bindings may name
+/// a decode profile each, and the word asked of the model alone is true
+/// where one of them shows its rows, whichever binding stands first: the
+/// host then writes its rows for every decode decision of the model. Where
+/// none shows its rows the word is false, and the prefill's word holds no
+/// decode profile's.
+#[test]
+fn a_pairs_decode_side_shows_its_rows_where_one_decode_profile_of_its_model_does() {
+    #[derive(Debug)]
+    struct Shown;
+
+    impl DecisionScope for Shown {
+        fn open(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &PoolFacts<'_>) {}
+        fn close(&self) {}
+    }
+
+    impl Lifecycle for Shown {}
+
+    impl Filter for Shown {
+        fn name(&self) -> &'static str {
+            "shown"
+        }
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            true
+        }
+        fn scope(&self) -> Option<&dyn DecisionScope> {
+            Some(self)
+        }
+    }
+
+    let mut catalog = StageRegistry::builtin();
+    catalog
+        .filter("shown", || Box::new(Shown))
+        .expect("the stage's name is free");
+    let engine = |long: &str, rest: &str| {
+        let mut spec = document(&format!(
+            r#"{{"match":{{"model":"chat-*","phase":["decode"]}},"profile":"third"}},
+               {{"match":{{"model":"chat-*","prompt_tokens":{{"min":4096}}}},
+                "plan":"pd-pair","profiles":{{"prefill":"second","decode":"{long}"}}}},
+               {{"match":{{"model":"chat-*"}},
+                "plan":"pd-pair","profiles":{{"prefill":"second","decode":"{rest}"}}}}"#
+        ));
+        let shown = serde_json::from_str(r#"{"filter":["shown"],"pick":"random"}"#);
+        spec.profiles
+            .insert("shown".to_owned(), shown.expect("a profile"));
+        spec.validate_in(&catalog, &[])
+            .expect("the document validates")
+    };
+    for (long, rest, shows) in [
+        ("shown", "third", true),
+        ("third", "shown", true),
+        ("third", "first", false),
+    ] {
+        let engine = engine(long, rest);
+        let (_, shown, _) = engine.reads_for("chat-1", Phase::Decode);
+        assert_eq!(shown, shows, "{long} and {rest}");
+        let (_, prefill, _) = engine.reads_for("chat-1", Phase::Prefill);
+        assert!(!prefill, "{long} and {rest}");
+    }
+}
+
 /// A question of a pair's model alone is answered by the first binding
 /// the model's requests can take, where those bindings answer it alike:
 /// whether a phase is a side of a pair, and the decode profile. No one
@@ -323,7 +502,8 @@ fn a_question_of_a_pairs_model_alone_is_answered_by_its_first_binding() {
 
     // A binding of the decode phase listed ahead of the pair's decides a
     // decode asked alone. The decode phase still carries the pair's decode
-    // side, which reads load reports here, by the first pair binding.
+    // side, which reads load reports here, by the pair bindings a request
+    // of the model can take.
     let ahead = engine_of(
         r#"{"match":{"model":"chat-*","phase":["decode"]},"profile":"third"},
            {"match":{"model":"chat-*","prompt_tokens":{"min":4096}},
@@ -440,28 +620,28 @@ const SIZED: &str = r#""match":{"model":"m","prompt_tokens":{"min":4096}}"#;
 const PAIR: &str = r#""plan":"pd-pair","profiles":{"prefill":"second","decode":"third"}"#;
 
 /// The bindings one model's requests can take state alike what a host asks
-/// of a pair ahead of a request's facts: one plan, one decode profile and
-/// one overload block. A field that differs is refused by its path on the
-/// later binding, with the place of the earlier one. Their `match` and
-/// their prefill profile differ freely, and so does their sessions rule
-/// under a host that keys a request by its own binding.
+/// of a pair ahead of a request's facts: one plan and one overload block.
+/// A field that differs is refused by its path on the later binding, with
+/// the place of the earlier one. Their `match` and their two profiles
+/// differ freely, and so does their sessions rule under a host that keys a
+/// request by its own binding.
 #[test]
-fn a_models_pair_bindings_differ_in_match_prefill_profile_and_sessions_rule_alone() {
+fn a_models_pair_bindings_differ_in_match_profiles_and_sessions_rule_alone() {
     let stock = StageRegistry::builtin();
     let rest = r#"{"match":{"model":"m"},"plan":"pd-pair","profiles":{"prefill":"first","decode":"third"}}"#;
     let alike = format!("{{{SIZED},{PAIR}}},{rest}");
     assert!(document(&alike).validate().is_ok(), "{alike}");
+    // A decode profile of its own on the later binding: each of a pair's
+    // decisions runs the decode profile of its request's own binding.
+    let other = r#"{"match":{"model":"m"},"plan":"pd-pair","profiles":{"prefill":"second","decode":"first"}}"#;
+    let decodes = format!("{{{SIZED},{PAIR}}},{other}");
+    assert!(document(&decodes).validate().is_ok(), "{decodes}");
 
     for (later, path, what) in [
         (
             r#"{"match":{"model":"m"},"profile":"second"}"#,
             "bindings[1].plan",
             "a plan chosen by a fact of the request",
-        ),
-        (
-            r#"{"match":{"model":"m"},"plan":"pd-pair","profiles":{"prefill":"second","decode":"first"}}"#,
-            "bindings[1].profiles.decode",
-            "a decode profile chosen by a fact of the request",
         ),
         (
             concat!(
@@ -489,14 +669,9 @@ fn a_models_pair_bindings_differ_in_match_prefill_profile_and_sessions_rule_alon
     );
     // The refusal says the two bindings and what is not built.
     assert_eq!(
-        differs(
-            "bindings[1].profiles.decode",
-            "a decode profile chosen by a fact of the request",
-            0
-        )
-        .to_string(),
+        differs("bindings[1].plan", plan, 0).to_string(),
         concat!(
-            "bindings[1].profiles.decode: a decode profile chosen by a fact of the request ",
+            "bindings[1].plan: a plan chosen by a fact of the request ",
             "is not in this build: it differs from that of bindings[0], ",
             "which takes requests of the same model"
         )
@@ -605,6 +780,38 @@ fn a_models_canaries_name_one_decode_profile() {
     }
 }
 
+/// Two bindings of the `pd-pair` plan that one request can be taken by may
+/// name a decode profile each where neither names a canary. Beside a
+/// canary the two name one: a canary's pair is labelled by the first of
+/// them, and may be decided again under the other. A decode profile that
+/// differs is refused there by the later binding's `profiles.decode`, with
+/// the place of the earlier binding: whichever of the two names the canary,
+/// and whatever decode profile the canary names.
+#[test]
+fn two_decode_profiles_stand_beside_no_canary() {
+    let says = StageRegistry::builtin().following_first_decisions();
+    // The earlier binding's decode profile is `third`, the later's `first`.
+    let two = |sized: &str, rest: &str| {
+        let later = r#""plan":"pd-pair","profiles":{"prefill":"second","decode":"first"}"#;
+        format!(r#"{{{SIZED},{PAIR}{sized}}},{{"match":{{"model":"m"}},{later}{rest}}}"#)
+    };
+    let validated = document(&two("", "")).validate_in(&says, &[]);
+    assert!(validated.is_ok(), "{:?}", validated.err());
+    let what = "a decode profile chosen by a fact of the request";
+    // `own` leaves the decode side to its binding. `first` and `third`
+    // name the decode profile of the later binding and of the earlier.
+    let own = r#","canary":{"profiles":{"prefill":"first"},"percent":5}"#;
+    let first = r#","canary":{"profiles":{"decode":"first"},"percent":5}"#;
+    let third = r#","canary":{"profiles":{"decode":"third"},"percent":5}"#;
+    for (sized, rest) in [(own, ""), ("", own), (first, ""), ("", third), (own, own)] {
+        assert_eq!(
+            refusal(&two(sized, rest), &says),
+            differs("bindings[1].profiles.decode", what, 0),
+            "{sized} then {rest}"
+        );
+    }
+}
+
 /// Two bindings are held to the rule where one request can be taken by
 /// either. A binding ahead of the later one that asks nothing and names
 /// every model of either takes each such request first. Two bindings of
@@ -668,7 +875,7 @@ fn the_rule_holds_the_bindings_one_request_can_be_taken_by() {
 /// finds the binding that takes a binding's requests first once a binding.
 /// So a document of many bindings that ask is checked in little time. Here
 /// four thousand of one pair's binding validate, each beside every other.
-/// With one more of another decode profile behind them, the refusal names
+/// With one more of another overload block behind them, the refusal names
 /// the first binding and the last. A check that read the bindings ahead of
 /// each two again read 21 billion of them here.
 #[test]
@@ -680,25 +887,26 @@ fn many_bindings_that_ask_are_held_to_the_rule_in_little_time() {
     assert!(validated.is_ok(), "{:?}", validated.err());
     let other = concat!(
         r#"{"match":{"model":"m"},"plan":"pd-pair","#,
-        r#""profiles":{"prefill":"second","decode":"first"}}"#
+        r#""profiles":{"prefill":"second","decode":"third"},"#,
+        r#""overload":{"shed_when_all_vetoed":true}}"#
     );
     let refused = refusal(&format!("{alike},{other}"), &StageRegistry::builtin());
-    let path = format!("bindings[{MANY}].profiles.decode");
-    let what = "a decode profile chosen by a fact of the request";
+    let path = format!("bindings[{MANY}].overload");
+    let what = "an overload block chosen by a fact of the request under the pd-pair plan";
     assert_eq!(refused, differs(&path, what, 0));
     let took = began.elapsed();
     assert!(took < std::time::Duration::from_secs(60), "{took:?}");
 }
 
 /// What this build lacks beside a pair's plan in a document that matches
-/// by a fact of the request, each refused by its path: a pair's side whose
-/// profile reads who holds a prompt, and a pair's binding that lets a
-/// request name its profile. A host that finds a pair's binding by its
-/// model alone refuses the pair's plan itself, in the words it always did.
-/// A pair's binding matches by a tenant or a priority band as a binding of
-/// one profile does: taken under a host that states the fact, and refused
-/// by the field's own name under one that does not. The `epd` plan stands
-/// beside a pair's where the pair's does.
+/// by a fact of the request, refused by its path: a pair's side whose
+/// profile reads who holds a prompt. A pair's binding that lets a request
+/// name its profile is taken there. A host that finds a pair's binding by
+/// its model alone refuses the pair's plan itself, in the words it always
+/// did. A pair's binding matches by a tenant or a priority band as a
+/// binding of one profile does: taken under a host that states the fact,
+/// and refused by the field's own name under one that does not. The `epd`
+/// plan stands beside a pair's where the pair's does.
 #[test]
 fn what_is_not_built_beside_a_pairs_plan_is_refused_by_its_path() {
     let lacks = |refused: SpecError| match refused {
@@ -788,31 +996,23 @@ fn what_is_not_built_beside_a_pairs_plan_is_refused_by_its_path() {
         assert_eq!(lacks(refused), (path.to_owned(), HELD), "{profiles}");
     }
 
-    // A pair's binding that lets a request name its profile, under a host
-    // that hands names: the one that asks, and one that asks nothing. A
+    // A pair's binding lets a request name its profile, under a host that
+    // hands names: the one that asks, and one that asks nothing. The
+    // document held for a name writes it on that one binding's two sides,
+    // and a model's pair bindings may name a decode profile each. A
     // binding of one profile beside them says the word as before. A build
     // without the engine over worker lists has no catalog that hands names.
     #[cfg(feature = "in-process")]
     {
-        const NAMED: &str = "a profile a request names on a binding of the pd-pair plan in a document that matches by a fact of the request";
         let naming = StageRegistry::builtin().naming_profiles();
         let rest = format!(r#"{{"match":{{"model":"m"}},{PAIR}}}"#);
         let allowed = r#""override":"allowed""#;
-        for (bindings, path) in [
-            (
-                format!("{{{SIZED},{PAIR},{allowed}}},{rest}"),
-                "bindings[0].override",
-            ),
-            (
-                format!(r#"{sized},{{"match":{{"model":"m"}},{PAIR},{allowed}}}"#),
-                "bindings[1].override",
-            ),
+        for bindings in [
+            format!("{{{SIZED},{PAIR},{allowed}}},{rest}"),
+            format!(r#"{sized},{{"match":{{"model":"m"}},{PAIR},{allowed}}}"#),
         ] {
-            assert_eq!(
-                lacks(refusal(&bindings, &naming)),
-                (path.to_owned(), NAMED),
-                "{bindings}"
-            );
+            let validated = document(&bindings).validate_in(&naming, &[]);
+            assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
         }
         let single = format!(
             r#"{sized},{rest},{{"match":{{"model":"other"}},"profile":"first",{allowed}}}"#
@@ -822,6 +1022,38 @@ fn what_is_not_built_beside_a_pairs_plan_is_refused_by_its_path() {
         // Under no match a pair's binding says the word, as before.
         let plain = format!(r#"{{"match":{{"model":"m"}},{PAIR},{allowed}}}"#);
         assert!(document(&plain).validate_in(&naming, &[]).is_ok());
+
+        // Beside a pair's canary the word is refused by its path, in the
+        // words it had: on the binding that names the canary, and on one
+        // beside it. The document held for a name writes it on its binding's
+        // two sides, and beside a canary a model's pair bindings name one
+        // decode profile. Under no match the word stands beside the canary,
+        // as before.
+        const BESIDE: &str = "a profile a request names on a binding of the pd-pair plan in a document that matches by a fact of the request";
+        let follows = StageRegistry::builtin()
+            .naming_profiles()
+            .following_first_decisions();
+        let canary = r#""canary":{"profiles":{"prefill":"first"},"percent":5}"#;
+        let named = format!(r#"{{"match":{{"model":"m"}},{PAIR},{allowed}}}"#);
+        for (bindings, path) in [
+            (
+                format!("{{{SIZED},{PAIR},{allowed},{canary}}},{rest}"),
+                "bindings[0].override",
+            ),
+            (
+                format!("{{{SIZED},{PAIR},{canary}}},{named}"),
+                "bindings[1].override",
+            ),
+        ] {
+            assert_eq!(
+                lacks(refusal(&bindings, &follows)),
+                (path.to_owned(), BESIDE),
+                "{bindings}"
+            );
+        }
+        let plain = format!(r#"{{"match":{{"model":"m"}},{PAIR},{allowed},{canary}}}"#);
+        let validated = document(&plain).validate_in(&follows, &[]);
+        assert!(validated.is_ok(), "{:?}", validated.err());
     }
 }
 

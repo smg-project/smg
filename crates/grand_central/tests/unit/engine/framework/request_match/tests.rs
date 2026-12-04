@@ -1534,12 +1534,14 @@ fn a_matched_models_profiles_that_read_the_holders_are_named_alike() {
     }
     // The refusal stands ahead of what a model's pair bindings are held
     // to: a document that states both faults is refused as not in this
-    // build, and one that states the pairs' alone as not alike.
+    // build, and one that states the pairs' alone as not alike. The pairs'
+    // fault is two overload blocks: their decode profiles may differ.
     let pairs = concat!(
         r#"{"match":{"model":"p","prompt_tokens":{"min":9}},"plan":"pd-pair","#,
         r#""profiles":{"prefill":"second","decode":"third"}},"#,
         r#"{"match":{"model":"p"},"plan":"pd-pair","#,
-        r#""profiles":{"prefill":"second","decode":"first"}}"#
+        r#""profiles":{"prefill":"second","decode":"first"},"#,
+        r#""overload":{"shed_when_all_vetoed":true}}"#
     );
     assert_eq!(then(&format!("{of_m},{pairs}")), refused(1, "profile"));
     let alone = with(pairs);
