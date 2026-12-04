@@ -2,7 +2,7 @@
 //! keeps them for the chain index, and the place a block lives ([`BlockRef`]).
 //!
 //! An open-addressing table of 16-byte slots (engine hash, run id, offset) with a one-byte tag
-//! per slot beside them: Fibonacci home slot, linear probing over the tags (dense, so a probe
+//! per slot beside them: a keyed home slot, linear probing over the tags (dense, so a probe
 //! run of several slots reads one cache line and touches a slot only when its tag matches), at
 //! most three quarters full so every probe run ends at an empty tag, doubling growth, and
 //! backward-shift deletion so steady churn (an engine storing and evicting at the same rate for
@@ -14,7 +14,7 @@
 //! absent key is a no-op, iteration yields every entry once. A differential test against a hash
 //! map model under random operations keeps the backshift right.
 
-use crate::{block::SequenceHash, prefetch::prefetch_read};
+use crate::{block::SequenceHash, keyed, prefetch::prefetch_read};
 
 /// Where one of a worker's blocks lives: the run and the offset of the block within it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -53,6 +53,9 @@ pub struct ChainBlockMap {
     tags: Box<[u8]>,
     len: usize,
     shift: u32,
+    /// Drawn once for each map where it is built and mixed into every key ([`Self::mixed`]),
+    /// so the home slot and the tag of a key do not follow from the key alone.
+    key_xor: u64,
 }
 
 impl Default for ChainBlockMap {
@@ -62,15 +65,16 @@ impl Default for ChainBlockMap {
             tags: Box::default(),
             len: 0,
             shift: 64,
+            key_xor: keyed::drawn_word(),
         }
     }
 }
 
-/// Seven bits of the key the home slot does not use, with the top bit set so it is never
+/// Seven bits of the mixed key the home slot does not use, with the top bit set so it is never
 /// `VACANT`.
 #[inline]
-fn fingerprint(key: u64) -> u8 {
-    ((key >> 25) as u8) | 0x80
+fn fingerprint(mixed: u64) -> u8 {
+    ((mixed >> 25) as u8) | 0x80
 }
 
 impl ChainBlockMap {
@@ -93,9 +97,13 @@ impl ChainBlockMap {
     }
 
     #[inline]
-    fn home(&self, key: u64) -> usize {
-        // Fibonacci hashing spreads structured keys; engine hashes are already uniform.
-        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> self.shift) as usize
+    fn mixed(&self, key: u64) -> u64 {
+        keyed::finalize(key ^ self.key_xor)
+    }
+
+    #[inline]
+    fn home(&self, mixed: u64) -> usize {
+        (mixed >> self.shift) as usize
     }
 
     #[inline]
@@ -104,12 +112,18 @@ impl ChainBlockMap {
     }
 
     /// The slot holding `key`, or else the empty slot that ends its probe run. Requires slots.
-    /// Walks the tags; a slot is read only when its tag matches.
     #[inline]
     fn probe(&self, key: u64) -> Result<usize, usize> {
+        self.probe_mixed(key, self.mixed(key))
+    }
+
+    /// [`Self::probe`] given the mixed `key`, which an insert keeps for the tag of the slot it
+    /// fills. Walks the tags; a slot is read only when its tag matches.
+    #[inline]
+    fn probe_mixed(&self, key: u64, mixed: u64) -> Result<usize, usize> {
         let mask = self.mask();
-        let tag = fingerprint(key);
-        let mut index = self.home(key);
+        let tag = fingerprint(mixed);
+        let mut index = self.home(mixed);
         loop {
             let found = self.tags[index];
             if found == VACANT {
@@ -158,19 +172,21 @@ impl ChainBlockMap {
         self.shift = 64 - capacity.trailing_zeros();
         let mask = capacity - 1;
         for slot in old.iter().filter(|slot| slot.run != EMPTY) {
-            let mut index = self.home(slot.key);
+            let mixed = self.mixed(slot.key);
+            let mut index = self.home(mixed);
             while self.tags[index] != VACANT {
                 index = (index + 1) & mask;
             }
             self.slots[index] = *slot;
-            self.tags[index] = fingerprint(slot.key);
+            self.tags[index] = fingerprint(mixed);
         }
     }
 
     /// Insert or replace; the previous location when the key was present.
     pub fn insert(&mut self, key: SequenceHash, at: BlockRef) -> Option<BlockRef> {
         self.reserve(1);
-        match self.probe(key.0) {
+        let mixed = self.mixed(key.0);
+        match self.probe_mixed(key.0, mixed) {
             Ok(index) => {
                 let slot = &mut self.slots[index];
                 let previous = BlockRef {
@@ -187,7 +203,7 @@ impl ChainBlockMap {
                     run: at.run,
                     offset: at.offset,
                 };
-                self.tags[empty] = fingerprint(key.0);
+                self.tags[empty] = fingerprint(mixed);
                 self.len += 1;
                 None
             }
@@ -214,7 +230,7 @@ impl ChainBlockMap {
                 break;
             }
             let slot = self.slots[next];
-            let home = self.home(slot.key);
+            let home = self.home(self.mixed(slot.key));
             if (next.wrapping_sub(home) & mask) >= (next.wrapping_sub(hole) & mask) {
                 self.slots[hole] = slot;
                 self.tags[hole] = self.tags[next];
@@ -231,7 +247,7 @@ impl ChainBlockMap {
     #[inline]
     fn touch(&self, key: u64) {
         if !self.slots.is_empty() {
-            let home = self.home(key);
+            let home = self.home(self.mixed(key));
             prefetch_read(&self.tags[home]);
             prefetch_read(&self.slots[home]);
         }
@@ -283,7 +299,8 @@ impl ChainBlockMap {
                 run: first.run,
                 offset: first.offset + index as u32,
             };
-            match self.probe(key.0) {
+            let mixed = self.mixed(key.0);
+            match self.probe_mixed(key.0, mixed) {
                 Ok(slot) => {
                     let old = BlockRef {
                         run: self.slots[slot].run,
@@ -301,7 +318,7 @@ impl ChainBlockMap {
                         run: at.run,
                         offset: at.offset,
                     };
-                    self.tags[empty] = fingerprint(key.0);
+                    self.tags[empty] = fingerprint(mixed);
                     self.len += 1;
                 }
             }
