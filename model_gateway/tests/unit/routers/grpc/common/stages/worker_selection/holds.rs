@@ -3,6 +3,8 @@
 //! waits in the stage for its turn and is placed then, and the time on its
 //! ticket is no part of the queue bound. A wait that runs out answers the
 //! hold's 429. The encode mode's pair is that of a request with no item.
+//! One case ahead of the last asks an encode request with an item of its
+//! `epd` binding's limit in `enforce`.
 //!
 //! The last case is of a pair that waits in the stage for a prefill's slot
 //! under an admission's limit in `enforce`.
@@ -106,6 +108,68 @@ async fn a_held_pair_of_the_encode_mode_waits_in_the_stage_and_is_placed() {
 #[tokio::test(start_paused = true)]
 async fn a_held_pair_of_the_encode_mode_whose_wait_runs_out_is_answered_429() {
     is_answered_429_where_its_wait_runs_out(WorkerSelectionMode::EncodePrefillDecode).await;
+}
+
+/// A stage of the encode mode over one encoder, one prefill and one decode
+/// of [`MODEL`]. Its engine runs the stock encode document, every side by
+/// turns, under an admission whose one limit passes one request a minute,
+/// in `enforce`.
+fn limiting_encode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
+    let registry = tests::ec_registry(
+        MODEL,
+        &[
+            (9160, WorkerType::Encode, "ECCPUConnector"),
+            (9161, WorkerType::Prefill, "ECCPUConnector"),
+            (9162, WorkerType::Decode, "ECCPUConnector"),
+        ],
+    );
+    let mut stage = round_robin_pd_stage(Arc::clone(&registry));
+    stage.mode = WorkerSelectionMode::EncodePrefillDecode;
+    let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
+    let limits = serde_json::json!([
+        { "by": "admission", "requests_per_minute": 1, "mode": "enforce" }
+    ]);
+    let document = placement::hold::limited_spec(presets.expect("the encode presets"), limits);
+    let spec = AppliedSpec::validate(&document).expect("a valid document");
+    engine_on(&stage.policy_registry, spec);
+    (stage, registry)
+}
+
+/// An encode request is asked of its `epd` binding's admission, through
+/// the stage. The limit passes one request a minute, in `enforce`. The
+/// first request carries an image: one unit passes the whole request, and
+/// the stage places its encoder and its pair. A second request with an
+/// image is over the budget: the stage answers it the limit's 429 with a
+/// `Retry-After`, and no worker.
+#[tokio::test]
+async fn an_encode_request_over_its_bindings_limit_is_answered_429() {
+    let (stage, registry) = limiting_encode_stage();
+    let pictured = || {
+        let mut ctx = tests::prepared_ctx(Arc::clone(&registry), None);
+        ctx.state.multimodal_intermediate = Some(tests::image_intermediate(None));
+        ctx
+    };
+    let mut first = pictured();
+    let placed = stage.execute(&mut first).await;
+    assert!(placed.is_ok(), "the budget has room for one request");
+    let encoders = match first.state.workers.as_ref().expect("a selection") {
+        WorkerSelection::Disaggregated {
+            encode_assignments: Some(encoders),
+            ..
+        } => encoders.len(),
+        _ => 0,
+    };
+    assert_eq!(encoders, 1, "the image's encoder beside the pair");
+
+    let mut late = pictured();
+    let Err(refused) = stage.execute(&mut late).await else {
+        panic!("a second request is over the budget");
+    };
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    let code = error::extract_error_code_from_response(&refused);
+    assert_eq!(code, POLICY_RATE_LIMIT_CODE);
+    assert!(refused.headers().contains_key(RETRY_AFTER));
+    assert!(late.state.workers.is_none());
 }
 
 /// A stage of the pair mode over one prefill and one decode of [`MODEL`].

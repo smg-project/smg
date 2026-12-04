@@ -5,13 +5,20 @@
 //! Every ticket here is the engine's own: its spec holds the bands up to
 //! zero behind one line of one send a worker.
 //!
-//! The last case is of an admission under `log-only` at a share. The
-//! gateway's table takes its spec, no request waits, and a request that
-//! passes is booked until its send.
+//! One case is of an admission under `log-only` at a share. The gateway's
+//! table takes its spec, no request waits, and a request that passes is
+//! booked until its send.
+//!
+//! The last case stands a line beside a sessions rule that keeps its picks
+//! from the profile: the line counts the send of a request the rule kept.
+//!
+//! Two helpers serve the cases of other modules too: [`limited_spec`] puts
+//! an admission's limits into a spec, and [`until`] waits for a step of
+//! another task.
 
 use axum::http::StatusCode;
 use smg_grand_central::{
-    document::PolicySpec,
+    document::{BindingAdmission, PolicySpec},
     engine::{Members, WorkerData, ADMISSION, ADMISSION_CLOSED},
 };
 
@@ -71,6 +78,16 @@ pub(crate) fn holding_spec_by(by_report: bool, wait_ms: u32, pair: bool) -> Poli
     serde_json::from_str(&text).expect("a policy spec")
 }
 
+/// `document` with its first binding under the admission `batch`, whose
+/// limits are `limits` as a spec writes them.
+pub(crate) fn limited_spec(mut document: PolicySpec, limits: serde_json::Value) -> PolicySpec {
+    let limits = serde_json::json!({ "enabled": true, "limits": limits });
+    let limits = serde_json::from_value(limits).expect("an admission");
+    document.admissions.insert("batch".to_owned(), limits);
+    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document
+}
+
 /// The engine of a gateway over `registry` under a spec that holds
 /// ([`holding_spec`]), as the gateway's start runs one: checked over the
 /// gateway's own table, with the engine's task on the case's runtime, so a
@@ -80,10 +97,15 @@ pub(crate) fn holding_engine(
     wait_ms: u32,
     pair: bool,
 ) -> &'static InProcess {
-    let document = holding_spec(wait_ms, pair);
+    engine_under(registry, &holding_spec(wait_ms, pair))
+}
+
+/// The engine of a gateway over `registry` under `document`, as
+/// [`holding_engine`] starts one.
+fn engine_under(registry: &Arc<WorkerRegistry>, document: &PolicySpec) -> &'static InProcess {
     let config = RouterConfig::default();
-    let spec = config.hosted_policy(&document, &config.stage_table(None));
-    let spec = spec.expect("the gateway's table takes a spec that holds");
+    let spec = config.hosted_policy(document, &config.stage_table(None));
+    let spec = spec.expect("the gateway's table takes the case's spec");
     let members = Arc::clone(registry) as Arc<dyn Members>;
     let (engine, task) = InProcess::start(spec, WorkerData::of(members, None, None));
     #[expect(
@@ -92,6 +114,20 @@ pub(crate) fn holding_engine(
     )]
     let _upkeep = tokio::spawn(task);
     engine
+}
+
+/// Waits until `reached` holds, or panics with `what` once twenty seconds
+/// have passed: far more than a busy machine needs for a step of another
+/// task.
+pub(crate) async fn until(what: &str, mut reached: impl FnMut() -> bool) {
+    let waited = tokio::time::timeout(Duration::from_secs(20), async {
+        while !reached() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    waited
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
 }
 
 /// The policies of a gateway over `registry` whose engine holds
@@ -120,11 +156,7 @@ fn ask(
     policies: &PolicyRegistry,
     hold: Option<&RequestHold>,
 ) -> Result<Placed, SingleMiss> {
-    let inputs = PlacementInputs {
-        hold,
-        ..PlacementInputs::default()
-    };
-    select_single(registry, policies, MODEL, POOL, None, inputs, bulk)
+    ask_with(registry, policies, None, hold)
 }
 
 /// The wait of a request the engine holds behind the worker's one send:
@@ -317,18 +349,8 @@ fn logging_at_a_share(registry: &Arc<WorkerRegistry>) -> PolicyRegistry {
             "retry_after_s":{"min":10,"max":30}}},
         "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
-    let config = RouterConfig::default();
-    let spec = config.hosted_policy(&document, &config.stage_table(None));
-    let spec = spec.expect("the gateway's table takes a share under 1 beside log-only");
-    let members = Arc::clone(registry) as Arc<dyn Members>;
-    let (engine, task) = InProcess::start(spec, WorkerData::of(members, None, None));
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "A case's engine: its task ends with the case's runtime"
-    )]
-    let _upkeep = tokio::spawn(task);
     let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
-    policies.set_engine(engine);
+    policies.set_engine(engine_under(registry, &document));
     policies
 }
 
@@ -375,4 +397,75 @@ async fn a_log_only_admission_at_a_share_books_a_request_until_its_send() {
         "a request given up books its part no more"
     );
     drop(next);
+}
+
+/// [`holding_spec`] for a single request, with a sessions rule beside the
+/// admission. The rule pins a key under the header `x-talk` to its worker,
+/// with no cap, and keeps a request it places alone from the profile
+/// (`rule_placed: untold`).
+fn keeping_spec() -> PolicySpec {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"headers":["x-talk"]},
+        "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+        "admissions":{"batch":{"enabled":true,"mode":"enforce","priority":{"max":0},
+            "lines":[{"used":{"sent.requests":1},"capacity":1}],
+            "queue_timeout_ms":60000,"queue_size":1,
+            "retry_after_s":{"min":3,"max":3}}},
+        "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch",
+            "sessions":{"sticky_header":"x-talk","inflight_cap":65535,
+                        "rule_placed":"untold"}}]}"#;
+    serde_json::from_str(text).expect("a policy spec")
+}
+
+/// [`ask`] for a request that carries `headers`.
+fn ask_with(
+    registry: &WorkerRegistry,
+    policies: &PolicyRegistry,
+    headers: Option<&HeaderMap>,
+    hold: Option<&RequestHold>,
+) -> Result<Placed, SingleMiss> {
+    let inputs = PlacementInputs {
+        headers,
+        hold,
+        ..PlacementInputs::default()
+    };
+    select_single(registry, policies, MODEL, POOL, None, inputs, bulk)
+}
+
+/// An admission's line stands beside a sessions rule that keeps its picks
+/// from the profile, and counts the send of a request the rule kept. The
+/// gateway's table takes the two together. The line takes one send a
+/// worker, and the gateway has two workers: two sends fill it. A key's
+/// first request is the profile's own: its send takes one place on the
+/// line and pins the key. The key's next request is placed by that pin
+/// alone, on the key's worker, where the profile's turn would take the
+/// other: the profile is told nothing of it. Its send is said. No
+/// profile's count takes it, the admissions' own count does, and the line
+/// is full: a request with no key finds no room and takes a ticket. No
+/// request is asked between the two sends: a line that a request finds
+/// full stays closed until the engine's next pass, whatever is counted on
+/// it then.
+#[tokio::test]
+async fn a_request_a_sessions_rule_kept_from_the_profile_fills_its_admissions_line() {
+    let registry = Arc::new(pd_registry(&[
+        ("http://w:1", WorkerType::Regular, None),
+        ("http://w:2", WorkerType::Regular, None),
+    ]));
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    policies.set_engine(engine_under(&registry, &keeping_spec()));
+    let mut keyed = HeaderMap::new();
+    keyed.insert("x-talk", "a".parse().expect("a header value"));
+    let ask = |headers: Option<&HeaderMap>, hold: Option<&RequestHold>| {
+        ask_with(&registry, &policies, headers, hold)
+    };
+
+    let first = ask(Some(&keyed), None).expect("the line has room for two");
+    let _first = first.guard(None);
+    let kept = ask(Some(&keyed), None).expect("the key's pin places its next request");
+    assert_eq!(kept.url(), first.url(), "the pin's worker, not the turn's");
+    let _kept = kept.guard(None);
+
+    let hold = RequestHold::default();
+    assert!(ask(None, Some(&hold)).is_err());
+    assert!(hold.waits(), "the kept request's send is counted");
 }
