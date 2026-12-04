@@ -52,13 +52,15 @@ pub fn dp_info_from_labels(labels: &HashMap<String, String>) -> Result<Option<Dp
 
 /// The widest routing shape a worker's own report may name: 64 ranks, the
 /// bound the controller contract holds a worker to (`WorkerSpec.dp_size` in
-/// `grand_central.proto`). A wider report is a size that cannot be used: the
+/// `grand_central.proto`). It is not the bound of the ranks a report
+/// considers (`value_bounds::MAX_RANKS`), which lets a worker's own rank
+/// above it through. A wider report is a size that cannot be used: the
 /// worker registers as one plain worker.
 const MAX_DP_WIDTH: usize = 64;
 
 /// The routing width of an engine that names `dp_size`, `attn_dp_size` or
-/// both: none where it names neither, an error where the width is zero or
-/// above `MAX_DP_WIDTH`.
+/// both: none where it names neither, an error naming the width and both
+/// sizes where the width is zero or above `MAX_DP_WIDTH`.
 fn routing_dp_size(
     dp_size: Option<usize>,
     attn_dp_size: Option<usize>,
@@ -68,14 +70,15 @@ fn routing_dp_size(
     }
     // A newer engine reports model replicas apart from attention-DP groups;
     // an older one reports its routing width in dp_size alone.
-    dp_size
-        .unwrap_or(1)
-        .checked_mul(attn_dp_size.unwrap_or(1))
-        .filter(|width| (1..=MAX_DP_WIDTH).contains(width))
-        .map(Some)
-        .ok_or_else(|| {
-            format!("DP sizes must be positive and their product at most {MAX_DP_WIDTH}")
-        })
+    let (dp_size, attn_dp_size) = (dp_size.unwrap_or(1), attn_dp_size.unwrap_or(1));
+    match dp_size.checked_mul(attn_dp_size) {
+        Some(width) if (1..=MAX_DP_WIDTH).contains(&width) => Ok(Some(width)),
+        width => Err(format!(
+            "DP width {} (dp_size {dp_size} x attn_dp_size {attn_dp_size}) is not from 1 to \
+             {MAX_DP_WIDTH}",
+            width.map_or_else(|| "past usize".to_owned(), |width| width.to_string()),
+        )),
+    }
 }
 
 /// Best-effort model identity from discovered metadata labels.

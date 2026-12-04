@@ -110,11 +110,16 @@ fn dp_info_from_labels_rejects_a_dp_size_it_cannot_use() {
 }
 
 /// A worker's report names at most 64 ranks, whole or as a product: a wider
-/// shape cannot be used, and the widest one is taken.
+/// shape cannot be used, its error names the width and both sizes, and the
+/// widest one is taken.
 #[test]
 fn dp_info_from_labels_takes_a_width_of_64_ranks_at_most() {
     assert!(dp_info_from_labels(&labels_of(&[("dp_size", "65")])).is_err());
     assert!(dp_info_from_labels(&labels_of(&[("dp_size", "8"), ("attn_dp_size", "16")])).is_err());
+    assert_eq!(
+        dp_info_from_labels(&labels_of(&[("dp_size", "9"), ("attn_dp_size", "8")])).unwrap_err(),
+        "DP width 72 (dp_size 9 x attn_dp_size 8) is not from 1 to 64"
+    );
     assert_eq!(shape(&labels_of(&[("dp_size", "64")])).dp_size, 64);
     assert_eq!(
         shape(&labels_of(&[("dp_size", "8"), ("attn_dp_size", "8")])).dp_size,
