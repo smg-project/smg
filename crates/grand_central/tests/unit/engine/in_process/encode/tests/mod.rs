@@ -354,6 +354,7 @@ impl Host {
                     true
                 };
                 let sides = lists.asked(own);
+                let mut decision = undecided();
                 lists.decide_over::<false>(
                     own,
                     sides,
@@ -368,7 +369,9 @@ impl Host {
                     noted,
                     SessionCountedUnder::default,
                     None,
-                )
+                    &mut decision,
+                );
+                decision
             }
         };
         assert_eq!(request.facts.now_micros, engine.clock().micros(now));

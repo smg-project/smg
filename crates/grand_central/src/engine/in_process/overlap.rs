@@ -3879,7 +3879,10 @@ pub(super) fn no_list<'h>() -> Option<&'h PromptHashes> {
 /// read at the side's phase and by the side's own profile's word of the
 /// record ([`column()`]), which the list's table read. A side whose phase
 /// reads none pays one test and is shown an empty column ([`Column::rest`]).
-/// `decide` is the decision over the two columns.
+/// `decide` is the decision over the two columns. It is written into
+/// `room`, which the caller lends: the decision is read here, and by its
+/// caller, where it was written. Answered as a value, it was copied out of
+/// this function and out of each one that handed it on.
 ///
 /// `turn` is what the caller turns in the decision where it stands, by
 /// the prefills' column and ahead of each side's word and write: a pair
@@ -3910,7 +3913,7 @@ pub(super) fn no_list<'h>() -> Option<&'h PromptHashes> {
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "what is kept, the request's facts, the two lists and their columns, the target its caller takes, the decision and what its caller turns in it"
+    reason = "what is kept, the request's facts, the two lists and their columns, the target its caller takes, the decision, what its caller turns in it and its room"
 )]
 pub(super) fn decide_by_columns<'a>(
     affinity: &Affinity,
@@ -3922,7 +3925,8 @@ pub(super) fn decide_by_columns<'a>(
     sends_to: impl Fn(&Target) -> bool,
     decide: impl FnOnce(&[AffinityFacts], &[AffinityFacts]) -> Decision,
     turn: impl FnOnce(&mut Decision, &[AffinityFacts]),
-) -> Decision {
+    room: &mut Decision,
+) {
     let reads = |phase| spec.engine().needs_for_phase(phase).affinity;
     let fill = |list: SideList<'_>, phase, column_of: &mut Column| {
         let SideList { pool, workers, ids } = list;
@@ -3942,16 +3946,17 @@ pub(super) fn decide_by_columns<'a>(
         None
     };
     let (prefill_column, decode_column) = (prefill_column.rows(), decode_column.rows());
-    let mut decision = decide(prefill_column, decode_column);
-    turn(&mut decision, prefill_column);
-    let told = |side| lease_events::stages_hear(&decision, side);
+    *room = decide(prefill_column, decode_column);
+    turn(room, prefill_column);
+    let decision = &*room;
+    let told = |side| lease_events::stages_hear(decision, side);
     let prefill_read = prefill_read.filter(|_| told(Side::Prefill));
     let decode_read = decode_read.filter(|_| told(Side::Decode));
     if prefill_read.is_none() && decode_read.is_none() {
-        return decision;
+        return;
     }
-    let Some(sent) = sent_to(&decision, sends_to) else {
-        return decision;
+    let Some(sent) = sent_to(decision, sends_to) else {
+        return;
     };
     if let (Some(read), Some(list)) = (prefill_read, &prefill) {
         let (pool, id) = (list().pool, sent.id);
@@ -3961,7 +3966,6 @@ pub(super) fn decide_by_columns<'a>(
         let (pool, id) = (decode().pool, pair.decode_id);
         record_by_column(pool, Phase::Decode, facts, read, decode_column, id);
     }
-    decision
 }
 
 /// States in a decision's pick what its first target holds of the request

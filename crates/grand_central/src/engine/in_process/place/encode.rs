@@ -25,7 +25,7 @@
 //! within them.
 //!
 //! The engine's entry for an encode request decides the pair and each
-//! item's encoder in one call ([`Loaded::decide_encode_at`]). The
+//! item's encoder in one call ([`Loaded::decide_encode_into`]). The
 //! targets of its pick share one prefill, and an item's encoder hands to
 //! that prefill. So the pair's targets are walked as a pair's are
 //! ([`sides`]), and the encoders stand beside whichever is taken.
@@ -69,6 +69,7 @@ use super::{
 };
 use crate::{
     engine::{
+        decision_engine::DecisionRefused,
         framework::{EncodeItems, EncodePlaced, PAIR_CANARIES},
         in_process::Loaded,
         prefills_full, EncodeLists, PairLists, WorkerLists,
@@ -180,19 +181,30 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
     // thread's buffers, as a pair's does ([`pair::ask`]): the walk behind
     // it runs under none.
     let _word = TURNLESS.then(|| pair::turnless_for(engine, request));
-    let decided = engine.decide_encode_at(&made, items, placed, clock, Some(&made));
+    // The answer's room is this ask's own, as a pair's is ([`pair::ask`]):
+    // the decision writes it there, and the walk reads it there. Handed
+    // back as a value, the answer was copied whole at each of its three
+    // moves to this ask: 27 to 29 instructions more a request than a
+    // decision that answered a value, counted with Callgrind.
+    let mut whole = None;
+    let decided = engine.decide_encode_into(&made, items, placed, clock, Some(&made), &mut whole);
     // The route's rule panicked inside the decision, at the question of
     // where the prompt goes: the panic is the caller's, as a pair's is.
     if let Some(panic) = made.panicked.take() {
         // An encode decision is whole: no place answers it.
-        raise(engine.object, panic, decided.ok(), Ok((None, dated.get())));
+        let alone = decided.map(|()| (None, dated.get()));
+        raise(engine.object, panic, whole, alone);
     }
-    let (decided, later) = decided.map_err(Unplaced::Refused)?;
+    decided.map_err(Unplaced::Refused)?;
+    // A decision that was made wrote its answer.
+    let Some((decided, later)) = &whole else {
+        return Err(Unplaced::Refused(DecisionRefused::Faulted));
+    };
     let (key, kept) = (made.key(), [made.sent.get(), made.decodes.get()]);
     // One test under a spec no pair binding of which names a canary. Under
     // any other the decision says whether the canary took its pair.
     let named = engine.document.spec.engine().seat_flags() & PAIR_CANARIES != 0;
-    let canary = named && under_canary(Some(&decided));
+    let canary = named && under_canary(Some(decided));
     // What the decision was answered on the encoders it asked of.
     let answered = made.encoders.take();
     if prefills_full(&decided.decision) {
@@ -226,7 +238,7 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
     let past_encoder = Cell::new(false);
     // An encode request's pick is always leased: no send is owed apart.
     let (missed, no_send) = (&mut call.missed, |_| Encoders::default());
-    let mut taken = walk(engine, &decided, later, now, missed, no_send, |target| {
+    let mut taken = walk(engine, decided, *later, now, missed, no_send, |target| {
         let (_, down) = read.get_or_init(&encoders);
         let sides = sides::<RULE>(request, &lists.pair, target, &kept)?;
         if down.is_empty() {
