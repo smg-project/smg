@@ -725,7 +725,7 @@ impl ZmqEngineClient {
             ZmqDialect::Vllm | ZmqDialect::Sglang | ZmqDialect::Trtllm => {
                 TokenSpeedHandshakes::declared(&[])
             }
-        }?;
+        };
         let backend = match dialect {
             ZmqDialect::Vllm => ZmqBackend::Vllm(Arc::new(EngineCoreClient::new(transport))),
             ZmqDialect::TokenSpeed => {

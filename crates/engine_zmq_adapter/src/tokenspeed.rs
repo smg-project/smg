@@ -732,24 +732,12 @@ pub(crate) struct TokenSpeedHandshakes {
 
 impl TokenSpeedHandshakes {
     /// Read off the handshakes of `engines`.
-    pub(crate) fn declared(engines: &[ConnectedEngine]) -> Result<Self, String> {
-        let mut capabilities = engines.iter().map(|engine| {
-            (
-                &engine.engine_id,
-                TokenSpeedProtocol::supports_cache_session_id(&engine.ready_response),
-            )
-        });
-        let can_tag_sessions = match capabilities.next() {
-            None => false,
-            Some((first_id, supported)) => {
-                if let Some((other_id, other)) = capabilities.find(|(_, flag)| *flag != supported) {
-                    return Err(format!("TokenSpeed ranks disagree on cache_session_id: {first_id:?} declares {supported}, {other_id:?} declares {other}"));
-                }
-                supported
-            }
-        };
-        Ok(Self {
-            can_tag_sessions,
+    pub(crate) fn declared(engines: &[ConnectedEngine]) -> Self {
+        Self {
+            can_tag_sessions: !engines.is_empty()
+                && engines.iter().all(|engine| {
+                    TokenSpeedProtocol::supports_cache_session_id(&engine.ready_response)
+                }),
             takes_generate: engines
                 .iter()
                 .any(|engine| engine.ready_response.takes_generate()),
@@ -758,7 +746,7 @@ impl TokenSpeedHandshakes {
             grid_tensors: engines.first().map_or(GridTensors::Positions, |engine| {
                 GridTensors::declared(&engine.ready_response)
             }),
-        })
+        }
     }
 }
 
@@ -1337,15 +1325,10 @@ mod tests {
     }
 
     #[test]
-    fn mixed_session_capabilities_reject_the_connection() {
+    fn mixed_session_capabilities_keep_ordinary_generation_available() {
         use engine_zmq_client::EngineId;
-        let mut incompatible = cache_ready();
-        incompatible
-            .positional_layouts
-            .get_mut("TokenizedGenerateReqInput")
-            .unwrap()
-            .swap(22, 23);
-        let ranks = [incompatible, cache_ready()]
+
+        let ranks = [default_ready_response(), cache_ready()]
             .into_iter()
             .enumerate()
             .map(|(i, ready_response)| ConnectedEngine {
@@ -1353,13 +1336,9 @@ mod tests {
                 ready_response,
             })
             .collect::<Vec<_>>();
-        let err = TokenSpeedHandshakes::declared(&ranks).unwrap_err();
-        assert!(
-            err.contains("cache_session_id")
-                && ranks
-                    .iter()
-                    .all(|r| err.contains(&format!("{:?}", r.engine_id)))
-        );
+        let declared = TokenSpeedHandshakes::declared(&ranks);
+        assert!(declared.takes_generate);
+        assert!(!declared.can_tag_sessions);
     }
 
     #[tokio::test]

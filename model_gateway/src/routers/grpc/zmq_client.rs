@@ -19,7 +19,7 @@ use smg_worker::identity::basic::CONTEXT_WINDOW_LABELS;
 use crate::routers::grpc::proto_wrapper::ProtoGenerateRequest;
 
 mod cache_session;
-pub(crate) use cache_session::CacheSessionHeaders;
+pub(crate) use cache_session::{validate_cache_session_config, CacheSessionHeaders};
 
 /// Submit the wrapper's request to the engine it was built for.
 pub(crate) async fn generate(

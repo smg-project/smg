@@ -555,6 +555,9 @@ impl EngineConnector for BackendConnector {
     }
 
     async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+        if link.runtime == RuntimeType::TokenSpeed {
+            zmq_client::validate_cache_session_config()?;
+        }
         let client = zmq_client::connect_for_worker(
             &link.base_url,
             link.model_id,

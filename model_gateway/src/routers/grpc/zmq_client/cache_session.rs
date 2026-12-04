@@ -8,6 +8,11 @@
 //! `SMG_TOKENSPEED_PARENT_SESSION_ID_HEADER`.
 //! A trusted ingress must supply IDs unique across the worker's traffic and
 //! route each family through the same gateway and worker for idle tracking.
+//! A tagged request requires every rank on the connection to support the
+//! session field. Untagged requests can also use older or mixed-version workers.
+//! A child becomes eligible for demotion on a successful engine finish. If
+//! the gateway matches a stop string and aborts the remaining stream first,
+//! that request contributes no completed child for its parent to demote.
 
 use std::{env::VarError, ffi::OsString, sync::LazyLock};
 
@@ -21,6 +26,8 @@ const PARENT: HeaderName = HeaderName::from_static("x-smg-parent-session-id");
 const ENV: &str = "SMG_TOKENSPEED_SESSION_CACHE";
 const INVALID_MODE: &str = "SMG_TOKENSPEED_SESSION_CACHE must be off, tag or demote";
 
+static MODE: LazyLock<Result<Mode, &'static str>> =
+    LazyLock::new(|| Mode::from_env(std::env::var(ENV)));
 static HEADER_NAMES: LazyLock<Result<(HeaderName, HeaderName), &'static str>> =
     LazyLock::new(|| {
         header_names(
@@ -28,6 +35,14 @@ static HEADER_NAMES: LazyLock<Result<(HeaderName, HeaderName), &'static str>> =
             std::env::var_os("SMG_TOKENSPEED_PARENT_SESSION_ID_HEADER"),
         )
     });
+
+/// Check process-wide settings before registering a direct TokenSpeed worker.
+pub(crate) fn validate_cache_session_config() -> Result<(), &'static str> {
+    if !matches!((*MODE)?, Mode::Off) {
+        HEADER_NAMES.as_ref().map_err(|&error| error)?;
+    }
+    Ok(())
+}
 
 fn header_names(
     id: Option<OsString>,
@@ -142,8 +157,6 @@ impl<'a> CacheSessionHeaders<'a> {
         let Some(headers) = headers else {
             return Ok(None);
         };
-        static MODE: LazyLock<Result<Mode, &'static str>> =
-            LazyLock::new(|| Mode::from_env(std::env::var(ENV)));
         (*MODE)
             .map_err(Status::failed_precondition)?
             .session(headers)
