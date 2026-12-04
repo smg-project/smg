@@ -18,8 +18,8 @@ use crate::{
         },
         rgb_runs::RgbSplitter,
         transforms::{
-            pil_to_filter, resize_bicubic_torch_aa_rgb, resize_rgb_bytes, rgb_bytes,
-            round_half_to_even, TransformError,
+            buffer_over_decoder_limit, pil_to_filter, resize_bicubic_torch_aa_rgb,
+            resize_rgb_bytes, rgb_bytes, round_half_to_even, TransformError, TENSOR_PIXEL_BYTES,
         },
     },
 };
@@ -174,6 +174,7 @@ impl Params {
         self,
         do_resize: bool,
         frames: usize,
+        is_video: bool,
         height: usize,
         width: usize,
     ) -> Result<Geometry, TransformError> {
@@ -191,6 +192,21 @@ impl Params {
         let (target_h, target_w) = geometry.target;
         if !target_h.is_multiple_of(self.factor) || !target_w.is_multiple_of(self.factor) {
             return Err(shape("GLM canvas is not aligned to the configured factor"));
+        }
+        // The canvas is held to the allocation limit of the image decoder by
+        // the largest buffer it becomes, the float patch tensor: an image is
+        // laid over the whole temporal patch, a video frame once. A pixel
+        // budget that plans past it is refused here, before any buffer is
+        // built.
+        let layers = if is_video { 1 } else { self.temporal as u64 };
+        if let Some((bytes, limit)) = buffer_over_decoder_limit(
+            target_w as u64,
+            target_h as u64,
+            TENSOR_PIXEL_BYTES.saturating_mul(layers),
+        ) {
+            return Err(shape(format!(
+                "GLM canvas {target_h}x{target_w} lays a float tensor of {bytes} bytes, above the {limit} bytes the image decoder admits for one decoded image"
+            )));
         }
         Ok(geometry)
     }
@@ -400,6 +416,7 @@ fn encode<F: RgbSource>(
     let geometry = params.input_geometry(
         do_resize,
         budget_frames,
+        is_video,
         source_size.1 as usize,
         source_size.0 as usize,
     )?;
@@ -634,6 +651,7 @@ impl Glm53FlashProcessor {
         let geometry = params.input_geometry(
             self.pixels.do_resize,
             params.temporal,
+            false,
             height as usize,
             width as usize,
         )?;
@@ -799,6 +817,7 @@ impl VisionPreProcessor for Glm53FlashProcessor {
         let geometry = params.input_geometry(
             self.pixels.do_resize,
             params.temporal,
+            false,
             height as usize,
             width as usize,
         )?;
@@ -1212,7 +1231,7 @@ mod tests {
                 let params = Params::from_config(&config, true).unwrap();
                 let pixels = Pixels::from_config(&config, params).unwrap();
                 let geometry = params
-                    .input_geometry(do_resize, count, height, width)
+                    .input_geometry(do_resize, count, true, height, width)
                     .unwrap();
                 assert_eq!(geometry.content, (height, width));
                 let (canvas_h, canvas_w) = geometry.target;
@@ -1541,5 +1560,41 @@ mod tests {
                 "{width}x{height} -> 28x28"
             );
         }
+    }
+
+    #[test]
+    fn a_pixel_budget_past_the_image_decoders_allocation_limit_is_refused_on_the_plan() {
+        // A pixel floor this large plans an ordinary image far past the limit
+        // the image decoder admits for one decoded image; the plan alone is
+        // read, no buffer is built.
+        let config = PreProcessorConfig::from_json(
+            r#"{"min_image_tokens":1000000,"max_image_tokens":2000000}"#,
+        )
+        .unwrap();
+        let processor = Glm53FlashProcessor::from_config_for(&config, Modality::Image).unwrap();
+        assert!(processor.calculate_num_tokens(640, 480).is_err());
+        // A config that plans within the limit reads as before.
+        let within = Glm53FlashProcessor::new();
+        assert!(within.calculate_num_tokens(640, 480).is_ok());
+    }
+
+    #[test]
+    fn an_image_canvas_is_counted_over_its_whole_temporal_patch() {
+        // With the resize off the canvas is the source: one layer of float
+        // tensor of this canvas fits the limit the image decoder admits for
+        // one decoded image, so a video frame of it plans; an image is laid
+        // over the whole temporal patch of two and passes the limit. The
+        // geometry alone is read, no buffer is built.
+        let params = Params::from_config(&PreProcessorConfig::default(), false).unwrap();
+        assert_eq!(params.temporal, 2);
+        let limit = image::Limits::default().max_alloc.unwrap();
+        assert!(5_600 * 5_600 * TENSOR_PIXEL_BYTES <= limit);
+        assert!(5_600 * 5_600 * TENSOR_PIXEL_BYTES * 2 > limit);
+        assert!(params
+            .input_geometry(false, params.temporal, true, 5_600, 5_600)
+            .is_ok());
+        assert!(params
+            .input_geometry(false, params.temporal, false, 5_600, 5_600)
+            .is_err());
     }
 }

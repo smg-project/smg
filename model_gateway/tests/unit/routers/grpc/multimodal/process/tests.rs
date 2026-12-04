@@ -1,6 +1,7 @@
 use bytes::Bytes;
 use llm_multimodal::{
-    ImageDetail, ImageSource, ModelRegistry, Tokenizer, VideoSamplingInfo, VideoSource,
+    vision::processors::Qwen2VLProcessor, ImageDetail, ImageSource, ModelRegistry, Tokenizer,
+    VideoSamplingInfo, VideoSource,
 };
 
 use super::*;
@@ -301,6 +302,27 @@ impl VisionPreProcessor for RefusedRgb {
     }
 }
 
+/// What the Qwen frame plan answers for a one-pixel frame under a pixel floor
+/// (2^28) that sizes it past the allocation limit of the image decoder.
+fn qwen_frame_plan_refusal() -> TransformError {
+    let config =
+        PreProcessorConfig::from_json(r#"{"min_pixels":268435456,"max_pixels":268435456}"#)
+            .unwrap();
+    let frame = llm_multimodal::types::DecodedRgbFrame {
+        width: 1,
+        height: 1,
+        offset: 0,
+        len: 3,
+    };
+    let video =
+        llm_multimodal::types::DecodedRgbVideo::new(Bytes::from_static(&[0; 3]), vec![frame]);
+    let clip = VideoClip::new_rgb(video, Bytes::new(), VideoSource::InlineBytes, String::new());
+    let frames = clip.rgb_video().unwrap().frame_refs().unwrap();
+    Qwen2VLProcessor::from_preprocessor_config(&config)
+        .preprocess_video_rgb(&frames, &video_clip_options(&clip))
+        .expect_err("the plan refuses the frame")
+}
+
 #[test]
 fn a_refused_rgb_clip_is_answered_without_the_frame_path() {
     let frame = llm_multimodal::types::DecodedRgbFrame {
@@ -316,8 +338,9 @@ fn a_refused_rgb_clip_is_answered_without_the_frame_path() {
         "video-hash".to_string(),
     );
 
-    // Its output refused, and a shape its plan refuses: both are answered
-    // from the RGB path, with no copy of the frames and no second pass.
+    // Its output refused, a shape its plan refuses, and the refusal of the
+    // Qwen frame plan: each is answered from the RGB path, with no copy of
+    // the frames and no second pass.
     for (processor, text) in [
         (
             RefusedRgb(|| TransformError::ReserveRefused("no room".to_string())),
@@ -326,6 +349,10 @@ fn a_refused_rgb_clip_is_answered_without_the_frame_path() {
         (
             RefusedRgb(|| TransformError::ShapeError("no plan".to_string())),
             "no plan",
+        ),
+        (
+            RefusedRgb(qwen_frame_plan_refusal),
+            "a 1x1 frame resizes to 16408x16408 with a float tensor of 3230669568 bytes, above the 536870912 bytes the image decoder admits for one decoded image",
         ),
     ] {
         let error = preprocess_clip(&processor, &video).expect_err("refused");
