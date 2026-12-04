@@ -1038,6 +1038,14 @@ impl StageRegistry {
         self
     }
 
+    /// The catalog less that word, whatever it was handed: the standalone
+    /// controller's ([`Self::reading_holders_by_profile`]).
+    #[cfg(feature = "controller")]
+    pub(crate) fn reading_no_holders_by_profile(mut self) -> Self {
+        self.reads_holders_by_profile = false;
+        self
+    }
+
     /// Whether the host reads who holds a prompt by each profile's own
     /// rows.
     pub(crate) fn reads_holders_by_profile(&self) -> bool {

@@ -443,6 +443,13 @@ impl Controller {
     /// issues session ids. A decision takes the key its client's frame
     /// states, and no frame asks an id. So the validator refuses through
     /// it a rule that says `issue_session_id`.
+    ///
+    /// It takes another word off too: that the host reads who holds a
+    /// prompt by each profile's own rows. That word is the placing
+    /// calls' to say, by a case through them: no case shows it of a
+    /// decision made for a frame. So the validator refuses through it the
+    /// later of two profiles that read rows of their own for one model's
+    /// requests, in a document that matches by a fact of the request.
     fn served_catalog(catalog: StageRegistry) -> StageRegistry {
         catalog
             .stating_tenants()
@@ -454,6 +461,7 @@ impl Controller {
             .issuing_no_session_id()
             .without_counted_limits()
             .reading_no_share()
+            .reading_no_holders_by_profile()
     }
 
     /// Validates the configuration, installs the process crypto provider,
