@@ -135,7 +135,7 @@ const TEXTS: &[&str] = &[
     "<|endoftext|>[gMASK]<sop><|user|>\nhi<|assistant|>\n",
 ];
 
-fn pseudo_random(state: &mut u64) -> u64 {
+pub(super) fn pseudo_random(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
     *state ^= *state << 17;

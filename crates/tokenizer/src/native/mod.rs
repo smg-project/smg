@@ -1681,6 +1681,58 @@ impl AddedTokens {
             .map(|(range, index)| (range, self.ids[index]))
     }
 
+    /// Every added token in `text`, overlapping ones included, each as its
+    /// byte range (not widened over whitespace, see [`Self::stripped`]) and
+    /// its id: the offsets where one starts in order, at each the longest one
+    /// there first and then each shorter one.
+    pub(crate) fn overlapping(&self, text: &str) -> Vec<(Range<usize>, u32)> {
+        let mut overlapping = Vec::new();
+        let mut at = 0;
+        let mut sought = Sought::default();
+        while let Some(longest) = self.next_longest(text, at, &mut sought) {
+            let start = longest.start();
+            let mut found = Some(longest);
+            while let Some(token) = found {
+                overlapping.push((token.range(), self.ids[token.pattern().as_usize()]));
+                found = self.longest_at(text, start, token.end() - 1);
+            }
+            at = start + 1;
+        }
+        overlapping
+    }
+
+    /// The longest token at the first offset at or after `at` where one
+    /// starts.
+    fn next_longest(
+        &self,
+        text: &str,
+        mut at: usize,
+        sought: &mut Sought,
+    ) -> Option<aho_corasick::Match> {
+        let Some(prefixes) = &self.prefixes else {
+            return self.automaton.find(Input::new(text).range(at..));
+        };
+        loop {
+            let start = prefixes.next(text, at, sought)?;
+            if let Some(found) = self.longest_at(text, start, text.len()) {
+                return Some(found);
+            }
+            at = start + 1;
+        }
+    }
+
+    /// The longest token that starts at `start` and ends at or before `end`.
+    fn longest_at(&self, text: &str, start: usize, end: usize) -> Option<aho_corasick::Match> {
+        let input = Input::new(text).range(start..end);
+        if self.prefixes.is_some() {
+            self.automaton.find(input.anchored(Anchored::Yes))
+        } else {
+            self.automaton
+                .find(input)
+                .filter(|found| found.start() == start)
+        }
+    }
+
     /// Calls `f` with each segment in order: an added token's id, or a text
     /// span between added tokens.
     fn split<'t>(&self, text: &'t str, mut f: impl FnMut(Segment<'t>)) {

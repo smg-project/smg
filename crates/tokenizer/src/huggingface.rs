@@ -2526,9 +2526,9 @@ impl HuggingFaceTokenizer {
     /// says which special tokens of the text are the template's); an error
     /// of the plain render is the answer, one of the marked render is not.
     /// Where the two renders part beyond the marks, or the marked render
-    /// fails, every special token the request spells reads as text wherever
-    /// it stands in the prompt, one the template writes included
-    /// (`Sanitized::parted_controls`). The template keyword arguments read as
+    /// fails, every special token of the prompt reads as text: no mark tells a
+    /// spelling of the request from a token the template writes there, so such
+    /// a prompt reads without its controls. The template keyword arguments read as
     /// without the switch. The prefill of a continued message is request text
     /// as well. No line is logged for a request.
     fn apply_sanitized(
@@ -2546,8 +2546,7 @@ impl HuggingFaceTokenizer {
         let messages_spell = spells(&messages);
         let tools_spell = params.tools.is_some_and(spells);
         let documents_spell = params.documents.is_some_and(spells);
-        // The ids of the special tokens the request spells, read where the
-        // renders part.
+        // The id of each spelling of the request, by its number.
         let mut spelled = Vec::new();
         let (marked, (mut text, continued_final_message)) =
             if messages_spell || tools_spell || documents_spell {
@@ -2611,14 +2610,9 @@ impl HuggingFaceTokenizer {
             None if prefill_spells => sanitized.controls(&text, None, &spelled, prefill_at),
             None => Ok(None),
         };
-        let controls = controls.unwrap_or_else(|Parted| {
-            if let Some(prefix) = assistant_prefix {
-                spelled.extend(sanitized.specials.tokens(prefix).map(|(_, id)| id));
-            }
-            spelled.sort_unstable();
-            spelled.dedup();
-            Some(sanitized.parted_controls(&text, &spelled, prefill_at))
-        });
+        // Where the renders part, no mark tells a spelling of the request from
+        // a token of the template: every special token reads as text.
+        let controls = controls.unwrap_or_else(|Parted| Some(Vec::new()));
         let encoding = match controls {
             Some(controls) if !sanitized.flat_encode_is_segment_encode(&text, &controls) => {
                 let mut segments = Vec::with_capacity(2 * controls.len() + 1);

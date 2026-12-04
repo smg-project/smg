@@ -394,6 +394,26 @@ fn a_spelling_whose_close_mark_is_cut_reads_as_text() {
     assert_eq!(render(&on, "<t"), render(&off, "<t"));
 }
 
+/// A template that writes the text of the first message up to its first
+/// `<e>` and an `<e>` of its own.
+const CUTS_AT_A_TOKEN: &str = "{{ messages[0]['content'].split('<e>')[0] }}<e>";
+
+/// A template that cuts a string at a special token it spells and writes a
+/// token of that kind right behind the cut leaves the open mark of the cut
+/// spelling alone right ahead of its own token, as a template that keeps
+/// the string up to the end of that spelling leaves it: no mark tells the
+/// two apart, and the token reads as text.
+#[test]
+fn a_token_the_template_writes_right_behind_a_cut_at_its_spelling_reads_as_text() {
+    let on = checkpoint_of(CUTS_AT_A_TOKEN, Some(true), false, true);
+    let off = checkpoint_of(CUTS_AT_A_TOKEN, None, false, true);
+    let (text, ids, from_text) = render(&on, "x<e>x");
+    assert_eq!(text, "x<e>");
+    assert!(!from_text);
+    assert_eq!(ids, as_text(&on, "x<e>"));
+    assert_eq!(render(&off, "x<e>x").1, [17, 2]);
+}
+
 /// [`TEMPLATE`] with every turn written by a macro an output calls.
 const WRITES_BY_A_MACRO: &str = "{% macro turn(message) %}{{ ('U' if message['role'] == 'user' else 'A') ~ '<t>' }}{{ message['content'] }}<e>{% endmacro %}{{ bos_token }}{% for message in messages %}{{ turn(message) }}{% endfor %}";
 
@@ -571,21 +591,24 @@ fn a_special_token_spelled_in_a_tool_or_a_document_is_text_under_the_switch() {
 const SLICES: &str = "{{ bos_token }}{{ messages[0]['content'][18:30] }}";
 
 /// Where the two renders part beyond the marks (a template that cuts a mark
-/// of a request string), every special token the request spells reads as
-/// text in the whole prompt, one the template writes included; one it does
-/// not spell keeps its id, and a request that spells none reads as without
-/// the switch.
+/// of a request string), every special token of the prompt reads as text,
+/// one the template writes included, so the prompt reads without its
+/// controls, where the template cuts the spelling away as well; a request
+/// that spells none reads as without the switch.
 #[test]
 fn where_the_renders_part_a_spelled_special_token_reads_as_text_in_the_whole_prompt() {
     let on = checkpoint_of(SLICES, Some(true), false, true);
     let off = checkpoint_of(SLICES, None, false, true);
-    for content in [CLEAN, "x<k>y"] {
-        assert_eq!(render(&on, content), render(&off, content));
-    }
+    assert_eq!(render(&on, CLEAN), render(&off, CLEAN));
+    // The template cuts the spelling away, and the renders part all the same.
+    let (text, ids, from_text) = render(&on, "x<k>y");
+    assert_eq!(text, "<s>");
+    assert!(!from_text);
+    assert_eq!(ids, as_text(&on, "<s>"));
     let (text, ids, from_text) = render(&on, &format!("{}<t>x", "a".repeat(18)));
     assert_eq!(text, "<s><t>x");
     assert!(!from_text);
-    assert_eq!(ids, [&[1][..], &as_text(&on, "<t>x")].concat());
+    assert_eq!(ids, as_text(&on, "<s><t>x"));
     let (text, ids, _) = render(&on, &format!("<s>{}<t>x", "a".repeat(15)));
     assert_eq!(text, "<s><t>x");
     assert_eq!(ids, as_text(&on, "<s><t>x"));
@@ -709,7 +732,8 @@ fn mark(at: usize, open: bool, number: &str) -> Found<'_> {
 
 /// An open mark whose close mark is lost reads the token of its own
 /// spelling right behind it as text; a close mark whose open mark is lost
-/// reads nothing, nor does a lone mark beside no token of its spelling.
+/// reads nothing, nor does a lone mark beside no token of its spelling; a
+/// token between an open mark and the close of its number reads as text.
 #[test]
 fn a_lone_open_mark_reads_the_token_of_its_spelling_behind_it_as_text() {
     // Spelling 0 spelled the token of id 3, spelling 1 the token of id 4.
@@ -718,7 +742,7 @@ fn a_lone_open_mark_reads_the_token_of_its_spelling_behind_it_as_text() {
     assert!(!walks(&[mark(5, false, "0000")], &spelled, 2..5, 3));
     assert!(!walks(&[mark(2, true, "0001")], &spelled, 2..5, 3));
     assert!(!walks(&[mark(1, true, "0000")], &spelled, 2..5, 3));
-    assert!(!walks(
+    assert!(walks(
         &[mark(2, true, "0000"), mark(9, false, "0000")],
         &spelled,
         2..5,
@@ -727,15 +751,27 @@ fn a_lone_open_mark_reads_the_token_of_its_spelling_behind_it_as_text() {
 }
 
 /// Where a piece spells a token that overlaps one two pieces glue, the
-/// marks of the two spellings interleave inside the glued token: the open
-/// and the close mark of its number at its two ends read it as text.
+/// marks of the two spellings interleave: a mark inside a token reads it as
+/// text, the glued token and the one the matcher finds behind it, which
+/// holds the close mark of the spelling of the piece alone. Where the token
+/// of a piece begins the glued one, both open at one offset: the open mark
+/// whose close stands at the end of the token reads it as text.
 #[test]
-fn the_marks_inside_a_token_leave_the_pair_at_its_ends() {
+fn a_mark_inside_a_token_or_any_open_mark_closed_at_its_end_reads_it_as_text() {
     let found = [
         mark(1, true, "0000"),
         mark(4, true, "0001"),
         mark(5, false, "0000"),
         mark(8, false, "0001"),
     ];
-    assert!(walks(&found, &[3, 3], 1..5, 3));
+    let mut walk = MarkWalk::new(&found, &[3, 3]);
+    assert!(walk.spells(&(1..5), 3));
+    assert!(walk.spells(&(7..11), 3));
+    let found = [
+        mark(0, true, "0001"),
+        mark(0, true, "0000"),
+        mark(3, false, "0001"),
+        mark(7, false, "0000"),
+    ];
+    assert!(walks(&found, &[4, 3], 0..3, 3));
 }

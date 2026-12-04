@@ -24,6 +24,8 @@ use llm_tokenizer::{
 use serde_json::{json, Map, Value};
 use tempfile::TempDir;
 
+use super::native_encode_parity::pseudo_random;
+
 /// A `tokenizer.json` whose model vocabulary holds `plain` as ordinary pieces
 /// and whose added tokens mark `special` as special tokens, in order after
 /// the vocabulary.
@@ -810,5 +812,429 @@ fn under_the_switch_a_failed_marked_render_leaves_the_plain_render() {
     assert_eq!(
         count(&on, &on_ids, "<|im_start|>") + 1,
         count(&off, &off_ids, "<|im_start|>")
+    );
+}
+
+/// A vocabulary where one special token begins another.
+const BEGINS_ANOTHER: &[&str] = &["<t>", "<t><k>"];
+
+/// How many part lists the drawn case reads for each vocabulary and layout.
+const DRAWS: usize = 1_000;
+
+/// The longest front of `token`, short of the whole, that ends `text`: the
+/// bytes two special tokens share where they overlap at their edges.
+fn shared_front(text: &str, token: &str) -> usize {
+    (1..token.len())
+        .rev()
+        .find(|&front| text.ends_with(&token[..front]))
+        .unwrap_or(0)
+}
+
+/// The parts of one message drawn over `specials` (of one-byte characters,
+/// so that every offset falls between two): two to five items, each a
+/// special token laid over the end of the text before it where its front
+/// ends that text (half of them drawn among the tokens that lay so), the
+/// front or the back of one, or a letter; cut into two to four parts at
+/// drawn offsets.
+fn drawn_parts(state: &mut u64, specials: &[&str]) -> Vec<String> {
+    let mut text = String::new();
+    for _ in 0..2 + pseudo_random(state) % 4 {
+        let roll = pseudo_random(state);
+        let mut token = specials[(roll / 4) as usize % specials.len()];
+        match roll % 4 {
+            0 => text.push('x'),
+            1 => {
+                let cut = 1 + (pseudo_random(state) % (token.len() as u64 - 1)) as usize;
+                let (front, back) = token.split_at(cut);
+                text.push_str(if pseudo_random(state).is_multiple_of(2) {
+                    front
+                } else {
+                    back
+                });
+            }
+            kind => {
+                let laid: Vec<&str> = specials
+                    .iter()
+                    .copied()
+                    .filter(|special| shared_front(&text, special) > 0)
+                    .collect();
+                if kind == 2 && !laid.is_empty() {
+                    token = laid[(roll / 4) as usize % laid.len()];
+                }
+                text.push_str(&token[shared_front(&text, token)..]);
+            }
+        }
+    }
+    let mut cuts: Vec<usize> = (0..1 + pseudo_random(state) % 3)
+        .map(|_| (pseudo_random(state) % (text.len() as u64 + 1)) as usize)
+        .collect();
+    cuts.sort_unstable();
+    let mut parts = Vec::with_capacity(cuts.len() + 1);
+    let mut at = 0;
+    for cut in cuts {
+        parts.push(text[at..cut].to_string());
+        at = cut;
+    }
+    parts.push(text[at..].to_string());
+    parts
+}
+
+/// Under `sanitize_control_tokens` no special token that holds bytes a
+/// message spelled reads as a control, and a message that spells none reads
+/// as without the switch: part lists drawn from one seed over the
+/// vocabulary of each shipped case and one where a special token begins
+/// another, written back to back and with a separator between, a line break
+/// between them and the special tokens the template writes (two behind the
+/// loop: the first goes with its end tag).
+#[test]
+fn under_the_switch_no_drawn_part_list_reads_a_spelled_control() {
+    let mut vocabularies: Vec<Vec<&str>> = SHIPPED
+        .iter()
+        .map(|shipped| {
+            shipped
+                .frame
+                .iter()
+                .chain(&shipped.think)
+                .copied()
+                .collect()
+        })
+        .collect();
+    vocabularies.dedup();
+    vocabularies.push(BEGINS_ANOTHER.to_vec());
+    let mut state = 0xBB67_AE85_84CA_A73B_u64;
+    let mut leaks: Vec<(usize, &str, Vec<String>)> = Vec::new();
+    for (vocabulary, specials) in vocabularies.iter().enumerate() {
+        let frame = specials[0];
+        for between in ["", "\n"] {
+            let template = format!(
+                "{frame}\n{{% for part in messages[0]['content'] %}}{{{{ part }}}}{between}{{% endfor %}}\n\n{frame}"
+            );
+            let (_on_dir, on) = checkpoint_with(&template, specials, true);
+            let (_off_dir, off) = checkpoint_with(&template, specials, false);
+            let frame_id = on.token_to_id(frame).expect("the frame token");
+            let ids: Vec<u32> = specials
+                .iter()
+                .filter_map(|special| on.token_to_id(special))
+                .collect();
+            for _ in 0..DRAWS {
+                let parts = drawn_parts(&mut state, specials);
+                let messages = [json!({"role": "user", "content": parts})];
+                let (on_text, on_ids) = prompt(&on, &messages);
+                let (off_text, off_ids) = prompt(&off, &messages);
+                assert_eq!(on_text, off_text);
+                let joined = parts.concat();
+                let read = if specials.iter().any(|special| joined.contains(special)) {
+                    on_ids
+                        .iter()
+                        .filter(|id| ids.contains(id))
+                        .eq([&frame_id, &frame_id])
+                } else {
+                    on_ids == off_ids
+                };
+                if !read {
+                    leaks.push((vocabulary, between, parts));
+                }
+            }
+        }
+    }
+    let counts: Vec<(usize, &str, usize)> = leaks
+        .chunk_by(|a, b| (a.0, a.1) == (b.0, b.1))
+        .map(|run| (run[0].0, run[0].1, run.len()))
+        .collect();
+    let shortest = leaks
+        .iter()
+        .min_by_key(|(_, _, parts)| parts.iter().map(String::len).sum::<usize>());
+    assert!(
+        leaks.is_empty(),
+        "{} part lists read otherwise, by vocabulary {vocabularies:?} and separator: {counts:?}; the shortest: {shortest:?}",
+        leaks.len()
+    );
+}
+
+/// The letters of a drawn vocabulary: capitals, which no mark holds, so that
+/// what a part list reads does not hang on the marks of the process.
+const LETTERS: [char; 3] = ['A', 'B', 'C'];
+
+/// The frame a template writes around the parts of a drawn vocabulary.
+const DRAWN_FRAME: &str = "<f>";
+
+/// Two to four special tokens of two to four letters over two or three of
+/// [`LETTERS`], so that tokens overlap in every way: one inside another, at
+/// its end, at its start, or over itself.
+fn drawn_vocabulary(state: &mut u64) -> Vec<String> {
+    let letters = 2 + pseudo_random(state) % 2;
+    let count = 2 + (pseudo_random(state) % 3) as usize;
+    let mut tokens: Vec<String> = Vec::with_capacity(count);
+    while tokens.len() < count {
+        let token: String = (0..2 + pseudo_random(state) % 3)
+            .map(|_| LETTERS[(pseudo_random(state) % letters) as usize])
+            .collect();
+        if !tokens.contains(&token) {
+            tokens.push(token);
+        }
+    }
+    tokens
+}
+
+/// How a template writes a part: whole, or cut at a special token as the
+/// shipped templates cut a think block: the text ahead of the first cut,
+/// the text behind the last, the token written back behind the one, ahead
+/// of the other, or between them.
+#[derive(Clone, Copy, Debug)]
+enum Cut {
+    Whole,
+    Ahead,
+    Behind,
+    AheadThenToken,
+    TokenThenBehind,
+    TokenBetween,
+}
+
+const CUTS: [Cut; 6] = [
+    Cut::Whole,
+    Cut::Ahead,
+    Cut::Behind,
+    Cut::AheadThenToken,
+    Cut::TokenThenBehind,
+    Cut::TokenBetween,
+];
+
+/// The template that writes each part of the first message by `cut` at
+/// `token` with `between` behind it, `frame` on a line of its own around
+/// them (the separator an expression: a line break right behind a block
+/// tag goes with the tag).
+fn cut_template(frame: &str, cut: Cut, token: &str, between: &str) -> String {
+    let ahead = format!("{{{{ part.split('{token}')[0] }}}}");
+    let behind = format!("{{{{ part.split('{token}')[-1] }}}}");
+    let body = match cut {
+        Cut::Whole => "{{ part }}".to_string(),
+        Cut::Ahead => ahead,
+        Cut::Behind => behind,
+        Cut::AheadThenToken => format!("{ahead}{token}"),
+        Cut::TokenThenBehind => format!("{token}{behind}"),
+        Cut::TokenBetween => format!(
+            "{{% if '{token}' in part %}}{ahead}{token}{behind}{{% else %}}{{{{ part }}}}{{% endif %}}"
+        ),
+    };
+    let between = if between.is_empty() {
+        ""
+    } else {
+        "{{ '\\n' }}"
+    };
+    format!("{frame}\n{{% for part in messages[0]['content'] %}}{body}{between}{{% endfor %}}\n\n{frame}")
+}
+
+/// The text [`cut_template`] writes of `parts`, and for each byte the part
+/// and the offset in it it comes from (`None`: a byte of the template).
+fn cut_render(
+    frame: &str,
+    cut: Cut,
+    token: &str,
+    between: &str,
+    parts: &[String],
+) -> (String, Vec<Option<(usize, usize)>>) {
+    let mut text = String::new();
+    let mut from = Vec::new();
+    let template = |text: &mut String, from: &mut Vec<_>, piece: &str| {
+        text.push_str(piece);
+        from.extend(std::iter::repeat_n(None, piece.len()));
+    };
+    template(&mut text, &mut from, &format!("{frame}\n"));
+    for (index, part) in parts.iter().enumerate() {
+        let pieces: Vec<&str> = part.split(token).collect();
+        let ahead = 0..pieces[0].len();
+        let behind = part.len() - pieces[pieces.len() - 1].len()..part.len();
+        let take = |text: &mut String, from: &mut Vec<_>, range: std::ops::Range<usize>| {
+            text.push_str(&part[range.clone()]);
+            from.extend(range.map(|offset| Some((index, offset))));
+        };
+        match cut {
+            Cut::Whole => take(&mut text, &mut from, 0..part.len()),
+            Cut::Ahead => take(&mut text, &mut from, ahead),
+            Cut::Behind => take(&mut text, &mut from, behind),
+            Cut::AheadThenToken => {
+                take(&mut text, &mut from, ahead);
+                template(&mut text, &mut from, token);
+            }
+            Cut::TokenThenBehind => {
+                template(&mut text, &mut from, token);
+                take(&mut text, &mut from, behind);
+            }
+            Cut::TokenBetween if pieces.len() > 1 => {
+                take(&mut text, &mut from, ahead);
+                template(&mut text, &mut from, token);
+                take(&mut text, &mut from, behind);
+            }
+            Cut::TokenBetween => take(&mut text, &mut from, 0..part.len()),
+        }
+        template(&mut text, &mut from, between);
+    }
+    template(&mut text, &mut from, &format!("\n{frame}"));
+    (text, from)
+}
+
+/// [`checkpoint_with`] whose model vocabulary holds each character of
+/// `specials` and `x` as a piece of its own, so that the ids of a prompt
+/// spell all of it.
+fn spelled_checkpoint(
+    template: &str,
+    specials: &[&str],
+    sanitize: bool,
+) -> (TempDir, HuggingFaceTokenizer) {
+    let mut letters: Vec<String> = specials
+        .iter()
+        .flat_map(|special| special.chars())
+        .chain(['x'])
+        .map(String::from)
+        .collect();
+    letters.sort_unstable();
+    letters.dedup();
+    let plain: Vec<&str> = letters.iter().map(String::as_str).collect();
+    let dir = TempDir::new().expect("a temp dir");
+    std::fs::write(dir.path().join("chat_template.jinja"), template)
+        .expect("chat_template.jinja written");
+    let tokenizer = load(
+        &dir,
+        &tokenizer_json(&plain, specials),
+        json!({"sanitize_control_tokens": sanitize}),
+    )
+    .expect("the checkpoint loads");
+    (dir, tokenizer)
+}
+
+/// What the ids of `parts` under the switch read otherwise than they should
+/// (`None`: nothing): a control that holds a byte of a special token the
+/// parts spell (inside one part, or across parts back to back), or, where
+/// they spell none, ids other than without the switch. Where `cut` writes
+/// the token beside the text it keeps, a control joined from bytes of that
+/// token and spelled bytes beside it keeps its id, as the bounds of the
+/// switch say: that is no misread here.
+#[expect(clippy::too_many_arguments, reason = "one drawn case")]
+fn misread(
+    on: &HuggingFaceTokenizer,
+    off: &HuggingFaceTokenizer,
+    spelled_by: &[&str],
+    frame: &str,
+    cut: Cut,
+    token: &str,
+    between: &str,
+    parts: &[String],
+) -> Option<String> {
+    let messages = [json!({"role": "user", "content": parts})];
+    let (on_text, on_ids) = prompt(on, &messages);
+    let (off_text, off_ids) = prompt(off, &messages);
+    if on_text != off_text {
+        return Some(format!("renders apart: {on_text:?} {off_text:?}"));
+    }
+    let (text, from) = cut_render(frame, cut, token, between, parts);
+    if text != on_text {
+        return Some(format!("drawn render apart: {text:?} {on_text:?}"));
+    }
+    let joined = parts.concat();
+    let mut spelled = vec![false; joined.len()];
+    for special in spelled_by {
+        for at in 0..joined.len() {
+            if joined.as_bytes()[at..].starts_with(special.as_bytes()) {
+                spelled[at..at + special.len()].fill(true);
+            }
+        }
+    }
+    if !spelled.contains(&true) {
+        return (on_ids != off_ids).then(|| format!("spells none and reads apart: {text:?}"));
+    }
+    let starts: Vec<usize> = parts
+        .iter()
+        .scan(0, |at, part| {
+            let start = *at;
+            *at += part.len();
+            Some(start)
+        })
+        .collect();
+    let mut at = 0;
+    for id in on_ids {
+        let piece = on.id_to_token(id).expect("a known id");
+        at += text[at..].len() - text[at..].trim_start().len();
+        if !text[at..].starts_with(&piece) {
+            return Some(format!("ids apart at {at}: {text:?} {piece:?}"));
+        }
+        let range = at..at + piece.len();
+        at = range.end;
+        let joined = matches!(cut, Cut::AheadThenToken | Cut::TokenThenBehind)
+            && from[range.clone()].contains(&None);
+        if piece.len() > 1
+            && !joined
+            && from[range.clone()]
+                .iter()
+                .flatten()
+                .any(|&(index, offset)| spelled[starts[index] + offset])
+        {
+            return Some(format!("control {range:?} {piece} in {text:?}"));
+        }
+    }
+    None
+}
+
+/// How many vocabularies the cut case draws.
+const CUT_VOCABULARIES: usize = 6;
+
+/// How many part lists the cut case reads for each template.
+const CUT_DRAWS: usize = 40;
+
+/// Under `sanitize_control_tokens` a template that cuts each part at a
+/// special token reads no special token that holds bytes a message spelled
+/// as a control, and a message that spells none as without the switch: part
+/// lists drawn from one seed over drawn vocabularies, under every cut at
+/// every token, written back to back and with a line break between. Where
+/// the cut writes the token beside the text it keeps, a control it joins
+/// from that token and the spelled text keeps its id ([`misread`]).
+#[test]
+fn under_the_switch_no_cut_part_list_reads_a_spelled_control() {
+    let mut state = 0x5C55_827D_F1D1_B1A5_u64;
+    let vocabularies: Vec<Vec<String>> = (0..CUT_VOCABULARIES)
+        .map(|_| drawn_vocabulary(&mut state))
+        .collect();
+    let mut leaks: Vec<String> = Vec::new();
+    for vocabulary in &vocabularies {
+        let spelled_by: Vec<&str> = vocabulary.iter().map(String::as_str).collect();
+        let specials: Vec<&str> = [DRAWN_FRAME]
+            .into_iter()
+            .chain(spelled_by.iter().copied())
+            .collect();
+        for between in ["", "\n"] {
+            for cut in CUTS {
+                let tokens = if matches!(cut, Cut::Whole) {
+                    &spelled_by[..1]
+                } else {
+                    &spelled_by[..]
+                };
+                for &token in tokens {
+                    let template = cut_template(DRAWN_FRAME, cut, token, between);
+                    let (_on_dir, on) = spelled_checkpoint(&template, &specials, true);
+                    let (_off_dir, off) = spelled_checkpoint(&template, &specials, false);
+                    for _ in 0..CUT_DRAWS {
+                        let parts = drawn_parts(&mut state, &spelled_by);
+                        let why = misread(
+                            &on,
+                            &off,
+                            &spelled_by,
+                            DRAWN_FRAME,
+                            cut,
+                            token,
+                            between,
+                            &parts,
+                        );
+                        if let Some(why) = why {
+                            leaks.push(format!("{cut:?} at {token:?}, parts {parts:?}: {why}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let shortest = leaks.iter().min_by_key(|leak| leak.len());
+    assert!(
+        leaks.is_empty(),
+        "{} part lists read otherwise; the shortest: {shortest:?}",
+        leaks.len()
     );
 }

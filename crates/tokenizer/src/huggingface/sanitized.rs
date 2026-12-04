@@ -4,7 +4,7 @@
 //! `HuggingFaceTokenizer::apply_sanitized`).
 
 use std::{
-    collections::hash_map::RandomState,
+    collections::{hash_map::RandomState, HashMap},
     hash::{BuildHasher, Hasher},
     ops::Range,
     sync::OnceLock,
@@ -94,9 +94,11 @@ impl Sanitized {
     }
 
     /// `value` with each special token a string (a key of a map included)
-    /// spells between the two marks of this process, each followed by the
-    /// number of that spelling (`next`, counted up for every spelling), and
-    /// each one neighbouring pieces spell together (see [`Self::glued`])
+    /// spells, overlapping ones included (`AddedTokens::overlapping`: a
+    /// template that cuts the string can leave any of them), between the two
+    /// marks of this process, each followed by the number of that spelling
+    /// (`next`, counted up for every spelling), and each one neighbouring
+    /// pieces spell together (see [`Self::glued`])
     /// from the open mark in its first piece to the close mark in its last,
     /// with a number of its own; the id of each such token goes to
     /// `spelled`, at the index of its number.
@@ -148,23 +150,31 @@ impl Sanitized {
     }
 
     fn marked_text(&self, text: &str, next: &mut usize, spelled: &mut Vec<u32>) -> String {
-        let mut tokens = self.specials.tokens(text).peekable();
-        if tokens.peek().is_none() {
+        let tokens = self.specials.overlapping(text);
+        if tokens.is_empty() {
             return text.to_owned();
         }
-        let marks = Marks::of_process();
-        let mut out = String::with_capacity(text.len() + 4 * (DRAWN + NUMBER));
-        let mut at = 0;
+        let mut marks = Vec::with_capacity(2 * tokens.len());
         for (range, id) in tokens {
             spelled.push(id);
-            out.push_str(&text[at..range.start]);
-            out.push_str(&marks.open);
-            push_number(&mut out, *next);
-            out.push_str(&text[range.clone()]);
-            out.push_str(&marks.close);
-            push_number(&mut out, *next);
+            marks.push((range.start, true, *next));
+            marks.push((range.end, false, *next));
             *next += 1;
-            at = range.end;
+        }
+        // In offset order, a close mark before an open one at one offset.
+        marks.sort_by_key(|&(at, open, _)| (at, open));
+        let marks_of = Marks::of_process();
+        let mut out = String::with_capacity(text.len() + marks.len() * (DRAWN + NUMBER));
+        let mut at = 0;
+        for (offset, open, number) in marks {
+            out.push_str(&text[at..offset]);
+            out.push_str(if open {
+                &marks_of.open
+            } else {
+                &marks_of.close
+            });
+            push_number(&mut out, number);
+            at = offset;
         }
         out.push_str(&text[at..]);
         out
@@ -260,7 +270,7 @@ impl Sanitized {
             starts.push(joined.len());
             joined.push_str(text);
         }
-        for (range, id) in self.specials.tokens(&joined) {
+        for (range, id) in self.specials.overlapping(&joined) {
             let open = starts.partition_point(|&start| start <= range.start) - 1;
             let close = starts.partition_point(|&start| start < range.end) - 1;
             if open != close {
@@ -281,8 +291,8 @@ impl Sanitized {
     /// number) as [`MarkWalk::spells`] reads it. `None` where no spelling of
     /// the request is left: the flat encode reads every special token as the
     /// template's then. [`Parted`] where `marked` without its marks is not
-    /// that render (a mark cut through or altered): see
-    /// [`Self::parted_controls`].
+    /// that render (a mark cut through or altered): every special token of
+    /// the prompt reads as text then.
     pub(super) fn controls(
         &self,
         text: &str,
@@ -312,24 +322,6 @@ impl Sanitized {
             })
             .collect();
         Ok(spelled_any.then_some(controls))
-    }
-
-    /// The control tokens of `text` where the two renders of a request part
-    /// beyond the marks: every special token the matcher finds there before
-    /// `prefill_at` but one whose id `spelled` holds (sorted: each special
-    /// token the request spells), wherever it stands, one the template
-    /// writes included.
-    pub(super) fn parted_controls(
-        &self,
-        text: &str,
-        spelled: &[u32],
-        prefill_at: usize,
-    ) -> Vec<Range<usize>> {
-        self.specials
-            .tokens(text)
-            .filter(|(range, id)| range.start < prefill_at && spelled.binary_search(id).is_err())
-            .map(|(range, _)| range)
-            .collect()
     }
 }
 
@@ -393,7 +385,8 @@ pub(super) struct Found<'a> {
 }
 
 /// The walk of `Sanitized::controls` over the marks of a marked render (in
-/// order), token by token in order: each mark is read at most twice.
+/// order), token by token in order: it passes each mark once and compares
+/// the marks at the two ends of a token with each other.
 pub(super) struct MarkWalk<'a> {
     found: &'a [Found<'a>],
     /// The id of each spelling by its number.
@@ -402,53 +395,86 @@ pub(super) struct MarkWalk<'a> {
     /// Whether a close mark of each number stands in the render, read once
     /// on first need.
     closed: Option<Vec<bool>>,
+    /// Whether each mark pairs with one of its number: a close mark with the
+    /// nearest open mark of its number ahead of it that no other close took.
+    paired: Vec<bool>,
+    /// How many pairs open in the marks passed and close behind them.
+    spans: usize,
 }
 
 impl<'a> MarkWalk<'a> {
     pub(super) fn new(found: &'a [Found<'a>], spelled: &'a [u32]) -> Self {
+        let mut paired = vec![false; found.len()];
+        let mut opens: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (at, mark) in found.iter().enumerate() {
+            if mark.open {
+                opens.entry(mark.number).or_default().push(at);
+            } else if let Some(open) = opens.get_mut(mark.number).and_then(Vec::pop) {
+                paired[open] = true;
+                paired[at] = true;
+            }
+        }
         Self {
             found,
             spelled,
             next: 0,
             closed: None,
+            paired,
+            spans: 0,
         }
     }
 
     /// Whether the special token `id` at `range`, the next in order, is a
-    /// spelling of the request: an open mark stands right at its start and
-    /// a close mark of its number right at its end, whatever else of that
-    /// string the template cut or wrote between them (a token the template
-    /// writes there reads as text as well); or an open mark whose number has
-    /// no close mark left in the render stands right at its start and that
-    /// number spelled `id` (the template cut the string behind it). A close
-    /// mark whose open is lost reads nothing: a template that writes a token
-    /// of its own right ahead of the rest of a string it cut there leaves
-    /// that render as well.
+    /// spelling of the request: it stands between the two marks of one
+    /// spelling (an open mark at or ahead of its start pairs with a close
+    /// mark behind its start), whatever else of that string the template cut
+    /// or wrote between them (a token the template writes there reads as
+    /// text as well); or a mark stands inside it (the matcher of the render
+    /// cut a spelling otherwise than the scan that marked it, where special
+    /// tokens overlap at their edges); or an open mark whose number has no
+    /// close mark left in the render stands right at its start and that
+    /// number spelled `id` (the template cut the string behind it, or wrote a
+    /// token of that kind right behind the cut). A close mark whose open is
+    /// lost reads nothing: a template that writes a token of its own right
+    /// ahead of the rest of a string it cut there leaves that render as well.
     pub(super) fn spells(&mut self, range: &Range<usize>, id: u32) -> bool {
         let found = self.found;
-        let mut next = self.next;
-        while found.get(next).is_some_and(|mark| mark.at < range.start) {
-            next += 1;
+        while found
+            .get(self.next)
+            .is_some_and(|mark| mark.at < range.start)
+        {
+            self.pass();
         }
-        let first = next;
-        while found.get(next).is_some_and(|mark| mark.at == range.start) {
-            next += 1;
+        let first = self.next;
+        while found
+            .get(self.next)
+            .is_some_and(|mark| mark.at == range.start)
+        {
+            self.pass();
         }
-        let starts = &found[first..next];
-        while found.get(next).is_some_and(|mark| mark.at < range.end) {
-            next += 1;
+        let starts = &found[first..self.next];
+        let spanned = self.spans > 0;
+        let inner = self.next;
+        while found.get(self.next).is_some_and(|mark| mark.at < range.end) {
+            self.pass();
         }
-        self.next = next;
-        let ends = &found[next..];
-        let ends = &ends[..ends.partition_point(|mark| mark.at == range.end)];
-        let whole = starts.last().filter(|open| open.open).is_some_and(|open| {
-            ends.iter()
-                .any(|close| !close.open && close.number == open.number)
-        });
-        whole
+        spanned
+            || self.next > inner
             || starts.iter().any(|open| {
                 open.open && !self.closed(open.number) && self.spelled_as(open.number, id)
             })
+    }
+
+    /// Passes the next mark, counting the pairs open behind it.
+    fn pass(&mut self) {
+        if self.paired[self.next] {
+            if self.found[self.next].open {
+                self.spans += 1;
+            } else {
+                self.spans -= 1;
+            }
+        }
+        self.next += 1;
     }
 
     /// Whether a close mark of `number` stands in the render.
