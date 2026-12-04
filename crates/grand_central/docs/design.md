@@ -1270,6 +1270,10 @@ A pair's side is lent no tree: the controller's engine can read its hash table t
 Under a hash index no tree is asked for, and the hash table can name a single request's holders.
 One page leads an entry: the request's cache partition, as the two halves of its seed.
 A frame's block hashes leave a partition's extra key out, so that page parts two partitions that carry the same hashes, and the engine takes it off a match's length.
+A frame hashed by windows of text names its entry the same way, a page a window.
+Its key states the tokens one window stands for: the window's bytes over four.
+Its leading page is the partition's seed with every bit turned, so the two kinds share no entry in the one tree.
+The engine states such a request's match in bytes again, and it ends where a window ends.
 
 The controller keeps the tree as a host must.
 It holds each model's tree to that model's `index` entry: `max_size`, in tokens summed over the workers, met every `sweep_s` seconds.
@@ -1285,7 +1289,9 @@ What it does not do.
 A prompt is matched by its hashed head alone, 256 blocks by default: two prompts alike that far tie.
 A frame can state a block so long that its blocks' tokens together pass 4,294,967,295: its match and its size are each read as that most.
 A frame that states another block size than the spec's is counted at the spec's by the size's pass.
-A frame hashed by windows of text names no entry, with or without an index, and is named no holder: the engine reads a text request's match in characters, and a gateway decides such a request in its string tree.
+A frame of text whose window is no whole number of four bytes names no entry, and is named no holder.
+A served text request's match is whole windows in bytes, where a gateway's string tree counts characters.
+Beside an index of cache events that holds a block the tree is not asked for, so a frame of text is named no holder there.
 A frame that names its worker writes no entry.
 An entry is written at the decision, for the answer's first target: an answer that does not leave has written it, and a gateway that sends to a later target leaves the tree naming the first.
 A replica's trees are its own: one that takes the lead holds nothing of what the leader before it sent.
