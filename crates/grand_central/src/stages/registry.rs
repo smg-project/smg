@@ -468,15 +468,11 @@ pub struct StageRegistry {
     /// list of ring places (`Self::stating_places_by_frames`, in a build
     /// with the `controller` feature).
     states_places_by_frames: bool,
-    /// Whether the host counts an admission's limits. The standalone
-    /// controller does not yet: its count is one counter for every
-    /// gateway, charged at the ask it decides, and it stands with the
-    /// change that builds it. So a limit of an admission that is on is in
-    /// no build of that host.
-    counts_limits: bool,
     /// Whether the host reads an admission's `share`. The standalone
     /// controller reads none: it keeps one room for every gateway, so
-    /// each hold of its engine is built at the whole share.
+    /// each hold of its engine is built at the whole share. Its count of
+    /// a limit is one counter for every gateway, charged at the ask it
+    /// decides, so each budget there is the limit's whole amount.
     reads_share: bool,
     /// The host's own judge of a document, where it handed one
     /// ([`Self::judged_by`]).
@@ -579,7 +575,6 @@ impl StageRegistry {
             reads_holders_by_profile: false,
             states_canary_places: false,
             states_places_by_frames: false,
-            counts_limits: true,
             reads_share: true,
             judge: None,
             callers: None,
@@ -1163,25 +1158,13 @@ impl StageRegistry {
         self.follows_first_decisions
     }
 
-    /// The catalog of a host that counts no admission's limits, as the
-    /// standalone controller does not yet: the validator refuses through
-    /// it a limit of an admission that is on, by the limits' path.
-    #[cfg(any(test, feature = "controller"))]
-    pub(crate) fn without_counted_limits(mut self) -> Self {
-        self.counts_limits = false;
-        self
-    }
-
-    /// Whether the host counts an admission's limits.
-    pub(crate) fn counts_limits(&self) -> bool {
-        self.counts_limits
-    }
-
     /// The catalog of a host that reads no admission's `share`, as the
     /// standalone controller reads none: it keeps one room for every
-    /// gateway. The validator builds each hold through it at the whole
-    /// share, whatever the document states.
-    #[cfg(any(feature = "controller", all(test, feature = "in-process")))]
+    /// gateway, and counts a limit for every gateway at once. The
+    /// validator builds each hold through it at the whole share, and each
+    /// limit's budget with the limit's whole amount, whatever the document
+    /// states.
+    #[cfg(any(test, feature = "controller"))]
     pub(crate) fn reading_no_share(mut self) -> Self {
         self.reads_share = false;
         self
@@ -1507,7 +1490,6 @@ impl fmt::Debug for StageRegistry {
             .field("reads_holders_by_profile", &self.reads_holders_by_profile)
             .field("states_canary_places", &self.states_canary_places)
             .field("states_places_by_frames", &self.states_places_by_frames)
-            .field("counts_limits", &self.counts_limits)
             .field("reads_share", &self.reads_share)
             .field("judged", &self.judge.is_some())
             .field("resolves_callers", &self.callers.is_some())

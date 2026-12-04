@@ -1835,15 +1835,18 @@ impl Loaded<'_, '_> {
     /// minted under, and whether the gateway holds requests. The limits'
     /// step reads the ticket the ask states too, and its gateway: an ask
     /// that states its request's own ticket charges no limit again
-    /// ([`admitted::charge`]). With none the asker is a host's own
-    /// process, which carries no ticket through this entry. A pair that step answers leaves the room as it found it: its
-    /// sides' shadows are asked where the pair is decided.
+    /// ([`admitted::charge`]). It reads the size the ask states of the
+    /// request's body there too. With none the asker is a host's own
+    /// process, which carries no ticket through this entry. A pair that
+    /// the hold's step answers leaves the room as it found it: its sides'
+    /// shadows are asked where the pair is decided.
     ///
-    /// A pair's first decision is judged here, ahead of that step and of
-    /// the pair's decision, under a document that turns an admission on
-    /// ([`pair::judge_first`]). The judge charges the pair's limits, so a
-    /// pair the step answers is charged as one that passes it. A pair that
-    /// a limit in `enforce` refuses is answered its shed, ahead of the step.
+    /// A pair's first decision is judged here, ahead of the hold's step
+    /// and of the pair's decision, under a document that turns an
+    /// admission on ([`pair::judge_first`]). The judge charges the pair's
+    /// limits, so a pair the hold's step answers is charged as one that
+    /// passes it. A pair that a limit in `enforce` refuses is answered its
+    /// shed, ahead of that step.
     ///
     /// In line in its callers: the entry lent no room keeps the code it
     /// had.
@@ -2129,10 +2132,10 @@ impl Loaded<'_, '_> {
     /// takes either road. A document none of whose stages reads a signal
     /// and none of whose bindings lists a label pays one test.
     ///
-    /// `asker` is a controller's word of the ask, which the hold of an
-    /// admission reads on that call's road and no other decision does
-    /// ([`Self::decide_without_lease_beside`]). A host's own call hands a
-    /// value of no size for it ([`NoAsker`]), and so no word.
+    /// `asker` is a controller's word of the ask, which the limits' step
+    /// and the hold of an admission read on that call's road and no other
+    /// decision does ([`Self::decide_without_lease_beside`]). A host's own
+    /// call hands a value of no size for it ([`NoAsker`]), and so no word.
     #[inline]
     #[expect(
         clippy::too_many_arguments,

@@ -7425,10 +7425,11 @@ mod tests {
                 let held = || engine.spec().digest() == Some(pushed);
                 until("the controller's spec in force", held).await;
                 // One claim a prefill, and one place in its queue.
+                let admission = Arc::new(PrefillAdmission::new(1, 1, Duration::from_secs(60)));
                 let stage = pd_stage(
                     Arc::clone(&app.worker_registry),
                     Arc::clone(&app.policy_registry),
-                    Arc::new(PrefillAdmission::new(1, 1, Duration::from_secs(60))),
+                    Arc::clone(&admission),
                 );
 
                 for _ in 0..4 {
@@ -7474,14 +7475,23 @@ mod tests {
                                 Future::poll(turn.as_mut(), context)
                             })
                         });
-                        // Ten times the wait for the controller's answer:
-                        // the pair is past its ask, and stands in the queue.
-                        let waits =
-                            tokio::time::timeout(10 * placement::CONTROLLER_WAIT, &mut polled);
-                        assert!(
-                            waits.await.is_err(),
-                            "the next pair waits for the prefill's place"
-                        );
+                        // The pair is past its ask once it stands in the
+                        // admission's queue. The case waits for that state
+                        // and for no clock: on a starved host a pair stands
+                        // ahead of its ask for longer than any wait.
+                        let queued = async {
+                            while admission.queued_requests() == 0 {
+                                let waits =
+                                    tokio::time::timeout(Duration::from_millis(5), &mut polled);
+                                assert!(
+                                    waits.await.is_err(),
+                                    "the next pair waits for the prefill's place"
+                                );
+                            }
+                        };
+                        tokio::time::timeout(Duration::from_secs(10), queued)
+                            .await
+                            .expect("the next pair in the admission's queue");
                         let arrived = counted_as_new(&app);
                         assert_eq!(
                             arrived,
@@ -7509,6 +7519,127 @@ mod tests {
                 }
 
                 stop.send(()).expect("the controller still serves");
+            };
+            let (served, ()) = tokio::join!(served, gateway);
+            served.expect("the controller stops clean");
+        }
+
+        /// The policy values a turn's selections of a decode were counted
+        /// under, in the series of `recorder`.
+        fn decodes_counted_under(
+            recorder: &metrics_exporter_prometheus::PrometheusRecorder,
+        ) -> Vec<String> {
+            let counted = recorder.handle().render();
+            let decodes = counted.lines().filter(|line| {
+                line.starts_with("smg_worker_selection_total{")
+                    && line.contains("worker_type=\"decode\"")
+            });
+            let policy = |line: &str| {
+                let (_, value) = line.split_once("policy=\"")?;
+                Some(value.split_once('"')?.0.to_owned())
+            };
+            decodes.filter_map(policy).collect()
+        }
+
+        /// A gateway under a controller follows a spec that names two decode
+        /// profiles beside a pair's canary. A prompt of eight token ids or
+        /// more takes the first `pd-pair` binding: its decode profile is
+        /// `long-d`, and its canary takes every pair and names `next-d`.
+        /// Every other pair takes the second binding, whose decode profile
+        /// is the stock one. The two new profiles are twins of the stock
+        /// one.
+        ///
+        /// The controller takes the spec, and the gateway's own check takes
+        /// its push in force. While the controller answers, a pair of each
+        /// size is the controller's. Once it is gone the gateway's own
+        /// engine decides by the spec it was pushed: a long prompt's decode
+        /// is counted under the canary's profile, and a short prompt's
+        /// under its own binding's.
+        #[tokio::test]
+        async fn a_pushed_spec_of_two_decode_profiles_beside_a_canary_decides_here_too() {
+            const PAIR: [&str; 2] = ["grpc://127.0.0.1:8409", "grpc://127.0.0.1:8410"];
+            let mut spec = pair_spec();
+            let twin = spec.profiles["decode"].clone();
+            for name in ["long-d", "next-d"] {
+                spec.profiles.insert(name.into(), twin.clone());
+            }
+            let mut long = spec.bindings[0].clone();
+            let sized = serde_json::json!({ "min": 8 });
+            long.matcher.prompt_tokens = serde_json::from_value(sized).expect("a size's bounds");
+            long.profiles
+                .insert("decode".to_owned(), "long-d".to_owned());
+            let canary = serde_json::json!({ "profiles": { "decode": "next-d" }, "percent": 100 });
+            long.canary = Some(serde_json::from_value(canary).expect("a canary"));
+            spec.bindings.insert(0, long);
+            let written = serde_json::to_string(&spec).expect("the spec's text");
+            let (controller, _spec) = controller_holding(&written).await;
+            let address = controller
+                .addresses()
+                .of(Scope::Gateway)
+                .expect("the gateway scope is mounted");
+            let mut readiness = controller.readiness();
+            let (store, holder) = (controller.store(), controller.workers());
+            let (stop, stopped) = oneshot::channel::<()>();
+            let served = controller.serve(async {
+                let _ = stopped.await;
+            });
+
+            let gateway = async {
+                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                tell_pair(&store, &holder, PAIR);
+                let app = gateway_following_a_pair(address, PAIR).await;
+                let pushed = spec.digest().expect("the spec's digest");
+                let engine = app.policy_registry.engine().expect("the engine runs");
+                let held = || engine.spec().digest() == Some(pushed);
+                until("the controller's spec in force", held).await;
+                let stage = pair_stage_of(&app);
+                // One turn for a prompt of `tokens` token ids: the policy
+                // values its decode's selection was counted under.
+                let turn = |tokens: usize| {
+                    let (app, stage) = (&app, &stage);
+                    async move {
+                        let mut ctx = generate_ctx(app);
+                        ctx.state.preparation = Some(PreparationOutput::Generate {
+                            original_text: None,
+                            token_ids: vec![7; tokens],
+                        });
+                        let recorder =
+                            metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+                        {
+                            let turn = stage.execute(&mut ctx);
+                            let mut turn = std::pin::pin!(turn);
+                            let polled = std::future::poll_fn(|context| {
+                                metrics::with_local_recorder(&recorder, || {
+                                    Future::poll(turn.as_mut(), context)
+                                })
+                            });
+                            polled.await.expect("a pair for the model");
+                        }
+                        let (prefill, decode) = selected_pair(ctx.state.workers.take());
+                        assert_eq!([prefill.as_str(), decode.url()], PAIR);
+                        decodes_counted_under(&recorder)
+                    }
+                };
+
+                // An answer behind the wait leaves a pair to the gateway's
+                // own engine, which is no fault: the case asks again.
+                for tokens in [8, 7] {
+                    let asked = async {
+                        while turn(tokens).await != ["controller"] {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    };
+                    tokio::time::timeout(Duration::from_secs(10), asked)
+                        .await
+                        .expect("a placement of the controller's");
+                }
+
+                // The controller stops: the session ends, and the gateway
+                // decides each pair by the spec it was pushed.
+                stop.send(()).expect("the controller still serves");
+                until("the session's end", || !link(&app).stands()).await;
+                assert_eq!(turn(8).await, ["next-d"], "a long prompt is the canary's");
+                assert_eq!(turn(7).await, ["decode"], "a short prompt is its binding's");
             };
             let (served, ()) = tokio::join!(served, gateway);
             served.expect("the controller stops clean");

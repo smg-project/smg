@@ -359,6 +359,7 @@ fn asked_again_by_a_controller(
         minted_under: 3 << LeaseId::MINTED_UNDER,
         holds: true,
         gateway: GatewayId(7),
+        body_tokens: 0,
     };
     let lists = PairLists {
         prefill: sides.published[0].lent(),
@@ -397,12 +398,24 @@ fn single_asked_by_a_controller(
     seed: u64,
     ticket: Option<u64>,
 ) -> Decision {
+    single_asked_by(GatewayId(7), engine, members, seed, ticket)
+}
+
+/// [`single_asked_by_a_controller`] for a request of the gateway `gateway`.
+fn single_asked_by(
+    gateway: GatewayId,
+    engine: &InProcess,
+    members: &PublishedList,
+    seed: u64,
+    ticket: Option<u64>,
+) -> Decision {
     let asker = Asker {
         ticket,
         wait_left: None,
         minted_under: 3 << LeaseId::MINTED_UNDER,
         holds: true,
-        gateway: GatewayId(7),
+        gateway,
+        body_tokens: 0,
     };
     let mut request = stated();
     request.facts.priority = -100;

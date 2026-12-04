@@ -361,10 +361,10 @@ pub(super) fn pair(
 /// request is charged limit by limit.
 ///
 /// `body_tokens` is the size that the request's host states of its body,
-/// and a limit of tokens charges that word alone: here the placing call's
-/// own ([`body_tokens`](super::place::body_tokens)). Zero states none:
-/// the request is charged one request and no token, whatever its prompt
-/// holds.
+/// and a limit of tokens charges that word alone: the placing call's own
+/// ([`body_tokens`](super::place::body_tokens)), or the one a controller's
+/// asker states ([`Asker`]). Zero states none: the request is charged one
+/// request and no token, whatever its prompt holds.
 ///
 /// It stands ahead of the judge and of the hold, at a request's first
 /// ask: a single request's ([`super::signals::decide`]), a pair's in the
@@ -431,7 +431,7 @@ pub(super) fn charge(
     let engine = own.document.spec.engine();
     let admitted = engine.admitted()?;
     let at = engine.binding_position_of(facts, facts.phase)?;
-    let (list, enforces) = admitted.limited_of(at)?;
+    let (list, enforces, named) = admitted.limited_of(at)?;
     // The request's own ticket: it was charged when it took the ticket,
     // under the admission its document named then. Any other ticket
     // leaves its request a new arrival.
@@ -439,10 +439,9 @@ pub(super) fn charge(
     let charged = match asker {
         // A controller's word of the ask: the ticket its gateway states,
         // at its turn and while it still waits, as the hold answers it.
-        Some(asker) => asker.ticket.is_some_and(|id| {
-            let named = admitted.limited_name_of(at).unwrap_or_default();
-            tickets.own_for(id, asker.gateway, named, model, pools)
-        }),
+        Some(asker) => asker
+            .ticket
+            .is_some_and(|id| tickets.own_for(id, asker.gateway, named, model, pools)),
         // The engine's own call: the turn of the ticket it carried.
         None => {
             let carried = late.and_then(Made::ticket);
@@ -495,8 +494,8 @@ fn limited(retry_after_secs: u16, seed: u64, generation: u64) -> Decision {
 /// refuses. Such a pair is not judged, and takes no step here.
 ///
 /// `asker` is what a controller says of the ask ([`Asker`]): the limits'
-/// step reads the ticket it states and its gateway ([`charge`]). The
-/// lists' own decision hands none.
+/// step charges the size its frame states, and reads its ticket and its
+/// gateway ([`charge`]). The lists' own decision hands none.
 ///
 /// Out of line and cold, as [`pair`] is.
 #[cold]
@@ -538,10 +537,11 @@ fn pair_sides<'m>(
 /// request's decision and of its hold, and a request that a limit in
 /// `enforce` refuses leaves it with its shed, not judged. `late` is the
 /// request as the engine's own call made it, and `asker` what a
-/// controller says of the ask where one decides a pair ([`Asker`]): the
-/// limits' step reads the ticket of the ask off it. The answer is that
-/// shed, where a limit refuses, and the judge's own: the lines of an
-/// admission that keeps a booking.
+/// controller says of the ask where one decides the request ([`Asker`]):
+/// the limits' step reads the ticket of the ask off it, and the size a
+/// limit of tokens charges is the asker's word there, the placing call's
+/// own elsewhere. The answer is that shed, where a limit refuses, and the
+/// judge's own: the lines of an admission that keeps a booking.
 #[inline(always)]
 fn judged<'m, const N: usize>(
     own: Loaded<'_, '_>,
@@ -553,7 +553,9 @@ fn judged<'m, const N: usize>(
     now: Instant,
 ) -> (Option<Decision>, Option<&'m Arc<Lines>>) {
     if own.document.charges {
-        let (stated, on) = (super::place::body_tokens(late), FIRST | DECODES);
+        let own_size = || super::place::body_tokens(late);
+        let stated = asker.map_or_else(own_size, |asker| asker.body_tokens);
+        let on = FIRST | DECODES;
         let refused = charge(own, facts, stated, on, late, asker, now);
         if refused.is_some() {
             return (refused, None);
@@ -572,9 +574,10 @@ fn judged<'m, const N: usize>(
 /// Lines under `enforce` take no step here.
 ///
 /// `asker` is what a controller says of the ask ([`Asker`]): the limits'
-/// step reads the ticket it states and its gateway ([`charge`]). An
-/// encode request's ask hands none: its road issues no ticket. The step
-/// is handed no asker's word: under `log-only` it takes no ticket back.
+/// step charges the size its frame states, and reads its ticket and its
+/// gateway ([`charge`]). An encode request's ask under a controller hands
+/// a word that bears no ticket: its road issues none. The step is handed
+/// no asker's word: under `log-only` it takes no ticket back.
 /// It reads the pools of the request's own road ([`road`]).
 ///
 /// The answer is the shed of a request that a limit in `enforce` refuses.

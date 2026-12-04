@@ -224,7 +224,10 @@ pub(super) fn decide<'a, 'k>(
             // limit in `enforce` refuses leaves here with its shed.
             let asker: Option<&hold::Asker> = asker.into();
             if own.document.charges {
-                let stated = super::place::body_tokens(late);
+                // The size is its asker's word where a controller states
+                // one, and the placing call's own otherwise.
+                let own_size = || super::place::body_tokens(late);
+                let stated = asker.map_or_else(own_size, |asker| asker.body_tokens);
                 let facts = &request.facts;
                 let refused = admitted::charge(own, facts, stated, FIRST, late, asker, now);
                 if let Some(refused) = refused {

@@ -1414,6 +1414,13 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 
 - A controller built before the demand reads none of it, so a host that asks one checks the worker it is answered.
 
+**The body's size.**
+
+- A handle's own ask states no size of its request's body (`DecideRequest.body_tokens`).
+  A limit of tokens then charges that request one request and no token.
+
+- The placing call states it: [Placing a request under a controller](#placing-a-request-under-a-controller).
+
 **A pair's later decode.**
 
 - A request that states a later decode (`Constraints::decode_later`) states it on its frame, over a session of protocol 2 or 3: the two this build's hello offers.
@@ -1462,14 +1469,16 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 - Candidate positions stay with the controller.
 
 - A shed keeps its stage where that is one a demand sheds under: `wires`, `vision`, `references`, `pipeline`, `context-window`, `decoding` or `realtime`.
-  Any other stage reads `controller`, but for five names of the engine's own.
+  Any other stage reads `controller`, but for six names of the engine's own.
 
-- A shed keeps those five names too.
+- A shed keeps those six names too.
   `binding` is for a request that no binding takes, and `target-worker` for a request whose named worker cannot take it.
 
 - `decode-later` is for an encode request whose later decode is declined.
   `profile-override` is for a request that names a profile its binding cannot take.
   `admission` is for a request shed at an admission's cap.
+
+- `admission-limit` is for a request that a limit of its admission refuses, and the shed keeps its retry hint.
 
 - An answer the handle cannot read returns `DecisionUnavailable::Unsent` and the link releases its leases as late.
 
@@ -1503,6 +1512,9 @@ let placement = asked.place(&request)?;
 
 - The ask goes under the request's own id.
   A request with none goes under the id its host states for it, or else under a number of the call's own.
+
+- The frame states the size of the request's body in tokens (`PlaceRequest::body_tokens`), over a session of any protocol, and none where the request states none.
+  A limit of tokens charges that size where the controller counts the request.
 
 **The second half.**
 

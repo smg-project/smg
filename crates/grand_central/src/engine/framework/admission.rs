@@ -1141,29 +1141,22 @@ impl Admitted {
     }
 
     /// The limits of the admission the binding at `at` names, where that
-    /// one is on and states a limit, and whether one of them enforces
-    /// ([`Limit::enforces`]). The judge is handed that word
-    /// ([`limits::judge`]): under a list where no limit enforces it
-    /// skips the walk of the limits that enforce.
-    pub(crate) fn limited_of(&self, at: u32) -> Option<(&[Limit], bool)> {
+    /// one is on and states a limit, whether one of them enforces
+    /// ([`Limit::enforces`]), and the admission's name. The judge is
+    /// handed that word ([`limits::judge`]): under a list where no limit
+    /// enforces it skips the walk of the limits that enforce. The limits'
+    /// step asks the file of tickets by the name, of a ticket that still
+    /// waits (`Tickets::own_for`).
+    pub(crate) fn limited_of(&self, at: u32) -> Option<(&[Limit], bool, &str)> {
         let limited = self.limited_of_binding.get(at as usize).copied();
         let limited = limited.flatten().and_then(|at| self.limited.get(at))?;
-        Some((&limited.limits, limited.enforces))
+        Some((&limited.limits, limited.enforces, &limited.name))
     }
 
     /// The limits of the admission the binding at `at` names, where that
     /// one is on: none where it states none.
     pub(crate) fn limits_of(&self, at: u32) -> &[Limit] {
-        self.limited_of(at).map_or(&[], |(limits, _)| limits)
-    }
-
-    /// The name of the admission the binding at `at` names, where that one
-    /// is on and states a limit. The limits' step asks the file of tickets
-    /// by it, of a ticket that still waits (`Tickets::own_for`).
-    pub(crate) fn limited_name_of(&self, at: u32) -> Option<&str> {
-        let limited = self.limited_of_binding.get(at as usize).copied();
-        let limited = limited.flatten().and_then(|at| self.limited.get(at))?;
-        Some(&limited.name)
+        self.limited_of(at).map_or(&[], |(limits, ..)| limits)
     }
 
     /// Whether the binding at `at` names an admission that is on: one that

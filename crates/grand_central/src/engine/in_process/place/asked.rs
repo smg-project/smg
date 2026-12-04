@@ -576,6 +576,10 @@ fn decided_itself<'a, G: Generation>(
 /// ([`reads_names`]). A request whose name is longer than a frame carries
 /// is not asked, by the call's own rule: its host's engine decides it by
 /// that name.
+///
+/// The frame states the size of the request's body as the request does
+/// ([`PlaceRequest::body_tokens`]), over a session of any protocol: a
+/// limit of tokens charges it where the controller counts the request.
 fn frame<G: Generation>(
     engine: &'static InProcess,
     link: &Link,
@@ -747,6 +751,8 @@ fn frame<G: Generation>(
     if !name.is_empty() && reads_names(link.welcome().protocol) {
         asked.named_profile = name.to_vec();
     }
+    // Zero states none, and writes no byte.
+    asked.body_tokens = request.body_tokens;
     Ok((asked, left_out))
 }
 
