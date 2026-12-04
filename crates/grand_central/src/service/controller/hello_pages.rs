@@ -80,6 +80,10 @@
 //! no end, as a read under such a rule leaves it. Under a document with no
 //! sessions rule no pin is restored: no decision reads the table.
 //!
+//! A pin stated at the field's most, 49.7 days, idled that long or longer.
+//! Its age is not known, so it is restored only where no rule states an
+//! idle time ([`restore_pins`]).
+//!
 //! A request older than the replica's clock is dated at the clock's start,
 //! so the snapshot's `idle_ms` of such a pin reads the clock's age, a lower
 //! bound, until a decision reads the key. Of two such pins of a key, in
@@ -458,6 +462,12 @@ fn pins_end(engine: &Engine) -> Option<(Option<u64>, u64)> {
 /// it ([`pins_end`]), one of a key a full table has no room for, or any
 /// pin under a document with no sessions rule.
 ///
+/// A pin stated at the field's most idled that long or longer: a gateway
+/// states a longer time so, and its age is not known. Where a rule states
+/// an idle time such a pin is not restored: dated at the field's most, it
+/// could stand past its rule's end. Where no rule states one the pin has
+/// no end, whatever its age, and is restored.
+///
 /// [`SessionTable::restored`]: crate::engine::sticky_sessions::SessionTable::restored
 pub(crate) fn restore_pins(
     store: &MemoryStore,
@@ -472,6 +482,9 @@ pub(crate) fn restore_pins(
         };
         let (table, now_micros) = (engine.sessions(), world.micros(now));
         let stands = |pin: &&Pinned| {
+            if pin.idle_ms == u32::MAX && ends.0.is_some() {
+                return false;
+            }
             let (key, idle) = (Session::from_raw(pin.key), u64::from(pin.idle_ms) * 1_000);
             listed(pin.worker, pin.rank) && table.restored(key, pin.worker, idle, now_micros, ends)
         };

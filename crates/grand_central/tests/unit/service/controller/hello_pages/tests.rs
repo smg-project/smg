@@ -506,6 +506,31 @@ fn a_restored_pin_ends_by_the_shortest_idle_time_among_the_documents_rules() {
     assert_eq!(held(&forever, 41), Some((pins, SessionExpiry::Never)));
 }
 
+/// A pin stated at the field's most idled that long or longer: its age is
+/// not known. Under a rule that states an idle time it is not restored,
+/// though that rule keeps a key longer than the field can say, and a pin
+/// stated a millisecond under the field's most is. Where no rule states an
+/// idle time a pin has no end, and the one at the field's most is restored.
+#[test]
+fn a_pin_stated_at_the_fields_most_returns_only_where_no_rule_states_an_idle_time() {
+    let stated = |key, idle_ms| proto::Pin {
+        idle_ms,
+        ..pin(key, 7, 0)
+    };
+    let pages = pinned(vec![stated(41, u32::MAX), stated(42, u32::MAX - 1)]);
+    let now = late();
+    // Sixty days: longer than the 49.7 the field can say.
+    let ruled = running(&keyed_document(60 * 86_400, 60));
+    assert_eq!(restored(&ruled, &pages, now), 1);
+    assert_eq!(held(&ruled, 41), None, "its age is not known");
+    assert!(held(&ruled, 42).is_some(), "a time the field can say");
+
+    let forever = running(&keyed_document(u32::MAX, u32::MAX));
+    assert_eq!(restored(&forever, &pages, now), 2);
+    let pins = [WorkerId(7), NONE];
+    assert_eq!(held(&forever, 41), Some((pins, SessionExpiry::Never)));
+}
+
 /// The table's door, by its own rule: a stated pin is written where no
 /// life a decision began stands. It takes over an entry a dispatch made.
 /// Of two stated pins the one of the later request stands, and a
