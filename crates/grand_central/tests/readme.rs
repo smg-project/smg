@@ -11,6 +11,8 @@
 //! `docs/benchmarks.md` the page of the benchmarks and their gates, each
 //! cut out and held the same way. `docs/try-it.md` is the page of a first
 //! run behind a gateway: no part of the reference, and held the same way.
+//! `docs/how-a-decision-works.md` is the page of one decision's steps and
+//! its answers, held as the try-it page is.
 //! `REFERENCE.md` holds the rest of the detail. Seventeen things are read:
 //!
 //! - every fenced `yaml` block of a page is a whole policy document: it
@@ -66,7 +68,8 @@
 //!   paragraph, an item, a cell or a heading. Each fenced block names its
 //!   language and is closed by a
 //!   bare fence: behind an open one the walk would read the page's prose
-//!   as code. The try-it page is held to the same bounds;
+//!   as code. The try-it page and the page of how a decision works are
+//!   held to the same bounds;
 //! - the walk that holds those bounds refuses a short text over each of
 //!   them and passes one that stands at a bound, and the reading of a
 //!   page's blocks, headings and links is held to short texts the same
@@ -75,7 +78,7 @@
 //!   too, holds one sentence a source row in its paragraphs and its list
 //!   items. A renderer joins the rows, and two changes to a paragraph meet
 //!   only in a sentence both turn;
-//! - every link of the thirteen pages to a path of the checkout resolves, and
+//! - every link of the fourteen pages to a path of the checkout resolves, and
 //!   a link that names a heading names one its page holds;
 //! - each command the README shows names what the checkout holds: this
 //!   package, features and an example of its manifest, a unit test of the
@@ -160,6 +163,10 @@ const BENCHMARKS_DOCUMENTS: usize = 0;
 /// The edit itself is fenced as a diff.
 const TRY_IT_DOCUMENTS: usize = 2;
 
+/// The documents the page of how a decision works shows running: none. Its
+/// fragment of a profile is fenced as text.
+const DECISION_DOCUMENTS: usize = 0;
+
 /// The commands the README shows, counted as its documents are.
 const README_COMMANDS: usize = 4;
 
@@ -187,9 +194,9 @@ const SERIES: usize = 22;
 const FEATURES: usize = 9;
 
 /// The most words a sentence of a short page holds: the README, the ten
-/// pages cut out of the reference and the try-it page are the short pages.
-/// Nothing but a sentence's end splits one, so a chain joined by semicolons
-/// is one sentence.
+/// pages cut out of the reference, the try-it page and the page of how a
+/// decision works are the short pages. Nothing but a sentence's end splits
+/// one, so a chain joined by semicolons is one sentence.
 const SENTENCE_WORDS: usize = 30;
 
 /// The most sentences a paragraph of a short page holds.
@@ -295,6 +302,12 @@ fn try_it() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/try-it.md")
 }
 
+/// The page of how a decision works: one decision's steps in order, the
+/// answers a gateway gives and the terms an operator meets.
+fn how_a_decision_works() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/how-a-decision-works.md")
+}
+
 /// One fenced block of the page.
 struct Block<'a> {
     /// The fence's language: `yaml`, `text`, `rust` or `sh`.
@@ -381,6 +394,11 @@ fn every_document_of_the_page_runs_over_the_stock_catalog() {
         ("presets' page", presets(), PRESETS_DOCUMENTS),
         ("benchmarks page", benchmarks(), BENCHMARKS_DOCUMENTS),
         ("try-it page", try_it(), TRY_IT_DOCUMENTS),
+        (
+            "page of how a decision works",
+            how_a_decision_works(),
+            DECISION_DOCUMENTS,
+        ),
         ("reference", reference(), DOCUMENTS),
     ] {
         let page = fs::read_to_string(path).expect("the page is readable");
@@ -441,6 +459,7 @@ fn a_refused_document_is_refused_in_the_words_the_page_shows() {
         ("presets' page", presets()),
         ("benchmarks page", benchmarks()),
         ("try-it page", try_it()),
+        ("page of how a decision works", how_a_decision_works()),
         ("reference", reference()),
     ] {
         let page = fs::read_to_string(path).expect("the page is readable");
@@ -1586,6 +1605,18 @@ fn the_try_it_pages_prose_stays_inside_the_same_bounds() {
     );
 }
 
+#[test]
+fn the_decision_pages_prose_stays_inside_the_same_bounds() {
+    let page = fs::read_to_string(how_a_decision_works())
+        .expect("the page of how a decision works is readable");
+    let over = over_bounds(&page);
+    assert!(
+        over.is_empty(),
+        "the page of how a decision works is held to the README's bounds, and it is over them:\n{}",
+        over.join("\n")
+    );
+}
+
 /// A sentence of `words` words: a capital first and a full stop last.
 fn sentence(words: usize) -> String {
     let mut sentence = String::from("One");
@@ -1878,6 +1909,7 @@ fn every_link_of_a_page_resolves_heading_and_all() {
         ("presets' page", presets()),
         ("benchmarks page", benchmarks()),
         ("try-it page", try_it()),
+        ("page of how a decision works", how_a_decision_works()),
         ("reference", reference()),
     ] {
         let dead = dead_links(&path);

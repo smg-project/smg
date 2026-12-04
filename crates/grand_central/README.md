@@ -69,6 +69,8 @@ profiles:
 The combined score is the weighted average of the scorers.
 A bare name has weight 1, so `least-load` counts for three quarters here.
 
+[How a decision works](docs/how-a-decision-works.md) follows one request through each step, with a gateway's answers and a list of terms.
+
 ## Built-in stages
 
 A *stage* is one filter, scorer or picker.
