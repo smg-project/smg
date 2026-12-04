@@ -8024,6 +8024,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "bitflags 2.13.2",
+ "blake3",
  "chrono",
  "dashmap",
  "futures",
@@ -8048,12 +8049,14 @@ dependencies = [
  "serde_with",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tonic",
  "tonic-prost",
  "tracing",
  "tracing-test",
  "url",
  "uuid",
+ "webpki-roots",
  "wfaas",
 ]
 
