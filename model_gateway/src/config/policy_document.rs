@@ -335,12 +335,20 @@ impl RouterConfig {
 
     /// The table of stages this gateway checks a policy document over:
     /// `own`, the table a build of the host's own handed in, or the stock
-    /// one, with the gateway's six words, five of them under a controller.
+    /// one, with the gateway's seven words, six of them under a controller.
     /// It lends its ring, asks the engine by its placing calls alone and
     /// holds a binding's requests to its labels ([`Self::hosted_stages`]),
-    /// it states a request's caller, it holds a request on an admission's
-    /// ticket where it follows no controller, and it judges a caller's
-    /// match, a shadow's phase and a hold's fit.
+    /// it states a request's caller, it hands the engine the profile a
+    /// request names, it holds a request on an admission's ticket where it
+    /// follows no controller, and it judges a caller's match, a shadow's
+    /// phase and a hold's fit.
+    ///
+    /// The gateway hands the engine the profile a request names
+    /// ([`StageRegistry::naming_profiles`]): the value of the request
+    /// header `x-smg-policy-profile`, in its own process and where it asks
+    /// a controller. It reads the header under a document that lets a
+    /// request name its profile, and under no other. A document's
+    /// `override: allowed` is checked over the word.
     ///
     /// A route of the gateway keeps a request that an admission holds, with
     /// its connection, until the ticket's turn, and asks the engine again
@@ -387,7 +395,7 @@ impl RouterConfig {
         let scheduler = self.priority_scheduler_enabled.then_some(BESIDE_SCHEDULER);
         let led = self.grand_central_address.as_ref().map(|_| UNDER_CONTROL);
         let in_flight = effective_max_concurrent_requests(self.max_concurrent_requests);
-        let stages = Self::hosted_stages(own).stating_tenants();
+        let stages = Self::hosted_stages(own).stating_tenants().naming_profiles();
         let stages = stages.stating_priorities();
         let stages = if led.is_none() {
             stages.holding_requests()

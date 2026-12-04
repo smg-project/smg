@@ -605,9 +605,12 @@ pub struct Placement<'a> {
     /// process. A pair's decode decided again is decided by the profile of
     /// that name, under the spec in force at its own call
     /// ([`Self::decode_again`]). A single request's placement keeps the
-    /// number too, and nothing reads it there. `None` for every other
-    /// placement. Two bytes beside the six of `overlap`: a placement is no
-    /// larger for it.
+    /// number too, and nothing reads it there. A pair that its
+    /// controller's answer placed keeps the number of its binding's own
+    /// profile too, where its request named that one: its decode call
+    /// states the name again (`InProcess::place_asked_overriding`). `None`
+    /// for every other placement. Two bytes beside the six of `overlap`: a
+    /// placement is no larger for it.
     pub(crate) named: Option<NonZeroU16>,
     /// The pick's lease, where the pick has one: an encode request's
     /// always, a pair's and a single request's where the document takes a
@@ -1171,6 +1174,14 @@ impl Placement<'_> {
     /// the protocol of the session that takes the frame, under the lock it
     /// queues the frame under.
     ///
+    /// A placement whose request named its profile
+    /// ([`InProcess::place_asked_overriding`]) keeps the name by its
+    /// number. The frame states the name again, as the document in force at
+    /// this call writes the name of that number, over a session that reads
+    /// one. It states none where that document writes no such name, or the
+    /// placement kept no number: the controller then decides the decode by
+    /// the binding's own profile.
+    ///
     /// From this half to the second the decode stands chosen for nobody:
     /// [`Self::decode_chosen`] answers `false`, a second first half is
     /// refused by name, and a send of the decode says nothing and ends the
@@ -1185,7 +1196,8 @@ impl Placement<'_> {
         request: &PlaceRequest<'_>,
         wait: Duration,
     ) -> impl Future<Output = DecodeAsked<'k, G>> + Send + use<'k, G> {
-        DecodeAsked::of(self.held.guard_mut(), objects, request, wait).answered()
+        let named = self.named;
+        DecodeAsked::of(self.held.guard_mut(), objects, request, wait, named).answered()
     }
 
     /// What a decode call's second half reads and writes of the placement:

@@ -69,7 +69,7 @@ impl Engine {
     /// Whether a binding of the document lets a request name the profile
     /// that decides it ([`Self::allow_override`]): the build's mark, one
     /// read. Under a document where none does, a name is ignored whichever
-    /// binding takes its request, and the call that takes a name looks no
+    /// binding takes its request, and a call that takes a name looks no
     /// binding up for it.
     #[cfg(feature = "in-process")]
     #[inline]

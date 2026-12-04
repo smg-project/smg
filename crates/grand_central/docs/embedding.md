@@ -946,6 +946,15 @@ These calls belong to a host's own code, not to a spec.
 - A name the binding cannot take declines the request under `profile-override` (`engine::PROFILE_OVERRIDE`).
   [The policy spec](policy-spec.md#a-request-that-names-its-profile) has the rules.
 
+- A host that asks a controller hands the name to `InProcess::place_asked_overriding`.
+  The frame states it over a session of protocol 3, and the answer keeps it: where the host's own engine decides the request, it decides by the name.
+
+- `InProcess::place_asked` is that call with an empty name.
+  A request that names none copies and allocates nothing for it.
+
+- `InProcess::takes_profile_names` says whether a binding of the spec in force says `override: allowed`: one load.
+  A host reads its client's name only where it answers true.
+
 **A pair's canary.**
 
 - A host says that it hands a pair's later decode the pair's first decision where it validates a spec: its catalog is `StageRegistry::builtin().following_first_decisions()`.

@@ -2159,8 +2159,8 @@ A binding's `override` says whether a request may name the profile that decides 
 | `allowed` | A request that names a profile of the spec is decided by that profile. |
 
 The word runs in a host that hands the engine the name a request states.
-No shipped host does yet.
-An SMG gateway and the standalone controller refuse a spec that writes it, in these words:
+An SMG gateway and the standalone controller do.
+A host whose stage catalog does not say so refuses a spec that writes it, in these words:
 
 <!-- refused -->
 ```yaml
@@ -2183,7 +2183,7 @@ bindings:
 bindings[0].override: the profile override header is not in this build
 ```
 
-A host that links the library says that it hands names when it validates the spec.
+A host that hands names says so when it validates the spec.
 There a request that names `spread` takes the next worker in rotation.
 A request that names no profile is decided by `chat`.
 
@@ -2268,13 +2268,30 @@ The binding that takes the request says whether its name counts.
   It does so where the model's first binding states a request field, and makes no request for it.
   A request that names no profile pays nothing.
 
+- A frame carries a name of 256 bytes at most.
+  A host's engine decides a request with a longer name itself.
+  An SMG gateway hands a longer header value as one byte that no name holds, so its engine and its controller answer alike.
+
+- A pair's decode call states the name again, as the spec in force at that call writes it.
+  Where that spec lets no request name the profile, the call states none, and the binding's decode side decides.
+
+- A controller of a protocol older than 3 reads no name.
+  It decides each request by its binding's own profile.
+
+- A gateway older than this word refuses a pushed spec that says it, by `bindings[N].override`.
+  It keeps the spec it ran.
+
+- An SMG gateway answers a declined name with a 503, as it answers any request the engine sheds by name.
+  The refusal line names `profile-override`.
+
 **Who can name a profile today.**
 
 | Host | What it does |
 |---|---|
 | A host that links the library and decides in its own process | It says that it hands names (`StageRegistry::naming_profiles`). It hands the engine one with `InProcess::place_overriding`. |
-| An SMG gateway | It refuses a spec that says `override: allowed`. It reads no name from a request yet. |
-| The standalone controller | It refuses a spec that says `override: allowed`. Its frame carries no name. |
+| A host that asks a controller | It hands the name with `InProcess::place_asked_overriding`. The frame states it (`DecideRequest.named_profile`) over a session of protocol 3. |
+| An SMG gateway | It says the word. The header `x-smg-policy-profile` names a request's profile: its bytes are the name. It is read only under `override: allowed`, and no worker is sent it. |
+| The standalone controller | It says the word. It decides a frame by the profile the frame names. |
 | A host that decides over its own rows | It has no call that takes a name. Over the stock catalog it refuses the word. |
 
 This is not the gateway's routing-key override (`--routing-key-override`).
