@@ -107,6 +107,37 @@ fn a_key_that_states_a_unit_is_counted_by_its_pages() {
     assert_eq!(passed.tree, Some(TreeMatch::new(most, most)));
 }
 
+/// Under a unit both counts go by one rule: the pages the ids fill, less
+/// the marker's pages. So an entry whose ids do not fill their last page
+/// counts none for it, as the tree holds none of it, also where the marker
+/// ends inside a page and takes that page off. Counted as the ids less the
+/// marker, the marker's rest of its page and the entry's one id more would
+/// make a page that no ids fill.
+#[test]
+fn an_entry_whose_ids_do_not_fill_their_last_page_counts_its_whole_pages() {
+    const PAGE: u32 = 2;
+    let (affinity, _tree) = lending_by(PAGE as usize, false);
+    let bed = Bed::new(affinity, preset("cache_aware"), 4);
+    let hashes = prompt(1_000, 8);
+    let named = |ids: &[u32], marker: usize, target: Option<u32>| {
+        let mut key = TokenKey::of(Cow::Borrowed(ids), marker);
+        key.page_tokens = BLOCK;
+        let named = bed.decide_keyed(&request(&hashes, 7, NOW), Some(key), target);
+        named.expect("rows named")
+    };
+    // Eight pages and one id more. A marker of one id ends inside the first
+    // page: seven whole pages lie behind it, and the last id fills none.
+    let ragged: Vec<u32> = (7_000..7_000 + 8 * PAGE + 1).collect();
+    assert!(named(&ragged, 1, Some(2)).holders.is_empty());
+    let inside = named(&ragged, 1, None);
+    assert_eq!(inside.holders, [(2, 0, 7)]);
+    assert_eq!(inside.tree, Some(TreeMatch::new(7 * BLOCK, 7 * BLOCK)));
+    // A marker of one whole page over the same ids: the same seven.
+    let whole = named(&ragged, PAGE as usize, None);
+    assert_eq!(whole.holders, [(2, 0, 7)]);
+    assert_eq!(whole.tree, Some(TreeMatch::new(7 * BLOCK, 7 * BLOCK)));
+}
+
 /// Two conversations that begin alike for longer than a host hashes are each
 /// named their own worker, by every block they were sent: the tree matches
 /// the whole prompt. The record of hashed prefixes holds the first 256

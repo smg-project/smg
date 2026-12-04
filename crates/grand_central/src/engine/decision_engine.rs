@@ -526,9 +526,11 @@ pub struct TokenKey<'a> {
     ///
     /// Under a unit the engine counts a match by the tree's whole pages
     /// behind the marker, each as this many tokens, and the entry's size
-    /// the same way. The marker is then a whole number of pages: one that
-    /// ends inside a page takes that page off with it. A count past what
-    /// 32 bits hold is read as the most they hold.
+    /// by the same rule: the pages its ids fill, less the marker's. The
+    /// marker is then a whole number of pages: one that ends inside a page
+    /// takes that page off with it. A last page the entry's ids do not
+    /// fill is no page: the tree holds none of it. A count past what 32
+    /// bits hold is read as the most they hold.
     ///
     /// A placement map has no page, and its boundaries count token ids: an
     /// entry that states a unit names nobody there.

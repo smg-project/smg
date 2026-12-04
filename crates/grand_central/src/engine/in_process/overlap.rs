@@ -1487,9 +1487,11 @@ fn count(blocks: usize) -> u32 {
 /// What the match of a lent token tree counts behind its key's marker, in
 /// tokens: the match's size, then the entry's. A key that states no unit
 /// is of token ids, and an id is a token. Under a unit
-/// ([`TokenKey::page_tokens`]) each whole page of the tree behind the
-/// marker stands for that many tokens, so a marker that ends inside a page
-/// takes that page off with it. Both walks of a lent tree count by this.
+/// ([`TokenKey::page_tokens`]) each whole page behind the marker's pages
+/// stands for that many tokens, by one rule for both counts: the pages
+/// the ids fill, less the marker's. A page the marker ends inside is the
+/// marker's, and a last page the ids do not fill is none, as the tree
+/// holds none of it. Both walks of a lent tree count by this.
 #[inline]
 fn tokens_behind(
     sent: &TokenTree,
@@ -1502,9 +1504,11 @@ fn tokens_behind(
         0 => (matched, of),
         unit => {
             let page = sent.page_size().max(1);
+            let marker = key.marker.div_ceil(page);
+            let behind = |ids: usize| (ids / page).saturating_sub(marker).saturating_mul(unit);
             (
-                (matched / page).saturating_mul(unit),
-                (of / page).saturating_mul(unit),
+                behind(found.matched_token_count),
+                behind(found.input_token_count),
             )
         }
     }
