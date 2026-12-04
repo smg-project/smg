@@ -203,14 +203,28 @@ impl Params {
         // budget that plans past it is refused here, before any buffer is
         // built.
         let layers = if is_video { 1 } else { self.temporal as u64 };
-        if let Some((bytes, limit)) = buffer_over_decoder_limit(
-            target_w as u64,
-            target_h as u64,
-            TENSOR_PIXEL_BYTES.saturating_mul(layers),
-        ) {
-            return Err(shape(format!(
+        let over_limit = |(height, width): (usize, usize)| {
+            buffer_over_decoder_limit(
+                width as u64,
+                height as u64,
+                TENSOR_PIXEL_BYTES.saturating_mul(layers),
+            )
+        };
+        if let Some((bytes, limit)) = over_limit(geometry.target) {
+            let refusal = format!(
                 "GLM canvas {target_h}x{target_w} lays a float tensor of {bytes} bytes, above the {limit} bytes the image decoder admits for one decoded image"
-            )));
+            );
+            // A budget whose canvas passes the limit for a 1x1 source, its
+            // smallest, admits no source: the config's error. Under any other
+            // the source is too large.
+            let admits_none = self
+                .geometry(frames, 1, 1)
+                .is_ok_and(|least| over_limit(least.target).is_some());
+            return Err(if admits_none {
+                shape(refusal)
+            } else {
+                TransformError::UnsupportedGeometry(refusal)
+            });
         }
         Ok(geometry)
     }
@@ -249,7 +263,10 @@ impl Params {
 
         if target_volume > self.max_pixels as u128 {
             if volume(aligned_frames, self.factor, self.factor) > self.max_pixels as u128 {
-                return Err(shape("GLM max_pixels is smaller than one aligned patch"));
+                return Err(TransformError::UnsupportedGeometry(format!(
+                    "GLM max_pixels={} is smaller than one aligned patch for {frames} frames",
+                    self.max_pixels
+                )));
             }
             let (mut low, mut high, mut best) = (1usize, height, (self.factor, self.factor));
             while low <= high {
@@ -290,7 +307,7 @@ impl Params {
                     .max_alloc
                     .is_some_and(|limit| resize_bytes((height, width), geometry.content) > limit))
         {
-            return Err(shape(format!(
+            return Err(TransformError::UnsupportedGeometry(format!(
                 "GLM aspect ratio must be below 200:1, got {height}x{width}"
             )));
         }
@@ -1441,12 +1458,12 @@ mod tests {
         );
         assert!(plan(1_000_000, 1).is_ok());
         for (height, width) in [(1, 4_000_000), (20_000_000, 1)] {
-            let error = plan(height, width).unwrap_err().to_string();
+            let error = plan(height, width).unwrap_err();
             assert!(
-                error.contains(&format!(
+                matches!(&error, TransformError::UnsupportedGeometry(message) if message.contains(&format!(
                     "GLM aspect ratio must be below 200:1, got {height}x{width}"
-                )),
-                "{error}"
+                ))),
+                "{error:?}"
             );
         }
         // The count refuses what the encode refuses.
@@ -1464,13 +1481,11 @@ mod tests {
         let mut bilinear = config(MAX_IMAGE_TOKENS);
         bilinear.resampling = Some(2);
         let params = Params::from_config(&bilinear, false).unwrap();
-        let error = params
-            .geometry(params.temporal, 1, 250)
-            .unwrap_err()
-            .to_string();
+        let error = params.geometry(params.temporal, 1, 250).unwrap_err();
         assert!(
-            error.contains("GLM aspect ratio must be below 200:1, got 1x250"),
-            "{error}"
+            matches!(&error, TransformError::UnsupportedGeometry(message)
+                if message.contains("GLM aspect ratio must be below 200:1, got 1x250")),
+            "{error:?}"
         );
         assert!(params.geometry(params.temporal, 10, 1990).is_ok());
         let processor = Glm53FlashProcessor::from_config_for(&bilinear, Modality::Image).unwrap();
@@ -1533,6 +1548,21 @@ mod tests {
             .preprocess_video(&frames, &VideoClipOptions::sampled_at(2.0))
             .unwrap_err();
         assert!(err.to_string().contains("identical dimensions"), "{err}");
+    }
+
+    /// A budget of one temporal patch of one aligned patch takes two frames;
+    /// four are the clip's own excess.
+    #[test]
+    fn a_clip_over_the_budget_at_one_aligned_patch_is_the_requests_geometry() {
+        let mut budget = config(MAX_IMAGE_TOKENS);
+        budget.min_pixels = Some(1);
+        budget.max_pixels = Some(28 * 28 * 2);
+        let params = Params::from_config(&budget, true).unwrap();
+        assert!(params.geometry(2, 28, 28).is_ok());
+        assert!(matches!(
+            params.geometry(4, 28, 28),
+            Err(TransformError::UnsupportedGeometry(_))
+        ));
     }
 
     #[test]
@@ -1682,10 +1712,26 @@ mod tests {
         )
         .unwrap();
         let processor = Glm53FlashProcessor::from_config_for(&config, Modality::Image).unwrap();
-        assert!(processor.calculate_num_tokens(640, 480).is_err());
+        assert!(matches!(
+            processor.calculate_num_tokens(640, 480),
+            Err(TransformError::ShapeError(_))
+        ));
         // A config that plans within the limit reads as before.
         let within = Glm53FlashProcessor::new();
         assert!(within.calculate_num_tokens(640, 480).is_ok());
+    }
+
+    /// The video budget GLM-5.3-Flash ships (240,000 tokens) serves an
+    /// ordinary clip and plans two frames of 6720x6720 past the limit: the
+    /// request's geometry. The plan alone is read, no buffer is built.
+    #[test]
+    fn a_frame_too_large_for_the_shipped_video_budget_is_the_requests_geometry() {
+        let params = Params::from_config(&config(240_000), true).unwrap();
+        assert!(params.input_geometry(true, 2, true, 480, 640).is_ok());
+        assert!(matches!(
+            params.input_geometry(true, 2, true, 6_720, 6_720),
+            Err(TransformError::UnsupportedGeometry(message)) if message.contains("541900800 bytes")
+        ));
     }
 
     #[test]
@@ -1703,9 +1749,11 @@ mod tests {
         assert!(params
             .input_geometry(false, params.temporal, true, 5_600, 5_600)
             .is_ok());
-        assert!(params
-            .input_geometry(false, params.temporal, false, 5_600, 5_600)
-            .is_err());
+        // The canvas is the request's own: its geometry is refused.
+        assert!(matches!(
+            params.input_geometry(false, params.temporal, false, 5_600, 5_600),
+            Err(TransformError::UnsupportedGeometry(_))
+        ));
     }
 
     #[test]

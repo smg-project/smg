@@ -358,16 +358,26 @@ impl DeepseekV41Processor {
     /// any buffer is built, so the token count and the preprocessing agree on
     /// every image.
     fn checked_plan(&self, width: u32, height: u32) -> Result<GridPlan, TransformError> {
+        let over_limit = |plan: &GridPlan| {
+            buffer_over_decoder_limit(
+                plan.best_width as u64,
+                plan.best_height as u64,
+                TENSOR_PIXEL_BYTES,
+            )
+        };
         let plan = self.plan_image_grid(width, height);
-        if let Some((bytes, limit)) = buffer_over_decoder_limit(
-            plan.best_width as u64,
-            plan.best_height as u64,
-            TENSOR_PIXEL_BYTES,
-        ) {
-            return Err(TransformError::ShapeError(format!(
+        if let Some((bytes, limit)) = over_limit(&plan) {
+            let refusal = format!(
                 "a {width}x{height} image plans a {}x{} tensor of {bytes} bytes, above the {limit} bytes the image decoder admits for one decoded image",
                 plan.best_width, plan.best_height
-            )));
+            );
+            // A config that plans a 1x1 image past the limit admits no image:
+            // its error. Under any other the image is too large.
+            return Err(if over_limit(&self.plan_image_grid(1, 1)).is_some() {
+                TransformError::ShapeError(refusal)
+            } else {
+                TransformError::UnsupportedGeometry(refusal)
+            });
         }
         Ok(plan)
     }
@@ -787,12 +797,12 @@ mod tests {
         let tall = DynamicImage::ImageRgb8(RgbImage::from_pixel(1, 50_000, Rgb([0, 0, 0])));
         assert!(matches!(
             processor.preprocess(&[&tall]),
-            Err(TransformError::ShapeError(_))
+            Err(TransformError::UnsupportedGeometry(_))
         ));
         let wide = DynamicImage::ImageRgb8(RgbImage::from_pixel(100_000, 1, Rgb([0, 0, 0])));
         assert!(matches!(
             processor.preprocess(&[&wide]),
-            Err(TransformError::ShapeError(_))
+            Err(TransformError::UnsupportedGeometry(_))
         ));
     }
 
@@ -1048,7 +1058,20 @@ mod tests {
         let limit = image::Limits::default().max_alloc.unwrap();
         assert!(pixels * RGB_PIXEL_BYTES <= limit);
         assert!(pixels * TENSOR_PIXEL_BYTES > limit);
-        assert!(processor.calculate_num_tokens(640, 480).is_err());
+        assert!(matches!(
+            processor.calculate_num_tokens(640, 480),
+            Err(TransformError::ShapeError(_))
+        ));
+        // With the default floor the same cap serves an ordinary image and
+        // refuses a large one: the request's geometry.
+        let config =
+            PreProcessorConfig::from_json(r#"{"max_image_tokens":1099511627776}"#).unwrap();
+        let processor = DeepseekV41Processor::from_preprocessor_config(&config);
+        assert!(processor.calculate_num_tokens(640, 480).is_ok());
+        assert!(matches!(
+            processor.calculate_num_tokens(8_000, 8_000),
+            Err(TransformError::UnsupportedGeometry(_))
+        ));
         // A config that plans within the limit reads as before.
         assert!(DeepseekV41Processor::new()
             .calculate_num_tokens(640, 480)

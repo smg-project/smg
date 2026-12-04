@@ -56,7 +56,7 @@ use llm_multimodal::{
         VideoClipOptions, VisionPreProcessor,
     },
     MediaConnector, Modality, ModelMetadata, ModelRegistry, Parallelism, RgbFrameRef, Tokenizer,
-    VideoSamplingInfo,
+    TransformError, VideoSamplingInfo,
 };
 
 #[global_allocator]
@@ -1733,12 +1733,18 @@ fn an_lfm2_vl_target_past_a_tile_is_refused_before_it_is_resized() {
         .expect("the lfm2_vl processor");
     let narrow = DynamicImage::ImageRgb8(RgbImage::new(1, 10_000));
     let (result, count) = counted(|| processor.preprocess(&[&narrow]).map(drop));
-    assert!(result.is_err());
+    assert!(
+        matches!(result, Err(TransformError::UnsupportedGeometry(_))),
+        "{result:?}"
+    );
     assert_eq!(count.large, 0, "{count:?}");
     // Split in 1 x 10 tiles, with a thumbnail of 14,308 patches.
     let long = DynamicImage::ImageRgb8(RgbImage::new(2, 100_000));
     let (result, count) = counted(|| processor.preprocess(&[&long]).map(drop));
-    assert!(result.is_err());
+    assert!(
+        matches!(result, Err(TransformError::UnsupportedGeometry(_))),
+        "{result:?}"
+    );
     assert_eq!(count.large, 0, "{count:?}");
 }
 

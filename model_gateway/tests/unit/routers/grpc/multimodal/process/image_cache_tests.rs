@@ -717,8 +717,8 @@ async fn a_size_the_processors_rule_refuses_is_refused_before_any_decode() {
         let error = preprocess_modality(&pair, &ctx).await.unwrap_err();
         assert_eq!(
             error.to_string(),
-            "Image preprocessing failed: Invalid tensor shape: expected aspect ratio < 200:1, \
-             got [20, 4020]",
+            "Image preprocessing failed: Unsupported media geometry: absolute aspect ratio \
+             must be smaller than 200, got 201 for a 4020x20 image",
             "pixel cache {cached}, budget {budget:?}"
         );
         let response = processing_failed_response(&error);
