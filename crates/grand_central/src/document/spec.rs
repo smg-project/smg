@@ -1628,9 +1628,9 @@ pub struct Admission {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("maxItems" = MAX_ADMISSION_LINES))]
     pub lines: Vec<AdmissionLine>,
-    /// The longest a ticket waits, from its request's first decision, in
-    /// milliseconds: from 1 to 3599999. An admission with a line that
-    /// leaves it out is refused, and so is one with no line that writes it.
+    /// The longest a ticket waits, from its issue, in milliseconds: from 1
+    /// to 3599999. An admission with a line that leaves it out is refused,
+    /// and so is one with no line that writes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS))]
     pub queue_timeout_ms: Option<u32>,

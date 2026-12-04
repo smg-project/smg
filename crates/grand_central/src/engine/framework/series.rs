@@ -16,10 +16,10 @@
 //! No request reads this module. An engine whose document asks for none of
 //! the families writes nothing.
 
-use std::{borrow::Cow, fmt::Write as _};
+use std::{borrow::Cow, fmt::Write as _, sync::Arc};
 
 use super::{
-    admission::{AdmissionCount, AdmissionResult},
+    admission::{self, AdmissionCount, AdmissionResult, TicketCounts, WAIT_BOUNDS_MICROS},
     limits::RESULTS,
     Engine,
 };
@@ -37,13 +37,15 @@ const TICKETS: Family = Family {
     kind: "counter",
     help: "Tickets by their end.",
 };
-/// The tickets an admission holds now.
+/// The tickets an admission holds now: those that wait, the count its
+/// cap bounds. A ticket whose turn came is not in it, taken up or not.
 const HELD: Family = Family {
     name: "smg_policy_admission_held",
     kind: "gauge",
     help: "The tickets held now.",
 };
-/// How long a ticket waited, in seconds.
+/// How long a ticket waited, in seconds: one wait a ticket, told at its
+/// end, by the bounds of [`WAIT_BOUNDS`].
 const WAIT: Family = Family {
     name: "smg_policy_admission_wait_seconds",
     kind: "histogram",
@@ -76,8 +78,16 @@ const LIMIT_COUNTERS: Family = Family {
     help: "The counters a limit holds now.",
 };
 
-/// The ends of a ticket, as [`TICKETS`] labels them.
-const ENDS: [&str; 5] = ["turn", "waited", "closed", "client", "abandoned"];
+/// The ends of a ticket, as [`TICKETS`] labels them, in the order the
+/// engine counts them by ([`admission::TicketEnd`]).
+const ENDS: [&str; admission::ENDS] = ["turn", "waited", "closed", "client", "abandoned"];
+
+/// The upper bounds of the wait's buckets in seconds, as [`WAIT`] labels
+/// them: the engine's own, one for one ([`WAIT_BOUNDS_MICROS`]). The last
+/// bucket, `+Inf`, stands behind them.
+const WAIT_BOUNDS: [&str; WAIT_BOUNDS_MICROS.len()] = [
+    "0.01", "0.05", "0.1", "0.5", "1", "5", "10", "30", "60", "300", "900", "3600",
+];
 
 /// A family of the page: its name, its kind and its one line of help.
 struct Family {
@@ -93,16 +103,27 @@ impl Engine {
     /// asks for them
     /// ([`InProcess::render_series`](crate::engine::InProcess::render_series)).
     ///
+    /// `waiting` are the tickets that wait now, by admission: the engine
+    /// counts a ticket's end and its host's process files the tickets, so
+    /// the door hands the file's read in. An admission it does not name
+    /// holds none.
+    ///
     /// An engine whose document asks for none of the families leaves
     /// `out` as it was. A line is read under the lock the lines are
     /// restated under, so its names are copied there and its text is
     /// written behind the lock: no decision waits on a page's text.
-    pub(crate) fn render_series(&self, out: &mut String) {
+    pub(crate) fn render_series(&self, waiting: &[(Arc<str>, u32)], out: &mut String) {
         let Some(admitted) = self.admitted() else {
             return;
         };
         let mut text = Text::default();
         admitted.counts(|count| text.count(&count));
+        admitted.tickets(|tickets| {
+            let held = waiting
+                .iter()
+                .find(|(name, _)| **name == *tickets.admission);
+            text.tickets(&tickets, held.map_or(0, |(_, waiting)| *waiting));
+        });
         let mut lines = Vec::new();
         admitted.uses(|line| {
             let names = (line.admission.to_owned(), line.model.to_owned());
@@ -140,25 +161,13 @@ struct Text {
     line_workers: String,
     limit_requests: String,
     limit_counters: String,
-    /// The admissions whose own rows are written: a document's sixteen at
-    /// most.
-    told: Vec<String>,
 }
 
 impl Text {
     /// One count: its row of the requests, by the answer's name.
-    ///
-    /// Under `log-only` no ticket is issued, so the rows of the three
-    /// ticket families read zero. A band's ticket rows are written with
-    /// the band's count of `would-hold`, the answer of that mode alone,
-    /// which is told once, and an admission's own rows with the first of
-    /// them. An admission that holds requests has no row of those three
-    /// families yet: the engine counts no ticket's end.
     fn count(&mut self, count: &AdmissionCount<'_>) {
         let admission = escaped(count.admission);
-        let band = count
-            .band
-            .map_or(Cow::Borrowed("other"), |band| band.to_string().into());
+        let band = band_label(count.band);
         let result = match count.result {
             AdmissionResult::Passed => "passed",
             AdmissionResult::WouldHold => "would-hold",
@@ -172,25 +181,44 @@ impl Text {
             "{name}{{admission=\"{admission}\",band=\"{band}\",result=\"{result}\"}} {}",
             count.count
         );
-        if count.result != AdmissionResult::WouldHold {
-            return;
-        }
+    }
+
+    /// One admission's tickets: a row for each end of each band told, the
+    /// `waiting` tickets it holds now, and the histogram of the waits. A
+    /// bucket counts the waits at or under its bound, so the cells are
+    /// summed upward, and the last sum is the histogram's count: as many
+    /// waits as ends, one a ticket.
+    ///
+    /// Under `log-only` no ticket is issued, so the rows count nothing
+    /// more there: they read zero where the admission's name never held a
+    /// request, and what the name counted where it did.
+    fn tickets(&mut self, tickets: &TicketCounts<'_>, waiting: u32) {
+        let admission = escaped(tickets.admission);
         let name = TICKETS.name;
-        for end in ENDS {
+        for (band, ended) in tickets.ended.iter().flatten() {
+            let band = band_label(*band);
+            for (end, count) in ENDS.iter().zip(ended) {
+                let _ = writeln!(
+                    self.tickets,
+                    "{name}{{admission=\"{admission}\",band=\"{band}\",end=\"{end}\"}} {count}"
+                );
+            }
+        }
+        let (held, wait) = (HELD.name, WAIT.name);
+        let _ = writeln!(self.held, "{held}{{admission=\"{admission}\"}} {waiting}");
+        let mut under = 0_u64;
+        let bounds = WAIT_BOUNDS.iter().copied().chain(["+Inf"]);
+        for (bound, count) in bounds.zip(tickets.waits) {
+            under += count;
             let _ = writeln!(
-                self.tickets,
-                "{name}{{admission=\"{admission}\",band=\"{band}\",end=\"{end}\"}} 0"
+                self.wait,
+                "{wait}_bucket{{admission=\"{admission}\",le=\"{bound}\"}} {under}"
             );
         }
-        if self.told.iter().any(|told| told == count.admission) {
-            return;
-        }
-        self.told.push(count.admission.to_owned());
-        let (held, wait) = (HELD.name, WAIT.name);
-        let _ = writeln!(self.held, "{held}{{admission=\"{admission}\"}} 0");
+        let seconds = tickets.waited_micros as f64 / 1_000_000.0;
         let _ = writeln!(
             self.wait,
-            "{wait}_bucket{{admission=\"{admission}\",le=\"+Inf\"}} 0\n{wait}_sum{{admission=\"{admission}\"}} 0\n{wait}_count{{admission=\"{admission}\"}} 0"
+            "{wait}_sum{{admission=\"{admission}\"}} {seconds}\n{wait}_count{{admission=\"{admission}\"}} {under}"
         );
     }
 
@@ -250,6 +278,12 @@ impl Text {
             out.push_str(&rows);
         }
     }
+}
+
+/// A band as its label reads: one of the contract's four by its number,
+/// and every other band as `other`.
+fn band_label(band: Option<i32>) -> Cow<'static, str> {
+    band.map_or(Cow::Borrowed("other"), |band| band.to_string().into())
 }
 
 /// `value` as a label's value: the text form escapes a backslash, a quote

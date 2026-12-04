@@ -1340,7 +1340,7 @@
           "maxItems": 4
         },
         "queue_timeout_ms": {
-          "description": "The longest a ticket waits, from its request's first decision, in\nmilliseconds: from 1 to 3599999. An admission with a line that\nleaves it out is refused, and so is one with no line that writes it.",
+          "description": "The longest a ticket waits, from its issue, in milliseconds: from 1\nto 3599999. An admission with a line that leaves it out is refused,\nand so is one with no line that writes it.",
           "type": [
             "integer",
             "null"

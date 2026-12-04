@@ -129,7 +129,7 @@ use std::{
         },
         Arc, Weak,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use arc_swap::ArcSwap;
@@ -477,18 +477,98 @@ const RESULTS: [AdmissionResult; 5] = [
     AdmissionResult::Closed,
 ];
 
+/// How a ticket ended: one end a ticket, in the order its counts are kept
+/// by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TicketEnd {
+    /// The ask that followed its turn took the turn up.
+    Turn,
+    /// Its longest wait passed.
+    Waited,
+    /// The close ended it.
+    Closed,
+    /// Its host gave it up: its client left, or its host placed its
+    /// request no more.
+    Client,
+    /// Its turn came, and no ask took it up within the turn's bound.
+    Abandoned,
+}
+
+/// How many ends a ticket has ([`TicketEnd`]).
+pub(crate) const ENDS: usize = 5;
+
+/// The upper bounds of the buckets a ticket's wait is counted by, in
+/// microseconds: 0.01, 0.05, 0.1, 0.5, 1, 5, 10, 30, 60, 300, 900 and 3600
+/// seconds. A longer wait is counted behind the last. The longest wait a
+/// spec may write is under an hour.
+pub(crate) const WAIT_BOUNDS_MICROS: [u64; 12] = [
+    10_000,
+    50_000,
+    100_000,
+    500_000,
+    1_000_000,
+    5_000_000,
+    10_000_000,
+    30_000_000,
+    60_000_000,
+    300_000_000,
+    900_000_000,
+    3_600_000_000,
+];
+
 /// The requests of an admission's held bands by band and by how they were
-/// judged. They are the admission's, by its name: a later document that
-/// keeps the name goes on from them ([`Admitted::succeed`]).
+/// judged, and its tickets by band and by their end. They are the
+/// admission's, by its name: a later document that keeps the name goes on
+/// from them ([`Admitted::succeed`]).
 #[derive(Debug, Default)]
-struct Counts([[AtomicU64; RESULTS.len()]; BANDS.len() + 1]);
+struct Counts {
+    judged: [[AtomicU64; RESULTS.len()]; BANDS.len() + 1],
+    /// The tickets that ended, by band and by end.
+    ended: [[AtomicU64; ENDS]; BANDS.len() + 1],
+    /// Those tickets' waits: one cell a bound of [`WAIT_BOUNDS_MICROS`],
+    /// and one behind the last.
+    waits: [AtomicU64; WAIT_BOUNDS_MICROS.len() + 1],
+    /// Those waits' sum, in microseconds.
+    waited_micros: AtomicU64,
+}
 
 impl Counts {
-    fn count(&self, priority: i32, judged: Judged) {
+    /// Where a count of the band `priority` is kept: the contract's four
+    /// in their order, and every other band behind them.
+    fn band(priority: i32) -> usize {
         let band = BANDS.iter().position(|&band| band == priority);
-        let cell = &self.0[band.unwrap_or(BANDS.len())][judged as usize];
+        band.unwrap_or(BANDS.len())
+    }
+
+    fn count(&self, priority: i32, judged: Judged) {
+        let cell = &self.judged[Self::band(priority)][judged as usize];
         cell.fetch_add(1, Relaxed);
     }
+
+    /// One ticket of the band `priority` ended so, behind a wait of
+    /// `waited`.
+    fn ended(&self, priority: i32, end: TicketEnd, waited: Duration) {
+        self.ended[Self::band(priority)][end as usize].fetch_add(1, Relaxed);
+        let micros = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX);
+        let bucket = WAIT_BOUNDS_MICROS.iter().position(|&bound| micros <= bound);
+        self.waits[bucket.unwrap_or(WAIT_BOUNDS_MICROS.len())].fetch_add(1, Relaxed);
+        self.waited_micros.fetch_add(micros, Relaxed);
+    }
+}
+
+/// Which bands an admission of the range `(least, most)` holds, as its
+/// counts are kept: the contract's four in their order, and the others as
+/// one. The range holds a band outside the four where it is wider than the
+/// ones it names.
+fn held_bands((least, most): (i32, i32)) -> [bool; BANDS.len() + 1] {
+    let mut held = [false; BANDS.len() + 1];
+    let mut named = 0_i64;
+    for (holds, band) in held.iter_mut().zip(BANDS) {
+        *holds = (least..=most).contains(&band);
+        named += i64::from(*holds);
+    }
+    held[BANDS.len()] = i64::from(most) - i64::from(least) + 1 > named;
+    held
 }
 
 /// One admission's lines over one model's pools: what a request of a held
@@ -653,6 +733,12 @@ impl Lines {
     /// admission that holds requests gave it.
     pub(crate) fn count(&self, priority: i32, judged: Judged) {
         self.counts.count(priority, judged);
+    }
+
+    /// Counts the end of a ticket of the band `priority` behind a wait of
+    /// `waited`: one end a ticket, where its waiting ended for good.
+    pub(crate) fn ended(&self, priority: i32, end: TicketEnd, waited: Duration) {
+        self.counts.ended(priority, end, waited);
     }
 
     /// The admission's name in its document.
@@ -1403,17 +1489,10 @@ impl Admitted {
     /// by each answer, a count of zero too.
     pub(crate) fn counts(&self, mut each: impl FnMut(AdmissionCount<'_>)) {
         for admission in &self.admissions {
-            let (least, most) = admission.bands;
-            let named = BANDS
-                .iter()
-                .filter(|band| (least..=most).contains(band))
-                .count();
-            // The range holds a band outside the four where it is wider
-            // than the ones it names.
-            let others = i64::from(most) - i64::from(least) + 1 > named as i64;
+            let holds = held_bands(admission.bands);
             let bands = BANDS.iter().map(|band| Some(*band)).chain([None]);
-            for (band, counts) in bands.zip(&admission.counts.load().0) {
-                let held = band.map_or(others, |band| (least..=most).contains(&band));
+            let kept = admission.counts.load();
+            for ((band, counts), held) in bands.zip(&kept.judged).zip(holds) {
                 // An admission under `log-only` gives two answers, and one
                 // that holds requests the others.
                 let told = |result: &AdmissionResult| {
@@ -1430,6 +1509,50 @@ impl Admitted {
                     });
                 }
             }
+        }
+    }
+
+    /// Tells `each` the tickets of each admission: those that ended, by
+    /// band and by end, and their waits by bucket, a count of zero too. A
+    /// band is told where the admission's range can hold it, and where a
+    /// ticket of it was counted: a band that a later document's range
+    /// leaves out keeps its counts, so the waits told are as many as the
+    /// ends told. An admission under `log-only` issues no ticket: it reads
+    /// zero, or what its name counted while an earlier document held
+    /// requests under it, with the tickets a push to `log-only` freed.
+    pub(crate) fn tickets(&self, mut each: impl FnMut(TicketCounts<'_>)) {
+        for admission in &self.admissions {
+            let counts = admission.counts.load();
+            let holds = held_bands(admission.bands);
+            let bands = BANDS.iter().map(|band| Some(*band)).chain([None]);
+            let mut ended = [None; BANDS.len() + 1];
+            for (told, ((band, cells), held)) in
+                ended.iter_mut().zip(bands.zip(&counts.ended).zip(holds))
+            {
+                let cells = cells.each_ref().map(|cell| cell.load(Relaxed));
+                if held || cells != [0; ENDS] {
+                    *told = Some((band, cells));
+                }
+            }
+            each(TicketCounts {
+                admission: &admission.name,
+                ended,
+                waits: counts.waits.each_ref().map(|cell| cell.load(Relaxed)),
+                waited_micros: counts.waited_micros.load(Relaxed),
+            });
+        }
+    }
+
+    /// Counts the end of a ticket of the admission `name` and of the band
+    /// `priority`, behind a wait of `waited`: of a ticket the document
+    /// holds no more, whose lines may be gone. An admission that is on
+    /// under the name counts it, in either mode: a name keeps its counts
+    /// ([`Self::succeed`]). Where none is on under the name nothing is
+    /// counted.
+    pub(crate) fn ticket_ended(&self, name: &str, priority: i32, end: TicketEnd, waited: Duration) {
+        let mut on = self.admissions.iter();
+        if let Some(admission) = on.find(|admission| *admission.name == *name) {
+            admission.counts.load().ended(priority, end, waited);
         }
     }
 
@@ -1565,6 +1688,25 @@ impl Engine {
         let (admission, labels) = admission?;
         Some((admission, every, labels))
     }
+}
+
+/// The tickets of one admission, as a scrape reads them
+/// ([`Admitted::tickets`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TicketCounts<'a> {
+    /// The admission's name in its document.
+    pub(crate) admission: &'a str,
+    /// For each band that is told, the contract's four by number and the
+    /// others as `None`: its tickets that ended, by their end in
+    /// [`TicketEnd`]'s order. `None` in the place of a band that is not
+    /// told: the range cannot hold it, and no ticket of it was counted.
+    pub(crate) ended: [Option<(Option<i32>, [u64; ENDS])>; BANDS.len() + 1],
+    /// Those tickets' waits: how many fell at or under each bound of
+    /// [`WAIT_BOUNDS_MICROS`] and over the bound before it, and how many
+    /// behind the last.
+    pub(crate) waits: [u64; WAIT_BOUNDS_MICROS.len() + 1],
+    /// Those waits' sum, in microseconds.
+    pub(crate) waited_micros: u64,
 }
 
 /// How a request of a held band was judged, as a count names it

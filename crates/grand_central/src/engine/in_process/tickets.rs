@@ -24,6 +24,24 @@
 //! that turn's booking on the lines in force: a request decided under
 //! one passes with nothing booked, and a ticket given up under one ends
 //! at the upkeep.
+//!
+//! **One end a ticket.** A ticket is counted once ([`Room::ended`]): at
+//! the ask that takes its turn up, at its longest wait, at the close,
+//! where its host gives it up, or where no ask took its turn up. The
+//! close counts every ticket on file, a turn that stands among them. A
+//! ticket that a later document holds no more is counted where that
+//! document is applied, as a turn: an ask that hands the ticket back
+//! behind it counts none. Its wait runs from its issue to the instant
+//! its waiting ended: its turn, its longest wait, the close or the
+//! give-up.
+//! The count goes to the room in force, and for a ticket the document
+//! holds no more to its admission's name, where that stands in the
+//! document ([`Rooms::unheld`]): a name keeps its counts through a push
+//! to `log-only`. A ticket whose admission left the document has no row
+//! to be counted in.
+//! A ticket that a call lent an earlier document leaves on file is
+//! counted where the upkeep ends it: as abandoned where its turn came,
+//! and as waited out otherwise.
 
 use std::{
     cmp::Reverse,
@@ -45,7 +63,7 @@ use tracing::info;
 use super::{document::InForce, place::Turn, InProcess};
 use crate::{
     engine::{
-        framework::admission::{Lines, Part, DECODES},
+        framework::admission::{Lines, Part, TicketEnd, DECODES},
         view::Phase,
     },
     tracking::lease::DISPATCH_TTL,
@@ -73,6 +91,9 @@ pub(crate) trait Room {
     fn waits(&self, any: bool);
     /// The admission's longest wait, its cap and its retry range.
     fn terms(&self) -> Terms;
+    /// Counts one ticket of `band` that ended so, behind a wait of
+    /// `waited`.
+    fn ended(&self, band: i32, end: TicketEnd, waited: Duration);
 }
 
 /// A room read through what lends it.
@@ -107,6 +128,10 @@ impl<P: Deref<Target: Room>> Room for P {
 
     fn terms(&self) -> Terms {
         (**self).terms()
+    }
+
+    fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+        (**self).ended(band, end, waited);
     }
 }
 
@@ -148,6 +173,10 @@ impl Room for Lines {
             retry_after: hold.retry_after_s,
         }
     }
+
+    fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+        Self::ended(self, band, end, waited);
+    }
 }
 
 /// The document in force, as the file asks it for an order's room.
@@ -167,6 +196,13 @@ pub(crate) trait Rooms {
     /// higher. A document held for a profile a request names says the
     /// number of the one it is held beside.
     fn number(&self) -> u64;
+
+    /// Counts one ticket of `admission`'s band `band` that the document
+    /// holds no more: it ended so, behind a wait of `waited`. The count
+    /// is the name's, where an admission of that name is on in the
+    /// document, in either mode: a push that ends a hold keeps the name's
+    /// counts. A name that left the document counts nothing.
+    fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration);
 }
 
 /// What an admission says of its tickets.
@@ -346,6 +382,11 @@ struct Ticket {
     part: Part,
     pools: u8,
     stands: Stands,
+    /// When it was issued: its wait runs from here.
+    issued: Instant,
+    /// Its end was counted while it stayed on file: at the close, or where
+    /// a later document held it no more. No later end of it counts.
+    counted: bool,
     waiter: Arc<Waiter>,
 }
 
@@ -353,6 +394,25 @@ impl Ticket {
     fn turn(&mut self, now: Instant, booked: Option<u64>) {
         self.stands = Stands::Turned(now, booked);
         self.waiter.end(NOW);
+    }
+
+    /// How long the ticket waited, where its waiting ended at `until`: a
+    /// ticket whose turn came waited until that turn.
+    fn waited(&self, until: Instant) -> Duration {
+        let until = match self.stands {
+            Stands::Turned(at, _) => at,
+            Stands::Waiting | Stands::Closed => until,
+        };
+        until.saturating_duration_since(self.issued)
+    }
+
+    /// Counts the ticket's `end` on `room`, behind the wait that ended at
+    /// `until` ([`Self::waited`]). A ticket whose end was counted while it
+    /// stayed on file counts none again.
+    fn ended(&self, room: &(impl Room + ?Sized), end: TicketEnd, until: Instant) {
+        if !self.counted {
+            room.ended(self.band, end, self.waited(until));
+        }
     }
 }
 
@@ -445,14 +505,33 @@ impl File {
         Some(ticket)
     }
 
-    /// Behind a ticket that left: its turn's booking ends where it stands
-    /// on the room at hand ([`Stands::Turned`]), and the order it stood in
-    /// is woken, on the room in force. A turn booked on the room of an
-    /// earlier document ends nothing here: those lines went.
-    fn left(&mut self, ticket: &Ticket, rooms: &impl Rooms, now: Instant) {
+    /// Behind a ticket that left: its `end` is counted, with the instant
+    /// its waiting ended ([`Ticket::ended`]), its turn's booking ends
+    /// where it stands on the room at hand ([`Stands::Turned`]), and the
+    /// order it stood in is woken, on the room in force. A turn booked on
+    /// the room of an earlier document ends nothing here: those lines
+    /// went.
+    ///
+    /// A call may be lent a later document than the file has heard put
+    /// in force ([`Tickets::applied`]). Where that document holds the
+    /// ticket no more, no room counts its end: its admission's name
+    /// does ([`Rooms::unheld`]), as the end it was. The push's own pass
+    /// finds the ticket on file no more.
+    fn left(
+        &mut self,
+        ticket: &Ticket,
+        (end, until): (TicketEnd, Instant),
+        rooms: &impl Rooms,
+        now: Instant,
+    ) {
         let Some(room) = rooms.room(&ticket.admission, &ticket.model, ticket.pools) else {
+            if !ticket.counted {
+                let waited = ticket.waited(until);
+                rooms.unheld(&ticket.admission, ticket.band, end, waited);
+            }
             return;
         };
+        ticket.ended(&room, end, until);
         if matches!(ticket.stands, Stands::Turned(_, Some(on)) if on == room.number()) {
             room.unbook(ticket.part, ticket.pools);
         }
@@ -530,6 +609,10 @@ impl Tickets {
     /// A request decided under an earlier document than the file last
     /// heard put in force is that document's alone: it passes with
     /// nothing booked, takes no ticket, and no ticket on file is its own.
+    ///
+    /// Out of line: a request that fits with no lock runs none of it, and
+    /// its step holds none of this body.
+    #[inline(never)]
     pub(crate) fn admit(
         &self,
         asked: &Asked<'_>,
@@ -555,11 +638,20 @@ impl Tickets {
             let on = room.number();
             let booked = matches!(ticket.stands, Stands::Turned(_, Some(of)) if of == on);
             if own && booked {
+                ticket.ended(room, TicketEnd::Turn, now);
                 return Admitted::Passed {
                     booked: Some((ticket.part, ticket.pools)),
                 };
             }
-            file.left(&ticket, rooms, now);
+            // The ask took the turn up where the request is the ticket's
+            // own: its end is a turn's, counted on the ticket's own room.
+            // A ticket handed back under another model is given up.
+            let end = if own {
+                TicketEnd::Turn
+            } else {
+                TicketEnd::Client
+            };
+            file.left(&ticket, (end, now), rooms, now);
             if own {
                 // The request had its turn: no admission holds it again,
                 // whichever one the document in force names for it.
@@ -630,6 +722,8 @@ impl Tickets {
                 part: asked.part,
                 pools: asked.pools,
                 stands: Stands::Waiting,
+                issued: now,
+                counted: false,
                 waiter,
             },
         );
@@ -659,7 +753,7 @@ impl Tickets {
             return;
         }
         if let Some(ticket) = file.leave(id) {
-            file.left(&ticket, rooms, now);
+            file.left(&ticket, (TicketEnd::Client, now), rooms, now);
         }
     }
 
@@ -672,7 +766,8 @@ impl Tickets {
             return None;
         }
         let ticket = file.leave(id)?;
-        file.left(&ticket, rooms, now);
+        let end = (TicketEnd::Waited, ticket.waiter.deadline);
+        file.left(&ticket, end, rooms, now);
         let room = rooms.room(&ticket.admission, &ticket.model, ticket.pools);
         let terms = room.map_or(ticket.waiter.terms, |room| room.terms());
         Some(terms.hint(ticket.waiter.seed))
@@ -681,16 +776,34 @@ impl Tickets {
     /// Closes the step: every waiting ticket ends, with its retry hint,
     /// and no ticket is issued from here. The answer is how many ended, at
     /// the close that closes the step. A later close finds it closed and
-    /// answers `None`.
-    pub(crate) fn close(&self, rooms: &impl Rooms) -> Option<usize> {
+    /// answers `None`. Every ticket on file is counted here, as
+    /// closed: its host's give-up, which follows, counts none. A turn
+    /// that no ask took up yet is counted too, by the wait that ran to
+    /// it. It stands, and the ask that takes it up counts none. A ticket
+    /// that a later document holds no more, where the file has not
+    /// heard of that document yet, is counted under its admission's name
+    /// ([`Rooms::unheld`]).
+    pub(crate) fn close(&self, rooms: &impl Rooms, now: Instant) -> Option<usize> {
         let mut file = self.file.lock();
         let file = &mut *file;
         let first = !file.closed;
         file.closed = true;
         let mut ended = 0;
         for ticket in file.tickets.values_mut() {
+            if ticket.stands == Stands::Closed {
+                continue;
+            }
+            let room = rooms.room(&ticket.admission, &ticket.model, ticket.pools);
+            match &room {
+                Some(room) => ticket.ended(room, TicketEnd::Closed, now),
+                None if !ticket.counted => {
+                    let waited = ticket.waited(now);
+                    rooms.unheld(&ticket.admission, ticket.band, TicketEnd::Closed, waited);
+                }
+                None => {}
+            }
+            ticket.counted = true;
             if ticket.stands == Stands::Waiting {
-                let room = rooms.room(&ticket.admission, &ticket.model, ticket.pools);
                 let terms = room.map_or(ticket.waiter.terms, |room| room.terms());
                 let hint = u32::from(terms.hint(ticket.waiter.seed));
                 ticket.stands = Stands::Closed;
@@ -722,16 +835,32 @@ impl Tickets {
     /// ends that booking on the later lines or hands it to a request of
     /// the later document ([`Stands::Turned`]). The orders are woken on
     /// the later document's rooms from here ([`File::under`]).
+    ///
+    /// The end of a ticket the later document holds no more is counted
+    /// here, as a turn, under its admission's name ([`Rooms::unheld`]):
+    /// that document's step of the name does not decide its request, and
+    /// an ask that hands the ticket back later counts none. So is the end
+    /// of a ticket whose turn stood and whose band the later document
+    /// holds no more.
     pub(crate) fn applied(&self, rooms: &impl Rooms, now: Instant) {
         let mut file = self.file.lock();
         let file = &mut *file;
         file.under = file.under.max(rooms.number());
         for ticket in file.tickets.values_mut() {
+            if ticket.stands == Stands::Closed {
+                continue;
+            }
+            let room = rooms.room(&ticket.admission, &ticket.model, ticket.pools);
+            if room.is_some_and(|room| room.holds(ticket.band)) {
+                continue;
+            }
+            if !ticket.counted {
+                let waited = ticket.waited(now);
+                rooms.unheld(&ticket.admission, ticket.band, TicketEnd::Turn, waited);
+                ticket.counted = true;
+            }
             if ticket.stands == Stands::Waiting {
-                let room = rooms.room(&ticket.admission, &ticket.model, ticket.pools);
-                if !room.is_some_and(|room| room.holds(ticket.band)) {
-                    ticket.turn(now, None);
-                }
+                ticket.turn(now, None);
             }
         }
         let tickets = &file.tickets;
@@ -787,10 +916,24 @@ impl Tickets {
             .collect();
         for id in gone {
             if let Some(ticket) = file.leave(id) {
-                file.left(&ticket, rooms, now);
+                let end = match ticket.stands {
+                    Stands::Turned(..) => TicketEnd::Abandoned,
+                    Stands::Waiting | Stands::Closed => TicketEnd::Waited,
+                };
+                file.left(&ticket, (end, ticket.waiter.deadline), rooms, now);
             }
         }
         file.wake_all(rooms, now);
+    }
+
+    /// The tickets that wait now, by admission: the count each admission's
+    /// cap is held against. A ticket whose turn came waits no more, taken
+    /// up or not, and is not in it. A scrape's read, under the file's lock.
+    pub(crate) fn waiting(&self) -> Vec<(Arc<str>, u32)> {
+        let file = self.file.lock();
+        let held = file.held.iter();
+        held.map(|(admission, held)| (Arc::clone(admission), held.waiting))
+            .collect()
     }
 }
 
@@ -817,6 +960,12 @@ impl Rooms for InForce {
         // of its own number, held beside the one in force: the file
         // reads both as that one.
         self.thread_keeps_under
+    }
+
+    fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration) {
+        if let Some(admitted) = self.spec.engine().admitted() {
+            admitted.ticket_ended(admission, band, end, waited);
+        }
     }
 }
 
@@ -888,11 +1037,11 @@ impl InProcess {
     /// writes one line to the log, with the requests it refuses: the
     /// tickets it ended. It is written where the document in force turns
     /// an admission on, a close that refuses nobody too, and wherever
-    /// the close ended a ticket. Under a document with no admission the
-    /// close is silent, and so is every later close.
+    /// the close ended a ticket. A close that ended none under a document
+    /// with no admission is silent, and so is every later close.
     pub(super) fn close_tickets(&self) {
         let in_force = self.in_force();
-        let Some(refused) = self.tickets.close(&*in_force) else {
+        let Some(refused) = self.tickets.close(&*in_force, Instant::now()) else {
             return;
         };
         if refused > 0 || in_force.spec.engine().admitted().is_some() {

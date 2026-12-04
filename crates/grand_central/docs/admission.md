@@ -946,7 +946,8 @@ The cells to count, head against parent:
 
 - `pair_least_load` with an admission on: a band that is not held, and a held band with the gate open.
 
-- New cells for a ticket's issue and its turn, and `asked_answered` for a held band under a controller.
+- A ticket's issue and its turn: the `in_process` cells under `--admission enforced-issue` and `enforced-turn`, at `--entry place`.
+  `asked_answered` for a held band under a controller is still to come.
 
 - Piece 5 of the build order changes the gateway's routes.
   It shows the gateway's decision bench with the option off, for every policy, as the design's fifth rule asks.
