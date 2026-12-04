@@ -1556,12 +1556,12 @@ fn accepted_now(app: &AppContext) -> RequestContext {
 
 /// A request that an admission holds waits in a stage of `mode` under a
 /// controller's address too. Nobody serves the address here, so no ask
-/// finds an answer and the gateway's own engine decides the request, lent
-/// its hold. The spec's line reads a load report, and none reaches a
-/// gateway under a controller: the line stands crossed. The request takes
-/// a ticket of the gateway's own, whose turn never comes, waits its whole
-/// wait and is answered the hold's 429 under its own code, with the
-/// admission's retry hint, and no worker.
+/// finds an answer, and the gateway places no request of a held band by
+/// itself: only the controller places one, and the gateway reads no line
+/// for it. The line of this spec reads a load report. The request takes
+/// a ticket of the gateway's own, whose turn no controller tells, waits
+/// its whole wait and is answered the hold's 429 under its own code, with
+/// the admission's retry hint, and no worker.
 async fn waits_its_whole_wait_where_no_controller_answers(mode: WorkerSelectionMode) {
     let pair = !matches!(mode, WorkerSelectionMode::Regular);
     let (app, stage) = held_stage(mode, holding_spec_by(true, 300, pair)).await;
@@ -1598,34 +1598,29 @@ async fn a_pair_of_the_encode_mode_no_controller_answers_waits_its_whole_wait() 
     Box::pin(waits_its_whole_wait_where_no_controller_answers(mode)).await;
 }
 
-/// A single request the gateway's own engine holds under a controller's
-/// address waits past the stage's queue bound and is placed at its turn.
-/// The spec holds behind one send on the worker, a line of sends alone,
-/// which the gateway's own engine counts by itself. The first request
-/// takes that send and keeps it with its context. The second takes a
-/// ticket and waits on it two seconds, past the queue bound of one. The
-/// stage moves the request's acceptance on by the wait, in the single mode
-/// too: a ticket's time is no part of the bound, which the ask at the turn
-/// checks. The turn comes behind the first request's end, and the request
-/// is placed then.
+/// A single request no controller answers waits past the stage's queue
+/// bound, with room on its line. The spec holds behind one send on the
+/// worker, a line of sends alone, and nothing is sent there: still the
+/// gateway places no request of a held band by itself. The request takes
+/// a ticket of the gateway's own and waits on it two seconds, past the
+/// queue bound of one. The stage moves the request's acceptance on by the
+/// wait, in the single mode too: a ticket's time is no part of the bound.
+/// So the request is answered the hold's 429 under its own code at its
+/// longest wait, and no worker.
 #[tokio::test]
-async fn a_single_request_held_under_an_address_waits_past_the_queue_bound() {
+async fn a_single_request_no_controller_answers_waits_past_the_queue_bound() {
     let mode = WorkerSelectionMode::Regular;
-    let (app, stage) = held_stage(mode, holding_spec(60_000, false)).await;
+    let (app, stage) = held_stage(mode, holding_spec(2_000, false)).await;
     let stage = stage.with_queue_timeout(Duration::from_secs(1));
-    let mut first = accepted_now(&app);
-    let placed = stage.execute(&mut first).await;
-    assert!(placed.is_ok(), "the line has room");
     let mut held = accepted_now(&app);
-    {
-        let waiting = stage.execute(&mut held);
-        tokio::pin!(waiting);
-        let waits = tokio::time::timeout(Duration::from_secs(2), &mut waiting).await;
-        assert!(waits.is_err(), "the request waits for its turn");
-        drop(first);
-        let placed = tokio::time::timeout(WITHIN, waiting).await;
-        let placed = placed.expect("the turn comes");
-        assert!(placed.is_ok(), "the request is placed at its turn");
-    }
-    assert!(held.state.workers.is_some(), "the stage placed the request");
+    let asked = Instant::now();
+    let Err(late) = stage.execute(&mut held).await else {
+        panic!("no turn came");
+    };
+    let waited = asked.elapsed();
+    assert!(waited >= Duration::from_secs(2), "{waited:?}");
+    assert_eq!(late.status(), StatusCode::TOO_MANY_REQUESTS);
+    let code = error::extract_error_code_from_response(&late);
+    assert_eq!(code, HOLD_TIMEOUT_CODE);
+    assert!(held.state.workers.is_none());
 }

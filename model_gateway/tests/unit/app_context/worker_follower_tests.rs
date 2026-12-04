@@ -2397,13 +2397,12 @@ pub(crate) async fn gateway_no_controller_answers(
     app
 }
 
-/// With no answer of its controller, a request of a held band is the
-/// gateway's own engine's, and its route lends that engine the request's
-/// hold. No load report reaches a gateway under a controller, so a line
-/// that reads one stands crossed there. The request of `kind` takes a
-/// ticket of the gateway's own, whose turn never comes: it waits its whole
-/// wait in its route, is answered the hold's 429, and its worker is sent
-/// nothing.
+/// With no answer of its controller, a gateway places no request of a held
+/// band: only the controller places one, and the gateway reads no line for
+/// it. The line of this spec reads a load report. The request of `kind`
+/// takes a ticket of the gateway's own, whose turn no controller tells: it
+/// waits its whole wait in its route, is answered the hold's 429, and its
+/// worker is sent nothing.
 async fn a_request_no_controller_answers_waits_its_whole_wait(kind: Sent) {
     // No body is kept for a retry, so a request with a length streams.
     let settings = RouterConfig {
@@ -2442,33 +2441,26 @@ async fn a_transcription_no_controller_answers_waits_its_whole_wait() {
     Box::pin(a_request_no_controller_answers_waits_its_whole_wait(kind)).await;
 }
 
-/// Under a line of sends alone the gateway's own engine holds a request by
-/// itself where its controller gives no answer, and the route asks again
-/// at the turn. A placement ahead keeps the worker's one send. The request
-/// takes a ticket of the gateway's own and waits in its route, and no byte
-/// of it reaches the worker. Once the placement ahead is let go the turn
-/// comes: the route asks its controller again, which answers nothing
-/// again, the gateway's own engine places the request with its ticket, and
-/// the worker answers it.
+/// Under a line of sends alone the line has room, and still the gateway
+/// places no request where its controller gives no answer: only the
+/// controller places a request of a held band, whatever a line reads. The
+/// request takes a ticket of the gateway's own, whose turn no controller
+/// tells. It waits its whole wait in its route, is answered the hold's
+/// 429, and no byte of it reaches the worker.
 #[tokio::test]
-async fn a_request_held_under_a_controllers_address_is_placed_at_its_turn() {
-    let spec = holding_spec(60_000, false);
+async fn a_request_no_controller_answers_waits_though_its_line_has_room() {
+    let spec = holding_spec(300, false);
     let app = gateway_no_controller_answers(RouterConfig::default(), spec).await;
     let (url, sent) = counting_worker().await;
     hold_here(&app, &url);
     let router = Router::new(&app).await.expect("the HTTP router");
-    let ahead = placed_stating(&app, Stated::nothing()).await;
-    let (ahead, by_controller) = ahead.expect("the line has room");
-    assert!(!by_controller, "nobody answers the ask");
-    let mut held = Box::pin(generate(&router));
-    let waits = tokio::time::timeout(Duration::from_millis(300), &mut held).await;
-    assert!(waits.is_err(), "the request waits for its turn");
+    let asked = Instant::now();
+    let answered = generate(&router).await;
+    assert_eq!(answered, StatusCode::TOO_MANY_REQUESTS);
+    let waited = asked.elapsed();
+    assert!(waited >= Duration::from_millis(300), "{waited:?}");
     let reached = sent.load(Ordering::SeqCst);
     assert_eq!(reached, 0, "a held request is sent nowhere");
-    drop(ahead);
-    let answered = tokio::time::timeout(WITHIN, held).await;
-    assert_eq!(answered.ok(), Some(StatusCode::OK));
-    assert_eq!(sent.load(Ordering::SeqCst), 1);
 }
 
 /// A controller's shed is the request's answer. The controller holds a

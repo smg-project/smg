@@ -68,7 +68,7 @@ flowchart TD
 | Part | On main | Missing |
 |---|---|---|
 | The third answer | `Decision::Queue` carries a ticket and its longest wait. The engine over worker lists issues one, keeps the order and gives each its turn. An SMG gateway holds the request meanwhile. | A gateway that holds a request under a controller. |
-| The wire | A decision carries a queue ticket, an ask its request's ticket, and `Released` gives one up. A controller tells each turn. The library's call holds on that ticket. | A request of a held band whose first ask has no answer. A new leader that keeps an older leader's order. |
+| The wire | A decision carries a queue ticket, an ask its request's ticket, and `Released` gives one up. A controller tells each turn. The library's call holds on that ticket. | A new leader that keeps an older leader's order. |
 | The spec's block | The `admissions` section lists each admission with its pressure lines, and a binding names one. `log-only` runs in every kind of host. `enforce` runs in a host that holds requests. | `enforce` in the standalone service. |
 | The class | A request states a priority band, and `match.priority` reads it. The standalone service states bands. The SMG gateway states one, with its priority scheduler on or off. | Nothing more. |
 | Pressure | A worker's load report, named signals, a report's longest age and a latched overload verdict. `has-room` judges one worker. A controller's regime frame sums a model's workers. | The reports' feed in a host that does not spawn the engine's task. |
@@ -684,13 +684,20 @@ It reaches a line at the workers' next report.
 Only the controller places a request of a held band.
 For those bands that changes the design's decision 6, which lets a gateway decide by itself.
 
-- With no answer in time, the gateway's own engine decides.
-  Under a controller it takes every line as crossed, whatever the line reads: it gets no load report, and its counts are one gateway's.
-  So a held band's request gets its own ticket, and never a turn.
+- With no answer in time, a gateway places no request of a band that its own spec holds.
+  It reads no line there: under a controller it gets no load report, and its counts are one gateway's.
+  So such a request gets its own ticket, and never a turn.
 
 - The gateway holds that request and asks its controller again.
   A pick is placed.
   A ticket takes the place of the gateway's own.
+
+- A gateway knows a held band by its own spec: the admission that every binding of the request's model names, under `enforce`.
+  Where only some of them name it, the gateway's own engine decides the request, as it decides a retry.
+
+- The gateway's own ticket waits the admission's longest wait at most.
+  `queue_size` bounds such tickets by a count of their own, beside the tickets that the gateway's engine issues.
+  A request over it is shed under `admission`, and one behind the gateway's close reads the close's shed.
 
 - Where no answer comes, a request that has a ticket keeps it, and the gateway asks again.
   It asks when its next session stands, and behind a `Busy` answer's retry time.
@@ -908,6 +915,9 @@ A spec lists at most 16, so no label is folded.
 
 - `model` names one pool where an admission holds many models.
   The two line gauges are the first series on the crate's metrics page with a model label, by decision 17.
+
+- A gateway under a controller counts no request that it holds on a ticket of its own, in any of these families.
+  Such a request's first ask got no answer, and a shed of it names the admission.
 
 Log lines come at an edge, and none at a request:
 
@@ -1253,8 +1263,9 @@ Pieces 8 to 10 are proposed with their sections.
 
 6. **Under a controller.**
    The three wire words and the protocol number, the controller's order, and the gateway's ask again.
+
    Built so far: the order, the lines' feed from a controller's load monitor, and the library's hold on a controller's ticket.
-   So is the library's ask again with that ticket.
+   So are the library's ask again with that ticket, and its own ticket for a first ask with no answer.
    The standalone service runs `log-only`.
 
 7. **A cluster proof.**
