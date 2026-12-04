@@ -37,10 +37,7 @@ use tracing::{debug, error};
 use super::{
     common::{
         response_formatting::TokenCounts,
-        responses::{
-            streaming::{IssuedHeader, Relayed},
-            StreamStartupSender,
-        },
+        responses::{streaming::Relayed, StreamStartupSender},
         stages::{pd_protocol::PdProtocol, *},
     },
     context::*,
@@ -928,9 +925,9 @@ impl RequestPipeline {
             // one. The response's extensions keep the header too, for the
             // Responses road: it builds its own answer of this one's parts,
             // and does not know the name the binding reads.
-            if let Some((name, value)) = placement::issued_session_header(placed) {
-                response.headers_mut().insert(&name, value.clone());
-                response.extensions_mut().insert(IssuedHeader(name, value));
+            if let Some(issued) = placement::issued_session_header(placed) {
+                response.headers_mut().insert(&issued.0, issued.1.clone());
+                response.extensions_mut().insert(issued);
             }
         }
         response
@@ -945,21 +942,15 @@ impl RequestPipeline {
         })
     }
 
-    /// The header of the session id the request of `ctx` was issued, where
-    /// the spec issues one ([`placement::issued_session_header`]).
-    fn issued_session(ctx: &DispatchContext) -> Option<IssuedHeader> {
-        let (name, value) = placement::issued_session_header(Self::placed(ctx)?)?;
-        Some(IssuedHeader(name, value))
-    }
-
     /// What a Responses answer carries of the chat answer of `ctx`: the
     /// parser that read it, as the chat route names it, and the header of
-    /// the session id its request was issued.
+    /// the session id its request was issued, where the spec issues one
+    /// ([`placement::issued_session_header`]).
     fn relayed(ctx: &DispatchContext) -> Relayed {
         let named = |parser: ParserChoice| http::HeaderValue::from_static(parser.name());
         Relayed {
             parser: ctx.parser.map(named),
-            issued: Self::issued_session(ctx),
+            issued: Self::placed(ctx).and_then(placement::issued_session_header),
         }
     }
 

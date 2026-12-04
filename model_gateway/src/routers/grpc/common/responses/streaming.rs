@@ -5,7 +5,7 @@ use std::{borrow::Cow, collections::HashMap, sync::Arc};
 use axum::{body::Body, http::StatusCode, response::Response};
 use bytes::{BufMut, Bytes, BytesMut};
 use futures::Stream;
-use http::header::{HeaderName, HeaderValue, CONTENT_TYPE};
+use http::header::{HeaderValue, CONTENT_TYPE};
 use openai_protocol::{
     chat::ChatCompletionStreamResponse,
     event_types::{
@@ -36,6 +36,7 @@ use crate::{
     routers::{
         common::{
             openai_bridge::{self, descriptor, ResponseFormat},
+            placement::IssuedHeader,
             sse::{SseEncodeError, SseEncoder, SseReceiver, SseSender},
         },
         error,
@@ -1978,16 +1979,9 @@ impl ResponseStreamEventEmitter {
 /// which the stream's own answer carries; `None` where no parser read it.
 pub(crate) type StreamParser = Option<HeaderValue>;
 
-/// The header of the session id a request was issued, by its name and
-/// value. A chat answer of the pipeline keeps it in its extensions beside
-/// the header itself: the name is the binding's, which a road that builds
-/// its own answer of that one's parts does not know.
-#[derive(Clone)]
-pub(crate) struct IssuedHeader(pub HeaderName, pub HeaderValue);
-
 /// What a Responses answer carries of the chat answer it relays: that
 /// answer's [`StreamParser`], and the header of the session id its request
-/// was issued, `None` where it was issued none.
+/// was issued ([`IssuedHeader`]), `None` where it was issued none.
 #[derive(Default)]
 pub(crate) struct Relayed {
     pub parser: StreamParser,

@@ -1164,7 +1164,7 @@ impl PDRouter {
         // here, since the answer goes with the guards into the dispatch.
         let issued = placement::issued_session_header(&guards.decode.answer);
         let issuing = |mut response: Response| {
-            if let Some((name, value)) = issued.clone() {
+            if let Some(placement::IssuedHeader(name, value)) = issued.clone() {
                 response.headers_mut().insert(name, value);
             }
             response

@@ -1018,18 +1018,38 @@ fn placed_of<const COUNTED: bool>(
 /// Nothing for an answer that was issued none: a request that brought its
 /// key, a spec that issues none, a classic answer. For a pair the route
 /// hands the decode's answer.
+#[inline]
 pub(crate) fn insert_issued_session(headers: &mut HeaderMap, placed: &Placed) {
-    if let Some((name, value)) = issued_session_header(placed) {
+    if let Some(IssuedHeader(name, value)) = issued_session_header(placed) {
         headers.insert(name, value);
     }
 }
 
-/// The header [`insert_issued_session`] writes for `placed`, by its name
-/// and value: for a route whose answer is gone where its response stands.
-pub(crate) fn issued_session_header(placed: &Placed) -> Option<(HeaderName, HeaderValue)> {
-    let id = placed.issued_session()?;
-    let name = HeaderName::try_from(placed.issued_session_header()?).ok()?;
-    Some((name, HeaderValue::from_str(id).ok()?))
+/// The header of the session id a request was issued, by its name and
+/// value. A chat answer of the gRPC pipeline keeps it in its extensions
+/// beside the header itself: the name is the binding's, which a road that
+/// builds its own answer of that one's parts does not know.
+#[derive(Clone)]
+pub(crate) struct IssuedHeader(pub HeaderName, pub HeaderValue);
+
+/// The header [`insert_issued_session`] writes for `placed`: for a route
+/// whose answer is gone where its response stands.
+///
+/// In line at each response's site: an answer that was issued none ends
+/// here in one test, with no call. The header's making is out of line
+/// ([`issued_header`]).
+#[inline]
+pub(crate) fn issued_session_header(placed: &Placed) -> Option<IssuedHeader> {
+    issued_header(placed, placed.issued_session_header()?)
+}
+
+/// [`issued_session_header`] for an answer that was issued an id, which
+/// goes back under the header `under`. Out of line: no other answer runs
+/// it.
+#[inline(never)]
+fn issued_header(placed: &Placed, under: &str) -> Option<IssuedHeader> {
+    let value = HeaderValue::from_str(placed.issued_session()?).ok()?;
+    Some(IssuedHeader(HeaderName::try_from(under).ok()?, value))
 }
 
 /// [`select_single`] where the gateway started Grand Central, out of
@@ -13858,9 +13878,9 @@ pub(crate) mod tests {
         let id = id.to_owned();
         assert_eq!(first.decode.issued_session_header(), Some("x-talk"));
         assert_eq!(first.prefill.issued_session(), None);
-        let (name, value) = issued_session_header(&first.decode).expect("the response's header");
+        let issued = issued_session_header(&first.decode).expect("the response's header");
         assert_eq!(
-            (name.as_str(), value.to_str().ok()),
+            (issued.0.as_str(), issued.1.to_str().ok()),
             ("x-talk", Some(id.as_str()))
         );
         let owners = sent(first);

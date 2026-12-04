@@ -597,7 +597,7 @@ async fn signal_stream_startup_returns_sse_after_success() {
 /// id the barrier brought; a start without either names none and bears none.
 #[tokio::test]
 async fn a_started_stream_names_the_parser_the_barrier_brought() {
-    let talk = HeaderName::from_static("x-talk");
+    let talk = http::HeaderName::from_static("x-talk");
     let issued = IssuedHeader(talk.clone(), HeaderValue::from_static("0123"));
     for (parser, issued) in [
         (Some(HeaderValue::from_static("symphony")), Some(issued)),

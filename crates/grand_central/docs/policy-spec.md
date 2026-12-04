@@ -1442,7 +1442,10 @@ The word runs in a host that issues ids.
 An SMG gateway does, in its own process and where it asks its controller: it writes the id on its response, under the header named above.
 A gateway with no controller issues ids under the spec it starts with.
 No path of the gateway puts a later spec in force there today.
+
 A realtime session's set-up is issued none: no response of the gateway bears its answer.
+A background Responses request that does not stream, on the gRPC route, is issued an id its client never sees.
+Its queued answer goes back before the request is placed, and its pin leaves at the rule's `ttl_s`.
 
 A gateway refuses the word as not in this build where the id would come back under `x-request-id`, at `bindings[N].sessions.issue_session_id`.
 It states its own id of the request under that header on every response, so the issued id would not reach the client.
