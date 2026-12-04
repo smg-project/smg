@@ -127,9 +127,10 @@ fn a_tree_is_held_to_its_own_models_index_entry() {
 
 /// The size counts tokens, and a page of the tree is one block of the
 /// document's size, whatever size a request stated: a tree is held to
-/// `max_size` divided by that size, in pages, and to one page at least,
-/// as the engine's own record of sent prefixes is under a tree index. So
-/// one `max_size` holds twice the pages under blocks half as long.
+/// `max_size` divided by that size, in pages, and to one page at least.
+/// The engine's own record of sent prefixes is held by the same rule
+/// under a tree index, over the size its workers registered. So one
+/// `max_size` holds twice the pages under blocks half as long.
 #[test]
 fn a_trees_size_is_its_bound_in_tokens_over_the_documents_block_size() {
     let spec = |max_size: u64, block: u32| {

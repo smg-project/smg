@@ -1239,7 +1239,8 @@ A frame's block hashes leave a partition's extra key out, so that page parts two
 
 The controller keeps the tree as a host must.
 It holds each model's tree to that model's `index` entry: `max_size`, in tokens summed over the workers, met every `sweep_s` seconds.
-A page counts there as one block of the spec's size: the tree is held to `max_size` divided by that size, in pages, as the hash table is under a tree index.
+A page counts there as one block of the spec's size: the tree is held to `max_size` divided by that size, in pages, and to one page at least.
+The hash table is held by the same rule under a tree index, over the block size its model's workers registered where they registered one.
 Between two passes a tree grows past it, and at the longest `sweep_s` no pass starts: that tree is held to no size, as a gateway's is.
 It takes a worker that left out of every tree, by the worker's address.
 Both run on the tick of its presence sweep, on a thread that may block: no decision runs either.
