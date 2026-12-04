@@ -1483,6 +1483,10 @@ impl Engine {
     /// ([`Self::pair_first_taker`]), and asks that binding's shadow. A
     /// first decision that no binding takes has no word.
     ///
+    /// The place is found by other calls than the decision's own, so a
+    /// build that checks itself holds it to the binding that decision
+    /// runs under ([`Self::pair_runs_under`]).
+    ///
     /// Out of line: a pair of any other document never comes here, and
     /// its entry holds one test beside the lookup it ran before.
     #[cfg(feature = "in-process")]
@@ -1493,6 +1497,10 @@ impl Engine {
         again: bool,
     ) -> Option<(u32, super::ShadowRows)> {
         if let Some(at) = self.binding_position_of(facts, Phase::Prefill) {
+            debug_assert!(
+                self.pair_runs_under(facts, again, at),
+                "a pair's shadows are asked of the binding its request takes"
+            );
             return self.shadow_at(at);
         }
         if !again {
@@ -1503,7 +1511,30 @@ impl Engine {
         if !self.binding_at(first)?.plan.pairs(Phase::Prefill) {
             return None;
         }
+        debug_assert!(
+            self.pair_runs_under(facts, again, first),
+            "a decode call no binding takes asks the shadows of the binding it runs under"
+        );
         self.shadow_at(first)
+    }
+
+    /// Whether `at` is the place of the binding a pair's decision of
+    /// `facts` runs under: its request's own ([`Self::pair_entry_of`]),
+    /// and for a decode call behind its prefill (`again`) the first of the
+    /// model's pair bindings where none takes its request
+    /// ([`Self::pair_first_taker`]), as that call finds it
+    /// ([`Self::decode_again`]). The two are the one binding by pointer.
+    #[cfg(feature = "in-process")]
+    fn pair_runs_under(&self, facts: &RequestFacts<'_>, again: bool, at: u32) -> bool {
+        let ran = self.pair_entry_of(facts);
+        let ran = match ran {
+            None if again => self.pair_first_taker(facts.model),
+            ran => ran,
+        };
+        match (ran, self.binding_at(at)) {
+            (Some(ran), Some(found)) => std::ptr::eq(&ran.binding, found),
+            _ => false,
+        }
     }
 
     /// Whether a binding of the document asks a fact of the request

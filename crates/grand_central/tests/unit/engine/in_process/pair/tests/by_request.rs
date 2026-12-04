@@ -12,10 +12,7 @@ use super::{
     side_shadows::{decode_again, shadowing, Seen},
     *,
 };
-use crate::{
-    document::spec::Bounds,
-    engine::{explain::shadow::ShadowSide, in_process::with_shadow::tests::Rule},
-};
+use crate::{document::spec::Bounds, engine::in_process::with_shadow::tests::Rule};
 
 /// The fewest token ids of a prompt the document's first binding takes.
 const LONG: u32 = 4_096;
@@ -277,25 +274,6 @@ fn shadowed_by_size(named: [bool; 2], rest: Option<Bounds<u32>>) -> (Host, Seen)
     })
 }
 
-/// The counts a host is told of its pairs' shadows, a row a binding that
-/// names one ([`InProcess::shadow_counts`]): the prefill's and the
-/// decode's beside a pair's first decision, then the decode's beside a
-/// decode decided again. Each is agreed, another target, another outcome,
-/// skipped. A host is told no count of a binding that names no shadow.
-fn shadow_kinds(host: &Host) -> BTreeMap<u32, [[u64; 4]; 3]> {
-    let mut kinds = BTreeMap::<u32, [[u64; 4]; 3]>::new();
-    let _ = host.engine.shadow_counts(|count| {
-        let side = match count.side {
-            ShadowSide::Prefill => 0,
-            ShadowSide::Decode => 1,
-            ShadowSide::DecodeAgain => 2,
-            other => return assert_eq!(count.count, 0, "{other:?} counts none"),
-        };
-        kinds.entry(count.binding).or_default()[side][count.kind.index()] = count.count;
-    });
-    kinds
-}
-
 /// A pair's sides ask the shadows of the binding its request takes. A
 /// pair of the binding that names them asks each side's once and counts
 /// each under that binding's place. A pair of the other binding asks none
@@ -314,13 +292,13 @@ fn a_pair_under_a_match_asks_the_shadows_of_the_binding_its_request_takes() {
         assert_eq!(host.picked(&plain.decision), (0, 0), "{named:?}");
         assert_eq!(seen.asks(), [0, 0], "{named:?}: the other binding's");
         let none = BTreeMap::from([(at, [[0; 4]; 3])]);
-        assert_eq!(shadow_kinds(&host), none, "{named:?}");
+        assert_eq!(host.engine.pair_shadow_kinds(), none, "{named:?}");
 
         let shadowed = leased(&host, &sized(&host, &classes, own, false), now);
         assert_eq!(host.picked(&shadowed.decision), (0, 0), "{named:?}");
         assert_eq!(seen.asks(), [1, 1], "{named:?}");
         let counted = BTreeMap::from([(at, [[0, 1, 0, 0], [0, 1, 0, 0], [0; 4]])]);
-        assert_eq!(shadow_kinds(&host), counted, "{named:?}");
+        assert_eq!(host.engine.pair_shadow_kinds(), counted, "{named:?}");
     }
 }
 
@@ -335,12 +313,12 @@ fn a_pair_under_a_match_counts_its_shadows_under_its_own_binding() {
     let pairs = |n: u64| [[0, n, 0, 0], [0, n, 0, 0], [0; 4]];
     let _ = leased(&host, &sized(&host, &classes, LONG, false), now);
     let counted = BTreeMap::from([(0, pairs(1)), (1, pairs(0))]);
-    assert_eq!(shadow_kinds(&host), counted);
+    assert_eq!(host.engine.pair_shadow_kinds(), counted);
     for _ in 0..2 {
         let _ = leased(&host, &sized(&host, &classes, 9, false), now);
     }
     let counted = BTreeMap::from([(0, pairs(1)), (1, pairs(2))]);
-    assert_eq!(shadow_kinds(&host), counted);
+    assert_eq!(host.engine.pair_shadow_kinds(), counted);
     assert_eq!(seen.asks(), [3, 3]);
 }
 
@@ -384,7 +362,7 @@ fn a_decode_call_under_a_match_asks_the_shadow_of_the_binding_its_own_request_ta
         let [prefill, decode] = seen.asks();
         assert_eq!((prefill, decode), (before[0], before[1] + asked), "{row}");
         let at = u32::from(named[1]);
-        let [_, _, again] = shadow_kinds(&host)[&at];
+        let [_, _, again] = host.engine.pair_shadow_kinds()[&at];
         assert_eq!(again, [0, asked, 0, 0], "{row}");
     }
 }

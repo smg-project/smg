@@ -24,16 +24,20 @@ const SIDE_PICKERS: [(&str, &str); 2] = [
 
 /// The decisions that asked each side's shadow picker, the prefill's then
 /// the decode's.
-type Asked = [Arc<AtomicU64>; 2];
+pub(super) type Asked = [Arc<AtomicU64>; 2];
 
 /// How many decisions asked each side's shadow.
-fn asks_of(asked: &Asked) -> [u64; 2] {
+pub(super) fn asks_of(asked: &Asked) -> [u64; 2] {
     asked.each_ref().map(|asked| asked.load(Ordering::Relaxed))
 }
 
 /// A picker of a case's own under `rule`, as a catalog takes one: `asked`
 /// counts the decisions that ask it.
-fn takes(name: &'static str, rule: Rule, asked: Arc<AtomicU64>) -> impl Fn() -> Box<dyn Picker> {
+pub(super) fn takes(
+    name: &'static str,
+    rule: Rule,
+    asked: Arc<AtomicU64>,
+) -> impl Fn() -> Box<dyn Picker> {
     move || -> Box<dyn Picker> {
         Box::new(Takes {
             name,
@@ -51,7 +55,7 @@ fn takes(name: &'static str, rule: Rule, asked: Arc<AtomicU64>) -> impl Fn() -> 
 /// the decode. Each side `next` names is shadowed by a profile of the same
 /// stages under that side's own picker. `edit` has the document and the
 /// catalog before the document is applied.
-fn shadowing(
+pub(super) fn shadowing(
     (prefills, decodes, encoders): (usize, usize, usize),
     live: [Rule; 2],
     next: [Option<Rule>; 2],
@@ -119,7 +123,7 @@ fn asked(
 }
 
 /// [`asked`], for the request `asks` makes.
-fn asked_by(
+pub(super) fn asked_by(
     host: &Host,
     asks: &impl LendsLists,
     items: EncodeItems<'_>,
