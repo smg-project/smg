@@ -480,7 +480,11 @@ fn follows_the_opener(opener: u8, byte: u8) -> bool {
 /// request's, and its `stop` reaches Symphony as another finish than the model's own,
 /// `Other("stop")`, since a stop sequence never completes a call: a table's stop row closes the
 /// call it finds open at the model's stop alone (`symphony::Format::closes_at_stop`). A matched
-/// token id is the model's stop. The API's reason is `stop` either way.
+/// token id is the model's stop, with one exception this reads wrong: a single-token stop string
+/// that the gateway forwards to the engine as a stop id (`resolve_string_stops`, for SGLang and
+/// the token-only wires) comes back as that id, and reads as a stop sequence only where the stop
+/// decoder matched its text first; a special token `skip_special_tokens` hides reads as the
+/// model's stop. The API's reason is `stop` either way.
 pub(crate) fn engine_finish(
     reason: &str,
     matched_stop: Option<&serde_json::Value>,
