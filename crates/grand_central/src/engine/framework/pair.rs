@@ -450,13 +450,13 @@ impl Engine {
         // placed reads no fold here: an assignment's pass reads its own
         // ([`Self::assign`]).
         let prefill_fold = || self.row_tests[usize::from(prefill_index)];
-        // A side its rule places keeps what it reads of the key for the
-        // side's shadow, where the binding names one.
-        let keeps = binding.shadow.is_some();
         let mut prefill =
             if self.places_side(entry, prefill_index, PairSide::Prefill, &prefill_facts) {
+                // A side its rule places keeps what it reads of the key
+                // for the side's shadow, where the binding names one. The
+                // word is read here, so a pair under no rule reads none.
                 self.placed_prefill::<false>(
-                    (firsts, keeps),
+                    (firsts, binding.shadow.is_some()),
                     binding,
                     (prefill_index, prefill_profile),
                     &prefill_facts,
@@ -511,7 +511,7 @@ impl Engine {
                     self.places_side(entry, prefill_index, PairSide::Prefill, &prefill_facts);
                 prefill = if places {
                     self.placed_prefill::<false>(
-                        (false, keeps),
+                        (false, binding.shadow.is_some()),
                         binding,
                         (prefill_index, prefill_profile),
                         &prefill_facts,

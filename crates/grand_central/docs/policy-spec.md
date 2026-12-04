@@ -937,6 +937,9 @@ A binding of such a spec can name a `routing_key` in such a host too.
 A `single` binding of such a spec can name a `shadow`.
 [A shadow profile](#a-shadow-profile) says whose shadow decides behind a request there.
 
+A `pd-pair` binding of such a spec can name a `shadow` for each side.
+[A pair beside a match on the request](#a-pair-beside-a-match-on-the-request) says whose shadows a pair asks there.
+
 ### A pair beside a match on the request
 
 A binding under `pd-pair` or `epd` can state any of the four request fields.
@@ -996,6 +999,12 @@ Both pick their decode by `decode`.
 - A decode picked after its prefill is held to the labels of the binding its call's request takes.
   Where no binding takes that request, it is held to the labels of the first binding that names the model.
 
+- A `pd-pair` binding can name a `shadow` for a side there.
+  A pair's sides ask the shadows of the binding its request takes, and each count is that binding's.
+
+- A decode picked after its prefill asks the decode's shadow of the binding its call's request takes.
+  Where no binding takes that request, it asks the shadow of the first binding that names the model.
+
 - An SMG gateway states an encode request's prompt size, its headers and its caller.
   So a binding under `epd` matches on any of the four fields there.
 
@@ -1011,7 +1020,8 @@ In this build such a spec is refused where it holds one of these:
 | A `pd-pair` binding that says `override: allowed`, in a spec whose `pd-pair` bindings name a `canary`. | `bindings[N].override` |
 | A `pd-pair` or `epd` binding with a `routing_key`, in any host. | `bindings[N].routing_key` |
 | An `epd` binding with a `canary`, in any host. | `bindings[N].canary` |
-| A `pd-pair` or `epd` binding with a `shadow`, in any host. | `bindings[N].shadow` |
+| An `epd` binding with a `shadow`, in any host. | `bindings[N].shadow` |
+| A `pd-pair` side's `shadow` whose profile holds `prefix-affinity`, `warmup-slice` or `consistent-hash`, in any host. | `bindings[N].shadow.prefill` or `bindings[N].shadow.decode` |
 | Two bindings that can take one model's requests, under two plans. | `bindings[N].plan`, the later binding's |
 | Two such `pd-pair` bindings with two decode profiles, one of which names a `canary`. | `bindings[N].profiles.decode`, the later binding's |
 | Two such bindings with two `overload` blocks. | `bindings[N].overload`, the later binding's |
@@ -1778,8 +1788,13 @@ A `single` binding of a spec that [matches on a fact of the request](#what-a-mat
 - A shadow profile that holds `prefix-affinity` or `warmup-slice` is refused there by its path, `bindings[N].shadow`.
   No caller names such a shadow rows of its own.
 
-- A binding under `pd-pair` or `epd` cannot name a shadow there, in any host.
-  A pair's sides ask their shadows by the model alone.
+- A binding under `pd-pair` can name a shadow for a side there.
+  A pair's sides ask the shadows of the binding its request takes, and a decode picked after its prefill those of its call's own.
+  [A pair beside a match on the request](#a-pair-beside-a-match-on-the-request) has the rule.
+
+- Such a side's shadow that holds `prefix-affinity`, `warmup-slice` or `consistent-hash` is refused there by the side's path.
+
+- A binding under `epd` cannot name a shadow there, in any host.
 
 - `Engine::shadow`, which a host calls itself, answers none for a model whose first binding matches on such a fact.
 
