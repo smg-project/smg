@@ -493,3 +493,61 @@ fn a_ring_by_the_routing_key_decides_a_matched_frame_by_its_key() {
     }
     assert_eq!(turned.len(), 3, "a short frame's key places nothing");
 }
+
+/// A stock controller takes the profile whose hash ring places by the
+/// routing key on a pair's side, beside a match on the request. A long
+/// prompt's pair is the first binding's, whose decode side names that
+/// profile: every pair of one key takes one decode, and the keys have more
+/// than one. A short prompt's pair is the other binding's: its key places
+/// nothing, and its decodes take the turns.
+#[test]
+fn a_ring_on_a_pairs_decode_side_decides_a_matched_pairs_decode_by_its_key() {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{
+          "first":{"filter":["healthy"],"pick":"passthrough"},
+          "ring":{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"},
+          "turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"phase":["prefill","decode"],"prompt_tokens":{"min":1024}},
+           "plan":"pd-pair","profiles":{"prefill":"turns","decode":"ring"}},
+          {"match":{"phase":["prefill","decode"]},"plan":"pd-pair",
+           "profiles":{"prefill":"turns","decode":"turns"}},
+          {"profile":"first"}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(staged(&document, &catalog))
+        .expect("above the unbound start");
+    side_member(&store, &objects, "p0", Role::Prefill, None);
+    for n in 0..3 {
+        side_member(&store, &objects, &format!("d{n}"), Role::Decode, None);
+    }
+    let now = Instant::now();
+    // The decode of a pair whose first frame states a key and its prompt's
+    // size.
+    let decode = |n: u8, key: u64, tokens: u32| {
+        let mut frame = keyed(at_prefill(n, WireModes::NONE, None), key);
+        let facts = frame.facts.as_mut().expect("the case's frame has facts");
+        facts.prompt_tokens = tokens;
+        let decision = served_pair(&store, &objects, frame, GATEWAY, now);
+        pairs_of(&decision).first().map(|&(_, decode)| decode)
+    };
+    let mut owners = BTreeSet::new();
+    for key in 1..=8_u64 {
+        let id = u8::try_from(key).expect("a small key");
+        let owner = decode(id, key, 4_096);
+        assert!(owner.is_some(), "key {key}");
+        for turn in 1..=3 {
+            assert_eq!(decode(id + 16 * turn, key, 4_096), owner, "key {key}");
+        }
+        owners.insert(owner);
+    }
+    assert!(owners.len() > 1, "the keys have more than one owner");
+    let mut turned = BTreeSet::new();
+    for id in 100..=107 {
+        turned.extend(decode(id, 1, 8));
+    }
+    assert_eq!(turned.len(), 3, "a short pair's key places nothing");
+}

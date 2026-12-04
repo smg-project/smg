@@ -6964,7 +6964,10 @@ impl Order {
 
 /// The positions of the two profiles a request is placed by on a lent
 /// ring ([`Engine::ring_profiles`]): the one that decides it and a pair's
-/// decode profile, each where there is one.
+/// decode profile, each where there is one. For a model whose first
+/// binding asks a fact of the request the first is the model's one
+/// profile that reads a ring, a pair's decode profile where that side
+/// alone names it, and the second is none.
 pub(crate) type RingProfiles = (Option<usize>, Option<usize>);
 
 /// How a profile's scorers place a request by its heads on a lent ring
@@ -7427,6 +7430,13 @@ struct ByModel {
     /// lookup's miss asks the bindings by this list. Empty under every
     /// other document.
     asked: Box<[RequestMatch]>,
+    /// Whether a pair's decode profile reads a ring, under a document
+    /// that states a request field ([`Engine::match_requests`]). What
+    /// answers for a model's place on a lent ring reads a pair's decode
+    /// profile only then ([`Engine::asked_ring`]): under any other such
+    /// document its walk asks each binding's own profile alone, behind
+    /// this one word.
+    decode_rings: bool,
     /// Whether a miss answers the question of a model's decode profile by
     /// the first binding that names the model ([`Self::first_decoding`]):
     /// under a document that states a request field, until the engine is
@@ -7471,6 +7481,7 @@ impl ByModel {
             places: ids.iter().map(|&(_, at)| at).collect(),
             patterns: patterns.into_iter().map(|(at, _)| at).collect(),
             asked: Box::default(),
+            decode_rings: false,
             #[cfg(feature = "in-process")]
             decode_by_first: false,
         }
@@ -9418,12 +9429,13 @@ impl Engine {
     ///
     /// Where the model's first binding asks a fact of the request, no one
     /// binding answers, and the answer is the model's: the first profile
-    /// that reads a ring among the bindings of one profile its requests
-    /// can take ([`Self::asked_ring`]). The validator leaves such a
-    /// document one profile that reads a ring, by a request's heads or by
-    /// its routing value's text. So a request of the model that another
-    /// profile decides is stated its places by the same word, and reads
-    /// none: the profile named here is not said to decide the request.
+    /// that reads a ring among the bindings its requests can take, on a
+    /// side of a pair too ([`Self::asked_ring`]). The validator leaves
+    /// such a document one profile that reads a ring, by a request's
+    /// heads or by its routing value's text. So a request of the model
+    /// that another profile decides is stated its places by the same
+    /// word, and reads none: the profile named here is not said to decide
+    /// the request.
     pub(crate) fn ring_profiles(&self, model: &str, phase: Phase) -> RingProfiles {
         let Some((entry, own, _)) = self.resolve(model, phase) else {
             return self.asked_ring(model, phase);

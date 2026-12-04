@@ -256,7 +256,9 @@ It still calls the policy spec "the policy document".
 
 - In the standalone service, two profiles with `prefix-affinity` or `warmup-slice` for one model beside such a match, where both read rows of their own.
 
-- A routing key, a shadow or the `consistent-hash` profile on a `pd-pair` or an `epd` binding beside such a match.
+- A routing key or a shadow on a `pd-pair` or an `epd` binding beside such a match.
+
+- The `consistent-hash` profile on a side of a `pd-pair` binding that names a canary, beside such a match.
 
 - An admission's `mode: enforce` and a limit that is on in the standalone service, which runs an admission's lines under `log-only`: [the admission step](docs/admission.md) is the design.
 

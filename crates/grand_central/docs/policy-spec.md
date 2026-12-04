@@ -860,6 +860,11 @@ Every request of a model that can take the ring's profile is stated its places o
 A request that another profile decides reads none of them.
 A ring by the routing key places the key of the binding that takes the request.
 
+A `pd-pair` or an `epd` binding that names no canary may name the ring's profile on a side.
+A pair's side walks the ring from the place its request states, and an encode side places each item from where the item's text stands.
+On a pair's side the key of a ring by the routing key is a sessions rule's: such a binding states no routing key beside such a field.
+A request may name the ring's profile under such a binding that says `override: allowed`: the ring then places both sides of its pair.
+
 Such a spec holds its profiles that read who holds a prompt by model.
 Bindings of models that share no id can each name one.
 Two bindings that one model's requests can take can each name one too, where both read the same rows.
@@ -992,7 +997,7 @@ In this build such a spec is refused where it holds one of these:
 | What the spec holds | The refusal names |
 |---|---|
 | A side of either plan whose profile holds `prefix-affinity` or `warmup-slice`. | `bindings[N].profiles.prefill`, `bindings[N].profiles.decode` or `bindings[N].profiles.encode` |
-| A side of either plan whose profile holds `consistent-hash`, or such a side of either plan's `canary`. | `bindings[N].profiles.prefill`, `bindings[N].profiles.decode` or `bindings[N].profiles.encode`, or the same side under `bindings[N].canary` |
+| A side of either plan whose profile holds `consistent-hash`, where its binding names a `canary`, or such a side of that `canary`. | `bindings[N].profiles.prefill`, `bindings[N].profiles.decode` or `bindings[N].profiles.encode`, or the same side under `bindings[N].canary` |
 | A `pd-pair` binding that says `override: allowed`, in a spec whose `pd-pair` bindings name a `canary`. | `bindings[N].override` |
 | A `pd-pair` or `epd` binding with a `routing_key`, in any host. | `bindings[N].routing_key` |
 | An `epd` binding with a `canary`, in any host. | `bindings[N].canary` |

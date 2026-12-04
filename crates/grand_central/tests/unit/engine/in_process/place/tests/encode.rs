@@ -6,6 +6,7 @@ mod canary;
 mod limit;
 mod named;
 mod overriding;
+mod ring_by_request;
 mod rows;
 mod ruled;
 mod sessions;
