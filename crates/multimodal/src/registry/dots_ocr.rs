@@ -38,6 +38,12 @@ impl ModelProcessorSpec for DotsOcrSpec {
             .is_some_and(|model_type| model_type == "dots_ocr")
     }
 
+    /// The pad is the single token the serving engine's prompt updates
+    /// target, so a worker can expand it itself.
+    fn worker_expandable(&self, modality: Modality) -> bool {
+        matches!(modality, Modality::Image)
+    }
+
     /// The pad's text is the vocabulary's own for the configured id: the
     /// family's pad is not the `<|image_pad|>` of the Qwen-VL templates,
     /// which this vocabulary also holds under another id.
@@ -122,6 +128,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        encoder_inputs::ModelSpecificValue,
         registry::{test_helpers::*, ModelRegistry},
         types::ImageSize,
     };
@@ -183,6 +190,15 @@ mod tests {
         assert_eq!(replacements[0].tokens, vec![FAMILY_PAD as TokenId; 256]);
     }
 
+    /// Under worker-side processing the engine's processor expands the
+    /// image pad itself; the family serves no video and no audio.
+    #[test]
+    fn a_worker_expands_the_family_pad_itself() {
+        assert!(DotsOcrSpec.worker_expandable(Modality::Image));
+        assert!(!DotsOcrSpec.worker_expandable(Modality::Video));
+        assert!(!DotsOcrSpec.worker_expandable(Modality::Audio));
+    }
+
     /// The grids feed the vision tower alone: the language model's
     /// positions do not read them.
     #[test]
@@ -202,6 +218,15 @@ mod tests {
             processor.image_input_elements(448, 448),
             Some(32 * 32 * 3 * 14 * 14)
         );
+
+        let image = image::DynamicImage::ImageRgb8(image::RgbImage::new(448, 448));
+        let output = processor.preprocess(&[&image]).unwrap();
+        assert_eq!(output.encoder_input.shape(), &[32 * 32, 3 * 14 * 14]);
+        assert_eq!(output.feature_token_counts, vec![256]);
+        assert!(matches!(
+            output.model_specific.get("image_grid_thw"),
+            Some(ModelSpecificValue::IntTensor { data, .. }) if data == &[1, 32, 32]
+        ));
     }
 
     #[test]
