@@ -5961,7 +5961,8 @@ fn validate_max_long_side_pixel(value: Option<u32>) -> Result<(), MediaConnector
 /// An icon file is read as the PNG its chosen entry holds, when it holds one
 /// (`ico_png_entry`). AVIF is not decoded: no decoder for it is among the
 /// crate's dependencies, and such a file is refused with a typed error that
-/// names the format.
+/// names the format. OpenEXR, Radiance HDR and farbfeld are refused the same
+/// way: their decoders are left out of the build.
 ///
 /// `header_orientation` is the tag [`read_image_header`] read from these
 /// bytes, when the caller holds it: the JPEG path then applies it without
