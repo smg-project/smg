@@ -334,7 +334,7 @@ A side whose profile reads the hash ring is refused there too, the binding's own
 
 A binding of either plan matches by a tenant or a band under a host that states that fact, as a binding of one profile does.
 A sessions rule stands on a binding of either plan: each of a pair's decisions reads the rule of the binding its request takes, and so does an encode request's pass.
-A host that keys a request by its own binding takes rules of two keys there, and any other host holds a model's pair bindings to one key.
+A host that keys a request by its own binding takes rules of two keys there, and any other host holds a model's bindings of either plan to one key.
 
 ### 3.2 Two documents
 
