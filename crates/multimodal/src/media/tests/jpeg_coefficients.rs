@@ -89,7 +89,7 @@ fn a_jpeg_charges_the_frame_its_decode_reads_where_the_decoder_reports_another()
     bytes.extend_from_slice(&inner);
     bytes.extend_from_slice(&header(0xC0, 3)[2..]);
     assert_eq!(walked_jpeg_header(&bytes), None);
-    assert_eq!(header_of(&bytes).expect("header").0, (8, 8));
+    assert_eq!(header_of(&bytes).expect("header").size, (8, 8));
     assert_eq!(charged(&bytes), PIXELS + 4 * 8 * 9 * 128);
 }
 
@@ -107,13 +107,36 @@ fn a_capped_jpeg_charges_the_frame_its_decode_reads() {
     bytes.extend_from_slice(&inner);
     bytes.extend_from_slice(&header(0xC0, 3)[2..]);
     assert_eq!(walked_jpeg_header(&bytes), None);
-    let (size, _, color, _, _) = header_of(&bytes).expect("header");
-    assert_eq!((size, color), ((8, 8), image::ColorType::L8));
+    let header = header_of(&bytes).expect("header");
+    assert_eq!((header.size, header.color), ((8, 8), image::ColorType::L8));
     // The output and the scratch of the resize of the 64 by 64 frame.
     assert_eq!(
         charged_capped(&bytes, Some(40)),
         PIXELS + 40 * 40 * 3 + 64 * 40 * 16
     );
+}
+
+/// Where the frame the decoder reports and the frame the decode reads differ
+/// in shape, each term of the charge reads the larger of the two: the blocks a
+/// frame is padded to follow its sides, not its pixel count. Here a 64 by 64
+/// frame and one 1 pixel wide and 4000 high, each in turn inside the comment.
+#[test]
+fn a_jpeg_charges_each_term_the_larger_of_its_two_frames() {
+    let square = header(0xC0, 3);
+    let mut narrow = header(0xC0, 3);
+    narrow.splice(7..11, [0x0F, 0xA0, 0x00, 0x01]);
+    for (reported, read, size) in [(&square, &narrow, (64, 64)), (&narrow, &square, (1, 4000))] {
+        let inner = &reported[2..];
+        let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x06, b'J', b'F', b'I', b'F'];
+        bytes.extend_from_slice(&[0xFF, 0xFE, 0x00, 2 + inner.len() as u8]);
+        bytes.extend_from_slice(inner);
+        bytes.extend_from_slice(&read[2..]);
+        assert_eq!(walked_jpeg_header(&bytes), None);
+        assert_eq!(header_of(&bytes).expect("header").size, size);
+        // The pixels of the square frame; four components at the largest
+        // factors of the narrow one, 4 by 501 blocks each.
+        assert_eq!(charged(&bytes), PIXELS + 4 * 4 * 501 * 128);
+    }
 }
 
 /// Where the walk reads no frame of a narrow image, the charge still covers
