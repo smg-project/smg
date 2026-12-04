@@ -206,14 +206,15 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   An admission states pressure lines, rate limits or both.
   An SMG gateway and a host that links the library run one that is on.
   Under `mode: log-only` the engine judges and counts, and holds no request.
-  Under `log-only` a judged request books no part of a line ahead of its send.
+  Under `log-only` at the whole `share` a judged request books no part of a line ahead of its send.
+  At a `share` under 1 a request that passes keeps its part booked until its send.
   Under `enforce` it holds a request, where the host says it holds requests.
   An SMG gateway says so where it follows no controller: its routes keep a held request, with no byte sent, until its turn.
   Under a controller it refuses `enforce` by the mode's path, at its start and in a pushed spec.
   No load report reaches such a gateway, and no gateway reads a controller's turn yet.
   The standalone service refuses one that is on by its path.
   Every build refuses the plan `epd` beside one.
-  Beside a line it refuses a `share` under 1 with `log-only` and a `rule_placed: untold` sessions rule.
+  Beside a line it refuses a `rule_placed: untold` sessions rule.
   An SMG gateway and a host that links the library run a limit of one that is on, each request once at its first decision: a limit in `enforce` refuses a request over its budget, and one in `log-only` counts it.
   The standalone service refuses a limit that is on.
   No limit counts a response's tokens yet.

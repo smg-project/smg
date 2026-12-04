@@ -10,6 +10,15 @@
 //! decision's third answer, a queue ticket, names it to the host, which
 //! waits for the ticket's turn and places the request again with it.
 //!
+//! **Under `log-only`** a request of a held band takes the same step and
+//! no ticket. Where an admission that holds requests sends it to the file
+//! of tickets, it is counted `would-hold` and decided at once with no part
+//! booked. At a pool that holds no worker it passes with nothing booked,
+//! as that file answers it. Under an admission that keeps a booking
+//! ([`Hold::keeps`]) a pass books its part and holds it to its send, as
+//! the next paragraph says. One at the whole `share` judges the part by
+//! the booking's own rule and books nothing ([`Lines::fits`]).
+//!
 //! **A booking's end.** A request that passes stays in each line's use
 //! until its send is counted there. Ahead of its decision the part is its
 //! step's own ([`Booking`]), which ends it at its drop: a decision that
@@ -29,7 +38,7 @@
 //! the profile would make such a side: the validator refuses that rule
 //! beside an admission that is on, so no request of this build meets one.
 //!
-//! **Who is asked.** A document one of whose admissions holds requests
+//! **Who is asked.** A document one of whose admissions keeps a booking
 //! sends a made single request here behind the judge every admission's
 //! request passes ([`admitted::judge`]), and a pair of a band it holds at
 //! the pair's entry ([`super::pair::decided`]). A request is asked once a
@@ -37,12 +46,16 @@
 //! booked, as a retry does. The placing calls alone take a ticket
 //! back. A request that its host decides by a maker of its
 //! own passes the same step, and that call hands no ticket back: such a
-//! host gives up each ticket it is answered. A document none of whose
-//! admissions holds requests runs none of it.
+//! host gives up each ticket it is answered. A request of an admission
+//! that keeps no booking is judged by the step inside that judge, and is
+//! decided on the road every other request takes. A pair at an entry
+//! that issues no lease is asked under `log-only` alone, and its booking
+//! ends at once ([`admitted::pair_unleased`]).
 //!
 //! [`Tickets::admit`]: super::tickets::Tickets::admit
 //! [`Targets::book`]: crate::engine::decision::Targets::book
 //! [`Admitted::record`]: crate::engine::framework::admission::Admitted::record
+//! [`Hold::keeps`]: crate::engine::framework::admission::Hold::keeps
 
 use std::{
     sync::Arc,
@@ -53,7 +66,7 @@ use smg_worker::load::state::LoadSnapshot;
 
 use super::{
     admitted, binding_labels,
-    place::{first_ask, Made},
+    place::{first_ask, Made, Ticket},
     tickets::{self, Asked},
     Loaded, PoolMembers,
 };
@@ -159,7 +172,7 @@ impl Booking<'_> {
 }
 
 /// The admission step of the request `facts` state under `lines`, the
-/// lines of an admission that holds its band and holds requests, ahead of
+/// lines of an admission that holds its band, in either mode, ahead of
 /// its decision: `booked_on` are the pools its part books, a single
 /// request's one or a pair's prefills and decodes, and `late` is the
 /// request as the engine's own call made it, which names the ticket its
@@ -177,39 +190,110 @@ impl Booking<'_> {
 /// later decision is asked here as any other. An ask that its host
 /// states as made again, with no ticket, passes by the same test: the
 /// request was asked here at its first ask.
-fn step<'m>(
+///
+/// Under `log-only` the same judgment counts and holds nothing. A request
+/// that does not pass is counted `would-hold` and decided at once, with
+/// no part booked: no ticket is issued, and none is taken back. At a pool
+/// that holds no worker it passes with nothing booked, as the file of
+/// tickets answers it under `enforce` ([`Lines::unstaffed`]). An
+/// admission that keeps no booking judges the part by the booking's own
+/// rule and books nothing ([`Lines::fits`]).
+///
+/// `keeps` is the admission's own word ([`Hold::keeps`]), as the caller
+/// read it: each of the four callers stands on one side of it. The step
+/// is in line there, so each holds the road of its side alone: one step
+/// in the source. The judge of an admission that keeps no booking runs
+/// the judgment and the count, and a road that keeps a booking holds no
+/// instruction of that judgment. The road through the file of tickets is
+/// out of line ([`filed`]).
+///
+/// [`Hold::keeps`]: crate::engine::framework::admission::Hold::keeps
+#[inline(always)]
+pub(super) fn step<'m>(
     own: Loaded<'_, '_>,
     lines: &'m Arc<Lines>,
     facts: &RequestFacts<'_>,
     booked_on: u8,
     late: Option<&Made<'_, '_>>,
     now: Instant,
+    keeps: bool,
 ) -> Step<'m> {
+    debug_assert_eq!(
+        keeps,
+        lines.hold().keeps(),
+        "the caller read the lines' word"
+    );
     if facts.attempt != 0 || !first_ask(late) {
         return Step::Go;
     }
-    let carried = late.and_then(Made::ticket);
+    // An admission that keeps no booking is under `log-only`.
+    let enforce = keeps && lines.hold().enforce;
+    // An admission under `log-only` issued no ticket, and takes none back.
+    let carried = late.and_then(Made::ticket).filter(|_| enforce);
     let part = Part::of(facts);
-    let passed = |booked: Option<(Part, u8)>| {
-        if carried.is_none() {
-            lines.count(facts.priority, Judged::Passed);
-        }
-        let Some((part, pools)) = booked else {
-            return Step::Go;
-        };
-        let booking = Booking { lines, part, pools };
-        if lines.prices_sends() {
-            return Step::Booked(booking);
-        }
-        // A part that weighs on no line is no booking: no count of sends
-        // would end it, so it ends here, at the value's drop.
-        Step::Go
-    };
     // No line is crossed and no ticket waits: the request books its part
-    // where it fits, and takes no lock.
-    if carried.is_none() && lines.open() && lines.book(part, booked_on) {
-        return passed(Some((part, booked_on)));
+    // where it fits, and takes no lock. An admission that keeps no booking
+    // is judged by the booking's own rule, and writes no sum.
+    if carried.is_none() && lines.open() {
+        let booked = keeps && lines.book(part, booked_on);
+        if booked || (!keeps && lines.fits(part, booked_on)) {
+            return passed(lines, facts, true, booked.then_some((part, booked_on)));
+        }
     }
+    if !enforce {
+        // No ticket under `log-only`: the count says what the file of
+        // tickets would answer, and the request is decided at once. That
+        // file passes a request at a pool that holds no worker, with
+        // nothing booked.
+        if lines.unstaffed() {
+            return passed(lines, facts, true, None);
+        }
+        lines.count(facts.priority, Judged::WouldHold);
+        return Step::Go;
+    }
+    filed(own, lines, facts, (part, booked_on), carried, now)
+}
+
+/// The step's answer to a request that passes: `booked` is the part that
+/// stands booked for it and the pools it stands on, and `counted` says
+/// whether the pass is counted. A pass at a ticket's turn is not: it is
+/// the ticket's.
+#[inline(always)]
+fn passed<'m>(
+    lines: &'m Arc<Lines>,
+    facts: &RequestFacts<'_>,
+    counted: bool,
+    booked: Option<(Part, u8)>,
+) -> Step<'m> {
+    if counted {
+        lines.count(facts.priority, Judged::Passed);
+    }
+    let Some((part, pools)) = booked else {
+        return Step::Go;
+    };
+    let booking = Booking { lines, part, pools };
+    if lines.prices_sends() {
+        return Step::Booked(booking);
+    }
+    // A part that weighs on no line is no booking: no count of sends
+    // would end it, so it ends here, at the value's drop.
+    Step::Go
+}
+
+/// The step's road through the engine's file of tickets, under `enforce`:
+/// a line is crossed, a ticket waits, the part did not fit, or the
+/// request comes back at its ticket's turn (`carried`). `part` is the
+/// request's, with the pools it books. Out of line: the step's first rows
+/// stand in line at its callers without it.
+#[inline(never)]
+fn filed<'m>(
+    own: Loaded<'_, '_>,
+    lines: &'m Arc<Lines>,
+    facts: &RequestFacts<'_>,
+    (part, booked_on): (Part, u8),
+    carried: Option<Ticket>,
+    now: Instant,
+) -> Step<'m> {
     let asked = Asked {
         admission: lines.name(),
         model: facts.model,
@@ -238,7 +322,7 @@ fn step<'m>(
         }))
     };
     match own.tickets.admit(&asked, &**lines, own.document, now) {
-        tickets::Admitted::Passed { booked } => passed(booked),
+        tickets::Admitted::Passed { booked } => passed(lines, facts, carried.is_none(), booked),
         tickets::Admitted::Held {
             id,
             max_wait_micros,
@@ -262,7 +346,7 @@ fn step<'m>(
 }
 
 /// The decision of a made single request that `lines` hold, the lines of
-/// an admission that holds requests ([`admitted::judge`]): its admission
+/// an admission that keeps a booking ([`admitted::judge`]): its admission
 /// step, and behind a pass the decision every request of such a document
 /// takes ([`binding_labels::decide`]). A request that books its part is
 /// decided here, so that its booking is kept behind its pick
@@ -287,7 +371,7 @@ pub(super) fn single<'a>(
     now: Instant,
     said: &mut Option<Shadowed>,
 ) -> Decision {
-    let booking = match step(own, lines, &request.facts, FIRST, late, now) {
+    let booking = match step(own, lines, &request.facts, FIRST, late, now, true) {
         Step::Go => None,
         Step::Answer(decision) => return decision,
         Step::Booked(booking) => Some(booking),
@@ -304,7 +388,7 @@ pub(super) fn single<'a>(
 /// its two sides: what the pair's entry does with the answer
 /// ([`super::pair::decided`]). `late` is the pair's request as the
 /// engine's own call made it. A pair no admission holds, and one whose
-/// admission counts and holds nothing, is decided as ever: the pair's
+/// admission keeps no booking, is decided as ever: the pair's
 /// entry judges such a pair itself, ahead of its decision
 /// ([`admitted::pair`]).
 pub(super) fn pair<'m>(
@@ -316,7 +400,9 @@ pub(super) fn pair<'m>(
     now: Instant,
 ) -> Step<'m> {
     match admitted::held_by(own, facts, &sides, loads, now) {
-        Some(lines) if lines.hold().enforce => step(own, lines, facts, FIRST | DECODES, late, now),
+        Some(lines) if lines.hold().keeps() => {
+            step(own, lines, facts, FIRST | DECODES, late, now, true)
+        }
         _ => Step::Go,
     }
 }

@@ -1,4 +1,11 @@
-//! The parts an admission under `enforce` books on its pressure lines.
+//! The parts an admission books on its pressure lines.
+//!
+//! **Which admission keeps a booking** ([`Hold::keeps`]): one under
+//! `enforce`, and one under `log-only` whose document states a `share`
+//! under 1, so that its count reads what `enforce` would hold. Under
+//! `log-only` at the whole share a part is judged by the booking's own
+//! rule with nothing booked ([`Lines::fits`]): requests that arrive
+//! together are each judged against the same room.
 //!
 //! A request of a held band that passes books its part on every line of
 //! its pools at once ([`Lines::book`]): one request and its prompt's
@@ -46,6 +53,18 @@ pub(crate) struct Hold {
     /// The range a refusal's retry hint is drawn from, in seconds
     /// (`retry_after_s`).
     pub(crate) retry_after_s: (u16, u16),
+}
+
+impl Hold {
+    /// Whether a part that passes stays booked until its send: under
+    /// `enforce`, and under `log-only` at a `share` under 1. Such an
+    /// admission's document hears the words of its leases that end a
+    /// booking, which every request of the document pays for. Under
+    /// `log-only` at the whole share a part is judged with nothing
+    /// booked ([`Lines::fits`]), and the document pays none of it.
+    pub(crate) fn keeps(&self) -> bool {
+        self.enforce || self.share < 1.0
+    }
 }
 
 impl Lines {
@@ -133,17 +152,36 @@ impl Lines {
     /// what it added since the workers' reports, sent, booked or tried,
     /// stays under that share of the limit less what the reports hold. A
     /// part over a line's whole limit fits where the line stands at or
-    /// under its reopen mark, as under `log-only` ([`Self::fits`]). A line
+    /// under its reopen mark, and under its limit. A line
     /// found at its limit is marked crossed here, where it counts a
-    /// worker.
+    /// worker: the next request then reads the latch alone. A pool that a
+    /// restate left with nobody has no room either, and no request marks
+    /// it: that crossing is its pass's word, and its first counted worker
+    /// ends it.
     pub(crate) fn book(&self, part: Part, pools: u8) -> bool {
         of_pools(&self.tried, pools).for_each(|sums| sums.add(part));
-        let holds = self.latch.load(Relaxed) & CROSSED == 0 && self.holds_booked(part, pools);
+        let holds = self.latch.load(Relaxed) & CROSSED == 0 && self.holds_booked(part, pools, true);
         if holds {
             of_pools(&self.booked, pools).for_each(|sums| sums.add(part));
         }
         of_pools(&self.tried, pools).for_each(|sums| sums.end(part));
         holds
+    }
+
+    /// Whether `part` would stand booked on the lines of `pools`, by
+    /// [`Self::book`]'s own rule, with nothing tried and nothing booked:
+    /// the judgment of an admission that keeps no booking
+    /// ([`Hold::keeps`]). It writes no sum, so requests that arrive
+    /// together are each judged against the same room. A line found at
+    /// its limit is marked crossed, as a booking marks it.
+    ///
+    /// No part is ever tried or booked on such an admission's lines, so
+    /// the sums of both are not read. In line at the step, whose caller
+    /// settles which admission it serves: a road that keeps a booking
+    /// holds none of it.
+    #[inline(always)]
+    pub(crate) fn fits(&self, part: Part, pools: u8) -> bool {
+        self.latch.load(Relaxed) & CROSSED == 0 && self.holds_booked(part, pools, false)
     }
 
     /// Ends a booking of `part` on the lines of `pools`.
@@ -160,10 +198,24 @@ impl Lines {
         requests as f64 * rule.terms.sent_requests + tokens as f64 * rule.terms.sent_tokens
     }
 
+    /// The sends counted to a line's pool since its workers' restates:
+    /// all that this host added to a line no part is booked on
+    /// ([`Self::added`], less the booked parts).
+    fn sent(&self, rule: &LineRule) -> f64 {
+        let since = &self.since[rule.pool];
+        let (requests, tokens) = (since.requests.load(Acquire), since.tokens.load(Acquire));
+        requests as f64 * rule.terms.sent_requests + tokens as f64 * rule.terms.sent_tokens
+    }
+
     /// Whether every line holds with `part` booked on the lines of
-    /// `pools`, as [`Self::book`] says it: the part stands among the
-    /// tried ones.
-    fn holds_booked(&self, part: Part, pools: u8) -> bool {
+    /// `pools`. `own` says whether the part stands among the tried ones,
+    /// as [`Self::book`] puts it there. Where it does not
+    /// ([`Self::fits`]), the part is counted beside what the line holds,
+    /// and no tried or booked part is read: the lines hold none. In line
+    /// at its two callers, each with its own word settled: one rule in
+    /// the source, and the booking's road reads no word of the other.
+    #[inline(always)]
+    fn holds_booked(&self, part: Part, pools: u8, own: bool) -> bool {
         let mut holds = true;
         for (rule, sums) in self.rules.iter().zip(&self.sums) {
             // A line of a pool the request books nothing on reads no part.
@@ -177,24 +229,40 @@ impl Lines {
             // held and the limit as one restate left the two
             // ([`Self::used`]). A part moves on by an add to the next
             // station ahead of its end at the one it leaves.
-            let tried = self.tried(rule);
-            let added = self.added(rule);
+            let (tried, added) = if own {
+                (self.tried(rule), self.added(rule))
+            } else {
+                (0.0, self.sent(rule))
+            };
             let (held, limit) = sums.whole();
             // The line's use, as the judge reads it: no tried part.
             let used = held + added;
             let full = used >= limit;
-            // The mark is a counted line's, as the judge's is
-            // ([`Self::fits`]): an empty pool's crossing is its pass's.
+            // The mark is a counted line's: its limit is above zero. A mark
+            // stored behind an empty line's first worker would hold that
+            // line to its reopen mark: an empty pool's crossing is its
+            // pass's.
             if full && limit > 0.0 && !sums.crossed.swap(true, Relaxed) {
-                // The close releases the mark, as the judge's does: a
-                // pass whose open writes over it reads the flag set.
+                // The close releases the mark: a pass whose open writes
+                // over this close reads the flag set behind it.
                 self.latch.fetch_or(CROSSED, Release);
             }
             holds &= !full
                 && if asked > limit {
-                    used + tried - asked <= rule.reopen * limit
+                    // The parts that the other requests try.
+                    let others = if own {
+                        used + tried - asked
+                    } else {
+                        used + tried
+                    };
+                    others <= rule.reopen * limit
                 } else {
-                    added + tried <= self.hold.share * (limit - held)
+                    let with = if own {
+                        added + tried
+                    } else {
+                        added + tried + asked
+                    };
+                    with <= self.hold.share * (limit - held)
                 };
         }
         holds
@@ -234,19 +302,19 @@ impl Bookings {
 }
 
 impl Admitted {
-    /// Whether an admission of the document holds requests (`mode:
-    /// enforce`): such a document takes the release of a lease, which
-    /// ends a booking.
+    /// Whether an admission of the document keeps a booking
+    /// ([`Hold::keeps`]): such a document takes the release of a lease,
+    /// which ends a booking.
     pub(crate) fn holds(&self) -> bool {
         self.held_bands().is_some()
     }
 
-    /// The bands that the document's admissions which hold requests hold,
-    /// as one range over each one's, both ends inclusive: `None` where no
-    /// admission holds requests. A request of a band outside the range is
-    /// held by none of them.
+    /// The bands that the document's admissions which keep a booking hold
+    /// ([`Hold::keeps`]), as one range over each one's, both ends
+    /// inclusive: `None` where no admission keeps one. A request of a band
+    /// outside the range books on none of them.
     pub(crate) fn held_bands(&self) -> Option<(i32, i32)> {
-        let holding = self.admissions.iter().filter(|of| of.hold.enforce);
+        let holding = self.admissions.iter().filter(|of| of.hold.keeps());
         let bands = holding.map(|of| of.bands);
         bands.reduce(|(least, most), (low, high)| (least.min(low), most.max(high)))
     }

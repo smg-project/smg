@@ -13,11 +13,10 @@
 //!
 //! What this build does not run is noted by its path, behind the checks
 //! of the admissions' shape and of what they ask of a host
-//! ([`check_admissions`](super::admission::check_admissions)): a `share`
-//! under 1 beside `log-only`, a line that reads a signal, an admission
-//! under the plan `epd`, one on a binding that lists labels, one whose
-//! bindings keep two counts of sends on one side, and one beside a
-//! sessions rule that keeps its picks from the profile.
+//! ([`check_admissions`](super::admission::check_admissions)): an
+//! admission under the plan `epd`, one whose bindings keep two counts of
+//! sends on one side, and one beside a sessions rule that keeps its picks
+//! from the profile.
 //!
 //! An admission's limits are built here too, each with its budget by the
 //! admission's `share` and in its own mode. The words of a line are asked
@@ -58,13 +57,6 @@ const SECOND_TALLY: &str = "an admission that is on, whose bindings' profiles of
 /// admission's lines count sends. They would read none of them.
 const ON_BESIDE_UNTOLD: &str =
     "an admission that is on, beside a `sessions.rule_placed` of `untold`";
-
-/// What this build lacks under a `share` below 1 beside `log-only`: the
-/// judge of that mode reads no share. The step that holds requests reads
-/// it (`mode: enforce`): it keeps what this host added to a line apart
-/// from what the reports state, and a share is a part of the room
-/// between the two.
-const SHARE_UNDER_ONE: &str = "an admission that is on under `log-only`, whose `share` is under 1";
 
 /// Whether `binding` names the admission `name`.
 fn names(binding: &BindingSpec, name: &str) -> bool {
@@ -108,10 +100,6 @@ pub(super) fn admitted_of(
         let at = At::new(format!("admissions.{name}"));
         let lined = !admission.lines.is_empty();
         let enforce = admission.mode == AdmissionMode::Enforce;
-        // A limit's budget is its amount by the share: the lack is a line's.
-        if lined && !enforce && admission.share < 1.0 {
-            deferred.note(at.field("share"), SHARE_UNDER_ONE);
-        }
         for (place, binding) in &named {
             let path = || format!("bindings[{place}].admission");
             if binding.plan == Some(PlanName::Epd) {
