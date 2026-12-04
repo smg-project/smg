@@ -207,6 +207,22 @@ pub enum FrameSampling {
         max_frames: usize,
         rate_max_frames: usize,
     },
+    /// [`Self::UpTo`], then, when that kept every frame of the clip, the
+    /// HY4-VL reference video processor's own `sample_frames` at the
+    /// configured rate over those frames (`hy_v4_frame_indices`): `floor(n /
+    /// fps x rate)` frames, at least `segment_min_frames`, at most
+    /// `segment_max_frames` and never more than the clip has, each the
+    /// midpoint of its segment of the clip, duplicates kept. vLLM hands that
+    /// processor the loader's frames and lets it resample exactly when the
+    /// loader took them all (`do_sample_frames`), and keeps a longer clip's
+    /// loader picks as they are. A request's rate is the loader's here
+    /// ([`VideoFetchConfig::loader_fps`]), as vLLM passes it to the loader
+    /// and leaves the processor its own rate.
+    UpToThenSegments {
+        max_frames: usize,
+        segment_min_frames: usize,
+        segment_max_frames: usize,
+    },
     /// `trunc(duration x rate)` frames, at most `max_frames`, by a walk over
     /// the clip that takes one frame each time the stream's clock reaches the
     /// next instant `1 / (temporal_patch_size x rate)` seconds on, up to the
@@ -279,6 +295,18 @@ impl FrameSampling {
                 max_frames,
                 rate_max_frames,
             },
+            (
+                Self::UpToThenSegments {
+                    segment_min_frames,
+                    segment_max_frames,
+                    ..
+                },
+                Some(budget),
+            ) => Self::UpToThenSegments {
+                max_frames: if budget == 0 { usize::MAX } else { budget },
+                segment_min_frames,
+                segment_max_frames,
+            },
             (sampling, _) => sampling,
         }
     }
@@ -293,6 +321,7 @@ impl FrameSampling {
             self,
             Self::UpTo { .. }
                 | Self::UpToThenRate { .. }
+                | Self::UpToThenSegments { .. }
                 | Self::RateWalk { .. }
                 | Self::SteppedGroups { .. }
                 | Self::EvenRounded
@@ -313,8 +342,9 @@ pub struct VideoFetchConfig {
     pub sampling: FrameSampling,
     /// The rate stated for the engine's default video loader, which takes
     /// the smaller of its frame count and `floor(duration x rate)`, and one
-    /// frame at least: read by [`FrameSampling::UpTo`] alone, where it lowers
-    /// the frame budget and never raises it. `None`, the default, keeps the
+    /// frame at least: read by [`FrameSampling::UpTo`] and
+    /// [`FrameSampling::UpToThenSegments`] alone, where it lowers the frame
+    /// budget and never raises it. `None`, the default, keeps the
     /// budget alone, and so does a rate of zero or below, which the loader
     /// does not read.
     pub loader_fps: Option<f64>,
@@ -2260,6 +2290,15 @@ pub fn sampled_frame_indices(total_frames: usize, fps: f64, cfg: VideoFetchConfi
             fps,
             cfg,
         ),
+        FrameSampling::UpToThenSegments { max_frames, .. } => resampled_after_loader(
+            up_to_frame_indices(
+                total_frames,
+                rate_bounded_budget(max_frames, total_frames, fps, cfg.loader_fps),
+            ),
+            total_frames,
+            fps,
+            cfg,
+        ),
         FrameSampling::RateWalk {
             max_frames,
             temporal_patch_size,
@@ -2521,6 +2560,16 @@ fn loader_frames(
             fps,
             cfg,
         ),
+        FrameSampling::UpToThenSegments { max_frames, .. } => resampled_after_loader(
+            loader_frame_indices(
+                claimed,
+                visible,
+                rate_bounded_budget(max_frames, total_frames, fps, cfg.loader_fps),
+            ),
+            total_frames,
+            fps,
+            cfg,
+        ),
         FrameSampling::EvenRounded if visible == 0 => Vec::new(),
         FrameSampling::EvenRounded => read_before_the_end(
             sampled_frame_indices(total_frames, fps, cfg),
@@ -2534,9 +2583,10 @@ fn loader_frames(
     (total_frames, picks)
 }
 
-/// The loader's `picks` of a clip of `total_frames` at `fps`, resampled by
-/// [`glm5_next_frame_indices`] at `cfg.sample_fps` when the sampling is
-/// [`FrameSampling::UpToThenRate`] and the loader kept every frame; the
+/// The loader's `picks` of a clip of `total_frames` at `fps`, resampled at
+/// `cfg.sample_fps` by the processor's own rule when the loader kept every
+/// frame: [`glm5_next_frame_indices`] under [`FrameSampling::UpToThenRate`],
+/// [`hy_v4_frame_indices`] under [`FrameSampling::UpToThenSegments`]; the
 /// picks as they are otherwise, and for a clip whose rate is unknown.
 fn resampled_after_loader(
     picks: Vec<usize>,
@@ -2544,16 +2594,75 @@ fn resampled_after_loader(
     fps: f64,
     cfg: VideoFetchConfig,
 ) -> Vec<usize> {
-    let FrameSampling::UpToThenRate {
-        rate_max_frames, ..
-    } = cfg.sampling
-    else {
-        return picks;
-    };
     if picks.len() != total_frames {
         return picks;
     }
-    glm5_next_frame_indices(total_frames, fps, cfg.sample_fps, rate_max_frames).unwrap_or(picks)
+    let resampled = match cfg.sampling {
+        FrameSampling::UpToThenRate {
+            rate_max_frames, ..
+        } => glm5_next_frame_indices(total_frames, fps, cfg.sample_fps, rate_max_frames),
+        FrameSampling::UpToThenSegments {
+            segment_min_frames,
+            segment_max_frames,
+            ..
+        } => hy_v4_frame_indices(
+            total_frames,
+            fps,
+            cfg.sample_fps,
+            segment_min_frames,
+            segment_max_frames,
+        ),
+        _ => None,
+    };
+    resampled.unwrap_or(picks)
+}
+
+/// The size of [`hy_v4_frame_indices`]' pass: `floor(total_frames / fps x
+/// target_fps)`, at least `min_frames`, at most `max_frames` and never more
+/// than the clip has. `0` for a clip with no frames or an unknown rate.
+fn hy_v4_frame_count(
+    total_frames: usize,
+    fps: f64,
+    target_fps: f64,
+    min_frames: usize,
+    max_frames: usize,
+) -> usize {
+    if total_frames == 0 || !(fps.is_finite() && fps > 0.0) {
+        return 0;
+    }
+    let desired = (total_frames as f64 / fps * target_fps).floor() as usize;
+    total_frames.min(min_frames.max(max_frames.min(desired)))
+}
+
+/// `HYV4VLVideoProcessor.sample_frames` (vLLM's HY4-VL processor) over a clip
+/// of `total_frames` at `fps`, at `target_fps`: [`hy_v4_frame_count`] frames,
+/// the `i`-th the midpoint `min((round(segment x i) + round(segment x (i +
+/// 1))) // 2, n - 1)` of its segment, `segment = (n - 1) / count`, rounding
+/// half to even as numpy does; duplicates kept, as the processor indexes the
+/// frames with them. A `min_frames` of zero reads as one. `None` when the clip
+/// has no frames or its rate is unknown, which the reference refuses.
+fn hy_v4_frame_indices(
+    total_frames: usize,
+    fps: f64,
+    target_fps: f64,
+    min_frames: usize,
+    max_frames: usize,
+) -> Option<Vec<usize>> {
+    let count = hy_v4_frame_count(total_frames, fps, target_fps, min_frames.max(1), max_frames);
+    if count == 0 {
+        return None;
+    }
+    let last = total_frames - 1;
+    let segment = last as f64 / count as f64;
+    Some(
+        (0..count)
+            .map(|i| {
+                let start = (segment * i as f64).round_ties_even() as usize;
+                let end = (segment * (i + 1) as f64).round_ties_even() as usize;
+                ((start + end) / 2).min(last)
+            })
+            .collect(),
+    )
 }
 
 /// The target size of the rate pass before deduplication and temporal padding.
@@ -2950,6 +3059,27 @@ fn managed_loader_pick_records(total_frames: usize, fps: f64, cfg: VideoFetchCon
             max_frames,
             rate_max_frames,
         ),
+        FrameSampling::UpToThenSegments {
+            max_frames,
+            segment_min_frames,
+            segment_max_frames,
+        } => {
+            let loader_picks = up_to_frame_count(
+                total_frames,
+                rate_bounded_budget(max_frames, total_frames, fps, cfg.loader_fps),
+            );
+            if loader_picks == total_frames {
+                loader_picks.saturating_add(hy_v4_frame_count(
+                    total_frames,
+                    fps,
+                    cfg.sample_fps,
+                    segment_min_frames.max(1),
+                    segment_max_frames,
+                ))
+            } else {
+                loader_picks
+            }
+        }
         FrameSampling::EvenRounded if total_frames > 0 => {
             even_rounded_frame_count(total_frames, fps, cfg)
         }
@@ -3015,6 +3145,7 @@ fn ensure_probed_video_picks_fit(
             cfg.sampling,
             FrameSampling::UpTo { .. }
                 | FrameSampling::UpToThenRate { .. }
+                | FrameSampling::UpToThenSegments { .. }
                 | FrameSampling::EvenRounded
         ) {
         let claimed = probed.container_frames.unwrap_or(0);

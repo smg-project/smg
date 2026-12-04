@@ -182,8 +182,9 @@ fn default_loader_reads(entry: &str) -> bool {
 /// samplers that never followed the loader keep their rule, so the engine
 /// starts as before. Which rules reach a spec depends on whose loader it
 /// follows: the engine's default loader, which samples up to a frame budget
-/// ([`FrameSampling::UpTo`]; [`FrameSampling::UpToThenRate`] takes that
-/// loader's frames and resamples them), reads the environment variable and the
+/// ([`FrameSampling::UpTo`]; [`FrameSampling::UpToThenRate`] and
+/// [`FrameSampling::UpToThenSegments`] take that loader's frames and resample
+/// them), reads the environment variable and the
 /// kwargs [`default_loader_reads`] names; a loader the engine registers for a
 /// processor class reads every flag kwarg the launcher reports and never the
 /// environment variable, which names the default loader alone, so a
@@ -211,9 +212,9 @@ fn loader_rule_conflict(
 ) -> Option<String> {
     let rule = rule?;
     let reaches_the_spec = |entry: &&str| match sampling {
-        FrameSampling::UpTo { .. } | FrameSampling::UpToThenRate { .. } => {
-            default_loader_reads(entry)
-        }
+        FrameSampling::UpTo { .. }
+        | FrameSampling::UpToThenRate { .. }
+        | FrameSampling::UpToThenSegments { .. } => default_loader_reads(entry),
         FrameSampling::EvenRounded
         | FrameSampling::RateWalk { .. }
         | FrameSampling::SteppedGroups { .. } => entry.trim().starts_with(LOADER_FLAG_RULE),

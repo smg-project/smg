@@ -2895,3 +2895,199 @@ fn opencv_admits_a_larger_bgr_frame_even_when_the_rgb_output_fits() {
     assert_eq!(usage.peak, peak);
     assert_eq!(usage.pick_records, pick_bytes);
 }
+
+fn up_to_then_segments_cfg(sample_fps: f64) -> VideoFetchConfig {
+    VideoFetchConfig {
+        sample_fps,
+        sampling: FrameSampling::UpToThenSegments {
+            max_frames: 32,
+            segment_min_frames: 4,
+            segment_max_frames: 100,
+        },
+        ..VideoFetchConfig::default()
+    }
+}
+
+/// vLLM's default loader keeps 32 evenly spread frames of a clip longer than
+/// that and hands them to the HY4-VL processor with `do_sample_frames`
+/// false, so a 60 s clip at 8 fps gives the loader's 32 frames, not the
+/// processor's 2 fps rule over the whole clip (120 frames, over its 100).
+#[test]
+fn up_to_then_segments_keeps_the_loader_picks_of_a_long_clip() {
+    let cfg = up_to_then_segments_cfg(2.0);
+    // numpy's `linspace(0, 479, 32, dtype=int)`.
+    let loader = vec![
+        0, 15, 30, 46, 61, 77, 92, 108, 123, 139, 154, 169, 185, 200, 216, 231, 247, 262, 278, 293,
+        309, 324, 339, 355, 370, 386, 401, 417, 432, 448, 463, 479,
+    ];
+    assert_eq!(sampled_frame_indices(480, 8.0, cfg), loader);
+    assert_eq!(loader_frames(480, 480, 8.0, cfg), (480, loader.clone()));
+    let selection =
+        FrameSelection::from_metadata(metadata(Some(8.0), Some(480)), cfg).expect("selection");
+    assert_eq!(selection.frame_indices, loader);
+}
+
+/// A clip the loader keeps whole is resampled by the processor's own rule:
+/// segment midpoints at the processor's rate, at least four frames.
+#[test]
+fn up_to_then_segments_resamples_a_clip_the_loader_kept_whole() {
+    let cfg = up_to_then_segments_cfg(2.0);
+    assert_eq!(sampled_frame_indices(20, 10.0, cfg), vec![2, 7, 12, 16]);
+    assert_eq!(
+        sampled_frame_indices(32, 8.0, cfg),
+        vec![2, 6, 10, 14, 17, 21, 25, 29]
+    );
+    // Thirty seconds at 1 fps ask for 60 frames, capped at the clip's 30;
+    // the midpoints repeat a frame where segments are shorter than one.
+    let mut every_frame: Vec<usize> = (0..29).collect();
+    every_frame.insert(15, 14);
+    assert_eq!(sampled_frame_indices(30, 1.0, cfg), every_frame);
+    assert_eq!(
+        FrameSelection::from_metadata(metadata(Some(10.0), Some(20)), cfg)
+            .expect("selection")
+            .frame_indices,
+        vec![2, 7, 12, 16]
+    );
+}
+
+/// A container claiming one frame more than it can decode keeps its claim, so
+/// the loader reads one frame fewer than the clip's length and the processor
+/// does not resample; a claim two frames too long gives way to the visible
+/// count, which the loader then reads whole.
+#[test]
+fn up_to_then_segments_leaves_a_clip_one_frame_short_alone() {
+    let cfg = up_to_then_segments_cfg(2.0);
+    assert_eq!(
+        loader_frames(21, 20, 10.0, cfg),
+        (21, (0..20).collect::<Vec<_>>())
+    );
+    let one_short = VideoMetadata {
+        container_frames: Some(21),
+        ..metadata(Some(10.0), Some(20))
+    };
+    assert_eq!(
+        FrameSelection::from_metadata(one_short, cfg)
+            .expect("selection")
+            .frame_indices,
+        (0..20).collect::<Vec<_>>()
+    );
+    assert_eq!(loader_frames(22, 20, 10.0, cfg), (20, vec![2, 7, 12, 16]));
+}
+
+/// A request's rate is the loader's: it lowers the loader's budget, and a
+/// clip it leaves whole is still resampled at the processor's own rate.
+#[test]
+fn up_to_then_segments_reads_a_request_rate_as_the_loaders() {
+    let cfg = |loader_fps| VideoFetchConfig {
+        loader_fps,
+        ..up_to_then_segments_cfg(2.0)
+    };
+    assert_eq!(sampled_frame_indices(20, 10.0, cfg(Some(1.0))), vec![0, 19]);
+    assert_eq!(loader_frames(20, 20, 10.0, cfg(Some(1.0))).1, vec![0, 19]);
+    assert_eq!(
+        sampled_frame_indices(10, 5.0, cfg(Some(5.0))),
+        vec![1, 3, 5, 8]
+    );
+}
+
+#[test]
+fn up_to_then_segments_takes_the_engine_budget_and_admits_both_lists() {
+    let segments = |max_frames| FrameSampling::UpToThenSegments {
+        max_frames,
+        segment_min_frames: 4,
+        segment_max_frames: 100,
+    };
+    assert_eq!(segments(32).with_frame_budget(Some(16)), segments(16));
+    assert_eq!(
+        segments(32).with_frame_budget(Some(0)),
+        segments(usize::MAX)
+    );
+    assert_eq!(segments(32).with_frame_budget(None), segments(32));
+    assert!(segments(32).follows_the_loader());
+
+    // Twenty loader picks and the four midpoints share the budget.
+    let cfg = up_to_then_segments_cfg(2.0);
+    let probed = metadata(Some(10.0), Some(20));
+    let bytes = (20 + 4) * PICK_RECORD_BYTES;
+    let limited = limited_video_budget(bytes - 1);
+    assert!(matches!(
+        ensure_probed_video_picks_fit(probed, cfg, Some(&limited)),
+        Err(MediaConnectorError::InputBudgetExhausted(_))
+    ));
+    let budget = limited_video_budget(bytes);
+    ensure_probed_video_picks_fit(probed, cfg, Some(&budget)).unwrap();
+    assert_eq!(budget.usage.lock().unwrap().pick_records, bytes);
+}
+
+/// Every expected list below is the reference `sample_frames` formula
+/// (`np.round` included) evaluated in Python.
+#[test]
+fn hy_v4_frame_indices_picks_segment_midpoints_at_the_reference_rate() {
+    // 240 frames at 24 fps sampled at 2 fps: floor(240 / 24 x 2) = 20 picks,
+    // segment 239 / 20 = 11.95.
+    assert_eq!(
+        hy_v4_frame_indices(240, 24.0, 2.0, 4, 100).unwrap(),
+        vec![
+            6, 18, 30, 42, 54, 66, 78, 90, 102, 114, 125, 137, 149, 161, 173, 185, 197, 209, 221,
+            233
+        ]
+    );
+    // A fractional count floors: floor(29 / 10 x 2) = floor(5.8) = 5.
+    assert_eq!(
+        hy_v4_frame_indices(29, 10.0, 2.0, 4, 100).unwrap(),
+        vec![3, 8, 14, 19, 25]
+    );
+    // A fractional container rate: floor(7 / 29.97 x 2) = 0, raised to 4.
+    assert_eq!(
+        hy_v4_frame_indices(7, 29.97, 2.0, 4, 100).unwrap(),
+        vec![1, 2, 3, 5]
+    );
+}
+
+#[test]
+fn hy_v4_frame_indices_round_half_to_even() {
+    // Segment 5 / 2 = 2.5 rounds to 2, so the picks are 1 and 3, not 1 and 4.
+    assert_eq!(
+        hy_v4_frame_indices(6, 24.0, 2.0, 2, 100).unwrap(),
+        vec![1, 3]
+    );
+    // Segment 0.5 rounds to 0: both picks are frame 0.
+    assert_eq!(
+        hy_v4_frame_indices(2, 2.0, 2.0, 1, 100).unwrap(),
+        vec![0, 0]
+    );
+    // Segment 1.5 rounds to 2.
+    assert_eq!(
+        hy_v4_frame_indices(4, 24.0, 2.0, 2, 100).unwrap(),
+        vec![1, 2]
+    );
+    // Segment 10 / 4 = 2.5 again, reached through the frame floor.
+    assert_eq!(
+        hy_v4_frame_indices(11, 24.0, 2.0, 4, 100).unwrap(),
+        vec![1, 3, 6, 9]
+    );
+}
+
+#[test]
+fn hy_v4_frame_indices_clamp_the_count() {
+    // floor(10000 / 24 x 2) = 833 is capped at 100.
+    let capped = hy_v4_frame_indices(10_000, 24.0, 2.0, 4, 100).unwrap();
+    assert_eq!(capped.len(), 100);
+    assert_eq!((capped[0], capped[49], capped[99]), (50, 4950, 9949));
+    // floor(8 / 24 x 2) = 0 is raised to 4.
+    assert_eq!(
+        hy_v4_frame_indices(8, 24.0, 2.0, 4, 100).unwrap(),
+        vec![1, 3, 4, 6]
+    );
+    // A clip shorter than the floor gives its own length, the last frame
+    // repeated.
+    assert_eq!(
+        hy_v4_frame_indices(3, 24.0, 2.0, 4, 100).unwrap(),
+        vec![0, 1, 1]
+    );
+    // No frames or an unusable rate: the reference refuses.
+    assert_eq!(hy_v4_frame_indices(0, 24.0, 2.0, 4, 100), None);
+    assert_eq!(hy_v4_frame_indices(240, 0.0, 2.0, 4, 100), None);
+    assert_eq!(hy_v4_frame_indices(240, -1.0, 2.0, 4, 100), None);
+    assert_eq!(hy_v4_frame_indices(240, f64::NAN, 2.0, 4, 100), None);
+}
