@@ -7532,6 +7532,7 @@ dependencies = [
  "smg",
  "smg-auth",
  "smg-external-router",
+ "smg-gateway-api",
  "smg-grand-central",
  "smg-grpc-client",
  "smg-mcp",
