@@ -1057,17 +1057,17 @@ const SHADOW_OUTSIDE_THE_SINGLE_PHASE: &str = "apiVersion: smg.policy/v1\nprofil
 /// is taken from a push as a start takes it: this gateway states every
 /// request's tenant, and its registry reads the tenant of a request from
 /// then on. A spec that matches by a tenant key no request of this gateway
-/// resolves to is refused as a start refuses it, by the table's judge. The
-/// controller holds the gateway's words, and the spec before stands. The
-/// answer is one over the stock table and over a host's own.
+/// resolves to is refused as a start refuses it, by what the table says of
+/// a caller. The controller holds the gateway's words, and the spec before
+/// stands. The answer is one over the stock table and over a host's own.
 ///
 /// A spec whose shadow by one profile stands outside the `single` phase is
-/// refused the same, in the words a start refuses it by: the table's judge
-/// says them at a push too.
+/// refused the same, in the words a start refuses it by: the check over the
+/// table says them at a push too.
 ///
-/// A judge the host's table brought stays ahead of the gateway's: a pushed
-/// spec it refuses is refused in the host's words, and the gateway's own
-/// refusal stands behind it.
+/// A judge the host's table brought stays ahead of what the gateway's table
+/// says: a pushed spec it refuses is refused in the host's words, and the
+/// gateway's own refusal stands behind it.
 ///
 /// The controller here is the stock one: it takes such a spec from its
 /// file and pushes it.
@@ -1147,7 +1147,7 @@ async fn a_push_meets_the_starts_check(own: Option<StageRegistry>, judged: bool)
         let standing = in_force(&app);
 
         // The tenant header is not trusted here, so no request resolves to
-        // a `header:` key: the judge of the gateway's table refuses the
+        // a `header:` key: the check over the gateway's table refuses the
         // spec, and the controller holds its words.
         std::fs::write(file.path(), matching_the_tenant("header:acme"))
             .expect("the next spec is written");
@@ -1160,7 +1160,7 @@ async fn a_push_meets_the_starts_check(own: Option<StageRegistry>, judged: bool)
 
         // A shadow by one profile outside the `single` phase: this gateway
         // would load it and never run it. Its start refuses such a spec,
-        // and the judge of its table refuses the push in the same words.
+        // and the check over its table refuses the push in the same words.
         std::fs::write(file.path(), SHADOW_OUTSIDE_THE_SINGLE_PHASE)
             .expect("the spec with the shadow is written");
         let shadows = |acks: &[GatewayAckRow]| match acks {
@@ -1174,8 +1174,9 @@ async fn a_push_meets_the_starts_check(own: Option<StageRegistry>, judged: bool)
         );
         assert_eq!(in_force(&app), standing);
 
-        // A judge the host's table brought is asked ahead of the gateway's
-        // at a push too: the controller holds the host's words.
+        // A judge the host's table brought is asked ahead of what the
+        // gateway's table says, at a push too: the controller holds the
+        // host's words.
         if judged {
             std::fs::write(file.path(), matching_the_tenant("auth:held"))
                 .expect("the spec the host refuses is written");

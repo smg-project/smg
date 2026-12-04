@@ -203,6 +203,44 @@ fn a_canary_by_tenants_reads_the_tenant_a_frame_states() {
     }
 }
 
+/// A controller's catalog says no word of what a caller can be, and none
+/// of the phase a lone request is asked at: the controller checks no
+/// caller, and a frame names its own phase. So the validator asks nothing
+/// more over it. It takes a tenant of any text, a band of any numbers, a
+/// canary of any tenant, and a shadow whose binding leaves the `single`
+/// phase out, as it did before a catalog could say either word.
+#[test]
+fn a_controllers_catalog_says_no_word_of_a_caller_or_of_a_lone_requests_phase() {
+    let served = Controller::served_catalog(StageRegistry::builtin());
+    let print = format!("{served:?}");
+    for unsaid in [
+        "resolves_callers: false",
+        "asks_singles_at_the_single_phase: false",
+    ] {
+        assert!(print.contains(unsaid), "{unsaid}: {print}");
+    }
+    let answered = |bindings: &str| {
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1",
+                "profiles":{{"live":{{"pick":"random"}},"next":{{"pick":"random"}}}},
+                "bindings":[{bindings}]}}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&text).expect("a policy document");
+        document.validate_in(&served, &[]).err()
+    };
+    for bindings in [
+        r#"{"match":{"model":"*","tenant":"acme"},"profile":"live"}"#,
+        r#"{"match":{"model":"*","priority":{"min":1,"max":99}},"profile":"live"}"#,
+        r#"{"match":{"model":"*"},"profile":"live","canary":{"profile":"next","tenants":["acme"]}}"#,
+        concat!(
+            r#"{"match":{"model":"*","phase":["decode"]},"profile":"live","shadow":"next"},"#,
+            r#"{"match":{"model":"*"},"profile":"live"}"#
+        ),
+    ] {
+        assert_eq!(answered(bindings), None, "{bindings}");
+    }
+}
+
 /// A canary's decision is a live one at a controller: the lease of its
 /// pick is filed, and the canary profile's stage hears the issue under the
 /// store's hold of the file's turn, as a stage of the binding's own

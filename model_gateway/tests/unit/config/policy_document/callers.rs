@@ -313,7 +313,7 @@ fn the_catalog_says_what_this_gateway_states_of_a_caller() {
 }
 
 /// A `match.priority` whose `min` is above its `max` holds no band either.
-/// The gateway's judge leaves it to the document's own check, which names
+/// The gateway's answer leaves it to the document's own check, which names
 /// the bound that is wrong.
 #[test]
 fn an_inverted_priority_range_is_refused_by_the_documents_own_check() {
@@ -331,9 +331,9 @@ fn an_inverted_priority_range_is_refused_by_the_documents_own_check() {
     }
 }
 
-/// A judge the host's own table brings stays, ahead of the gateway's: a
-/// spec the host refuses is refused in the host's words, and one it takes
-/// still meets the gateway's check of a caller.
+/// A judge the host's own table brings stays, ahead of what the gateway's
+/// table says: a spec the host refuses is refused in the host's words, and
+/// one it takes still meets the gateway's check of a caller.
 #[test]
 fn a_hosts_own_judge_is_asked_ahead_of_the_gateways() {
     let hosts = |spec: &PolicySpec| match spec.generation {

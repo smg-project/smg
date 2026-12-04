@@ -775,6 +775,11 @@ The table can also carry the program's own judge of a document (`StageRegistry::
 The check asks the judge first, at every door that validates over the table, and answers a refusal of the judge's as its own.
 A judge builds no stage.
 
+A table can say two things more of its program, and the check asks each behind the judge and ahead of the document's content.
+One is what a caller of the program's requests can be (`StageRegistry::resolving_callers`): the check refuses a binding's tenant, a canary's tenant or a priority band that no request of the program has, in the program's own reason.
+The other is that the program asks a single request at the `single` phase alone (`StageRegistry::asking_singles_at_the_single_phase`): the check refuses a shadow by one profile on a binding whose phase list leaves `single` out.
+A table that says neither is asked nothing.
+
 **[built]** One default method is shown, `balances_load_against_affinity`: a scorer of a program's own that weighs load against affinity must answer it, because a pair's lift rests on it.
 A scorer that answers yes places a request by who holds the prompt's beginning, and a gate of its own bounds where it sends the request by the workers' load: `prefix-affinity` moves a request off that worker once it is loaded well past the others.
 Under a binding that steers, a pair's prefill profile with such a scorer is decided with the overload filter lifted, so a prompt stays on the prefill that holds its beginning while that worker is over its thresholds.
@@ -4779,8 +4784,9 @@ The shed word reaches no request today.
 Under a controller the gateway polls no load and builds a followed worker with no overload threshold, so it judges none overloaded, and the block's `enabled` has no reader there.
 
 A pushed document is not made from the gateway's own settings, and it is checked over the start's table.
-The table's judge refuses a shadow profile on a single request's binding whose match leaves the `single` phase out: the gateway would load it and never run it.
-So a push of such a document is refused in a start's words.
+That table says the gateway asks a single request at the `single` phase alone.
+So the check refuses a shadow profile on a single request's binding whose match leaves the `single` phase out: the gateway would load it and never run it.
+A push of such a document is refused in a start's words.
 The gateway's own engine keeps the document it ran, and the controller decides under the new one, until it pushes a document the gateway takes.
 The controller logs the refusal, and its spec read call lists it.
 

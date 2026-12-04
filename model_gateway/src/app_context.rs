@@ -887,7 +887,7 @@ impl AppContextBuilder {
         // words. The engine is started last, from the document that was
         // checked here. A host's table is made the gateway's first, with
         // this gateway's own words (`RouterConfig::stage_table`): it lends
-        // its ring, states a request's caller and judges a caller's match.
+        // its ring, states a request's caller and says what a caller can be.
         let policy_stages = policy_stages.map(|own| router_config.stage_table(Some(own)));
         let policy = Self::policy_in_force(&router_config, policy_stages.as_ref())?;
         // The maker of every later spec takes the very table that check
