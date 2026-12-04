@@ -45,6 +45,8 @@ struct FakeLaunch {
     closed: Option<mpsc::Sender<()>>,
     /// The reason the first process answers in place of its ready frame, where the case fails it.
     refusal: Option<&'static str>,
+    /// How long a later process takes before its ready frame.
+    ready_delay: Duration,
 }
 
 impl FakeLaunch {
@@ -57,6 +59,7 @@ impl FakeLaunch {
             gate: None,
             closed: None,
             refusal: None,
+            ready_delay: Duration::ZERO,
         }
     }
 }
@@ -103,7 +106,15 @@ impl Launch for FakeLaunch {
             Script::default()
         };
         let gate = self.gate.clone();
-        thread::spawn(move || fake_child(&ready, script, gate, requests, replies, &end));
+        let delay = if first {
+            Duration::ZERO
+        } else {
+            self.ready_delay
+        };
+        thread::spawn(move || {
+            thread::sleep(delay);
+            fake_child(&ready, script, gate, requests, replies, &end);
+        });
         Ok(Channel {
             writer: Box::new(Writer(request_writer, self.closed.clone())),
             reader: Box::new(reply_reader),
@@ -225,6 +236,35 @@ fn a_query_of_the_names_behind_a_failed_start_takes_the_start() {
         2,
         "the render takes the process the query started"
     );
+}
+
+/// The names a request is prepared by come from ONE read with the start's bound: a read behind
+/// a start slower than the exchange bound waits for it and reads the names of that process.
+#[test]
+fn a_read_of_the_names_behind_a_slow_start_waits_for_it() {
+    let mut launch = FakeLaunch::new(Script::default());
+    launch.parameters = vec!["continue_final_message", "enable_thinking"];
+    launch.refusal = Some("ValueError: the code is in another repository");
+    launch.ready_delay = Duration::from_millis(300);
+    let launches = Arc::clone(&launch.launches);
+    let timing = Timing {
+        exchange: Duration::from_millis(50),
+        ..TIMING
+    };
+    let renderer = PythonChatRenderer::start(Box::new(launch), timing, &WIDE).unwrap();
+    thread::scope(|scope| {
+        let starter = scope.spawn(|| renderer.declares("continue_final_message"));
+        while launches.load(Ordering::SeqCst) < 2 {
+            thread::yield_now();
+        }
+        assert!(
+            renderer.declares("continue_final_message"),
+            "behind the start that runs"
+        );
+        assert!(renderer.thinking_key().is_some());
+        assert!(starter.join().unwrap());
+    });
+    assert_eq!(launches.load(Ordering::SeqCst), 2);
 }
 
 /// Every template call of a tokenizer whose checkpoint loaded a Python method renders through

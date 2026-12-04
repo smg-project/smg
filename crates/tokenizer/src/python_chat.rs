@@ -448,21 +448,24 @@ impl PythonChatRenderer {
         self.shared.signature.get().is_some()
     }
 
-    /// Whether the Python method declares a keyword. The chat stage prepares a request by these
-    /// names before it renders, so where no process has reported them yet (a failed start), the
-    /// first query past the restart wait takes the start, as a render would; inside the wait the
-    /// method declares none. `**kwargs` alone is insufficient for synthesized controls: some
-    /// tokenizers reject unknown keys.
-    pub(crate) fn declares(&self, name: &str) -> bool {
+    /// The method's keywords. The chat stage prepares a request by them before it renders, so
+    /// where no process has reported them yet (a failed start), ONE wait for the process with the
+    /// start's bound: behind a start that runs, until it ends; past the restart wait, this read
+    /// takes the start, as a render would; inside the wait, none.
+    fn names(&self) -> Option<&Signature> {
         let shared = &self.shared;
         if shared.signature.get().is_none() {
-            if let Ok(process) = blocking(|| shared.take(Instant::now() + shared.timing.exchange)) {
+            if let Ok(process) = blocking(|| shared.take(Instant::now() + shared.timing.startup)) {
                 shared.give_back(Some(process));
             }
         }
-        shared
-            .signature
-            .get()
+        shared.signature.get()
+    }
+
+    /// Whether the Python method declares a keyword. `**kwargs` alone is insufficient for
+    /// synthesized controls: some tokenizers reject unknown keys.
+    pub(crate) fn declares(&self, name: &str) -> bool {
+        self.names()
             .is_some_and(|signature| signature.parameters.contains(name))
     }
 
@@ -476,9 +479,10 @@ impl PythonChatRenderer {
     }
 
     pub(crate) fn thinking_key(&self) -> Option<ThinkingKeyName> {
+        let signature = self.names()?;
         [ThinkingKeyName::Thinking, ThinkingKeyName::EnableThinking]
             .into_iter()
-            .find(|key| self.declares(key.as_kwarg()))
+            .find(|key| signature.parameters.contains(key.as_kwarg()))
     }
 
     /// Render a single text conversation using the loaded Python tokenizer.
