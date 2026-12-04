@@ -1,5 +1,3 @@
-#[cfg(feature = "heif")]
-use std::sync::Once;
 use std::{
     collections::HashSet,
     io::Write,
@@ -5963,30 +5961,6 @@ fn validate_max_long_side_pixel(value: Option<u32>) -> Result<(), MediaConnector
     Ok(())
 }
 
-/// Registers optional image format decoding hooks with the `image` crate once per process.
-///
-/// Under the optional `heif` feature, installs HEIF, HEIC, and AVIF hooks backed by
-/// `libheif-rs` (see `crates/multimodal/README.md` for dependencies and licensing); otherwise
-/// a no-op.
-fn ensure_image_decoders_registered() {
-    #[cfg(feature = "heif")]
-    {
-        static REGISTER_HEIF_DECODERS: Once = Once::new();
-        REGISTER_HEIF_DECODERS.call_once(heif::register_decoding_hooks);
-    }
-}
-
-/// Opens an `image::ImageReader` over `bytes` with guessed format after registering any
-/// optional decoding hooks.
-fn open_image_reader(
-    bytes: &[u8],
-) -> Result<image::ImageReader<std::io::Cursor<&[u8]>>, MediaConnectorError> {
-    ensure_image_decoders_registered();
-    image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(MediaConnectorError::Io)
-}
-
 /// Rejects degenerate zero-dimension images before allocating or invoking `read_image`.
 fn reject_zero_dimensions(
     width: u32,
@@ -6095,7 +6069,9 @@ pub(crate) fn decode_frame_bytes(
                 None => match decode_heif(bytes) {
                     Some(result) => result?,
                     None => {
-                        let reader = open_image_reader(bytes)?;
+                        let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+                            .with_guessed_format()
+                            .map_err(MediaConnectorError::Io)?;
                         let format = reader.format();
                         let is_png = format == Some(image::ImageFormat::Png);
                         let is_bmp = format == Some(image::ImageFormat::Bmp);
@@ -6787,7 +6763,9 @@ fn read_header_parts(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
             heif_peak_decode_bytes: Some(info.peak_decode_bytes),
         });
     }
-    let reader = open_image_reader(bytes)?;
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(MediaConnectorError::Io)?;
     let format = reader.format();
     // A JPEG's header is walked first. Where every segment of it keeps the
     // rules its decoder parses by, the walk states what that decoder would

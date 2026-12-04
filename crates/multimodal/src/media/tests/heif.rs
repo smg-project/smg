@@ -445,14 +445,10 @@ fn heif_feature_enforces_dimension_and_memory_limits() {
     let (has_hevc, _has_av1) = available_codecs();
 
     for (label, bytes) in [("heic", SAMPLE_HEIC), ("avif", SAMPLE_AVIF)] {
-        // Strict dimension limit must fail in `set_limits` regardless of codec availability.
-        let mut decoder = open_image_reader(bytes)
-            .and_then(|reader| reader.into_decoder().map_err(MediaConnectorError::Image))
-            .unwrap_or_else(|e| panic!("{label} into_decoder: {e}"));
+        // Strict dimension limit must fail before decoding regardless of codec availability.
         let mut dim_limits = image::Limits::default();
         dim_limits.max_image_width = Some(4);
-        let err = decoder
-            .set_limits(dim_limits)
+        let err = heif::decode_into_pool_with_limits(bytes, dim_limits)
             .expect_err("width exceeding max_image_width must be rejected");
         assert!(
             matches!(
@@ -463,22 +459,11 @@ fn heif_feature_enforces_dimension_and_memory_limits() {
             "{label} dimension limit: expected DimensionError, got {err:?}"
         );
 
-        // Tight `max_alloc` propagates into `HeifContext` security limits (`max_image_size_pixels`
-        // and memory caps), rejecting in `libheif` before codec lookup regardless of whether
-        // codecs are installed.
-        let mut decoder = open_image_reader(bytes)
-            .and_then(|reader| reader.into_decoder().map_err(MediaConnectorError::Image))
-            .unwrap_or_else(|e| panic!("{label} into_decoder for max_alloc: {e}"));
-        let mut mem_limits = image::Limits::default();
-        mem_limits.max_alloc = Some(1);
-        decoder
-            .set_limits(mem_limits)
-            .unwrap_or_else(|e| panic!("{label} set_limits(max_alloc=1): {e}"));
-        let total = usize::try_from(decoder.total_bytes())
-            .unwrap_or_else(|e| panic!("{label} total_bytes: {e}"));
-        let mut buf = vec![0u8; total];
-        let err = decoder
-            .read_image(&mut buf)
+        // Allocation limit smaller than the packed 8x8 RGB destination (192 B) must be refused
+        // by `limits.reserve` before calling `libheif`.
+        let mut reserve_limits = image::Limits::default();
+        reserve_limits.max_alloc = Some(1);
+        let err = heif::decode_into_pool_with_limits(bytes, reserve_limits)
             .expect_err("1-byte allocation cap must reject decode");
         assert!(
             matches!(
@@ -486,7 +471,7 @@ fn heif_feature_enforces_dimension_and_memory_limits() {
                 image::ImageError::Limits(ref limit)
                     if limit.kind() == LimitErrorKind::InsufficientMemory
             ),
-            "{label} memory limit: expected InsufficientMemory, got {err:?}"
+            "{label} reserve limit: expected InsufficientMemory, got {err:?}"
         );
         let mapped = MediaConnectorError::Image(err);
         assert_eq!(mapped.fault(), MediaFault::Client, "{label} limit fault");
@@ -495,29 +480,46 @@ fn heif_feature_enforces_dimension_and_memory_limits() {
             MediaErrorCode::TooLarge,
             "{label} limit code"
         );
+
+        // Allocation limit larger than the 192 B destination but smaller than libheif's own
+        // padded plane allocation must pass `limits.reserve` and then be refused by `libheif`
+        // `SecurityLimits` (`SecurityLimitExceeded` -> `ImageError::Limits`).
+        let mut heif_mem_limits = image::Limits::default();
+        heif_mem_limits.max_alloc = Some(200);
+        let err = heif::decode_into_pool_with_limits(bytes, heif_mem_limits)
+            .expect_err("tight libheif security limit must reject decode");
+        assert!(
+            matches!(
+                err,
+                image::ImageError::Limits(ref limit)
+                    if limit.kind() == LimitErrorKind::InsufficientMemory
+            ),
+            "{label} libheif security limit: expected InsufficientMemory, got {err:?}"
+        );
+        let mapped = MediaConnectorError::Image(err);
+        assert_eq!(
+            mapped.fault(),
+            MediaFault::Client,
+            "{label} heif limit fault"
+        );
+        assert_eq!(
+            mapped.code(),
+            MediaErrorCode::TooLarge,
+            "{label} heif limit code"
+        );
     }
 
     // Exact output dimension bounds (`8x8`) must allow a cropped HEIC whose coded plane is larger
     // (`SAMPLE_HEIC` has a 64x64 HEVC `ispe` plane cropped via `clap` to 8x8 output).
-    let mut decoder = open_image_reader(SAMPLE_HEIC)
-        .and_then(|reader| reader.into_decoder().map_err(MediaConnectorError::Image))
-        .unwrap_or_else(|e| panic!("heic boundary into_decoder: {e}"));
     let mut exact_limits = image::Limits::default();
     exact_limits.max_image_width = Some(8);
     exact_limits.max_image_height = Some(8);
-    decoder
-        .set_limits(exact_limits)
-        .unwrap_or_else(|e| panic!("heic exact output dimension limits must succeed: {e}"));
-    let total = usize::try_from(decoder.total_bytes())
-        .unwrap_or_else(|e| panic!("heic boundary total_bytes: {e}"));
-    let mut buf = vec![0u8; total];
     if has_hevc {
-        decoder
-            .read_image(&mut buf)
+        let decoded = heif::decode_into_pool_with_limits(SAMPLE_HEIC, exact_limits)
             .unwrap_or_else(|e| panic!("cropped HEIC must decode under exact 8x8 limits: {e}"));
+        assert_eq!((decoded.width(), decoded.height()), (8, 8));
     } else {
-        let err = decoder
-            .read_image(&mut buf)
+        let err = heif::decode_into_pool_with_limits(SAMPLE_HEIC, exact_limits)
             .expect_err("missing HEVC codec must return an error cleanly");
         assert_client_image_error(MediaConnectorError::Image(err), "heic exact limits");
     }
@@ -631,15 +633,15 @@ fn heif_feature_reserves_padded_libheif_planes_and_conversion_peak() {
             let img = heif_lib
                 .decode(&handle, ColorSpace::Rgb(RgbChroma::Rgb), Some(opts))
                 .unwrap_or_else(|e| panic!("{label} decode: {e}"));
-            let actual_plane_bytes = img
-                .planes()
-                .interleaved
-                .expect("interleaved RGB plane")
-                .data
-                .len();
+            let plane = img.planes().interleaved.expect("interleaved RGB plane");
+            assert_eq!(
+                plane.stride, 192,
+                "{label} 8x8 RGB plane stride should match libheif 64-px rounded_size * 3"
+            );
             assert!(
-                expected_peak >= actual_plane_bytes + dest_rgb_bytes,
-                "{label} reservation ({expected_peak}) must cover live libheif plane ({actual_plane_bytes}) + destination ({dest_rgb_bytes})"
+                expected_peak >= plane.data.len() + dest_rgb_bytes,
+                "{label} reservation ({expected_peak}) must cover live libheif plane ({}) + destination ({dest_rgb_bytes})",
+                plane.data.len()
             );
         }
         eight_bit_peaks.push(expected_peak);

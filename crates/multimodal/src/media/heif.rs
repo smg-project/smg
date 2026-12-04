@@ -1,93 +1,43 @@
-//! Custom `image::ImageDecoder` implementation backed by `libheif-rs`.
+//! HEIF/HEIC/AVIF header inspection and decoding backed by `libheif-rs`.
 //!
-//! Replaces `libheif-rs`'s built-in `image` integration to fix three issues:
+//! Decodes directly into `media`'s buffer pool rather than going through `libheif-rs`'s built-in
+//! `image` integration:
 //! - Always converts >8-bit (10/12-bit) HEIF/HEIC/AVIF samples to full-range 8-bit via
 //!   `DecodingOptions::set_convert_hdr_to_8bit(true)` instead of returning unscaled `Rgb16`/`Rgba16`.
 //! - Copies planar `planes.y` for monochrome (`L8`) images instead of requiring `planes.interleaved`.
 //! - Applies `image::Limits` to `HeifContext`'s `SecurityLimits` both before container parsing
-//!   and in [`image::ImageDecoder::set_limits`].
+//!   and before decoding.
+//! - Defers pooled destination allocation until after `LibHeif::decode` frees its decoded source
+//!   and color-conversion intermediate planes.
 
-use std::{
-    error::Error,
-    io::{Cursor, Seek as _, SeekFrom},
-};
+use std::{error::Error, io::Cursor};
 
 use image::{
     error::{DecodingError, ImageFormatHint, LimitError, LimitErrorKind},
-    hooks::{register_decoding_hook, register_format_detection_hook, GenericReader},
-    ColorType, DynamicImage, GrayImage, ImageDecoder, ImageError, ImageResult, LimitSupport,
-    Limits, RgbImage, RgbaImage,
+    ColorType, DynamicImage, GrayImage, ImageError, ImageResult, LimitSupport, Limits, RgbImage,
+    RgbaImage,
 };
 use libheif_rs::{
     Chroma, ColorSpace, DecodingOptions, HeifContext, HeifError, HeifErrorCode, HeifErrorSubCode,
     Image, ImageHandle, LibHeif, RgbChroma, SecurityLimits, StreamReader,
 };
 
-/// 16-byte mask matching ISOBMFF `ftyp` box type (bytes 4..8) and major brand (bytes 8..12)
-/// while ignoring the box size (bytes 0..4) and minor version (bytes 12..16).
-const FTYP_MAJOR_BRAND_MASK: &[u8] = &[
-    0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00,
+/// Minimum length of an ISOBMFF `ftyp` box header (4-byte size + `ftyp` + major brand + version).
+const FTYP_HEADER_LEN: usize = 16;
+
+/// ISOBMFF `ftyp` major brands handled by this module (HEIF, HEIC, and AVIF).
+const HEIF_MAJOR_BRANDS: &[[u8; 4]] = &[
+    // HEIF
+    *b"mif1", *b"mif2", *b"msf1", *b"jpgs", *b"j2ki", // HEIC
+    *b"heic", *b"heix", *b"hevc", *b"hevx", // AVIF
+    *b"avif", *b"avis",
 ];
 
-/// Builds a 16-byte ISOBMFF `ftyp` major-brand signature for [`register_format_detection_hook`].
-const fn ftyp_major_brand(brand: [u8; 4]) -> [u8; 16] {
-    [
-        0, 0, 0, 0, b'f', b't', b'y', b'p', brand[0], brand[1], brand[2], brand[3], 0, 0, 0, 0,
-    ]
-}
-
-const HEIF_SIGNATURES: &[[u8; 16]] = &[
-    ftyp_major_brand(*b"mif1"),
-    ftyp_major_brand(*b"mif2"),
-    ftyp_major_brand(*b"msf1"),
-    ftyp_major_brand(*b"jpgs"),
-    ftyp_major_brand(*b"j2ki"),
-];
-
-const HEIC_SIGNATURES: &[[u8; 16]] = &[
-    ftyp_major_brand(*b"heic"),
-    ftyp_major_brand(*b"heix"),
-    ftyp_major_brand(*b"hevc"),
-    ftyp_major_brand(*b"hevx"),
-];
-
-const AVIF_SIGNATURES: &[[u8; 16]] = &[ftyp_major_brand(*b"avif"), ftyp_major_brand(*b"avis")];
-
-/// Returns whether `bytes` matches one of the ISOBMFF `ftyp` signatures handled by
-/// [`HeifDecoder`].
+/// Returns whether `bytes` begins with an ISOBMFF `ftyp` box naming a HEIF, HEIC, or AVIF brand.
 pub(super) fn is_heif_container(bytes: &[u8]) -> bool {
-    if bytes.len() < FTYP_MAJOR_BRAND_MASK.len() {
-        return false;
-    }
-    HEIF_SIGNATURES
-        .iter()
-        .chain(HEIC_SIGNATURES)
-        .chain(AVIF_SIGNATURES)
-        .any(|sig| bytes[4..12] == sig[4..12])
-}
-
-/// Registers HEIF, HEIC, and AVIF decoding and format-detection hooks with the `image` crate.
-pub(super) fn register_decoding_hooks() {
-    register_extension_hooks("heif", HEIF_SIGNATURES);
-    register_extension_hooks("heic", HEIC_SIGNATURES);
-    register_extension_hooks("avif", AVIF_SIGNATURES);
-}
-
-/// Registers a decoding hook for `extension` and, if newly inserted, its `ftyp` detection hooks.
-fn register_extension_hooks(extension: &'static str, signatures: &'static [[u8; 16]]) {
-    let registered = register_decoding_hook(
-        extension.into(),
-        Box::new(|reader| Ok(Box::new(HeifDecoder::new(reader)?))),
-    );
-    if registered {
-        for signature in signatures {
-            register_format_detection_hook(
-                extension.into(),
-                signature.as_slice(),
-                Some(FTYP_MAJOR_BRAND_MASK),
-            );
-        }
-    }
+    bytes.len() >= FTYP_HEADER_LEN
+        && &bytes[4..8] == b"ftyp"
+        && HEIF_MAJOR_BRANDS.iter().any(|brand| &bytes[8..12] == brand)
 }
 
 /// Wraps a decoder error message or source error as an [`ImageError::Decoding`].
@@ -145,7 +95,7 @@ fn apply_security_limits(context: &mut HeifContext<'_>, limits: &Limits) -> Imag
 pub(super) struct HeifHeaderInfo {
     /// Post-transformation output width and height.
     pub(super) dimensions: (u32, u32),
-    /// 8-bit [`ColorType`] emitted by [`decode_into_pool`] and [`HeifDecoder`].
+    /// 8-bit [`ColorType`] emitted by [`decode_into_pool`].
     pub(super) color_type: ColorType,
     /// Peak live pixel-buffer bytes across `libheif` decoding and pooled row copy.
     pub(super) peak_decode_bytes: usize,
@@ -433,14 +383,24 @@ fn copy_decoded_plane(
     Ok(())
 }
 
-/// Decodes a HEIF/HEIC/AVIF container into a pooled buffer allocated only after `libheif`
-/// finishes color conversion and frees its source/intermediate planes.
+/// Decodes a HEIF/HEIC/AVIF container into a pooled buffer under [`Limits::default`], allocating
+/// the pooled destination only after `libheif` frees its source/intermediate planes.
 pub(super) fn decode_into_pool(bytes: &[u8]) -> ImageResult<DynamicImage> {
+    decode_into_pool_with_limits(bytes, Limits::default())
+}
+
+/// Decodes a HEIF/HEIC/AVIF container into a pooled buffer under explicit `limits`, allocating
+/// the pooled destination only after `libheif` frees its source/intermediate planes.
+pub(super) fn decode_into_pool_with_limits(
+    bytes: &[u8],
+    mut limits: Limits,
+) -> ImageResult<DynamicImage> {
+    limits.check_support(&LimitSupport::default())?;
     let (mut context, image_handle, _color_space, color_type) = open_heif_bytes(bytes)?;
     let (width, height) = (image_handle.width(), image_handle.height());
     let (row_size, expected_bytes) = checked_output_layout(width, height, color_type)?;
 
-    let mut limits = Limits::default();
+    limits.check_dimensions(width, height)?;
     let total_bytes = u64::from(width)
         .saturating_mul(u64::from(height))
         .saturating_mul(u64::from(color_type.bytes_per_pixel()));
@@ -470,73 +430,4 @@ pub(super) fn decode_into_pool(bytes: &[u8]) -> ImageResult<DynamicImage> {
             image::error::ParameterErrorKind::DimensionMismatch,
         ))
     })
-}
-
-/// `image::ImageDecoder` over a parsed [`HeifContext`] and its primary [`ImageHandle`].
-struct HeifDecoder<'a> {
-    context: HeifContext<'a>,
-    image_handle: ImageHandle,
-    color_type: ColorType,
-}
-
-impl<'a> HeifDecoder<'a> {
-    /// Parses a HEIF/HEIC/AVIF stream under default security limits matching [`Limits::default`].
-    fn new(mut reader: GenericReader<'a>) -> ImageResult<Self> {
-        reader.seek(SeekFrom::End(0))?;
-        let total_size = reader.stream_position()?;
-        reader.seek(SeekFrom::Start(0))?;
-
-        let mut context = HeifContext::new().map_err(heif_error)?;
-        apply_security_limits(&mut context, &Limits::default())?;
-        context
-            .read_reader(Box::new(StreamReader::new(reader, total_size)))
-            .map_err(heif_error)?;
-
-        let image_handle = context.primary_image_handle().map_err(heif_error)?;
-        let (_color_space, color_type) = select_color_info(&image_handle)?;
-
-        Ok(Self {
-            context,
-            image_handle,
-            color_type,
-        })
-    }
-}
-
-impl ImageDecoder for HeifDecoder<'_> {
-    fn dimensions(&self) -> (u32, u32) {
-        (self.image_handle.width(), self.image_handle.height())
-    }
-
-    fn color_type(&self) -> ColorType {
-        self.color_type
-    }
-
-    fn set_limits(&mut self, limits: Limits) -> ImageResult<()> {
-        limits.check_support(&LimitSupport::default())?;
-        let (width, height) = self.dimensions();
-        limits.check_dimensions(width, height)?;
-        apply_security_limits(&mut self.context, &limits)
-    }
-
-    fn read_image(self, buf: &mut [u8]) -> ImageResult<()>
-    where
-        Self: Sized,
-    {
-        let (width, height) = self.dimensions();
-        let (row_size, expected_bytes) = checked_output_layout(width, height, self.color_type)?;
-        if buf.len() != expected_bytes {
-            return Err(decoding_error(format!(
-                "output buffer size mismatch: expected {expected_bytes} bytes, got {}",
-                buf.len()
-            )));
-        }
-
-        let img = decode_heif_image(&self.image_handle, self.color_type)?;
-        copy_decoded_plane(&img, width, height, self.color_type, row_size, buf)
-    }
-
-    fn read_image_boxed(self: Box<Self>, buf: &mut [u8]) -> ImageResult<()> {
-        (*self).read_image(buf)
-    }
 }
