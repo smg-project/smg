@@ -19,7 +19,7 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use axum::Router;
+use axum::{Extension, Router};
 use axum_server::{accept::NoDelayAcceptor, tls_rustls::RustlsConfig, Handle};
 use futures::future::join_all;
 use rustls::{
@@ -272,6 +272,17 @@ impl ResolvesServerCert for DynamicSniResolver {
         self.resolve_hostname(client_hello.server_name())
     }
 }
+
+/// Logical listener port injected into request extensions on every socket
+/// managed by [`ListenerManager`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ListenerPort(pub u16);
+
+/// Transport security (`true` for HTTPS/TLS, `false` for plaintext HTTP)
+/// injected into request extensions on every socket managed by
+/// [`ListenerManager`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ListenerSocketTls(pub bool);
 
 /// Protocol served by a dynamic Gateway API listener.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -615,9 +626,12 @@ impl ListenerManager {
 
         let handle = Handle::new();
         let (done_tx, done_rx) = watch::channel(false);
+        let is_tls = matches!(proto, PreparedProtocol::Https(_));
         let make_service = self
             .router
             .clone()
+            .layer(Extension(ListenerPort(port)))
+            .layer(Extension(ListenerSocketTls(is_tls)))
             .into_make_service_with_connect_info::<SocketAddr>();
         let timeouts = self.config.connection_timeouts;
         let max_connections = self.config.max_connections;
@@ -727,7 +741,7 @@ impl ListenerManager {
     }
 }
 
-fn normalize_pattern(raw: &str) -> Result<String, ListenerError> {
+pub(crate) fn normalize_pattern(raw: &str) -> Result<String, ListenerError> {
     if !raw.is_ascii() {
         return Err(ListenerError::InvalidHostname(raw.to_owned()));
     }

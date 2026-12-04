@@ -17,7 +17,7 @@ categories = ["web-programming", "network-programming"]
 
 [features]
 default = ["grpc-client", "jemalloc-stats", "providers"]
-gateway-api = ["dep:hyper", "dep:hyper-util", "dep:hyper-rustls", "dep:smg-gateway-api", "dep:x509-parser"]
+gateway-api = ["dep:hyper", "dep:hyper-util", "dep:hyper-rustls", "dep:smg-gateway-api", "smg-gateway-api/kubernetes", "dep:x509-parser"]
 tokenizers-v1 = ["llm-tokenizer/tokenizers-v1"]
 grpc-client = []
 jemalloc-stats = ["tikv-jemallocator/stats", "dep:tikv-jemalloc-ctl"]

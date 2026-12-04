@@ -78,6 +78,8 @@ use smg_worker::{
     registry::WorkerId,
 };
 
+#[cfg(feature = "gateway-api")]
+use crate::gateway_api::runtime::GatewayApiRuntime;
 use crate::{
     admin::{
         json::AdminJson,
@@ -3079,6 +3081,31 @@ pub async fn startup_with(
     // One bind-host rule for every listener: IPv6 with or without brackets.
     let addr = bind_socket_addr(&config.router_config.host, config.router_config.port)
         .map_err(|e| format!("Invalid address: {e}"))?;
+    let budget = ShutdownBudget::from_grace_secs(
+        config.shutdown_grace_period_secs,
+        config.shutdown_settle_secs,
+    );
+    let drain_timeout = budget.drain;
+    // The Gateway API runtime starts before the mesh server prepares so a
+    // failed start (no Kubernetes client, bad Lease config) never leaves a
+    // member that joined the mesh. Its listeners bind asynchronously, and
+    // `InferencePool` backends fail closed until pool-scoped routing lands.
+    #[cfg(feature = "gateway-api")]
+    let (gateway_api_shutdown, gateway_api_runtime) = GatewayApiRuntime::start_if_enabled(
+        &config.router_config,
+        addr.ip(),
+        drain_timeout,
+        [
+            config.prometheus_config.as_ref().map(|p| p.port),
+            config
+                .mesh_server_config
+                .as_ref()
+                .map(|m| m.bind_addr.port()),
+        ]
+        .into_iter()
+        .flatten(),
+    )
+    .await?;
     // The mesh listener binds and the mesh server prepares now, eagerly,
     // before the admin and HTTP listeners bind (see `prepare_mesh_server`).
     let mesh_server = prepare_mesh_server(mesh_server, config.mesh_server_config.as_ref()).await?;
@@ -3113,11 +3140,6 @@ pub async fn startup_with(
     let inflight_tracker = app_context.inflight_tracker.clone();
     // The gateway's own engine, whose admission step the shutdown closes.
     let engine = app_context.policy_registry.engine();
-    let budget = ShutdownBudget::from_grace_secs(
-        config.shutdown_grace_period_secs,
-        config.shutdown_settle_secs,
-    );
-    let drain_timeout = budget.drain;
     // A listener's failure leaves the mesh too (see `serve_until_drained`).
     let failure_mesh = mesh_handler.clone();
     #[expect(
@@ -3152,6 +3174,10 @@ pub async fn startup_with(
             |drain_timeout| {
                 handle_clone.graceful_shutdown(Some(drain_timeout));
                 admin_handle_clone.graceful_shutdown(Some(drain_timeout));
+                #[cfg(feature = "gateway-api")]
+                if let Some(token) = &gateway_api_shutdown {
+                    token.cancel();
+                }
             },
         )
         .await
@@ -3196,6 +3222,11 @@ pub async fn startup_with(
     leave_the_controller(&app_context).await;
 
     drop(discovery_tasks);
+
+    #[cfg(feature = "gateway-api")]
+    if let Some(runtime) = gateway_api_runtime {
+        runtime.shutdown().await;
+    }
 
     // This triggers background task cancellation, waits for tools, and denies approvals
     if let Some(orchestrator) = app_context.mcp_orchestrator.get() {
