@@ -6,7 +6,7 @@ use thiserror::Error;
 use crate::{
     audio::AudioPreProcessor,
     encoder_inputs::PreprocessedEncoderInputs,
-    media::FrameSampling,
+    media::{FrameSampling, VideoFrameBounds},
     types::{
         EncoderFieldLayouts, FieldLayout, Modality, PromptReplacement, TokenId, VideoSamplingInfo,
     },
@@ -603,6 +603,16 @@ pub trait ModelProcessorSpec: Send + Sync {
     /// states reaches the processor alone.
     fn video_frame_sampling_with(&self, _config: &PreProcessorConfig) -> FrameSampling {
         self.video_frame_sampling()
+    }
+
+    /// The bounds a video's sampled frame count is held to
+    /// ([`VideoFrameBounds`]), given the config the video processor is built
+    /// from: for a family whose reference video processor clamps its count to
+    /// its own `min_frames` and `max_frames`, which vLLM also hands the video
+    /// loader it registers for that processor. The default keeps the
+    /// connector's bounds whatever the config states.
+    fn video_frame_bounds(&self, _config: &PreProcessorConfig) -> VideoFrameBounds {
+        VideoFrameBounds::default()
     }
 }
 
