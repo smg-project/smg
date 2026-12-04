@@ -439,6 +439,10 @@ pub(crate) struct PoolMembers {
     /// the profile of that model's charged place where it has one
     /// ([`Self::charged`]).
     charged: OnceLock<(Box<str>, Option<AloneProfile>)>,
+    /// The model of the list's first single request that asked it, and
+    /// the profile of that model's place whose draw is charged where it
+    /// has one ([`Self::drawn_charged`]).
+    drawn_charged: OnceLock<(Box<str>, Option<AloneProfile>)>,
     /// The model of the list's first whole decision under a document that
     /// names a shadow or a canary, whose binding names no canary, and the
     /// document's word of that model's shadow ([`Self::second`]). The word
@@ -628,6 +632,27 @@ impl PoolMembers {
         let (named, charged) = self.charged.get_or_init(|| (model.into(), find()));
         if **named == *model {
             *charged
+        } else {
+            find()
+        }
+    }
+
+    /// The profile of the place of a single request of `model` over this
+    /// list whose draw is charged ([`Engine::drawn_charged_for`]), under a
+    /// document that leaves a request made of such a place nothing more
+    /// to state, as the list's bare word asks ([`bare_stands`]). Found
+    /// once a list, for the model of the first request that asks, as
+    /// [`Self::alone`] is. Asked under a document that names such a place
+    /// ([`InForce::draws_charged`]), behind a bare word that named no
+    /// profile (`place::drawn_ahead`).
+    fn drawn_charged(&self, spec: &AppliedSpec, model: &str) -> Option<AloneProfile> {
+        let find = || {
+            let profile = spec.engine().drawn_charged_for(model, Phase::Single)?;
+            bare_stands(spec, model).then_some(profile)
+        };
+        let (named, drawn) = self.drawn_charged.get_or_init(|| (model.into(), find()));
+        if **named == *model {
+            *drawn
         } else {
             find()
         }
@@ -1200,6 +1225,7 @@ impl InProcess {
             alone: OnceLock::new(),
             labelled: OnceLock::new(),
             charged: OnceLock::new(),
+            drawn_charged: OnceLock::new(),
             shadow: OnceLock::new(),
             affinity: PoolAffinity::default(),
             lines: Default::default(),

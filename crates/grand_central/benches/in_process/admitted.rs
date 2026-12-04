@@ -57,6 +57,7 @@
 //! one request and no token. With no `--admission` the admission states
 //! the limit and no line, and holds no request: the placing call charges
 //! a request of a cell that one pick decides and then picks its place,
+//! one of a cell that a draw of two rows decides and then draws it,
 //! and every other request takes its whole decision and is charged ahead
 //! of it. The count beside the same run without the switch is what a
 //! log-only limit costs the requests of its binding.

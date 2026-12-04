@@ -3806,6 +3806,83 @@ fn charged_ahead(
         .map_or(Charged::Nobody, Charged::Picked))
 }
 
+/// The charge of a call's plain request at a place whose draw is charged,
+/// ahead of that draw ([`drawn_ahead`]): behind a list's bare word that
+/// named no profile, under a document that names such a place
+/// ([`InForce::draws_charged`](super::document::InForce::draws_charged)).
+/// `facts` are the ones that find the request's binding ([`matched_of`]),
+/// and they are given the budget and the seed a draw's facts state. The
+/// request is charged by the step that charges a whole decision
+/// ([`admitted::charge`](super::admitted::charge)), at the draw's own
+/// instant, over those facts and the size it states of its body: a limit
+/// by tenant reads the tenant there. A request that its host says it asks
+/// again is charged nothing ([`PlaceRequest::asked_again`]).
+///
+/// The answer ([`ChargedDraw`]) names the place's profile and the instant
+/// for its caller's draw. For a request that a limit in `enforce` refuses
+/// it is the draw's whole answer, which holds that limit's shed: no row
+/// is drawn for it. Any other request is drawn by its caller over
+/// `facts`, as a request of a place that is charged nothing is
+/// ([`Loaded::place_drawn`]). Where that draw is not asked of the list,
+/// or names no worker, the decision that `facts` are given answers at
+/// that seed and instant. That decision stands behind the step that
+/// charges, so the request is charged once.
+///
+/// The draw is called by the caller alone. A second call of it here stood
+/// the draw out of line in a build, and every drawn request, charged or
+/// not, then paid a call for it: about 29 instructions.
+///
+/// Its caller runs it under the engine's catch, the charge with the draw.
+/// Out of line: a request of a place that is charged nothing runs none of
+/// it.
+#[inline(never)]
+fn charge_ahead_of_draw(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'_>,
+    members: &super::PoolMembers,
+    facts: &mut RequestFacts<'_>,
+) -> ChargedDraw {
+    if request.ticket.is_some() {
+        return ChargedDraw::No;
+    }
+    let word = members.drawn_charged(&engine.document.spec, request.model);
+    let Some(profile) = word else {
+        return ChargedDraw::No;
+    };
+    facts.budget_micros = super::budget::shown(request.budget_micros);
+    facts.seed = fresh_seed();
+    let now = Instant::now();
+    if !request.asked_again {
+        let size = request.body_tokens;
+        if let Some(refused) = super::admitted::charge(engine, facts, size, FIRST, None, now) {
+            // The limit's shed, as a whole decision answers it.
+            if let Err(shed) = picked(&refused) {
+                return ChargedDraw::Refused((Err(shed), profile, now));
+            }
+        }
+    }
+    ChargedDraw::Draw(profile, now)
+}
+
+/// What the draw ahead of a making answers of a request it took
+/// ([`drawn_ahead`]): its place, or what its decision said where it named
+/// no worker, with the place's profile and the draw's instant.
+type Drawn = (Result<Target, Unplaced>, super::AloneProfile, Instant);
+
+/// What [`charge_ahead_of_draw`] answers of a call's plain request.
+enum ChargedDraw {
+    /// Nothing was charged: the place of the request's model is no place
+    /// whose draw is charged, or the request carries a ticket. The call's
+    /// first decision answers, and charges by its own rules.
+    No,
+    /// The request passed the charge, or is charged nothing: its caller
+    /// draws its place under this profile, at this instant.
+    Draw(super::AloneProfile, Instant),
+    /// A limit in `enforce` refused the request. This is the draw's whole
+    /// answer of it, handed as its caller answers it.
+    Refused(Drawn),
+}
+
 /// The first ask of a call for a single request over `list`, under a
 /// document that asks such a request's draw first ([`SingleFirst::Drawn`]).
 /// The place of a plain request that states no route's rule is drawn
@@ -3843,6 +3920,11 @@ fn charged_ahead(
 /// or names no worker, the whole decision finds the same binding by them.
 /// A request no binding takes is asked its decision, as before.
 ///
+/// A model whose place is charged ahead of its draw has no bare word of
+/// its list either: a decision over bare facts charges none. Under a
+/// document that names such a place, its request is charged behind that
+/// word's `None` ([`charge_ahead_of_draw`]) and then drawn here.
+///
 /// Out of line, behind [`first_ahead`]: that test holds no frame of this
 /// ask, so a request that names its worker pays the test alone.
 #[inline(never)]
@@ -3861,7 +3943,8 @@ fn drawn_ahead<'a>(
         // source of a routing value, so a list's word is the bare one
         // wherever it has one ([`PoolMembers::alone`]): a model no binding
         // names has none, and neither has a model whose requests find
-        // their bindings by their own facts.
+        // their bindings by their own facts, nor one whose place is
+        // charged ahead of its draw.
         let word = members.alone(&engine.document.spec, request.model);
         let now;
         let mut facts;
@@ -3876,13 +3959,10 @@ fn drawn_ahead<'a>(
                 ..RequestFacts::default()
             };
             profile
-        } else {
+        } else if engine.document.drawn_by_request {
             // Behind a word that says none, and there alone, the binding
             // the request's own facts find names the profile. A request
             // no binding takes draws no seed and reads no clock here.
-            if !engine.document.drawn_by_request {
-                return Ok(None);
-            }
             facts = matched_of(request);
             let found = engine.document.spec.engine().drawn_profile_of(&facts);
             let Some(profile) = found else {
@@ -3892,6 +3972,22 @@ fn drawn_ahead<'a>(
             facts.seed = fresh_seed();
             now = Instant::now();
             profile
+        } else if engine.document.draws_charged {
+            // Behind a word that says none under a document that names a
+            // place whose draw is charged: the request is charged over
+            // the facts that find its binding, and drawn over them.
+            facts = matched_of(request);
+            match charge_ahead_of_draw(engine, request, members, &mut facts) {
+                ChargedDraw::No => return Ok(None),
+                // The limit's shed: no row is drawn for the request.
+                ChargedDraw::Refused(answer) => return Ok(Some(answer)),
+                ChargedDraw::Draw(profile, at) => {
+                    now = at;
+                    profile
+                }
+            }
+        } else {
+            return Ok(None);
         };
         let first = engine.place_drawn(members, profile, &mut facts, now);
         Ok(Some((first, profile, now)))

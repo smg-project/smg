@@ -41,6 +41,7 @@ use crate::{
     stages::registry::StageRegistry,
 };
 
+mod drawn;
 mod enforced;
 
 /// The prompt of each request of these cases: four token ids.
@@ -271,8 +272,9 @@ fn a_validated_document_says_whether_it_limits_tokens() {
 }
 
 /// Every road a single request takes to its worker charges it once: its
-/// pick under the two stock pickers that one pick decides, and its whole
-/// decision under the two others, whether the profile counts sends or not.
+/// pick under the two stock pickers that one pick decides, its draw under
+/// the one that draws two rows, and its whole decision under the last,
+/// whether the profile counts sends or not.
 /// A document of limits alone leases no send for a line.
 #[test]
 fn a_single_request_is_charged_under_each_stock_profile() {

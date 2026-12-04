@@ -229,6 +229,16 @@ pub(in crate::engine) struct InForce {
     /// once, here: the call that asks a request's place first reads it
     /// behind a pick that named none, and no other request pays for it.
     pub(super) picks_charged: bool,
+    /// Whether the draw that the call asks first ([`SingleFirst::Drawn`])
+    /// charges a request of a place of the document ahead of it: a single
+    /// place where nothing but the charge of its binding's admission
+    /// stands between it and its picker's draw of two rows, which states
+    /// a limit and no pressure line
+    /// ([`Engine::draws_charged`](crate::engine::Engine::draws_charged)).
+    /// Read once, here: the call reads it behind a list's word that names
+    /// no profile for the request's model, where a request ends at a
+    /// whole decision under any other document.
+    pub(super) draws_charged: bool,
     /// Whether a made single request is asked a word ahead of its
     /// decision: a stage of the document reads a named signal
     /// ([`Self::signals`]), a binding of it holds its workers to labels
@@ -454,7 +464,9 @@ pub(super) enum SingleFirst {
     /// a match by a fact of the request those facts state what a match
     /// reads too, and that decision finds the request's binding by them.
     /// A request that is not plain, or that states a route's rule, is
-    /// asked a decision.
+    /// asked a decision. A place that draw decides but for the charge of
+    /// its binding's admission counts as one: its request is charged
+    /// ahead of its draw ([`InForce::draws_charged`]).
     Drawn,
 }
 
@@ -582,6 +594,15 @@ impl InForce {
         } else {
             SingleFirst::Decision
         };
+        // The call's draw asks a request's own facts ahead of a charged
+        // draw, and a draw under the binding they find charges nothing.
+        // So the two words never both hold: a document that draws by the
+        // request names no place whose draw is charged
+        // (`Engine::singles_drawn_by_request`).
+        debug_assert!(
+            !(drawn_by_request && engine.draws_charged()),
+            "a document that draws by the request names no charged draw"
+        );
         Self {
             hears,
             hears_beside_table,
@@ -596,6 +617,7 @@ impl InForce {
             holds_labels,
             picks_labelled: !leases_or_samples && engine.picks_labelled(),
             picks_charged: !leases_or_samples && engine.picks_charged(),
+            draws_charged: single_first == SingleFirst::Drawn && engine.draws_charged(),
             asks_ahead: needs.signal_cells || holds_labels || admits,
             keepers_read_signals: engine.keepers_read_signals(),
             reads_loads: needs.loads || needs.signal_cells,
