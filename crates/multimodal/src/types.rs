@@ -798,6 +798,19 @@ pub struct PromptReplacement {
     /// the offset must sit on (or before) the first marker. 0 for the common
     /// case where the range is exactly the replacement.
     pub structural_prefix: usize,
+    /// The template's `(start, end)` markers that the model's reference
+    /// processor replaces together with the placeholder token: where the
+    /// prompt holds `start`, the placeholder and `end` in a row, all three
+    /// give way to `tokens`, and a placeholder without both markers around it
+    /// is replaced alone. For example, Transformers 5.25 and later replace the
+    /// Qwen3-VL video wrapper `<|vision_start|><|video_pad|><|vision_end|>`,
+    /// whose replacement carries its own per-frame markers, and vLLM does the
+    /// same on those versions. `None` replaces only the placeholder token.
+    ///
+    /// The layout is the destination's: an expander honors it for an engine
+    /// that replaces the wrapper. The gateway's expansion does not, since
+    /// SGLang keeps the template's pair around a Qwen3-VL video.
+    pub wrapper: Option<(TokenId, TokenId)>,
 }
 
 impl PromptReplacement {
@@ -813,6 +826,7 @@ impl PromptReplacement {
             tokens: vec![token_id; count],
             feature_ranges: None,
             structural_prefix: 0,
+            wrapper: None,
         }
     }
 
@@ -838,6 +852,7 @@ impl PromptReplacement {
             tokens: sequence,
             feature_ranges: None,
             structural_prefix: 0,
+            wrapper: None,
         }
     }
 
@@ -861,6 +876,14 @@ impl PromptReplacement {
     #[must_use]
     pub(crate) fn with_structural_prefix(mut self, n: usize) -> Self {
         self.structural_prefix = n;
+        self
+    }
+
+    /// Declare the `(start, end)` markers this replacement consumes around
+    /// the placeholder. See [`Self::wrapper`].
+    #[must_use]
+    pub(crate) fn with_wrapper(mut self, start: TokenId, end: TokenId) -> Self {
+        self.wrapper = Some((start, end));
         self
     }
 }
