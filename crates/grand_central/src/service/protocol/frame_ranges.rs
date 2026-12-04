@@ -88,14 +88,9 @@ pub(crate) fn asked_decode(decode_of: Option<u64>) -> Result<u64, Refusal> {
 /// it holds none. A number of 0 is no ticket's and out of the field's
 /// range. So is a ticket on a frame that asks a lease's decode side
 /// (`decode_of`, as [`asked_decode`] read it): that frame is no request's
-/// first decision, and no admission holds it.
-#[cfg_attr(
-    not(feature = "controller"),
-    expect(
-        dead_code,
-        reason = "a controller's check reads it: no link states a ticket yet"
-    )
-)]
+/// first decision, and no admission holds it. The check of a frame
+/// received reads the field here, and so does a sender whose callers share
+/// one stream.
 #[inline(always)]
 pub(crate) fn asked_ticket(ticket: Option<u64>, decode_of: u64) -> Result<u64, Refusal> {
     match ticket {

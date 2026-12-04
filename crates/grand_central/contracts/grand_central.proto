@@ -789,9 +789,16 @@ message DecideRequest {
   // arrival. A controller reads the field on such a session. A host
   // states it on an ask whose attempt is 0: a later attempt is not asked
   // of the admission. The wait's bound is the host's own: a ticket taken
-  // again waits the admission's longest wait from its own issue. No build
-  // states it yet.
+  // again waits the admission's longest wait from its own issue. The
+  // library's placing call states it for a request it asks again.
   optional fixed64 ticket = 11;
+  // Whether this request's host holds a request on a queue ticket until
+  // its turn. A controller issues a ticket to a request that says so, and
+  // to no other: it sheds any other request where it would hold it, as at
+  // the cap, and files no ticket. A host that holds requests states it on
+  // every ask. A gateway older than the field states none, and reads as
+  // one that holds no request.
+  bool holds_requests = 13;
 }
 
 // What a request demands of the worker that takes it. A worker meets a

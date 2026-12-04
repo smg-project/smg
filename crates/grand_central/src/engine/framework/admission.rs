@@ -1149,6 +1149,14 @@ impl Admitted {
         (loads, sizes || limits.any(Limit::counts_tokens))
     }
 
+    /// The range `admission` draws a refusal's retry hint from
+    /// (`retry_after_s`): `None` for a place that holds no admission.
+    #[cfg(feature = "follower")]
+    pub(crate) fn retry_range(&self, admission: usize) -> Option<(u16, u16)> {
+        let of = self.admissions.get(admission)?;
+        Some(of.hold.retry_after_s)
+    }
+
     /// The lines of `admission` for `model`, made at the model's first
     /// ask: an admission keeps its lines' sums for each model.
     pub(crate) fn lines(&self, admission: usize, model: &str) -> Option<Arc<Lines>> {

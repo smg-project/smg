@@ -2467,6 +2467,13 @@ impl PolicySpec {
         if let Some(admitted) = admitted {
             engine.admit(admitted);
         }
+        // The word of a host that holds requests, for the call such a host
+        // makes under a controller: its own document may name no
+        // admission.
+        #[cfg(feature = "follower")]
+        if catalog.holds_requests() {
+            engine.host_holds_requests();
+        }
         // Under a host that lends its ring `check_profile` held no prefix
         // depth to the view's blocks. The lent ring reads no block, and the
         // engine says which profiles it places. Every other profile keys by

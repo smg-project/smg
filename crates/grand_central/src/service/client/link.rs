@@ -38,6 +38,7 @@ use super::{
 use crate::{
     engine::{
         decision::MAX_TARGETS,
+        in_process::Waiter,
         view::{Phase, WorkerId},
     },
     service::{
@@ -53,7 +54,7 @@ use crate::{
         },
     },
     store::GatewayId,
-    tracking::lease::REMEMBERED_FOR,
+    tracking::lease::{DISPATCH_TTL, REMEMBERED_FOR},
 };
 
 /// About six seconds at ten thousand reports a second, and about three
@@ -106,6 +107,11 @@ const PAGE_PINS: usize = 1_024;
 /// The keys one generation of the link's pins holds at most ([`Pins`]):
 /// its two generations hold what a hello counts.
 const PIN_GENERATION: usize = HELLO_LEASES as usize / 2;
+
+/// The turns a link keeps of tickets nobody waits on yet, at most
+/// ([`State::turn`]), and the tickets it remembers that it let go
+/// ([`Link::lets_go`]).
+const TURNS: usize = 1_024;
 
 /// A stream's clean end, as the message of the `OK` status the link keeps
 /// of it ([`Link::ended`]).
@@ -323,8 +329,9 @@ impl Link {
     /// cause. The first cause is kept, including the whole status of the
     /// session or decide stream. A clean end reads as an `OK` status that
     /// names the stream. A frame below the term floor, a replica that
-    /// stopped leading, an empty answer, a full report queue or the link's
-    /// next dial ([`Error::Redialed`]) can also end a session.
+    /// stopped leading, an empty answer, a full report queue, a turn the
+    /// link has no room to keep or the link's next dial
+    /// ([`Error::Redialed`]) can also end a session.
     pub fn ended(&self) -> Option<Arc<Error>> {
         self.shared.state.lock().ended.clone()
     }
@@ -790,6 +797,33 @@ impl Link {
         state.vetoes.iter().filter_map(stands).collect()
     }
 
+    /// Files `waiter` for the ticket of number `id`, which an answer of
+    /// the link's controller queued a request under: the session's reader
+    /// tells it the ticket's turn. A turn told ahead of this call is told
+    /// here: the answer was still on the other stream.
+    pub(crate) fn holds(&self, id: u64, waiter: &Arc<Waiter>) {
+        let mut state = self.shared.state.lock();
+        let early = state.turned.iter().position(|(told, _)| *told == id);
+        if let Some(early) = early {
+            state.turned.swap_remove(early);
+            waiter.turned();
+        }
+        state.tickets.insert(id, Arc::clone(waiter));
+    }
+
+    /// The ticket of number `id` ended at its host, filed here or given
+    /// up ahead of that: the reader tells no turn of it from here, and a
+    /// turn kept for it goes. The link remembers the [`TURNS`] tickets it
+    /// let go last, and keeps no turn told of one ([`State::turn`]): such
+    /// a turn crossed the word that ended its ticket.
+    pub(crate) fn lets_go(&self, id: u64) {
+        let mut state = self.shared.state.lock();
+        state.tickets.remove(&id);
+        state.turned.retain(|(told, _)| *told != id);
+        state.gone.push_front(id);
+        state.gone.truncate(TURNS);
+    }
+
     /// Gives back the leases of a decision its host could not read.
     pub(crate) fn release_late(&self, decision: Decision) {
         self.shared.release(decision);
@@ -798,15 +832,16 @@ impl Link {
 
 /// The ranges the controller's check reads in a request, by that check's
 /// own functions: the lease a decode call names, then the facts, then the
-/// items of an encode request, then the hard demands it states, then the
-/// profile it names. A request with no facts reads as one that leaves
-/// every field of them unset, a single's.
+/// ticket the request holds, then the items of an encode request, then the
+/// hard demands it states, then the profile it names. A request with no
+/// facts reads as one that leaves every field of them unset, a single's.
 fn in_range(request: &DecideRequest) -> Result<(), Error> {
     let checked = frame_ranges::asked_decode(request.decode_of).and_then(|decode_of| {
         let phase = match &request.facts {
             Some(facts) => frame_ranges::ranges(facts)?.0,
             None => Phase::Single,
         };
+        frame_ranges::asked_ticket(request.ticket, decode_of)?;
         frame_ranges::stated_items(request.encode.as_ref(), phase, decode_of)?;
         if let Some(stated) = &request.demands {
             frame_ranges::stated_demands(stated)?;
@@ -897,6 +932,14 @@ struct State {
     // A controller refused the pages of the hello before, by name: the
     // next hello sends none. The welcome after it clears the word.
     unpaged: bool,
+    // Who waits for the turn of each ticket the controller's answers
+    // queued this host's requests under, by the ticket's number.
+    tickets: FxHashMap<u64, Arc<Waiter>>,
+    // The turns told of tickets nobody waits on yet, each with the
+    // instant it was told.
+    turned: Vec<(u64, Instant)>,
+    // The tickets the host let go last, the newest first.
+    gone: VecDeque<u64>,
 }
 
 /// Where a keyed request, or a keyed side of a pair, was sent last: the
@@ -1224,6 +1267,36 @@ impl State {
         Some(open)
     }
 
+    /// The turn of the ticket of number `id` came, told at `now`: its
+    /// waiter is told. With none on file the turn is kept for the one
+    /// that files behind it ([`Link::holds`]): the answer that queued the
+    /// request may still be on the other stream. A turn is kept for a
+    /// lease's dispatch deadline, [`TURNS`] of them at most. Its
+    /// controller ends a turn nobody takes up by then. The turn of a
+    /// ticket the host let go is kept for nobody ([`Link::lets_go`]): the
+    /// turns kept are those of answers still on their way.
+    ///
+    /// `false` where the link keeps [`TURNS`] turns already. The turn is
+    /// not kept then, and the reader ends its session for it
+    /// ([`Shared::read_session`]).
+    fn turn(&mut self, id: u64, now: Instant) -> bool {
+        if let Some(waiter) = self.tickets.get(&id) {
+            waiter.turned();
+            return true;
+        }
+        if self.gone.contains(&id) {
+            return true;
+        }
+        let fresh =
+            |(_, told): &(u64, Instant)| now.saturating_duration_since(*told) < DISPATCH_TTL;
+        self.turned.retain(fresh);
+        let room = self.turned.len() < TURNS;
+        if room {
+            self.turned.push((id, now));
+        }
+        room
+    }
+
     /// Whether the session `session` is seated or stands.
     fn holds(&self, session: u64) -> bool {
         self.session == session && (self.open.is_some() || self.seated.is_some())
@@ -1539,6 +1612,9 @@ impl Shared {
                 pins: Pins::default(),
                 paged: false,
                 unpaged: false,
+                tickets: FxHashMap::default(),
+                turned: Vec::new(),
+                gone: VecDeque::new(),
             }),
             dialing: AsyncMutex::new(()),
             spec: watch::Sender::new(None),
@@ -2123,6 +2199,17 @@ impl Shared {
                 let before = self.spec.send_replace(Some(Arc::new(push)));
                 drop(state);
                 drop(before);
+            }
+            // The turns of tickets this host holds. A turn the link has no
+            // room to keep ends the session, as a full report queue does.
+            // The next session is told every turn that stands again, so
+            // the turns kept here go with this one.
+            Some(controller_frame::Frame::Turns(turns)) => {
+                let now = Instant::now();
+                if !turns.tickets.into_iter().all(|id| state.turn(id, now)) {
+                    state.turned.clear();
+                    Self::end(state, session, Error::FrameQueueFull);
+                }
             }
             _ => {}
         }

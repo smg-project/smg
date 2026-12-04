@@ -1337,7 +1337,8 @@ impl<'a> DecisionCall<'a, Checked> {
 
     /// What the admission step reads of the request's asker: its gateway,
     /// the ticket its frame states and the word of its term. It says too
-    /// whether the gateway's session takes tickets.
+    /// whether the gateway takes a ticket: its frame says that its host
+    /// holds requests, over a session that takes tickets.
     ///
     /// The term is the one the request was judged under, and stands where
     /// a lease's id bears it ([`LeaseId::MINTED_UNDER`]). It is under the

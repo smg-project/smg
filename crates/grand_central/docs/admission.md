@@ -68,7 +68,7 @@ flowchart TD
 | Part | On main | Missing |
 |---|---|---|
 | The third answer | `Decision::Queue` carries a ticket and its longest wait. The engine over worker lists issues one, keeps the order and gives each its turn. An SMG gateway holds the request meanwhile. | A gateway that holds a request under a controller. |
-| The wire | A decision can carry a queue ticket, and an ask its request's ticket. A gateway gives one up with `Released`. A controller reads both and tells each turn (`Turns`). | A gateway that reads its ticket's turn and states the ticket on the ask that follows. |
+| The wire | A decision carries a queue ticket, an ask its request's ticket, and `Released` gives one up. A controller tells each turn. The library's call holds on that ticket. | A held request that waits out a late answer, a lost session or a new leader. |
 | The spec's block | The `admissions` section lists each admission with its pressure lines, and a binding names one. `log-only` runs in every kind of host. `enforce` runs in a host that holds requests. | `enforce` in the standalone service. |
 | The class | A request states a priority band, and `match.priority` reads it. The standalone service states bands. The SMG gateway states one, with its priority scheduler on or off. | Nothing more. |
 | Pressure | A worker's load report, named signals, a report's longest age and a latched overload verdict. `has-room` judges one worker. A controller's regime frame sums a model's workers. | The reports' feed in a host that does not spawn the engine's task. |
@@ -517,12 +517,12 @@ impl RequestHold {
 
 At its turn the request is placed again by the same call, with a new field `PlaceRequest::ticket` set.
 A host states that ticket with the wait left to it, as `RequestHold` does: one handed back as it was issued would wait the whole wait again.
-No public name goes: `Unplaced::Queued` stays the answer a host that cannot hold reads.
+No public name goes: `Unplaced::Queued` stays the answer to a queue that reaches a host which holds no request.
 Neither `Unplaced::Held` nor the new field stops a host's build: both types bear `#[non_exhaustive]` on main.
 
 Three shed names become public constants among the names the engine keeps, as `binding` is: `admission`, `admission-closed`, and `admission-limit`, which a limit in `enforce` sheds under.
 So a spec that names a host's own stage so is refused from then on.
-That is this design's fourth break, beside the oldest protocol number, the frame's new case and `DecideRequest`'s new field.
+That is this design's fourth break, beside the oldest protocol number, the frame's new case and `DecideRequest`'s new fields.
 Main's doc of `refuses_under` already says that a later release may keep more names.
 A shed reason of the hold's own would need no kept name, but `ShedReason` is closed, and every host that answers each reason would break.
 
@@ -636,14 +636,21 @@ It reaches a line at the workers' next report.
 | Word | On the wire today | For this step |
 |---|---|---|
 | `Decision.queue`, with `ticket` and `max_wait_micros` | Carried. A controller over a catalog that holds requests issues one. It gives up a ticket whose answer does not leave. The standalone service's catalog holds none yet. | Used as it is. |
-| `Released.ticket`, with a reason | A gateway can send it. The controller gives that ticket up in its engine's file. | Used as it is: the client left, or the gateway gave up. |
+| `Released.ticket`, with a reason | A gateway can send it. The controller gives that ticket up in its engine's file. | Used as it is: the client left, the gateway gave up, or an answer that is no queue ended the ticket. |
 | `RequestFacts.priority` | Carried. | Used as it is. |
-| A turn | A controller that issues tickets tells it: a `Session` frame lists the tickets whose turn has come. A session that starts is told each turn that still stands. | Used as it is. |
-| The ticket on an ask | `DecideRequest.ticket` carries it, and a controller reads it. | Used as it is. The ask is that ticket's request, decided again. |
-| A protocol number | 2 and 3. A controller speaks its own and the one before it. | Used as it is. 3 says that a gateway holds tickets, and a controller issues none over a session of 2. |
+| A turn | A `Session` frame from a controller lists the tickets whose turn has come. A session that starts is told each turn that stands. The library's link reads it. | Used as it is. |
+| The ticket on an ask | `DecideRequest.ticket` carries it. The library's call under a controller states it, and a controller reads it. | Used as it is. The ask is that ticket's request, decided again. |
+| A host's word that it holds requests | `DecideRequest.holds_requests` carries it. A host that holds requests says so at each ask. | Used as it is. A controller issues a ticket to an ask that says so, and to no other. |
+| A protocol number | 2 and 3. A controller speaks its own and the one before it. | Used as it is. A controller issues no ticket over a session of 2. Over 3 each ask says whether its host holds. |
 
 - The cap's shed crosses the wire by its name.
-  The client's door reads every name outside a short list as `controller` today, so that list takes `admission`, as it holds `binding`.
+  The client's door keeps `admission` among the names it reads, as it keeps `binding`.
+
+- A controller issues a ticket to an ask that says its host holds requests, and to no other.
+  It sheds any other request where it would hold it, as at the cap, and files nothing.
+
+- An older controller does not read that word, and may answer a host that holds none a ticket.
+  That host gives the ticket up with `Released` and reads `Unplaced::Queued`.
 
 - A controller issues no ticket over an older session.
   It sheds the request where it would hold it, as at the cap.
@@ -1059,10 +1066,10 @@ They cover the class, a line's number in a spec, stale reports, a gateway withou
    Without it the controller reads a turn's ask as a new arrival.
    It queues it last, or books its room twice.
 
-7. The next protocol number, to say that a gateway holds tickets.
-   Recommended: yes, the next free one when the piece lands.
+7. A word on the wire that says a gateway holds tickets.
+   Recommended first: the next protocol number.
+   As built, each ask says it by one field, since 3 carries other words that every host speaks.
    Without it a controller hands tickets to gateways that refuse them.
-   The cost: a controller speaks two numbers, so the oldest one ends.
 
 8. Which header states the band in an SMG gateway.
    Recommended: `X-SMG-Priority`, with the scheduler's own classes and tenant bound, each read with the scheduler off.
@@ -1218,8 +1225,8 @@ Pieces 8 to 10 are proposed with their sections.
    The crate gains `RequestHold`, one request's ticket between two asks.
 
 6. **Under a controller.**
-   The two wire words and the protocol number, the controller's order, and the gateway's ask again.
-   The controller's order is in, and so is the lines' feed: a controller's lines read its load monitor.
+   The three wire words and the protocol number, the controller's order, and the gateway's ask again.
+   Built so far: the order, the lines' feed from a controller's load monitor, and the library's hold on a controller's ticket.
    The standalone service runs `log-only`.
 
 7. **A cluster proof.**

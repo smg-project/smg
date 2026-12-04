@@ -421,6 +421,7 @@ pub(crate) fn full() -> proto::DecideRequest {
             subset_hint: Some(0),
         }),
         again: false,
+        holds_requests: true,
         ..Default::default()
     }
 }
@@ -771,7 +772,8 @@ fn a_decode_of_zero_is_refused_by_its_field() {
 /// ticket has the number 0, and a frame that asks a lease's decode side
 /// holds none: each is refused by the field. A frame its stream says is of
 /// a gateway that takes no ticket reads as one that states none. That
-/// word is no rare one: every frame of an older session bears it.
+/// word is no rare one: every frame of an older session bears it. So
+/// does a frame that does not say that its host holds requests.
 #[test]
 fn a_frame_keeps_its_ticket_and_one_of_an_older_session_states_none() {
     let stated = |ticket: Option<u64>, of: Option<u64>| {
@@ -794,6 +796,14 @@ fn a_frame_keeps_its_ticket_and_one_of_an_older_session_states_none() {
 
     held.say_no_ticket();
     assert_eq!(said(&held), (false, None, false), "no rare word is left");
+
+    let mut unheld = full();
+    (unheld.ticket, unheld.holds_requests) = (Some(ticket), false);
+    let unheld = Checked::new(unheld).expect("a frame that states no hold");
+    assert_eq!(said(&unheld), (false, None, false), "its host holds none");
+    let mut out = full();
+    (out.ticket, out.holds_requests) = (Some(0), false);
+    assert_eq!(Checked::new(out).err(), out_of_range, "held to its range");
 }
 
 /// The full frame at `phase` with the items of an encode request: `keys`
