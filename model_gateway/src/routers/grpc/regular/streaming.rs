@@ -3327,7 +3327,9 @@ impl StreamingProcessor {
                         }
                     }
 
-                    if include_usage {
+                    // A clean EOF may preserve partial text without completing
+                    // every choice; its counters are not final request usage.
+                    if include_usage && all_saw_complete {
                         let usage_chunk = CompletionStreamResponse {
                             id: dispatch.request_id.clone(),
                             object: "text_completion".to_string(),
