@@ -320,8 +320,9 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   Its regular HTTP router asks for a single request, typed or streamed through, for a multipart transcription and for a realtime session's set-up.
   Its HTTP pair router asks for a pair, and for the pair's decode again behind its prefill.
   Its gRPC routes ask for a single request's first attempt and retry.
-  They ask for a pair's first attempt, and the gRPC encode stage for that of any other encode request, unless that attempt is held to one runtime and transport.
-  The gateway itself decides a pair or an encode request so held, and the retry of either.
+  They ask for a pair's first attempt and its retry, and the gRPC encode stage for those of any other encode request.
+  A pair or an encode request held to one runtime and transport is asked under the one number the controller reads its held workers by.
+  The gateway itself decides such a request where no one number names them.
   Its gRPC pair route asks for a pair's decode again behind its prefill too, and its gRPC encode stage for an encode request's, by a call that states no hold.
 
 - These things of a followed worker's dial, on an SMG gateway under a controller.

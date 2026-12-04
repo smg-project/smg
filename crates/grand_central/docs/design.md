@@ -4738,7 +4738,7 @@ The link holds the session's lease as it holds every single lease.
 So that hello's pages list it as dispatched on its worker, and a controller that offers protocol 3 holds it again from its welcome on.
 The set-up writes no row of the gateway's selection metric, whoever decides it.
 
-On the gRPC routes a single request held to one runtime and transport is asked too: every retry there, and a first attempt that names an adapter or asks for token scoring.
+On the gRPC routes a request held to one runtime and transport is asked too: every retry there, and a first attempt that names an adapter or asks for token scoring.
 Such a request states its hold as a number the gateway gives each worker of its own lists (`Demands::runtime`).
 That number is the gateway's own, and a controller's rows do not bear it.
 A controller numbers each row itself, by its runtime over its transport, and tells that number beside the row (`WorkerRow.wire_number`).
@@ -4749,13 +4749,12 @@ The answer is placed only on a worker of the request's own hold.
 Nothing is asked where the held workers are read by no one number: a held worker of no told row, a row told with no number, or held workers under two numbers.
 Nor is anything asked where another worker of the list bears the same registered number, or where the list holds no worker of the request's hold at all.
 The gateway's own engine decides such a request.
-It also decides a pair or an encode request held to one runtime and transport, and the retry of either.
-A decode asked again, a pair's or an encode request's, is the one exception.
-Its call states no such number, so the controller refuses nothing for it, and the route's own rule holds the answer to the pair's runtime.
-The crate's asked call takes a held pair or encode request all the same, for a host that states one.
+A pair or an encode request so held is asked the same way, and so is the retry of either.
 Its frame demands the one number the controller reads the held workers by in every list it reads for the request.
 Those lists are a pair's two, an encode request's encoders too where it states a key, and the decode list at a decode call.
 The call asks nobody where two of those lists are read by two numbers, and it places an answer only on workers of the hold on every side.
+A decode asked again, a pair's or an encode request's, states no hold.
+Its call states no such number, so the controller refuses nothing for it, and the route's own rule holds the answer to the pair's runtime.
 
 A target the gateway passes over for its own circuit breaker says the gateway's veto of that worker on `Session`.
 The veto is of the breaker's kind and stands for what is left of the breaker's open window.

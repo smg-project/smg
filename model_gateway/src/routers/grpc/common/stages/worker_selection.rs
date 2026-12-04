@@ -1355,10 +1355,11 @@ impl WorkerSelectionStage {
     /// what the dispatch calls where the controller decides
     /// ([`Self::decode_decider`]). The stage states the request again
     /// ([`Self::decode_call`]), pinned to no wire. The frame so states no
-    /// runtime and no transport, as the pair's own ask states none
-    /// ([`Self::ask_pd_pair`]): the controller knows a worker's runtime by
-    /// its registration alone. The second half holds each decode the
-    /// answer names to the retained plan's wire.
+    /// runtime and no transport, where the pair's own ask states the wire
+    /// its pair is pinned to ([`Self::ask_pd_pair`]): the controller
+    /// knows a worker's runtime by its registration alone. The second
+    /// half holds each decode the answer names to the retained plan's
+    /// wire.
     ///
     /// No rule of the stage is asked here: no gate is tried ahead of the
     /// wait, and no claim crosses it. `None` for a decode that is owed no
@@ -1569,12 +1570,13 @@ impl WorkerSelectionStage {
     /// request's caller again under the spec in force at that attempt: a
     /// pair's, and an encode request's.
     ///
-    /// Under a controller a pair pinned to no wire is asked ahead of the
-    /// admission ([`Self::ask_pd_pair`]), and the wait is awaited here,
-    /// under no lock of the admission. The admission's first pass places
-    /// the answer ([`Self::placed_pd_pair_asked`]), as the pair arrives
-    /// there: a pair that waits for a prefill's slot is the gateway's own.
-    /// A retry and a first attempt its route pins are asked of nobody. A
+    /// Under a controller a pair is asked ahead of the admission
+    /// ([`Self::ask_pd_pair`]), and the wait is awaited here, under no
+    /// lock of the admission. The admission's first pass places the
+    /// answer ([`Self::placed_pd_pair_asked`]), as the pair arrives there:
+    /// a pair that waits for a prefill's slot is the gateway's own. A
+    /// retry, which is pinned to its retained plan's wire, and a first
+    /// attempt its route pins are asked too: the ask states the wire. A
     /// pair nobody is asked for takes the admission as it stood, behind
     /// one read of who decides ([`Self::pair_decider`]).
     ///
@@ -1599,10 +1601,10 @@ impl WorkerSelectionStage {
     ) -> Result<(AdmittedPdPair, PrefillAhead), Response> {
         // Who decides is read ahead of the admission and held to its end:
         // an answer borrows its asking.
-        let decider = self.pair_decider(wire);
+        let decider = self.pair_decider();
         let asked = if let Some(placement::Decider::Controller(asking)) = &decider {
             let stated = demand.stated(restated);
-            match self.ask_pd_pair(asking, model_id, inputs, stated) {
+            match self.ask_pd_pair(asking, model_id, inputs, wire, stated) {
                 Some(ask) => Some((ask.await, stated)),
                 None => None,
             }
@@ -1656,21 +1658,20 @@ impl WorkerSelectionStage {
         })
     }
 
-    /// Who decides a pair's first selection, read once ahead of its
-    /// admission: the gateway's controller where the gateway runs an engine
-    /// and stands under a controller, and the pair is pinned to no wire
-    /// ([`placement::OwnPlacer::decider`]). `None` for a gateway that
-    /// started no engine, which is under no controller, and for a pair
-    /// pinned to a wire, which is asked of nobody: neither reads who
-    /// decides. The registry's engine is read here once more than the
-    /// selection reads it: what a pair nobody is asked for pays. The
-    /// snapshot's keep reads it once more, for a body that states a `rid`
-    /// no sticky key derives from
+    /// Who decides a pair's selection, read once ahead of its admission:
+    /// the gateway's controller where the gateway runs an engine and
+    /// stands under a controller ([`placement::OwnPlacer::decider`]),
+    /// for a pair pinned to a wire as for one pinned to none. `None` for
+    /// a gateway that started no engine, which is under no controller and
+    /// reads nothing of who decides. The registry's engine is read here
+    /// once more than the selection reads it: what a pair nobody is asked
+    /// for pays. The snapshot's keep reads it once more, for a body that
+    /// states a `rid` no sticky key derives from
     /// ([`Self::keeps_the_id_for_a_decode_call`]).
     #[inline(always)]
-    fn pair_decider(&self, wire: Option<WireConstraint>) -> Option<placement::Decider> {
+    fn pair_decider(&self) -> Option<placement::Decider> {
         let own = placement::OwnPlacer(self.policy_registry.engine());
-        (own.0.is_some() && wire.is_none()).then(|| own.decider(&self.policy_registry))
+        own.0.is_some().then(|| own.decider(&self.policy_registry))
     }
 
     /// Whether a pair's selection is lent its request's hold: where the
@@ -1685,11 +1686,17 @@ impl WorkerSelectionStage {
 
     /// The ask of a pair's two workers where a controller decides
     /// ([`placement::Asking::ask_pair`]): over the pair index of the
-    /// model's snapshot as it stands now, pinned to no wire, by the
-    /// request's plain facts. No rule of this stage crosses in a frame,
-    /// and the ask goes out ahead of the selection's own narrowing: the
-    /// admission's selection holds the answer to each, over the lists as
-    /// they stand behind the wait. `None` where the index pairs nothing.
+    /// model's snapshot as it stands now, by the request's plain facts.
+    /// `wire` is the wire the pair is pinned to, a retry's retained
+    /// plan's or the one its route pins a first attempt to: the ask
+    /// states it as the request's hold, and the engine's call turns it
+    /// into the one number the controller reads the held workers of both
+    /// lists by. Where no one number names them nobody is asked, and the
+    /// answer leaves the pair to the gateway's own engine. No rule of this
+    /// stage crosses in a frame, and the ask goes out ahead of the
+    /// selection's own narrowing: the admission's selection holds the
+    /// answer to each, over the lists as they stand behind the wait.
+    /// `None` where the index pairs nothing.
     ///
     /// The encode stage makes this ask for a request that carries no item
     /// ([`Self::admit_encode_prefill_decode_workers`]): such a request is
@@ -1704,6 +1711,7 @@ impl WorkerSelectionStage {
         asking: &'k placement::Asking,
         model_id: &str,
         inputs: PlacementInputs<'_>,
+        wire: Option<WireConstraint>,
         stated: placement::Stated,
     ) -> Option<placement::AskPair<'k>> {
         let snapshot = self.worker_registry.get_routing_snapshot(model_id);
@@ -1713,7 +1721,7 @@ impl WorkerSelectionStage {
             &self.policy_registry,
             model_id,
             &pairs,
-            None,
+            wire,
             inputs,
             stated,
             None::<placement::NoEncode>,
@@ -1766,12 +1774,15 @@ impl WorkerSelectionStage {
     /// no item is its pair alone, and is asked as a pair is
     /// ([`Self::ask_pd_pair`]). The first selection places the answer, as
     /// the request arrives there, and a selection made again behind a wait
-    /// for a slot is the gateway's own. A request pinned to a wire is not
-    /// asked. Who decides is read for a request pinned to no wire
+    /// for a slot is the gateway's own. A request its route pins to a wire
+    /// is asked too, and its ask states the wire. Who decides is read for
+    /// a request pinned to no wire, and under an engine for a pinned one
     /// ([`placement::OwnPlacer::decider`]): one cell for a classic
     /// gateway, and the controller's under an engine. A classic request
     /// with no item reads that cell once more than its selection does, as
-    /// a classic pair does at the pair stage ([`Self::pair_decider`]).
+    /// a classic pair does at the pair stage ([`Self::pair_decider`]). A
+    /// classic request pinned to a wire reads the cell and nothing more of
+    /// who decides.
     async fn admit_encode_prefill_decode_workers(
         &self,
         model_id: &str,
@@ -1785,12 +1796,12 @@ impl WorkerSelectionStage {
         // the ask borrows it.
         let decider;
         let mut answer = None;
-        if demand.wire.is_none() {
-            let own = placement::OwnPlacer(self.policy_registry.engine());
+        let own = placement::OwnPlacer(self.policy_registry.engine());
+        if demand.wire.is_none() || own.0.is_some() {
             decider = own.decider(&self.policy_registry);
             if let placement::Decider::Controller(asking) = &decider {
                 let ask = if encode_item_hashes.is_empty() {
-                    self.ask_pd_pair(asking, model_id, inputs, stated().stated)
+                    self.ask_pd_pair(asking, model_id, inputs, demand.wire, stated().stated)
                 } else {
                     self.ask_encode(
                         asking,
@@ -4931,9 +4942,7 @@ impl SelectionBench {
             ..Default::default()
         };
         let demand = PairDemands::default().with_context(self.context);
-        // The wire goes through `black_box`: read by the compiler, it would
-        // fold away the test a request's admission runs.
-        let decider = self.stage.pair_decider(std::hint::black_box(None));
+        let decider = self.stage.pair_decider();
         if let Some(placement::Decider::Controller(_)) = decider {
             return None;
         }
@@ -6185,11 +6194,49 @@ mod tests {
             url: &str,
             engine_kind: &str,
         ) {
-            let stated = WorkerFacts {
+            tell_side(holder, store, url, Role::Single, engine_kind);
+        }
+
+        /// [`tell_engine`] for a worker of `role`: a pair's side states its
+        /// engine kind as a single worker does.
+        fn tell_side(
+            holder: &Objects<Members>,
+            store: &Arc<MemoryStore>,
+            url: &str,
+            role: Role,
+            engine_kind: &str,
+        ) {
+            tell_stated(holder, store, url, role, engine_kind, 0);
+        }
+
+        /// [`tell_side`] for a worker that states no engine kind and whose
+        /// registration states `number` as its runtime, a number of its
+        /// registrant's own. A controller reads such a row by that number,
+        /// and numbers a row that states `0` itself.
+        fn tell_numbered(
+            holder: &Objects<Members>,
+            store: &Arc<MemoryStore>,
+            url: &str,
+            role: Role,
+            number: u32,
+        ) {
+            tell_stated(holder, store, url, role, "", number);
+        }
+
+        /// The row behind [`tell_side`] and [`tell_numbered`].
+        fn tell_stated(
+            holder: &Objects<Members>,
+            store: &Arc<MemoryStore>,
+            url: &str,
+            role: Role,
+            engine_kind: &str,
+            number: u32,
+        ) {
+            let mut stated = WorkerFacts {
                 key: url.to_owned(),
                 engine: url.to_owned(),
                 incarnation: 1,
-                role: Role::Single,
+                role,
                 models: vec![MODEL.to_owned()],
                 dp_size: 1,
                 wire_modes: WireModes::GRPC,
@@ -6200,6 +6247,7 @@ mod tests {
                 },
                 ..WorkerFacts::default()
             };
+            stated.demand_facts.runtime = number;
             let id = holder
                 .upsert(store, stated, Registrant::Control)
                 .expect("the controller's store takes the row")
@@ -6848,13 +6896,19 @@ mod tests {
             ended.expect("the controller's thread ends");
         }
 
+        /// The stock pair spec of two round robins: what the controller of
+        /// a pair's cases holds, and what its push brings a gateway that
+        /// follows it.
+        fn pair_spec() -> PolicySpec {
+            PolicySpec::pair_presets("round_robin", "round_robin").expect("the pair presets")
+        }
+
         /// A controller for a pair's cases: bound, taking identities as
-        /// told, and holding the stock pair spec of two round robins. The
-        /// file it read the spec from is answered with it.
+        /// told, and holding the stock pair spec ([`pair_spec`]). The file
+        /// it read the spec from is answered with it.
         async fn controller_with_a_pair_spec() -> (Controller, tempfile::NamedTempFile) {
-            let spec = PolicySpec::pair_presets("round_robin", "round_robin");
             // The file's reader takes JSON as it takes YAML.
-            let written = serde_json::to_vec(&spec.expect("the pair presets"));
+            let written = serde_json::to_vec(&pair_spec());
             let file = tempfile::NamedTempFile::new().expect("a spec file");
             std::fs::write(file.path(), written.expect("the spec's text"))
                 .expect("the spec is written");
@@ -6927,8 +6981,7 @@ mod tests {
         /// that engine binds no pair plan, and a pair it places by itself
         /// is refused.
         async fn pair_spec_in_force(app: &AppContext) {
-            let spec = PolicySpec::pair_presets("round_robin", "round_robin");
-            let pushed = spec.expect("the pair presets").digest();
+            let pushed = pair_spec().digest();
             let pushed = pushed.expect("the presets' digest");
             let engine = app.policy_registry.engine().expect("the engine runs");
             let held = || engine.spec().digest() == Some(pushed);
@@ -6988,6 +7041,7 @@ mod tests {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
                 tell_pair(&store, &holder, PAIR);
                 let app = gateway_following_a_pair(address, PAIR).await;
+                pair_spec_in_force(&app).await;
                 let stage = pair_stage_of(&app);
                 // One turn of the stage: the pair it selected, which is the
                 // followed pair whoever decides, and its decode's answer.
@@ -7027,14 +7081,152 @@ mod tests {
             served.expect("the controller stops clean");
         }
 
-        /// A retry of a gRPC pair is the gateway's own to place under a
-        /// controller: a retry is pinned to its retained plan's wire, and
-        /// a pair pinned to a wire is asked of nobody. So the re-selection
-        /// asks nobody: each retry lands on the followed pair by the
-        /// gateway's own engine, whose decode tells no end under this
-        /// spec. A pair the controller placed would tell it its end.
+        /// The gRPC pair of the runtime that takes adapters, which a
+        /// controller is told in the cases of a pinned pair: its prefill,
+        /// then its decode.
+        const ON_PAIR: [&str; 2] = ["grpc://127.0.0.1:8421", "grpc://127.0.0.1:8422"];
+        /// The pair of another runtime it is told beside that one.
+        const OFF_PAIR: [&str; 2] = ["grpc://127.0.0.1:8423", "grpc://127.0.0.1:8424"];
+
+        /// Serves a controller that holds the pair spec and is told the
+        /// two pairs of the pinned cases, starts a gateway that follows
+        /// the four workers under that spec, and runs `turns` over the
+        /// gateway's pair stage.
+        async fn over_two_pairs<F: Future<Output = ()>>(
+            turns: impl FnOnce(Arc<AppContext>, WorkerSelectionStage) -> F,
+        ) {
+            let (controller, _spec) = controller_with_a_pair_spec().await;
+            let address = controller
+                .addresses()
+                .of(Scope::Gateway)
+                .expect("the gateway scope is mounted");
+            let mut readiness = controller.readiness();
+            let (store, holder) = (controller.store(), controller.workers());
+            let (stop, stopped) = oneshot::channel::<()>();
+            let served = controller.serve(async {
+                let _ = stopped.await;
+            });
+
+            let gateway = async {
+                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                tell_side(&holder, &store, ON_PAIR[0], Role::Prefill, "sglang");
+                tell_side(&holder, &store, ON_PAIR[1], Role::Decode, "sglang");
+                let app = gateway_following_a_pair(address, ON_PAIR).await;
+                tell_side(&holder, &store, OFF_PAIR[0], Role::Prefill, "vllm");
+                tell_side(&holder, &store, OFF_PAIR[1], Role::Decode, "vllm");
+                let all = || {
+                    let workers = app.worker_registry.get_all();
+                    workers.len() == 4 && workers.iter().all(|worker| worker.is_healthy())
+                };
+                until("the second pair the controller told", all).await;
+                pair_spec_in_force(&app).await;
+                let stage = pair_stage_of(&app);
+                turns(app, stage).await;
+                stop.send(()).expect("the controller still serves");
+            };
+            let (served, ()) = tokio::join!(served, gateway);
+            served.expect("the controller stops clean");
+        }
+
+        /// A retry of a gRPC pair is asked of its controller too. A retry
+        /// is pinned to its retained plan's wire, and its ask states that
+        /// wire as the pair's hold: the one number the controller reads
+        /// the pinned workers of both lists by. So the controller's answer
+        /// places the retry on the followed pair of that wire, and the
+        /// stage counts that selection under the policy value
+        /// `controller`. The pair of the other runtime takes no retry,
+        /// whoever decides it: an answer that comes behind the wait leaves
+        /// its retry to the gateway's own engine, which holds it to the
+        /// wire too.
+        #[test]
+        fn a_grpc_pairs_retry_pinned_to_its_wire_is_asked_of_its_controller() {
+            counted_alone(|counted| {
+                over_two_pairs(move |app, stage| async move {
+                    // The gateway stands while its retries run: one that
+                    // is dropped leaves its controller, and its stage then
+                    // asks nobody.
+                    let _following = app;
+                    let wire = grpc_wire(RuntimeType::Sglang);
+                    let asked = async {
+                        loop {
+                            let mut ctx = dispatch_ctx(MODEL, wire);
+                            stage
+                                .reselect(&mut ctx, &retained_plan(&[1, 2, 3]))
+                                .await
+                                .expect("a pair for the retry");
+                            let (prefill, decode) = selected_pair(ctx.workers.take());
+                            assert_eq!(
+                                [prefill.as_str(), decode.url()],
+                                ON_PAIR,
+                                "on the retry's wire"
+                            );
+                            if counted_for_the_controller(&counted) {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    };
+                    tokio::time::timeout(Duration::from_secs(10), asked)
+                        .await
+                        .expect("a placement of the controller's");
+                })
+            });
+        }
+
+        /// A pair's first attempt its route pins to a wire is asked of its
+        /// controller too. A pair that names an adapter is pinned to the
+        /// one runtime and transport that takes adapters. The ask states
+        /// the controller's number of the pinned workers' rows in both
+        /// lists, and the controller's answer places the pair on the
+        /// followed pair of that wire, counted under the policy value
+        /// `controller`. The pair of the other runtime takes no such
+        /// request, whoever decides it.
+        #[test]
+        fn a_grpc_pairs_first_attempt_pinned_to_a_wire_is_asked_of_its_controller() {
+            counted_alone(|counted| {
+                over_two_pairs(move |app, stage| async move {
+                    let asked = async {
+                        loop {
+                            let body = serde_json::json!({
+                                "model": MODEL,
+                                "text": "Hello",
+                                "lora_path": "an-adapter",
+                            });
+                            let mut ctx = ctx_of(&app, body);
+                            stage
+                                .execute(&mut ctx)
+                                .await
+                                .expect("a pair for the pinned request");
+                            let (prefill, decode) = selected_pair(ctx.state.workers.take());
+                            assert_eq!(
+                                [prefill.as_str(), decode.url()],
+                                ON_PAIR,
+                                "on the adapter's wire"
+                            );
+                            if counted_for_the_controller(&counted) {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    };
+                    tokio::time::timeout(Duration::from_secs(10), asked)
+                        .await
+                        .expect("a placement of the controller's");
+                })
+            });
+        }
+
+        /// A pinned pair whose two sides the controller reads by two
+        /// numbers is asked of nobody. The controller numbers a followed
+        /// row's runtime and transport itself where its registration
+        /// states no number, and reads a row that registered one by that
+        /// one. Here the prefill registered a number of its own and the
+        /// decode none, so no one number names the pinned workers of both
+        /// lists. Each retry lands on the followed pair by the gateway's
+        /// own engine, in one poll of its future: an ask that leaves waits
+        /// for its answer, a poll more at least.
         #[tokio::test]
-        async fn a_grpc_pairs_retry_pinned_to_its_wire_is_the_gateways_own_under_a_controller() {
+        async fn a_grpc_pairs_retry_read_by_two_numbers_is_the_gateways_own() {
             const PAIR: [&str; 2] = ["grpc://127.0.0.1:8403", "grpc://127.0.0.1:8404"];
             let (controller, _spec) = controller_with_a_pair_spec().await;
             let address = controller
@@ -7050,7 +7242,8 @@ mod tests {
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
-                tell_pair(&store, &holder, PAIR);
+                tell_numbered(&holder, &store, PAIR[0], Role::Prefill, 7);
+                tell_numbered(&holder, &store, PAIR[1], Role::Decode, 0);
                 let app = gateway_following_a_pair(address, PAIR).await;
                 pair_spec_in_force(&app).await;
                 let stage = pair_stage_of(&app);
@@ -7061,17 +7254,23 @@ mod tests {
                 let followed = pool.iter().next().expect("the followed prefill");
                 let wire = grpc_wire(followed.metadata().spec.runtime_type);
 
-                // Twenty retries: were one asked, the controller's answer
-                // would place it wherever it came inside the wait.
+                // Twenty retries: were one asked, its future would wait
+                // for the answer.
+                let plan = retained_plan(&[1, 2, 3]);
                 for _ in 0..20 {
                     let mut ctx = dispatch_ctx(MODEL, wire);
-                    stage
-                        .reselect(&mut ctx, &retained_plan(&[1, 2, 3]))
-                        .await
-                        .expect("a pair for the retry");
+                    let mut polls = 0;
+                    {
+                        let mut retried = std::pin::pin!(stage.reselect(&mut ctx, &plan));
+                        let polled = std::future::poll_fn(|context| {
+                            polls += 1;
+                            retried.as_mut().poll(context)
+                        });
+                        polled.await.expect("a pair for the retry");
+                    }
+                    assert_eq!(polls, 1, "the retry waited for nobody");
                     let (prefill, decode) = selected_pair(ctx.workers.take());
                     assert_eq!([prefill.as_str(), decode.url()], PAIR);
-                    assert!(!decode.tells_end());
                 }
 
                 stop.send(()).expect("the controller still serves");
@@ -7217,6 +7416,7 @@ mod tests {
             assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
             tell_pair(&store, &holder, PAIR);
             let app = gateway_following_a_pair(address, PAIR).await;
+            pair_spec_in_force(&app).await;
             let stage = pd_stage(
                 Arc::clone(&app.worker_registry),
                 Arc::clone(&app.policy_registry),

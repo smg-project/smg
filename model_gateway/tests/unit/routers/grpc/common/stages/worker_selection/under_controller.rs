@@ -168,7 +168,16 @@ impl Served {
     /// its row ready there as a registration makes one. Nobody probes it.
     /// Answers the id of the row the controller keeps of it.
     fn tell(&self, worker: &dyn Worker) -> WorkerId {
+        self.tell_numbered(worker, 0)
+    }
+
+    /// [`Self::tell`] for a worker whose registration states `runtime` as
+    /// its runtime, a number of its registrant's own. The controller reads
+    /// such a row by that number, and a row that states `0` by the number
+    /// it tells of the row's runtime over its transport.
+    fn tell_numbered(&self, worker: &dyn Worker, runtime: u32) -> WorkerId {
         let mut stated = worker_host::facts(worker, None);
+        stated.demand_facts.runtime = runtime;
         stated.incarnation = 1;
         // What a registration states beside the object: the worker's end of
         // the encode handoff, and that it takes images.
@@ -586,15 +595,24 @@ async fn a_gateway_under_a_controller_asks_it_for_an_encode_requests_workers() {
     );
 }
 
-/// Three requests the stage asks no controller for, under a session that
-/// stands beside a controller that places the next request it is asked.
-/// One is pinned to a wire. One carries no item and is pinned to a wire.
-/// One carries an item and names its worker: the crate asks no controller
-/// of it, and the gateway's own engine holds its pair to that worker. Each
-/// is placed by the gateway's own engine, on the one pair there is, in one
-/// poll of the admission: the stage waited for nobody. Every row is read
-/// before any is judged, so a turned line of the stage shows in its own
-/// row.
+/// The wire the fleet of these cases stands on ([`fleet`]): what a route
+/// pins a request to, and what a retry's retained plan holds it to.
+fn fleet_wire() -> WireConstraint {
+    WireConstraint {
+        runtime: RuntimeType::Vllm,
+        connection: ConnectionMode::Grpc,
+        requires_media_refs: false,
+        pipeline: PipelinePin::Any,
+        hints: false,
+    }
+}
+
+/// A request the stage asks no controller for, under a session that stands
+/// beside a controller that places the next request it is asked. It
+/// carries an item and names its worker: the crate asks no controller of
+/// it, and the gateway's own engine holds its pair to that worker. It is
+/// placed by the gateway's own engine, on the one pair there is, in one
+/// poll of the admission: the stage waited for nobody.
 #[tokio::test]
 async fn a_request_the_stage_does_not_ask_waits_for_nobody() {
     let served = served().await;
@@ -609,45 +627,58 @@ async fn a_request_the_stage_does_not_ask_waits_for_nobody() {
     let [_, prefill, decode] = told.map(|worker| worker.url().to_owned());
     let pair = (prefill, decode);
 
-    let wire = WireConstraint {
-        runtime: RuntimeType::Vllm,
-        connection: ConnectionMode::Grpc,
-        requires_media_refs: false,
-        pipeline: PipelinePin::Any,
-        hints: false,
-    };
     let mut naming = HeaderMap::new();
     naming.insert("x-smg-target-worker", HeaderValue::from_static("0"));
+    let selected = select_one(&stage, one_image(None), Some(&naming)).await;
+    let selected = selected.map(|one| (one.placed, one.pair == pair, one.polls));
+    assert_eq!(selected, Ok(((0, 1), true, 1)), "names its worker");
+    assert!(stands(&app), "the session stood throughout");
+
+    served.stopped().await;
+}
+
+/// A gateway under a controller asks it for an encode request its route
+/// pins to a wire too, with an item or with none. The ask states the wire
+/// as the request's hold: the one number the controller reads the pinned
+/// workers by, in the pair's two lists and, for a request with an item, in
+/// the encoders' list. The controller's decision places the request on the
+/// gateway's own objects of its workers, the decode tells the controller
+/// its end, and the stage waited for the answer. One ask places the
+/// request.
+#[tokio::test]
+async fn a_gateway_under_a_controller_asks_it_for_an_encode_request_pinned_to_a_wire() {
+    let served = served().await;
+    let told = fleet(9110);
+    for worker in &told {
+        served.tell(worker.as_ref());
+    }
+    let (app, stage) = encode_gateway(Some(served.address)).await;
+    following(&app, 3).await;
+    let [encoder, prefill, decode] = told.map(|worker| worker.url().to_owned());
+    let pair = (prefill, decode);
+
     let image: &[Vec<u8>] = &[vec![7]];
     let pinned_with_no_item = EpdDemands {
-        wire: Some(wire),
+        wire: Some(fleet_wire()),
         ..no_item()
     };
-    let own = [
-        ("is pinned to a wire", image, one_image(Some(wire)), None),
-        (
-            "carries no item on a wire",
-            &[][..],
-            pinned_with_no_item,
-            None,
-        ),
-        ("names its worker", image, one_image(None), Some(&naming)),
+    let asked = [
+        (image, one_image(Some(fleet_wire())), encoder.as_str()),
+        (&[][..], pinned_with_no_item, ""),
     ];
-    let mut read = Vec::new();
-    for (what, items, demand, headers) in own {
-        let selected = select(&stage, items, demand, headers).await;
-        let selected = selected.map(|one| (one.placed, one.pair == pair, one.polls));
-        read.push((what, selected));
+    for (items, demand, encoder) in asked {
+        for _ in 0..4 {
+            let (selected, _let_go) = the_controller_places_of(&stage, items, demand, None).await;
+            assert_eq!(selected.placed, (1, 0), "one ask, the controller's");
+            assert_eq!(selected.encoder, encoder);
+            assert_eq!(selected.pair, pair);
+            assert!(
+                selected.tells_end,
+                "the controller's lease hears the decode"
+            );
+            assert!(selected.polls > 1, "the stage waited for the answer");
+        }
     }
-    let own_in_one_poll: Result<_, StatusCode> = Ok(((0, 1), true, 1));
-    assert_eq!(
-        read,
-        [
-            ("is pinned to a wire", own_in_one_poll),
-            ("carries no item on a wire", own_in_one_poll),
-            ("names its worker", own_in_one_poll),
-        ]
-    );
     assert!(stands(&app), "the session stood throughout");
 
     served.stopped().await;
@@ -720,14 +751,17 @@ async fn a_gateway_under_a_controller_asks_it_for_the_pair_of_a_request_with_no_
     }
 }
 
-/// A retry of an encode request asks no controller. It is pinned to its
-/// retained plan's wire and selects its pair alone, by the pair's own
-/// admission: no line of the encode ask runs for it. Under a session that
-/// stands, beside a controller that places the request it is asked, the
-/// gateway's own engine places each retry in one poll, and its decode tells
-/// the controller no end.
+/// A retry of an encode request is asked of its controller, as a pair's
+/// retry is. It is pinned to its retained plan's wire and selects its pair
+/// alone, by the pair's own admission: the ask states the wire as the
+/// pair's hold, and no line of the encode ask runs for it. Under a session
+/// that stands, each retry waits for its answer and lands on the one pair
+/// there is, and its decode tells the controller its end. The case retries
+/// until the controller's answer places one, counted under the policy
+/// value `controller`: an answer that comes behind the wait leaves its
+/// retry to the gateway's own engine, which is no fault.
 #[tokio::test]
-async fn a_retry_of_an_encode_request_is_the_gateways_own_under_a_controller() {
+async fn a_retry_of_an_encode_request_is_asked_of_its_controller() {
     let served = served().await;
     let told = fleet(9000);
     for worker in &told {
@@ -735,28 +769,43 @@ async fn a_retry_of_an_encode_request_is_the_gateways_own_under_a_controller() {
     }
     let (app, stage) = encode_gateway(Some(served.address)).await;
     following(&app, 3).await;
-    let asked = the_controller_places(&stage).await;
-    assert!(asked.polls > 1, "an ask waits for its answer");
     let [_, _, decode] = told.map(|worker| worker.url().to_owned());
 
     let plan = retained_plan(&[1, 2, 3]);
-    for _ in 0..4 {
-        let mut ctx = dispatch_ctx(MODEL, grpc_wire(RuntimeType::Vllm));
-        let mut polls = 0;
-        {
-            let mut retried = std::pin::pin!(stage.reselect(&mut ctx, &plan));
-            let polled = std::future::poll_fn(|context| {
-                polls += 1;
-                retried.as_mut().poll(context)
+    let asked = async {
+        loop {
+            let mut ctx = dispatch_ctx(MODEL, grpc_wire(RuntimeType::Vllm));
+            // The stage counts where it selects, behind its wait: each
+            // poll runs under the retry's own recorder.
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let mut polls = 0;
+            {
+                let mut retried = std::pin::pin!(stage.reselect(&mut ctx, &plan));
+                let polled = std::future::poll_fn(|context| {
+                    polls += 1;
+                    metrics::with_local_recorder(&recorder, || retried.as_mut().poll(context))
+                });
+                polled.await.expect("a pair for the retry");
+            }
+            assert!(polls > 1, "the retry waited for its answer");
+            let placed = ctx.workers.as_ref().and_then(WorkerSelection::decode);
+            let placed = placed.expect("the retry's pair");
+            assert_eq!(placed.url(), decode);
+            assert!(placed.tells_end(), "placed behind an ask");
+            let counted = recorder.handle().render();
+            let by_the_controller = counted.lines().any(|line| {
+                line.starts_with("smg_worker_selection_total{")
+                    && line.contains("policy=\"controller\"")
             });
-            polled.await.expect("a pair for the retry");
+            if by_the_controller {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert_eq!(polls, 1, "the retry waited for nobody");
-        let placed = ctx.workers.as_ref().and_then(WorkerSelection::decode);
-        let placed = placed.expect("the retry's pair");
-        assert_eq!(placed.url(), decode);
-        assert!(!placed.tells_end(), "placed behind no ask");
-    }
+    };
+    tokio::time::timeout(WITHIN, asked)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for a placement of the controller's"));
     assert!(stands(&app), "the session stood throughout");
 
     served.stopped().await;
@@ -859,7 +908,7 @@ async fn a_controllers_answer_behind_a_full_prefill_is_given_up_and_the_queue_is
         ..encode_config(Some(served.address))
     };
     let (app, stage) = encode_gateway_of(config).await;
-    assert!(app.prefill_admission.is_some(), "the admission is on");
+    let admission = app.prefill_admission.clone().expect("the admission is on");
     following(&app, 3).await;
 
     let image = [vec![7]];
@@ -869,13 +918,23 @@ async fn a_controllers_answer_behind_a_full_prefill_is_given_up_and_the_queue_is
 
         let second = select_held(&stage, &image, one_image(None), None);
         let mut second = std::pin::pin!(second);
-        // Ten times the wait for the controller's answer: the request is
-        // past its ask, and it stands in the queue.
-        let waits = tokio::time::timeout(10 * placement::CONTROLLER_WAIT, second.as_mut());
-        assert!(
-            waits.await.is_err(),
-            "the next request waits for the prefill's place"
-        );
+        // The request is past its ask once it stands in the admission's
+        // queue. The case waits for that state and for no clock: on a
+        // starved host a request stands ahead of its ask for longer than
+        // any wait, and an answer that comes behind the first request's
+        // end would place it.
+        let queued = async {
+            while admission.queued_requests() == 0 {
+                let polled = tokio::time::timeout(Duration::from_millis(5), second.as_mut());
+                assert!(
+                    polled.await.is_err(),
+                    "the next request waits for the prefill's place"
+                );
+            }
+        };
+        tokio::time::timeout(WITHIN, queued)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for the next request in the queue"));
 
         drop(held);
         let second = tokio::time::timeout(WITHIN, second).await;
@@ -1277,8 +1336,10 @@ async fn a_decode_call_its_controller_refuses_sends_an_encode_requests_first_dec
 
 /// A decode the gateway's own engine placed under a controller asks the
 /// controller nothing. Under a session that stands, beside a controller
-/// that places the request it is asked, a request pinned to a wire is the
-/// gateway's own, placed in one poll of the admission. Under a
+/// that places the request it is asked, a request pinned to a wire whose
+/// pair the controller reads by two numbers is the gateway's own, placed
+/// in one poll of the admission: the prefill's registration states a
+/// number of its own, and the decode's none. Under a
 /// spec that picks the decode behind its prefill that decode stands chosen
 /// too, and its dispatch names the controller. The call's first half
 /// states nothing: it is ready at its first poll, so no frame left. The
@@ -1288,8 +1349,10 @@ async fn a_decode_call_its_controller_refuses_sends_an_encode_requests_first_dec
 #[tokio::test]
 async fn a_decode_the_gateways_own_engine_placed_asks_its_controller_nothing() {
     let served = served_under(picking_the_decode_later()).await;
-    let told = fleet(9040);
-    let [_, prefill, decode] = told.each_ref().map(|worker| served.tell(worker.as_ref()));
+    let [encoder, prefill, decode] = fleet(9040);
+    served.tell(encoder.as_ref());
+    let prefill = served.tell_numbered(prefill.as_ref(), 7);
+    let decode = served.tell(decode.as_ref());
     let (app, stage) = encode_gateway(Some(served.address)).await;
     following_later(&app, 3).await;
     let placed = the_controller_places(&stage).await;

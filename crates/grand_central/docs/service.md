@@ -619,21 +619,18 @@ The `client` feature turns on `follower` and `controller` together.
   A `Decide` frame names no worker list, and the service would read the model's `single` workers for it.
   The gateway's own engine places it, and the service holds no lease of it.
 
-- On the gRPC routes a single request held to one runtime and transport is asked: every retry, and a first attempt that names an adapter or asks for token scoring.
+- On the gRPC routes a request held to one runtime and transport is asked: every retry, and a first attempt that names an adapter or asks for token scoring.
   The service numbers each row by its runtime over its transport and tells the number beside the row (`WorkerRow.wire_number`).
 
 - The gateway's client asks under the number the service reads the held workers' rows by: the told number, or a registered one.
   The gateway's own engine decides where those rows bear no one number, where another listed worker bears the same registered number, or where no listed worker is held.
 
-- A pair or an encode request held to one runtime and transport is not asked, and nor is the retry of either.
-  The gateway's own engine decides them.
+- A pair or an encode request so held is asked too, and so is the retry of either.
+  Its frame demands the one number the service reads the held workers by in every list it reads.
+  The gateway's own engine decides where two lists are read by two numbers.
 
-- A decode asked again, a pair's or an encode request's, is the one exception.
-  Its call states no hold, and the gateway holds the answer to the pair's runtime itself.
-
-- The client's call takes a held pair or encode request too, for a host that states one.
-  Its frame demands the one number the service reads the held workers by in every list it reads for the request.
-  It asks nobody where two lists are read by two numbers.
+- A decode asked again, a pair's or an encode request's, states no hold.
+  The gateway holds the answer to the pair's runtime itself.
 
 - A realtime session's set-up is asked as a `single` request of its model, with the same wait.
   Its lease is dispatched at the set-up and ends with the session, with no outcome.
