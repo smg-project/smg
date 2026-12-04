@@ -424,6 +424,10 @@ pub(crate) struct PoolMembers {
     /// The model of the list's first single request that asked it, and
     /// that model's labelled place where it has one ([`Self::labelled`]).
     labelled: OnceLock<(Box<str>, Option<LabelledWord>)>,
+    /// The model of the list's first single request that asked it, and
+    /// the profile of that model's charged place where it has one
+    /// ([`Self::charged`]).
+    charged: OnceLock<(Box<str>, Option<AloneProfile>)>,
     /// The model of the list's first whole decision under a document that
     /// names a shadow or a canary, whose binding names no canary, and the
     /// document's word of that model's shadow ([`Self::second`]). The word
@@ -556,6 +560,22 @@ impl PoolMembers {
         let (named, labelled) = self.labelled.get_or_init(|| (model.into(), find()));
         if **named == *model {
             *labelled
+        } else {
+            find()
+        }
+    }
+
+    /// The profile of the charged place of a single request of `model`
+    /// over this list ([`Engine::charged_for`]). Found once a list, for
+    /// the model of the first request that asks, as [`Self::alone`] is.
+    /// Asked under a document that names such a place
+    /// ([`InForce::picks_charged`]), behind a short path that named no
+    /// pick ([`single::charged`]).
+    fn charged(&self, spec: &AppliedSpec, model: &str) -> Option<AloneProfile> {
+        let find = || spec.engine().charged_for(model, Phase::Single);
+        let (named, charged) = self.charged.get_or_init(|| (model.into(), find()));
+        if **named == *model {
+            *charged
         } else {
             find()
         }
@@ -1127,6 +1147,7 @@ impl InProcess {
             wires: OnceLock::new(),
             alone: OnceLock::new(),
             labelled: OnceLock::new(),
+            charged: OnceLock::new(),
             shadow: OnceLock::new(),
             affinity: PoolAffinity::default(),
             lines: Default::default(),

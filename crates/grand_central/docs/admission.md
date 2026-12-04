@@ -902,6 +902,7 @@ Log lines come at an edge, and none at a request:
   The table under this list names every cell that pays, and a later change takes them back.
 
 - **Under a binding whose admission is on**, every request takes the engine's whole decision, as under a canary.
+  An admission of limits and no line may leave a plain request its one pick ([Cost](rate-limit.md#cost)).
   A host that asks for one pick of a picker gets none for that model.
 
 - **A request outside the held bands** then pays one compare of its band.

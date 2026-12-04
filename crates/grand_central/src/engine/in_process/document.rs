@@ -206,6 +206,17 @@ pub(in crate::engine) struct InForce {
     /// once, here: under any other document a request made pays one test
     /// of this word.
     pub(super) picks_labelled: bool,
+    /// Whether one pick decides a charged place of the document for a
+    /// request the engine's own call states
+    /// ([`single::charged`](super::single::charged)): a single place
+    /// where nothing but the charge of its binding's admission stands in
+    /// the way, which states a limit and no pressure line
+    /// ([`Engine::picks_charged`](crate::engine::Engine::picks_charged)),
+    /// under a document that takes no word on a lease and keeps no sample
+    /// ([`Self::leases_or_samples`]), as a pick leaves no record. Read
+    /// once, here: the call that asks a request's place first reads it
+    /// behind a pick that named none, and no other request pays for it.
+    pub(super) picks_charged: bool,
     /// Whether a made single request is asked a word ahead of its
     /// decision: a stage of the document reads a named signal
     /// ([`Self::signals`]), a binding of it holds its workers to labels
@@ -389,7 +400,10 @@ pub(super) enum SingleFirst {
     /// request ([`InForce::leases_or_samples`]). So nothing of such a
     /// request is built for its pick. A request that is not plain, or that
     /// states a route's rule, is asked a decision, and so is one whose
-    /// pick keeps nobody, behind that pick.
+    /// pick keeps nobody, behind that pick. A place that one pick decides
+    /// but for the charge of its binding's admission counts as one: its
+    /// request is charged and picked behind the pick ahead, which names
+    /// no place of it ([`InForce::picks_charged`]).
     Place,
     /// The worker the request names: a binding of the document names a
     /// target source ([`AppliedSpec::names_target`]), and the request's
@@ -533,6 +547,7 @@ impl InForce {
             labels_road: holds_labels || admits,
             holds_labels,
             picks_labelled: !leases_or_samples && engine.picks_labelled(),
+            picks_charged: !leases_or_samples && engine.picks_charged(),
             asks_ahead: needs.signal_cells || holds_labels || admits,
             keepers_read_signals: engine.keepers_read_signals(),
             reads_loads: needs.loads || needs.signal_cells,

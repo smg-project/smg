@@ -40,13 +40,15 @@
 //!
 //! `--limit admission|tenant|no-tenant`: the cell's admission states one
 //! limit, of requests and of tokens, in amounts no run reaches. Each
-//! request takes its whole decision and is charged at it: in the
-//! admission's one counter, in its tenant's among the 1,024 the requests
-//! of the placing call take turns among, or in none where the limit
-//! counts by tenant and the requests state none. No request states a size
-//! of its body, so each is charged one request and no token. With no
-//! `--admission` the admission states the limit and no line, and holds no
-//! request. The count beside the same run without the switch is what a
+//! request is charged once: in the admission's one counter, in its
+//! tenant's among the 1,024 the requests of the placing call take turns
+//! among, or in none where the limit counts by tenant and the requests
+//! state none. No request states a size of its body, so each is charged
+//! one request and no token. With no `--admission` the admission states
+//! the limit and no line, and holds no request: the placing call charges
+//! a request of a cell that one pick decides and then picks its place,
+//! and every other request takes its whole decision and is charged ahead
+//! of it. The count beside the same run without the switch is what a
 //! log-only limit costs the requests of its binding.
 //!
 //! `--limit both`: the admission states two such limits, one by admission

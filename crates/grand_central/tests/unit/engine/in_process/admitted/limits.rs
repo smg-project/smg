@@ -10,6 +10,7 @@
 
 use std::{
     cell::Cell,
+    collections::BTreeSet,
     sync::Arc,
     thread,
     time::{Duration, Instant},
@@ -31,7 +32,9 @@ use crate::{
     document::spec::{Admission, AppliedSpec, BindingAdmission, FilterSpec, PolicySpec},
     engine::{
         framework::{InTheWay, Place, ADMISSIONS},
-        in_process::{lists::PublishedList, task::tests::MODEL, InProcess, WorkerLists},
+        in_process::{
+            document::SingleFirst, lists::PublishedList, task::tests::MODEL, InProcess, WorkerLists,
+        },
         view::Phase,
         PairAdmission, PairLists, PartnerClasses, PlaceRequest, Prompt, Unplaced,
     },
@@ -267,10 +270,10 @@ fn a_validated_document_says_whether_it_limits_tokens() {
     assert!(!limits(of_requests).limits_tokens());
 }
 
-/// Every road a single request takes to its worker charges it once: under
-/// each stock picker the request comes to its whole decision, whether the
-/// profile counts sends or not, and a document of limits alone leases no
-/// send for a line.
+/// Every road a single request takes to its worker charges it once: its
+/// pick under the two stock pickers that one pick decides, and its whole
+/// decision under the two others, whether the profile counts sends or not.
+/// A document of limits alone leases no send for a line.
 #[test]
 fn a_single_request_is_charged_under_each_stock_profile() {
     for name in ["round_robin", "random", "power_of_two", "least_load"] {
@@ -635,11 +638,15 @@ fn a_document_says_whether_an_admission_that_is_on_states_a_limit() {
     assert!(!hosted(&off).in_force().admits, "nothing is on");
 }
 
-/// A place whose binding names an admission of limits alone asks more of
-/// a decision than one pick of its picker, and says so by name: a request
-/// is charged at its whole decision. Such a document reads no band, and
-/// leases no send for a line. It reads each request's tenant where a
-/// limit counts by it.
+/// A place whose binding names an admission of limits alone asks more
+/// than one pick of a caller's own, and says so by name: such a pick
+/// charges none. The call that places a request charges the request and
+/// picks its place where nothing else stands in the way: the engine
+/// names the place's profile, and the document asks a request's place
+/// first. An admission that states a line
+/// beside its limits judges a request, and no pick decides its place.
+/// A document of limits alone reads no band, and leases no send for a
+/// line. It reads each request's tenant where a limit counts by it.
 #[test]
 fn a_place_under_a_limit_alone_is_not_one_pick_and_asks_no_band() {
     let by = |key: &str| json!([{ "by": key, "requests_per_minute": 3 }]);
@@ -650,11 +657,136 @@ fn a_place_under_a_limit_alone_is_not_one_pick_and_asks_no_band() {
         panic!("a place that is alone, or none");
     };
     assert_eq!(in_the_way, InTheWay::Admission);
+    assert!(asked.alone_for(MODEL, Phase::Single).is_none());
+    assert!(asked.charged_for(MODEL, Phase::Single).is_some());
+    assert!(asked.picks_charged() && asked.singles_alone());
+    assert!(document.picks_charged);
+    assert_eq!(document.single_first, SingleFirst::Place);
     assert_eq!(asked.seat_flags() & ADMISSIONS, 0, "no line");
     assert_eq!(asked.asks_of_callers(), (false, false));
     let engine = hosted(&limiting(stock("round_robin"), 1, by("tenant")));
     let document = engine.in_force();
     assert_eq!(document.spec.engine().asks_of_callers(), (true, false));
+    // A line beside the limit: the admission judges, and no pick decides.
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let mut both = admitting(stock("round_robin"), 1, lines);
+    for admission in both.admissions.values_mut() {
+        admission.limits = serde_json::from_value(by("admission")).expect("well-formed limits");
+    }
+    let engine = hosted(&both);
+    let document = engine.in_force();
+    let asked = document.spec.engine();
+    assert!(asked.charged_for(MODEL, Phase::Single).is_none());
+    assert!(!asked.picks_charged() && !asked.singles_alone());
+    assert!(!document.picks_charged);
+    assert_eq!(document.single_first, SingleFirst::Decision);
+}
+
+/// A plain single request of a place that one pick decides but for a
+/// limit is picked and charged, and no request is made. Under a document
+/// of limits alone whose every single place is such a place, the placing
+/// call asks a request's place first, as under no admission. The pick
+/// takes the rotation's turn. The request is charged once ahead of it, in
+/// each limit, by the tenant and the size that it states. No request of
+/// the list is judged behind the picks: the judge stands at the head of a
+/// whole decision under such a document, and it asks the list its word.
+///
+/// A request that its host says it asks again is picked too, and charged
+/// nothing. A retry is a request made, as before: its whole decision
+/// charges nothing.
+#[test]
+fn a_plain_request_under_a_limit_alone_is_picked_and_charged() {
+    let limits = json!([
+        { "by": "admission", "requests_per_minute": 600 },
+        { "by": "tenant", "tokens_per_minute": 600 },
+    ]);
+    let engine = hosted(&limiting(stock("round_robin"), 1, limits));
+    assert_eq!(engine.in_force().single_first, SingleFirst::Place);
+    let list = pool(3);
+    let members = PublishedList::new(Arc::clone(&list));
+    let lists = WorkerLists::Single(members.lent());
+    let turn = |request: &PlaceRequest<'_>| {
+        let placed = engine.place(request).expect("a placement");
+        let at = list
+            .iter()
+            .position(|worker| Arc::ptr_eq(worker, &placed.worker));
+        at.expect("a worker of the list")
+    };
+    let took: Vec<_> = (0..6).map(|_| turn(&asked(Some("a"), 0, lists))).collect();
+    for turns in took.chunks(3) {
+        let turns = BTreeSet::from_iter(turns.iter().copied());
+        assert_eq!(turns, BTreeSet::from([0, 1, 2]), "{took:?}");
+    }
+    let six = [([6, 0, 0, 0, 0], 1), ([6, 0, 0, 0, 0], 1)];
+    assert_eq!(limits_of(engine), six, "one charge a pick in each limit");
+    let judged = || {
+        let own = engine.loaded().members_of(members.lent());
+        own.lines[0].get().is_some()
+    };
+    assert!(!judged(), "no whole decision ran over the list");
+    let again = PlaceRequest {
+        asked_again: true,
+        ..asked(Some("a"), 0, lists)
+    };
+    turn(&again);
+    assert_eq!(limits_of(engine), six, "an ask made again charges nothing");
+    assert!(!judged(), "and it is picked all the same");
+    turn(&asked(Some("a"), 1, lists));
+    assert_eq!(limits_of(engine), six, "a retry charges nothing");
+    assert!(judged(), "a retry is a request made");
+    // A tenant stated by its fingerprint, as a gateway states it, is
+    // charged in a counter of its own.
+    let hashed = PlaceRequest {
+        tenant_hash: 9,
+        ..asked(None, 0, lists)
+    };
+    turn(&hashed);
+    let seven = [([7, 0, 0, 0, 0], 1), ([7, 0, 0, 0, 0], 2)];
+    assert_eq!(limits_of(engine), seven);
+}
+
+/// A request whose pick keeps nobody is charged once: ahead of the pick.
+/// It is then made, and its whole decision names its shed and charges
+/// nothing more.
+#[test]
+fn a_request_whose_pick_keeps_nobody_is_charged_once() {
+    let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
+    let engine = hosted(&limiting(stock("round_robin"), 1, limits));
+    assert_eq!(engine.in_force().single_first, SingleFirst::Place);
+    let list = pool(2);
+    for worker in list.iter() {
+        worker.set_status(WorkerStatus::NotReady);
+    }
+    let members = PublishedList::new(Arc::clone(&list));
+    let request = asked(Some("a"), 0, WorkerLists::Single(members.lent()));
+    assert!(engine.place(&request).is_err(), "no worker can be sent to");
+    assert_eq!(limits_of(engine), [([1, 0, 0, 0, 0], 1)], "one charge");
+}
+
+/// The charge is the binding's: under a spec of two bindings that one
+/// pick decides, a request of the binding that names the limit is picked
+/// and charged, and a request of the other is picked and charged nothing.
+#[test]
+fn a_pick_charges_the_binding_that_names_the_limit_alone() {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{"turns":{"filter":["healthy","not-overloaded","not-tried"],
+          "pick":"round-robin"}},
+        "admissions":{"batch":{"enabled":true,
+          "limits":[{"by":"admission","requests_per_minute":600}]}},
+        "bindings":[
+          {"match":{"model":"free"},"profile":"turns"},
+          {"match":{"model":"*"},"profile":"turns","admission":"batch"}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    let engine = hosted(&document);
+    assert_eq!(engine.in_force().single_first, SingleFirst::Place);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let lists = WorkerLists::Single(members.lent());
+    for model in ["free", MODEL, "free", MODEL, "free"] {
+        let request = PlaceRequest::of(model, lists);
+        drop(engine.place(&request).expect("a placement"));
+    }
+    assert_eq!(limits_of(engine), [([2, 0, 0, 0, 0], 1)]);
 }
 
 /// The upkeep's pass drops the counters that have filled again: behind a
@@ -741,7 +873,8 @@ fn carrying(place: usize, labels: &[(&str, &str)]) -> Arc<dyn Worker> {
 fn a_binding_that_lists_labels_is_charged_under_an_admission_of_limits_alone() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"labels":["tier=gold"]},
-        "profiles":{"gold":{"filter":["healthy","not-tried"],"pick":"round-robin"}},
+        "profiles":{"gold":{"filter":["healthy","not-overloaded","not-tried"],
+          "pick":"round-robin"}},
         "admissions":{"batch":{"enabled":true,
           "limits":[{"by":"admission","requests_per_minute":2}]}},
         "bindings":[
@@ -765,4 +898,7 @@ fn a_binding_that_lists_labels_is_charged_under_an_admission_of_limits_alone() {
         [([2, 0, 1, 0, 0], 1)],
         "each request is charged once"
     );
+    // The labels stand beside the charge: each request is made.
+    let document = engine.in_force();
+    assert!(!document.spec.engine().picks_charged() && !document.picks_charged);
 }

@@ -179,6 +179,14 @@ enum OnePick {
     /// stand in the way of a caller that asks for picks of a picker
     /// alone: its pick is made over every worker it hands.
     Labelled(InTheWay),
+    /// Every request, charged in the limits of the binding's admission
+    /// ahead of its pick: nothing but the admission stands in the way, and
+    /// it states a limit and no pressure line, so it holds no request.
+    /// The call that places a request charges the request and picks its
+    /// place ahead of the request's making. The admission stands in the
+    /// way of a caller that asks for picks of a picker alone: its pick
+    /// charges none.
+    Charged(InTheWay),
     /// No request: what stands in the way.
     No(InTheWay),
 }
@@ -353,7 +361,9 @@ impl Engine {
     /// one of the crate's own pickers that pick among a part of a list
     /// ([`OnePick::Labelled`]), is answered apart
     /// ([`Self::labelled_for`]): it reads `None` here, as before, so the
-    /// short path is the one it was.
+    /// short path is the one it was. So is a place where the charge of
+    /// the binding's admission alone stands in the way
+    /// ([`OnePick::Charged`], [`Self::charged_for`]).
     #[cfg(feature = "in-process")]
     pub(crate) fn alone_for(&self, model: &str, phase: Phase) -> Option<(AloneProfile, AloneAsks)> {
         let place = self.named(model, phase).ok()?;
@@ -364,7 +374,7 @@ impl Engine {
             OnePick::NoKeyByPicker(_) => Some((profile, AloneAsks::SessionKeyByPicker)),
             OnePick::NoRingKey(_) => Some((profile, AloneAsks::RingKey)),
             OnePick::Unread(_) => Some((profile, AloneAsks::Bare)),
-            OnePick::Labelled(_) | OnePick::No(_) => None,
+            OnePick::Labelled(_) | OnePick::Charged(_) | OnePick::No(_) => None,
         }
     }
 
@@ -394,6 +404,20 @@ impl Engine {
         let by = self.own_picker(place.index)?;
         let at = self.mask_place(self.labels_at(place.at));
         Some((AloneProfile(place.index), u8::try_from(at).ok()?, by))
+    }
+
+    /// The profile of the place of `model` and `phase` where nothing but
+    /// the charge of its binding's admission stands between it and one
+    /// pick ([`OnePick::Charged`]). The call that places a request charges
+    /// a request it states itself and picks such a place for it. `None`
+    /// for any other place: the request is made.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn charged_for(&self, model: &str, phase: Phase) -> Option<AloneProfile> {
+        let place = self.named(model, phase).ok()?;
+        let OnePick::Charged(_) = self.one_pick(place) else {
+            return None;
+        };
+        Some(AloneProfile(place.index))
     }
 
     /// The picker of the assignment `random`: a sessions rule of that
@@ -452,11 +476,15 @@ impl Engine {
     /// gateway's own process asks it once, where a document is put in
     /// force: under such a document it asks a plain single request's place
     /// ahead of the request's maker.
+    ///
+    /// A place that one pick decides but for the charge of its binding's
+    /// admission counts as one ([`OnePick::Charged`]): that call picks it
+    /// too, and charges the request ahead of the pick.
     #[cfg(feature = "in-process")]
     pub(crate) fn singles_alone(&self) -> bool {
         self.places()
             .filter(|place| place.phase == Phase::Single)
-            .all(|place| self.in_the_way(place).is_none())
+            .all(|place| matches!(self.one_pick(place), OnePick::Every | OnePick::Charged(_)))
     }
 
     /// Whether one pick decides a single place the document names among
@@ -472,6 +500,19 @@ impl Engine {
         self.places()
             .filter(|place| place.phase == Phase::Single)
             .any(|place| matches!(self.one_pick(place), OnePick::Labelled(_)))
+    }
+
+    /// Whether one pick decides a single place the document names but for
+    /// the charge of its binding's admission, which states a limit and no
+    /// pressure line ([`OnePick::Charged`], [`Self::charged_for`]). The
+    /// engine of a gateway's own process asks it once, where a document
+    /// is put in force: under a document that names no such place the call
+    /// that places a request asks no charged pick.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn picks_charged(&self) -> bool {
+        self.places()
+            .filter(|place| place.phase == Phase::Single)
+            .any(|place| matches!(self.one_pick(place), OnePick::Charged(_)))
     }
 
     /// Whether its picker's draw of two rows decides every single place a
@@ -537,7 +578,8 @@ impl Engine {
                 | OnePick::NoKey(_)
                 | OnePick::NoKeyByPicker(_)
                 | OnePick::NoRingKey(_)
-                | OnePick::Labelled(_) => false,
+                | OnePick::Labelled(_)
+                | OnePick::Charged(_) => false,
             };
             unread && super::DRAWS_TWO.contains(&place.profile.picker.name())
         };
@@ -674,6 +716,7 @@ impl Engine {
             | OnePick::NoRingKey(in_the_way)
             | OnePick::Unread(in_the_way)
             | OnePick::Labelled(in_the_way)
+            | OnePick::Charged(in_the_way)
             | OnePick::No(in_the_way) => Some(in_the_way),
         }
     }
@@ -737,6 +780,16 @@ impl Engine {
     /// passes, or a draw among those that pass. A whole decision held to
     /// them names its worker by the same rule. A host's own maker makes
     /// its request, as before.
+    ///
+    /// A binding that asks nothing but the charge of its admission is
+    /// answered apart too ([`OnePick::Charged`]): the admission is on and
+    /// states a limit and no pressure line, so it holds no request, and
+    /// the binding is of the single plan and states no label and no fact
+    /// of the request. The call that places a request charges the request
+    /// as its whole decision charges it, and picks the place by the
+    /// profile's own picker. One pick of a caller's own charges none, so
+    /// the admission stands in its way. A host's own maker makes its
+    /// request, as before.
     fn one_pick(&self, place: Named<'_>) -> OnePick {
         if let Some(stage) = self.stage_in_the_way(place.index, place.profile, place.phase) {
             let marks = self.marks.get(usize::from(place.index));
@@ -782,7 +835,18 @@ impl Engine {
             return OnePick::No(InTheWay::Canary);
         }
         if self.admitted_at(place.at) {
-            return OnePick::No(InTheWay::Admission);
+            // An admission of limits alone holds no request: where the
+            // binding asks nothing else, the placing call charges the
+            // request and picks its place.
+            let charged = binding.plan == Plan::Single
+                && self.limits_alone_at(place.at)
+                && self.labels_at(place.at) == 0
+                && !self.asks_at(place.at);
+            return if charged {
+                OnePick::Charged(InTheWay::Admission)
+            } else {
+                OnePick::No(InTheWay::Admission)
+            };
         }
         if self.labels_at(place.at) != 0 {
             // One word says whether the profile's picker is one of the
@@ -921,6 +985,28 @@ impl Engine {
         reason = "the form of the build that turns one on"
     )]
     const fn admitted_at(&self, _: u32) -> bool {
+        false
+    }
+
+    /// Whether the admission that the binding at `at` names, which is on,
+    /// states a limit and no pressure line: it charges a request and holds
+    /// none.
+    #[cfg(feature = "in-process")]
+    fn limits_alone_at(&self, at: u32) -> bool {
+        let admitted = self.admitted.as_ref();
+        admitted.is_some_and(|admitted| {
+            admitted.of_binding(at).is_none() && !admitted.limits_of(at).is_empty()
+        })
+    }
+
+    /// No build without the engine over worker lists turns an admission
+    /// on.
+    #[cfg(not(feature = "in-process"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the form of the build that turns one on"
+    )]
+    const fn limits_alone_at(&self, _: u32) -> bool {
         false
     }
 
