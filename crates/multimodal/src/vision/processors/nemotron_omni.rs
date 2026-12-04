@@ -482,7 +482,7 @@ impl NemotronOmniProcessor {
         })?;
         let grid = |&(width, height): &(u32, u32), budget| {
             self.plan_grid_within(width, height, budget).ok_or_else(|| {
-                TransformError::ShapeError(format!(
+                TransformError::UnsupportedGeometry(format!(
                     "a {width}x{height} image is too thin for Nemotron-H Omni's patch grid"
                 ))
             })
@@ -1112,7 +1112,7 @@ impl VisionPreProcessor for NemotronOmniProcessor {
             return Ok(self.tile_count(columns, rows) * self.geometry.tile_tokens());
         }
         let (rows, cols) = self.plan_grid(width, height).ok_or_else(|| {
-            TransformError::ShapeError(format!(
+            TransformError::UnsupportedGeometry(format!(
                 "a {width}x{height} image is too thin for Nemotron-H Omni's patch grid"
             ))
         })?;
@@ -1215,11 +1215,11 @@ mod tests {
         assert_eq!(processor.plan_grid(300_000, 8), None);
         // The count refuses what the grid planner refuses, as the
         // preprocessing does.
-        let error = processor
-            .calculate_num_tokens(300_000, 8)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("too thin"), "{error}");
+        let error = processor.calculate_num_tokens(300_000, 8).unwrap_err();
+        assert!(
+            matches!(&error, TransformError::UnsupportedGeometry(message) if message.contains("too thin")),
+            "{error:?}"
+        );
     }
 
     /// Grids the engine's `compute_params` gives these images when

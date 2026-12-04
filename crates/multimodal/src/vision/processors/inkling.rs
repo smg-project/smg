@@ -149,7 +149,7 @@ impl InklingImageProcessor {
     fn ensure_patch_budget(&self, total_patches: usize) -> Result<(), TransformError> {
         if let Some(limit) = self.max_patches {
             if total_patches > limit {
-                return Err(TransformError::ShapeError(format!(
+                return Err(TransformError::UnsupportedGeometry(format!(
                     "Inkling image is too large: {total_patches} patches exceed the limit of \
                      {limit} (raise the `in_patch_limit` preprocessor setting to allow it)"
                 )));
@@ -588,7 +588,10 @@ mod tests {
         let mut processor = InklingImageProcessor::new();
         processor.max_patches = Some(10);
         assert!(processor.ensure_patch_budget(10).is_ok());
-        assert!(processor.ensure_patch_budget(11).is_err());
+        assert!(matches!(
+            processor.ensure_patch_budget(11),
+            Err(TransformError::UnsupportedGeometry(_))
+        ));
         processor.max_patches = None;
         assert!(processor.ensure_patch_budget(usize::MAX).is_ok());
     }
@@ -613,8 +616,8 @@ mod tests {
             .preprocess(&[&test_image()])
             .expect_err("must reject an image exceeding in_patch_limit");
         assert!(
-            matches!(err, TransformError::ShapeError(_)),
-            "expected ShapeError, got {err:?}"
+            matches!(err, TransformError::UnsupportedGeometry(_)),
+            "expected UnsupportedGeometry, got {err:?}"
         );
     }
 

@@ -5257,7 +5257,7 @@ pub(crate) fn pad_to_size_pil_rgb(
         }
     }
     if target_w == 0 || target_h == 0 {
-        return Err(TransformError::ShapeError(format!(
+        return Err(TransformError::UnsupportedGeometry(format!(
             "contain fit of {w}x{h} into {out_w}x{out_h} has a zero dimension ({target_w}x{target_h})"
         )));
     }
@@ -6010,12 +6010,12 @@ mod tests {
         let tall = DynamicImage::ImageRgb8(RgbImage::from_pixel(1, 50_000, Rgb([0, 0, 0])));
         assert!(matches!(
             pad_to_size_pil(&tall, 42, 21_462, Rgb([127, 127, 127])),
-            Err(TransformError::ShapeError(_))
+            Err(TransformError::UnsupportedGeometry(_))
         ));
         let wide = DynamicImage::ImageRgb8(RgbImage::from_pixel(100_000, 1, Rgb([0, 0, 0])));
         assert!(matches!(
             pad_to_size_pil(&wide, 42_882, 42, Rgb([127, 127, 127])),
-            Err(TransformError::ShapeError(_))
+            Err(TransformError::UnsupportedGeometry(_))
         ));
     }
 

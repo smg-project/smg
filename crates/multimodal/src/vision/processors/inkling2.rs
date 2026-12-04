@@ -175,7 +175,7 @@ impl Inkling2ImageProcessor {
             let columns = (width as usize).div_ceil(PATCH_SIZE);
             let count = rows.checked_mul(columns).and_then(|n| total.checked_add(n));
             let Some(next_total) = count.filter(|&n| n <= MAX_PATCHES) else {
-                return Err(TransformError::ShapeError(format!(
+                return Err(TransformError::UnsupportedGeometry(format!(
                     "Inkling2 preprocessing exceeds the {MAX_PATCHES}-patch allocation limit"
                 )));
             };
@@ -793,8 +793,8 @@ mod tests {
         }
     }
 
-    /// The patch bound counts the whole batch: one patch above it is refused by that bound, in
-    /// one image and in two images that exceed it only together.
+    /// The patch bound counts the whole batch: one patch above it is refused as the request's
+    /// geometry, in one image and in two images that exceed it only together.
     #[test]
     fn inkling2_refuses_a_batch_above_the_patch_bound() {
         let processor = Inkling2ImageProcessor::from_preprocessor_config(&config()).unwrap();
@@ -803,8 +803,8 @@ mod tests {
         };
         let (above, half) = (strip(MAX_PATCHES + 1), strip(MAX_PATCHES / 2 + 1));
         for batch in [vec![&above], vec![&half, &half]] {
-            let Err(TransformError::ShapeError(why)) = processor.preprocess(&batch) else {
-                panic!("a batch above the patch bound was not refused as a shape");
+            let Err(TransformError::UnsupportedGeometry(why)) = processor.preprocess(&batch) else {
+                panic!("a batch above the patch bound was not refused as the request's geometry");
             };
             assert!(why.contains("allocation limit"), "{why}");
         }

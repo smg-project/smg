@@ -750,10 +750,10 @@ impl QwenVLProcessorBase {
         let min_dim = height.min(width) as f64;
         let aspect_ratio = max_dim / min_dim;
         if aspect_ratio > 200.0 {
-            return Err(TransformError::InvalidShape {
-                expected: "aspect ratio < 200:1".to_string(),
-                actual: vec![height, width],
-            });
+            return Err(TransformError::UnsupportedGeometry(format!(
+                "absolute aspect ratio must be smaller than 200, got {aspect_ratio} \
+                 for a {width}x{height} image"
+            )));
         }
 
         // Round to nearest factor multiple using Python-compatible rounding
@@ -864,10 +864,16 @@ impl QwenVLProcessorBase {
         let min_dim = height.min(width) as f64;
         let aspect_ratio = max_dim / min_dim;
         if aspect_ratio > 200.0 {
-            return Err(TransformError::InvalidShape {
-                expected: "aspect ratio < 200:1".to_string(),
-                actual: given.to_vec(),
-            });
+            let [given_height, given_width] = given;
+            let scaled = if [height, width] == given {
+                String::new()
+            } else {
+                format!(" (scaled to {width}x{height})")
+            };
+            return Err(TransformError::UnsupportedGeometry(format!(
+                "absolute aspect ratio must be smaller than 200, got {aspect_ratio} \
+                 for {given_width}x{given_height} video frames{scaled}"
+            )));
         }
 
         let mut h_bar = round_half_to_even(height as f64 / factor as f64) as usize * factor;
@@ -2710,15 +2716,16 @@ mod tests {
         );
         assert!(matches!(
             per_frame.smart_resize_video(2, 2, 401),
-            Err(TransformError::InvalidShape { expected, actual })
-                if expected.contains("aspect ratio") && actual == [2, 401]
+            Err(TransformError::UnsupportedGeometry(message))
+                if message.contains("aspect ratio") && message.contains("401x2 video frames")
         ));
         // A side ratio past the bound stays refused on the scaled size, and
         // the refusal names the size the caller gave.
         assert!(matches!(
             qwen.smart_resize_video(2, 2, 401),
-            Err(TransformError::InvalidShape { expected, actual })
-                if expected.contains("aspect ratio") && actual == [2, 401]
+            Err(TransformError::UnsupportedGeometry(message))
+                if message.contains("aspect ratio")
+                    && message.ends_with("401x2 video frames (scaled to 5614x28)")
         ));
         for processor in [&qwen, &permissive] {
             for (height, width) in [(0, 100), (100, 0), (0, 0)] {

@@ -761,12 +761,12 @@ mod tests {
         let tall = DynamicImage::ImageRgb8(RgbImage::from_pixel(1, 50_000, Rgb([0, 0, 0])));
         assert!(matches!(
             processor.preprocess(&[&tall]),
-            Err(TransformError::ShapeError(_))
+            Err(TransformError::UnsupportedGeometry(_))
         ));
         let wide = DynamicImage::ImageRgb8(RgbImage::from_pixel(100_000, 1, Rgb([0, 0, 0])));
         assert!(matches!(
             processor.preprocess(&[&wide]),
-            Err(TransformError::ShapeError(_))
+            Err(TransformError::UnsupportedGeometry(_))
         ));
     }
 

@@ -441,9 +441,18 @@ mod tests {
     fn test_smart_resize_extreme_aspect_ratio_error() {
         let processor = Qwen2VLProcessor::new();
 
-        // 300:1 aspect ratio - should fail
-        let result = processor.smart_resize(100, 30000);
-        assert!(result.is_err());
+        // 300:1 aspect ratio - should fail, as the request's geometry and in
+        // the reference's words
+        let error = processor.smart_resize(900, 3).unwrap_err();
+        assert!(
+            matches!(&error, TransformError::UnsupportedGeometry(_)),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "Unsupported media geometry: absolute aspect ratio must be smaller than 200, \
+             got 300 for a 3x900 image"
+        );
     }
 
     #[test]

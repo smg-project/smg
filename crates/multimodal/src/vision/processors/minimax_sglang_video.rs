@@ -3,6 +3,7 @@
 use super::MiniMaxM3VisionProcessor;
 use crate::{
     encoder_inputs::PreprocessedEncoderInputs,
+    error::MediaConnectorError,
     minimax_resize::sglang_dimensions,
     types::RgbFrameRef,
     vision::{
@@ -43,11 +44,17 @@ impl MiniMaxM3VisionProcessor {
             ));
         }
         let cap = clip.max_long_side_pixel.unwrap_or(cap as u32);
-        let (stage_w, stage_h) = sglang_dimensions(width, height, cap)
-            .map_err(|error| TransformError::ShapeError(error.to_string()))?;
+        let (stage_w, stage_h) =
+            sglang_dimensions(width, height, cap).map_err(|error| match error {
+                // Frames past the 200:1 aspect limit.
+                MediaConnectorError::Image(_) => TransformError::UnsupportedGeometry(format!(
+                    "{width}x{height} MiniMax video frames: {error}"
+                )),
+                _ => TransformError::ShapeError(error.to_string()),
+            })?;
         let total_pixels = u64::from(stage_w) * u64::from(stage_h) * frames.len() as u64;
         if total_pixels > 301_056_000 {
-            return Err(TransformError::ShapeError(format!(
+            return Err(TransformError::UnsupportedGeometry(format!(
                 "MiniMax video has {total_pixels} pixels, exceeding 301056000"
             )));
         }
@@ -252,6 +259,50 @@ mod tests {
         assert_eq!(output.encoder_input.shape(), [2880, 1176]);
         assert_eq!(output.feature_token_counts, [720]);
         assert!(matches!(output.encoder_input, EncoderInput::U8 { .. }));
+    }
+
+    /// A clip past SGLang's total pixel budget, and frames past its aspect
+    /// limit, are refused as the request's geometry, before any frame is
+    /// resized.
+    #[test]
+    fn sglang_video_past_the_pixel_budget_or_aspect_limit_is_the_requests_geometry() {
+        let mut config = PreProcessorConfig {
+            do_resize: Some(false),
+            ..PreProcessorConfig::default()
+        };
+        config.extra.insert(SGLANG_RESIZE_KEY.into(), true.into());
+        let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&config).unwrap();
+        let clip = VideoClipOptions {
+            sample_fps: 1.0,
+            max_long_side_pixel: Some(672),
+        };
+        // 961 frames of 560 x 560 are 301369600 pixels, past 301056000.
+        let frame = vec![0u8; 560 * 560 * 3];
+        let frames = vec![
+            RgbFrameRef {
+                width: 560,
+                height: 560,
+                data: &frame,
+            };
+            961
+        ];
+        let error = processor.preprocess_video_rgb(&frames, &clip).unwrap_err();
+        assert!(
+            matches!(&error, TransformError::UnsupportedGeometry(message) if message.contains("exceeding 301056000")),
+            "{error:?}"
+        );
+        // Frames past the 200:1 aspect limit.
+        let frame = vec![0u8; 402 * 2 * 3];
+        let frames = [RgbFrameRef {
+            width: 402,
+            height: 2,
+            data: &frame,
+        }];
+        let error = processor.preprocess_video_rgb(&frames, &clip).unwrap_err();
+        assert!(
+            matches!(&error, TransformError::UnsupportedGeometry(message) if message.starts_with("402x2 MiniMax video frames")),
+            "{error:?}"
+        );
     }
 
     /// The combined HF processor disables a second resize after loader alignment.

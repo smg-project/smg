@@ -209,7 +209,7 @@ impl Params {
         // (factor, factor) canvas, silently destroying the image.
         let (long, short) = (height.max(width) as f64, height.min(width) as f64);
         if long / short > 200.0 {
-            return Err(shape(format!(
+            return Err(TransformError::UnsupportedGeometry(format!(
                 "GLM aspect ratio must be below 200:1, got {height}x{width}"
             )));
         }
@@ -238,7 +238,10 @@ impl Params {
 
         if target_volume > self.max_pixels as u128 {
             if volume(aligned_frames, self.factor, self.factor) > self.max_pixels as u128 {
-                return Err(shape("GLM max_pixels is smaller than one aligned patch"));
+                return Err(TransformError::UnsupportedGeometry(format!(
+                    "GLM max_pixels={} is smaller than one aligned patch for {frames} frames",
+                    self.max_pixels
+                )));
             }
             let (mut low, mut high, mut best) = (1usize, height, (self.factor, self.factor));
             while low <= high {
@@ -1344,7 +1347,10 @@ mod tests {
         // content on a (factor, factor) canvas instead of erroring.
         let params = Params::from_config(&config(MAX_IMAGE_TOKENS), false).unwrap();
         let err = params.geometry(1, 1, 250_000).unwrap_err();
-        assert!(err.to_string().contains("aspect ratio"), "{err}");
+        assert!(
+            matches!(&err, TransformError::UnsupportedGeometry(message) if message.contains("aspect ratio")),
+            "{err:?}"
+        );
         // Just inside the limit still resolves.
         assert!(params.geometry(1, 10, 1990).is_ok());
     }
@@ -1404,6 +1410,21 @@ mod tests {
             .preprocess_video(&frames, &VideoClipOptions::sampled_at(2.0))
             .unwrap_err();
         assert!(err.to_string().contains("identical dimensions"), "{err}");
+    }
+
+    /// A budget of one temporal patch of one aligned patch takes two frames;
+    /// four are the clip's own excess.
+    #[test]
+    fn a_clip_over_the_budget_at_one_aligned_patch_is_the_requests_geometry() {
+        let mut budget = config(MAX_IMAGE_TOKENS);
+        budget.min_pixels = Some(1);
+        budget.max_pixels = Some(28 * 28 * 2);
+        let params = Params::from_config(&budget, true).unwrap();
+        assert!(params.geometry(2, 28, 28).is_ok());
+        assert!(matches!(
+            params.geometry(4, 28, 28),
+            Err(TransformError::UnsupportedGeometry(_))
+        ));
     }
 
     #[test]

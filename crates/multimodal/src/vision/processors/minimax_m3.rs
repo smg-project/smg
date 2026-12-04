@@ -974,10 +974,13 @@ mod tests {
             let err = processor
                 .preprocess(&[&DynamicImage::new_rgb8(width, height)])
                 .expect_err("aspect ratio above 200:1 is rejected");
-            let TransformError::InvalidShape { actual, .. } = err else {
+            let TransformError::UnsupportedGeometry(message) = err else {
                 panic!("{width}x{height}: {err}");
             };
-            assert_eq!(actual, vec![height as usize, width as usize]);
+            assert!(
+                message.ends_with(&format!("for a {width}x{height} image")),
+                "{message}"
+            );
         }
     }
 
@@ -991,10 +994,10 @@ mod tests {
         let err = processor
             .preprocess(&images.iter().collect::<Vec<_>>())
             .expect_err("rejected");
-        let TransformError::InvalidShape { actual, .. } = err else {
+        let TransformError::UnsupportedGeometry(message) = err else {
             panic!("{err}");
         };
-        assert_eq!(actual, vec![30_000, 112]);
+        assert!(message.ends_with("for a 112x30000 image"), "{message}");
     }
 
     #[test]

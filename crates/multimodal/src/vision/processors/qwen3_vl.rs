@@ -604,8 +604,9 @@ mod tests {
             assert!(
                 matches!(
                     processor.inner.smart_resize_video(4, height, width),
-                    Err(TransformError::InvalidShape { expected, actual })
-                        if expected.contains("aspect ratio") && actual == [height, width]
+                    Err(TransformError::UnsupportedGeometry(message))
+                        if message.contains("aspect ratio")
+                            && message.contains(&format!("{width}x{height} video frames"))
                 ),
                 "{width} x {height}"
             );
