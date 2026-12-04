@@ -183,16 +183,22 @@
 //! load guard. Without it the route drops its guard at once and reports no
 //! outcome. `streamed` is a streamed answer: the route asks the guard a
 //! handle on the request's end, and the stream's reader reports the outcome
-//! through it while the guard stands. It is counted against `passed`, which
-//! shows the guard to an opaque reader and reports nothing. `answer` is an
-//! answer read whole: the route reports through the answer it keeps past
-//! its guard. It is counted against `kept`, which keeps that answer and
-//! reports nothing. A pair route tells each side through that side's own
-//! guard. `answer` is a pair read whole. Under `streamed` the prefill is
-//! told through its guard, and the decode's reader reports through the
-//! handle asked of the decode's guard. Both are counted against `passed`. A
-//! pair route keeps no answer, so a pair cell takes no `kept`, and none of
-//! the forms below, which are a single request's.
+//! through it while the guard stands. The route first asks the handle
+//! whether the stream is scanned for its usage: an empty handle asks for no
+//! scan, and under a full one a spec that limits no tokens asks for none.
+//! It is counted against `passed`, which shows the guard to an opaque
+//! reader and reports nothing. `answer` is an answer read whole: the route
+//! reports through the answer it keeps past its guard. Behind that guard it
+//! asks the guard's handle, in the same two steps, whether the answer's
+//! usage is read for the request's end. It is counted against `kept`, which
+//! keeps that answer and reports nothing. A pair route tells each side
+//! through that side's own guard. `answer` is a pair read whole. Under
+//! `streamed` the prefill is told through its guard, and the decode's
+//! reader reports through the handle asked of the decode's guard. The pair
+//! route asks that handle the same question of its answer's usage. Both are
+//! counted against `passed`. A pair route keeps no answer, so a pair cell
+//! takes no `kept`, and none of the forms below, which are a single
+//! request's.
 //!
 //! `told` is a single request of the gRPC execution stage, behind a
 //! dispatch that answered: the stage asks its selection whether the request

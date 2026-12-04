@@ -201,7 +201,8 @@ pub struct WorkerFacts {
     /// What the worker states for a request's hard demands beside its
     /// vision ([`DemandFacts`]), in its registering host's own numbers. A
     /// host that states none registers a worker that meets no demand that
-    /// reads them.
+    /// reads them, but a demand for a runtime at a controller, which reads
+    /// such a row by a number of its own ([`DemandFacts::runtime`]).
     pub demand_facts: DemandFacts,
     /// The HTTP version the worker answered on a clear-text URL, where the
     /// registration that wrote the row probed for one: a controller's own
@@ -210,6 +211,15 @@ pub struct WorkerFacts {
     /// clients are built for HTTP/2 upstreams. A row on another wire and a
     /// row under `https://` state none.
     pub http_version: HttpVersion,
+    /// The number the controller that told this row gives its runtime over
+    /// its transport, on a row a gateway follows: the gateway's watcher
+    /// keeps what its controller told. `0` on every other row. No
+    /// registration states it, and a controller's own row holds none: a
+    /// controller derives the number where it tells a row and where it
+    /// decides a request. A host under a controller asks for a request
+    /// held to one runtime and transport by the number its followed rows
+    /// state.
+    pub wire_number: u32,
 }
 
 /// The bytes of a URL: the bound of a worker's URL and of a provider's key.

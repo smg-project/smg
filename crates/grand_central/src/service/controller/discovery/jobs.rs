@@ -91,6 +91,7 @@ type Removal = WorkerRemovalWorkflowData<Jobs>;
 fn settings(overload: OverloadThresholds, timing: StartTiming) -> RegistrationSettings {
     let health = HealthCheckConfig::default();
     RegistrationSettings {
+        dp_awareness: Default::default(),
         upstream_http2: true,
         health_check_timeout_secs: health.timeout_secs,
         startup_timeout_secs: timing.timeout_secs,

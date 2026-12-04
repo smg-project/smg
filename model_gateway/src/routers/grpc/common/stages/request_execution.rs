@@ -70,6 +70,7 @@ use crate::{
                 stream_failure::UpstreamClass,
                 tonic_ext::{is_receive_bound_refusal, TonicResultExt, TonicStatusExt},
             },
+            zmq_client::CacheSessionHeaders,
         },
     },
 };
@@ -431,8 +432,15 @@ pub(crate) fn execute_plan<'a>(
             match execution_plan {
                 ExecutionPlan::Single(request) => match request {
                     ProtoRequest::Generate(req) => {
-                        execute_single(req, clients, workers, ledger, dispatched_at.into_std())
-                            .await
+                        execute_single(
+                            req,
+                            clients,
+                            workers,
+                            ledger,
+                            dispatched_at.into_std(),
+                            &CacheSessionHeaders::new(ctx.headers.as_ref()),
+                        )
+                        .await
                     }
                     ProtoRequest::Embed(req) => {
                         execute_embed(vec![req], clients, workers, ledger).await
@@ -491,6 +499,7 @@ pub(crate) fn execute_plan<'a>(
                         prefill_guard,
                         ledger,
                         dispatched_at.into_std(),
+                        &CacheSessionHeaders::new(ctx.headers.as_ref()),
                         &mut behind,
                         language_model_reads_grids,
                     )
@@ -1549,6 +1558,7 @@ async fn execute_batch_dispatch(
     prefill_guard: Option<PrefillAhead>,
     ledger: &AttemptLedger,
     dispatched_at: Instant,
+    session_headers: &CacheSessionHeaders<'_>,
     behind: &mut Option<DecodeBehindPrefill<'_>>,
     language_model_reads_grids: bool,
 ) -> Result<ExecutionResult, Response> {
@@ -1600,7 +1610,15 @@ async fn execute_batch_dispatch(
             async move {
                 match kind {
                     ExecutionPlanKind::Single => {
-                        execute_single(request, &mut clients, workers, ledger, dispatched_at).await
+                        execute_single(
+                            request,
+                            &mut clients,
+                            workers,
+                            ledger,
+                            dispatched_at,
+                            session_headers,
+                        )
+                        .await
                     }
                     // Completion EPD carries no encode jobs; sub-requests dispatch as PD,
                     // each with the room it was minted (no sticky prefill rank).
@@ -1793,6 +1811,7 @@ async fn execute_single(
     workers: &WorkerSelection,
     ledger: &AttemptLedger,
     dispatched_at: Instant,
+    session_headers: &CacheSessionHeaders<'_>,
 ) -> Result<ExecutionResult, Response> {
     let client = clients.single_or_mismatch("execute_single")?;
 
@@ -1810,7 +1829,7 @@ async fn execute_single(
     // large part of the dispatch, and inlined in the pipeline's future it
     // put that future over the size bound.
     let result = dispatch_single_booked(
-        Box::pin(client.generate(proto_request)),
+        Box::pin(client.generate_with_cache_session(proto_request, Some(session_headers))),
         worker,
         prompt_tokens,
         streaming,
@@ -7833,7 +7852,7 @@ pub(crate) mod tests {
     }
 
     /// A prefill worker given no count (no `dp_size`: a gateway whose decode
-    /// engines are TP, where no one `--zmq-engine-count` fits both pools) is
+    /// engines are TP, where no one `--engine-count` fits both pools) is
     /// pinned by the engines its connection connected. That count, the
     /// modulus the engine places by, also wins over a `dp_size`, which sizes
     /// the ranks only where the connection does not say; with neither, the
@@ -8353,13 +8372,20 @@ pub(crate) mod tests {
 
     /// What a result in hand tells once the plan hands it the handle. An
     /// embedding's answers are all good, so the worker's 200 is told at
-    /// once. An embedding of no answer tells nothing, as the breaker takes
-    /// no sample of it.
+    /// once, behind their prompt counts summed: an embedding has no output.
+    /// A classification's answers are the same message. An embedding of no
+    /// answer tells nothing, as the breaker takes no sample of it.
     #[test]
     fn an_embedding_in_hand_tells_the_workers_200_and_one_of_no_answer_nothing() {
-        let answer = ProtoEmbedComplete::Vllm(vllm::EmbedResponse::default());
+        let answer = |prompt_tokens| {
+            ProtoEmbedComplete::Vllm(vllm::EmbedResponse {
+                prompt_tokens,
+                ..Default::default()
+            })
+        };
         for (responses, end_heard) in [
-            (vec![answer], "completed Ok 200"),
+            (vec![answer(0)], "completed Ok 200"),
+            (vec![answer(3), answer(4)], "completed Ok 200 in 7 out 0"),
             (Vec::new(), "completed Cancelled"),
         ] {
             let (heard, guard, end) = heard_request();

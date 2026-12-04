@@ -488,27 +488,20 @@ fn no_ruled_place_that_asks_more_is_one_picks() {
         assert_eq!(named(document, MODEL), Some(InTheWay::Sessions), "{what}");
     }
     // A binding ahead that asks a fact of the request, with the rule on
-    // both. The stock table refuses the document. A catalog that says its
-    // host keys a request by its own binding takes it. There the short
-    // path is answered nothing for a model the asking binding names: each
-    // request of it is found its binding by its facts. A model that
-    // binding does not name is the ruled binding's whole, and the short
-    // path's answer under a rule stands for it.
+    // both. The two name one key, so the stock table takes the document,
+    // as a catalog that says its host keys a request by its own binding
+    // does. The short path is answered nothing for a model the asking
+    // binding names: each request of it is found its binding by its
+    // facts. A model that binding does not name is the ruled binding's
+    // whole, and the short path's answer under a rule stands for it.
     let mut sized = ruled_by("round_robin", delegate);
     let mut first = sized.bindings[0].clone();
     first.matcher.model = "chat-*".to_owned();
     first.matcher.prompt_tokens = serde_json::from_str(r#"{"min":4096}"#).ok();
     assert!(first.matcher.prompt_tokens.is_some());
     sized.bindings.insert(0, first);
-    let refused = sized
-        .validate()
-        .map(|_| ())
-        .map_err(|refused| format!("{refused:?}"));
-    let beside = "a sessions rule in a document that matches by a fact of the request";
-    assert!(
-        refused.as_ref().is_err_and(|why| why.contains(beside)),
-        "{refused:?}"
-    );
+    let stock = sized.validate().map(|_| ());
+    assert!(stock.is_ok(), "{:?}", stock.err());
     let by_binding = crate::stages::StageRegistry::builtin().keying_by_binding();
     let taken = sized.validate_in(&by_binding, &[]);
     let engine = taken.expect("the catalog takes a rule beside a match");

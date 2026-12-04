@@ -22,7 +22,11 @@
 //! span's first fields reach its field string piece by piece, so the string
 //! is reallocated at every doubling. [`TextFields`] and [`TextLine`] write
 //! the same bytes (the tests run both formats over the same callsites, with
-//! ANSI on and off) with direct writes, and a span's first fields in one.
+//! ANSI on and off) with direct writes, and a span's first fields in one,
+//! but for the characters the text format spells out in a value where the
+//! stock format writes them as they are: a line feed and a carriage return
+//! in any value, and the start of an escape sequence in a field value other
+//! than a message or an error, so that every event stays one line.
 
 use std::{fmt, fmt::Write as _, io};
 
@@ -527,20 +531,25 @@ impl fmt::Display for Styled<'_> {
 /// Writes through to its writer with the characters a terminal could read as
 /// the start of an escape sequence spelled out, as the stock format sanitizes
 /// a message and an error: ESC, BEL, BS, FF and DEL as `\xNN`, the C1 range
-/// as `\u{NN}`.
+/// as `\u{NN}`. A line feed and a carriage return are spelled out as `\n` and
+/// `\r`, so every event stays one line.
 struct Sanitizing<'a, W: fmt::Write + ?Sized>(&'a mut W);
 
 impl<W: fmt::Write + ?Sized> fmt::Write for Sanitizing<'_, W> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         // A C1 character is the bytes C2 80..C2 9F in UTF-8.
-        if !s
-            .bytes()
-            .any(|byte| matches!(byte, 0x1b | 0x07 | 0x08 | 0x0c | 0x7f | 0xc2))
-        {
+        if !s.bytes().any(|byte| {
+            matches!(
+                byte,
+                0x1b | 0x07 | 0x08 | 0x0c | 0x7f | 0xc2 | b'\n' | b'\r'
+            )
+        }) {
             return self.0.write_str(s);
         }
         for ch in s.chars() {
             match ch {
+                '\n' => self.0.write_str("\\n")?,
+                '\r' => self.0.write_str("\\r")?,
                 '\x1b' => self.0.write_str("\\x1b")?,
                 '\x07' => self.0.write_str("\\x07")?,
                 '\x08' => self.0.write_str("\\x08")?,
@@ -608,12 +617,16 @@ fn debug_is_quoted_verbatim(text: &str) -> bool {
         .all(|byte| (0x20..=0x7e).contains(&byte) && byte != b'"' && byte != b'\\')
 }
 
-/// Writes fields as the stock text format's visitor does: `name=value`
+/// Writes fields in the form of the stock text format's visitor: `name=value`
 /// entries with a space between them, the name italic and the `=` dimmed
 /// when ANSI is on, `r#` stripped from a raw name, a bridged record's `log.*`
 /// fields skipped; a `message` as its text (sanitized), a string in its
 /// `Debug` form, an error as its text with its sources listed, anything else
-/// in its `Debug` form.
+/// in its `Debug` form, sanitized as the message is. The stock visitor spells
+/// out the start of an escape sequence in a message and an error alone and
+/// writes a line feed and a carriage return as they are; this one spells out
+/// all of them in every value, the message and an error among them
+/// ([`Sanitizing`]).
 struct TextVisitor<'a, W: fmt::Write + ?Sized> {
     out: &'a mut W,
     ansi: bool,
@@ -647,6 +660,33 @@ impl<'a, W: fmt::Write + ?Sized> TextVisitor<'a, W> {
             write(self.out, ansi)
         })();
     }
+
+    /// A `Debug` entry: a `message` as its text, sanitized when the format
+    /// sanitizes; any other field as `name=` and its value, sanitized when
+    /// `sanitize_value` holds.
+    fn debug_entry(&mut self, field: &Field, value: &dyn fmt::Debug, sanitize_value: bool) {
+        let name = field.name();
+        if name.starts_with("log.") {
+            return;
+        }
+        let sanitize = self.sanitize;
+        self.entry(|out, ansi| {
+            if name == "message" {
+                if sanitize {
+                    write!(Sanitizing(out), "{value:?}")
+                } else {
+                    write!(out, "{value:?}")
+                }
+            } else {
+                key(out, ansi, name)?;
+                if sanitize_value {
+                    write!(Sanitizing(out), "{value:?}")
+                } else {
+                    write!(out, "{value:?}")
+                }
+            }
+        });
+    }
 }
 
 /// `name=` as the stock writes it.
@@ -679,9 +719,11 @@ impl<W: fmt::Write + ?Sized> Visit for TextVisitor<'_, W> {
 
     fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
         let (ansi, sanitize) = (self.ansi, self.sanitize);
+        // The text and the sources are sanitized as they enter; the styling
+        // around them is the entry's own and is written as it stands.
         let text = Sanitized { value, sanitize };
         match value.source() {
-            Some(source) => self.record_debug(
+            Some(source) => self.debug_entry(
                 field,
                 &format_args!(
                     "{} {}{}{}{}",
@@ -694,29 +736,14 @@ impl<W: fmt::Write + ?Sized> Visit for TextVisitor<'_, W> {
                         sanitize
                     }
                 ),
+                false,
             ),
-            None => self.record_debug(field, &format_args!("{text}")),
+            None => self.debug_entry(field, &format_args!("{text}"), false),
         }
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        let name = field.name();
-        if name.starts_with("log.") {
-            return;
-        }
-        let sanitize = self.sanitize;
-        self.entry(|out, ansi| {
-            if name == "message" {
-                if sanitize {
-                    write!(Sanitizing(out), "{value:?}")
-                } else {
-                    write!(out, "{value:?}")
-                }
-            } else {
-                key(out, ansi, name)?;
-                write!(out, "{value:?}")
-            }
-        });
+        self.debug_entry(field, value, self.sanitize);
     }
 }
 
@@ -772,7 +799,8 @@ impl fmt::Write for Piece {
 }
 
 /// The span-field format of the text layer: the entries of the stock
-/// format's default field format, byte for byte, written without a styled
+/// format's default field format, byte for byte but for the line breaks and
+/// escape sequence starts a value spells out, written without a styled
 /// `Display` per piece, and a span's first fields written in one piece.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TextFields;
@@ -812,7 +840,8 @@ impl<'writer> FormatFields<'writer> for TextFields {
 /// The event format of the text layer: the stock full format's line
 /// (timestamp, level, the span scope with each span's fields, target, file
 /// and line number, the event's fields) with file and line number on, byte
-/// for byte, with ANSI on or off, written with direct writes instead of a
+/// for byte but for the line breaks and escape sequence starts a value
+/// spells out, with ANSI on or off, written with direct writes instead of a
 /// styled `Display` per piece.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TextLine<T = UtcSeconds> {

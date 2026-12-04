@@ -890,6 +890,24 @@ fn the_classic_media_rows_replay_answer_for_answer() {
     assert!(defects.is_empty(), "{defects:#?}");
 }
 
+/// The media rows replay answer for answer a second way: over workers
+/// built as worker objects, each of the runtime and on the wire its row
+/// records, under the labels the row records. Each states the three facts
+/// the crate's own reading takes of it, as a controller states a worker it
+/// finds: whether it takes images, whether it processes media by
+/// reference, and whether by the gateway's own pipeline. Each fact is the
+/// one the row records. The recorded sheet replays so, whole: a row's
+/// runtime is read as the sheet spells it, and the inline rows spell
+/// tokens.
+#[test]
+fn the_classic_media_rows_replay_over_workers_a_controller_finds() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/classic/sheets");
+    let sheet = fs::read_to_string(dir.join("media_refs.json")).expect("the sheet is readable");
+    let (rows, defects) = classic::media_refs::replay_rows_found(&sheet, "the sheet");
+    assert_eq!(rows, 12, "the rows replayed over found workers");
+    assert!(defects.is_empty(), "{defects:#?}");
+}
+
 /// A replayed rule states one answer for each worker of its list. The bed
 /// refuses a rule of another length, a shorter one and a longer one, and
 /// answers a rule of the list's length by its places.

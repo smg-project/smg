@@ -1167,6 +1167,169 @@ mod tests {
         );
     }
 
+    /// The model's stop ends a call whole but for its close only where the call holds every
+    /// parameter its function's schema lists as `required`: a stop before one finds the call
+    /// open, `Stop`, as a stop before the first parameter does, with the same bytes and the same
+    /// arguments. A required name counts only as a parameter of the arguments object, not as a
+    /// key inside a value. A schema with no `required` list, or an empty one, and a function no
+    /// tool declares, have nothing to miss: the stop ends the call as before. A request that
+    /// forces the function changes nothing here, and the invoke's own closing tag ends a call
+    /// whatever it holds. Read whole and one character at a time, every output ends its call the
+    /// same way.
+    #[test]
+    fn the_models_stop_ends_a_call_only_with_every_required_parameter_written() {
+        let sep = SEPARATOR;
+        let parameters = |required: Option<serde_json::Value>| {
+            let mut schema = value!({"type": "object", "properties": {
+                "city": {"type": "string"},
+                "days": {"type": "integer"},
+                "units": {"type": "string"},
+                "options": {"type": "object", "properties": {"city": {"type": "string"}}},
+            }});
+            if let Some(required) = required {
+                schema["required"] = required;
+            }
+            declared("get_weather", schema)
+        };
+        let required = || parameters(Some(value!(["city", "days"])));
+        let read = |declared: Declared, pieces: &[&str]| {
+            drive_to(
+                &mut Engine::new(minimax_m3(), declared),
+                "",
+                pieces,
+                EngineFinish::Stop,
+            )
+        };
+        let invoke = |name: &str, body: &str| {
+            format!("</mm:think>{sep}<tool_call>\n{sep}<invoke name=\"{name}\">{body}")
+        };
+        let city = format!("{sep}<city>Seattle{sep}</city>");
+        let days = format!("{sep}<days>3{sep}</days>");
+        let units = format!("{sep}<units>metric{sep}</units>");
+        let nested = format!("{sep}<options>{sep}<city>Seattle{sep}</city>{sep}</options>");
+        for (declared, output, ended, arguments) in [
+            // Every required parameter written, in either order, with an optional one or not.
+            (
+                required(),
+                invoke("get_weather", &format!("{city}{days}")),
+                CallEnd::Closed,
+                r#"{"city": "Seattle", "days": 3}"#,
+            ),
+            (
+                required(),
+                invoke("get_weather", &format!("{days}{units}{city}{sep}")),
+                CallEnd::Closed,
+                r#"{"days": 3, "units": "metric", "city": "Seattle"}"#,
+            ),
+            // One required parameter missing: the model may have stopped before it.
+            (
+                required(),
+                invoke("get_weather", &city),
+                CallEnd::Stop,
+                r#"{"city": "Seattle"}"#,
+            ),
+            (
+                required(),
+                invoke("get_weather", &format!("{days}{units}{sep}")),
+                CallEnd::Stop,
+                r#"{"days": 3, "units": "metric"}"#,
+            ),
+            // A required name inside a value is no parameter of the call.
+            (
+                required(),
+                invoke("get_weather", &format!("{days}{nested}")),
+                CallEnd::Stop,
+                r#"{"days": 3, "options": {"city": "Seattle"}}"#,
+            ),
+            // No `required` list, or an empty one: nothing to miss.
+            (
+                parameters(None),
+                invoke("get_weather", &city),
+                CallEnd::Closed,
+                r#"{"city": "Seattle"}"#,
+            ),
+            (
+                parameters(Some(value!([]))),
+                invoke("get_weather", &city),
+                CallEnd::Closed,
+                r#"{"city": "Seattle"}"#,
+            ),
+            // A function no tool declares has no schema to read: the stop ends it as before.
+            (
+                required(),
+                invoke("get_time", &city),
+                CallEnd::Closed,
+                r#"{"city": "Seattle"}"#,
+            ),
+            // The request forces the function: the same reading.
+            (
+                required().forcing("get_weather"),
+                invoke("get_weather", &city),
+                CallEnd::Stop,
+                r#"{"city": "Seattle"}"#,
+            ),
+            (
+                required().forcing("get_weather"),
+                invoke("get_weather", &format!("{city}{days}")),
+                CallEnd::Closed,
+                r#"{"city": "Seattle", "days": 3}"#,
+            ),
+            // The invoke's own close ends the call, whatever it holds.
+            (
+                required(),
+                invoke("get_weather", &format!("{city}{sep}</invoke>")),
+                CallEnd::Closed,
+                r#"{"city": "Seattle"}"#,
+            ),
+        ] {
+            let events = read(declared.clone(), &[&output]);
+            assert_eq!(bytes(&events), output, "{output:?}");
+            assert_eq!(endings(&events), [(0, ended)], "{output:?}");
+            assert_eq!(arguments_of(&events, 0), arguments, "{output:?}");
+            let characters: Vec<&str> = output
+                .char_indices()
+                .map(|(at, character)| &output[at..at + character.len_utf8()])
+                .collect();
+            let streamed = read(declared, &characters);
+            assert_eq!(
+                (
+                    endings(&streamed),
+                    arguments_of(&streamed, 0),
+                    crate::testing::said(&streamed)
+                ),
+                (
+                    endings(&events),
+                    arguments_of(&events, 0),
+                    crate::testing::said(&events)
+                ),
+                "{output:?}: one character at a time reads as whole"
+            );
+        }
+        // A stop before a required parameter differs from one with nothing required only in the
+        // end's word: every other event is the same, bytes and arguments alike (the call's id
+        // is drawn anew for each read).
+        let missing = read(required(), &[&invoke("get_weather", &city)]);
+        let unlisted = read(parameters(None), &[&invoke("get_weather", &city)]);
+        let without_end = |events: &[Event]| -> Vec<String> {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::ToolCallEnd { .. } => None,
+                    Event::ToolCallStart {
+                        index,
+                        name,
+                        source,
+                        ..
+                    } => Some(format!("start {index} {name} {source:?}")),
+                    other => Some(format!("{other:?}")),
+                })
+                .collect()
+        };
+        assert_eq!(without_end(&missing), without_end(&unlisted));
+        assert_eq!(endings(&missing), [(0, CallEnd::Stop)]);
+        assert_eq!(endings(&unlisted), [(0, CallEnd::Closed)]);
+    }
+
     /// A block the syntax could not read ends only the calls it started. Inside an invoke the
     /// model closed, the invoke's end is the model's, whatever the syntax refused of its
     /// bytes; an invoke that named no call has no end at all, at its closing tag or at the

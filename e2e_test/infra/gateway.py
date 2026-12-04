@@ -315,7 +315,7 @@ class Gateway:
             # worker launched (see get_zmq_engine_count).
             engine_count = get_zmq_engine_count()
             if engine_count > 1:
-                mode_args += ["--zmq-engine-count", str(engine_count)]
+                mode_args += ["--engine-count", str(engine_count)]
             self._launch(
                 mode_args=mode_args,
                 timeout=timeout,

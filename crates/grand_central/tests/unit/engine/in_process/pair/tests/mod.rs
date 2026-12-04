@@ -262,7 +262,6 @@ fn unvetoed(places: Option<&[u32]>) -> Beside<'_> {
         places,
         stalled: &[],
         held: &[],
-        counted: None,
         unmet: None,
     }
 }

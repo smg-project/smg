@@ -363,10 +363,10 @@ fn a_row_weighs_its_texts_as_often_as_it_tells_them() -> Result<(), ProviderKeyE
         .into(),
         ..stated()
     };
-    assert_eq!(facts.weight(&Registrant::Control), 270);
+    assert_eq!(facts.weight(&Registrant::Control), 276);
     facts.signals.scrape_interval_ms = 1;
-    assert_eq!(facts.weight(&Registrant::Control), 279);
-    assert_eq!(facts.weight(&Registrant::provider("pool", "work")?), 297);
+    assert_eq!(facts.weight(&Registrant::Control), 285);
+    assert_eq!(facts.weight(&Registrant::provider("pool", "work")?), 303);
     Ok(())
 }
 
@@ -379,9 +379,9 @@ fn a_long_list_of_model_ids_is_bounded_by_the_rows_size_alone() {
     facts.models = (0..129).map(|id| id.to_string()).collect();
     assert_eq!(facts.bounded(&maker), Ok(()));
 
-    // 186 bytes before the ids, then 62 ids of 261 bytes and one of 16.
+    // 192 bytes before the ids, then 62 ids of 261 bytes and one of 10.
     facts.models = vec!["m".repeat(256); 62];
-    facts.models.push("m".repeat(11));
+    facts.models.push("m".repeat(5));
     assert_eq!(facts.weight(&maker), 16_384);
     assert_eq!(facts.bounded(&maker), Ok(()));
     facts.models[62].push('m');

@@ -11,6 +11,7 @@ mod overriding;
 mod owed_nothing;
 mod ring_words;
 pub(super) mod rows;
+mod rule_cell;
 mod ruled;
 pub(super) mod trace_rows;
 mod trees;

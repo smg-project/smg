@@ -1565,8 +1565,7 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
     // One state of a side over a pool's records, under each start of its
     // list. The empty part hands it back, with the unmet demand it names
     // or none, and leaves its list. A part that states something holds it
-    // and its list as a single request's rule does. Neither touches the
-    // places its number counts.
+    // and its list as a single request's rule does.
     let told = |records: &PoolRecords, (places, stalled, held): Stated<'_>| {
         for start in starts {
             for unmet in [None, Some(Unmet::Demand(UnmetDemand::Vision))] {
@@ -1574,21 +1573,18 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
                     places,
                     stalled,
                     held,
-                    counted: places,
                     unmet,
                 };
                 let mut kept = start.to_vec();
                 let side = stated.meeting(records, none, &mut kept);
                 let back = (side.places, side.stalled, side.held, side.unmet);
                 assert_eq!(back, (places, stalled, held, unmet), "{start:?}");
-                assert_eq!(side.counted, places, "{start:?}");
                 assert_eq!(kept, start, "{places:?}, {stalled:?}, {held:?}");
             }
             let stated = Beside {
                 places,
                 stalled,
                 held,
-                counted: places,
                 unmet: None,
             };
             for part in parts {
@@ -1606,7 +1602,6 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
                 let side = stated.meeting(records, part, &mut kept);
                 let back = (side.places, side.stalled, side.held, side.unmet);
                 assert_eq!(back, (rule.0, stalled, held, rule.1), "{start:?}, {part:?}");
-                assert_eq!(side.counted, places, "{start:?}, {part:?}");
                 assert_eq!(kept, ruled, "{places:?}, {start:?}, {part:?}");
             }
         }
@@ -1713,7 +1708,6 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
             places,
             stalled: &[],
             held: &[],
-            counted: None,
             unmet: None,
         };
         let mut kept = vec![MARK];

@@ -387,6 +387,31 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
             updated_workers.push(new_worker);
         }
 
+        // A connected endpoint may have fresh labels identical to its provisional
+        // labels. Its rank registration still has to run, once the label
+        // validation above succeeds, using the effective labels of the worker.
+        if refresh && workers_to_update.len() == 1 {
+            if let Some((id, found_revision)) =
+                snapshot.as_ref().and_then(|entries| entries.first())
+            {
+                let (source, revision) = match updated_workers.first() {
+                    Some(updated) => (updated, updated.revision()),
+                    None => (&workers_to_update[0], *found_revision),
+                };
+                let published = app_context
+                    .worker_registry
+                    .expand_connected_zmq_ranks(id, revision, source)
+                    .map_err(|message| WorkflowError::StepFailed {
+                        step_id: StepId::new("update_worker_properties"),
+                        message,
+                    })?;
+                if !published.is_empty() {
+                    context.data.expanded_zmq_source = Some(Arc::clone(source));
+                    updated_workers = published.into_iter().map(|(_, rank)| rank).collect();
+                }
+            }
+        }
+
         // Log result
         if updated_workers.len() == 1 {
             info!("Updated worker {}", updated_workers[0].redacted_url());

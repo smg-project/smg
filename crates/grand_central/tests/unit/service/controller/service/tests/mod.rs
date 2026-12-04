@@ -224,6 +224,32 @@ async fn a_word_given_before_the_replicas_stops_a_debug_build() {
     );
 }
 
+/// The pass of the replica's trees of sent prefixes rides the service's
+/// sweep. The shared state hands that sweep the trees its holder of
+/// worker objects was handed: the ones a row that leaves is told to, and
+/// the ones the engine is lent. A sweep that kept none, or others, would
+/// leave a worker that left in the trees its decisions read.
+#[tokio::test]
+async fn the_services_sweep_keeps_the_trees_its_holder_tells() {
+    let elector = Elector::alone(IDENTITY, PATIENT).expect("the settings are in order");
+    let (_standing, stood) = watch::channel(ElectionObservation::default());
+    let journaled = journaled_from(&LeasePlace::Process, 0);
+    let (store, feed, objects, loads) = bed::followed(journaled);
+    let shared = Shared::new(
+        ID.to_owned(),
+        ADDRESS.to_owned(),
+        &elector,
+        bed::unserved(stood),
+        (store, feed, Arc::clone(&objects), loads),
+        (Arc::new(StageRegistry::builtin()), &LeasePlace::Process),
+        1,
+    )
+    .expect("the decider starts");
+    let told = objects.sent_trees().expect("the holder keeps trees");
+    let kept = shared.gateways.kept_trees().expect("the sweep keeps trees");
+    assert!(Arc::ptr_eq(kept, &told));
+}
+
 /// The service's own calls object writes the worker objects its
 /// decisions read: the one holder the service is built with. Workers
 /// registered through that object are named by a decision over the
@@ -629,20 +655,22 @@ async fn the_time_a_terms_mark_leaves_with_no_leader() {
 }
 
 /// The promise at the answer, over the election's own thread: the lease
-/// file goes back to this run's first record while the run leads under a
-/// later term. Nobody is named under that later term while the record
-/// stands still for its duration, then this run leads above it: no
-/// answer's term is under the one before it.
+/// goes back to this run's first record while the run leads under a later
+/// term. Nobody is named under that later term while the record stands
+/// still for its duration, then this run leads above it: no answer's term
+/// is under the one before it. The lease is the one in memory, lost and
+/// written by the case as another hand loses and writes a store: no step of
+/// the election waits on a filesystem's sync, and a sync held past this
+/// renew deadline is a closed fence for as long as the syncs run late.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_store_put_back_to_this_runs_older_record_never_lowers_an_answers_term() {
-    let dir = tempfile::tempdir().expect("a temp dir");
-    let path = dir.path().join("lease");
+    let lease = MemoryLease::new();
     let settings = ElectionSettings {
         duration: Duration::from_millis(600),
         renew_period: Duration::from_millis(20),
         renew_deadline: Duration::from_millis(400),
     };
-    let elector = Elector::new(Box::new(FileLease::new(&path)), IDENTITY, settings)
+    let elector = Elector::new(Box::new(lease.clone()), IDENTITY, settings)
         .expect("the settings are in order");
     let (standing, stood) = watch::channel(ElectionObservation::default());
     let (store, feed) = journaled_at(&LeasePlace::Process, 0, 2);
@@ -664,23 +692,20 @@ async fn a_store_put_back_to_this_runs_older_record_never_lowers_an_answers_term
 
     let first = answers_until(&service, &mut last, "the first take", |info| info.is_leader);
     assert_eq!(first, answer(ID, ADDRESS, 1, true));
-    let kept = dir.path().join("kept");
-    std::fs::copy(&path, &kept).expect("the copy");
-    // The case moves the file under the store's own lock, as a writer of
-    // the store does: no renewal stands between its compare and its
-    // rename at a move, so none puts back what the move took.
-    let lock = dir.path().join("lease.lock");
-    let locked = |moved: &dyn Fn()| {
-        let held = std::fs::File::create(&lock).expect("the lock file");
-        held.lock().expect("the store's lock");
-        moved();
-    };
+    // The case's own hand on the store: what it takes and puts back goes
+    // under the store's lock, as a renewal's compare and write do, so no
+    // renewal puts back what the hand took.
+    let mut hand = lease.clone();
+    let kept = hand
+        .read()
+        .expect("the store reads")
+        .expect("the first take's record");
 
     // The record is gone, by no release: this run waits its own lost
     // record's duration out, as a candidate that saw it does, and takes
     // again under the next term.
     let removed = Instant::now();
-    locked(&|| std::fs::remove_file(&path).expect("the removal"));
+    lease.lose();
     answers_until(&service, &mut last, "the take after the removal", |info| {
         info.is_leader && info.term == 2
     });
@@ -692,8 +717,19 @@ async fn a_store_put_back_to_this_runs_older_record_never_lowers_an_answers_term
 
     // The store goes back to the first record, whole, as a restore puts
     // it. The run's own record under an older term: nobody leads under
-    // term two, and the take that follows is above it.
-    locked(&|| std::fs::rename(&kept, &path).expect("the restore"));
+    // term two, and the take that follows is above it. A renewal that
+    // lands between the hand's read and its write turns the write away:
+    // both are made again, a hundred times at the most.
+    let restored = (0..100).any(|_| {
+        let stored = hand.read().expect("the store reads");
+        hand.write(stored.as_ref(), &kept)
+            .expect("the store writes")
+            == ConditionalWriteOutcome::Done
+    });
+    assert!(
+        restored,
+        "the first record went back in none of a hundred tries"
+    );
     let fenced = answers_until(
         &service,
         &mut last,

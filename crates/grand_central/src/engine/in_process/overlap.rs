@@ -1484,6 +1484,36 @@ fn count(blocks: usize) -> u32 {
     u32::try_from(blocks).unwrap_or(u32::MAX)
 }
 
+/// What the match of a lent token tree counts behind its key's marker, in
+/// tokens: the match's size, then the entry's. A key that states no unit
+/// is of token ids, and an id is a token. Under a unit
+/// ([`TokenKey::page_tokens`]) each whole page behind the marker's pages
+/// stands for that many tokens, by one rule for both counts: the pages
+/// the ids fill, less the marker's. A page the marker ends inside is the
+/// marker's, and a last page the ids do not fill is none, as the tree
+/// holds none of it. Both walks of a lent tree count by this.
+#[inline]
+fn tokens_behind(
+    sent: &TokenTree,
+    key: &TokenKey<'_>,
+    found: &kv_index::TokenMatchResult,
+) -> (usize, usize) {
+    let matched = found.matched_token_count.saturating_sub(key.marker);
+    let of = found.input_token_count.saturating_sub(key.marker);
+    match key.page_tokens as usize {
+        0 => (matched, of),
+        unit => {
+            let page = sent.page_size().max(1);
+            let marker = key.marker.div_ceil(page);
+            let behind = |ids: usize| (ids / page).saturating_sub(marker).saturating_mul(unit);
+            (
+                behind(found.matched_token_count),
+                behind(found.input_token_count),
+            )
+        }
+    }
+}
+
 /// A list's workers by the fingerprint of their address, each with its row,
 /// ascending: where a worker stands that a tree or a placement map names by
 /// its address ([`Table::rows_at`]).
@@ -2269,19 +2299,44 @@ impl Table {
         })
     }
 
+    /// Whether a request of token ids holds no whole block: it carries one
+    /// hash, and its host counted fewer ids than one block holds. The size
+    /// is the one that hashed the prompt: the request's own where it states
+    /// one, else the view's ([`RequestFacts::block_size_or`]). The size a
+    /// host's index knows by then is not asked. Such a request's one hash
+    /// is of what it has, which is no block's hash. A request whose host
+    /// states no count of its ids is read as holding a block, and so is
+    /// one that carries a second hash, whatever count its host states.
+    fn under_one_block(&self, facts: &RequestFacts<'_>) -> bool {
+        // The count of hashes stands first: a request that carries a
+        // second hash pays one test here.
+        facts.block_hashes.len() < 2
+            && facts.hash_kind == HashKind::Token
+            && facts.prompt_tokens != 0
+            && facts.prompt_tokens < facts.block_size_or(self.block)
+    }
+
     /// The request's keys of the record of sent prefixes into `keys`: one
-    /// a block ([`PrefixPredictor::fold_into`]). Under a hash index they
-    /// are one a boundary of the view the request reaches, the fold through
-    /// the boundary's last whole block ([`Self::depths`]), as a
+    /// a block ([`PrefixPredictor::fold_into`]). Under either kind of
+    /// index a request of token ids that holds no whole block has no key
+    /// ([`Self::under_one_block`]): the classic policy's tree stores a
+    /// prompt's whole pages and none of a prompt under one page, its
+    /// accounting keys a prompt's whole blocks, and its placement map keys
+    /// no prompt shorter than its first boundary. Under a hash index the
+    /// keys are one a boundary of the view the request reaches, the fold
+    /// through the boundary's last whole block ([`Self::depths`]), as a
     /// consistent-hash stage keys a prefix: the heads the classic policy
     /// keys its placement map by. A boundary counts in whole blocks, where
     /// the classic policy asks for its every token. A request of token ids
     /// reaches a boundary that holds a whole block where it carries a hash
     /// for each block under it. A request that carries fewer hashes than
     /// the first depth counts has no key, and neither has one hashed by
-    /// windows of its text, since such an index keys token ids: the record
-    /// names it nobody and takes no placement for it.
+    /// windows of its text, since such an index keys token ids. The record
+    /// names a request with no key nobody and takes no placement for it.
     fn fold_keys(&self, keys: &mut Vec<u64>, facts: &RequestFacts<'_>) {
+        if self.under_one_block(facts) {
+            return keys.clear();
+        }
         let hashes = facts.block_hashes;
         let Some(boundaries) = self.boundaries.as_deref() else {
             return PrefixPredictor::fold_into(keys, facts.namespace_seed, hashes);
@@ -3198,7 +3253,7 @@ struct Asked<'a> {
 /// record holds for every worker.
 ///
 /// `token_key` names the request's entry in the host's token tree of sent
-/// prefixes ([`TokenKey`]), given the tree's page in tokens. It is called
+/// prefixes ([`TokenKey`]), given the tree's page in ids. It is called
 /// at most once. Under a tree index it is called only where the host lends
 /// the place such a tree ([`CacheIndexes::token_tree`]): its profile reads
 /// a record of sent prefixes and is named rows, and the model has no index
@@ -3579,7 +3634,7 @@ fn walk_side<'w>(
     };
     sent.match_and_insert_with(&key.tokens, |found| {
         // The marker is no part of the prompt.
-        let matched = found.matched_token_count.saturating_sub(key.marker);
+        let (matched, _) = tokens_behind(sent, key, found);
         let blocks = table.blocks_of(matched, facts);
         table.fill_sent(&found.matched_tenants, blocks, workers, facts, column);
         next(column.rows(), decided);
@@ -4346,8 +4401,7 @@ impl Table {
             let walk = |over: &mut Over<'_, '_>| {
                 sent.match_and_insert_with(&key.tokens, |found| {
                     // The marker is no part of the prompt, nor of its size.
-                    let matched = found.matched_token_count.saturating_sub(key.marker);
-                    let of = found.input_token_count.saturating_sub(key.marker);
+                    let (matched, of) = tokens_behind(sent, &key, found);
                     let tree = TreeMatch::new(count(matched), count(of));
                     over(&found.matched_tenants, tree, self.blocks_of(matched, facts))
                 });
@@ -4591,6 +4645,9 @@ impl Table {
     /// two ids nor none, and one that reaches no boundary is named nobody
     /// and writes nothing. No index of cache events, no tree and no record
     /// of hashed prefixes is read or written.
+    /// An entry that states a unit for its pages
+    /// ([`TokenKey::page_tokens`]) is named nobody and writes nothing too:
+    /// the map's boundaries count token ids.
     ///
     /// No pick made here states what its worker holds
     /// ([`Overlap::NONE`](crate::engine::Overlap::NONE)), behind a holder,
@@ -4622,6 +4679,11 @@ impl Table {
         // What the request reaches of the map: its ids behind the marker,
         // and the boundaries at most their number.
         let reached = lent.as_ref().and_then(|(placed, key)| {
+            // The map is keyed by token ids: pages that stand for more
+            // than themselves are none.
+            if key.page_tokens != 0 {
+                return None;
+            }
             let ids = key.tokens.get(key.marker..)?;
             let marker = match *key.tokens.get(..key.marker)? {
                 [] => None,

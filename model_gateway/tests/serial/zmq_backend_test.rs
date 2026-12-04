@@ -1126,6 +1126,41 @@ fn zmq_link(fixture: &ZmqFixture, worker_type: WorkerType, engines: Option<usize
     }
 }
 
+/// Each case needs a fresh process because the gateway reads its settings once.
+#[tokio::test]
+async fn tokenspeed_checks_session_settings_before_the_zmq_handshake() {
+    const EXPECTED: &str = "SMG_TEST_CACHE_SESSION_REGISTRATION_ERROR";
+    if let Ok(expected) = std::env::var(EXPECTED) {
+        let mut link = zmq_link(&zmq_fixture(), WorkerType::Regular, None);
+        link.runtime = RuntimeType::TokenSpeed;
+        link.base_url = "invalid-worker-url".to_owned();
+        let error = BackendConnector.connect_zmq(link).await.err().unwrap();
+        assert!(error.contains(&expected), "{error}");
+        return;
+    }
+
+    let thread = std::thread::current();
+    for (mode, header, expected) in [
+        ("on", "thread-id", "SMG_TOKENSPEED_SESSION_CACHE must be"),
+        (
+            "demote",
+            "bad name",
+            "invalid SMG_TOKENSPEED_SESSION_ID_HEADER",
+        ),
+        ("off", "bad name", "ZMQ worker URL must be"),
+    ] {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", thread.name().unwrap(), "--nocapture"])
+            .env("SMG_TOKENSPEED_SESSION_CACHE", mode)
+            .env("SMG_TOKENSPEED_SESSION_ID_HEADER", header)
+            .env_remove("SMG_TOKENSPEED_PARENT_SESSION_ID_HEADER")
+            .env(EXPECTED, expected)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mode={mode}, header={header}");
+    }
+}
+
 /// The gateway's connector checks the role each engine declared against the
 /// worker's once the handshake has landed: an engine that takes whole
 /// requests is refused behind a worker registered as a decode worker.

@@ -847,3 +847,108 @@ fn a_calls_decode_taken_up_again_is_told_to_its_end_in_balance() {
         assert_eq!([holds(Side::Prefill), holds(Side::Decode)], [0, 0], "{end}");
     }
 }
+
+/// A decode call under a document whose pair binding names a shadow for
+/// the decode side has its decode decided once more by it, behind the live
+/// call. The word is counted where a pair's two are, and apart from them:
+/// behind an issue of the side that stands, and behind a shed, which
+/// issues none. The decision alone counts nothing, and neither does a
+/// decision whose issue the store refuses.
+///
+/// Over one decode the shadow agrees with the live call. Beside a call its
+/// profile sheds the shadow is not asked, and is said as skipped. A call
+/// that is answered ahead of the engine lends no room and counts none.
+#[test]
+fn a_served_decode_calls_shadow_is_counted_behind_its_issue_and_a_shed() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(pair::shadowed_pair(["random", "random"]))
+        .expect("above the unbound start");
+    MemoryStore::set_term(&store, 1);
+    let p = side_member(&store, &objects, "p0", Role::Prefill, None);
+    let d = side_member(&store, &objects, "d0", Role::Decode, None);
+    let now = Instant::now();
+    // Each pair's first decision counts its two sides, and no decode again.
+    let (_, first) = held_pair_at(&store, &objects, (1, 0), now);
+    let (_, second) = held_pair_at(&store, &objects, (2, 0), now);
+    let pairs = [2, 0, 0, 0];
+    let again = || {
+        let [prefill, decode, again] = pair::shadow_kinds(&store);
+        assert_eq!([prefill, decode], [pairs; 2], "the pairs' own counts stand");
+        again
+    };
+    assert_eq!(again(), [0; 4]);
+
+    // The decision alone: its word waits for an issue.
+    let frame = at_call(3, first.id, WireModes::NONE, None);
+    let request = Checked::new(frame).expect("a frame the record holds");
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let unread = Arc::new(LoadSnapshot::default());
+    let held = store.held_pair(GATEWAY, first.id);
+    let held = held.expect("the lease takes a decode side");
+    let decided = store.deciding(|world| {
+        decide_decode(
+            &store,
+            world,
+            &objects,
+            &taken,
+            held,
+            &mut frames,
+            &unread,
+            &own,
+        )
+    });
+    let (decision, booked) = decided.expect("the engine decides");
+    assert_eq!(pairs_of(&decision), [(p, d)]);
+    assert_eq!(again(), [0; 4]);
+    // Another call issues the side first: an issue that stands counts its
+    // word once.
+    let frame = at_call(4, first.id, WireModes::NONE, None);
+    let (_, issued) = leased_call(&store, &objects, frame, now);
+    assert!(issued.is_some(), "a pick's issue");
+    assert_eq!(again(), [1, 0, 0, 0]);
+    // The lease moved under the first decision: the store refuses its
+    // issue, and its word is counted nowhere.
+    let refused =
+        store.deciding(|world| issue_decode(&store, world, &taken, first.id, &decision, booked));
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(again(), [1, 0, 0, 0]);
+
+    // A call whose subset hint takes every decode is shed ahead of the
+    // engine: no room is lent, and none is counted.
+    let hinted = at_call(5, second.id, WireModes::HTTP, Some(0));
+    let (shed, issued) = leased_call(&store, &objects, hinted, now);
+    let at_hint = Some((ShedReason::NoEndpoints, SUBSET_HINT));
+    assert_eq!((shed_of(&shed), issued.is_none()), (at_hint, true));
+    assert_eq!(again(), [1, 0, 0, 0]);
+    // The gateway vetoes the one decode, and the call's profile sheds.
+    store.gateway_veto(GATEWAY, d, Some(now + Duration::from_secs(60)));
+    let frame = at_call(6, second.id, WireModes::NONE, None);
+    let (shed, issued) = leased_call(&store, &objects, frame, now);
+    let at_health = Some((ShedReason::NoEndpoints, "healthy"));
+    assert_eq!((shed_of(&shed), issued.is_none()), (at_health, true));
+    assert_eq!(again(), [1, 0, 0, 1]);
+}
+
+/// Under a document that names no shadow a decode call is decided and
+/// issued as before, and no table of the shadows counts.
+#[test]
+fn a_served_decode_call_under_a_document_that_names_no_shadow_counts_none() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(stock_pair_plan())
+        .expect("above the unbound start");
+    MemoryStore::set_term(&store, 1);
+    let p = side_member(&store, &objects, "p0", Role::Prefill, None);
+    let d = side_member(&store, &objects, "d0", Role::Decode, None);
+    let now = Instant::now();
+    let (_, prefill) = held_pair_at(&store, &objects, (1, 0), now);
+    let frame = at_call(2, prefill.id, WireModes::NONE, None);
+    let (decision, issued) = leased_call(&store, &objects, frame, now);
+    assert_eq!(pairs_of(&decision), [(p, d)]);
+    assert!(issued.is_some(), "a pick's issue");
+    assert_eq!(pair::shadow_kinds(&store), [[0; 4]; 3]);
+}

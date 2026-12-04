@@ -38,7 +38,7 @@ use crate::{
         Overload, Position, Reachability, Registrant, Signals, WorkerFacts, WorkerPatch, WorkerRow,
         WorkerStatus,
     },
-    worker_host::runtime,
+    worker_host::{runtime, wire_number},
 };
 
 /// What a new row names itself: its wire, and its role.
@@ -232,6 +232,9 @@ fn numbers(
         priority: facts.priority,
         drain_settle_secs: facts.drain_settle_secs,
         http_version: http_version(facts.http_version) as i32,
+        // The controller's own number of the row's runtime over its
+        // transport, read off the row here: no row holds it.
+        wire_number: wire_number(&facts.engine_kind, facts.wire_modes),
         ..Default::default()
     }
 }

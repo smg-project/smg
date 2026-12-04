@@ -403,12 +403,22 @@ fn a_pools_word_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
 }
 
 /// A prompt's entry in a host's token tree is made by its call and read by
-/// a pattern that ends open.
+/// a pattern that ends open. The unit of its pages is zero from the call,
+/// and a host whose ids are no token ids states one by assignment.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_token_key_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
-    let TokenKey { tokens, marker, .. } = TokenKey::of(Cow::Borrowed(&[5, 6, 7]), 1);
-    assert_eq!((&tokens[..], marker), (&[5, 6, 7][..], 1));
+    let mut key = TokenKey::of(Cow::Borrowed(&[5, 6, 7]), 1);
+    assert_eq!(key.page_tokens, 0, "an id is a token");
+    // A later field joins by assignment.
+    key.page_tokens = 16;
+    let TokenKey {
+        tokens,
+        marker,
+        page_tokens,
+        ..
+    } = key;
+    assert_eq!((&tokens[..], marker, page_tokens), (&[5, 6, 7][..], 1, 16));
 }
 
 /// A prompt's entry in a host's string tree is made by its call and read

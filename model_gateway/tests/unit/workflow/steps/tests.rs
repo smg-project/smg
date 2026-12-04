@@ -5,6 +5,102 @@ use wfaas::StepId;
 
 use super::*;
 
+#[test]
+fn every_registration_uses_the_workers_count_before_the_role_or_fleet_count() {
+    let router = RouterConfig {
+        engine_count: Some(2),
+        prefill_engine_count: Some(4),
+        decode_engine_count: Some(16),
+        encode_engine_count: Some(1),
+        ..RouterConfig::default()
+    };
+    for asker in [
+        WorkerJobAsker::Startup,
+        WorkerJobAsker::Discovery,
+        WorkerJobAsker::Api,
+    ] {
+        for url in [
+            "ipc:///tmp/smg/engine",
+            "grpc://localhost:9000",
+            "http://localhost:8000",
+        ] {
+            for (role, width) in [
+                (WorkerType::Regular, 2),
+                (WorkerType::Prefill, 4),
+                (WorkerType::Decode, 16),
+                (WorkerType::Encode, 1),
+            ] {
+                let mut spec = WorkerSpec::new(url);
+                spec.worker_type = role;
+                apply_engine_count(&mut spec, &router, &asker);
+                assert_eq!(spec.dp_size, Some(width), "{asker:?} {role} {url}");
+                spec.dp_size = Some(3);
+                apply_engine_count(&mut spec, &router, &asker);
+                assert_eq!(spec.dp_size, Some(3));
+            }
+        }
+    }
+    for (url, runtime) in [
+        (
+            "https://api.openai.com",
+            openai_protocol::worker::RuntimeType::Unspecified,
+        ),
+        (
+            "https://proxy.example",
+            openai_protocol::worker::RuntimeType::External,
+        ),
+    ] {
+        let mut spec = WorkerSpec::new(url);
+        spec.runtime_type = runtime;
+        apply_engine_count(&mut spec, &router, &WorkerJobAsker::Api);
+        assert_eq!(spec.dp_size, None);
+    }
+}
+
+#[test]
+fn legacy_counts_keep_their_startup_zmq_scope_and_default_handshake_at_one() {
+    let mut router = RouterConfig {
+        zmq_engine_count: Some(4),
+        decode_zmq_engine_count: Some(16),
+        ..RouterConfig::default()
+    };
+    for asker in [
+        WorkerJobAsker::Startup,
+        WorkerJobAsker::Discovery,
+        WorkerJobAsker::Api,
+    ] {
+        for (url, role_width, fleet_width) in [
+            ("tcp://localhost:31000", Some(16), Some(4)),
+            ("grpc://localhost:9000", None, None),
+            ("http://localhost:8000", None, None),
+        ] {
+            for (role, width) in [
+                (WorkerType::Decode, role_width),
+                (WorkerType::Prefill, fleet_width),
+            ] {
+                let mut spec = WorkerSpec::new(url);
+                spec.worker_type = role;
+                apply_engine_count(&mut spec, &router, &asker);
+                let expected = if asker == WorkerJobAsker::Startup {
+                    width
+                } else {
+                    None
+                };
+                assert_eq!(spec.dp_size, expected, "{asker:?} {role} {url}");
+            }
+        }
+    }
+    let mut decode = WorkerSpec::new("tcp://localhost:31000");
+    decode.worker_type = WorkerType::Decode;
+    router.decode_zmq_engine_count = Some(1);
+    apply_engine_count(&mut decode, &router, &WorkerJobAsker::Startup);
+    assert_eq!(decode.dp_size, None);
+    router.decode_engine_count = Some(1);
+    router.decode_zmq_engine_count = None;
+    apply_engine_count(&mut decode, &router, &WorkerJobAsker::Startup);
+    assert_eq!(decode.dp_size, Some(1));
+}
+
 fn config_with(timeout_secs: u64, check_interval_secs: u64) -> RouterConfig {
     RouterConfig::builder()
         .regular_mode(vec!["http://worker:8000".to_string()])

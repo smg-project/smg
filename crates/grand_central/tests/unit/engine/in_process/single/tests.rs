@@ -267,7 +267,7 @@ impl RequestMaker for Asks<'_> {
     fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {
         self.keyed.set(self.keyed.get() + 1);
         let tokens = Cow::Borrowed(self.key?);
-        Some(TokenKey { tokens, marker: 0 })
+        Some(TokenKey::of(tokens, 0))
     }
 
     fn text_key(&self) -> Option<TextKey<'_>> {
@@ -1772,6 +1772,51 @@ fn a_heads_holders_are_asked_the_test_of_the_profile_whose_rows_they_are() {
     assert!(document.bindings[0].matcher.prompt_tokens.is_some());
     document.bindings.push(rest);
     document.bindings[1].profile = Some("roomed".to_owned());
+    let sum = StageRegistry::builtin().asking_by_placing_calls();
+    let spec = AppliedSpec::validate_in(&document, &sum, &[]).expect("the sum takes it");
+    assert_eq!(spec.engine().most_rows(), 2, "the later profile's rows");
+    let (engine, _) = lending_map_of(spec);
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let said: Vec<u32> = (0..256).collect();
+    let deep = sent_by_map(&engine, &members, &said, 0, None);
+    // Two hundred requests in flight leave the deep holder no room.
+    (0..200).for_each(|_| list[deep as usize].increment_load());
+    let other = sharing_the_first_head();
+    let shallow = sent_by_map(&engine, &members, &other, 2, None);
+    assert_ne!(shallow, deep);
+    (0..5).for_each(|_| list[shallow as usize].increment_load());
+    for seed in 0..8 {
+        let went = sent_by_map(&engine, &members, &said, seed, None);
+        assert_eq!(went, shallow, "seed {seed}: the holder that has room");
+    }
+}
+
+/// A model one of whose bindings names a shadow asks that test too. The
+/// form that runs the binding's shadow behind the request's decision says
+/// its requests are named their holders by the request, as the form
+/// without a shadow does ([`Engine::keeps_for`]). The document is that of
+/// [`a_heads_holders_are_asked_the_test_of_the_profile_whose_rows_they_are`],
+/// and its later binding names a shadow that reads no holder. The holder
+/// over the room rule is passed for the first head's holder all the same.
+///
+/// [`Engine::keeps_for`]: crate::engine::Engine::keeps_for
+#[test]
+fn a_heads_holders_are_asked_that_profiles_test_beside_a_shadow_too() {
+    let mut document = roomed_document();
+    let stock = hashed_document(None).profiles["cache_aware"].clone();
+    let roomed = document.profiles.insert("cache_aware".to_owned(), stock);
+    let roomed = roomed.expect("the profile with the room rule");
+    document.profiles.insert("roomed".to_owned(), roomed);
+    let plain = r#"{"filter":["healthy"],"pick":"round-robin"}"#;
+    let plain = serde_json::from_str(plain).expect("a profile");
+    document.profiles.insert("plain".to_owned(), plain);
+    let rest = document.bindings[0].clone();
+    document.bindings[0].matcher.prompt_tokens = serde_json::from_str(r#"{"min":4096}"#).ok();
+    assert!(document.bindings[0].matcher.prompt_tokens.is_some());
+    document.bindings.push(rest);
+    document.bindings[1].profile = Some("roomed".to_owned());
+    document.bindings[1].shadow = Some(ShadowSpec::Profile("plain".to_owned()));
     let sum = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &sum, &[]).expect("the sum takes it");
     assert_eq!(spec.engine().most_rows(), 2, "the later profile's rows");

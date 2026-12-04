@@ -1152,8 +1152,8 @@ pub struct RequestFacts<'a> {
     /// The cache namespace folded into a seed (salt, adapter, extra key).
     pub namespace_seed: u64,
     pub tenant: Identity<'a>,
-    /// Priority as a signed band; `0` without a scheduler; negative is
-    /// sheddable.
+    /// Priority as a signed band; `0` where the request's host states
+    /// none; negative is sheddable.
     pub priority: i32,
     pub streaming: bool,
     pub max_output_tokens: u32,
@@ -1674,21 +1674,31 @@ pub struct Constraints<'a> {
     /// a controller states it for a pair's frame whose decode side alone
     /// reads the number the frame names its worker by.
     pub target_worker: Option<u32>,
-    /// The places a decode's number counts ([`Self::target_worker`]) where
-    /// they are more than the side may take: ascending, each once, with
-    /// every place of [`Self::places`] among them. The number then counts
-    /// the rows at these places that the side's classes keep, and reaches
-    /// a row only at a place the side may take: at any other the pair's
-    /// decision is shed under `target-worker`. Nothing else reads them.
-    /// The side's set, the classes with an open partner and the pair's
-    /// default for a pool its vetoes refuse read the side's own places.
-    /// `None`: the number counts those.
+    /// Whether a decode's number counts ([`Self::target_worker`]) more
+    /// places than the side may take: the places the decision's scratch
+    /// keeps for the count
+    /// ([`Scratch::count_among`](crate::engine::Scratch::count_among)),
+    /// ascending, each once, with every place of [`Self::places`] among
+    /// them. The number then counts the rows at those places that the
+    /// side's classes keep, and reaches a row only at a place the side may
+    /// take: at any other the pair's decision is shed under
+    /// `target-worker`. Nothing else reads them. The side's set, the
+    /// classes with an open partner and the pair's default for a pool its
+    /// vetoes refuse read the side's own places. `false`: the number
+    /// counts those.
     ///
     /// Private to the crate. Its one writer is the door of a pair whose
     /// binding lists labels: the labels cut the side's places, and the
     /// number goes on counting the places the pair's host lent that meet
-    /// the request's demand, as it counts them under any binding.
-    pub(crate) counted: Option<&'a [u32]>,
+    /// the request's demand, as it counts them under any binding. The
+    /// door writes the places to the scratch it hands the decision, and
+    /// says so here.
+    ///
+    /// The places stand in the scratch and not here. As a list of this
+    /// record they made it two words longer, and every pair's decision
+    /// paid the copy of each side's record. The word fits where the
+    /// record's last field ended.
+    pub(crate) counted: bool,
 }
 
 impl Constraints<'_> {

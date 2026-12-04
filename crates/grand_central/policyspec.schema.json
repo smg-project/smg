@@ -1340,7 +1340,7 @@
           "maxItems": 4
         },
         "queue_timeout_ms": {
-          "description": "The longest a ticket waits, from its request's first decision, in\nmilliseconds: from 1 to 3599999. An admission with a line that\nleaves it out is refused, and so is one with no line that writes it.",
+          "description": "The longest a ticket waits, from its issue, in milliseconds: from 1\nto 3599999. An admission with a line that leaves it out is refused,\nand so is one with no line that writes it.",
           "type": [
             "integer",
             "null"
@@ -1371,14 +1371,14 @@
           ]
         },
         "share": {
-          "description": "The part of a line's room one host may use, where several hosts\ndecide alone: above 0, at most 1 (default 1).",
+          "description": "The part of a line's room and of a limit's budget one host may\nuse, where several hosts decide alone: above 0, at most 1 (default\n1).",
           "type": "number",
           "format": "double",
           "exclusiveMinimum": 0,
           "maximum": 1
         },
         "limits": {
-          "description": "The limits: at most 4, each a budget for a minute. A key with\nnothing under it, and an empty list, read as the key left out. No\nbuild counts a limit yet.",
+          "description": "The limits: at most 4, each a budget for a minute. A key with\nnothing under it, and an empty list, read as the key left out.",
           "type": [
             "array",
             "null"
@@ -1501,7 +1501,7 @@
       "additionalProperties": false
     },
     "AdmissionLimit": {
-      "description": "One limit of an admission's `limits`: a budget for a minute, in\nrequests, in tokens or in both. The validator holds its shape. No build\ncounts a limit yet: an admission that is on and states one is refused.",
+      "description": "One limit of an admission's `limits`: a budget for a minute, in\nrequests, in tokens or in both. The validator holds its shape. The\nengine over worker lists counts a limit of an admission that is on,\nand refuses no request by one yet: `enforce` is refused.",
       "type": "object",
       "properties": {
         "by": {
@@ -2000,7 +2000,7 @@
           "default": 2
         },
         "issue_session_id": {
-          "description": "Whether a request that brings no key is issued a session id\n(default false). The id is the request's key. The request that\nbrings it back, in a header the binding reads its key from, follows\nthe pin. The word runs in a host that issues ids, and any other\nrefuses it. It is refused too where no header of the key takes an\nid's 32 bytes.",
+          "description": "Whether a request that brings no key is issued a session id\n(default false). The id is the request's key. The request that\nbrings it back, in a header the binding reads its key from, follows\nthe pin. The word runs in a host that issues ids, and any other\nrefuses it. It is refused too where no header of the key takes an\nid's 32 bytes, and beside a `ttl_s` of `4294967295`: the pin of an\nid that never comes back would never leave.",
           "type": "boolean",
           "default": false
         },

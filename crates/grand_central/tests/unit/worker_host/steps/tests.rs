@@ -108,6 +108,7 @@ impl Fixture {
         let host = Arc::new(Host {
             registry,
             settings: RegistrationSettings {
+                dp_awareness: Default::default(),
                 upstream_http2: false,
                 health_check_timeout_secs: 5,
                 startup_timeout_secs: 67,

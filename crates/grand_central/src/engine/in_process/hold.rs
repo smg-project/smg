@@ -174,7 +174,9 @@ impl Booking<'_> {
 /// placing call makes again, past targets it could not send to
 /// ([`first_ask`]): the request was asked at the call's first. The word
 /// is the call's own, so a request that a stage places from inside that
-/// later decision is asked here as any other.
+/// later decision is asked here as any other. An ask that its host
+/// states as made again, with no ticket, passes by the same test: the
+/// request was asked here at its first ask.
 fn step<'m>(
     own: Loaded<'_, '_>,
     lines: &'m Arc<Lines>,
@@ -274,11 +276,11 @@ fn step<'m>(
     clippy::too_many_arguments,
     reason = "what the decision of a made single request takes, its lines and the word its shadow said"
 )]
-pub(super) fn single(
+pub(super) fn single<'a>(
     own: Loaded<'_, '_>,
     lines: &Arc<Lines>,
-    request: &mut Request<'_>,
-    members: &PoolMembers,
+    request: &mut Request<'a>,
+    members: &'a PoolMembers,
     maker: &dyn RequestMaker,
     late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
@@ -303,8 +305,8 @@ pub(super) fn single(
 /// ([`super::pair::decided`]). `late` is the pair's request as the
 /// engine's own call made it. A pair no admission holds, and one whose
 /// admission counts and holds nothing, is decided as ever: the pair's
-/// decision judges such a pair itself, ahead of its two sides
-/// ([`admitted::judge`]).
+/// entry judges such a pair itself, ahead of its decision
+/// ([`admitted::pair`]).
 pub(super) fn pair<'m>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,

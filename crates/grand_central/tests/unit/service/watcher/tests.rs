@@ -4,18 +4,26 @@
 
 use std::{
     collections::BTreeMap,
+    pin::pin,
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use smg_worker::registry::WorkerRegistry;
+use smg_worker::{
+    health::circuit_breaker::CircuitState, identity::basic::Worker, registry::WorkerRegistry,
+};
+use tokio_stream::StreamExt as _;
 
-use super::{WatchPositionLost, Watcher};
+use super::{WatchPositionLost, Watcher, Wrote};
 use crate::{
     engine::view::WorkerId,
     service::{
+        client::{
+            tests::{poll, Peer},
+            Link,
+        },
         controller::worker_wire,
-        proto::{self, worker_event::Event},
+        proto::{self, gateway_frame, gateway_veto, worker_event::Event},
         replication::Log,
     },
     store::{
@@ -23,7 +31,7 @@ use crate::{
         Reachability, WorkerFacts, WorkerPatch, WorkerRow, WorkerStatus,
     },
     tracking::lease::{Lease, LeaseId},
-    worker_host::{Members, Objects},
+    worker_host::{wire_number, Members, Objects},
 };
 
 const TERM: u64 = 1;
@@ -118,10 +126,17 @@ fn plain((epoch, mut rows): (u64, Vec<WorkerRow>)) -> Held {
     (epoch, rows.collect())
 }
 
-/// What the controller's side of these cases holds. Its rows are
-/// written through its store's own entries, which keep them.
+/// What the controller's side of these cases holds, as its watch tells
+/// it. Its rows are written through its store's own entries, which keep
+/// them. Each bears the controller's number of its runtime over its
+/// transport: the store's row keeps none, the watch tells it, and a
+/// followed row keeps what it was told.
 fn held(store: &MemoryStore) -> Held {
-    plain(store.all_rows())
+    let (epoch, mut rows) = plain(store.all_rows());
+    for (_, facts, _, _) in &mut rows {
+        facts.wire_number = wire_number(&facts.engine_kind, facts.wire_modes);
+    }
+    (epoch, rows)
 }
 
 /// What a watcher holds. Its store keeps no row the watch told: the
@@ -762,4 +777,243 @@ fn a_row_that_names_its_host_gets_its_object_and_a_snapshot_keeps_an_entry_alone
     assert_eq!(watched(&watcher), held(&told.store));
     laid(&watcher);
     assert_eq!(dialed(&watcher), [ANYONES, THIRD, FOURTH]);
+}
+
+const WAIT: Duration = Duration::from_secs(5);
+const BREAKER: gateway_veto::Kind = gateway_veto::Kind::Breaker;
+const HALF_MINUTE: Duration = Duration::from_secs(30);
+
+/// A watcher over two workers the controller told ready, the link its
+/// keeper would hold, and that link's peer behind its hello. The host
+/// turned the saying of its breaker vetoes on where `says`.
+async fn lifting(says: bool) -> (Told, Watcher<Members>, Peer, [WorkerId; 2]) {
+    let told = Told::new();
+    let rows = ["grpc://10.0.0.1:8000", "grpc://10.0.0.2:8000"].map(|key| {
+        let id = told.store.upsert(facts(key, 1)).id();
+        let ready = told
+            .store
+            .set_status(id, WorkerStatus::Ready, told.row(id).revision);
+        ready.expect("the row turns ready");
+        id
+    });
+    let watcher = watching(&told, 8);
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    if says {
+        peer.link.say_breaker_vetoes();
+    }
+    (told, watcher, peer, rows)
+}
+
+/// The object the watcher holds for `row`.
+fn object_of(watcher: &Watcher<Members>, row: WorkerId) -> Arc<dyn Worker> {
+    watcher.objects().object_of(row).expect("the row's object")
+}
+
+/// Fails the object the watcher holds for `row` until its breaker opens:
+/// five failures in a row, by the worker crate's default.
+fn opens(watcher: &Watcher<Members>, row: WorkerId) {
+    let object = object_of(watcher, row);
+    for _ in 0..5 {
+        object.record_circuit_breaker_outcome(false);
+    }
+    assert_eq!(object.circuit_breaker_state(), CircuitState::Open);
+}
+
+/// The controller writes `status` on `row`, the watcher lays the event
+/// that tells it, and the lift is said behind that lay over `link`: what
+/// a keeper's loop does with each event of its watch.
+fn tells(
+    told: &mut Told,
+    watcher: &mut Watcher<Members>,
+    link: &Link,
+    row: WorkerId,
+    status: WorkerStatus,
+) {
+    let revision = told.row(row).revision;
+    let change = told.store.set_status(row, status, revision);
+    let event = told.event(change.expect("a status change"), None);
+    let wrote = watcher.lay(&event, Instant::now());
+    assert_eq!(wrote, Ok(Wrote::Row(row)));
+    watcher.lift(link, Wrote::Row(row));
+}
+
+/// A veto frame of the breaker's kind on `row`, as the link says it: a
+/// length of zero is a lift.
+fn veto_of(row: WorkerId, for_micros: u32) -> gateway_frame::Frame {
+    gateway_frame::Frame::Veto(proto::GatewayVeto {
+        worker_id: row.0,
+        kind: BREAKER.into(),
+        for_micros,
+        clear: for_micros == 0,
+    })
+}
+
+/// The next frame the link said, inside the wait.
+async fn said(peer: &mut Peer) -> gateway_frame::Frame {
+    let next = tokio::time::timeout(WAIT, peer.reports.next()).await;
+    let said = next.expect("a frame in time").expect("a frame");
+    said.frame.expect("the frame's body")
+}
+
+/// Whether the link said nothing more.
+fn silent(peer: &mut Peer) -> bool {
+    poll(pin!(peer.reports.next())).is_pending()
+}
+
+/// A status the watch tells lifts the link's veto of the breaker's kind
+/// where it puts the worker's breaker on trial. The breaker of the host's
+/// own object opens, and its window's veto is said. A status that turns
+/// away leaves the breaker open: nothing is said, and the veto stands. The
+/// status that turns ready puts the breaker on trial, and the lift is said
+/// behind that lay. A trial that fails opens the breaker again, and the
+/// veto of its new window is said again.
+#[tokio::test]
+async fn a_told_status_that_puts_the_breaker_on_trial_lifts_the_links_veto() {
+    let (mut told, mut watcher, mut peer, [refused, other]) = lifting(true).await;
+    let link = peer.link.clone();
+    let (session, _) = link.standing_session().expect("a session stands");
+    opens(&watcher, refused);
+    link.veto_window(refused, HALF_MINUTE, &[other], session);
+    assert_eq!(said(&mut peer).await, veto_of(refused, 30_000_000));
+
+    tells(
+        &mut told,
+        &mut watcher,
+        &link,
+        refused,
+        WorkerStatus::NotReady,
+    );
+    let object = object_of(&watcher, refused);
+    assert_eq!(object.circuit_breaker_state(), CircuitState::Open);
+    assert!(silent(&mut peer) && link.breaker_vetoes().contains(&refused));
+
+    tells(&mut told, &mut watcher, &link, refused, WorkerStatus::Ready);
+    let object = object_of(&watcher, refused);
+    assert_eq!(object.circuit_breaker_state(), CircuitState::HalfOpen);
+    assert_eq!(said(&mut peer).await, veto_of(refused, 0));
+    assert!(silent(&mut peer) && !link.breaker_vetoes().contains(&refused));
+
+    object.record_circuit_breaker_outcome(false);
+    assert_eq!(object.circuit_breaker_state(), CircuitState::Open);
+    link.veto_window(refused, HALF_MINUTE, &[other], session);
+    assert_eq!(said(&mut peer).await, veto_of(refused, 30_000_000));
+}
+
+/// A lay lifts the veto of the worker whose status it wrote and of no
+/// other, and says no frame where the link holds none. Both workers'
+/// breakers open, and the link holds the second worker's veto alone. The
+/// second worker's breaker is then closed by its host's hand, with
+/// nothing told of that worker. The first worker's status turns away and
+/// back: its breaker goes on trial, nothing is said, and the second
+/// worker's veto stands. A status told of the second worker, whichever
+/// way it turns, lifts that veto behind its lay.
+#[tokio::test]
+async fn a_lay_lifts_no_veto_of_another_worker_and_says_none_the_link_does_not_hold() {
+    let (mut told, mut watcher, mut peer, [first, second]) = lifting(true).await;
+    let link = peer.link.clone();
+    let (session, _) = link.standing_session().expect("a session stands");
+    opens(&watcher, first);
+    opens(&watcher, second);
+    link.veto_window(second, HALF_MINUTE, &[first], session);
+    assert_eq!(said(&mut peer).await, veto_of(second, 30_000_000));
+    object_of(&watcher, second).reset_circuit_breaker();
+
+    tells(
+        &mut told,
+        &mut watcher,
+        &link,
+        first,
+        WorkerStatus::NotReady,
+    );
+    tells(&mut told, &mut watcher, &link, first, WorkerStatus::Ready);
+    let trial = object_of(&watcher, first).circuit_breaker_state();
+    let closed = object_of(&watcher, second).circuit_breaker_state();
+    assert_eq!(
+        (trial, closed),
+        (CircuitState::HalfOpen, CircuitState::Closed)
+    );
+    assert!(silent(&mut peer) && link.breaker_vetoes().contains(&second));
+
+    tells(
+        &mut told,
+        &mut watcher,
+        &link,
+        second,
+        WorkerStatus::NotReady,
+    );
+    assert_eq!(said(&mut peer).await, veto_of(second, 0));
+    assert!(silent(&mut peer) && !link.breaker_vetoes().contains(&second));
+}
+
+/// A link whose host did not turn the saying on lifts nothing. The veto is
+/// the host's own, said by `Link::veto`, and it stands where the worker's
+/// breaker goes on trial.
+#[tokio::test]
+async fn a_link_that_was_not_told_lifts_no_veto() {
+    let (mut told, mut watcher, mut peer, [refused, _]) = lifting(false).await;
+    let link = peer.link.clone();
+    opens(&watcher, refused);
+    link.veto(refused, BREAKER, HALF_MINUTE).expect("a veto");
+    assert_eq!(said(&mut peer).await, veto_of(refused, 30_000_000));
+
+    tells(
+        &mut told,
+        &mut watcher,
+        &link,
+        refused,
+        WorkerStatus::NotReady,
+    );
+    tells(&mut told, &mut watcher, &link, refused, WorkerStatus::Ready);
+    let trial = object_of(&watcher, refused).circuit_breaker_state();
+    assert_eq!(trial, CircuitState::HalfOpen);
+    assert!(silent(&mut peer) && link.breaker_vetoes().contains(&refused));
+}
+
+/// A snapshot's last page lays every worker's status, and lifts the veto
+/// of a worker whose breaker it puts on trial. The watcher is told the
+/// worker away and loses its place, and the controller turns the worker
+/// ready where no event reaches the watcher. Of the next snapshot's two
+/// pages the first writes no status and says nothing, and the last says
+/// the lift.
+#[tokio::test]
+async fn a_snapshots_last_page_lifts_the_veto_of_a_worker_it_puts_on_trial() {
+    let (mut told, mut watcher, mut peer, [refused, other]) = lifting(true).await;
+    let link = peer.link.clone();
+    let (session, _) = link.standing_session().expect("a session stands");
+    opens(&watcher, refused);
+    link.veto_window(refused, HALF_MINUTE, &[other], session);
+    assert_eq!(said(&mut peer).await, veto_of(refused, 30_000_000));
+    tells(
+        &mut told,
+        &mut watcher,
+        &link,
+        refused,
+        WorkerStatus::NotReady,
+    );
+
+    let now = Instant::now();
+    let word = worker_wire::start_again(Position::default());
+    assert_eq!(watcher.lay(&word, now), Err(WatchPositionLost::Required));
+    let revision = told.row(refused).revision;
+    let back = told
+        .store
+        .set_status(refused, WorkerStatus::Ready, revision);
+    back.expect("the row turns ready");
+    told.seq += 3;
+    assert_eq!(watcher.request().resume_seq, 0);
+    let pages = told.pages(1);
+    let [first, last] = pages.as_slice() else {
+        panic!("two pages of one row each");
+    };
+    assert_eq!(watcher.lay(first, now), Ok(Wrote::Nothing));
+    watcher.lift(&link, Wrote::Nothing);
+    assert!(silent(&mut peer) && link.breaker_vetoes().contains(&refused));
+
+    assert_eq!(watcher.lay(last, now), Ok(Wrote::Every));
+    watcher.lift(&link, Wrote::Every);
+    let trial = object_of(&watcher, refused).circuit_breaker_state();
+    assert_eq!(trial, CircuitState::HalfOpen);
+    assert_eq!(said(&mut peer).await, veto_of(refused, 0));
+    assert!(silent(&mut peer) && !link.breaker_vetoes().contains(&refused));
 }

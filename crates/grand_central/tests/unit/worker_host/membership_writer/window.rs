@@ -43,7 +43,7 @@ fn filled(window: Option<u32>, last: usize) -> Arc<dyn Worker> {
 }
 
 /// What the row a door's reading states of `built` weighs.
-fn weight(built: &Arc<dyn Worker>) -> usize {
+pub(super) fn weight(built: &Arc<dyn Worker>) -> usize {
     found::facts(built.as_ref(), None).weight(&Registrant::Control)
 }
 
@@ -56,7 +56,7 @@ fn to_the_bound() -> usize {
 }
 
 /// The refusal of a row past its bound.
-const PAST: MembershipWriteRefused = MembershipWriteRefused::Past(FactPastBound {
+pub(super) const PAST: MembershipWriteRefused = MembershipWriteRefused::Past(FactPastBound {
     fact: "row",
     why: "a row is at most 16384 bytes on the wire",
 });

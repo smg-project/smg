@@ -3,7 +3,7 @@
 //! the binding that takes the request, and that binding's rule pins it.
 //! Each document is validated over a catalog that says its host keys a
 //! request so ([`StageRegistry::keying_by_binding`]): the stock table
-//! refuses the rule there.
+//! holds the bindings one request can be taken by to one key.
 
 use super::{super::binding_labels::six, *};
 use crate::tracking::TransportClass;
@@ -11,7 +11,10 @@ use crate::tracking::TransportClass;
 /// An engine over `document`, as a host that keys a request by the
 /// request's own binding holds it: validated over `catalog` with that
 /// word.
-fn keyed_by_binding(document: &PolicySpec, catalog: StageRegistry) -> &'static InProcess {
+pub(super) fn keyed_by_binding(
+    document: &PolicySpec,
+    catalog: StageRegistry,
+) -> &'static InProcess {
     let spec = AppliedSpec::validate_in(document, &catalog.keying_by_binding(), &[]);
     hosted(InProcess::new(spec.expect("the document validates")))
 }
@@ -22,7 +25,7 @@ fn keyed_by_binding(document: &PolicySpec, catalog: StageRegistry) -> &'static I
 /// every other request under the second, each written as its text says.
 /// The one profile takes the next worker in rotation, so a request no pin
 /// holds moves on at each turn.
-fn by_size(long: &str, short: &str) -> &'static InProcess {
+pub(super) fn by_size(long: &str, short: &str) -> &'static InProcess {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,"explain":{{"sample":1}},
         "view":{{"headers":["x-talk","x-chat"]}},
@@ -44,11 +47,11 @@ const BY_CHAT: &str = r#","sessions":{"sticky_header":"x-chat"}"#;
 /// What a case reads of one request: the place of its worker in the list,
 /// the routing value its placement names, and the binding the kept record
 /// of its decision names.
-type Sent = (usize, Option<String>, Option<u32>);
+pub(super) type Sent = (usize, Option<String>, Option<u32>);
 
 /// A list of workers, as published, and an engine's requests over it: each
 /// of some prompt tokens, with its headers, placed, sent and ended.
-struct Host {
+pub(super) struct Host {
     engine: &'static InProcess,
     list: Arc<[Arc<dyn Worker>]>,
     members: PublishedList,
@@ -57,12 +60,12 @@ struct Host {
 
 impl Host {
     /// The requests of `engine` over a list of four workers.
-    fn of(engine: &'static InProcess) -> Self {
+    pub(super) fn of(engine: &'static InProcess) -> Self {
         Self::over(engine, pool(4))
     }
 
     /// The requests of `engine` over `list`, as published.
-    fn over(engine: &'static InProcess, list: Arc<[Arc<dyn Worker>]>) -> Self {
+    pub(super) fn over(engine: &'static InProcess, list: Arc<[Arc<dyn Worker>]>) -> Self {
         Self {
             engine,
             members: PublishedList::new(Arc::clone(&list)),
@@ -72,7 +75,7 @@ impl Host {
     }
 
     /// One request of `tokens` prompt tokens that carries `headers`.
-    fn sent(&self, tokens: usize, headers: &dyn HeaderRead) -> Sent {
+    pub(super) fn sent(&self, tokens: usize, headers: &dyn HeaderRead) -> Sent {
         self.sent_by(0, tokens, headers)
     }
 
@@ -103,14 +106,14 @@ impl Host {
     }
 
     /// Four requests alike, one after another: the places they took.
-    fn four(&self, tokens: usize, headers: &dyn HeaderRead) -> [Sent; 4] {
+    pub(super) fn four(&self, tokens: usize, headers: &dyn HeaderRead) -> [Sent; 4] {
         [(); 4].map(|()| self.sent(tokens, headers))
     }
 }
 
 /// Whether `sent` moved on from worker to worker, as requests no pin holds
 /// do under a profile that takes turns.
-fn moved(sent: &[Sent]) -> bool {
+pub(super) fn moved(sent: &[Sent]) -> bool {
     sent.iter().any(|(at, ..)| *at != sent[0].0)
 }
 

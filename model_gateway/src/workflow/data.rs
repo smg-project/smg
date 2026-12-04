@@ -164,6 +164,9 @@ pub struct WorkerUpdateWorkflowData {
     /// the update step (transient).
     #[serde(skip, default)]
     pub fresh_engine_labels: Option<HashMap<String, String>>,
+    /// The pending endpoint whose connected ranks now stand in `updated_workers`.
+    #[serde(skip, default)]
+    pub expanded_zmq_source: Option<Arc<dyn Worker>>,
     /// Each worker's registry id and revision as the find step found it, in
     /// `workers_to_update` order, captured once so the write-back targets
     /// exactly that registration whatever happens meanwhile (transient).

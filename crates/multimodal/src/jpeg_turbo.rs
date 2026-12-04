@@ -46,6 +46,11 @@ const TJPF_CMYK: c_int = 11;
 /// them; a CMYK or YCCK JPEG can only be decompressed to CMYK pixels.
 const TJCS_CMYK: c_int = 3;
 const TJCS_YCCK: c_int = 4;
+/// `TJFLAG_LIMITSCANS`: the decompress call refuses a progressive JPEG with
+/// more than 500 scans (libjpeg-turbo 2.1 and later; an older library ignores
+/// the bit). A refused file falls back to the pure-Rust decoder, which holds
+/// its own bound on scans.
+const TJFLAG_LIMITSCANS: c_int = 32768;
 
 type TjInitDecompress = unsafe extern "C" fn() -> TjHandle;
 type TjDecompressHeader3 = unsafe extern "C" fn(
@@ -929,7 +934,9 @@ pub fn decode_jpeg_rgb(bytes: &[u8]) -> Option<DynamicImage> {
             0, // pitch = 0 -> width * pixelsize
             h,
             pixel_format,
-            0, // default flags: accurate IDCT + fancy upsampling (matches Pillow)
+            // Accurate IDCT and fancy upsampling (the defaults, as Pillow
+            // decodes), with the bound on progressive scans.
+            TJFLAG_LIMITSCANS,
         );
         // A -1 after the whole frame is written is a warning: the library
         // noted a defect in the data (stray bytes before a marker, a corrupt
@@ -974,6 +981,52 @@ mod tests {
         // 65500 x 65500 is the largest size libjpeg-turbo accepts: ~12 GiB of RGB.
         assert_eq!(decoded_buffer_len(65500, 65500, 3), None);
         assert_eq!(decoded_buffer_len(usize::MAX, 2, 3), None);
+    }
+
+    /// An 8x8 grey progressive JPEG of `scans` scans: the DC scan, then scans
+    /// of the whole AC band. Each Huffman table holds one code (the one-bit
+    /// `0`) for symbol 0, a zero DC difference or an end of band, so every
+    /// scan codes its one block in one byte.
+    fn progressive_jpeg(scans: usize) -> Vec<u8> {
+        let mut jpeg = vec![0xFF, 0xD8];
+        jpeg.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+        jpeg.extend_from_slice(&[1; 64]);
+        jpeg.extend_from_slice(&[
+            0xFF, 0xC2, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+        ]);
+        for class_and_id in [0x00, 0x10] {
+            jpeg.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, class_and_id, 1]);
+            jpeg.extend_from_slice(&[0; 15]);
+            jpeg.push(0x00);
+        }
+        for scan in 0..scans {
+            let (start, end) = if scan == 0 { (0, 0) } else { (1, 63) };
+            jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, start, end, 0x00]);
+            // The code `0`, padded with one bits.
+            jpeg.push(0x7F);
+        }
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        jpeg
+    }
+
+    /// The decompress call holds the library's bound on progressive scans: a
+    /// file above it is refused here, and the same frame with a few scans
+    /// decodes. The pure-Rust decoder the refusal falls to reads the frame
+    /// and holds its own bound, on every box.
+    #[test]
+    fn a_progressive_jpeg_above_the_scan_bound_is_refused() {
+        let fallback = |scans| {
+            image::load_from_memory_with_format(&progressive_jpeg(scans), image::ImageFormat::Jpeg)
+        };
+        let few = fallback(3).expect("three scans decode");
+        assert_eq!((few.width(), few.height()), (8, 8));
+        assert!(fallback(600).is_err());
+        if !turbojpeg_or_skip("the progressive scan bound test") {
+            return;
+        }
+        let few = decode_jpeg_rgb(&progressive_jpeg(3)).expect("three scans decode");
+        assert_eq!((few.width(), few.height()), (8, 8));
+        assert!(decode_jpeg_rgb(&progressive_jpeg(600)).is_none());
     }
 
     /// Hand-computed from PIL's arithmetic (`CMYK;I` inversion, then

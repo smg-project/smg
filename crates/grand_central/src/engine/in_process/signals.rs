@@ -108,7 +108,7 @@ impl PoolMembers {
     /// signal ([`Self::reads_signal`]), a binding the model's requests
     /// can take holds its workers to labels
     /// ([`Engine::holds_labels_for`]), or one names an admission that is
-    /// on ([`Engine::admission_for`]). Where a fact of the request chooses
+    /// on ([`Engine::admits_for`]). Where a fact of the request chooses
     /// among the model's bindings, every request of the model is asked:
     /// which binding is the request's own is the labels' road's to find
     /// ([`binding_labels::decide`]). A model no labelled binding can take
@@ -116,7 +116,7 @@ impl PoolMembers {
     /// beside the signal's word, and read as that word is.
     ///
     /// [`Engine::holds_labels_for`]: crate::engine::Engine::holds_labels_for
-    /// [`Engine::admission_for`]: crate::engine::Engine::admission_for
+    /// [`Engine::admits_for`]: crate::engine::Engine::admits_for
     pub(super) fn asks_ahead(&self, spec: &AppliedSpec, model: &str, phase: Phase) -> bool {
         self.ahead_of(spec, model, phase).1
     }
@@ -126,13 +126,7 @@ impl PoolMembers {
     /// keeps both for the model and the phase it was first asked for.
     #[inline]
     fn ahead_of(&self, spec: &AppliedSpec, model: &str, phase: Phase) -> (bool, bool) {
-        let find = || {
-            let engine = spec.engine();
-            let reads = engine.needs_for(model, phase).signal_cells;
-            let asked = engine.holds_labels_for(model, phase)
-                || engine.admission_for(model, phase).is_some();
-            (reads, reads || asked)
-        };
+        let find = || ahead_found(spec, model, phase);
         let (named, asked, words) = self.ahead.get_or_init(|| (model.into(), phase, find()));
         if **named == *model && *asked == phase {
             *words
@@ -140,6 +134,23 @@ impl PoolMembers {
             find()
         }
     }
+}
+
+/// The two words of a list ([`PoolMembers::ahead_of`]) as the document
+/// says them for `model` at `phase`: whether a decision reads a named
+/// signal, and whether a made single request is asked a word ahead.
+///
+/// Out of line and cold: a list asks it once, and a request of another
+/// model or phase than the list's first asks it by itself. In line, the
+/// word of an admission kept one register more on the road that reads the
+/// list's cell: three instructions a decision, counted with Callgrind.
+#[cold]
+#[inline(never)]
+fn ahead_found(spec: &AppliedSpec, model: &str, phase: Phase) -> (bool, bool) {
+    let engine = spec.engine();
+    let reads = engine.needs_for(model, phase).signal_cells;
+    let asked = engine.holds_labels_for(model, phase) || engine.admits_for(model, phase);
+    (reads, reads || asked)
 }
 
 /// A request's maker as the road of a request asked a word ahead takes it
@@ -187,10 +198,10 @@ impl<M: RequestMaker> Maker for M {}
     clippy::too_many_arguments,
     reason = "what the decision of a request with no cells takes, and the word its shadow said"
 )]
-pub(super) fn decide(
+pub(super) fn decide<'a>(
     own: Loaded<'_, '_>,
-    request: &mut Request<'_>,
-    members: &PoolMembers,
+    request: &mut Request<'a>,
+    members: &'a PoolMembers,
     maker: &dyn Maker,
     late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
@@ -201,6 +212,12 @@ pub(super) fn decide(
         // A call that decides again decides the same request: it is
         // judged at the call's first ask, as a pair is.
         if own.document.admits && super::place::first_ask(late) {
+            // The limits come ahead of the hold: the request is charged
+            // first where an admission states a limit.
+            if own.document.charges {
+                let stated = super::place::body_tokens(late);
+                admitted::charge(own, &request.facts, stated, late, now);
+            }
             // An admission that holds requests answers a request of a
             // band it holds, and decides one that passes
             // ([`hold::single`]).
@@ -261,6 +278,10 @@ pub(super) fn lend<M: RequestMaker + ?Sized>(
         },
         ..*request
     };
+    // The binding the labels' road lent the request goes on with the
+    // copy: the word names the facts it was stated for, and the copy's
+    // are others.
+    let _lending = spec.engine().lend_on(&request.facts, &lent.facts);
     let decision = own.decide_with_loads(&mut lent, members, maker, late, loads, now, said);
     hand_back(request, &lent);
     decision

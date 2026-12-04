@@ -18,7 +18,7 @@ use crate::{
     },
     service::{proto, protocol::frame_ranges::MAX_REQUEST_ID},
     store::MemoryStore,
-    tracking::lease::LeaseId,
+    tracking::lease::{LeaseId, Side},
 };
 
 /// A `Hello` that counts `leases` and `pins`.
@@ -213,44 +213,112 @@ fn an_assertion_that_reads_wrong_is_refused_by_its_fields_path() {
     }
 }
 
+/// `single(id)` as `side` of a lease.
+pub(crate) fn sided(id: u64, side: proto::Side) -> proto::LeaseAssertion {
+    let mut said = single(id);
+    said.lease.as_mut().expect("a lease").side = side.into();
+    said
+}
+
 /// A lease this build does not restore is read, in its form too, and
-/// counted among the listed: a side of a pair, an encode's lease, a chosen
-/// side and a lease under a gateway's own id.
+/// counted among the listed: an encode's lease, a single's lease stated
+/// chosen, and a lease under a gateway's own id. A pair's side is kept,
+/// and a decode side stated chosen stands so where its page states no
+/// dispatch of it. The word is not read of a prefill: that side is kept
+/// as its page says it was sent, so its pair does not read as one whose
+/// prefill ended.
 #[test]
 fn a_lease_this_build_does_not_restore_is_read_and_left_out() {
-    let sided = |side: proto::Side| {
-        let mut said = single(11);
-        said.lease.as_mut().expect("a lease").side = side.into();
-        said
-    };
-    let chosen = proto::LeaseAssertion {
+    let chosen = |said: proto::LeaseAssertion| proto::LeaseAssertion {
         chosen: true,
-        ..single(12)
+        ..said
     };
     // A gateway's own id carries no term a controller minted it under.
     let own = single(1 << 63 | 13);
-    let left_out = [
-        sided(proto::Side::Prefill),
-        sided(proto::Side::Decode),
-        sided(proto::Side::Encode),
-        chosen,
-        own,
-    ];
+    let left_out = [sided(11, proto::Side::Encode), chosen(single(12)), own];
     for said in &left_out {
         assert!(asserted(0, said).expect("it reads").is_none(), "{said:?}");
     }
+    let mut sent_prefill = chosen(sided(15, proto::Side::Prefill));
+    sent_prefill.dispatched = true;
+    let kept = [sent_prefill, chosen(sided(15, proto::Side::Decode))];
+    let read = kept
+        .each_ref()
+        .map(|said| asserted(0, said).expect("it reads").expect("a side"));
+    assert_eq!(
+        read.map(|side| (side.lease.side, side.dispatched, side.chosen)),
+        [(Side::Prefill, true, false), (Side::Decode, false, true)]
+    );
+    // The word is read only where the page states no dispatch.
+    let mut sent = chosen(sided(15, proto::Side::Decode));
+    sent.dispatched = true;
+    let sent = asserted(0, &sent).expect("it reads").expect("a side");
+    assert_eq!((sent.dispatched, sent.chosen), (true, false));
     let mut pages = counted(6, 0);
     let mut listed = left_out.to_vec();
+    listed.extend(kept);
     listed.push(single(14));
     pages.page(&page(listed, true)).expect("six of six");
     assert_eq!(pages.leases(), 6);
-    assert_eq!(pages.steps().map(<[_]>::len).collect::<Vec<_>>(), [1]);
+    assert_eq!(pages.steps().map(<[_]>::len).collect::<Vec<_>>(), [3]);
     // The form of such a lease is read all the same.
-    let mut odd = sided(proto::Side::Prefill);
+    let mut odd = sided(11, proto::Side::Encode);
     odd.worker_id = 0;
     assert_eq!(
         refused(asserted(2, &odd)).1,
         "HelloPage.leases[2].worker_id is 0, which names none"
+    );
+}
+
+/// The sides the pages list under one id are a lease's: a single's alone,
+/// or a pair's sides of one kind. Any other set ends the session by the
+/// field's path, at the last page. A step of the restore holds 512 sides,
+/// and one more where it would part a pair's two.
+#[test]
+fn the_sides_listed_under_one_id_are_a_leases_and_stand_in_one_step() {
+    let mut pages = counted(2, 0);
+    let first = page(vec![single(1)], false);
+    pages.page(&first).expect("the first page reads");
+    let last = page(vec![sided(1, proto::Side::Decode)], true);
+    assert_eq!(
+        refused(pages.page(&last)),
+        (
+            Code::InvalidArgument,
+            "HelloPage.leases[].lease.side of the lease 1 names a single's lease and a pair's side"
+                .to_owned()
+        )
+    );
+    let mut reserved = sided(2, proto::Side::Decode);
+    reserved.lease.as_mut().expect("a lease").kind = proto::LeaseKind::Reservation.into();
+    let two_kinds = page(vec![sided(2, proto::Side::Prefill), reserved], true);
+    assert_eq!(
+        refused(counted(2, 0).page(&two_kinds)).1,
+        "HelloPage.leases[].lease.kind of the lease 2 differs between its two sides"
+    );
+
+    let step = u64::try_from(STEP).expect("a step fits");
+    let mut listed: Vec<_> = (1..step).map(single).collect();
+    listed.extend([proto::Side::Decode, proto::Side::Prefill].map(|side| sided(step, side)));
+    listed.push(single(step + 1));
+    let mut pages = counted(u32::try_from(listed.len()).expect("a count"), 0);
+    pages.page(&page(listed, true)).expect("the counted leases");
+    let steps: Vec<Vec<(u64, Side)>> = pages
+        .steps()
+        .map(|step| {
+            step.iter()
+                .map(|side| (side.lease.id.0, side.lease.side))
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        steps.iter().map(Vec::len).collect::<Vec<_>>(),
+        [STEP + 1, 1]
+    );
+    let pair = [(step, Side::Prefill), (step, Side::Decode)];
+    assert_eq!(
+        steps[0][STEP - 1..],
+        pair,
+        "the prefill ahead of its decode"
     );
 }
 
@@ -506,12 +574,38 @@ fn a_restored_pin_ends_by_the_shortest_idle_time_among_the_documents_rules() {
     assert_eq!(held(&forever, 41), Some((pins, SessionExpiry::Never)));
 }
 
+/// A pin stated at the field's most idled that long or longer: its age is
+/// not known. Under a rule that states an idle time it is not restored,
+/// though that rule keeps a key longer than the field can say, and a pin
+/// stated a millisecond under the field's most is. Where no rule states an
+/// idle time a pin has no end, and the one at the field's most is restored.
+#[test]
+fn a_pin_stated_at_the_fields_most_returns_only_where_no_rule_states_an_idle_time() {
+    let stated = |key, idle_ms| proto::Pin {
+        idle_ms,
+        ..pin(key, 7, 0)
+    };
+    let pages = pinned(vec![stated(41, u32::MAX), stated(42, u32::MAX - 1)]);
+    let now = late();
+    // Sixty days: longer than the 49.7 the field can say.
+    let ruled = running(&keyed_document(60 * 86_400, 60));
+    assert_eq!(restored(&ruled, &pages, now), 1);
+    assert_eq!(held(&ruled, 41), None, "its age is not known");
+    assert!(held(&ruled, 42).is_some(), "a time the field can say");
+
+    let forever = running(&keyed_document(u32::MAX, u32::MAX));
+    assert_eq!(restored(&forever, &pages, now), 2);
+    let pins = [WorkerId(7), NONE];
+    assert_eq!(held(&forever, 41), Some((pins, SessionExpiry::Never)));
+}
+
 /// The table's door, by its own rule: a stated pin is written where no
-/// life a decision began stands. It takes over an entry no read began.
+/// life a decision began stands. It takes over an entry a dispatch made.
 /// Of two stated pins the one of the later request stands, and a
-/// decision's read of a stated pin counts as a request at its instant. A
-/// life a decision began stands while it lasts, and so does a claim. The
-/// answer says whether the key holds the stated worker behind the call.
+/// decision's read of a stated pin counts as a request at its instant. So
+/// does an entry a claim made, at the claim's instant. A life a decision
+/// began stands while it lasts, and so does a claim. The answer says
+/// whether the key holds the stated worker behind the call.
 #[test]
 fn a_stated_pin_is_written_where_no_life_a_decision_began_stands() {
     let read = rule(&running(&keyed_document(600, 60)));
@@ -554,9 +648,19 @@ fn a_stated_pin_is_written_where_no_life_a_decision_began_stands() {
     assert_eq!(pins(2), Some([seven, NONE]));
 
     // A claim in an entry no read began.
-    let _ = table.claim(key(3), [NONE; 2], nine, now);
+    let _ = table.claim(key(3), [NONE; 2], nine, now, &read);
     assert!(!table.restored(key(3), seven, 0, now + SECOND, ends));
     assert_eq!(pins(3), Some([nine, NONE]));
+    // The claim made that entry, with the end its rule gives. Once a
+    // dispatch confirmed the claim it stands as a pin stated at the
+    // claim's instant: a pin stated for an earlier request changes
+    // nothing, and one for a later request is written over it.
+    assert_eq!(forgets(3), Some(SessionExpiry::At(now + 600 * SECOND)));
+    table.dispatched(key(3), SessionVerdict::Claimed(nine), nine, now);
+    assert!(!table.restored(key(3), seven, 2 * SECOND, now + SECOND, ends));
+    assert_eq!(pins(3), Some([nine, NONE]));
+    assert!(table.restored(key(3), seven, 0, now + SECOND, ends));
+    assert_eq!(pins(3), Some([seven, NONE]));
 
     // A decision's read of a stated pin stands as a pin stated at its
     // instant: over one stated for an earlier request. Of a later request,
@@ -585,6 +689,33 @@ fn a_stated_pin_is_written_where_no_life_a_decision_began_stands() {
     assert!(!table.restored(key(0), seven, 0, now, ends));
     assert!(!table.restored(key(4), NONE, 0, now, ends));
     assert_eq!(table.len(), 4);
+}
+
+/// A stated pin's entry gives no room back under a rule with no idle
+/// time. A decision's read leaves no date there, so the entry itself says
+/// that calls read it. A request follows the stated pin and is sent late.
+/// A later one finds that worker down and claims another, a walk forgets
+/// the stated worker under the claim, and every target refuses the later
+/// request. The entry stays, and the first request's dispatch writes the
+/// pin a later read finds.
+#[test]
+fn a_stated_pins_entry_gives_no_room_back_behind_a_withdrawn_claim() {
+    let read = rule(&running(&keyed_document(u32::MAX, u32::MAX)));
+    let table = SessionTable::new(0);
+    let now = 7_200 * SECOND;
+    let (seven, eight, nine) = (WorkerId(7), WorkerId(8), WorkerId(9));
+    let key = Session::from_raw(1);
+    assert!(table.restored(key, seven, 30 * SECOND, now, (None, 0)));
+    assert_eq!(table.lookup(key, now + SECOND, &read), [seven, NONE]);
+    let later = now + 2 * SECOND;
+    let seen = table.lookup(key, later, &read);
+    let _ = table.claim(key, seen, eight, later, &read);
+    table.forget_workers(&[seven]);
+    assert_eq!(table.pins(key), Some([eight, NONE]), "the claim's pin");
+    table.move_claim(key, eight, NONE, later);
+    assert_eq!(table.len(), 1, "the entry a request read stays");
+    table.dispatched(key, SessionVerdict::Pinned, nine, now + SECOND);
+    assert_eq!(table.lookup(key, now + 3 * SECOND, &read), [nine, NONE]);
 }
 
 /// A key ends at its rule's first sweep at or after the end of its idle

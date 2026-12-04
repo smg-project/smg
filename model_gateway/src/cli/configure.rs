@@ -848,9 +848,12 @@ impl CliArgs {
                      the listed workers register first and the discovered ones join them"
                 ),
             ),
+            // Grand Central reads the file's classes for a request's
+            // priority band, with the scheduler on or off.
             (
                 self.serving.priority_scheduler_config.is_some()
-                    && !self.serving.priority_scheduler_enabled,
+                    && !self.serving.priority_scheduler_enabled
+                    && self.routing.grand_central != "on",
                 ignored(
                     "--priority-scheduler-config",
                     "without --priority-scheduler-enabled",
@@ -1248,6 +1251,10 @@ impl CliArgs {
         let builder = routing
             .zmq_engine_count(self.routing.zmq_engine_count)
             .decode_zmq_engine_count(self.routing.decode_zmq_engine_count)
+            .engine_count(self.routing.engine_count)
+            .prefill_engine_count(self.routing.prefill_engine_count)
+            .decode_engine_count(self.routing.decode_engine_count)
+            .encode_engine_count(self.routing.encode_engine_count)
             .zmq_startup_timeout_secs(self.routing.zmq_startup_timeout_secs)
             .host(&self.routing.host)
             .port(self.routing.port)
@@ -1270,6 +1277,9 @@ impl CliArgs {
             .worker_startup_timeout_secs(self.routing.worker_startup_timeout_secs)
             .worker_startup_delay_secs(self.routing.worker_startup_delay)
             .worker_startup_check_interval_secs(self.routing.worker_startup_check_interval)
+            .prefill_dp_aware(self.routing.prefill_dp_aware)
+            .decode_dp_aware(self.routing.decode_dp_aware)
+            .encode_dp_aware(self.routing.encode_dp_aware)
             .job_queue_capacity(self.routing.job_queue_capacity)
             .job_queue_concurrency(self.routing.job_queue_concurrency)
             .load_monitor_interval_secs(self.workers.load_monitor_interval)

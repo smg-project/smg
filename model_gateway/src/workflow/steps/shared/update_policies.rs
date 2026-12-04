@@ -166,6 +166,22 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for UpdatePolicie
 
         let policy_hint = labels.get("policy").map(|s| s.as_str());
 
+        Self::register(&app_context, workers, policy_hint).await;
+        Ok(StepResult::Success)
+    }
+
+    fn is_retryable(&self, _error: &WorkflowError) -> bool {
+        false
+    }
+}
+
+impl UpdatePoliciesStep {
+    /// Install each new worker in the model and role policies that place it.
+    pub(crate) async fn register(
+        app_context: &AppContext,
+        workers: &[Arc<dyn Worker>],
+        policy_hint: Option<&str>,
+    ) {
         // Track unique model IDs we've updated policies for
         let mut updated_models = Vec::new();
 
@@ -198,7 +214,7 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for UpdatePolicie
             let needs_kv_events = app_context
                 .policy_registry
                 .worker_needs_kv_events(worker.as_ref());
-            start_kv_stream(&app_context, worker, needs_kv_events).await;
+            start_kv_stream(app_context, worker, needs_kv_events).await;
 
             Self::warn_on_cache_aware_without_kv_events(&model_id, worker, needs_kv_events);
 
@@ -256,12 +272,6 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for UpdatePolicie
             workers.len(),
             updated_models.len()
         );
-
-        Ok(StepResult::Success)
-    }
-
-    fn is_retryable(&self, _error: &WorkflowError) -> bool {
-        false
     }
 }
 

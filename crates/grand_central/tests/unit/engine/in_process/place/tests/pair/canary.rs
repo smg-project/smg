@@ -64,7 +64,9 @@ fn canaried_where(named: [bool; 2], by: &str, names: bool) -> &'static InProcess
 /// own profile of a side takes the first worker of the side's list. Its
 /// canary names a profile
 /// for each side of `named`, which takes the second, and decides the pairs
-/// `by` names. The catalog says that its host hands a later decode its
+/// `by` names. A side the document's canary names already stands beside
+/// them: the encode side of an `epd` document. The catalog says that its
+/// host hands a later decode its
 /// pair's first decision and that it states a request's tenant, and the
 /// view lists the canary's header first.
 pub(crate) fn canaried_under(
@@ -77,7 +79,8 @@ pub(crate) fn canaried_under(
     let mut catalog = catalog.stating_tenants();
     document.generation = 1;
     document.view.headers.insert(0, "x-canary".to_owned());
-    let mut sides = BTreeMap::new();
+    let ahead = document.bindings[0].canary.take();
+    let mut sides = ahead.map_or_else(BTreeMap::new, |canary| canary.profiles);
     for (at, side) in OWN.into_iter().enumerate() {
         let (own, next) = (["takes-prefill", "takes-decode"][at], NEXT[at]);
         for (name, place) in [(own, 0), (next, 1)] {
@@ -92,7 +95,7 @@ pub(crate) fn canaried_under(
             let mut twin = profile.clone();
             twin.pick = next.into();
             document.profiles.insert(next.to_owned(), twin);
-            sides.insert(side, next);
+            sides.insert(side.to_owned(), next.to_owned());
         }
     }
     let sides = serde_json::to_string(&sides).expect("the sides");
@@ -183,10 +186,10 @@ fn a_placements_labels_follow_its_first_decision_to_its_decode_call() {
 
 /// A canary by `tenants` takes the pair of a request whose host states the
 /// tenant by its fingerprint alone ([`PlaceRequest::tenant_hash`]): a pair's
-/// request is made as a single request's is. A decode decided again reads
-/// the tenant off its own call's request, so the host states it at both
-/// calls. A request of another tenant is the binding's own, and so is one
-/// that states none.
+/// request is made as a single request's is. A decode decided again follows
+/// what its pair says and asks the canary nothing, whatever tenant its own
+/// call states. A request of another tenant is the binding's own, and so is
+/// one that states none.
 #[test]
 fn a_canary_by_tenants_takes_a_pair_whose_tenant_is_stated_by_its_fingerprint() {
     let engine = canaried([true; 2], r#""tenants": ["gold"]"#);

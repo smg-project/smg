@@ -79,8 +79,9 @@ fn the_wires_row_tells_every_fact_of_the_stores_row() {
         }),
         priority: -5,
         drain_settle_secs: Some(45),
-        // The contract declares both, and no writer states either yet.
-        wire_number: 0,
+        // The number of a runtime nobody reads, over gRPC. The contract
+        // declares the HTTP version too, and no writer states it yet.
+        wire_number: 16_777_218,
         http_version: proto::HttpVersion::Unspecified as i32,
     };
     assert_eq!(told, expected);
@@ -556,6 +557,59 @@ fn the_stores_row_comes_back_from_the_wire_fact_by_fact() {
         each.facts.role = role;
         assert_eq!(told_row(&row(&each), now), Ok(each));
     }
+}
+
+/// A controller tells each row the number of its runtime over its
+/// transport, whatever its registration stated: one number for one runtime
+/// over one transport, and never zero. A gateway's watcher keeps the told
+/// number on the row it follows, of a row and of a change that tells one.
+/// A standby's reading keeps none, as the leader's own row holds none: the
+/// two rows are equal but for that number.
+#[cfg(feature = "follower")]
+#[test]
+fn a_followed_row_keeps_the_number_its_controller_told_and_a_standbys_keeps_none() {
+    use crate::service::protocol::told_rows::{followed_change, followed_row};
+
+    let stored = full();
+    let now = stored.admitted_at;
+    let sent = row(&stored);
+    assert_eq!(sent.wire_number, 16_777_218, "no runtime read, over gRPC");
+    assert_eq!(told_row(&sent, now), Ok(stored.clone()));
+    let mut followed = stored.clone();
+    followed.facts.wire_number = sent.wire_number;
+    assert_eq!(followed_row(&sent, now), Ok(followed.clone()));
+
+    // Another runtime or another transport is another number, and a row
+    // that names no wire is told the number of HTTP, the wire it is dialed
+    // over.
+    let numbered = |kind: &str, modes| {
+        let mut each = stored.clone();
+        each.facts.engine_kind = kind.to_owned();
+        each.facts.wire_modes = modes;
+        row(&each).wire_number
+    };
+    let over_http = numbered("runtime-a", WireModes::HTTP);
+    assert_eq!(over_http, 16_777_217);
+    assert_eq!(numbered("runtime-a", WireModes::NONE), over_http);
+    let read = numbered("vllm", WireModes::GRPC);
+    assert!(read > 16_777_218 && read & 0xff == 2, "{read}");
+
+    // A change that tells a row tells its number with it, and the
+    // follower's reading keeps it. One that tells no row keeps none.
+    let registered = event(Event::Registered(sent.clone()), 1, 1, 1);
+    let (_, _, told) = followed_change(&registered, now).expect("the event reads");
+    assert_eq!(told, Some(followed));
+    let (_, _, told) = told_change(&registered, now).expect("the event reads");
+    assert_eq!(told, Some(stored.clone()));
+    let mut next = stored.clone();
+    (next.id, next.facts.incarnation) = (identity(URL, 4), 4);
+    let replaced_by = event(replaced(&stored, &next, false), 2, 1, 1);
+    let (_, _, told) = followed_change(&replaced_by, now).expect("the event reads");
+    next.facts.wire_number = sent.wire_number;
+    assert_eq!(told, Some(next));
+    let gone = event(removed(&stored), 3, 1, 1);
+    let (_, _, told) = followed_change(&gone, now).expect("the event reads");
+    assert_eq!(told, None);
 }
 
 #[test]

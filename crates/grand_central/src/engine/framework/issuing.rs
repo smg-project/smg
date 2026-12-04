@@ -36,7 +36,7 @@
 // `Takers` is named only by doc links of this module.
 #[cfg(doc)]
 use super::Takers;
-use super::{Engine, StagePlace};
+use super::{Engine, StagePlace, Tells};
 #[cfg(feature = "in-process")]
 use crate::engine::decision_engine::HeldDecision;
 #[cfg(feature = "in-process")]
@@ -251,16 +251,11 @@ impl Engine {
 
     /// Out of line: a document of several counts is rare, and so is one
     /// whose count credits a send's remainder. One count that counts every
-    /// send whole is told in line ([`Self::dispatched_held`]). Under a
-    /// document that turns an admission on, the send is counted to its
-    /// lines here too, behind the tallies ([`Admitted::sent`]): by its
-    /// worker as a tally names it, and by the size a tally counts. A part
-    /// the send's request booked on those lines ends there, on the pool
-    /// of the side that went ([`Admitted::unbook`]): the lines count the
-    /// send from here.
-    ///
-    /// [`Admitted::sent`]: super::admission::Admitted::sent
-    /// [`Admitted::unbook`]: super::admission::Admitted::unbook
+    /// send whole is told in line ([`Self::dispatched_held`]). One byte of
+    /// the engine names the road here ([`Tells`]). Under a document that
+    /// turns an admission on it names a road of its own
+    /// (`Engine::credit_admitted`): the two roads of every other document
+    /// keep nothing for the lines.
     #[inline(never)]
     fn credit_dispatch(
         &self,
@@ -271,19 +266,68 @@ impl Engine {
         present: impl Fn() -> bool,
         stated: impl Stated,
     ) {
-        if self.credits_remainder {
+        let tells = self.tells;
+        if tells == Tells::Holding {
             // The holding is read once, for every count that credits by it.
             let held = stated.holding();
             for credit in &self.sent_credits {
                 let since = since_decision_micros;
                 credit.dispatched_holding(lease, target, side, since, &present, held);
             }
-        } else {
+        } else if tells == Tells::Whole {
             for credit in &self.sent_credits {
                 credit.dispatched(lease, target, side, since_decision_micros, &present);
             }
+        } else {
+            #[cfg(feature = "in-process")]
+            self.credit_admitted(
+                lease,
+                target,
+                side,
+                since_decision_micros,
+                &present,
+                &stated,
+            );
         }
-        #[cfg(feature = "in-process")]
+    }
+
+    /// [`Self::credit_dispatch`] under a document that turns an admission
+    /// on. The tallies take the send as they do under any document: by
+    /// the holding its decision states where the engine's byte says that
+    /// one of them credits a remainder ([`Tells::LinesHolding`]), and
+    /// whole under the other word. Then the send is counted to the
+    /// admission's lines ([`Admitted::sent`]): by its worker as a tally
+    /// names it, and by the size a tally counts. A part the send's
+    /// request booked on those lines ends there, on the pool of the side
+    /// that went ([`Admitted::unbook`]): the lines count the send from
+    /// here. The road takes `present` and `stated` by reference: its
+    /// caller hands on what it was handed, and copies neither for the
+    /// call.
+    ///
+    /// [`Admitted::sent`]: super::admission::Admitted::sent
+    /// [`Admitted::unbook`]: super::admission::Admitted::unbook
+    #[cfg(feature = "in-process")]
+    #[inline(never)]
+    fn credit_admitted(
+        &self,
+        lease: &Lease,
+        target: &Target,
+        side: Side,
+        since_decision_micros: u32,
+        present: &impl Fn() -> bool,
+        stated: &impl Stated,
+    ) {
+        if self.tells == Tells::LinesHolding {
+            let held = stated.holding();
+            for credit in &self.sent_credits {
+                let since = since_decision_micros;
+                credit.dispatched_holding(lease, target, side, since, present, held);
+            }
+        } else {
+            for credit in &self.sent_credits {
+                credit.dispatched(lease, target, side, since_decision_micros, present);
+            }
+        }
         if let Some(admitted) = &self.admitted {
             let (worker, rank) = match (side, target.pair) {
                 (Side::Decode, Some(pair)) => (pair.decode_id, pair.decode_dp_rank),
@@ -324,20 +368,50 @@ impl Engine {
 
     /// Out of line, as [`Self::credit_dispatch`] is: a document of several
     /// counts is rare, and so is one whose count credits a send's
-    /// remainder. Such a count takes the send less the share it states of
-    /// what its worker holds ([`DispatchCredit::sent_holding`]), and every
-    /// other count takes it whole. Under a document that turns an
-    /// admission on, the send is counted to its lines here too, behind the
-    /// tallies, as a dispatch is ([`Self::credit_dispatch`]): a placement
-    /// made under the document before may state its send under this one.
+    /// remainder. The engine's byte names the road here too ([`Tells`]).
+    /// Where one count credits a remainder, each takes the send less the
+    /// share it states of what its worker holds
+    /// ([`DispatchCredit::sent_holding`]), as each takes a lease's
+    /// dispatch by its holding: a count with no floor counts the send
+    /// whole there. Under a document that turns an admission on the byte
+    /// names a road of its own ([`Self::sent_admitted`]): the two roads
+    /// of every other document keep nothing for the lines.
     #[cfg(feature = "in-process")]
     #[inline(never)]
     fn credit_sent(&self, sent: RankSend, present: impl Fn() -> bool) {
-        for credit in &self.sent_credits {
-            if credit.credits_remainder() {
+        let tells = self.tells;
+        if tells == Tells::Holding {
+            for credit in &self.sent_credits {
                 credit.sent_holding(sent, &present);
-            } else {
+            }
+        } else if tells == Tells::Whole {
+            for credit in &self.sent_credits {
                 credit.sent(sent, &present);
+            }
+        } else {
+            self.sent_admitted(sent, &present);
+        }
+    }
+
+    /// [`Self::credit_sent`] under a document that turns an admission on:
+    /// the tallies take the send as they do under any document, by the
+    /// engine's byte, and then the send is counted to the admission's
+    /// lines ([`Admitted::sent`]), as a dispatch is
+    /// ([`Self::credit_admitted`]): by its worker as a tally names it,
+    /// and by the size a tally counts. A placement made under the
+    /// document before may state its send under this one.
+    ///
+    /// [`Admitted::sent`]: super::admission::Admitted::sent
+    #[cfg(feature = "in-process")]
+    #[inline(never)]
+    fn sent_admitted(&self, sent: RankSend, present: &impl Fn() -> bool) {
+        if self.tells == Tells::LinesHolding {
+            for credit in &self.sent_credits {
+                credit.sent_holding(sent, present);
+            }
+        } else {
+            for credit in &self.sent_credits {
+                credit.sent(sent, present);
             }
         }
         if let Some(admitted) = &self.admitted {

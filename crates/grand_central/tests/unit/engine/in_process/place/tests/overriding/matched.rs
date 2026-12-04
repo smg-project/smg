@@ -415,7 +415,8 @@ fn the_spec_in_force_says_what_a_named_request_reads_beside_a_match() {
         let profiles = engine.profiles().iter();
         let every = profiles.fold(Needs::default(), |all, profile| all.or(profile.needs()));
         let named = in_force.named(0, b"cache_aware").ok().flatten();
-        let named = named.map(|(named, _)| named.spec.engine().needs_for(MODEL, Phase::Single));
+        let named = named.and_then(|(named, _)| named);
+        let named = named.map(|named| named.spec.engine().needs_for(MODEL, Phase::Single));
         let answers = [
             engine.needs_for(MODEL, Phase::Single),
             engine.needs_for_phase(Phase::Single),

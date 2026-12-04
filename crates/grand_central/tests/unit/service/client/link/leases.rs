@@ -2,13 +2,27 @@
 //! single's lease from the answer its asker took to the report of its end,
 //! what a page says of it, where no page is sent, the hello behind one
 //! whose pages a controller refused by name, and the lease that leaves the
-//! table with no report of its end.
+//! table with no report of its end. Then the pins the link keeps: where
+//! each keyed single was sent last, the pages that list them, and the keys
+//! the table lets go. A pair's two sides have a module of their own.
+
+mod pairs;
 
 use super::*;
-use crate::service::proto::{Dispatched, Pick};
+// The contract's pin, where the cases above this module name the standard
+// library's.
+use crate::service::proto::{Dispatched, Pick, Pin};
 
 /// The first protocol version whose controller reads pages.
 const PAGED: u32 = 3;
+
+/// A single request's pick of `workers` under the lease `lease`, for the
+/// session `key`.
+fn keyed(lease: u64, key: u64, workers: &[u64]) -> decide_answer::Answer {
+    let mut decision = picked_of(lease, Side::Single, workers);
+    decision.leases[0].session_key = key;
+    decide_answer::Answer::Decision(decision)
+}
 
 /// A decision that picks `workers`, each at rank 1, for a request whose
 /// one lease `lease` is of the side `side`.
@@ -59,19 +73,21 @@ fn sent(lease: u64, index: u32) -> gateway_frame::Frame {
 }
 
 /// What the link's next hello says at a replica whose `Leader` answer
-/// offers `offered`: the leases it counts, and the leases its pages list,
-/// in the order of their ids, each without its age. The frames are read
-/// as a session sends them: the hello first, each page numbered behind
-/// the frame before it, the last page alone saying so, and no frame past
-/// a frame's bound as encoded.
-fn said(link: &Link, offered: u32) -> (u32, Vec<LeaseAssertion>) {
+/// offers `offered`: the leases and the pins it counts, the leases its
+/// pages list, in the order of their ids, each without its age, and the
+/// pins they list, in the order of their keys. The frames are read as a
+/// session sends them: the hello first, each page numbered behind the
+/// frame before it, the leases' pages ahead of the pins', the last page
+/// alone saying so, and no frame past a frame's bound as encoded. The
+/// hello counts what its pages list.
+fn paged(link: &Link, offered: u32) -> ((u32, u32), Vec<LeaseAssertion>, Vec<Pin>) {
     let mut frames = link.shared.hello(GATEWAY, LEADER_TERM, offered).into_iter();
     let first = frames.next().expect("the hello");
     let Some(gateway_frame::Frame::Hello(hello)) = first.frame else {
         panic!("the first frame is the hello: {first:?}");
     };
-    assert_eq!((first.seq, hello.pin_count), (1, 0));
-    let mut listed = Vec::new();
+    assert_eq!(first.seq, 1);
+    let (mut listed, mut pins) = (Vec::new(), Vec::new());
     let (mut seq, mut last) = (1, false);
     for frame in frames {
         seq += 1;
@@ -81,17 +97,41 @@ fn said(link: &Link, offered: u32) -> (u32, Vec<LeaseAssertion>) {
         let Some(gateway_frame::Frame::HelloPage(page)) = frame.frame else {
             panic!("a page stands behind the hello: {frame:?}");
         };
-        assert!(page.pins.is_empty() && page.vetoes.is_empty());
-        assert!(!page.leases.is_empty() && page.leases.len() <= PAGE_LEASES);
+        assert!(page.vetoes.is_empty());
+        // A page lists leases or pins, and no lease behind a pin.
+        assert!(page.leases.is_empty() != page.pins.is_empty(), "{page:?}");
+        assert!(page.leases.is_empty() || pins.is_empty());
+        assert!(page.leases.len() <= PAGE_LEASES && page.pins.len() <= PAGE_PINS);
         last = page.last;
         listed.extend(page.leases);
+        pins.extend(page.pins);
     }
-    assert_eq!(last, hello.lease_count > 0, "a hello that counts is paged");
+    let counted = (hello.lease_count, hello.pin_count);
+    assert_eq!(last, counted != (0, 0), "a hello that counts is paged");
+    assert_eq!(
+        (u32::try_from(listed.len()), u32::try_from(pins.len())),
+        (Ok(counted.0), Ok(counted.1))
+    );
     for lease in &mut listed {
         lease.age_ms = 0;
     }
     listed.sort_by_key(|said| said.lease.as_ref().map(|lease| lease.id));
-    (hello.lease_count, listed)
+    pins.sort_by_key(|pin| pin.key);
+    (counted, listed, pins)
+}
+
+/// The leases that hello counts, and the leases its pages list ([`paged`]).
+fn said(link: &Link, offered: u32) -> (u32, Vec<LeaseAssertion>) {
+    let ((count, _), listed, _) = paged(link, offered);
+    (count, listed)
+}
+
+/// The pins that hello counts, and the ones its pages list: each by its
+/// key, its worker and its rank ([`paged`]).
+fn pinned(link: &Link, offered: u32) -> (u32, Vec<(u64, u64, u32)>) {
+    let ((_, count), _, pins) = paged(link, offered);
+    let pins = pins.iter().map(|pin| (pin.key, pin.worker_id, pin.dp_rank));
+    (count, pins.collect())
 }
 
 /// What a page says of the lease `lease` of the request `id`: on `worker`,
@@ -120,13 +160,13 @@ fn paged_session(link: &Link) -> Peer {
 
 /// The hello a session opened with and the pages behind it, read off the
 /// frames it sends: the leases the hello counts, and how many the pages
-/// list.
+/// list. The pins' pages are read past.
 async fn opened_with(peer: &mut Peer) -> (u32, usize) {
     let first = within(peer.reports.next()).await.expect("the hello");
     let Some(gateway_frame::Frame::Hello(hello)) = first.frame else {
         panic!("the first frame is the hello: {first:?}");
     };
-    let (mut listed, mut last) = (0, hello.lease_count == 0);
+    let (mut listed, mut last) = (0, (hello.lease_count, hello.pin_count) == (0, 0));
     while !last {
         let frame = within(peer.reports.next()).await.expect("a page");
         let Some(gateway_frame::Frame::HelloPage(page)) = frame.frame else {
@@ -177,11 +217,33 @@ async fn a_single_lease_is_listed_from_its_answer_to_the_report_of_its_end() {
     }
 }
 
-/// The table takes a single's lease under a pick and nothing else: no
-/// shed, no pair's lease, no encode request's, no lease whose pick holds
-/// no first target, and no answer its asker did not take.
+/// A single's lease ends under any side its host names: a completion can
+/// state the side its request was served under, a decode's or an encode's.
+/// Such an end takes the lease out, as one that states the single's does.
+/// No hello lists a request that ended as one in flight.
 #[tokio::test]
-async fn the_table_takes_a_single_under_a_pick_and_no_other_answer() {
+async fn a_singles_lease_ends_under_any_side_its_end_names() {
+    let mut peer = Peer::speaking(4, PAGED);
+    let link = peer.link.clone();
+    for (lease, side) in [(7, Side::Decode), (8, Side::Encode), (9, Side::Prefill)] {
+        let _ = taken(&mut peer, 1, picked(lease, &[70])).await;
+        link.queue_frame(sent(lease, 0));
+        assert_eq!(said(&link, PAGED).0, 1);
+        let ended = Completed {
+            lease_id: lease,
+            side: side.into(),
+            ..Completed::default()
+        };
+        link.queue_frame(gateway_frame::Frame::Completed(ended));
+        assert_eq!(said(&link, PAGED), (0, Vec::new()), "under {side:?}");
+    }
+}
+
+/// The table takes a lease under a pick and nothing else: no shed, no two
+/// leases that name no pair's sides, no encode's lease, no lease whose
+/// pick holds no first target, and no answer its asker did not take.
+#[tokio::test]
+async fn the_table_takes_a_lease_under_a_pick_and_no_other_answer() {
     let mut peer = Peer::speaking(8, PAGED);
     let link = peer.link.clone();
     let _ = taken(&mut peer, 1, decision(11, &[Side::Single])).await;
@@ -255,8 +317,9 @@ async fn an_end_that_waits_in_the_line_leaves_its_lease_listed_for_the_next_hell
 
     let mut next = paged_session(&link);
     assert_eq!(opened_with(&mut next).await, (1, 1));
-    // The line follows the page, numbered behind it.
-    for (seq, report) in [(3, sent(7, 1)), (4, completed(7))] {
+    // The line follows the pages, numbered behind them: the lease's
+    // page, and the page of the pin its dispatch left.
+    for (seq, report) in [(4, sent(7, 1)), (5, completed(7))] {
         let said = within(next.reports.next()).await.expect("a report");
         assert_eq!((said.seq, said.frame), (seq, Some(report)));
     }
@@ -297,9 +360,9 @@ fn held(link: &Link, count: u64, id_bytes: usize) {
         let mut id = vec![7; id_bytes];
         id[..8].copy_from_slice(&lease.to_be_bytes());
         let request = Arc::<[u8]>::from(id);
-        let (lease, entry) =
+        let (lease, own, decode) =
             Held::of(&picked_of(lease, Side::Single, &[70]), &request).expect("a single's entry");
-        state.leases.insert(lease, entry);
+        state.enter(lease, own, decode);
     }
 }
 
@@ -619,4 +682,164 @@ fn a_welcome_that_comes_late_behind_a_paged_hello_sets_no_word() {
     };
     link.shared.state.lock().refused(&why);
     assert_eq!(said(&link, PAGED), listed);
+}
+
+/// A keyed single's dispatch pins its session key on the worker and rank
+/// the report names, and the next hello's pages list the pin with the time
+/// since that report. The pin stays behind the request's end: a session
+/// that idles is listed. A later request of the key that goes elsewhere
+/// moves the pin. A lease with no key pins nothing, and neither does a
+/// dispatch that names no target of its pick. No pin is listed to a
+/// replica that offers no protocol 3, nor on the hello behind one whose
+/// pages a controller refused by name.
+#[tokio::test]
+async fn a_keyed_singles_dispatch_pins_its_key_where_the_request_went() {
+    let mut peer = Peer::speaking(8, PAGED);
+    let link = peer.link.clone();
+    let _ = taken(&mut peer, 1, keyed(7, 41, &[70, 71])).await;
+    assert_eq!(pinned(&link, PAGED), (0, Vec::new()), "no dispatch yet");
+    link.queue_frame(sent(7, 2));
+    assert_eq!(pinned(&link, PAGED).0, 0, "no target at that index");
+    link.queue_frame(sent(7, 1));
+    assert_eq!(pinned(&link, PAGED), (1, vec![(41, 71, 1)]));
+    link.queue_frame(completed(7));
+    assert_eq!(said(&link, PAGED), (0, Vec::new()));
+    assert_eq!(pinned(&link, PAGED), (1, vec![(41, 71, 1)]), "it idles");
+
+    // The pin's idle time counts from its dispatch's report.
+    {
+        let mut state = link.shared.state.lock();
+        let pin = state.pins.young.get_mut(&41).expect("the key's pin");
+        pin.at = pin
+            .at
+            .checked_sub(Duration::from_secs(90))
+            .expect("a clock past ninety seconds");
+    }
+    let (_, _, listed) = paged(&link, PAGED);
+    let [idle] = listed.as_slice() else {
+        panic!("one pin: {listed:?}");
+    };
+    assert!((90_000..95_000).contains(&idle.idle_ms), "{idle:?}");
+    assert!(idle.model.is_empty(), "the model is stated empty");
+
+    // The key's next request goes elsewhere, and one with no key beside it.
+    let _ = taken(&mut peer, 2, keyed(8, 41, &[72])).await;
+    link.queue_frame(sent(8, 0));
+    let _ = taken(&mut peer, 3, keyed(9, 0, &[73])).await;
+    link.queue_frame(sent(9, 0));
+    assert_eq!(pinned(&link, PAGED), (1, vec![(41, 72, 1)]));
+    for older in [0, PAGED - 1] {
+        assert_eq!(pinned(&link, older), (0, Vec::new()), "protocol {older}");
+    }
+
+    // The two requests end, and the hello pages the pin alone. It paged:
+    // its controller refused the pages by name, and the next one sends
+    // none.
+    link.queue_frame(completed(8));
+    link.queue_frame(completed(9));
+    assert_eq!(paged(&link, PAGED).0, (0, 1));
+    let unserved = Status::unimplemented(format!("{PAGE_NAMED} is not served by this build"));
+    dial_ended(&link, &unserved);
+    assert_eq!(paged(&link, PAGED).0, (0, 0));
+}
+
+/// The link's pins laid as the dispatches of `keys` lay them, each on
+/// worker 70 at rank 1.
+fn pins_of(link: &Link, keys: std::ops::RangeInclusive<u64>) {
+    let mut state = link.shared.state.lock();
+    let now = Instant::now();
+    for key in keys {
+        state.pins.sent(key, (70, 1), now);
+    }
+}
+
+/// A hello counts the pins beside the leases, and pages of their own list
+/// them behind the leases' pages: 1,024 a page at most, the last page of
+/// all saying so. A link that holds pins and no lease pages the pins
+/// alone. A page of pins at their longest is inside a frame's bound as
+/// encoded. A link that holds more leases than a hello counts lists no
+/// pin either: pages of pins alone would have its controller free every
+/// lease it holds.
+#[test]
+fn the_pins_pages_follow_the_leases_and_the_last_page_of_all_says_so() {
+    let link = Link::idle();
+    pins_of(&link, 1..=2_049);
+    let frames = link.shared.hello(GATEWAY, LEADER_TERM, PAGED);
+    let (counted, _, pins) = paged(&link, PAGED);
+    assert_eq!((counted, pins.len(), frames.len()), ((0, 2_049), 2_049, 4));
+    let keys: Vec<u64> = pins.iter().map(|pin| pin.key).collect();
+    assert_eq!(keys, (1..=2_049).collect::<Vec<u64>>(), "each key once");
+
+    held(&link, 513, 8);
+    let frames = link.shared.hello(GATEWAY, LEADER_TERM, PAGED);
+    let (counted, listed, pins) = paged(&link, PAGED);
+    assert_eq!(
+        (counted, listed.len(), pins.len()),
+        ((513, 2_049), 513, 2_049)
+    );
+    assert_eq!(
+        frames.len(),
+        6,
+        "the hello, two pages of leases, three of pins"
+    );
+
+    let longest = Pin {
+        key: u64::MAX,
+        worker_id: u64::MAX,
+        dp_rank: u32::MAX,
+        idle_ms: u32::MAX,
+        model: String::new(),
+    };
+    let page = HelloPage {
+        pins: vec![longest; PAGE_PINS],
+        last: true,
+        ..HelloPage::default()
+    };
+    let frame = numbered(u64::MAX, u64::MAX, gateway_frame::Frame::HelloPage(page));
+    assert!(frame.encoded_len() <= MAX_FRAME, "{}", frame.encoded_len());
+
+    held(&link, u64::from(HELLO_LEASES) + 1, 8);
+    assert_eq!(paged(&link, PAGED).0, (0, 0));
+}
+
+/// The link keeps the keys it sent last, in two generations of 32,768:
+/// 65,536 keys at the most, what a hello counts. A key sent while the
+/// younger generation is full turns the generations: the keys of the older
+/// one leave, those no request was sent of while a whole generation of
+/// other keys was. A key sent again is the younger generation's, by its
+/// newest dispatch, and stays through the next turn. A key of the full
+/// generation sent again turns nothing.
+#[test]
+fn the_link_keeps_the_keys_it_sent_last_in_two_generations() {
+    let link = Link::idle();
+    let generation = u64::try_from(PIN_GENERATION).expect("a generation's size");
+    let count = |link: &Link| pinned(link, PAGED).0;
+    pins_of(&link, 1..=2 * generation);
+    assert_eq!(u64::from(count(&link)), 2 * generation, "both are full");
+    // A key of the full generation, sent again: no turn.
+    pins_of(&link, 2 * generation..=2 * generation);
+    assert_eq!(u64::from(count(&link)), 2 * generation);
+
+    // A key outside it: the first generation's keys leave.
+    let newer = 2 * generation + 1;
+    pins_of(&link, newer..=newer);
+    let (kept, pins) = pinned(&link, PAGED);
+    assert_eq!(u64::from(kept), generation + 1);
+    assert_eq!(pins.first().map(|pin| pin.0), Some(generation + 1));
+
+    // A key of the older generation goes to another worker: it is listed
+    // once, there, and it stays where the generations turn again.
+    let again = generation + 1;
+    link.shared
+        .state
+        .lock()
+        .pins
+        .sent(again, (71, 2), Instant::now());
+    let (kept, pins) = pinned(&link, PAGED);
+    assert_eq!(u64::from(kept), generation + 1, "listed once");
+    assert_eq!(pins.first(), Some(&(again, 71, 2)));
+    pins_of(&link, newer + 1..=newer + generation - 1);
+    let (kept, pins) = pinned(&link, PAGED);
+    assert_eq!(u64::from(kept), generation + 1, "a full generation and one");
+    assert_eq!(pins[..2], [(again, 71, 2), (newer, 70, 1)]);
 }

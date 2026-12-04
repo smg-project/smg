@@ -12,11 +12,12 @@ use std::{
 use smg_worker::load::state::LoadSnapshot;
 
 use super::{
-    a_frame_under_the_second_files_watch, file, holder, leaving::inside_removal, pairs_of, shed_of,
-    staged, stock_pair_plan, taken_at, ByReports, Checked, FrameBuffers, Part, GATEWAY, OTHER,
+    a_frame_under_the_second_files_watch, file, holder, leased_call, leaving::inside_removal,
+    pair::shadow_kinds, pairs_of, shed_of, staged, stock_pair_plan, taken_at, ByReports, Checked,
+    FrameBuffers, Part, GATEWAY, OTHER,
 };
 use crate::{
-    document::spec::PolicySpec,
+    document::spec::{AppliedSpec, PolicySpec},
     engine::{
         decision::{Decision, ShedReason, Targets, SUBSET_HINT, WIRES},
         decision_slot::DecisionSlot,
@@ -37,10 +38,11 @@ use crate::{
     },
     stages::{lifecycle::Lifecycle, pickers::target_of, registry::StageRegistry},
     store::{GatewayId, LeaseState, LookOutcome, MemoryStore},
-    tracking::lease::Side,
+    tracking::lease::{Dispatch, Side},
     worker_host::{Members, Objects},
 };
 
+mod canary;
 mod sessions;
 
 /// [`member_of`] for [`ENCODED`].
@@ -94,7 +96,7 @@ fn decided_on(
 }
 
 /// [`decided_on`] with buffers of the frame's own.
-fn served_encode(
+pub(super) fn served_encode(
     store: &MemoryStore,
     objects: &Objects<Members>,
     frame: proto::DecideRequest,
@@ -425,6 +427,135 @@ fn an_encode_requests_pick_is_filed_its_pairs_leases_and_none_for_an_encoder() {
     let chosen = sides.decode.map(|side| (side.state, side.target));
     assert_eq!(chosen, Some((LeaseState::Chosen, d)));
     assert_eq!(booked(), [2, 1, 0], "a chosen side books nothing");
+}
+
+/// The encode plan's document of this build's own stages as generation 1,
+/// with a twin of the pair's profiles named as each side's shadow.
+fn shadowed_encode_plan() -> AppliedSpec {
+    let document = r#"{
+      "apiVersion": "smg.policy/v1",
+      "generation": 1,
+      "profiles": {
+        "encoders": { "filter": ["healthy"], "pick": "random" },
+        "prefills": { "filter": ["healthy"], "pick": "random" },
+        "decodes": { "filter": ["healthy"], "pick": "random" },
+        "next": { "filter": ["healthy"], "pick": "random" }
+      },
+      "bindings": [
+        { "plan": "epd",
+          "profiles": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" },
+          "shadow": { "prefill": "next", "decode": "next" } }
+      ]
+    }"#;
+    let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");
+    staged(&document, &StageRegistry::builtin())
+}
+
+/// An encode request's frame decided under a document whose `epd` binding
+/// names a shadow for each side of the pair has each side decided once
+/// more by it, right behind the engine's pass. What the two said is counted
+/// where a pair's two words are: behind a filing that stands, each word
+/// under its side, and behind a shed, which files none. The decision alone
+/// counts nothing, and neither does a decision whose filing the store
+/// refuses.
+///
+/// Over one worker a side each shadow agrees with its live side. Beside a
+/// request its pair's profiles shed no side is asked, and each is said as
+/// skipped.
+#[test]
+fn a_served_encode_requests_side_shadows_are_counted_behind_its_filing_and_a_shed() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(shadowed_encode_plan())
+        .expect("above the unbound start");
+    let p = member(&store, &objects, "p0", Role::Prefill, PUSHING);
+    let d = member(&store, &objects, "d0", Role::Decode, PUSHING);
+    member(&store, &objects, "e0", Role::Encode, PUSHING);
+    MemoryStore::set_term(&store, 1);
+    let now = Instant::now();
+    // One frame with an item decided, and its answer filed under `term`
+    // where the case states one.
+    let filed = |n: u8, term: Option<u64>| {
+        let request = Checked::new(encode_frame(n, 1)).expect("a frame the record holds");
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let loads = Arc::new(LoadSnapshot::default());
+        let taken = taken_at(&request, GATEWAY, (now, now), None);
+        store.deciding(|world| {
+            let decided = decide_encode(&store, world, &objects, &taken, &mut frames, &loads, &own);
+            let (decision, booked) = decided.expect("the engine decides");
+            let filed = term.map(|term| issue_pair(&store, world, &taken, term, &decision, booked));
+            (decision, filed)
+        })
+    };
+    // The decision alone: its words wait for a filing.
+    let (alone, _) = filed(1, None);
+    assert_eq!(pairs_of(&alone), [(p, d)]);
+    assert_eq!(shadow_kinds(&store), [[0; 4]; 3]);
+    // The store stands under term 1 and refuses a filing under another.
+    let (_, refused) = filed(2, Some(2));
+    assert!(matches!(refused, Some(Err(_))), "{refused:?}");
+    assert_eq!(shadow_kinds(&store), [[0; 4]; 3]);
+    // A filing that stands counts each side's word once.
+    let (_, stood) = filed(3, Some(1));
+    assert!(matches!(stood, Some(Ok(Some(_)))), "{stood:?}");
+    assert_eq!(shadow_kinds(&store), [[1, 0, 0, 0], [1, 0, 0, 0], [0; 4]]);
+    // The gateway vetoes the one decode, and the pair's profiles shed.
+    store.gateway_veto(GATEWAY, d, Some(now + Duration::from_secs(60)));
+    let (shed, none) = filed(4, Some(1));
+    assert!(matches!(shed, Decision::Shed(_)), "{shed:?}");
+    assert!(matches!(none, Some(Ok(None))), "{none:?}");
+    assert_eq!(shadow_kinds(&store), [[1, 0, 0, 1], [1, 0, 0, 1], [0; 4]]);
+}
+
+/// A decode call behind an encode request is a pair's decode call. Under a
+/// binding that names a shadow for each side, the request's first decision
+/// asks each side's shadow, and its filing counts the two. Its decode call
+/// asks the decode side's shadow beside the decode decided again, and the
+/// side's issue counts that word apart.
+#[test]
+fn a_decode_call_behind_an_encode_request_counts_its_decode_shadow() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(shadowed_encode_plan())
+        .expect("above the unbound start");
+    let p = member(&store, &objects, "p0", Role::Prefill, PUSHING);
+    let d = member(&store, &objects, "d0", Role::Decode, PUSHING);
+    member(&store, &objects, "e0", Role::Encode, PUSHING);
+    MemoryStore::set_term(&store, 1);
+    let now = Instant::now();
+    // The request's frame states the later decode: its decode side is
+    // filed chosen.
+    let mut frame = encode_frame(1, 1);
+    frame.decode_later = true;
+    let request = Checked::new(frame).expect("a frame the record holds");
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let filed = store.deciding(|world| {
+        let decided = decide_encode(&store, world, &objects, &taken, &mut frames, &loads, &own);
+        let (decision, booked) = decided.expect("the engine decides");
+        issue_pair(&store, world, &taken, 1, &decision, booked)
+    });
+    let (prefill, _) = filed.expect("the store's own term").expect("a pick");
+    let first = [[1, 0, 0, 0], [1, 0, 0, 0], [0; 4]];
+    assert_eq!(shadow_kinds(&store), first, "the first decision");
+    let sent = Dispatch {
+        side: Side::Prefill,
+        target_index: 0,
+        since_decision_micros: 0,
+    };
+    assert!(MemoryStore::dispatched(
+        &store, GATEWAY, prefill.id, sent, now
+    ));
+    // The call's frame carries no item and names the request's lease.
+    let mut call = encode_frame(2, 0);
+    (call.encode, call.decode_of) = (None, Some(prefill.id.0));
+    let (again, issued) = leased_call(&store, &objects, call, now);
+    assert_eq!(pairs_of(&again), [(p, d)]);
+    assert!(issued.is_some(), "a pick's issue");
+    assert_eq!(shadow_kinds(&store), [[1, 0, 0, 0]; 3]);
 }
 
 /// A frame with items is never decided without them. Under a plan with no
