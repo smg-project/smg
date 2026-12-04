@@ -20,7 +20,7 @@ The contract said a band is 0 without a scheduler: a gateway with no scheduler s
 One is still to come.
 Decision 6 of that design lets a gateway decide by itself when its controller is late: here that gateway places no request of a held band.
 
-**Seven parts of this page are proposed.**
+**Six parts of this page are proposed, and one is a note.**
 [A scheduler by band](#a-scheduler-by-band) gives an admission the words of the gateway's own priority scheduler: that it gets them is settled, and each word is a decision.
 [The order inside a band](#the-order-inside-a-band) proposes one word more, and one criterion of fit for every order.
 [The road for the gateway's flags](#the-road-for-the-gateways-flags) proposes how a spec takes over the gateway's own admission.
@@ -28,7 +28,6 @@ Decision 6 of that design lets a gateway decide by itself when its controller is
 [A request's size](#a-requests-size) proposes a term by which a line sizes a request at the tokens its worker must compute.
 [One fact, three readers](#one-fact-three-readers) makes that estimate a fact of the request, which a match can read.
 [Two labelled pools](#two-labelled-pools) notes what a spec states of two pools today, and [A word for lines](#a-word-for-lines) proposes a word in the place of `lines`.
-Six of these parts are new, and the section on two pools is a note of main.
 No build has any of the six, and this page removes, renames and changes no flag.
 
 ## What the step does
@@ -196,7 +195,7 @@ The request's end is counted by its worker's own numbers, which [a limit](rate-l
 - A spec that sizes long warm prompts raises the depth.
   At the bound a block of 16 tokens reads 131,040 tokens deep, and a larger block reads deeper.
 
-- A spec that reads the estimate at a depth of 256 hashes, written or left to the default, gets one WARN at its start.
+- A spec that reads the estimate at a depth of 256 hashes or fewer, written or left to the default, gets one WARN at its start.
   Nothing else says that its long warm prompts read as nearly whole.
 
 - The WARN says the depth in blocks: a block's size in tokens may be learned only at run time.
@@ -256,7 +255,7 @@ It names the request's holders behind them, and the profile's stages take the na
 | 5 | A field of a match, `match.uncached_tokens`: a range from `min` to `max`. | Yes, and built first: decision 51. |
 | 6 | One criterion of fit for every order, and a meaning for `best-fit`. | Yes, defined and not built yet: decisions 52 and 53. |
 | 7 | Two words of a spec in the place of two: [A word for lines](#a-word-for-lines). | Yes, in one piece: decisions 54 and 55. |
-| 8 | One WARN at a spec's start, where it reads the estimate at a depth of 256 hashes, written or left to the default. | Yes: decision 56. |
+| 8 | One WARN at a spec's start, where it reads the estimate at a depth of 256 hashes or fewer, written or left to the default. | Yes: decision 56. |
 | 9 | No flag, no series, no field of the wire and no protocol number. The size and the match change no spec that main takes. | |
 
 ## The pressure lines
@@ -1624,10 +1623,10 @@ Decisions 46 to 56 are the size's, the fit's and the word's.
     Recommended: yes, in the same piece, as that section says.
     The kept shed name `admission-limit` stays.
 
-56. A WARN where a spec reads the estimate at a read depth of 256 hashes, written or left to the default.
+56. A WARN where a spec reads the estimate at a read depth of 256 hashes or fewer, written or left to the default.
     Recommended: yes, once at the spec's start, with the depth said in blocks.
-    At 256 blocks a long warm prompt reads as nearly whole, and nothing else says so.
 
+    At 256 blocks a long warm prompt reads as nearly whole, and nothing else says so.
     The cost: a spec whose blocks are large reads the WARN too, where 256 of them read deep enough.
 
 ## Build order
