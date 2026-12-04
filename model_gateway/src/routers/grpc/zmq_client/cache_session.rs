@@ -234,7 +234,7 @@ mod tests {
         headers.append(&SESSION, "d".parse().unwrap());
         assert!(session(Mode::Tag, &headers).is_err());
         assert!(session(Mode::Off, &headers).unwrap().is_none());
-        for invalid in ["".into(), " id".into(), "id ".into(), "s".repeat(4097)] {
+        for invalid in [String::new(), " id".into(), "id ".into(), "s".repeat(4097)] {
             headers.insert(&SESSION, invalid.parse().unwrap());
             assert!(
                 matches!(session(Mode::Tag, &headers), Err(status) if status.code() == tonic::Code::InvalidArgument)
