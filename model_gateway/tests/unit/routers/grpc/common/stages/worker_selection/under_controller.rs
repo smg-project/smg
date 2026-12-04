@@ -8,6 +8,10 @@
 //! decode is asked of the controller again behind the prefill's answer, as
 //! a pair's is. A decode the gateway's own engine placed asks it nothing.
 //!
+//! Under a spec whose `epd` bindings name a decode profile each, the
+//! controller decodes a request by its own binding's profile, or by the
+//! profile the request names.
+//!
 //! A request that an admission holds waits in the stage under a
 //! controller's address too, in each of the stage's modes.
 //!
@@ -42,6 +46,7 @@ use crate::{
     config::{RouterConfig, RoutingMode},
     routers::{
         common::{
+            place_request::PROFILE_HEADER,
             placement::{
                 hold::{holding_spec, holding_spec_by},
                 HOLD_TIMEOUT_CODE,
@@ -441,6 +446,17 @@ async fn select_held(
         headers,
         ..PlacementInputs::default()
     };
+    select_held_of(stage, inputs, items, demand).await
+}
+
+/// [`select_held`] of a request the stage reads `inputs` of: its headers,
+/// and its prompt's token ids where a case states a size.
+async fn select_held_of(
+    stage: &WorkerSelectionStage,
+    inputs: PlacementInputs<'_>,
+    items: &[Vec<u8>],
+    demand: EpdDemands,
+) -> Result<(Selected, Held), StatusCode> {
     let pictured = || {
         let mut stated = EncodeStated::default();
         if !items.is_empty() {
@@ -749,6 +765,113 @@ async fn a_gateway_under_a_controller_asks_it_for_the_pair_of_a_request_with_no_
         assert_eq!(selected.placed, (0, 1));
         assert_eq!(selected.pair, pair);
     }
+}
+
+/// A spec whose two `epd` bindings name a decode profile each, told apart
+/// by the prompt's size. A prompt of 1024 token ids or more is decoded by
+/// `turns`, which takes the decodes in turn, and every other request by
+/// `first`, which keeps the first decode that stands. The long prompts'
+/// binding lets a request name its profile.
+fn naming_two_decode_profiles() -> PolicySpec {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{
+            "first":{"filter":["healthy"],"pick":"passthrough"},
+            "turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "bindings":[
+            {"match":{"model":"*","prompt_tokens":{"min":1024}},"plan":"epd",
+             "profiles":{"encode":"first","prefill":"turns","decode":"turns"},
+             "override":"allowed"},
+            {"match":{"model":"*"},"plan":"epd",
+             "profiles":{"encode":"first","prefill":"first","decode":"first"}}]}"#;
+    serde_json::from_str(text).expect("a policy spec")
+}
+
+/// Asks until the controller's answer places a request of one image whose
+/// prompt is `tokens` ([`the_controller_places_of`]), and answers that
+/// selection. The stage states the prompt's size and `headers` in its ask.
+async fn the_controller_places_sized(
+    stage: &WorkerSelectionStage,
+    tokens: &[u32],
+    headers: Option<&HeaderMap>,
+) -> Selected {
+    let asked = async {
+        loop {
+            let inputs = PlacementInputs {
+                tokens: Some(tokens),
+                headers,
+                ..PlacementInputs::default()
+            };
+            match select_held_of(stage, inputs, &[vec![7]], one_image(None)).await {
+                Ok((selected, _let_go)) if selected.placed.0 > 0 => break selected,
+                _ => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+    };
+    tokio::time::timeout(WITHIN, asked)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for a placement of the controller's"))
+}
+
+/// Under a controller whose spec names a decode profile for each of two
+/// `epd` bindings, the controller decodes an encode request by the profile
+/// of the request's own binding. The gateway's ask states the prompt's
+/// size, which tells the bindings apart: a long prompt's decodes come in
+/// turn, and a short prompt keeps the first decode. A long prompt that
+/// names the profile `first`, on the binding that allows a name, is
+/// decided by that profile on both sides of its pair, and keeps the first
+/// decode too. Each counted request is placed by the controller's answer.
+#[tokio::test]
+async fn a_controller_decodes_an_encode_request_by_its_bindings_profile_or_the_one_it_names() {
+    let document = naming_two_decode_profiles();
+    let pushed = document.digest().expect("the spec's digest");
+    let served = served_under(document).await;
+    let encoder = fit(9140, WorkerType::Encode);
+    let prefill = fit(9141, WorkerType::Prefill);
+    let decodes = [9142, 9143, 9144].map(|port| fit(port, WorkerType::Decode));
+    served.tell(encoder.as_ref());
+    served.tell(prefill.as_ref());
+    for decode in &decodes {
+        served.tell(decode.as_ref());
+    }
+    let (app, stage) = encode_gateway(Some(served.address)).await;
+    joined(&app, 5).await;
+    let engine = app.policy_registry.engine();
+    let engine = engine.expect("the gateway's own engine");
+    let held = || engine.spec().digest() == Some(pushed);
+    until("the controller's spec in force", held).await;
+
+    let long = vec![7_u32; 1024];
+    let short = [7_u32; 8];
+    let mut naming = HeaderMap::new();
+    naming.insert(PROFILE_HEADER.clone(), HeaderValue::from_static("first"));
+
+    // A long prompt: the decodes in turn, each of the three.
+    let mut in_turn = BTreeSet::new();
+    let turns = async {
+        while in_turn.len() < decodes.len() {
+            let selected = the_controller_places_sized(&stage, &long, None).await;
+            assert_eq!(selected.placed, (1, 0), "one ask, the controller's");
+            in_turn.insert(selected.pair.1);
+        }
+    };
+    let turns = tokio::time::timeout(WITHIN, turns).await;
+    turns.unwrap_or_else(|_| panic!("timed out waiting for a long prompt's decodes in turn"));
+
+    // A long prompt that names `first`, and a short prompt: one decode.
+    let kept = [(&long[..], Some(&naming)), (&short[..], None)];
+    for (tokens, headers) in kept {
+        let mut decoded = BTreeSet::new();
+        for _ in 0..8 {
+            let selected = the_controller_places_sized(&stage, tokens, headers).await;
+            assert_eq!(selected.placed, (1, 0), "one ask, the controller's");
+            decoded.insert(selected.pair.1);
+        }
+        let row = format!("{} token ids, a name: {}", tokens.len(), headers.is_some());
+        assert_eq!(decoded.len(), 1, "{row}");
+    }
+    assert!(stands(&app), "the session stood throughout");
+
+    served.stopped().await;
 }
 
 /// A retry of an encode request is asked of its controller, as a pair's
