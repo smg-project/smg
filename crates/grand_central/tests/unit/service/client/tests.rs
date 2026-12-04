@@ -28,7 +28,11 @@ use tonic::{
     Code, Request, Status, Streaming,
 };
 
-pub(crate) use super::link::tests::{key_of, poll, Peer};
+// The watcher's cases alone read `key_of` from here: a build that holds the
+// controller runs them.
+#[cfg(feature = "controller")]
+pub(crate) use super::link::tests::key_of;
+pub(crate) use super::link::tests::{poll, Peer};
 use super::{
     blocking, controller_frame, decide_answer, fit, gateway_frame, hello, numbered, Answer, Busy,
     Client, ControllerFrame, Decide, DecideAnswer, DecideRequest, Decision, Error, GatewayFrame,
