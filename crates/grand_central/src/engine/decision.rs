@@ -1306,8 +1306,8 @@ pub const ADMISSION: &str = "admission";
 pub const ADMISSION_CLOSED: &str = "admission-closed";
 
 /// The name kept for a request that a limit of its admission refuses: an
-/// admission states its limits in the list `limits`. No build counts a
-/// limit yet, and none sheds under the name.
+/// admission states its limits in the list `limits`. A limit is counted
+/// and refuses no request yet, so no build sheds under the name.
 pub const ADMISSION_LIMIT: &str = "admission-limit";
 
 /// The name a request that names its profile is declined under

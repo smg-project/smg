@@ -240,12 +240,12 @@ An admission's fields:
 | `queue_timeout_ms` | The longest a ticket waits, from its issue. | 1 to 3599999. | Required with a line |
 | `queue_size` | The most tickets the admission holds in one host. | 1 to 65535. | Required with a line |
 | `retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`. | 1 to 65535 seconds, `min` at or under `max`. | Required with a line |
-| `share` | The part of a line's room one host may use, where several hosts decide alone. Under `log-only` nothing reads it, and main refuses a value below 1 there. | Above 0, at most 1. | 1 |
+| `share` | The part of a line's room one host may use, where several hosts decide alone. Under `log-only` no line reads it: main refuses a value below 1 beside a line. | Above 0, at most 1. | 1 |
 | `limits` | The limits, each a budget for a minute. [The rate limit](rate-limit.md#the-spec) lists a limit's four words. | At most 4. | None |
 
 **An admission states `lines`, `limits` or both.**
 With no line it holds no request, and the hold's words stay out: `mode` and `priority` at their defaults, the last three unwritten.
-No build counts a limit yet: an admission that is on and states one is refused.
+A limit of an admission that is on is counted under `log-only`, and [the rate limit](rate-limit.md) says where.
 
 **A binding's `admission` takes a name of that section.**
 The form main reserves is still read.
@@ -263,9 +263,10 @@ It also refuses these:
 | `admissions.NAME.lines` | Lines of which none names a `sent.` term. |
 | `admissions.NAME`'s `queue_timeout_ms`, `queue_size`, `retry_after_s`, `mode`, `priority` | A hold's word with no line: the first three where written, the last two where not at their default. |
 | `admissions.NAME` | An admission that is on with no line and no limit. |
-| `admissions.NAME.limits` | A fifth limit, and a limit of an admission that is on: no build counts one yet. |
+| `admissions.NAME.limits` | A fifth limit, and a limit of an admission that is on under a host that counts none: the standalone service is one. |
 | `admissions.NAME.limits[N]` | A limit that states no amount. |
 | `admissions.NAME.limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant. |
+| `admissions.NAME.limits[N].mode` | `enforce` in an admission that is on: no build refuses a request by a limit yet. |
 | `view.max_report_age_ms`, `signals.NAME.max_age_ms` | Left unset while a line reads a `load.` name, or that signal. |
 | `bindings[N].admission` | A name that the spec does not list. |
 | `bindings[N].admission` | A line's side that the binding's plan does not have, a pair's line that names none, and an admission that is on under `epd`. |
@@ -753,7 +754,7 @@ A flag passes three steps, each in a release of its own:
 | 40 | A process's rate: `--rate-limit-tokens-per-second`. | The nearest is a limit `by: admission`, from [the rate limit's page](rate-limit.md): a minute's budget. | A second's rate with a burst, for one process. | It stays. |
 | 41 | The tenant rate limiter: `--tenant-rate-limit-enabled` and `--tenant-rate-limit-config`. | An admission's `limits`. | Amounts of their own for any number of tenants. A model's rule on a tenant's budget. | It stays. The row is put again once the spec's limit has run beside it. |
 | 42 | The prefill admission: `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` and `--prefill-queue-timeout-secs`. | The filter `has-capacity` reads it, and a line bounds the pool. | Bound each worker: a line sums a pool. Hold a request for one worker's slot. | It stays until a line can bound one worker, which is a design of its own. |
-| 43 | A decode worker's rooms: `--pd-admission-wait-secs`. | The filter `has-room` reads them. | Claim a room, and wait for one. | It stays, with the row above. |
+| 43 | A decode worker's rooms: `--pd-admission-wait-secs`, and `--disable-pd-admission`, which leaves admission to the decode engine. | The filter `has-room` reads them. | Claim a room, and wait for one. | They stay, with the row above. |
 | 44 | The overload switches: `--worker-overload-protection`, `--disable-worker-overload-protection` and `--worker-overload-shed`. | A binding's `overload.enabled` and `overload.shed_when_all_vetoed`, built. | Nothing. Under a supplied spec its words are in force today. With none, the flags set the two words of the spec that the gateway builds. | Step 1 is on main beside `--policy-spec`. Step 2 once the row is decided. Step 3 once no engine-off gateway needs them. The threshold flags stay: no spec states one. |
 | 45 | One process's guards: `--max-concurrent-requests`, `--max-connections`, `--max-payload-size`, `--multimodal-max-inflight-bytes` and `--max-background-responses`. | None. A spec is a fleet's word, and each of these guards one process. | | They stay flags. |
 
@@ -802,7 +803,7 @@ This page says where it stands beside the hold.
 
 - **The list `limits` stands beside `lines`.**
   A line guards a pool's room, and a limit is a budget.
-  The validator holds a limit's shape, and no build counts one yet.
+  The validator holds a limit's shape, and the engine counts one under `log-only`.
 
 - **Bindings that share one budget name one admission.**
   Two admissions are two budgets.

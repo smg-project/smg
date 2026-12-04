@@ -1371,14 +1371,14 @@
           ]
         },
         "share": {
-          "description": "The part of a line's room one host may use, where several hosts\ndecide alone: above 0, at most 1 (default 1).",
+          "description": "The part of a line's room and of a limit's budget one host may\nuse, where several hosts decide alone: above 0, at most 1 (default\n1).",
           "type": "number",
           "format": "double",
           "exclusiveMinimum": 0,
           "maximum": 1
         },
         "limits": {
-          "description": "The limits: at most 4, each a budget for a minute. A key with\nnothing under it, and an empty list, read as the key left out. No\nbuild counts a limit yet.",
+          "description": "The limits: at most 4, each a budget for a minute. A key with\nnothing under it, and an empty list, read as the key left out.",
           "type": [
             "array",
             "null"
@@ -1501,7 +1501,7 @@
       "additionalProperties": false
     },
     "AdmissionLimit": {
-      "description": "One limit of an admission's `limits`: a budget for a minute, in\nrequests, in tokens or in both. The validator holds its shape. No build\ncounts a limit yet: an admission that is on and states one is refused.",
+      "description": "One limit of an admission's `limits`: a budget for a minute, in\nrequests, in tokens or in both. The validator holds its shape. The\nengine over worker lists counts a limit of an admission that is on,\nand refuses no request by one yet: `enforce` is refused.",
       "type": "object",
       "properties": {
         "by": {

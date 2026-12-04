@@ -33,6 +33,7 @@ use crate::{
     },
 };
 
+mod limited;
 mod signals;
 
 const MODEL: &str = "model-a";

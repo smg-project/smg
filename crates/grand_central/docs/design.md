@@ -3810,7 +3810,9 @@ request ──> route (HTTP or gRPC, any family)
   Where an embedding's inputs fail in different ways, its status is that sample and its class the first failure's.
   A batch of prompts is one placement, told as one status: the first failure one of its streams meets, or the worker's 200 once every stream ended well.
   Nobody tells a client that left, a reading the gateway gave up, or a failure the breaker takes no sample of: the request's media, a constraint the engine could not continue under, a constraint the worker refused.
-  This wire states no time to first token and no tokens yet.
+  This wire states no time to first token yet.
+  The end of a generation states its tokens in and out, one that its reader's own stop ended too, and a pair states them on its decode's end alone.
+  An embedding and a classify state their prompts' tokens and no output.
 
   A pair on the gRPC wire tells each side its own end, however its two sides are sent.
   The decode is told as a single request is: by its stream, or by the stage where its dispatch opened none.
@@ -4542,8 +4544,9 @@ gateway                                           controller (leader)
   It runs no discovery, no health checker and no load monitor.
 
 - A rate limiter is no part of this design: the gateway keeps its own.
-  Its later home stands in the schema: the list `limits` of an admission, which a document may write and no build counts yet (section 14).
-  A limit written there would be decided with the placement.
+  Its later home stands in the schema: the list `limits` of an admission, which a document may write (section 14).
+  The engine counts such a limit at a request's first decision and refuses no request by one yet.
+  A limit that refuses would be decided with the placement.
   Three things stand to build on.
   A decision can already refuse a request, with a reason and a time to retry.
   A lease's events say when a request starts and ends.

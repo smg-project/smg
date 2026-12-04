@@ -12,6 +12,8 @@
 
 use super::*;
 
+mod limits;
+
 /// One count as the engine tells it.
 fn count(
     admission: &str,

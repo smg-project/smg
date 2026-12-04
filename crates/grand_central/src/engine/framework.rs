@@ -77,6 +77,8 @@ pub(crate) mod encode_classes;
 mod engines;
 mod issuing;
 mod keyed;
+#[cfg(feature = "in-process")]
+pub(crate) mod limits;
 mod pair;
 pub(crate) mod pair_classes;
 mod pair_pools;
@@ -4872,7 +4874,9 @@ const PICKS_BY_NO_SCORE: [&str; 3] = ["passthrough", "random", "round-robin"];
 /// place ([`Engine::leave_unasked`]). The name does not tell the type: a
 /// build makes another under it for a term that names a send, and a third
 /// for one that names a signal. The one reader of this list tells them
-/// apart by what the builder says of the profile. The name is read as the
+/// apart: the type that reads sends by what the builder says of the
+/// profile, and the type that reads a signal by the scorer's own word of
+/// the signal cells ([`Needs::signal_cells`]). The name is read as the
 /// pickers' are: only for an engine a catalog made.
 const ONLY_SCORES: &str = "least-cost";
 
@@ -6607,8 +6611,8 @@ pub struct Engine {
     /// that no lease states (`Engine::credit_sent`).
     tells: Tells,
     /// The admissions of the document that are on, with what the engine
-    /// keeps of their pressure lines ([`Self::admit`]): none under a
-    /// document that turns none on.
+    /// keeps of their pressure lines and of their limits
+    /// ([`Self::admit`]): none under a document that turns none on.
     #[cfg(feature = "in-process")]
     admitted: Option<Arc<admission::Admitted>>,
     /// Beside each profile, the place in `sent_credits` of the tally its
@@ -6806,8 +6810,8 @@ pub(crate) const LABELS: u8 = 16;
 /// ([`Engine::decides_a_pairs_share`]): a host's placing call reads the word
 /// by one test before it asks a pair what its canary answered.
 pub(crate) const PAIR_CANARIES: u8 = 32;
-/// A binding of the generation names an admission that is on
-/// ([`Engine::admit`]).
+/// A binding of the generation names an admission that is on and states a
+/// line ([`Engine::admit`]).
 pub(crate) const ADMISSIONS: u8 = 64;
 
 /// How a send told out of line reaches the tallies of sends

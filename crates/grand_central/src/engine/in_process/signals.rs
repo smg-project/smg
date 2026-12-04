@@ -108,7 +108,7 @@ impl PoolMembers {
     /// signal ([`Self::reads_signal`]), a binding the model's requests
     /// can take holds its workers to labels
     /// ([`Engine::holds_labels_for`]), or one names an admission that is
-    /// on ([`Engine::admission_for`]). Where a fact of the request chooses
+    /// on ([`Engine::admits_for`]). Where a fact of the request chooses
     /// among the model's bindings, every request of the model is asked:
     /// which binding is the request's own is the labels' road's to find
     /// ([`binding_labels::decide`]). A model no labelled binding can take
@@ -116,7 +116,7 @@ impl PoolMembers {
     /// beside the signal's word, and read as that word is.
     ///
     /// [`Engine::holds_labels_for`]: crate::engine::Engine::holds_labels_for
-    /// [`Engine::admission_for`]: crate::engine::Engine::admission_for
+    /// [`Engine::admits_for`]: crate::engine::Engine::admits_for
     pub(super) fn asks_ahead(&self, spec: &AppliedSpec, model: &str, phase: Phase) -> bool {
         self.ahead_of(spec, model, phase).1
     }
@@ -149,8 +149,7 @@ impl PoolMembers {
 fn ahead_found(spec: &AppliedSpec, model: &str, phase: Phase) -> (bool, bool) {
     let engine = spec.engine();
     let reads = engine.needs_for(model, phase).signal_cells;
-    let asked =
-        engine.holds_labels_for(model, phase) || engine.admission_for(model, phase).is_some();
+    let asked = engine.holds_labels_for(model, phase) || engine.admits_for(model, phase);
     (reads, reads || asked)
 }
 
@@ -213,6 +212,12 @@ pub(super) fn decide(
         // A call that decides again decides the same request: it is
         // judged at the call's first ask, as a pair is.
         if own.document.admits && super::place::first_ask(late) {
+            // The limits come ahead of the hold: the request is charged
+            // first where an admission states a limit.
+            if own.document.charges {
+                let stated = super::place::body_tokens(late);
+                admitted::charge(own, &request.facts, stated, late, now);
+            }
             // An admission that holds requests answers a request of a
             // band it holds, and decides one that passes
             // ([`hold::single`]).

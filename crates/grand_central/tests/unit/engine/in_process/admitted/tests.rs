@@ -48,6 +48,7 @@ use crate::{
 };
 
 mod labels;
+mod limits;
 
 /// `document` under the generation `number`, whose first binding names
 /// the admission `batch`: on, under `log-only`, holding every band under

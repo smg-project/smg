@@ -107,9 +107,17 @@ This holds there in this build:
   A stage may place a request, or ask a decision, from inside a decision of its thread.
   Such a request is judged at the first ask of its own call.
 
-- `InProcess::decide_at` and `PairLists::decide` judge at each decision: a host that asks one again for the same request states a later attempt, or the request is judged again.
+- A limit charges a request ahead of its admission's judge and hold, in the same call and once.
+  `InProcess::render_series` writes a limit's two families beside the others.
+  The engine's sweep drops the counters that have filled again, and says a limit's warnings.
 
-- A host that decides over rows of its own, by `Engine::decide` or `Engine::decide_pair`, has no request judged.
+- A limit of tokens charges the size that the host states of a request's body, `PlaceRequest::body_tokens`.
+  A request that states none is charged one request and no token.
+
+- `InProcess::decide_at` and `PairLists::decide` judge and charge at each decision.
+  A host that asks one again for the same request states a later attempt, or the request is judged and charged again.
+
+- A host that decides over rows of its own, by `Engine::decide` or `Engine::decide_pair`, has no request judged or charged.
 
 - The engine's own task feeds the lines each load snapshot.
   Where a host does not spawn it, a line that reads a `load.` name takes no report behind its list's first ask.

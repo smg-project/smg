@@ -574,12 +574,13 @@ fn a_placement_answers_its_host_alike_under_a_lease_and_under_none() {
 
 /// A single request the placing call makes is issued as its bare decision
 /// is. Under a document where a count of sends is all that takes a word of
-/// a lease, it holds no lease and takes no id of the engine's counter. The call makes a second attempt
-/// and a request that states a key under the `power_of_two` preset, and
-/// every request under the `least_load` and the `cache_aware` presets,
-/// whose places read a request made. Each send is counted once, with the
-/// tokens its request states. The engine's own entry, whose host holds the
-/// decision and no placement, keeps its lease under each.
+/// a lease, it holds no lease and takes no id of the engine's counter. The
+/// call makes a second attempt and a request that states a key under the
+/// `power_of_two` preset, and every request under the `least_load` and the
+/// `cache_aware` presets, whose places read a request made. Each send is
+/// counted once, with the tokens its request states. The engine's own
+/// entry, whose host holds the decision and no placement, keeps its lease
+/// under each.
 #[test]
 fn a_request_the_call_made_is_issued_no_lease_where_sends_alone_are_counted() {
     let tokens: Vec<u32> = (0..300).collect();
@@ -631,8 +632,8 @@ fn a_request_the_call_made_is_issued_no_lease_where_sends_alone_are_counted() {
 /// sessions rule's, then. A request decided beside a shadow profile keeps
 /// its lease under the preset as it stands: its issue is the whole
 /// decision's. Each lease's dispatch feeds the count once. A count that
-/// credits a send's remainder keeps no request's lease: the case of the
-/// uncached credit, at this file's end, holds it.
+/// credits a send's remainder no longer keeps a request's lease by itself:
+/// the case of the uncached credit, at this file's end, holds it.
 #[test]
 fn a_request_the_call_made_keeps_its_lease_under_every_other_document() {
     let sampled = stock_under(|document| document.explain.sample = 1);
