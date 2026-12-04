@@ -312,7 +312,7 @@ impl Admitted {
         model: &str,
         phase: Phase,
     ) -> Option<Arc<Lines>> {
-        let (admission, _) = engine.admission_for(model, phase)?;
+        let (admission, ..) = engine.admission_for(model, phase)?;
         let of = self.admissions.get(admission)?;
         if *of.name != *name || !of.hold.enforce {
             return None;

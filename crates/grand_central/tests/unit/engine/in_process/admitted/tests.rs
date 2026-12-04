@@ -47,6 +47,8 @@ use crate::{
     tracking::lease::Side,
 };
 
+mod labels;
+
 /// `document` under the generation `number`, whose first binding names
 /// the admission `batch`: on, under `log-only`, holding every band under
 /// zero, with `lines`.

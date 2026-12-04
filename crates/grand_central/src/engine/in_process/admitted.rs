@@ -25,8 +25,10 @@
 //! pointer to it, found once a list for the model of its first ask
 //! ([`PoolMembers::lines`]), so a request reaches its model's latch with no
 //! lookup. That first ask enters the list's workers in the pool of its
-//! side ([`Admitted::staffed`]). A request of another model over the same
-//! list is not judged: a gateway's list is one model's.
+//! side ([`Admitted::staffed`]): each of them, or the list's cut for the
+//! labels that the admission's bindings hold their workers to. A request
+//! of another model over the same list is not judged: a gateway's list is
+//! one model's.
 //!
 //! **What restates the lines.** Each load snapshot the engine's task takes
 //! of its host's channel ([`InProcess::admitted_loads`]), each send, by
@@ -66,7 +68,9 @@ impl PoolMembers {
     /// Found once a list and a pool, for the model of its first ask, as
     /// [`Self::alone`] is. That ask enters the list's workers in the
     /// lines' pool `pool`, each read its report of `loads`, so the request
-    /// that asks first is judged over the pool it reads.
+    /// that asks first is judged over the pool it reads. Where those
+    /// bindings hold their workers to labels, the workers entered are the
+    /// list's own cut for the labels.
     fn lines(
         &self,
         own: Loaded<'_, '_>,
@@ -79,10 +83,14 @@ impl PoolMembers {
             let spec = &own.document.spec;
             let engine = spec.engine();
             let admitted = engine.admitted()?;
-            let (admission, every) = engine.admission_for(model, phase)?;
+            let (admission, every, labels) = engine.admission_for(model, phase)?;
             let lines = admitted.lines(admission, model)?;
-            let ids = self.records(spec, &own.clock).ids();
-            let list = (&self.workers, ids);
+            let records = self.records(spec, &own.clock);
+            // Under bindings that hold their workers to labels the pool is
+            // the list's own cut for their mask.
+            let mut none = Vec::new();
+            let cut = records.carrying_among(labels, None, &mut none);
+            let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
             admitted.staffed(&lines, pool, list, loads, &own.clock, now);
             Some((lines, every))
         };

@@ -11,9 +11,10 @@
 //!   two adds a pool. It ends at its worker's next restate, where the
 //!   side's count of sends lets it go.
 //! - **A worker joins or leaves** ([`Admitted::staffed`]). A pool is the
-//!   workers of the lists that stand for its model and side. A worker that
-//!   leaves takes its part and its capacity out of the sums ahead of its
-//!   sends.
+//!   workers of the lists that stand for its model and side: under
+//!   bindings that hold their workers to labels, those of them that carry
+//!   the labels. A worker that leaves takes its part and its capacity out
+//!   of the sums ahead of its sends.
 //! - **A report grows stale** ([`Admitted::swept`]), at the engine's
 //!   upkeep, once a second. That pass reads each worker's health too.
 //!
@@ -757,8 +758,10 @@ impl Held {
 /// A list's workers, as the list holds them.
 type Workers = Arc<[Arc<dyn Worker>]>;
 
-/// A list that stands for a pool: named, not held, with its workers' keys.
-type Listed = (Weak<[Arc<dyn Worker>]>, Box<[Key]>);
+/// A list that stands for a pool: named, not held, with the key of each
+/// worker of it that stands in the pool, beside the worker's place in the
+/// list.
+type Listed = (Weak<[Arc<dyn Worker>]>, Box<[(u32, Key)]>);
 
 /// The lines of one admission and one model, with the lists that stand
 /// for each of its pools.
@@ -899,11 +902,17 @@ impl Admitted {
     /// on, beside those of every other list of the pool that still stands.
     /// Each is read its report of `loads` and restated, so the request
     /// that asked first is judged over the pool it reads.
+    ///
+    /// `cut` are the places of the list that stand in the pool, ascending,
+    /// where the admission's bindings hold their workers to labels: the
+    /// workers a decision of theirs can take. No other worker of the list
+    /// is a member, so no report and no send of one moves a line. `None`
+    /// is the whole list.
     pub(crate) fn staffed(
         &self,
         lines: &Arc<Lines>,
         pool: usize,
-        (workers, ids): (&Workers, &[WorkerId]),
+        (workers, ids, cut): (&Workers, &[WorkerId], Option<&[u32]>),
         loads: Option<&LoadSnapshot>,
         clock: &DecisionClock,
         now: Instant,
@@ -922,9 +931,13 @@ impl Admitted {
         let ranks = workers
             .iter()
             .map(|worker| stated_rank(&worker.metadata().spec));
-        let keys: Box<[Key]> = ids.iter().copied().zip(ranks).collect();
-        for (key, worker) in keys.iter().zip(workers.iter()) {
-            let held = held.entry(*key).or_insert_with(|| Held::of(worker));
+        let of_the_cut = |place: &u32| cut.is_none_or(|cut| cut.binary_search(place).is_ok());
+        let keys = (0..).zip(ids.iter().copied().zip(ranks));
+        let listed = keys.zip(workers.iter());
+        let members: Vec<_> = listed.filter(|((place, _), _)| of_the_cut(place)).collect();
+        let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
+        for ((_, key), worker) in members {
+            let held = held.entry(key).or_insert_with(|| Held::of(worker));
             if !Arc::ptr_eq(&held.worker, worker) {
                 // The address registered again: the list asked last holds
                 // the object that stands, and its report is read anew. A
@@ -1000,7 +1013,7 @@ impl Admitted {
                     lists.retain(|(list, _)| list.strong_count() != 0);
                     let keys = lists.iter().flat_map(|(_, keys)| keys.iter());
                     let before = standing.len();
-                    standing.extend(keys.map(|key| (at, pool, *key)));
+                    standing.extend(keys.map(|(_, key)| (at, pool, *key)));
                     // A pool none of whose lists stands keeps its count:
                     // one never asked its zero, and one between two lists
                     // of its host the last list's, under the word that has
@@ -1025,13 +1038,19 @@ impl Admitted {
                 let mut known = known.iter();
                 known.position(|known| Arc::ptr_eq(&known.lines, lines))
             };
-            // The lists that stand, and every object one of them names.
+            // The lists that stand, and every object one of them names: the
+            // workers that stand in its pool, each at its place. An object
+            // that a list holds outside its cut is none of them, so such a
+            // list keeps no entry on it.
             let lists = known.iter().flat_map(|known| known.lists.iter().flatten());
             let alive: Vec<_> = lists
                 .filter_map(|(list, keys)| Some((list.upgrade()?, keys)))
                 .collect();
             let object = |worker: &Arc<dyn Worker>| Arc::as_ptr(worker).cast::<()>();
-            let objects = alive.iter().flat_map(|(list, _)| list.iter().map(object));
+            let objects = alive.iter().flat_map(|(list, keys)| {
+                let places = keys.iter().map(|(place, _)| *place as usize);
+                places.filter_map(move |place| list.get(place)).map(object)
+            });
             let named: FxHashSet<_> = objects.collect();
             for (key, held) in workers.iter_mut() {
                 let stands = |member: &Member| {
@@ -1045,8 +1064,8 @@ impl Admitted {
                     // object held here fell: the entry takes the object a
                     // list that stands names, and reads its report anew.
                     let stands = alive.iter().find_map(|(list, keys)| {
-                        let at = keys.iter().position(|named| named == key)?;
-                        list.get(at)
+                        let (at, _) = keys.iter().find(|(_, named)| named == key)?;
+                        list.get(*at as usize)
                     });
                     if let Some(stands) = stands {
                         let of = std::mem::take(&mut held.of);
@@ -1238,7 +1257,12 @@ impl Engine {
     /// one admission among them: each names it, or names none. Where one
     /// names none, a request is held by its own binding's word
     /// ([`Self::binding_position_of`]).
-    pub(crate) fn admission_for(&self, model: &str, phase: Phase) -> Option<(usize, bool)> {
+    ///
+    /// The third word is the mask of labels the bindings that name it hold
+    /// their workers to ([`Self::hold_to_labels`]), zero where they list
+    /// none. The same check holds those bindings to the same labels, so
+    /// the first of them answers for all.
+    pub(crate) fn admission_for(&self, model: &str, phase: Phase) -> Option<(usize, bool, u64)> {
         let admitted = self.admitted.as_ref()?;
         let named = |at: usize| admitted.of_binding(u32::try_from(at).ok()?);
         let at_of = |taker: &super::Entry| {
@@ -1247,15 +1271,19 @@ impl Engine {
         };
         let takers = self.takers(model, phase);
         let (mut admission, mut every, mut any) = (None, true, false);
-        for name in takers.map(|(taker, _)| at_of(taker).and_then(named)) {
-            (admission, every, any) = (admission.or(name), every && name.is_some(), true);
+        for (taker, _) in takers {
+            let name = at_of(taker).and_then(named);
+            let held = name.map(|name| (name, taker.labels));
+            (admission, every, any) = (admission.or(held), every && name.is_some(), true);
         }
         if !any {
             // No binding of the model asks a fact of a request: its first
             // binding takes every request of it.
-            admission = named(self.binding_position(model, phase)? as usize);
+            let at = self.binding_position(model, phase)?;
+            admission = named(at as usize).map(|name| (name, self.labels_at(at)));
         }
-        Some((admission?, every))
+        let (admission, labels) = admission?;
+        Some((admission, every, labels))
     }
 }
 
