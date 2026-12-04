@@ -2769,46 +2769,37 @@ async fn ffmpeg_path_converts_frames_like_the_engine_loader() {
 }
 
 /// Skipped when ffmpeg or ffprobe is not on PATH. A container that states
-/// no frame count makes the engine's loader read one frame; one that claims
-/// more frames than its stream holds makes it sample over what it can see.
+/// no frame count makes the engine's loader count the frames its demuxer
+/// reads; one that claims more frames than its stream holds makes it sample
+/// over what it can see.
 #[tokio::test]
 async fn up_to_sampling_without_frame_metadata_follows_the_engine_loader() {
     let dir = tempfile::tempdir().expect("temp dir");
     let cfg = up_to_cfg(32);
 
     // A live-muxed Matroska stream: a frame rate (the track's default
-    // duration), no duration, no frame count.
-    let live = dir.path().join("live.mkv");
-    if !generate_clip(
-        &live,
-        "testsrc=size=64x48:rate=25:duration=2",
-        &[
-            "-c:v", "mpeg4", "-pix_fmt", "yuv420p", "-f", "matroska", "-live", "1",
-        ],
-    )
-    .await
-    {
+    // duration), no duration, no frame count; the demuxer reads 50 frames.
+    let Some(live) = live_muxed_clip(dir.path()).await else {
         return;
-    }
+    };
     let metadata = probe_video_metadata(&live).await.expect("ffprobe metadata");
     assert_eq!(metadata.source_fps, Some(25.0));
     assert_eq!(
-        (metadata.total_frames, metadata.container_frames),
-        (None, None)
+        (
+            metadata.total_frames,
+            metadata.container_frames,
+            metadata.duration_seconds
+        ),
+        (Some(50), Some(50), Some(2.0))
     );
     let input_bytes = fs::read(&live).await.expect("generated clip").len();
     let decoded = decode_video_with_ffmpeg(&live, input_bytes, cfg, None)
         .await
         .expect("ffmpeg decode");
     let (frames, sampling) = frames_and_sampling(decoded);
-    assert_eq!(
-        sampling,
-        Some(VideoSamplingInfo {
-            source_fps: 25.0,
-            frame_indices: vec![0],
-        })
-    );
-    assert_eq!(frames.len(), 1);
+    let sampling = sampling.expect("frame rate and demuxed count");
+    assert_eq!(sampling.frame_indices, spread_evenly(50, 32));
+    assert_eq!(frames.len(), 32);
 
     // A fragmented MP4 (empty moov): no nb_frames, the duration at the
     // frame rate claims the 60 frames the stream holds.
@@ -2875,6 +2866,72 @@ async fn up_to_sampling_without_frame_metadata_follows_the_engine_loader() {
     assert_eq!(frames.len(), 32);
     for pair in frames.windows(2) {
         assert_ne!(pair[0], pair[1]);
+    }
+}
+
+/// A live-muxed Matroska stream of 50 frames at 25 fps (two seconds): a
+/// frame rate (the track's default duration), no duration, no frame count;
+/// `None` when ffmpeg or ffprobe is not on PATH.
+async fn live_muxed_clip(dir: &Path) -> Option<PathBuf> {
+    let live = dir.join("live.mkv");
+    generate_clip(
+        &live,
+        "testsrc=size=64x48:rate=25:duration=2",
+        &[
+            "-c:v", "mpeg4", "-pix_fmt", "yuv420p", "-f", "matroska", "-live", "1",
+        ],
+    )
+    .await
+    .then_some(live)
+}
+
+/// Skipped when ffmpeg or ffprobe is not on PATH. The families' own loaders
+/// count the frames of a stream whose container states none by demuxing it,
+/// so their rules sample it as they sample the same clip muxed with its
+/// count, rather than refusing it or reading its first frame alone: the
+/// expected picks are the engine's own loaders' for the clip.
+#[tokio::test]
+async fn family_rules_sample_a_stream_without_a_frame_count_by_its_demuxed_frames() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let Some(live) = live_muxed_clip(dir.path()).await else {
+        return;
+    };
+    let input_bytes = fs::read(&live).await.expect("generated clip").len();
+    let cases = [
+        (
+            VideoFetchConfig {
+                sampling: FrameSampling::EvenRounded,
+                ..VideoFetchConfig::default()
+            },
+            vec![0, 16, 33, 49],
+        ),
+        (
+            VideoFetchConfig {
+                sampling: FrameSampling::SteppedGroups {
+                    temporal_patch_size: 2,
+                    max_frames: 768,
+                },
+                ..VideoFetchConfig::default()
+            },
+            vec![0, 12, 25, 37],
+        ),
+        (rate_walk_cfg(2.0, 2048), vec![0, 16, 32, 49]),
+    ];
+    for (cfg, expected) in cases {
+        let decoded = decode_video_with_ffmpeg(&live, input_bytes, cfg, None)
+            .await
+            .unwrap_or_else(|error| panic!("{:?}: {error}", cfg.sampling));
+        let (frames, sampling) = frames_and_sampling(decoded);
+        assert_eq!(
+            sampling,
+            Some(VideoSamplingInfo {
+                source_fps: 25.0,
+                frame_indices: expected.clone(),
+            }),
+            "{:?}",
+            cfg.sampling
+        );
+        assert_eq!(frames.len(), expected.len(), "{:?}", cfg.sampling);
     }
 }
 
