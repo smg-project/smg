@@ -73,7 +73,8 @@
 //! `--admission shared-unheld` names that one where it holds no band of
 //! theirs.
 //! `--admission elsewhere` names `unheld`'s at a binding of another model,
-//! ahead of the cell's own, which names none: an encode request's cell.
+//! ahead of the cell's own, which names none: a single request's cell or
+//! an encode request's.
 //! `--limit admission` has the cell's binding name an admission that is on
 //! and states one limit by admission, of amounts no run reaches: each
 //! request is charged in its one counter and placed. `--limit tenant`

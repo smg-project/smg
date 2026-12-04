@@ -660,8 +660,8 @@ impl Placement<'_> {
     /// `owes` is asked where the answer carries no lease, and of no answer
     /// that is leased: the encoders of the placement, for the worker and
     /// the rank of the target taken. Under a document whose counts of sends
-    /// alone take a lease's word
-    /// ([`Engine::owes_sends_alone`](crate::engine::Engine::owes_sends_alone))
+    /// take a lease's word, alone or with an admission's lines
+    /// ([`Engine::owes_sends_unadmitted`](crate::engine::Engine::owes_sends_unadmitted)),
     /// the call answers the send the placement owes ([`Encoders::owing`]):
     /// the door, that rank and what the call states of the send
     /// ([`Unleased`]). The placement counts it where its send is said
