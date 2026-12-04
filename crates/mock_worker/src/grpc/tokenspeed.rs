@@ -16,7 +16,7 @@ use std::{collections::BTreeMap, pin::Pin};
 
 use enc::token_speed_encoder_server::{TokenSpeedEncoder, TokenSpeedEncoderServer};
 use engine_zmq_adapter::{tensor_dtype_width, wire_tensor_tokenspeed};
-use futures::{Stream, StreamExt};
+use futures::{future::try_join_all, Stream, StreamExt};
 use prost::Message;
 use smg_grpc_client::{
     common_proto as common, tokenspeed_encoder_proto as enc,
@@ -33,6 +33,7 @@ use super::{
     MockScheduler, Rendezvous, Shaping, TokenizerStream,
 };
 use crate::{
+    bootstrap::await_encode_room,
     config::Role,
     drain::InFlight,
     engine::KvEventStream,
@@ -153,6 +154,18 @@ impl TokenSpeedScheduler for MockScheduler {
         }
         check_encode_bootstrap(&req)?;
         check_mm_inputs(&req, self.cfg.role)?;
+        if self.cfg.role == Some(Role::Prefill) {
+            if let Some(info) = &req.encode_bootstrap_info {
+                let _awaiting = InFlight::enter_on(&self.in_flight);
+                let mut stopped = self.stopped.clone();
+                tokio::select! {
+                    res = await_encode_bootstrap(info) => res?,
+                    _ = stopped.wait_for(|stop| *stop) => {
+                        return Err(Status::unavailable("mock-worker: stopping"));
+                    }
+                }
+            }
+        }
         let asked = script::recorded().then(|| asked(&req));
         // An item's content hash, with its modality, keys each of the item's
         // placeholder spans.
@@ -491,6 +504,22 @@ fn check_encode_bootstrap(req: &ts::GenerateRequest) -> Result<(), Status> {
     Ok(())
 }
 
+/// Wait for each item's `bootstrap_room` on the mock encode worker's bootstrap
+/// server so mock prefill does not complete before the concurrent `Encode` RPC
+/// reaches the encode worker.
+async fn await_encode_bootstrap(info: &ts::EncodeBootstrapInfo) -> Result<(), Status> {
+    try_join_all(info.items.iter().map(|entry| async move {
+        let Ok(port) = u16::try_from(entry.bootstrap_port) else {
+            return Ok(());
+        };
+        await_encode_room(&entry.bootstrap_host, port, entry.bootstrap_room)
+            .await
+            .map_err(Status::unavailable)
+    }))
+    .await
+    .map(|_| ())
+}
+
 /// A request's media items against the shape the engine requires before it
 /// places an embedding; the gateway builds them per wire, so a wrong item is
 /// a gateway regression the canned answer would otherwise hide. The list
@@ -790,6 +819,13 @@ impl TokenSpeedEncoder for MockScheduler {
         if let Some(item) = item.filter(|_| !finish_error) {
             self.encode_media(rank, &[(media_of(item.modality()), 1)])
                 .await;
+        }
+        if !finish_error {
+            if let Some(rooms) = &self.encode_rooms {
+                for item in &req.items {
+                    rooms.record(item.bootstrap_room);
+                }
+            }
         }
         Ok(Response::new(enc::EncodeResponse {
             accepted: !finish_error,
