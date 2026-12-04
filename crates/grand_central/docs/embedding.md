@@ -642,9 +642,12 @@ The lists below take the rows in that order.
 
 - With regular standalone ingestion, worker age is available.
 
-- The stock controller can record the prefixes it sends on a side of a pair, and for a single request whose profile is handed a whole column.
-  Under a `hash` index it can for a single request named its rows too.
+- The stock controller can record the prefixes it sends on a pair's side, and for a single request whose profile is handed a whole column.
+  Under a `hash` index it can record them for a single request named its rows too.
   [The record of sent prefixes](#the-record-of-sent-prefixes) has the rules.
+
+- Under a `tree` index the stock controller keeps a token tree of the prompts it sent, one a model, and lends it to its engine for a single request.
+  [The record of sent prefixes](#the-record-of-sent-prefixes) has its rules too.
 
 - The stock controller asks its gRPC engines for cache events, by the rows [Cargo features](#cargo-features) names.
   A controller of your own built with the `controller` feature does too.
@@ -786,6 +789,14 @@ The lists below take the rows in that order.
 
 - Under the kind `tree` this record names none for a single request, unless its profile is handed a whole column or reads an accounting time.
 
+- Under the kind `tree` the stock controller's engine can decide a single request of token blocks in the controller's own token tree, while the model's KV tables hold no block.
+
+- A frame names its entry in that tree by its block hashes, behind one page of its cache partition.
+  One hashed by its text names none, and neither does one whose block is a single token, nor one that holds no whole block.
+
+- The controller holds the tree to the index's `max_size` every `sweep_s` seconds, and takes a worker that left out of it.
+  [The cache records](design.md#45-the-cache-records) has the rules and what the tree does not do.
+
 - Under an accounting time a placement names its worker for that many milliseconds after its last send.
   Behind the time it is passed over, not forgotten: it stays until the record's bound takes it.
 
@@ -823,6 +834,9 @@ The lists below take the rows in that order.
 
 - A host with a store of its own keeps a `tree` index's record with the crate's `PrefixPredictor`.
   It folds a request's keys once (`PrefixPredictor::fold_into`), reads by a shared reference, and writes with a tick of the host's clock.
+
+- `PrefixPredictor::fold_into` folds every hash it is handed.
+  Such a host leaves out a request of token ids that holds no whole block itself, to key as the engine does.
 
 ### Hashing a request
 

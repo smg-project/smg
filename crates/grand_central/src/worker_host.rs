@@ -151,6 +151,8 @@ mod objects;
 #[cfg(feature = "in-process")]
 pub(crate) mod reach;
 mod remainder;
+#[cfg(feature = "controller")]
+mod sent_trees;
 pub(crate) mod steps;
 
 #[cfg(feature = "controller")]
@@ -180,6 +182,8 @@ pub use object::object;
 #[cfg(feature = "controller")]
 pub(crate) use object::{dial_address, runtime};
 pub use objects::Objects;
+#[cfg(feature = "controller")]
+pub(crate) use sent_trees::SentTrees;
 pub use steps::{
     registrant_of, registration_into_store, removal_from_store, remover_of, DrainWorkersInStore,
     RegistrantError, RemoveWorkersFromStore, WriteWorkersToStore, DISCOVERY,

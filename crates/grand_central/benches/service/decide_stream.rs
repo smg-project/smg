@@ -53,12 +53,16 @@
 //!   answer names both workers under two leases of one id), `later` (the
 //!   `pair` cell whose requests say that the decode is sent later: the
 //!   answer names the decode and issues the prefill side alone, and the
-//!   stream ends the lease there, with no dispatch told) or `call` (the
+//!   stream ends the lease there, with no dispatch told), `call` (the
 //!   `later` cell with each pair's decode call behind it: the stream tells
 //!   the prefill dispatched at the store's door and asks the decode under
 //!   the pair's lease, so a decision is the two exchanges and the dispatch
 //!   told between them, and this cell's count less the `later` cell's is
-//!   the call's with that dispatch's). A run's
+//!   the call's with that dispatch's) or `hashed` (the `stream` cell under
+//!   the built-in `cache_aware` document, each request one of 64 prompts
+//!   in turn as 256 hashed blocks of tokens, the depth a
+//!   decision reads by default: the controller's own tree of sent prefixes
+//!   decides it, by the blocks it shares with the prompts sent). A run's
 //!   instructions are read from outside it (`perf stat -e instructions:u`): two
 //!   runs of different length give a decision's by their difference. A counted
 //!   run's window holds whole exchanges: it opens before the first measured
@@ -318,12 +322,15 @@ enum Road {
     /// lease. A decision of the row is the two exchanges and the dispatch
     /// told between them.
     Call,
+    /// [`Self::Single`] under the built-in `cache_aware` document: each
+    /// request carries one of a few prompts as its block hashes.
+    Hashed,
 }
 
 impl Road {
     /// Whether the row runs under the pair plan.
     fn pair(self) -> bool {
-        self != Self::Single
+        !matches!(self, Self::Single | Self::Hashed)
     }
 
     /// Whether a request of the row states that its decode is sent later.
@@ -724,7 +731,13 @@ fn count(cell: &str, out: &mut impl Write) -> io::Result<()> {
         "pair" => Road::Pair,
         "later" => Road::Later,
         "call" => Road::Call,
-        _ => return writeln!(out, "a count row's mode is stream, pair, later or call"),
+        "hashed" => Road::Hashed,
+        _ => {
+            return writeln!(
+                out,
+                "a count row's mode is stream, pair, later, call or hashed"
+            )
+        }
     };
     let shape = Shape {
         members: u32::try_from(members).expect("a fleet that fits"),
@@ -867,14 +880,16 @@ fn main() -> io::Result<()> {
     let all = rows.is_empty();
     if quick && all {
         // A count cell takes any fleet, and one under three members has
-        // no third row to trace. A pair's cell and each of its two roads
-        // run once: no other row of the bench asks them.
+        // no third row to trace. A pair's cell, each of its two roads and
+        // the cell of hashed prompts run once: no other row of the bench
+        // asks them.
         let cells = [
             "stream:1:200",
             "stream:2:200",
             "pair:2:200",
             "later:2:200",
             "call:2:200",
+            "hashed:2:200",
         ];
         for cell in cells {
             count(cell, &mut out)?;

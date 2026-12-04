@@ -314,12 +314,15 @@ impl Shared {
         (catalog, place): (Arc<StageRegistry>, &LeasePlace),
         deciders: usize,
     ) -> io::Result<Self> {
-        let gateways = Arc::new(Gateways::new(
+        // The sweep's clock carries the pass of the trees the worker objects
+        // were handed.
+        let gateways = Gateways::new(
             session::GRACE_PERIOD,
             session::PRESENT_MAX,
             elector.fence(),
             Arc::clone(&store),
-        ));
+        );
+        let gateways = Arc::new(gateways.keeping(objects.sent_trees()));
         // The store's word to the engine asks this replica's worker objects.
         // It is given here, ahead of the deciders' start and of any hand: a
         // word the store was given before fails a debug build.

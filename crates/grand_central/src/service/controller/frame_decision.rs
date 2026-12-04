@@ -279,7 +279,10 @@ fn decide_at(
     let front = world.front();
     let spec = world.spec();
     let model = frame.model();
-    if frame.hashes() > frame.hashes_read(spec) {
+    // The depth is read once: the count of a list cut, the request made
+    // and its entry in the replica's tree all read this one.
+    let depth = frame.hashes_read(spec);
+    if frame.hashes() > depth {
         own.hashes_cut.fetch_add(1, Ordering::Relaxed);
     }
     let by_reports = spec.engine().refuses_by_reports(model, phase);
@@ -321,9 +324,15 @@ fn decide_at(
                         maker
                     };
                     match frame.named_worker() {
-                        None => front.decide_without_lease(&maker, now),
+                        // The request names its frame's entry in the
+                        // replica's tree of sent prefixes, which the
+                        // engine asks where it is lent that tree.
+                        None => {
+                            let maker = maker.naming_entry(depth, spec.block_size());
+                            front.decide_without_lease(&maker, now)
+                        }
                         // A frame that names its worker goes its own way
-                        // to its end, out of line.
+                        // to its end, out of line, and names no entry.
                         Some(number) => {
                             let named = Named {
                                 number,
