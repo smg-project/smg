@@ -422,11 +422,6 @@ impl Controller {
     /// pushed spec that says `override: allowed`, by the field's path, and
     /// keeps the document it ran.
     ///
-    /// Its load reports restate no admission's lines: its store runs the
-    /// engine's upkeep and no task of the engine, which alone tells the
-    /// lines a report. So the validator refuses through it an admission
-    /// that is on, by the admission's path.
-    ///
     /// It counts no admission's limits yet: a controller's count is one
     /// counter for every gateway, charged at the ask it decides. So the
     /// validator refuses through it a limit of an admission that is on,
@@ -457,7 +452,6 @@ impl Controller {
             .naming_profiles()
             .following_first_decisions()
             .issuing_no_session_id()
-            .without_restated_lines()
             .without_counted_limits()
             .reading_no_share()
     }
@@ -1186,6 +1180,15 @@ impl Controller {
         let sweep = shared.presence_task(stop.subscribe());
         tasks.spawn(async move {
             sweep.await;
+            Ok(())
+        });
+        // The store's engine runs no task of its own, so this one tells it
+        // each publication of the load monitor: the lines of an admission
+        // that is on read it (`frame_loads::tell_engine`).
+        let (published, told_stop) = (shared.loads.clone(), stop.subscribe());
+        let told = frame_loads::tell_engine(Arc::clone(&store), published, told_stop);
+        tasks.spawn(async move {
+            told.await;
             Ok(())
         });
         // The restores' clock: a leader lets go of a snapshot's cut whose

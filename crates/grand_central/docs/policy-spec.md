@@ -395,12 +395,11 @@ An *admission* is a hold, a list of rate limits, or both, and bindings name it.
 `admissions` lists up to 16 of them, each under a name written as a signal's name is.
 The validator checks each one's shape.
 
-One that is on under `log-only` runs in an SMG gateway and in a host that links the library.
+One that is on under `log-only` runs in an SMG gateway, in the standalone service and in a host that links the library.
 The engine judges each request of a held band against the lines and counts it as `passed` or `would-hold`.
 It places the request at once.
-The standalone service still refuses one that is on.
 
-A limit of one that is on runs in the same two hosts.
+A limit of one that is on runs in an SMG gateway and in a host that links the library.
 The engine charges each request once, at its first decision: one request, and the size its host states of its body.
 A limit in `enforce` refuses a request it has no room for: the engine sheds it under the name `admission-limit`, with a retry hint, and charges it nowhere.
 The engine counts each request by each limit's answer: `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`.
@@ -413,6 +412,7 @@ So requests that arrive together are judged against the same room, and `would-ho
 At a `share` under 1 a request that passes keeps its part booked until its send, as under `enforce`.
 Requests that arrive together are then judged with each other's parts.
 Such a spec pays what one that holds requests pays for each word of a lease and for a pair: [Cost](admission.md#cost) has the counts.
+The standalone service judges at the whole `share`, whatever the spec states: a controller keeps one room for every gateway.
 
 Under `enforce` the engine holds a request of a held band that finds no room.
 A line is crossed, its part does not fit, or a ticket of its model waits ahead.
@@ -507,8 +507,8 @@ An admission that is on is refused as not in this build in these cases:
 - Under a host that states no priority band, where the admission has a line.
   The example below shows that refusal.
 
-- Under the standalone service.
-  Its load reports restate no line yet, and it counts no limit yet, so it keeps the refusal.
+- A limit, under the standalone service.
+  It counts no limit yet.
 
 - In a build without the `in-process` feature, which holds no engine over worker lists.
 
@@ -584,7 +584,10 @@ admissions.batch.enabled: an admission that is on, under a host that states no p
 ```
 
 An SMG gateway states each request's band, so it runs such a spec.
-Its metrics endpoint shows what each admission counts: [Admissions](metrics.md#admissions) lists the six families.
+Its metrics endpoint shows what each admission counts: [Admissions](metrics.md#admissions) lists the eight families.
+
+The standalone service states bands too.
+Its engine's lines read each publication of its own load monitor, and its metrics page shows the same families.
 
 An admission may state limits alone.
 Here each tenant has 600 requests and two million tokens a minute, and all tenants together have thirty million tokens.
@@ -612,6 +615,7 @@ bindings:
 
 [The admission step](admission.md) is the hold's design.
 This section is five of its pieces: its shape, the lines under `log-only`, a gateway's reads, the hold under `enforce`, and the gateway's hold.
+A controller's own lines are the first part of its sixth.
 [The rate limit](rate-limit.md) is the limit's design, and this section is the shape of its list and its counter under `log-only`.
 
 ## Bindings
@@ -2368,7 +2372,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | `canary.tenants` | Any value, under a host that states no tenant. | Tenant ids, each once. |
 | `override` | `allowed` in a host that hands the engine no name. | See [A request that names its profile](#a-request-that-names-its-profile). |
 | A binding's `admission.enabled` | `true`. Name an admission of `admissions` instead. | The block v1 reserved: `{ enabled: false }` names no admission. |
-| `admissions.NAME.enabled` | `true`, with a line under a host that states no band, or under the standalone service. | See [Admissions](#admissions). |
+| `admissions.NAME.enabled` | `true`, with a line under a host that states no band. | See [Admissions](#admissions). |
 | `admissions.NAME.mode` | `enforce`, under a host that does not hold requests. | `log-only`. |
 | `admissions.NAME.limits` | A limit of an admission that is on, under the standalone service or in a build without the `in-process` feature. | See [Admissions](#admissions). |
 | `admissions.NAME.limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant. | `tenant` or `admission`. |

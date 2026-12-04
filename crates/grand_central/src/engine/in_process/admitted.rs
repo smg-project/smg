@@ -9,8 +9,8 @@
 //! decision. Every decision of the engine over worker lists passes
 //! there. A host that decides over rows of its own, by `Engine::decide`
 //! or `Engine::decide_pair`, has no request judged. This build runs an
-//! admission in an SMG gateway and in a host that links the library, and
-//! the standalone service refuses one that is on. An admission that
+//! admission in an SMG gateway, in the standalone service and in a host
+//! that links the library. An admission that
 //! keeps a booking, under `enforce` or under `log-only` at a `share`
 //! under 1, has its answer from the step that holds requests
 //! ([`super::hold`]). At an entry that issues no lease a pair under
@@ -53,9 +53,11 @@
 //! of its host's channel ([`InProcess::admitted_loads`]), each send, by
 //! its dispatch's word ([`Engine::admit`]), and the upkeep, once a second
 //! ([`InProcess::admitted_swept`]). A host that runs no task of the engine
-//! has no entry to the first in this build: a line that reads a report
-//! takes none behind its list's first ask there, and its gate soon reads
-//! closed for the bands it holds.
+//! tells it each snapshot itself ([`InProcess::reported`]): the standalone
+//! service does, at each publication of its load monitor. Under a host
+//! that does neither, a line that reads a report takes none behind its
+//! list's first ask, and its gate soon reads closed for the bands it
+//! holds.
 //!
 //! [`Admitted::staffed`]: crate::engine::framework::admission::Admitted::staffed
 //! [`Engine::admit`]: crate::engine::Engine::admit
@@ -483,9 +485,10 @@ impl InProcess {
     /// A load snapshot was published: each worker whose report is new in
     /// `loads` has its part restated in the lines that count it, and no
     /// other worker has. The engine's own task calls it at each snapshot
-    /// it takes of its host's channel, and nothing else does in this
-    /// build: a host that runs no such task feeds its lines no report. A
-    /// snapshot told twice restates nothing the second time.
+    /// it takes of its host's channel. A host that runs no such task
+    /// calls it at each snapshot it reads itself ([`Self::reported`]),
+    /// and one that does neither feeds its lines no report. A snapshot
+    /// told twice restates nothing the second time.
     ///
     /// A report may open room: each order of tickets is woken behind it,
     /// on the lines as the report left them.
