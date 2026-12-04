@@ -312,12 +312,12 @@ fn single_under(limits: serde_json::Value) -> (WorkerRegistry, PolicyRegistry) {
 fn single_asked(
     gateway: &(WorkerRegistry, PolicyRegistry),
     stated: impl FnOnce() -> Stated,
-) -> Result<Placed, PlacementFailure> {
+) -> Result<Placed, Box<PlacementFailure>> {
     let (registry, policies) = gateway;
     let pool = RoutingPool::GrpcPipelineRegular;
     let inputs = PlacementInputs::default();
     select_single(registry, policies, MODEL, pool, None, inputs, stated)
-        .map_err(|miss| single_failure(registry, MODEL, pool, None, miss))
+        .map_err(|miss| Box::new(single_failure(registry, MODEL, pool, None, miss)))
 }
 
 /// The 429 of a limit's refusal that `verdict` carries, read for its
@@ -346,7 +346,7 @@ fn a_single_request_over_its_budget_in_enforce_is_answered_429_with_a_hint() {
     let Err(verdict) = single_asked(&gateway, Stated::nothing) else {
         panic!("the second request is over the budget");
     };
-    let answer = refusal(verdict);
+    let answer = refusal(*verdict);
     let secs = hint(&answer).expect("a hint").parse::<u16>();
     let secs = secs.expect("whole seconds");
     assert!((1..=60).contains(&secs), "{secs}");
@@ -363,7 +363,7 @@ fn a_request_larger_than_a_whole_budget_is_answered_429_with_no_hint() {
     let Err(verdict) = single_asked(&gateway, || Stated::nothing().sized(5)) else {
         panic!("the body asks more than the whole budget");
     };
-    assert_eq!(hint(&refusal(verdict)), None);
+    assert_eq!(hint(&refusal(*verdict)), None);
     let fits = single_asked(&gateway, || Stated::nothing().sized(4));
     assert!(fits.is_ok(), "a body of the whole budget passes");
 }
