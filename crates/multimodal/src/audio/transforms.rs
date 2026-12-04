@@ -327,7 +327,7 @@ fn ensure_resampled_within_cap(
     dst_sample_rate: usize,
 ) -> Result<usize, TransformError> {
     let resampled = resampled_len(samples, src_sample_rate, dst_sample_rate)?;
-    super::decode::ensure_decoded_byte_limit(
+    super::decode::ensure_audio_byte_limit(
         "resampled",
         resampled.saturating_mul(size_of::<f32>()),
         super::decode::audio_max_decoded_bytes(),
@@ -738,8 +738,7 @@ mod tests {
             );
         }
         // A decoded clip over the cap is refused in the words it had.
-        let decoded =
-            super::super::decode::ensure_decoded_byte_limit("decoded", 12, 8).unwrap_err();
+        let decoded = super::super::decode::ensure_decoded_byte_limit(12, 8).unwrap_err();
         assert_eq!(
             decoded.to_string(),
             "decoded audio payload is 12 bytes, exceeding SMG_AUDIO_MAX_DECODED_BYTES=8"
