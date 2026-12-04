@@ -9,7 +9,7 @@ use smg_worker::{
     test_support::ready_worker,
 };
 
-use super::{ListReach, Reach};
+use super::{ListReach, Reach, Take};
 use crate::{
     engine::{view::WireModes, Role},
     store::{GatewayId, MemoryStore, Reachability, Registrant, WorkerFacts},
@@ -296,4 +296,53 @@ fn asks_of_a_list_and_of_its_reach_that_meet_cut_both_once() {
     });
     assert_eq!(lengths, [(1, 1); 8]);
     assert_eq!(replica.objects.unstated(), 1, "one read of the rows");
+}
+
+/// What one gateway may take of one worker, by the one rule a controller's
+/// places and a gateway's own veto both read. A worker every gateway dials
+/// is a place where the frame states no wire, or one the worker states.
+/// It is dialed and unshared where the frame states wires and the worker
+/// states none of them. A worker one gateway alone dials is that
+/// gateway's, by the same wires, and no other gateway dials it.
+#[test]
+fn one_rule_says_what_a_gateway_takes_of_a_worker() {
+    let (me, other) = (GatewayId(7), GatewayId(9));
+    assert_eq!(any(HTTP).taken_by(me, None), Take::Place);
+    assert_eq!(any(HTTP).taken_by(me, Some(HTTP)), Take::Place);
+    assert_eq!(any(HTTP).taken_by(me, Some(HTTP.union(GRPC))), Take::Place);
+    assert_eq!(any(HTTP).taken_by(me, Some(GRPC)), Take::Unshared);
+    assert_eq!(any(WireModes::NONE).taken_by(me, None), Take::Place);
+    assert_eq!(
+        any(WireModes::NONE).taken_by(me, Some(HTTP)),
+        Take::Unshared
+    );
+    assert_eq!(local(7, HTTP).taken_by(me, None), Take::Place);
+    assert_eq!(local(7, HTTP).taken_by(me, Some(HTTP)), Take::Place);
+    assert_eq!(local(7, HTTP).taken_by(me, Some(GRPC)), Take::Unshared);
+    assert_eq!(local(7, HTTP).taken_by(other, None), Take::Unreached);
+    assert_eq!(local(7, HTTP).taken_by(other, Some(HTTP)), Take::Unreached);
+}
+
+/// A worker stands in for another at a gateway where it is a place of
+/// every frame of that gateway that takes the other: the gateway dials it,
+/// and it states every wire the other states. One that states fewer wires
+/// does not: a frame that states the missing wire alone takes the other
+/// and not it. A worker that states no wire stands in for one that states
+/// none, and for no other. Who dials the other worker decides nothing.
+#[test]
+fn a_worker_stands_in_for_another_where_it_takes_every_frame_the_other_takes() {
+    let me = GatewayId(7);
+    let both = HTTP.union(GRPC);
+    assert!(any(HTTP).stands_in_for(any(HTTP), me));
+    assert!(any(both).stands_in_for(any(HTTP), me));
+    assert!(!any(HTTP).stands_in_for(any(both), me));
+    assert!(!any(GRPC).stands_in_for(any(HTTP), me));
+    assert!(any(HTTP).stands_in_for(any(WireModes::NONE), me));
+    assert!(any(WireModes::NONE).stands_in_for(any(WireModes::NONE), me));
+    assert!(!any(WireModes::NONE).stands_in_for(any(HTTP), me));
+    assert!(local(7, HTTP).stands_in_for(any(HTTP), me));
+    assert!(!local(9, HTTP).stands_in_for(any(HTTP), me));
+    assert!(!local(9, both).stands_in_for(any(WireModes::NONE), me));
+    assert!(any(HTTP).stands_in_for(local(7, HTTP), me));
+    assert!(any(HTTP).stands_in_for(local(9, HTTP), me));
 }

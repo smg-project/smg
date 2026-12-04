@@ -210,8 +210,9 @@ message GatewayFrame {
 // the last. On a session of protocol 2 the two counts size nothing, and
 // the Welcome follows the Hello. On protocol 3 a Hello counts 65,536
 // leases at most, and as many pins: one past either is refused
-// RESOURCE_EXHAUSTED before a page is read. No build sends a page yet: a
-// gateway of this build counts neither.
+// RESOURCE_EXHAUSTED before a page is read. A gateway of this build counts
+// its single leases where its pages are read (HelloPage), and its
+// sessions' pins behind them.
 message Hello {
   // Must equal the principal's subject.
   string gateway_id = 1;
@@ -230,9 +231,11 @@ message Hello {
   // says: what the pages list is restored, and of the gateway's single
   // leases the controller holds that they omit, each that was dispatched
   // is released (the inverse rule, design 4.3). One that waits for its
-  // dispatch is left to its deadline, and a pair's lease stays. A Hello
-  // with no page restores and releases nothing. The vetoes are no page's:
-  // `vetoes` below lists them whole.
+  // dispatch is left to its deadline. Where a page lists a side of a pair,
+  // each dispatched side of the gateway's pairs that no page lists is
+  // released so too, the side alone. Where no page lists one, a pair's
+  // lease stays. A Hello with no page restores and releases nothing. The
+  // vetoes are no page's: `vetoes` below lists them whole.
   bool resume = 11;
   // The gateway's release string, for the audit log.
   string version = 16;
@@ -270,13 +273,33 @@ message Locality {
 //
 // A controller of this build reads the pages, each within the Hello's
 // deadline of the frame before it and all within six such deadlines of the
-// Hello, and restores the leases they list
-// (LeaseAssertion). It reads past `pins` and restores none: a session's
-// pin, idle or of a request in flight, is lost at a change of leader. The
-// Welcome follows the last page. A frame of another kind in a page's place
-// ends the session with FAILED_PRECONDITION, and a page behind a Welcome
-// with UNIMPLEMENTED. A replica that does not lead reads no page: it
-// answers NotLeader where a page is owed. No build sends a page yet.
+// Hello, and restores the leases they list (LeaseAssertion), then the pins
+// (Pin). The Welcome follows the last page. A frame of another kind in a
+// page's place ends the session with FAILED_PRECONDITION, and a page behind
+// a Welcome with UNIMPLEMENTED. A page that reads wrong ends it with
+// INVALID_ARGUMENT, in words that begin with the page's name, `HelloPage`.
+// The pages read, the Hello can still be refused for a cause that is not
+// theirs, a term floor above the replica's term or a presence table at its
+// ceiling: such a status names no page. A replica that does not lead reads
+// no page: it answers NotLeader where a page is owed.
+//
+// A gateway of this build lists its single leases: each from the answer
+// its request took to the report of the lease's end, 512 a page at most.
+// One it reported no dispatch of leaves the list 120 seconds past its
+// dispatch deadline. It lists none where it holds more than a Hello
+// counts, and none on the Hello behind one whose pages a controller
+// refused by name, ahead of its Welcome or behind it: UNIMPLEMENTED or
+// INVALID_ARGUMENT in words that begin `HelloPage`. It lists no side of a
+// pair and no encode's lease.
+//
+// It lists its sessions' pins on pages of their own behind the leases,
+// 1,024 a page at most: for each session key, the worker and rank its last
+// single request was dispatched to, and the time since. It keeps at least
+// the 32,768 keys it sent last, and 65,536 at the most, and lists a key
+// however long the session idled. It lists no pin where it lists no lease
+// for holding too many, and none of a pair. Pages that list a pin and no
+// lease have the controller release every dispatched single of the gateway
+// it has on file: the gateway holds none.
 message HelloPage {
   repeated LeaseAssertion leases = 1;
   repeated Pin pins = 2;
@@ -285,34 +308,53 @@ message HelloPage {
 }
 
 // A lease the gateway still holds, controller-minted or local (LeaseOrigin).
+// A pair's lease is stated a side a message, under one `lease.id`: the two
+// are joined whatever their pages and their order.
 //
-// A controller of this build restores a single's lease under a controller's
-// id, on a worker it lists at `dp_rank`. A side of a pair, an encode's
-// lease, a chosen side and a lease under a local id are read and not
-// restored. The restored lease keeps `lease.id`, `lease.kind`,
-// `lease.session_key`, `lease.tokens` and `request_id`. Its pick is the one
-// target `worker_id` and `dp_rank` name, held as the pick's first:
-// `lease.target_index` is not read. It stands under the spec in force at
-// the restore: `lease.generation` and `lease.dispatch_ttl_ms` are not read.
+// A controller of this build restores a single's lease and a pair's prefill
+// and decode sides under a controller's id, each on a worker it lists at
+// `dp_rank`. An encode's lease, a single's lease stated `chosen`, and a
+// lease under a local id are read and not restored. The
+// restored side keeps `lease.id`, `lease.kind`, `lease.session_key`,
+// `lease.tokens` and `request_id`. Its pick is the one target `worker_id`
+// and `dp_rank` name, held as the pick's first: `lease.target_index` is not
+// read. It stands under the spec in force at the restore:
+// `lease.generation` and `lease.dispatch_ttl_ms` are not read.
+//
+// A pair returns a side at a time, and whole or not at all: a side on a
+// worker the controller does not list restores neither. A prefill stated
+// dispatched files the pair, and the decode's dispatch follows where that
+// side states one. A decode side listed with no prefill is of a pair whose
+// prefill ended at the gateway: the pair is filed with that side ended, by
+// the decode's dispatch, and its record names no prefill worker. A prefill
+// listed with no decode is read and not restored. So is a pair whose decode
+// is stated dispatched beside a prefill that waits.
 //
 // A lease the controller holds already under `lease.id` stays as it is
 // held. It counts as restored, whatever worker of those it lists at that
 // rank this message names. One whose message names a worker it does not
-// list stays as held and is not counted. One exception: a lease it holds
-// as waiting, where `dispatched` is true, is dispatched on the target of
-// its pick that `worker_id` and `dp_rank` name. Where its pick holds no
-// such target it stays as held.
+// list stays as held and is not counted. One exception: a side it holds as
+// waiting, or a decode side it holds as chosen, where `dispatched` is true,
+// is dispatched on the target of its pick that `worker_id` and `dp_rank`
+// name. So is a side of a pair that its dispatch deadline ended while the
+// pair's other side was in flight, for as long as the controller remembers
+// the lease. Where its pick holds no such target it stays as held.
 //
 // A lease the controller remembers behind its dispatch deadline, as the
 // leader that issued it can, stands on the target of its remembered pick
 // that `worker_id` and `dp_rank` name. A remembered pick that holds no such
-// target restores nothing.
+// target restores nothing. A remembered pair whose prefill still waits
+// reads that prefill as ended where the pages list its decode alone: the
+// decode's dispatch files the pair, under its remembered pick. Where the
+// controller remembers that decode as ended, nothing is restored.
 //
 // An assertion that reads wrong ends the session with INVALID_ARGUMENT by
 // its field's path, and nothing is restored: no lease, a side or a kind
 // this version does not know, a `lease.id` or a `worker_id` of 0, a
 // `dp_rank` past sixteen bits, a `request_id` over 256 bytes, and a
-// `lease.term` that is not the term the id was minted under.
+// `lease.term` that is not the term the id was minted under. So does, at
+// the last page, an id listed as a single's lease and as a pair's side, and
+// a pair whose two sides state two kinds.
 message LeaseAssertion {
   Lease lease = 1;
   bytes request_id = 2;
@@ -326,7 +368,8 @@ message LeaseAssertion {
   // message names as the first of its pick: a Dispatched whose
   // `target_index` is 0 files the lease, and one at another index files
   // nothing. A gateway lists a lease that waits on the first target of its
-  // pick, the one a Dispatched names by index 0.
+  // pick, the one a Dispatched names by index 0. A pair's side states its
+  // own dispatch, and a pair that waits is filed by its prefill's frame.
   bool dispatched = 5;
   // No build reads it: a restored lease is dated at its restore, as an
   // issue is dated where its controller files it.
@@ -334,19 +377,54 @@ message LeaseAssertion {
   // The side stands chosen: a pair's decode side that its first decision
   // named and no dispatch booked (DecideRequest.decode_later). It books
   // nothing and waits under no dispatch deadline, and `worker_id` and
-  // `dp_rank` are the decode that decision named. Read only where
-  // `dispatched` is false. No build states or reads it yet.
+  // `dp_rank` are the decode that decision named. Read of a decode side,
+  // where `dispatched` is false: the side is restored chosen, and its own
+  // Dispatched frame books it. Of a prefill side it is not read: that side
+  // stands as `dispatched` says. A controller of this build reads it, and
+  // no gateway of this build states it yet.
   bool chosen = 7;
 }
 
-// A session pin the gateway holds.
+// A session pin the gateway holds: the requests of the key went to this
+// worker, the last one `idle_ms` ago.
+//
+// A controller of this build restores the pin of a single request's key
+// where it lists the worker at this rank. A key that a decision of its own
+// began to follow keeps its pins until the controller forgets the key, and
+// so does a key a decision claims: no stated pin is written there. Of two
+// pins stated for one key the one of the later request stands, and a
+// decision's read of a restored pin counts as a request at its instant. A
+// pin stated on a worker the key holds already moves the key's dates
+// alone: its pins stand in their order, as behind a request the controller
+// itself sent to a pin the key held.
+//
+// The key's own rule is not known until a decision reads it. So the pin
+// ends as a key of the shortest idle time among the sessions rules of the
+// document in force does: at that rule's first sweep at or after the end
+// of its idle time, counted from that last request. The controller dates
+// that request `idle_ms` before its read of the last page, so a pin can
+// stand longer by the time its pages took. One past that end is not
+// restored, and a key of a longer rule can be forgotten early. Where no
+// rule states an idle time the pin has no end.
+//
+// A pin that names no key, no worker or a rank past sixteen bits is read
+// and not restored: no field of a pin ends the session. No pin is restored
+// under a document with no sessions rule, nor for a key the session table
+// has no room for.
 message Pin {
   // The session's value (Identity in policy_plugin.proto: the key within
   // `model` and its phase), never the key's own fingerprint.
   fixed64 key = 1;
   fixed64 worker_id = 2;
   uint32 dp_rank = 3;
+  // A time over 49.7 days is stated at the field's most. A controller of
+  // this build reads that value as that long or longer: it restores such a
+  // pin where no sessions rule states an idle time. Under a rule that
+  // states one it restores none stated so, since the pin's age is not
+  // known.
   uint32 idle_ms = 4;
+  // Not read, and stated empty by a gateway of this build: the key is
+  // within its model already.
   string model = 5;
 }
 
@@ -440,9 +518,11 @@ message Welcome {
   uint32 leader_poll_ms = 11;
   // How many of the leases the Hello's pages listed stand restored: held
   // already, filed again, or remembered for their Dispatched. 0 where the
-  // Hello sent no page.
+  // Hello sent no page. A pair's side counts as one, as its page lists it.
   uint32 leases_restored = 12;
-  // No build restores a pin: 0.
+  // How many of the pins the Hello's pages listed stand restored: written
+  // to the session table, or held there already on the worker the page
+  // names. 0 where the Hello sent no page.
   uint32 pins_restored = 13;
   // How many of the Hello's vetoes the controller holds: fewer than listed
   // when an entry had nothing remaining, repeated another, or named a worker
@@ -675,7 +755,7 @@ message DecideRequest {
   // no items, and would hold the decode to both.
   //
   // A host states a demand only on a session whose Welcome chose protocol 2
-  // or later. A controller of protocol 1 reads no such field, and would
+  // or later. A controller older than that reads no such field, and would
   // place the request among the workers its demand rules out. A controller
   // that speaks protocol 2 reads a stated demand on a session of either
   // version.
@@ -1044,7 +1124,7 @@ message WorkerRow {
   // field. A row whose wire is not HTTP states none, and so does a row
   // under TLS, where the transport's own negotiation picks. A number this
   // contract does not name reads as unset. A reader that knows no such
-  // field reads every row as unset. No build writes or reads it yet.
+  // field reads every row as unset.
   HttpVersion http_version = 34;
 }
 
@@ -1238,16 +1318,15 @@ message RegisterWorkerRequest {
     // did not make the standing row is PERMISSION_DENIED (WorkerRow.maker).
     MODE_REPLACE = 2;
     // Registers an absent URL. Over a standing row: equal facts write no row
-    // and answer the row unmoved, a change of role, wire, models, demand
-    // facts or whether the worker takes images is a new incarnation, any
-    // other change is made in place. Equal facts send a worker whose checks
-    // are off its connect signal again, where it is neither ready nor
-    // draining: its status alone moves. The models change when their set
-    // does: the same ids in another order are written in place, and the row
-    // tells the stated order. Over a draining row every registration is the
-    // URL's next incarnation, whatever its facts: a drain ends with the
-    // registration it named. A caller that did not make the standing row is
-    // PERMISSION_DENIED, whatever the facts.
+    // and answer the row unmoved, a change of role, wire or models is a new
+    // incarnation, any other change is made in place. Equal facts send a
+    // worker whose checks are off its connect signal again, where it is
+    // neither ready nor draining: its status alone moves. The models change
+    // when their set does: the same ids in another order are written in
+    // place, and the row tells the stated order. Over a draining row every
+    // registration is the URL's next incarnation, whatever its facts: a
+    // drain ends with the registration it named. A caller that did not make
+    // the standing row is PERMISSION_DENIED, whatever the facts.
     MODE_UPSERT = 3;
   }
   Mode mode = 2;
@@ -1543,8 +1622,10 @@ message SessionRow {
   // The rank the worker's row states. 0 where the worker left: its pin
   // stands for a time behind it.
   uint32 dp_rank = 3;
-  // Since the last decision that read the key. The field's largest value
-  // stands for a longer time.
+  // Since the last decision that read the key. Of a key restored from a
+  // gateway's page and not read since: since that gateway's last request
+  // of it (Pin.idle_ms). The field's largest value stands for a longer
+  // time.
   uint32 idle_ms = 4;
   // Empty in a snapshot's row: the table keeps the session's value, which
   // holds its model's name no more.

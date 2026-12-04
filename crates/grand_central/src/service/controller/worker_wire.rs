@@ -34,8 +34,8 @@ use crate::{
         replication::{Entry, Event as Written},
     },
     store::{
-        membership::blank, EncodeHandoff, EncodeOffer, HealthPolicy, MembershipChange, Overload,
-        Position, Reachability, Registrant, Signals, WorkerFacts, WorkerPatch, WorkerRow,
+        membership::blank, EncodeHandoff, EncodeOffer, HealthPolicy, HttpVersion, MembershipChange,
+        Overload, Position, Reachability, Registrant, Signals, WorkerFacts, WorkerPatch, WorkerRow,
         WorkerStatus,
     },
     worker_host::runtime,
@@ -103,6 +103,15 @@ const fn role(role: Role) -> proto::Role {
         Role::Prefill => proto::Role::Prefill,
         Role::Decode => proto::Role::Decode,
         Role::Encode => proto::Role::Encode,
+    }
+}
+
+/// The wire's word for the HTTP version a row states.
+const fn http_version(version: HttpVersion) -> proto::HttpVersion {
+    match version {
+        HttpVersion::Unknown => proto::HttpVersion::Unspecified,
+        HttpVersion::Http11 => proto::HttpVersion::Http11,
+        HttpVersion::Http2 => proto::HttpVersion::Http2,
     }
 }
 
@@ -222,6 +231,7 @@ fn numbers(
         vision: facts.vision,
         priority: facts.priority,
         drain_settle_secs: facts.drain_settle_secs,
+        http_version: http_version(facts.http_version) as i32,
         ..Default::default()
     }
 }

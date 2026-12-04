@@ -155,3 +155,62 @@ fn a_callers_facts_ride_with_the_limit_a_request_states() {
     assert_eq!(both.limited(None), both);
     assert_eq!(Stated::of_limit(Some(64)).of_caller(7, -1), both);
 }
+
+/// An answer that was issued no session id is as large as it was. The word
+/// that keeps its routing value takes the room of the value's text alone,
+/// and the answer is its worker's handle and one word. An issued id stands
+/// behind that word, in a box of its own.
+#[test]
+fn an_answer_that_was_issued_no_id_keeps_its_size() {
+    assert_eq!(size_of::<Named>(), size_of::<Option<Box<str>>>());
+    assert_eq!(size_of::<Placed>(), size_of::<(Arc<dyn Worker>, usize)>());
+}
+
+/// The word that keeps an answer's routing value reads as the value it was
+/// made of: none, a text, and the empty text, which no engine names. An id
+/// issued behind it leaves each as it stood.
+#[test]
+fn an_issued_id_leaves_an_answers_routing_value_as_it_stood() {
+    let issued = IssuedId {
+        id: *b"0123456789abcdef0123456789abcdef",
+        under: "x-session-id".into(),
+    };
+    for key in [None, Some("conv-1"), Some("")] {
+        let mut named = Named::of(key);
+        assert_eq!(named.key(), key);
+        assert!(named.issued().is_none(), "{key:?}");
+        named.issue(issued.clone());
+        assert_eq!(named.key(), key, "behind the issue");
+        let kept = named.issued().expect("the issued id");
+        assert_eq!((&kept.id, &*kept.under), (&issued.id, "x-session-id"));
+    }
+}
+
+/// An empty handle adds no tokens: the call pays the handle's one test.
+/// The readers of an empty end add nothing through it either.
+#[test]
+fn an_empty_handle_adds_no_tokens() {
+    let end = RequestEnd::default();
+    end.add_tokens(7, 5);
+    assert!(end.is_empty());
+    let shared = SharedEnd::among(RequestEnd::default());
+    shared.reader().add_tokens(7, 5);
+    assert!(shared.take(false).is_empty());
+}
+
+/// A body's own size is the count its host states, in tokens, and it rides
+/// with what else the request states. A record whose size was never stated
+/// says zero, as one sized at zero does.
+#[test]
+fn a_bodys_own_size_rides_with_the_limit_and_the_caller_a_request_states() {
+    let caller = Stated::of_limit(Some(64)).of_caller(7, -1);
+    assert_eq!(caller.body_tokens, 0);
+    let whole = caller.sized(48);
+    assert_eq!(whole.body_tokens, 48);
+    assert_eq!(
+        (whole.tenant, whole.priority, whole.max_output_tokens),
+        (7, -1, 64)
+    );
+    assert_eq!(whole.sized(0), caller);
+    assert_eq!(Stated::nothing().sized(u32::MAX).body_tokens, u32::MAX);
+}

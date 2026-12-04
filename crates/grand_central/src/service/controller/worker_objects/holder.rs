@@ -12,7 +12,7 @@ use smg_worker::{
 use crate::{
     engine::CacheIndexes,
     store::MemoryStore,
-    worker_host::{EventIndexes, KvTables, Members, Objects},
+    worker_host::{EventIndexes, KvTables, Members, Objects, SentTrees},
 };
 
 /// What the replica's start gives the object of each row its discovery
@@ -69,6 +69,10 @@ pub(crate) struct WorkerObjects {
     /// The KV tables the holder was handed, kept beside it: a reader of the
     /// replica's tables is handed these, the ones its feed writes.
     tables: Arc<KvTables>,
+    /// The replica's trees of the prompts its decisions sent, which the
+    /// holder was handed too: the engine is lent these, the ones the
+    /// holder takes a worker that left out of.
+    trees: Arc<SentTrees>,
 }
 
 impl WorkerObjects {
@@ -96,11 +100,15 @@ impl WorkerObjects {
         // The KV tables are the replica's own, made here once: the holder
         // states its rows to them and the feed writes them.
         let tables = Arc::new(KvTables::default());
+        // So are its trees of sent prefixes: the holder tells them a row
+        // that leaves, and the engine is lent them.
+        let trees = Arc::new(SentTrees::default());
         let objects = Objects::new(Arc::new(WorkerRegistry::new()))
             .with_connector(connector)
             .with_host_local_unchecked()
             .with_overload_thresholds(overload)
-            .with_kv_tables(Arc::clone(&tables));
+            .with_kv_tables(Arc::clone(&tables))
+            .with_sent_trees(Arc::clone(&trees));
         let objects = match found.credential {
             Some(key) => objects.with_found_credential(key),
             None => objects,
@@ -118,6 +126,7 @@ impl WorkerObjects {
             store,
             objects,
             tables,
+            trees,
         }
     }
 
@@ -133,9 +142,14 @@ impl WorkerObjects {
 
     /// The indexes of cache events the replica's engine reads: its KV
     /// tables' own, a worker found by its address among the worker objects.
+    /// With them the engine is lent the replica's trees of sent prefixes.
     /// The store is lent them once, at the controller's build.
     pub(crate) fn cache_indexes(&self) -> Arc<dyn CacheIndexes> {
-        Arc::new(EventIndexes::new(Arc::clone(&self.tables), &self.objects))
+        Arc::new(EventIndexes::new(
+            Arc::clone(&self.tables),
+            &self.objects,
+            Arc::clone(&self.trees),
+        ))
     }
 
     /// The holder shared with readers of the replica's worker objects.

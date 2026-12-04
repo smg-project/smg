@@ -168,6 +168,11 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn decode_zmq_engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.decode_zmq_engine_count = count;
+        self
+    }
+
     pub fn connection_mode(mut self, mode: ConnectionMode) -> Self {
         self.config.connection_mode = mode;
         self
@@ -353,6 +358,11 @@ impl RouterConfigBuilder {
 
     pub fn pd_admission_wait_secs(mut self, secs: u64) -> Self {
         self.config.pd_admission_wait_secs = secs;
+        self
+    }
+
+    pub fn disable_pd_admission(mut self, disabled: bool) -> Self {
+        self.config.disable_pd_admission = disabled;
         self
     }
 

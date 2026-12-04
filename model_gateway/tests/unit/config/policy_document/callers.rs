@@ -82,43 +82,39 @@ fn a_tenant_no_request_resolves_to_is_refused_by_its_path() {
     assert!(said.starts_with(begins), "{said}");
 }
 
-/// A `match.priority` is taken where the priority scheduler is on and the
-/// range holds a class's band, by the numbers the plugin contract names:
-/// bulk is -100, default 0, interactive 100 and system 200. A range that
-/// holds none of the four is refused: one under the lowest band, one over
-/// the highest and one between two. With the scheduler off every range
-/// is, each by the field's path, its value and the reason.
+/// A `match.priority` is taken where the range holds a class's band, by
+/// the numbers the plugin contract names: bulk is -100, default 0,
+/// interactive 100 and system 200. A range that holds none of the four is
+/// refused, by the field's path, its value and the reason: one under the
+/// lowest band, one over the highest and one between two. Each answer is
+/// the same with the priority scheduler on and off: the gateway states a
+/// request's band either way.
 #[test]
-fn a_priority_match_is_taken_under_the_scheduler_over_a_class_band() {
-    let on = gateway(true, false);
-    for range in [
-        r#"{"min":1}"#,
-        r#"{"max":-1}"#,
-        r#"{"min":200,"max":900}"#,
-        r#"{"min":-700,"max":-100}"#,
-        r#"{"min":100,"max":100}"#,
-    ] {
-        let spec = matching(&format!(r#""priority":{range}"#));
-        assert_eq!(hosted(&on, &spec), Ok(()), "{range}");
+fn a_priority_match_is_taken_over_a_class_band_with_the_scheduler_on_or_off() {
+    for scheduler in [true, false] {
+        let config = gateway(scheduler, false);
+        for range in [
+            r#"{"min":1}"#,
+            r#"{"max":-1}"#,
+            r#"{"min":200,"max":900}"#,
+            r#"{"min":-700,"max":-100}"#,
+            r#"{"min":100,"max":100}"#,
+        ] {
+            let spec = matching(&format!(r#""priority":{range}"#));
+            assert_eq!(hosted(&config, &spec), Ok(()), "{range}, {scheduler}");
+        }
+        for range in [
+            r#"{"min":201}"#,
+            r#"{"max":-101}"#,
+            r#"{"min":1,"max":99}"#,
+            r#"{"min":-99,"max":-1}"#,
+        ] {
+            let spec = matching(&format!(r#""priority":{range}"#));
+            let answer = hosted(&config, &spec);
+            let refusal = refused("priority", range, NO_BAND_IN_RANGE);
+            assert_eq!(answer, refusal, "{range}, {scheduler}");
+        }
     }
-    for range in [
-        r#"{"min":201}"#,
-        r#"{"max":-101}"#,
-        r#"{"min":1,"max":99}"#,
-        r#"{"min":-99,"max":-1}"#,
-    ] {
-        let spec = matching(&format!(r#""priority":{range}"#));
-        let answer = hosted(&on, &spec);
-        let refusal = refused("priority", range, NO_BAND_IN_RANGE);
-        assert_eq!(answer, refusal, "{range}");
-    }
-    let range = r#"{"min":1}"#;
-    let spec = matching(&format!(r#""priority":{range}"#));
-    let answer = hosted(&gateway(false, false), &spec);
-    assert_eq!(
-        answer,
-        refused("priority", range, PRIORITY_WITH_NO_SCHEDULER)
-    );
 }
 
 /// A spec whose one binding names a canary by `tenants`, the ids of a JSON
@@ -155,7 +151,7 @@ fn a_canary_by_tenants_is_held_to_the_keys_this_gateway_resolves() {
     let taken = taken.expect("a canary by tenant keys");
     assert_eq!(taken.engine().asks_of_callers(), (true, false));
     let callers = Callers::default();
-    callers.read_spec(taken.engine());
+    callers.read_spec(&taken);
     let acme = RouteRequestMeta::new(TenantKey::new("auth:acme"));
     let stated = callers.states(Stated::nothing(), None, Some(&acme));
     let fingerprint = smg_grand_central::engine::fingerprint(b"auth:acme");
@@ -183,16 +179,32 @@ fn a_canary_by_tenants_is_held_to_the_keys_this_gateway_resolves() {
     );
 }
 
-/// A spec whose one binding places a pair, with a canary on its decode
+/// `spec`, whose one binding places a pair, with a canary on its decode
 /// side that takes the pairs `by` names: the fields of a JSON object.
-fn pair_canary(by: &str) -> PolicySpec {
-    let mut spec = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+fn decode_canary(mut spec: PolicySpec, by: &str) -> PolicySpec {
     spec.generation = 1;
     let mut next = spec.profiles["decode"].clone();
     next.pick = "random".into();
     spec.profiles.insert("next".to_owned(), next);
     let canary = format!(r#"{{"profiles":{{"decode":"next"}},{by}}}"#);
     spec.bindings[0].canary = Some(serde_json::from_str(&canary).expect("a canary"));
+    spec
+}
+
+/// A spec whose one binding places a pair under `pd-pair`, with a canary
+/// on its decode side ([`decode_canary`]).
+fn pair_canary(by: &str) -> PolicySpec {
+    let spec = PolicySpec::pair_presets("round_robin", "round_robin");
+    decode_canary(spec.expect("presets"), by)
+}
+
+/// A spec whose one binding places an encode request under `epd`, with a
+/// canary on its pair's decode side ([`decode_canary`]). Its view lists
+/// the header `x-canary`.
+fn epd_canary(by: &str) -> PolicySpec {
+    let spec = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
+    let mut spec = decode_canary(spec.expect("presets"), by);
+    spec.view.headers.push("x-canary".to_owned());
     spec
 }
 
@@ -227,11 +239,58 @@ fn a_pairs_canary_by_tenants_is_held_to_the_keys_this_gateway_resolves() {
     }
 }
 
+/// An `epd` binding's canary by a share and one by a header are taken at
+/// the start: this gateway's catalog says the word, and neither reads a
+/// caller. One by `tenants` is checked as a pair's is: this gateway's
+/// encode route states its request's caller too. The start takes one whose
+/// ids are tenant keys, and the engine says the spec reads the tenant. An
+/// id no request resolves to is refused by the canary's own path, by the
+/// two rules of a `match.tenant`.
+#[test]
+fn an_epd_canary_is_taken_by_a_share_a_header_or_tenant_keys() {
+    let config = gateway(false, false);
+    for by in [r#""percent":10"#, r#""header":{"name":"x-canary"}"#] {
+        assert_eq!(hosted(&config, &epd_canary(by)), Ok(()), "{by}");
+    }
+
+    let stages = config.stage_table(None);
+    let by_keys = epd_canary(r#""tenants":["auth:acme","anonymous"]"#);
+    let taken = config.hosted_policy(&by_keys, &stages);
+    let taken = taken.expect("an epd binding's canary by tenant keys");
+    assert_eq!(taken.engine().asks_of_callers(), (true, false));
+
+    for (ids, id, reason) in [
+        (r#"["auth:acme","acme"]"#, "acme", NO_TENANT_KEY),
+        (r#"["header:acme"]"#, "header:acme", HEADER_KEY_UNTRUSTED),
+    ] {
+        let refusal = Err(SpecError::BadField {
+            path: "bindings[0].canary.tenants".to_owned(),
+            value: id.to_owned(),
+            reason,
+        });
+        let by_ids = epd_canary(&format!(r#""tenants":{ids}"#));
+        assert_eq!(hosted(&config, &by_ids), refusal, "{ids}");
+    }
+
+    // A fault of the document's own check is answered under such a canary
+    // as under every other.
+    let mut stray = by_keys;
+    let canary = stray.bindings[0].canary.as_mut().expect("the canary");
+    canary
+        .profiles
+        .insert("decode".to_owned(), "nope".to_owned());
+    let answer = hosted(&config, &stray);
+    assert!(
+        matches!(answer, Err(SpecError::UnknownProfileAt { .. })),
+        "{answer:?}"
+    );
+}
+
 /// A spec that matches by no caller is checked as it was: over the stock
 /// table and over this gateway's catalog alike, with the scheduler on or
-/// off. The catalog says the gateway states a tenant always, and a band
-/// under its scheduler alone: over it the crate's own check takes a
-/// priority match only there.
+/// off. The catalog says the gateway states a tenant and a band either
+/// way: over it the crate's own check takes a tenant match and a priority
+/// match.
 #[test]
 fn the_catalog_says_what_this_gateway_states_of_a_caller() {
     let by_size = matching(r#""prompt_tokens":{"min":8}"#);
@@ -249,7 +308,7 @@ fn the_catalog_says_what_this_gateway_states_of_a_caller() {
 
         let catalog = config.stage_table(None);
         assert!(checked(&by_tenant, &catalog));
-        assert_eq!(checked(&by_band, &catalog), scheduler);
+        assert!(checked(&by_band, &catalog), "{scheduler}");
     }
 }
 

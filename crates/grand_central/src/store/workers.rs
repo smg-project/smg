@@ -116,6 +116,21 @@ pub enum Reachability {
     Gateway(GatewayId),
 }
 
+/// The HTTP version a worker answered on a clear-text URL, as the
+/// registration that probed it found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HttpVersion {
+    /// No registration found one: the worker is dialed over HTTP/1.1.
+    #[default]
+    Unknown,
+    /// HTTP/1.1. The worker answered no HTTP/2 by prior knowledge, or its
+    /// registration probed for none.
+    Http11,
+    /// HTTP/2 by prior knowledge.
+    Http2,
+}
+
 /// What the registration handshake learned about a worker before its row
 /// exists: the workers row of the design, in the host's own words.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -162,8 +177,8 @@ pub struct WorkerFacts {
     /// The worker takes images, as its registration states: an encoder
     /// encodes them and a decode attends to them. A request that needs
     /// vision ([`Demands::vision`](crate::engine::demands::Demands::vision)) takes
-    /// no other worker, so a registration that changes the bit starts
-    /// another life ([`Self::compare_to_standing`]).
+    /// no other worker. A registration that changes the bit changes the row
+    /// in place ([`Self::compare_to_standing`]): the worker keeps its id.
     pub vision: bool,
     /// The engine's admission window (maximum running requests); `None`
     /// when it reports none.
@@ -188,6 +203,13 @@ pub struct WorkerFacts {
     /// host that states none registers a worker that meets no demand that
     /// reads them.
     pub demand_facts: DemandFacts,
+    /// The HTTP version the worker answered on a clear-text URL, where the
+    /// registration that wrote the row probed for one: a controller's own
+    /// registration does. A host that builds the worker's object from the
+    /// row dials it over HTTP/2 where the row states so and the host's own
+    /// clients are built for HTTP/2 upstreams. A row on another wire and a
+    /// row under `https://` state none.
+    pub http_version: HttpVersion,
 }
 
 /// The bytes of a URL: the bound of a worker's URL and of a provider's key.

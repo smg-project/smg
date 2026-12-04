@@ -19,8 +19,9 @@ use crate::{
     },
     service::proto::{self, worker_event::Event},
     store::{
-        EncodeHandoff, EncodeOffer, GatewayId, HealthPolicy, MembershipChange, Overload,
-        ProviderKeyError, Reachability, Registrant, Signals, WorkerFacts, WorkerRow, WorkerStatus,
+        EncodeHandoff, EncodeOffer, GatewayId, HealthPolicy, HttpVersion, MembershipChange,
+        Overload, ProviderKeyError, Reachability, Registrant, Signals, WorkerFacts, WorkerRow,
+        WorkerStatus,
     },
 };
 
@@ -249,6 +250,13 @@ pub(crate) fn told_row(told: &proto::WorkerRow, now: Instant) -> Result<WorkerRo
             .unwrap_or_default(),
         priority: told.priority,
         drain_settle_secs: told.drain_settle_secs,
+        // A number this build does not know reads as none found: the
+        // row's worker is dialed over HTTP/1.1.
+        http_version: match told.http_version() {
+            proto::HttpVersion::Unspecified => HttpVersion::Unknown,
+            proto::HttpVersion::Http11 => HttpVersion::Http11,
+            proto::HttpVersion::Http2 => HttpVersion::Http2,
+        },
         ..WorkerFacts::default()
     };
     let maker = match &told.maker {

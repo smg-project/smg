@@ -164,9 +164,12 @@ pub(crate) struct Booked {
 
 /// What a pair's two leases take of its frame, beside the decision: each
 /// side's session and the prompt's tokens, as the frame's one reader makes
-/// them. Each side of a pair keeps a session of its own.
+/// them. Each side of a pair keeps a session of its own. With them, what
+/// each side's shadow said behind the live pair, the prefill's word then
+/// the decode's.
 #[derive(Debug)]
 pub(crate) struct PairBooked {
+    said: [Option<Shadowed>; 2],
     session: Session,
     decode_session: Session,
     tokens: u32,
@@ -279,7 +282,10 @@ fn decide_at(
     let front = world.front();
     let spec = world.spec();
     let model = frame.model();
-    if frame.hashes() > frame.hashes_read(spec) {
+    // The depth is read once: the count of a list cut, the request made
+    // and its entry in the replica's tree all read this one.
+    let depth = frame.hashes_read(spec);
+    if frame.hashes() > depth {
         own.hashes_cut.fetch_add(1, Ordering::Relaxed);
     }
     let by_reports = spec.engine().refuses_by_reports(model, phase);
@@ -321,9 +327,15 @@ fn decide_at(
                         maker
                     };
                     match frame.named_worker() {
-                        None => front.decide_without_lease(&maker, now),
+                        // The request names its frame's entry in the
+                        // replica's tree of sent prefixes, which the
+                        // engine asks where it is lent that tree.
+                        None => {
+                            let maker = maker.naming_entry(depth, spec.block_size());
+                            front.decide_without_lease(&maker, now)
+                        }
                         // A frame that names its worker goes its own way
-                        // to its end, out of line.
+                        // to its end, out of line, and names no entry.
                         Some(number) => {
                             let named = Named {
                                 number,
@@ -586,7 +598,7 @@ fn decide_named(
         held,
         read,
     } = named;
-    let sources = spec.key_sources_for(frame.model(), phase);
+    let sources = spec.key_sources_by_lookup(frame.model(), phase);
     if !sources.is_some_and(KeySources::names_target) {
         let (decision, said) = front.decide_without_lease(&maker, now)?;
         return Ok(booked(decision, said, frame, read, true));
@@ -827,6 +839,9 @@ fn decide_sides(
     // worker below: the order [`taken_of_members`] holds a decision by.
     let leaving = objects.leaving().then_some((store, world));
     let generation = generation_of(objects, model);
+    // The room for what each side's shadow says behind a pair's first
+    // decision: the frame's booking takes it to the pair's filing.
+    let mut said = [None; 2];
     let (decision, _) = match generation.as_ref() {
         Some(generation) => {
             // One side as the decision reads it: the list its role lends,
@@ -902,7 +917,10 @@ fn decide_sides(
                                 .decide_encode_without_lease(&maker, items, placed, now)
                                 .map(|decision| (decision, None)),
                             None => match frame.named_worker() {
-                                None => front.decide_without_lease(&maker, now),
+                                None => {
+                                    let room = Some(&mut said);
+                                    front.decide_without_lease_beside(&maker, now, room)
+                                }
                                 // A pair's frame that names its worker goes
                                 // its own way to its answer, out of line.
                                 Some(number) => decide_named_pair(
@@ -912,6 +930,7 @@ fn decide_sides(
                                     (pair, [prefill_records, decode_records]),
                                     (frame, number),
                                     now,
+                                    &mut said,
                                 ),
                             },
                         }
@@ -939,7 +958,8 @@ fn decide_sides(
     };
     // What the leases of a pick take of its request, read where the frame's
     // lists still stand: the decode side's session is the request's under
-    // the decode phase.
+    // the decode phase. What the sides' shadows said goes with a pick and
+    // with a shed alike.
     let booked = match decision.pick() {
         Some(_) => {
             let facts = frame.facts(&read, 0, 0);
@@ -948,12 +968,14 @@ fn decide_sides(
                 ..facts
             };
             PairBooked {
+                said,
                 session: facts.session(),
                 decode_session: decode.session(),
                 tokens: facts.prompt_tokens,
             }
         }
         None => PairBooked {
+            said,
             session: Session::NONE,
             decode_session: Session::NONE,
             tokens: 0,
@@ -1016,6 +1038,9 @@ fn decide_sides(
 /// (`DecideRequest.decode_later`): [`issue_pair`] then files the decode
 /// side chosen, with the one decode a held decision named.
 ///
+/// A decision the engine makes here is lent `room` for what its sides'
+/// shadows say, as the frame that names no worker lends it.
+///
 /// Out of line and cold: a pair's frame that names no worker holds no part
 /// of it.
 ///
@@ -1031,14 +1056,15 @@ fn decide_named_pair(
     (pair, records): (PairLists<'_>, [&PoolRecords; 2]),
     (frame, number): (&Checked, u32),
     now: Instant,
+    room: &mut [Option<Shadowed>; 2],
 ) -> Result<(Decision, Option<Shadowed>), DecisionRefused> {
     let model = frame.model();
-    let unnamed = || front.decide_without_lease(&maker, now);
+    let unnamed = |room| front.decide_without_lease_beside(&maker, now, Some(room));
     // The binding first: a pair that reads the number on neither side
     // leaves here, ahead of the count's reads of the records.
     let sides = sides_named(spec, model);
     if sides == [false; 2] {
-        return unnamed();
+        return unnamed(room);
     }
     // The places of each side the gateway may take whose worker meets the
     // frame's hard demands, where a demand leaves a worker out: the count
@@ -1083,14 +1109,14 @@ fn decide_named_pair(
         [false, _] => {
             let lifts = || spec.engine().lifts_prefills(model);
             let Some(decodes) = named_worker::opened(&pair, counted, None, lifts) else {
-                return unnamed();
+                return unnamed(room);
             };
             let lent = PairLists {
                 decode_places: Some(&decodes),
                 ..pair
             };
             let maker = maker.over(WorkerLists::Pair(lent)).naming_decode();
-            return front.decide_without_lease(&maker, now);
+            return front.decide_without_lease_beside(&maker, now, Some(room));
         }
     };
     match reached {
@@ -1104,7 +1130,7 @@ fn decide_named_pair(
                 ..pair
             };
             let maker = maker.over(WorkerLists::Pair(held_to));
-            let (decision, said) = front.decide_without_lease(&maker, now)?;
+            let (decision, said) = front.decide_without_lease_beside(&maker, now, Some(room))?;
             Ok((named_worker::held_answer(decision), said))
         }
         ReachedPair::NoWorker(side) => {
@@ -1112,7 +1138,7 @@ fn decide_named_pair(
             let answer = shed(ShedReason::NoEndpoints, TARGET_WORKER, seed, generation);
             Ok((answer.of_side(side), None))
         }
-        ReachedPair::NoneToCount => unnamed(),
+        ReachedPair::NoneToCount => unnamed(room),
     }
 }
 
@@ -1124,7 +1150,7 @@ fn decide_named_pair(
 /// the frame's host read the number under another document.
 #[cold]
 fn sides_named(spec: &AppliedSpec, model: &str) -> [bool; 2] {
-    let sources = spec.key_sources_for(model, Phase::Prefill);
+    let sources = spec.key_sources_by_lookup(model, Phase::Prefill);
     if sources.is_some_and(KeySources::names_target) {
         spec.engine().names_worker_on(model)
     } else {
@@ -1380,8 +1406,10 @@ fn no_member(store: &MemoryStore, term: u64) -> LeaseRefused {
 /// until a decode call issues it ([`issue_decode`]) or a dispatch names it.
 /// Its answer carries the prefill side's lease alone.
 ///
-/// A controller's decision asks no shadow of a pair's side yet, so none
-/// is counted here. Each side's lease states its own session verdict: the
+/// What each side's shadow said beside the pair is counted as a single's
+/// shadow is ([`issue`]): behind a filing that stands, and behind a shed
+/// all the same. A filing the store refuses counts none. Each side's lease
+/// states its own session verdict: the
 /// prefill's the pick's, and the decode's the one the pick's first target
 /// states of its decode, which the store keeps with the side.
 ///
@@ -1406,6 +1434,7 @@ pub(crate) fn issue_pair(
 ) -> Result<Option<(Lease, Option<Lease>)>, LeaseRefused> {
     let front = world.front();
     let PairBooked {
+        said,
         session,
         decode_session,
         tokens,
@@ -1419,6 +1448,7 @@ pub(crate) fn issue_pair(
         // The engine makes no pick of a pair whose first target names no
         // decode: one that did would file nothing, and is counted as none.
         debug_assert!(decision.pick().is_none(), "a pair's pick: {decision:?}");
+        front.count_sides(said);
         return Ok(None);
     };
     let stages = world.spec().engine();
@@ -1478,7 +1508,11 @@ pub(crate) fn issue_pair(
         }
         stages.on_decision_issued(lease, decision);
     };
-    let lease = store.issue_decided_pair(record, side, told)?;
+    // The file keeps the decision's word of the binding's canary beside
+    // the decode side: a decode call's decision follows it.
+    let canary = chosen.decode_placing.under_canary();
+    let lease = store.issue_decided_pair(record, side, canary, told)?;
+    front.count_sides(said);
     Ok(Some((lease, (!later).then(|| side.lease(&lease)))))
 }
 
@@ -1497,9 +1531,15 @@ pub(crate) fn issue_pair(
 /// Then comes the instant the lease was issued at. A claim the call makes
 /// for its key is dated by it, as each word of the side it issues is.
 ///
-/// Last in `held` comes the word that first decision filed of the decode
-/// side: whether its sessions rule keeps the side from the profile. The
-/// call's decision keeps that word where it names the same decode.
+/// Then comes the word that first decision filed of the decode side:
+/// whether its sessions rule keeps the side from the profile. The call's
+/// decision keeps that word where it names the same decode.
+///
+/// Last in `held` comes whether the binding's canary decided the pair, as
+/// that first decision said it. The call's decode follows it and asks the
+/// canary nothing, whatever the call's own frame states: a pair its canary
+/// took runs the canary's decode profile, as the document in force names
+/// it, and a pair the canary left runs the binding's own.
 ///
 /// The decode side's list alone is the asking gateway's to take, by its
 /// reach, wires and standing vetoes: the held prefill was sent already, and
@@ -1540,7 +1580,7 @@ pub(crate) fn decide_decode(
     world: &StoreSnapshot,
     objects: &Objects<Members>,
     taken: &DecisionCall<'_, Checked>,
-    (prefill, first, claimed, issued_micros, untold): HeldPair,
+    (prefill, first, claimed, issued_micros, untold, canary): HeldPair,
     buffers: &mut FrameBuffers,
     loads: &Arc<LoadSnapshot>,
     own: &Part,
@@ -1572,12 +1612,14 @@ pub(crate) fn decide_decode(
     let read = lists.of(frame);
     // The target the pair holds: its prefill, and the decode its first
     // decision chose for it, under that decision's word of the side. A
-    // decode decided again keeps the word where it names that decode.
+    // decode decided again keeps the word where it names that decode,
+    // and follows the decision's word of the canary.
     let decode_placing = if untold {
         DecodePlacing::RULE_UNTOLD
     } else {
         DecodePlacing::STAGES
     };
+    let decode_placing = decode_placing.decided_under(canary);
     let held = Target {
         id: prefill,
         pair: first.map(|(decode_id, decode_dp_rank)| Pair {

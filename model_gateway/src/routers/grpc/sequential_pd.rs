@@ -814,9 +814,9 @@ pub(crate) struct PrefillHarvest {
 /// its send ([`LoadGuards::behind_prefill`]), so the dispatch owes it two
 /// things once the prefill has answered: the decode asked again, which may
 /// move the request to another decode, and the send said on the decode the
-/// request goes to. The pair stage's decode is asked of the gateway's
-/// controller where the gateway stands under one ([`decode_asked_again`]).
-/// Every other is asked of the gateway's own engine
+/// request goes to. The decode of a pair, the pair stage's or the encode
+/// stage's, is asked of the gateway's controller where the gateway stands
+/// under one ([`decode_asked_again`]), and else of the gateway's own engine
 /// ([`WorkerSelectionStage::decode_again`]): the stage says which
 /// ([`WorkerSelectionStage::decode_decider`]). A decode the classic policies
 /// picked is owed neither, and its dispatch holds nothing for it.

@@ -80,10 +80,24 @@ thread_local! {
 /// decided as it was made.
 ///
 /// The binding is the one the request resolves to, found by the request
-/// ([`Engine::labels_of`](crate::engine::Engine::labels_of)): one lookup
-/// more than the decision makes itself. A request pays it whose model a
-/// labelled binding can take, or whose profile reads a signal under such
-/// a document ([`PoolMembers::asks_ahead`]), and no other.
+/// ([`Engine::labels_lent`](crate::engine::Engine::labels_lent)). A
+/// request pays that lookup whose model a labelled binding can take, or
+/// whose profile reads a signal under such a document
+/// ([`PoolMembers::asks_ahead`]), and no other.
+///
+/// Under a document the engine walks it is one lookup more than the
+/// decision makes itself. Where the engine holds a table of its bindings,
+/// as under every document that states a request field, the road states
+/// the place of the binding found as the calling thread's word for the
+/// facts it decides over
+/// ([`Engine::lend_binding`](crate::engine::Engine::lend_binding)), and
+/// a decision over those facts looks nothing up. The word names those
+/// very facts: a stage's copy of them is lent nothing and finds its
+/// binding itself. Two of the crate's own copies on the way to the
+/// decision, a retry's and the signals' road's, are lent the word on
+/// ([`Engine::lend_on`](crate::engine::Engine::lend_on)). Where a profile
+/// that reads who holds the prompt decides over a copy that names those
+/// rows, the copy is lent nothing and its decision runs its own lookup.
 ///
 /// Out of line, behind the signals' road's first test
 /// ([`signals::decide`]). A document none of whose bindings lists a label
@@ -110,9 +124,15 @@ pub(super) fn decide(
     said: &mut Option<Shadowed>,
 ) -> Decision {
     let spec = &own.document.spec;
-    let mask = spec.engine().labels_of(&request.facts, request.facts.phase);
+    let (mask, at) = spec.engine().labels_lent(&request.facts);
     if mask == 0 {
-        return behind(own, request, members, maker, late, loads, now, said);
+        // Another binding's request is decided as it was made. Under a
+        // document whose lookup the word spares, its decision takes the
+        // binding found here.
+        return match at {
+            Some(at) => lent(own, request, at, members, maker, late, loads, now, said),
+            None => behind(own, request, members, maker, late, loads, now, said),
+        };
     }
     let stated = request.constraints.places;
     let records = members.records(spec, &own.clock);
@@ -130,7 +150,10 @@ pub(super) fn decide(
             },
             ..*request
         };
-        let decision = behind(own, &mut held, members, maker, late, loads, now, said);
+        let decision = match at {
+            Some(at) => lent(own, &mut held, at, members, maker, late, loads, now, said),
+            None => behind(own, &mut held, members, maker, late, loads, now, said),
+        };
         signals::hand_back(request, &held);
         decision
     };
@@ -161,6 +184,32 @@ fn names_the_shed(request: &Request<'_>, members: &PoolMembers) -> bool {
     let declined = cx.subset_hint.is_some()
         || (!cx.wire_modes.is_empty() && !cx.wire_modes.contains(members.wires()));
     !(held_to_none || declined || members.workers.is_empty())
+}
+
+/// [`behind`] with the request's binding lent its decision: the binding
+/// at `at` is stated as the calling thread's word over the facts
+/// of the request this is handed
+/// ([`Engine::lend_binding`](crate::engine::Engine::lend_binding)), and
+/// the same request goes to the decision. So the facts stand where the
+/// word names them for as long as it stands, and the word ends with the
+/// decision.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what the decision behind the road takes, and the place of the request's binding"
+)]
+fn lent(
+    own: Loaded<'_, '_>,
+    request: &mut Request<'_>,
+    at: usize,
+    members: &PoolMembers,
+    maker: &dyn RequestMaker,
+    late: Option<&Made<'_, '_>>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+    said: &mut Option<Shadowed>,
+) -> Decision {
+    let _lending = own.document.spec.engine().lend_binding(&request.facts, at);
+    behind(own, request, members, maker, late, loads, now, said)
 }
 
 /// The decision behind the labels' road, of the request as it now stands:
@@ -234,5 +283,36 @@ impl InProcess {
         // nothing is written into the list handed.
         let mut none = Vec::new();
         Some(records.carrying_among(mask, None, &mut none).len())
+    }
+
+    /// Whether the document in force places the request a host's route
+    /// makes of `model` at `phase`: a binding that such a request can take
+    /// states a plan with a side for it. A single request is placed under
+    /// the single plan, a pair's prefill and its decode under `pd-pair`
+    /// and under `epd`, and an encode request under `epd`. A host that
+    /// sends a model's requests down more routes than one reads it ahead
+    /// of them, as an SMG gateway does where it draws a router family: a
+    /// route none of whose requests a binding places would decline each
+    /// one.
+    ///
+    /// At a pair's phase it answers for a side of a pair, and at the
+    /// encode's for an encode request. A lone request of such a phase,
+    /// which a plan of one profile decides, is another call's
+    /// ([`SpecHandle::place_for`](crate::engine::SpecHandle::place_for)).
+    ///
+    /// False where no binding names the model for the phase. It is asked
+    /// ahead of a request's facts: where they choose among the model's
+    /// bindings, it is true where any of those bindings has the side.
+    ///
+    /// One load of the document the thread keeps and one lookup of a
+    /// binding: no reference of the document is counted, and nothing is
+    /// allocated. Under a document that states a request field, a model
+    /// whose first binding has no side for the request costs a walk of
+    /// the bindings behind it.
+    #[must_use]
+    pub fn plan_places(&self, model: &str, phase: Phase) -> bool {
+        let document = self.in_force();
+        let own = self.under(&document);
+        own.document.spec.engine().plan_places(model, phase)
     }
 }

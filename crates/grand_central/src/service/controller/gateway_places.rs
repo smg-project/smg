@@ -61,9 +61,12 @@ use crate::{
     service::protocol::frame_ranges::VETOES_MAX,
     store::{
         snapshot::{GatewayVetoes, Kept, PinnedRun, StandingVeto},
-        GatewayId, Reachability,
+        GatewayId,
     },
-    worker_host::{reach::ListReach, Members},
+    worker_host::{
+        reach::{ListReach, Take},
+        Members,
+    },
 };
 
 /// What a frame says of its gateway: who asks, the wires it states, and
@@ -145,20 +148,16 @@ impl GatewayPlaces {
         let mut narrowed = false;
         if asking.subset == Some(0) || !reach.whole(asking.wires) {
             let mut dialed = 0_usize;
+            // The one rule of a gateway's view of a worker: a gateway
+            // reads it too, of the workers its own veto would leave it.
             for (place, worker) in (0_u32..).zip(reach.workers()) {
-                let dials = match worker.from {
-                    Reachability::Any => true,
-                    Reachability::Gateway(only) => only == asking.gateway,
-                };
-                if !dials {
-                    continue;
-                }
-                dialed += 1;
-                if asking
-                    .wires
-                    .is_none_or(|wires| worker.wires.intersects(wires))
-                {
-                    self.places.push(place);
+                match worker.taken_by(asking.gateway, asking.wires) {
+                    Take::Unreached => {}
+                    Take::Unshared => dialed += 1,
+                    Take::Place => {
+                        dialed += 1;
+                        self.places.push(place);
+                    }
                 }
             }
             if dialed == 0 {

@@ -367,9 +367,8 @@ fn an_upsert_changes_a_standing_row_in_place_or_makes_a_new_incarnation() {
     assert_eq!(replaced.old.map(|old| old.id), Some(first.0));
     assert_eq!(door.objects.read_row(first), None);
 
-    // The models alone, then the wire alone, then what the worker
-    // states for a request's hard demands alone, then whether it takes
-    // images alone: each is another worker under the URL too.
+    // The models alone, then the wire alone: each is another worker
+    // under the URL too.
     let remodelled = proto::WorkerSpec {
         models: vec!["model-b".to_owned()],
         ..decode
@@ -378,24 +377,7 @@ fn an_upsert_changes_a_standing_row_in_place_or_makes_a_new_incarnation() {
         wire: proto::WireMode::Http as i32,
         ..remodelled.clone()
     };
-    let stating = proto::WorkerSpec {
-        demand_facts: Some(proto::DemandFacts {
-            runtime: 7,
-            ..Default::default()
-        }),
-        ..rewired.clone()
-    };
-    let seeing = proto::WorkerSpec {
-        vision: Some(true),
-        ..stating.clone()
-    };
-    let changes = [
-        ("models", remodelled),
-        ("wire", rewired),
-        ("demand facts", stating.clone()),
-        ("whether it takes images", seeing.clone()),
-    ];
-    for (what, changed) in changes {
+    for (what, changed) in [("models", remodelled), ("wire", rewired.clone())] {
         let stood = door.objects.read_row_under(URL).expect("the row");
         let told = door
             .register(&operator(), under(TERM), &ask(changed, Mode::Upsert))
@@ -405,6 +387,47 @@ fn an_upsert_changes_a_standing_row_in_place_or_makes_a_new_incarnation() {
         };
         assert_eq!(replaced.old.map(|old| old.id), Some(stood.id.0), "{what}");
         assert_eq!(door.objects.read_row(stood.id), None, "{what}");
+    }
+
+    // What the worker states for a request's hard demands alone, then
+    // whether it takes images alone: the same worker, its facts moved.
+    // Each is made in place, under the id and the incarnation that stand.
+    let stating = proto::WorkerSpec {
+        demand_facts: Some(proto::DemandFacts {
+            runtime: 7,
+            ..Default::default()
+        }),
+        ..rewired
+    };
+    let seeing = proto::WorkerSpec {
+        vision: Some(true),
+        ..stating.clone()
+    };
+    let changes = [
+        ("demand facts", stating.clone()),
+        ("whether it takes images", seeing.clone()),
+    ];
+    for (what, changed) in changes {
+        let stood = door.objects.read_row_under(URL).expect("the row");
+        let told = door
+            .register(&operator(), under(TERM), &ask(changed, Mode::Upsert))
+            .expect("relabelled");
+        assert!(
+            matches!(told.event, Some(Event::Relabelled(_))),
+            "a change of {what} is made in place: {told:?}"
+        );
+        let row = row_of(&told);
+        assert_eq!(
+            (row.id, row.incarnation, row.revision),
+            (stood.id.0, stood.facts.incarnation, stood.revision + 1),
+            "{what}"
+        );
+        let stands = door.objects.read_row_under(URL).expect("the row");
+        assert_eq!(
+            (stands.id, stands.status),
+            (stood.id, stood.status),
+            "{what}"
+        );
     }
 
     // The row holds the block and the bit, and the same registration

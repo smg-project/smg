@@ -8253,8 +8253,12 @@ pub(crate) mod tests {
         // streams read to their end, in that order, and the end heard.
         let orders: [([&'static str; 2], &[usize], &str); 4] = [
             (["13", "0"], &[0, 1], "completed ServerError 500"),
-            (["0", "13"], &[0, 1], "completed ServerError 500"),
-            (["0", "0"], &[0, 1], "completed Ok 200"),
+            (
+                ["0", "13"],
+                &[0, 1],
+                "completed ServerError 500 in 1 out 12",
+            ),
+            (["0", "0"], &[0, 1], "completed Ok 200 in 2 out 24"),
             (["0", "0"], &[1], "completed Cancelled"),
         ];
         for (statuses, read, end_heard) in orders {
@@ -8349,13 +8353,20 @@ pub(crate) mod tests {
 
     /// What a result in hand tells once the plan hands it the handle. An
     /// embedding's answers are all good, so the worker's 200 is told at
-    /// once. An embedding of no answer tells nothing, as the breaker takes
-    /// no sample of it.
+    /// once, behind their prompt counts summed: an embedding has no output.
+    /// A classification's answers are the same message. An embedding of no
+    /// answer tells nothing, as the breaker takes no sample of it.
     #[test]
     fn an_embedding_in_hand_tells_the_workers_200_and_one_of_no_answer_nothing() {
-        let answer = ProtoEmbedComplete::Vllm(vllm::EmbedResponse::default());
+        let answer = |prompt_tokens| {
+            ProtoEmbedComplete::Vllm(vllm::EmbedResponse {
+                prompt_tokens,
+                ..Default::default()
+            })
+        };
         for (responses, end_heard) in [
-            (vec![answer], "completed Ok 200"),
+            (vec![answer(0)], "completed Ok 200"),
+            (vec![answer(3), answer(4)], "completed Ok 200 in 7 out 0"),
             (Vec::new(), "completed Cancelled"),
         ] {
             let (heard, guard, end) = heard_request();

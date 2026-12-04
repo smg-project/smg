@@ -994,7 +994,7 @@ impl Picker for ClaimsBeside {
             let seen = table.lookup(session, later, &IDLES);
             assert_eq!(seen, [WorkerId(0); 2], "the key idled out");
             assert_eq!(
-                table.claim(session, seen, worker, later),
+                table.claim(session, seen, worker, later, &IDLES),
                 Claim::Made(worker)
             );
         }

@@ -90,7 +90,8 @@ pub enum InTheWay {
     /// A scorer: at a single request's place the first of the profile that
     /// orders such a request's rows
     /// ([`Scorer::orders_at`](super::Scorer::orders_at)), and at any other place
-    /// the profile's first.
+    /// the profile's first. None is named at a single request's place
+    /// whose scorers the engine leaves unasked ([`Engine::place_for`]).
     Scorer(&'static str),
     /// The picker: it does not place over a pool by itself, or its pick
     /// reads a fact of the request.
@@ -243,6 +244,16 @@ impl Engine {
     /// request's, where the scorer says it orders no row of such a request
     /// ([`Scorer::orders_at`]). A profile is picked so there where each of its
     /// scorers says that, and the answer names the first that does not.
+    ///
+    /// No scorer stands in the way there either under round robin,
+    /// `random` or `passthrough` of the stock catalog, where each scorer
+    /// of the profile is that catalog's `least-cost` and no term of it
+    /// names a send or a signal. Those pickers read no score, and such a
+    /// scorer only scores: the engine leaves it unasked for a request one
+    /// pick decides. A whole decision asks it, as before. This is said of
+    /// an engine a document's build made, and of no stage of a host's own:
+    /// a host's scorer beside such a picker stands in the way unless it
+    /// says that it orders no row.
     ///
     /// The binding is asked too, behind the profile's stages. A sessions
     /// rule pins a keyed request ahead of the profile, a shadow profile
@@ -758,10 +769,10 @@ impl Engine {
     /// request is placed as under `min_load`, a shadow runs beside a whole
     /// decision, a canary decides the requests a fact of each draws, and
     /// labels hold a request to the workers that carry them: one pick does
-    /// none of these. A rule that issued a session id to a request that
-    /// states none would place that request itself, and says so
-    /// (`SessionRule::places_a_request_with_no_key`): no rule of this
-    /// build does (`issue_session_id` is refused by name).
+    /// none of these. A rule that placed a request that states no key
+    /// would say so (`SessionRule::places_a_request_with_no_key`): no rule
+    /// of this build does. A rule that issues a session id places none:
+    /// the request it issues one to states the id as its key.
     fn assigned_at_random(&self, place: Named<'_>) -> bool {
         let binding = place.binding;
         let random = binding.sessions.as_ref().is_some_and(|rule| {
@@ -867,11 +878,16 @@ impl Engine {
         // there takes the lease a whole pass takes, so a stage that books
         // by the lease books as before. At a pair's side and at an encode
         // request's place a scorer stays in the way whatever it says.
+        //
+        // The build's word is taken at that one place too: under a picker
+        // that reads no score, scorers that only score order no pick, and
+        // none of them is asked there ([`Self::scorers_unasked`]).
         let word_taken = phase == Phase::Single;
+        let unasked = word_taken && self.scorers_unasked(index);
         let ordering = profile
             .scorers
             .iter()
-            .find(|stage| !word_taken || stage.scorer.orders_at(phase));
+            .find(|stage| !unasked && (!word_taken || stage.scorer.orders_at(phase)));
         if let Some(stage) = ordering {
             return Some(InTheWay::Scorer(stage.scorer.name()));
         }

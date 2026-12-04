@@ -2,6 +2,7 @@ use std::{sync::Arc, time::Instant};
 
 use smg_worker::{
     identity::{basic::Worker, builder::BasicWorkerBuilder},
+    labels::SUPPORTS_VISION_LABEL,
     model_card::ModelCard,
     pd::pairing::{layout_labels, PairingMismatch, PdPairingMode},
     worker::{
@@ -20,8 +21,8 @@ use crate::{
     store::{
         encoding::{EncodeHandoff, EncodeOffer},
         pairing::{mismatch, Member, PairingDescriptor, LAYOUT_FACTS},
-        GatewayId, HealthPolicy, Overload, Reachability, Registrant, Signals, WorkerFacts,
-        WorkerRow, WorkerStatus,
+        GatewayId, HealthPolicy, HttpVersion, Overload, Reachability, Registrant, Signals,
+        WorkerFacts, WorkerRow, WorkerStatus,
     },
     worker_host::{membership_writer::Over, object},
 };
@@ -57,6 +58,9 @@ fn the_table_read_up_and_down_gives_the_object_back() {
             dp_rank: 1,
             dp_size: 2,
             labels: [("tier".to_owned(), "gold".to_owned())].into(),
+            // The object carries no image bit: the reading states its
+            // label's word, and no label of this row says `false`.
+            vision: true,
             bootstrap_port: Some(8_998),
             kv_block_size: Some(32),
             drain_settle_secs: Some(30),
@@ -105,7 +109,6 @@ fn a_fact_the_object_does_not_carry_is_the_standing_rows() {
             producer: true,
             ..EncodeOffer::default()
         },
-        vision: true,
         max_running: Some(23),
         priority: -4,
         overload: Overload {
@@ -131,6 +134,7 @@ fn a_fact_the_object_does_not_carry_is_the_standing_rows() {
         ..expected.clone()
     };
     let defaults = WorkerFacts::default();
+    // The image bit is the worker's own word: no label of it says `false`.
     assert_eq!(
         bare,
         WorkerFacts {
@@ -138,11 +142,62 @@ fn a_fact_the_object_does_not_carry_is_the_standing_rows() {
             engine: URL.to_owned(),
             wire_modes: WireModes::HTTP,
             dp_size: 1,
+            vision: true,
             health: bare.health,
             ..defaults
         }
     );
     assert_eq!(facts(&worker, Some(&old)), expected);
+}
+
+/// Whether a found worker takes images is its own label's word, as a
+/// gateway's own selection reads that label: no images where the label
+/// says `false` as written, and images for any other value and for no
+/// label. The standing row has no word in it: the reading states the same
+/// over no row and over a row of either bit, and so does every door's.
+#[test]
+fn a_found_worker_takes_images_unless_its_label_says_false() {
+    let labelled = |says: Option<&str>| {
+        let mut spec = WorkerSpec::new(URL.to_owned());
+        if let Some(says) = says {
+            let label = SUPPORTS_VISION_LABEL.to_owned();
+            spec.labels.insert(label, says.to_owned());
+        }
+        <BasicWorkerBuilder>::from_spec(spec).build()
+    };
+    let states = [
+        (None, true),
+        (Some("true"), true),
+        (Some("false"), false),
+        (Some("False"), true),
+        (Some("no"), true),
+        (Some(""), true),
+    ];
+    for (says, takes) in states {
+        let worker = labelled(says);
+        let object: Arc<dyn Worker> = Arc::new(labelled(says));
+        let verbs = [
+            None,
+            Some(Over::Replaced(&object)),
+            Some(Over::Updated(&object)),
+        ];
+        assert_eq!(facts(&worker, None).vision, takes, "{says:?}, no row");
+        for verb in verbs {
+            assert_eq!(stated(&worker, None, verb).vision, takes, "{says:?}");
+        }
+        for bit in [false, true] {
+            let standing = WorkerFacts {
+                vision: bit,
+                ..WorkerFacts::default()
+            };
+            let over = Some(&standing);
+            assert_eq!(facts(&worker, over).vision, takes, "{says:?} over {bit}");
+            for verb in verbs {
+                let said = stated(&worker, over, verb).vision;
+                assert_eq!(said, takes, "{says:?} over {bit}");
+            }
+        }
+    }
 }
 
 /// A worker of `runtime` with `labels`.
@@ -690,5 +745,50 @@ fn a_specs_constrained_decoding_is_laid_among_the_rows_labels() {
         assert_eq!(of_row, read, "{policy:?} {label:?}");
         let back = facts(built.as_ref(), Some(&stated));
         assert_eq!(back.labels, stated.labels, "{policy:?} {label:?}");
+    }
+}
+
+/// A registration's write states the HTTP version its worker answered, of
+/// the worker it built: a write that names no verb, and a replacement by
+/// id, whatever the standing row states. That is HTTP/2 where the worker
+/// was built on that word, and HTTP/1.1 where it was not, on a clear-text
+/// URL it speaks HTTP on. A worker on another wire states none, and
+/// neither does one under `https://`. An update in place dialed no worker:
+/// it keeps the standing row's version, as the reading every door shares
+/// does.
+#[test]
+fn a_registrations_write_states_the_http_version_and_an_update_keeps_the_rows() {
+    let built = |url: &str, mode, http2| {
+        let spec = WorkerSpec {
+            connection_mode: mode,
+            ..WorkerSpec::new(url.to_owned())
+        };
+        <BasicWorkerBuilder>::from_spec(spec).http2(http2).build()
+    };
+    let (http, grpc) = (ConnectionMode::Http, ConnectionMode::Grpc);
+    let object: Arc<dyn Worker> = Arc::new(built(URL, http, false));
+    let standing = WorkerFacts {
+        http_version: HttpVersion::Http2,
+        ..WorkerFacts::default()
+    };
+    let cases = [
+        (URL, http, true, HttpVersion::Http2),
+        (URL, http, false, HttpVersion::Http11),
+        (URL, grpc, true, HttpVersion::Unknown),
+        ("https://worker:8000", http, true, HttpVersion::Unknown),
+    ];
+    for (url, mode, http2, answered) in cases {
+        let worker = built(url, mode, http2);
+        let said = |standing, verb| stated(&worker, standing, verb).http_version;
+        for verb in [None, Some(Over::Replaced(&object))] {
+            assert_eq!(said(None, verb), answered, "{url} {mode:?} {http2}");
+            assert_eq!(said(Some(&standing), verb), answered, "{url} {mode:?}");
+        }
+        let updated = Some(Over::Updated(&object));
+        assert_eq!(said(Some(&standing), updated), HttpVersion::Http2);
+        assert_eq!(said(None, updated), HttpVersion::Unknown);
+        let read = |standing| facts(&worker, standing).http_version;
+        assert_eq!(read(Some(&standing)), HttpVersion::Http2);
+        assert_eq!(read(None), HttpVersion::Unknown);
     }
 }

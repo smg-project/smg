@@ -242,6 +242,61 @@ fn a_binding_whose_canary_scores_does_not_rest() {
     );
 }
 
+/// An encode request its binding's canary takes runs the canary's encode
+/// profile on its encode side, so that profile joins the binding's word of
+/// such a request, by the encode side's rule: no scorer. `bucket` holds
+/// one scorer that reads no count. It rests as a pair's side, and its own
+/// word says so where no binding runs it as its own encode side. So a
+/// document of round robin on three sides, which stands whole, stands
+/// whole no more once its canary names `bucket` for the encode side: a
+/// pair rests as it did, with no lookup, and an encode request asks its
+/// binding, which says no. Beside a pair binding that scores, the
+/// binding's two words part the same way. A canary whose encode profile
+/// draws leaves the document whole. So does one that names no encode
+/// profile: such a document stands as it stood before a canary named that
+/// side.
+#[test]
+fn a_canarys_encode_profile_that_scores_takes_an_encode_requests_rest() {
+    let side = "round_robin";
+    // Round robin on three sides, under a canary that names `twin` for the
+    // side `named`: the profile of `bucket` where `scored` is set, and else
+    // a copy of the binding's own profile of that side. `beside` joins a
+    // pair binding of another model that scores.
+    let canaried = |named: &str, scored: bool, beside: bool| {
+        let plain = PolicySpec::epd_presets(side, side, side).expect("the presets");
+        let document = PolicySpec::epd_presets("bucket", side, side);
+        let mut document = document.expect("the presets");
+        let own = plain.profiles["encode"].clone();
+        let bucket = document.profiles.insert("encode".to_owned(), own);
+        let twin = match bucket {
+            Some(bucket) if scored => bucket,
+            _ => plain.profiles[named].clone(),
+        };
+        document.profiles.insert("twin".to_owned(), twin);
+        let canary = serde_json::json!({ "profiles": { named: "twin" }, "percent": 5 });
+        document.bindings[0].canary = serde_json::from_value(canary).ok();
+        assert!(document.bindings[0].canary.is_some(), "the canary reads");
+        if beside {
+            document = joined(document, "least_load");
+        }
+        let says = StageRegistry::builtin().following_first_decisions();
+        let engine = document.validate_in(&says, &[]).expect("validates");
+        let words = (engine.rows_stand, engine.some_stand, engine.by_binding);
+        let rests = [false, true].map(|encode| at_rest(&engine, MINE, encode));
+        (words, rests)
+    };
+    let whole = ((true, [false; 2], ByBinding::None), [true; 2]);
+    assert_eq!(canaried("encode", false, false), whole, "one that draws");
+    assert_eq!(canaried("decode", false, false), whole, "no encode profile");
+    let parted = (false, [true, false]);
+    let (words, rests) = canaried("encode", true, false);
+    assert_eq!(words, (parted.0, parted.1, ByBinding::Pairs));
+    assert_eq!(rests, [true, false], "a pair, then an encode request");
+    let (words, rests) = canaried("encode", true, true);
+    assert_eq!(words, (parted.0, parted.1, ByBinding::Asked));
+    assert_eq!(rests, [true, false], "beside a binding that scores");
+}
+
 /// A binding's own rule and its own pickers say how its sides are
 /// placed. Under `manual` a rule that assigns at random reads no count,
 /// and one that places by the fewest requests reads it: each binding

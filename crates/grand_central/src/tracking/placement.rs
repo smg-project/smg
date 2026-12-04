@@ -1164,9 +1164,10 @@ impl Placement<'_> {
     /// the controller's time and no item. The future holds the frame and
     /// the link, and nothing of `request`: it is [`Send`], and no lock of a
     /// pair crosses its wait. A wait of zero, a link no session stands on
-    /// and a session of protocol 1, which may predate the call's word, send
-    /// nothing. The link reads the protocol of the session that takes the
-    /// frame, under the lock it queues the frame under.
+    /// and a session welcomed on a version the hello did not offer, whose
+    /// controller may predate the call's word, send nothing. The link reads
+    /// the protocol of the session that takes the frame, under the lock it
+    /// queues the frame under.
     ///
     /// From this half to the second the decode stands chosen for nobody:
     /// [`Self::decode_chosen`] answers `false`, a second first half is

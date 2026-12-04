@@ -541,7 +541,7 @@ fn an_older_lookup_cannot_shorten_a_newer_touch() {
         Some(([WorkerId(1), WorkerId(0)], SessionExpiry::At(2_000)))
     );
     assert_eq!(
-        table.claim(s(7), [WorkerId(1), WorkerId(0)], WorkerId(2), 0),
+        table.claim(s(7), [WorkerId(1), WorkerId(0)], WorkerId(2), 0, &ORIGINAL),
         Claim::Made(WorkerId(2))
     );
     assert_eq!(table.lookup(s(7), 1_600, &RULE), [WorkerId(2), WorkerId(1)]);
@@ -562,7 +562,7 @@ fn the_pass_keeps_a_key_read_and_not_yet_claimed() {
     assert_eq!(table.lookup(s(1), 1_005, &rule), [WorkerId(0); 2]);
     // Another key's decision runs the pass.
     table.lookup(s(2), 1_010, &rule);
-    let claim = table.claim(s(1), [WorkerId(0); 2], WorkerId(3), 0);
+    let claim = table.claim(s(1), [WorkerId(0); 2], WorkerId(3), 0, &rule);
     assert_eq!(claim, Claim::Made(WorkerId(3)));
     table.dispatched(s(1), SessionVerdict::Claimed(WorkerId(3)), WorkerId(3), 0);
     assert_eq!(table.lookup(s(1), 1_020, &rule), [WorkerId(3), WorkerId(0)]);

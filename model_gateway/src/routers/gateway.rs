@@ -46,7 +46,7 @@ use openai_protocol::{
 };
 use smg_data_connector::MemoryConfig;
 use smg_external_router::spec_for_provider;
-use smg_grand_central::engine::Phase;
+use smg_grand_central::engine::{LentList, Phase};
 use smg_worker::identity::basic::ConnectionMode;
 use tracing::{debug, info, warn};
 
@@ -59,6 +59,7 @@ use crate::{
         common::{
             body_policy::REASON_MODEL_SELECTION,
             header_utils::ROUTING_KEY_HINT_MAX_BYTES,
+            pair_index::PdWire,
             snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error as route_error,
@@ -362,34 +363,59 @@ impl Gateway {
     }
 
     /// `weights`, the families' weights by their pools' sizes
-    /// ([`Self::family_weights`]), with each regular family weighed by the
-    /// workers of its pool that the labels of the model's binding leave,
-    /// where Grand Central places the request
+    /// ([`Self::family_weights`]), with each family that the labels of the
+    /// model's binding reach weighed by the workers they leave it, where
+    /// Grand Central places the request
     /// ([`InProcess::labelled_count`](smg_grand_central::engine::InProcess::labelled_count)).
-    /// A regular family that holds no such worker then takes no request:
-    /// its router would shed each one under the labels' name while
-    /// another family has weight.
+    /// A regular family's pool is asked at the single phase. A pair
+    /// family's two sides are asked at the prefill's, over the lists its
+    /// route lends: a pair's decode is held to the labels of the binding
+    /// its prefill's lookup finds. The EPD family's encoders are asked at
+    /// the encode's, and are left out where the plan places no encode
+    /// request: under a pair plan the family is weighed by its pair alone.
+    /// A family weighs the sum of its sides' counts where each side of its
+    /// pair holds a worker, else nothing: its router would shed each
+    /// request under the labels' name while another family has weight.
+    /// Encoders add to the sum and take nothing from it: a family whose
+    /// encoders carry no label still serves a request with no item, which
+    /// its route holds to its pair alone.
     ///
-    /// The draw states what a regular router's placement states: the
-    /// model's own name behind an alias, and the single phase. The count
-    /// is the engine's: the gateway keeps no rule of what carries a label.
+    /// The plan is asked ahead of the labels
+    /// ([`InProcess::plan_places`](smg_grand_central::engine::InProcess::plan_places)):
+    /// a kind of family, regular or pair, none of whose requests a binding
+    /// places weighs nothing, since its route would decline each one. A
+    /// regular family's request is a single one, a pair family's a pair. It
+    /// is asked where both kinds have weight: in a fleet of one kind every
+    /// family is placed, or none is. Where no binding places the model the
+    /// sizes stand. Where a request's facts choose among the model's
+    /// bindings, a kind weighs nothing where none of them places its
+    /// request: the draw is handed the model alone.
+    ///
+    /// The draw states what a router's placement states: the model's own
+    /// name behind an alias. The count is the engine's: the gateway keeps
+    /// no rule of what carries a label. A family's shadow stands as the
+    /// pools' sizes judged it ([`Self::family_weights`]): a family that
+    /// stands aside is asked nothing.
     ///
     /// The weights stand as they were:
     ///
     /// - With no engine, and for a request that names no model.
     /// - Where fewer than two families have weight: the draw has one
     ///   answer, and nothing is asked.
-    /// - Where the engine answers no count: the model's binding lists no
-    ///   label, or no one binding takes the model's every request (the
-    ///   call's own page lists each case). Nothing for one pool is nothing
-    ///   for every pool, so the next is not asked.
-    /// - Where that leaves no family a weight: the drawn family's router
-    ///   sheds the request under the labels' name, as before. With every
-    ///   weight at zero the default router would answer in its place.
+    /// - For a kind of family, regular or pair, that hears no count at its
+    ///   first phase: the labelled binding places no request of that kind,
+    ///   the model's binding lists no label, or no one binding takes the
+    ///   model's every request (the call's own page lists each case). The
+    ///   kind is asked no more: under a document that binds no label that
+    ///   is one read of a flag a kind.
+    /// - Where the labels leave no family a weight: the weights the plan
+    ///   left stand, and the drawn family's router sheds the request under
+    ///   the labels' name. With every weight at zero the default router
+    ///   would answer in its place.
     ///
-    /// A pair family keeps its pools' sizes. Beside regular families that
-    /// hold no labelled worker it takes the model's every request, and its
-    /// route refuses them where the spec binds no pair plan.
+    /// A kind that a second binding places with no label keeps its pools'
+    /// sizes beside the labelled one, and takes the model's every request
+    /// where the labelled families hold no labelled worker.
     fn by_labelled_workers(
         &self,
         model: Option<&str>,
@@ -408,24 +434,75 @@ impl Gateway {
         }
         let canonical = self.worker_registry.resolve_model_alias(model);
         let model = canonical.as_deref().unwrap_or(model);
-        let mut labelled = weights;
-        for (weight, family) in labelled.iter_mut().zip(&ROUTER_FAMILIES) {
-            let [pool @ (RoutingPool::HttpRegular | RoutingPool::GrpcPipelineRegular)] =
-                family.pools
-            else {
-                continue;
+        // The plan ahead of the labels. A kind of family, regular or pair,
+        // none of whose requests a binding places weighs nothing. Asked
+        // where both kinds have weight.
+        let kind_of = |family: &RouterFamily| usize::from(family.pools.len() > 1);
+        let weighs = |kind: usize| {
+            let mut families = ROUTER_FAMILIES.iter().zip(&weights);
+            families.any(|(family, weight)| *weight > 0 && kind_of(family) == kind)
+        };
+        let mut placed = weights;
+        if weighs(0) && weighs(1) {
+            let asked = [Phase::Single, Phase::Prefill];
+            let unplaced = asked.map(|phase| !engine.plan_places(model, phase));
+            for (weight, family) in placed.iter_mut().zip(&ROUTER_FAMILIES) {
+                if unplaced[kind_of(family)] {
+                    *weight = 0;
+                }
+            }
+            // No binding places the model: the sizes stand.
+            if placed.iter().all(|weight| *weight == 0) {
+                placed = weights;
+            }
+        }
+        let count = |phase: Phase, list: LentList<'_>| engine.labelled_count(model, phase, list);
+        // A family's weight by its sides. `None` where its kind's first
+        // phase hears nothing: the single phase, or a pair's prefill.
+        let of_sides = |pools: &[RoutingPool]| {
+            if let [pool] = *pools {
+                return count(Phase::Single, snapshot.lent(pool));
+            }
+            let http = pools.contains(&RoutingPool::HttpPrefill);
+            let wire = if http { PdWire::Http } else { PdWire::Grpc };
+            // The engine is the policies' own: they are there.
+            let pairing = self.policies.as_ref()?.pd_pairing_mode();
+            let pairs = snapshot.pd_pairs(wire, pairing);
+            let ([prefills, decodes], _) = pairs.lent();
+            // A pair's two sides are held to the labels of the binding its
+            // prefill's lookup finds.
+            let prefill = count(Phase::Prefill, prefills)?;
+            let decode = count(Phase::Prefill, decodes)?;
+            // Encoders are a side where the plan places the encode phase.
+            // They add to the weight and never empty it: a request with no
+            // item is held to its pair alone.
+            let encode = if pools.contains(&RoutingPool::GrpcEncode) {
+                count(Phase::Encode, snapshot.lent(RoutingPool::GrpcEncode))
+            } else {
+                None
             };
-            if *weight == 0 {
+            let held = prefill > 0 && decode > 0;
+            Some(if held {
+                prefill + decode + encode.unwrap_or(0)
+            } else {
+                0
+            })
+        };
+        let mut labelled = placed;
+        // A kind of family that hears no count keeps its weight, and is
+        // asked no more.
+        let mut unheard = [false; 2];
+        for (weight, family) in labelled.iter_mut().zip(&ROUTER_FAMILIES) {
+            let kind = kind_of(family);
+            if *weight == 0 || unheard[kind] {
                 continue;
             }
-            let list = snapshot.lent(*pool);
-            let Some(count) = engine.labelled_count(model, Phase::Single, list) else {
-                return weights;
-            };
-            *weight = count;
+            let asked = of_sides(family.pools);
+            unheard[kind] = asked.is_none();
+            *weight = asked.unwrap_or(*weight);
         }
         if labelled.iter().all(|weight| *weight == 0) {
-            weights
+            placed
         } else {
             labelled
         }
@@ -486,8 +563,10 @@ impl Gateway {
     /// the family cannot use (ZMQ prefill or decode) no longer counts; a
     /// family with one pool missing takes the request only when no family
     /// has weight (see [`Self::incomplete_disaggregated_router`]). Under a
-    /// binding that lists labels a regular family is weighted by the
-    /// workers that carry them ([`Self::by_labelled_workers`]).
+    /// binding that lists labels a family that the binding places is
+    /// weighted by the workers that carry them, and a family none of whose
+    /// requests a binding places takes none
+    /// ([`Self::by_labelled_workers`]).
     fn select_router_for_model(&self, model_id: Option<&str>) -> Option<Arc<dyn RouterTrait>> {
         let snapshot = self
             .worker_registry

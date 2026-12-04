@@ -30,10 +30,11 @@ use crate::{
     service::{
         controller::wire::{
             tests::{full, kept, made},
-            Checked, Lists, Refusal,
+            Checked, Lists, Refusal, ENTRY_MARKER_IDS, MAX_ENTRY_IDS,
         },
         proto::{self, identity::Form},
     },
+    worker_host::SentTrees,
 };
 
 const MODEL: &str = "model-a";
@@ -1108,6 +1109,232 @@ fn a_frame_and_the_equal_request_stated_ahead_decide_alike() {
                 places(&decided(&by_request, &request, now)),
                 "{name} at seed {seed}"
             );
+        }
+    }
+}
+
+/// A frame of `hashes` in blocks of `block_size` and in `kind`, and what a
+/// request that names its entry answers for the first `depth` of them
+/// under a document whose blocks are `block` tokens: the entry's ids behind
+/// its marker, the one page of the frame's partition.
+fn entry_of(
+    (hashes, block_size, kind): (&[u64], u32, proto::HashKind),
+    depth: usize,
+    block: u32,
+) -> Option<Vec<u32>> {
+    let frame = frame_of(7, |frame| {
+        let facts = frame.facts.as_mut().expect("the frame has facts");
+        facts.block_hashes = hashes.to_vec();
+        facts.block_size = block_size;
+        facts.hash_kind = kind.into();
+    });
+    let mut buffers = Lists::default();
+    let lists = buffers.of(&frame);
+    let maker = FrameRequest::new(&frame, &lists, LEFT, WorkerLists::None);
+    assert!(
+        maker.token_key(2).is_none(),
+        "a frame's plain maker names none"
+    );
+    let named = maker.naming_entry(depth, block);
+    let key = named.token_key(2)?;
+    assert_eq!(
+        key.marker, ENTRY_MARKER_IDS,
+        "the frame's partition leads as one page"
+    );
+    Some(key.tokens[key.marker..].to_vec())
+}
+
+const HASHES: [u64; 2] = [0xAAAA_AAAA_1111_1111, 0xBBBB_BBBB_2222_2222];
+const TOKENS: proto::HashKind = proto::HashKind::Token;
+const TEXT: proto::HashKind = proto::HashKind::Text;
+
+/// A frame's entry in the replica's tree is each of its block hashes as
+/// the ids of one block: the hash's low half and its high half, one page
+/// of the tree, on every page that begins inside the block. It holds the
+/// first blocks the decision reads and no more, and the request its maker
+/// makes states those same hashes, whatever the deciding document would
+/// read.
+#[test]
+fn a_frames_entry_is_each_block_hash_as_the_ids_of_one_block() {
+    let (a, b) = ([0x1111_1111, 0xAAAA_AAAA], [0x2222_2222, 0xBBBB_BBBB]);
+    let entry = |block_size, depth| entry_of((&HASHES, block_size, TOKENS), depth, 16);
+    let whole = [a[0], a[1], a[0], a[1], b[0], b[1], b[0], b[1]];
+    assert_eq!(entry(4, 2), Some(whole.to_vec()));
+    assert_eq!(entry(4, 9), Some(whole.to_vec()), "no more than it carries");
+    assert_eq!(entry(4, 1), Some(whole[..4].to_vec()));
+    assert_eq!(entry(4, 0), None, "a decision that reads no hash");
+    // Two blocks of three tokens: the page that lies across them is the
+    // first block's.
+    let odd = [a[0], a[1], a[0], a[1], b[0], b[1]];
+    assert_eq!(entry(3, 2), Some(odd.to_vec()));
+    // The request states the hashes its maker was told to read.
+    let frame = frame_of(7, |frame| {
+        let facts = frame.facts.as_mut().expect("the frame has facts");
+        facts.block_hashes = HASHES.to_vec();
+    });
+    let mut buffers = Lists::default();
+    let lists = buffers.of(&frame);
+    let maker = FrameRequest::new(&frame, &lists, LEFT, WorkerLists::None);
+    let spec = applied(&preset("random"));
+    assert!(maker.make(&spec).facts.block_hashes.is_empty());
+    let told = maker.naming_entry(1, 16);
+    assert_eq!(told.make(&spec).facts.block_hashes, &HASHES[..1]);
+}
+
+/// A frame that states no block size is read in blocks of the deciding
+/// document's size, as the engine counts its blocks.
+#[test]
+fn a_frame_that_states_no_block_size_names_blocks_of_the_documents_size() {
+    let entry = entry_of((&HASHES[..1], 0, TOKENS), 1, 6);
+    let (low, high) = (0x1111_1111, 0xAAAA_AAAA);
+    assert_eq!(entry, Some(vec![low, high, low, high, low, high]));
+}
+
+/// No two blocks share a page of the tree. So a block of one token names
+/// no entry, by the frame's word or by the document's. Nor does a frame
+/// hashed by windows of text, whatever its window: the engine reads the
+/// match of a text request in characters, and this tree counts ids.
+#[test]
+fn a_block_of_one_token_and_a_frame_of_text_name_no_entry() {
+    let tokens = |block_size, block| entry_of((&HASHES, block_size, TOKENS), 2, block);
+    assert_eq!(tokens(1, 16), None);
+    assert_eq!(tokens(0, 1), None);
+    assert_eq!(tokens(2, 1).map(|ids| ids.len()), Some(4));
+    let text = |window| entry_of((&HASHES, window, TEXT), 2, 16);
+    assert_eq!(text(8), None);
+    assert_eq!(text(64), None);
+}
+
+/// A frame that holds no whole block names no entry: it carries one hash
+/// and states fewer tokens than one block, by its own size or by the
+/// document's where it states none. That hash is of what the prompt has
+/// and is no block's. The engine's record of sent prefixes keys nothing of
+/// such a prompt under a tree index either (`Table::under_one_block`). A
+/// frame that states no count names its entry, and so does one that
+/// carries a second hash, whatever count it states.
+#[test]
+fn a_frame_under_one_block_names_no_entry() {
+    // The entry's length for a frame of `hashes` that states `tokens` and
+    // blocks of `block_size`, under a document whose blocks are 16 tokens.
+    let entry = |hashes: &[u64], tokens: u32, block_size: u32| {
+        let frame = frame_of(7, |frame| {
+            let facts = frame.facts.as_mut().expect("the frame has facts");
+            facts.block_hashes = hashes.to_vec();
+            facts.prompt_tokens = tokens;
+            facts.block_size = block_size;
+            facts.hash_kind = TOKENS.into();
+        });
+        let mut buffers = Lists::default();
+        let lists = buffers.of(&frame);
+        let maker = FrameRequest::new(&frame, &lists, LEFT, WorkerLists::None);
+        let named = maker.naming_entry(4, 16);
+        let key = named.token_key(2);
+        key.map(|key| key.tokens.len() - key.marker)
+    };
+    assert_eq!(entry(&HASHES[..1], 7, 8), None, "under one of its own");
+    assert_eq!(entry(&HASHES[..1], 8, 8), Some(8));
+    assert_eq!(entry(&HASHES[..1], 15, 0), None, "under the document's");
+    assert_eq!(entry(&HASHES[..1], 16, 0), Some(16));
+    assert_eq!(entry(&HASHES[..1], 0, 8), Some(8), "no count stated");
+    assert_eq!(entry(&HASHES, 7, 8), Some(16), "a second hash");
+}
+
+/// One page leads a frame's entry: its cache partition's seed, the low
+/// half and then the high half, stated as the key's marker
+/// ([`ENTRY_MARKER_IDS`]). A frame's block hashes are made under the seed
+/// its workers hash their events by, which leaves a partition's extra key
+/// out, so two partitions can carry the same hashes. Their entries part at
+/// the first page: a tree that holds the one's entry matches nothing of the
+/// other's. A request of no partition is hashed under the plain seeds
+/// ([`HashSeeds::PLAIN`](crate::engine::HashSeeds::PLAIN)), and its frame
+/// states the plain partition seed: that seed's page leads its entry. A
+/// frame that states no seed is led by a page of zeros.
+#[test]
+fn a_frames_entry_is_led_by_its_partitions_page() {
+    let key_of = |partition: u64| {
+        let frame = frame_of(7, |frame| {
+            let facts = frame.facts.as_mut().expect("the frame has facts");
+            facts.block_hashes = HASHES.to_vec();
+            facts.block_size = 4;
+            facts.hash_kind = TOKENS.into();
+            facts.namespace_seed = partition;
+        });
+        let mut buffers = Lists::default();
+        let lists = buffers.of(&frame);
+        let maker = FrameRequest::new(&frame, &lists, LEFT, WorkerLists::None);
+        let named = maker.naming_entry(2, 16);
+        let key = named.token_key(2).expect("two blocks of four tokens");
+        assert_eq!(key.marker, ENTRY_MARKER_IDS);
+        key.tokens.into_owned()
+    };
+    let one = key_of(0x5555_5555_3333_3333);
+    let other = key_of(0x6666_6666_3333_3333);
+    // What a gateway states for a request of no partition.
+    let plain_seed = crate::engine::HashSeeds::PLAIN.partition;
+    let plain = key_of(plain_seed);
+    let unset = key_of(0);
+    assert_eq!(one[..2], [0x3333_3333, 0x5555_5555]);
+    assert_eq!(other[..2], [0x3333_3333, 0x6666_6666]);
+    let low = u32::try_from(plain_seed & u64::from(u32::MAX)).expect("a half");
+    let high = u32::try_from(plain_seed >> 32).expect("a half");
+    assert_eq!(plain[..2], [low, high]);
+    assert_ne!(plain_seed, 0, "the plain seed is no unset one");
+    assert_eq!(unset[..2], [0, 0]);
+    assert_eq!(one[2..], other[2..], "the blocks' ids are the same");
+    assert_eq!(one.len(), ENTRY_MARKER_IDS + 2 * 4);
+    // A tree that holds the first partition's entry.
+    let tree = SentTrees::default().token_tree(MODEL);
+    tree.insert_tokens(&one, "http://worker-0:8000");
+    let matched = |entry: &[u32]| tree.match_prefix_with_counts(entry).matched_token_count;
+    assert_eq!(matched(&one), one.len());
+    assert_eq!(matched(&other), 0, "another partition");
+    assert_eq!(matched(&plain), 0, "no partition");
+    assert_eq!(matched(&unset), 0, "no seed stated");
+}
+
+/// An entry holds [`MAX_ENTRY_IDS`] ids of blocks at most, whatever block
+/// size its frame states: a frame whose blocks are longer than that
+/// together names its leading whole blocks under it, and one whose block
+/// alone is longer names no entry.
+#[test]
+fn an_entry_holds_the_leading_whole_blocks_under_its_ceiling_of_ids() {
+    let hashes = [1, 2, 3, 4];
+    let entry = |block_size| entry_of((&hashes, block_size, TOKENS), 4, 16).map(|ids| ids.len());
+    let ceiling = u32::try_from(MAX_ENTRY_IDS).expect("the ceiling is a count of ids");
+    assert_eq!(entry(ceiling / 4), Some(MAX_ENTRY_IDS), "four blocks fit");
+    assert_eq!(entry(ceiling / 2), Some(MAX_ENTRY_IDS), "two of the four");
+    assert_eq!(entry(ceiling / 2 + 2), Some(MAX_ENTRY_IDS / 2 + 2), "one");
+    assert_eq!(entry(ceiling), Some(MAX_ENTRY_IDS));
+    assert_eq!(entry(ceiling - 1), Some(MAX_ENTRY_IDS), "to its last page");
+    assert_eq!(entry(ceiling + 1), None);
+    assert_eq!(entry(u32::MAX), None);
+}
+
+/// The replica's tree holds and matches whole pages of two ids, and every
+/// page of an entry is one whole hash: the page that lies across two
+/// blocks of an odd count of tokens holds the first's. So a match ends
+/// where a block ends, and the engine's count of it, the matched ids over
+/// the block's size, is the blocks two prompts share, at every depth.
+#[test]
+fn a_block_of_an_odd_count_of_tokens_is_matched_by_its_whole_blocks() {
+    let sent = [1, 2, 3, 4, 5];
+    for size in [3_usize, 5, 7] {
+        let block = u32::try_from(size).expect("a few tokens");
+        let entry = |hashes: &[u64]| entry_of((hashes, block, TOKENS), 5, 16).expect("five blocks");
+        let tree = SentTrees::default().token_tree(MODEL);
+        let whole = entry(&sent);
+        assert_eq!(whole.len(), (5 * size).next_multiple_of(SentTrees::PAGE));
+        tree.insert_tokens(&whole, "http://worker-0:8000");
+        for shared in 0..=sent.len() {
+            // A prompt alike for its first `shared` blocks, and another
+            // from there on.
+            let mut next = sent;
+            for hash in &mut next[shared..] {
+                *hash += 100;
+            }
+            let found = tree.match_prefix_with_counts(&entry(&next));
+            let blocks = found.matched_token_count / size;
+            assert_eq!(blocks, shared, "blocks of {size}");
         }
     }
 }

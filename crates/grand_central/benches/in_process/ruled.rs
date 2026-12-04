@@ -36,6 +36,14 @@
 //! is the list's first worker: the rule is asked of it and of the next
 //! one, which is the request's place.
 //!
+//! `--entry place_ruled_kept` and `--entry place_but_first_kept`: the
+//! entry each is named for, with a cell lent beside the rule
+//! ([`RuleCell`]) in a pair's cell and an encode request's. The run's
+//! first request asks the rule of both lists, and every later one reads
+//! the cell. What a kept verdict spares a request is the named entry's
+//! count less this one's. A single request's cell lends no cell: its
+//! count is the named entry's.
+//!
 //! A single request's cell, a pair's and an encode request's take both
 //! entries. An encode request's rule is its pair's: it is asked of the
 //! prefills and of the decodes, and of no encoder. An encode request's
@@ -56,7 +64,7 @@ use std::sync::{
     OnceLock,
 };
 
-use smg_grand_central::engine::WorkerRule;
+use smg_grand_central::engine::{RuleCell, WorkerRule};
 use smg_worker::identity::basic::Worker;
 
 use super::Run;
@@ -77,9 +85,37 @@ pub(super) const ALONE: &str = "place_alone";
 /// the first worker of each list and no other.
 pub(super) const BUT_FIRST: &str = "place_but_first";
 
+/// The word of `--entry` that asks [`ENTRY`]'s call with a cell lent
+/// beside its rule.
+pub(super) const KEPT: &str = "place_ruled_kept";
+
+/// The word of `--entry` that asks [`BUT_FIRST`]'s call with a cell lent
+/// beside its rule.
+pub(super) const BUT_FIRST_KEPT: &str = "place_but_first_kept";
+
 /// Whether `entry` asks the one call with a route's rule stated.
 pub(super) fn names(entry: &str) -> bool {
-    matches!(entry, ENTRY | HELD | ALONE | BUT_FIRST)
+    matches!(
+        entry,
+        ENTRY | HELD | ALONE | BUT_FIRST | KEPT | BUT_FIRST_KEPT
+    )
+}
+
+/// The cell a pair's cell or an encode request's lends beside its rule,
+/// where the run's entry lends one.
+pub(super) type Kept = Option<&'static RuleCell>;
+
+/// Whether `run`'s requests lend a cell beside their rule ([`KEPT`],
+/// [`BUT_FIRST_KEPT`]).
+fn lends_a_cell(run: &Run) -> bool {
+    matches!(run.entry.as_str(), KEPT | BUT_FIRST_KEPT)
+}
+
+/// The cell `run`'s requests lend beside their rule, where they lend one
+/// ([`lends_a_cell`]): one for the one fleet the run builds. Each call
+/// makes a cell, and a run's cell calls it once.
+pub(super) fn kept(run: &Run) -> Kept {
+    lends_a_cell(run).then(|| &*Box::leak(Box::new(RuleCell::new())))
 }
 
 /// Whether this run's rule refuses each list's first worker alone
@@ -89,6 +125,10 @@ static FIRST_OUT: AtomicBool = AtomicBool::new(false);
 /// Whether this run's rule takes the prefills behind the first alone
 /// ([`ALONE`]).
 static PREFILLS: AtomicBool = AtomicBool::new(false);
+
+/// Whether this run lends a cell beside its rule ([`KEPT`],
+/// [`BUT_FIRST_KEPT`]).
+static LENT: AtomicBool = AtomicBool::new(false);
 
 /// Whether this run's requests state a rule: what the result line's word
 /// says.
@@ -106,7 +146,9 @@ pub(super) fn stated(run: &Run) -> bool {
         LAST.get_or_init(|| format!("-{:04}:8000", run.workers - 1));
     }
     PREFILLS.store(run.entry == ALONE, Ordering::Relaxed);
-    FIRST_OUT.store(run.entry == BUT_FIRST, Ordering::Relaxed);
+    let but_first = matches!(run.entry.as_str(), BUT_FIRST | BUT_FIRST_KEPT);
+    FIRST_OUT.store(but_first, Ordering::Relaxed);
+    LENT.store(lends_a_cell(run), Ordering::Relaxed);
     STATED.store(stated, Ordering::Relaxed);
     stated
 }
@@ -143,12 +185,19 @@ pub(super) fn admits(stated: bool) -> Option<WorkerRule<'static>> {
 
 /// The result line's word for a run that states a rule.
 pub(super) fn word() -> Option<&'static str> {
+    let lent = LENT.load(Ordering::Relaxed);
     let word = if FIRST_OUT.load(Ordering::Relaxed) {
-        " entry=place_but_first"
+        if lent {
+            " entry=place_but_first_kept"
+        } else {
+            " entry=place_but_first"
+        }
     } else if PREFILLS.load(Ordering::Relaxed) {
         " entry=place_alone"
     } else if LAST.get().is_some() {
         " entry=place_held"
+    } else if lent {
+        " entry=place_ruled_kept"
     } else {
         " entry=place_ruled"
     };

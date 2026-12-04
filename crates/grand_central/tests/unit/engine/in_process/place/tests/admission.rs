@@ -563,9 +563,12 @@ fn beside(name: &str, other: &str) -> &'static InProcess {
 
 /// Round robin's roads, each by a name and a maker of fresh engines: the
 /// preset as it ships, whose plain request is a place, the preset with
-/// `least-load` behind its picker, which a whole decision decides, and
-/// the preset beside a profile whose picker keeps no order.
-fn turning() -> [(&'static str, Fresh); 3] {
+/// `least-load` behind its picker, which a whole decision decides, the
+/// preset beside a profile whose picker keeps no order, and the preset
+/// with the scorer that only scores behind its picker. The rotation reads
+/// no score, so that scorer is left unasked and the plain request is a
+/// place again.
+fn turning() -> [(&'static str, Fresh); 4] {
     fn scoring() -> InProcess {
         let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
         document.generation = 1;
@@ -582,6 +585,21 @@ fn turning() -> [(&'static str, Fresh); 3] {
     fn beside_a_draw() -> &'static InProcess {
         beside("round_robin", "random")
     }
+    fn costing() -> InProcess {
+        let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
+        document.generation = 1;
+        let cost = r#"{"least-cost":{"terms":{"load.waiting_uncached_tokens":1},
+            "unreported":"missing-as-zero"}}"#;
+        let profile = document.profiles.get_mut("round_robin");
+        let profile = profile.expect("the preset's profile");
+        profile
+            .score
+            .push(serde_json::from_str(cost).expect("a scorer"));
+        engine_of(&document)
+    }
+    fn costed() -> &'static InProcess {
+        hosted(costing())
+    }
     let alone = |engine: &InProcess| {
         matches!(
             engine.spec().place_for(MODEL, Phase::Single),
@@ -590,10 +608,12 @@ fn turning() -> [(&'static str, Fresh); 3] {
     };
     assert!(alone(&preset("round_robin")), "the preset is a place");
     assert!(!alone(&scoring()), "a profile that scores is no place");
+    assert!(alone(&costing()), "a scorer left unasked leaves a place");
     [
         ("the preset", || hosted(preset("round_robin"))),
         ("the preset with a scorer", scored),
         ("the preset beside a draw", beside_a_draw),
+        ("the preset with a scorer left unasked", costed),
     ]
 }
 
@@ -1109,10 +1129,12 @@ fn a_ruled_first_attempt_and_a_ruled_retry_turn_one_rotation_of_their_workers() 
 /// the request's own id on its binding, a request with no rule and one
 /// whose rule refuses the second of four workers are each placed with no
 /// value named. With a scorer behind the picker a whole decision decides
-/// both, and each placement names the request's id.
+/// both, and each placement names the request's id. With the scorer that
+/// only scores behind it, which the rotation leaves unasked, each is one
+/// pick again and names no value.
 #[test]
 fn a_request_held_to_its_rules_workers_is_one_pick_where_its_place_is() {
-    fn keyed_by_id(scored: bool) -> &'static InProcess {
+    fn keyed_by_id(scorer: Option<&str>) -> &'static InProcess {
         let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
         document.generation = 1;
         let rid = KeySourceSpec {
@@ -1123,17 +1145,23 @@ fn a_request_held_to_its_rules_workers_is_one_pick_where_its_place_is() {
             sources: vec![rid],
             strip_lineage: false,
         });
-        if scored {
+        if let Some(scorer) = scorer {
             let profile = document.profiles.get_mut("round_robin");
-            profile
-                .expect("the preset's profile")
-                .score
-                .push("least-load".into());
+            let scorer = serde_json::from_str(scorer).expect("a scorer");
+            profile.expect("the preset's profile").score.push(scorer);
         }
         hosted(engine_of(&document))
     }
-    for scored in [false, true] {
-        let engine = keyed_by_id(scored);
+    let cost = r#"{"least-cost":{"terms":{"load.waiting_uncached_tokens":1},
+        "unreported":"missing-as-zero"}}"#;
+    let roads = [
+        (None, false),
+        (Some(r#""least-load""#), true),
+        (Some(cost), false),
+    ];
+    for (scorer, scored) in roads {
+        let engine = keyed_by_id(scorer);
+        let said = scorer.unwrap_or("no scorer");
         let list = pool(4);
         let members = PublishedList::new(Arc::clone(&list));
         let second = worker_id(list[1].as_ref());
@@ -1146,13 +1174,13 @@ fn a_request_held_to_its_rules_workers_is_one_pick_where_its_place_is() {
             };
             let placement = engine.place(&request).expect("a placement");
             let refused = admits.is_some() && placement.id() == second;
-            assert!(!refused, "scored {scored}: the rule refuses the second");
+            assert!(!refused, "{said}: the rule refuses the second");
             placement.routing_key.map(str::to_owned)
         };
         let id = scored.then(|| "request-1".to_owned());
         for _ in 0..4 {
-            assert_eq!(named(None), id, "no rule, scored {scored}");
-            assert_eq!(named(Some(&admits)), id, "a rule, scored {scored}");
+            assert_eq!(named(None), id, "no rule, {said}");
+            assert_eq!(named(Some(&admits)), id, "a rule, {said}");
         }
     }
 }

@@ -508,13 +508,18 @@ async fn session(
     // session leaves. The pages' leases are restored through it before
     // the Welcome leaves, a step at a time: the thread is let go between
     // two. A session a newer one replaced restores nothing from there on:
-    // it is asked ahead of each step.
+    // it is asked ahead of each step. The pages' pins follow the leases,
+    // a step at a time too.
     let mut hand = shared.hand(gateway);
-    let mut leases_restored = 0_u32;
+    let (mut leases_restored, mut pins_restored) = (0_u32, 0_u32);
     if let Some(pages) = pages.as_ref().filter(|_| !seat.replaced()) {
         hand.release_unlisted(pages);
         for step in pages.steps().take_while(|_| !seat.replaced()) {
             leases_restored += hand.restored(step, now);
+            tokio::task::yield_now().await;
+        }
+        for step in pages.pin_steps().take_while(|_| !seat.replaced()) {
+            pins_restored += hand.pinned(step, now);
             tokio::task::yield_now().await;
         }
     }
@@ -543,9 +548,8 @@ async fn session(
         dispatch_ttl_ms: millis(DISPATCH_TTL),
         grace_period_ms: millis(seat.grace()),
         leader_poll_ms: millis(LEADER_POLL),
-        // No pin is restored: a page's pins are read past.
         leases_restored,
-        pins_restored: 0,
+        pins_restored,
         vetoes_restored: u32::try_from(vetoes_restored).unwrap_or(u32::MAX),
     };
     answers
@@ -561,8 +565,13 @@ async fn session(
         vetoes_restored,
         leases = pages.as_ref().map_or(0, Pages::leases),
         leases_restored,
+        pins = pages.as_ref().map_or(0, Pages::pins),
+        pins_restored,
         "a gateway is welcomed"
     );
+    // The pages' lists leave here, the leases' and the pins': the restore
+    // read them last, and the session lives on while its gateway stays.
+    drop(pages);
     // The document the gateway's own engine decides under, behind the
     // Welcome and under its read of the fence, whatever number the Hello
     // states: no generation was pushed on this session yet.

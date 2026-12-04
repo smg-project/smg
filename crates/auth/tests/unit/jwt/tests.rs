@@ -2,7 +2,7 @@ use jsonwebtoken::{encode, errors::ErrorKind, EncodingKey, Header};
 use serde_json::json;
 
 use super::{
-    test_support::{now, token, validator, validator_over, ISSUER},
+    test_support::{now, test_jwk, token, token_for_kid, validator, validator_over, ISSUER},
     *,
 };
 use crate::jwks::test_support::discovery_server;
@@ -20,6 +20,46 @@ fn test_audience_contains() {
 
     let none = Audience::None;
     assert!(!none.contains("anything"));
+}
+
+/// A token names the audience and the issuer it is checked against: one that
+/// leaves either claim out is refused, as one naming another is.
+#[tokio::test]
+async fn a_token_without_its_audience_or_issuer_is_rejected() {
+    let validator = validator().await;
+
+    let mut taken = Vec::new();
+    for claim in ["aud", "iss"] {
+        let partial = test_support::token_without(claim);
+        match validator.validate(&partial).await {
+            Ok(_) => taken.push(claim),
+            Err(err) => assert!(
+                matches!(
+                    &err,
+                    JwtValidatorError::DecodeFailed(e)
+                        if matches!(e.kind(), ErrorKind::MissingRequiredClaim(missing) if missing == claim)
+                ),
+                "expected MissingRequiredClaim({claim}), got {err:?}"
+            ),
+        }
+    }
+    assert!(
+        taken.is_empty(),
+        "tokens taken without the claims {taken:?}"
+    );
+}
+
+/// A token that carries the configured audience and issuer is taken, its
+/// subject, issuer and role read from its claims.
+#[tokio::test]
+async fn a_token_with_its_audience_and_issuer_is_taken() {
+    let validator = validator().await;
+
+    let validated = validator.validate(&token(None)).await.unwrap();
+
+    assert_eq!(validated.subject, "alice");
+    assert_eq!(validated.issuer, ISSUER);
+    assert_eq!(validated.role, Role::Admin);
 }
 
 #[tokio::test]
@@ -70,7 +110,8 @@ async fn a_token_of_another_algorithm_naming_an_unusable_key_reads_the_mismatch(
     let mut header = Header::new(Algorithm::HS256);
     header.kid = Some("oct-1".to_string());
     let claims = json!({ "iss": ISSUER, "aud": "smg", "sub": "alice", "exp": now() + 3600 });
-    let token = encode(&header, &claims, &EncodingKey::from_secret(b"secret")).unwrap();
+    let key = EncodingKey::from_secret(b"secret").unwrap();
+    let token = encode(&header, &claims, &key).unwrap();
 
     let err = validator.validate(&token).await.unwrap_err();
 
@@ -103,5 +144,29 @@ async fn no_validator_is_built_on_a_discovery_document_for_another_issuer() {
                 if configured == &origin && discovered == ISSUER
         ),
         "{err:?}"
+    );
+}
+
+/// A JWKS containing an unknown key type still loads and validates usable
+/// sibling keys, while failing closed with `ValidationFailed` on tokens naming
+/// the unknown key.
+#[tokio::test]
+async fn a_key_set_with_an_unknown_key_type_still_validates_usable_siblings() {
+    let validator = validator_over(vec![
+        test_jwk(),
+        json!({ "kty": "AKP", "kid": "pq-1", "alg": "RS256" }),
+    ])
+    .await;
+
+    let validated = validator.validate(&token(None)).await.unwrap();
+    assert_eq!(validated.subject, "alice");
+
+    let err = validator
+        .validate(&token_for_kid("pq-1", None))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, JwtValidatorError::ValidationFailed(msg) if msg.contains("AKP")),
+        "expected ValidationFailed naming AKP, got {err:?}"
     );
 }

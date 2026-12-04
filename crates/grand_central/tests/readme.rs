@@ -10,7 +10,7 @@
 //! decisions and the metrics, `docs/presets.md` the page of the presets and
 //! `docs/benchmarks.md` the page of the benchmarks and their gates, each
 //! cut out and held the same way. `REFERENCE.md` holds the rest of the
-//! detail. Sixteen things are read:
+//! detail. Seventeen things are read:
 //!
 //! - every fenced `yaml` block of a page is a whole policy document: it
 //!   parses, and the stock catalog validates it (a fragment is fenced as
@@ -70,6 +70,10 @@
 //!   them and passes one that stands at a bound, and the reading of a
 //!   page's blocks, headings and links is held to short texts the same
 //!   way;
+//! - each page of the crate, the reference and every page under `docs/`
+//!   too, holds one sentence a source row in its paragraphs and its list
+//!   items. A renderer joins the rows, and two changes to a paragraph meet
+//!   only in a sentence both turn;
 //! - every link of the twelve pages to a path of the checkout resolves, and
 //!   a link that names a heading names one its page holds;
 //! - each command the README shows names what the checkout holds: this
@@ -154,8 +158,8 @@ const BENCHMARKS_DOCUMENTS: usize = 0;
 const README_COMMANDS: usize = 4;
 
 /// The documents the pages show refused: two stand on the guarantees page
-/// and three on the policy spec's page.
-const REFUSALS: usize = 5;
+/// and four on the policy spec's page.
+const REFUSALS: usize = 6;
 
 /// The flags the standalone binary declares, at the least: a walk that
 /// finds fewer has lost the shape of a source file, and a change that
@@ -945,9 +949,9 @@ fn the_worker_rows_page_states_the_bounds_of_its_table_as_the_crate_holds_them()
             table.join("\n")
         ));
     }
-    // The weights a row is charged by the store's measure: each sentence
-    // whole, at its line's end. A number, a unit or a condition that moves
-    // fails it.
+    // The weights a row is charged by the store's measure: each text whole,
+    // at the end of a list item, which is read with the lines that continue
+    // it. A number, a unit or a condition that moves fails it.
     let weights = [
         format!(
             "Its numbers weigh {} bytes, and each text it counts weighs its bytes and {} more.",
@@ -965,11 +969,20 @@ fn the_worker_rows_page_states_the_bounds_of_its_table_as_the_crate_holds_them()
             grouped(WorkerFacts::PRIORITY),
             grouped(WorkerFacts::DRAIN_WINDOW)
         ),
+        format!(
+            "- A row that states the HTTP version its worker answered weighs {} bytes more.",
+            grouped(WorkerFacts::HTTP_VERSION)
+        ),
     ];
+    let items: Vec<String> = prose(&page)
+        .into_iter()
+        .filter(|read| read.item)
+        .map(|read| format!("- {}", read.text))
+        .collect();
     lost.extend(
         weights
             .into_iter()
-            .filter(|said| !page.lines().any(|line| line.ends_with(said.as_str()))),
+            .filter(|said| !items.iter().any(|item| item.ends_with(said.as_str()))),
     );
     assert!(
         lost.is_empty(),
@@ -1163,6 +1176,12 @@ fn fence(line: &str) -> Option<&str> {
     line.trim().strip_prefix("```").map(str::trim)
 }
 
+/// Whether a trimmed line outside a fenced block is no prose: an empty
+/// line, a heading, a table's row or a mark.
+fn no_prose(line: &str) -> bool {
+    line.is_empty() || line.starts_with('#') || line.starts_with('|') || line.starts_with("<!--")
+}
+
 /// The page's prose: its paragraphs and its list items, in its order. A
 /// fenced block, a table's row, a heading and a mark are no prose. A list
 /// item is read by itself, with the lines that continue it.
@@ -1176,13 +1195,7 @@ fn prose(page: &str) -> Vec<Prose> {
         if fence {
             fenced = !fenced;
         }
-        let no_prose = fenced
-            || line.is_empty()
-            || fence
-            || line.starts_with('#')
-            || line.starts_with('|')
-            || line.starts_with("<!--");
-        if no_prose {
+        if fenced || fence || no_prose(line) {
             read.extend(open.take());
         } else if let Some(text) = item(line) {
             read.extend(open.replace(Prose {
@@ -1257,6 +1270,28 @@ fn sentences(plain: &str) -> Vec<usize> {
         }
     }
     sentences
+}
+
+/// The rows of a page's prose that hold more than one sentence, each with
+/// its line. A row is one source line of a paragraph or of a list item.
+fn crowded_rows(page: &str) -> Vec<String> {
+    let mut crowded = Vec::new();
+    let mut fenced = false;
+    for (at, line) in page.lines().enumerate() {
+        let fence = fence(line).is_some();
+        let line = line.trim();
+        if fence {
+            fenced = !fenced;
+        }
+        if fenced || fence || no_prose(line) {
+            continue;
+        }
+        let held = sentences(&plain(item(line).unwrap_or(line))).len();
+        if held > 1 {
+            crowded.push(format!("line {}: a row of {held} sentences", at + 1));
+        }
+    }
+    crowded
 }
 
 /// The filler words a plain text holds, each as a whole word.
@@ -1646,6 +1681,58 @@ fn the_bounds_refuse_a_text_over_each_of_them() {
         row_cells("| `on\\|off` | a bar of its own |"),
         ["`on\\|off`", "a bar of its own"],
         "a bar behind a backslash is the cell's own"
+    );
+}
+
+/// Each page of the crate holds one sentence a source row, so two changes
+/// to a paragraph meet only in a sentence both turn. The walk is held to
+/// short texts of its own first.
+#[test]
+fn each_row_of_a_pages_prose_holds_one_sentence() {
+    assert_eq!(
+        crowded_rows("One row. It holds two.\n\n- An item's row. It holds two.\n"),
+        [
+            "line 1: a row of 2 sentences",
+            "line 3: a row of 2 sentences"
+        ],
+        "two sentences on a row"
+    );
+    assert_eq!(
+        crowded_rows("- A link reads as its text. [`best`](stages.md#best) has the rule.\n"),
+        ["line 1: a row of 2 sentences"],
+        "a code span in a link's text starts a sentence"
+    );
+    let laid = crowded_rows(
+        "One row.\nIt holds one.\n\n- An item's row.\n  It holds one.\n\n```text\nA block. It is no prose.\n```\n\n| A cell. It is no prose. |\n",
+    );
+    assert!(
+        laid.is_empty(),
+        "a sentence a row, and what is no prose: {laid:?}"
+    );
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut pages = vec![readme(), reference()];
+    let docs = fs::read_dir(root.join("docs")).expect("the docs folder is readable");
+    for entry in docs {
+        let path = entry.expect("a docs entry is readable").path();
+        if path.extension().is_some_and(|kind| kind == "md") {
+            pages.push(path);
+        }
+    }
+    pages.sort();
+    let mut crowded = Vec::new();
+    for path in pages {
+        let page = fs::read_to_string(&path).expect("a page of the crate is readable");
+        let name = path.strip_prefix(root).unwrap_or(&path).display();
+        crowded.extend(
+            crowded_rows(&page)
+                .into_iter()
+                .map(|row| format!("{name}: {row}")),
+        );
+    }
+    assert!(
+        crowded.is_empty(),
+        "a row of a page's prose holds one sentence: end the row where the sentence ends:\n{}",
+        crowded.join("\n")
     );
 }
 
