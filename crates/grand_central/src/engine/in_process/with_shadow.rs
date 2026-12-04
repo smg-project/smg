@@ -27,8 +27,9 @@
 //! that one find: the shadow profile runs at the place the live decision
 //! kept ([`Engine::shadow_kept`]). A document's check refuses a shadow
 //! profile that reads who holds a prompt there, so such a shadow is named
-//! no rows. It refuses a profile that reads a ring there too, so such a
-//! shadow is lent none.
+//! no rows. The document's one profile that reads a ring may be a
+//! binding's shadow: it is lent the ring and stated its own place inside
+//! its run, as under one binding ([`RequestMaker::shadow_ring`]).
 //!
 //! **Inside a lent placement map.** A head of the map stands by the live
 //! profile's test of the rows named for it, whatever the profile's sample
@@ -158,6 +159,9 @@ struct ShadowByRequest<'a> {
     /// The rows the request is named its holders from, by its own word
     /// ([`Engine::names_holders`]), as under the model's two other words.
     rows: u16,
+    /// What the request lends a shadow profile alone
+    /// ([`RequestMaker::shadow_ring`]).
+    lends: records::with_shadow::Lends<'a>,
     outcome: &'a mut Shadow,
 }
 
@@ -179,8 +183,10 @@ impl WholeDecision for ShadowByRequest<'_> {
         facts: &mut RequestFacts<'_>,
         cx: &Constraints<'_>,
     ) -> Decision {
-        let (decided, outcome) =
-            records::with_shadow::decide_by_request(engine, records, workers, live, facts, cx);
+        let lends = self.lends;
+        let (decided, outcome) = records::with_shadow::decide_by_request(
+            engine, records, workers, live, facts, cx, lends,
+        );
         *self.outcome = outcome;
         decided
     }
@@ -415,9 +421,12 @@ fn by_request(
     now: Instant,
     rows: u16,
 ) -> (Decision, Option<Shadowed>) {
+    let spec = &own.document.spec;
     let mut outcome = Shadow::NotDue;
+    let lends = |shadow| maker.shadow_ring(spec, shadow);
     let whole = ShadowByRequest {
         rows,
+        lends: &lends,
         outcome: &mut outcome,
     };
     let decision = single::decide(own, request, members, maker, late, loads, now, whole);

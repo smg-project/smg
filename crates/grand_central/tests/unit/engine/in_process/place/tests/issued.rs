@@ -630,3 +630,119 @@ fn an_answer_whose_request_was_issued_no_id_stands_as_it_was() {
     assert!(!picked.tells_end(), "an answer of the host's own pick");
     assert_eq!(picked.issued_session(), None);
 }
+
+/// A spec of two bindings that each issue an id under a block of sources,
+/// one header each. A prompt of eight token ids or more keys by
+/// [`LONG_HEADER`], and every other request by [`HEADER`].
+fn two_blocks() -> PolicySpec {
+    let text = r#"{
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": { "headers": ["x-session-id", "x-long-session"] },
+        "profiles": { "turns": { "filter": ["healthy"], "pick": "round-robin" } },
+        "bindings": [
+            { "match": { "prompt_tokens": { "min": 8 } }, "profile": "turns",
+              "routing_key": { "sources": [{ "header": "x-long-session" }] },
+              "sessions": { "inflight_cap": 65535, "issue_session_id": true } },
+            { "profile": "turns",
+              "routing_key": { "sources": [{ "header": "x-session-id" }] },
+              "sessions": { "inflight_cap": 65535, "issue_session_id": true } }
+        ]
+    }"#;
+    serde_json::from_str(text).expect("the spec parses")
+}
+
+/// Where a request of `tokens` with `headers` went, the routing key its
+/// placement names, and the header its answer says an issued id goes back
+/// under. Its host lends it `issued`.
+fn went_by_size(
+    stated: &Stated<'_>,
+    tokens: &'static [u32],
+    headers: &dyn HeaderRead,
+    issued: &IssuedSession<'_>,
+) -> (usize, Option<String>, Option<String>) {
+    let mut request = PlaceRequest {
+        headers,
+        issued_session: Some(issued),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(stated.members.lent()))
+    };
+    request.prompt.tokens = Some(tokens);
+    let mut placement = stated.engine.place(&request).expect("a placement");
+    placement.sent(Side::Single);
+    let at = stated
+        .list
+        .iter()
+        .position(|worker| Arc::ptr_eq(worker, &placement.worker));
+    let key = placement.routing_key.map(str::to_owned);
+    let worker = Arc::clone(&placement.worker);
+    let answer = Placed::by_engine(worker, None, placement.routing_key).issuing(issued);
+    let header = answer.issued_session_header().map(str::to_owned);
+    (at.expect("a worker of the list"), key, header)
+}
+
+/// An id is issued beside a match on a fact of the request too, under the
+/// block of sources of the binding that takes the request. A host that
+/// keys a request by the request's own binding and issues ids takes such a
+/// spec: two bindings that each issue an id behind one header of their
+/// own, the first for the long prompts. A long request that brings no key
+/// is issued an id that goes back under the long binding's header, and a
+/// short one under the other's. Each id is held under its own binding: a
+/// request that brings it back under that binding's header follows its pin
+/// and is issued nothing. Under the other binding's header it is no key of
+/// the request, which is issued an id of its own.
+#[test]
+fn an_id_is_issued_under_the_block_of_the_binding_that_takes_the_request() {
+    let catalog = StageRegistry::builtin()
+        .keying_by_binding()
+        .issuing_session_ids();
+    let spec = AppliedSpec::validate_in(&two_blocks(), &catalog, &[]);
+    let engine = hosted(InProcess::new(spec.expect("the document validates")));
+    let list = pool(8);
+    let members = PublishedList::new(Arc::clone(&list));
+    let stated = Stated {
+        engine,
+        list: &list,
+        members: &members,
+        request_id: None,
+    };
+    // A request that brings no key, of each size.
+    let mut sessions = Vec::new();
+    for (tokens, header, own_id) in [
+        (LONG, LONG_HEADER, "request-1"),
+        (SHORT, HEADER, "request-2"),
+    ] {
+        let own = [(OWN, own_id)];
+        let issued = IssuedSession::over(&own, OWN);
+        let (home, key, back) = went_by_size(&stated, tokens, &own, &issued);
+        let id = issued.id().expect("an issued id").to_owned();
+        assert_eq!(key.as_deref(), Some(id.as_str()), "{header}: the key");
+        assert_eq!(back.as_deref(), Some(header), "the taking binding's");
+        sessions.push((tokens, header, id, home));
+    }
+    assert_eq!(pins(engine), 2, "a pin an id");
+    for (tokens, header, id, home) in &sessions {
+        // Brought back under its own binding's header, at any turn.
+        for turn in 0..3 {
+            let brought = [(*header, id.as_str()), (OWN, "a-later-request")];
+            let issued = IssuedSession::over(&brought, OWN);
+            let (at, key, back) = went_by_size(&stated, tokens, &brought, &issued);
+            assert_eq!(at, *home, "turn {turn}: {id} follows its pin");
+            assert_eq!(key.as_deref(), Some(id.as_str()), "turn {turn}");
+            assert_eq!((issued.id(), back), (None, None), "a key it brought");
+        }
+        // Under the other binding's header it is no source of this one.
+        let other = if *header == HEADER {
+            LONG_HEADER
+        } else {
+            HEADER
+        };
+        let own_id = format!("later-under-{other}");
+        let brought = [(other, id.as_str()), (OWN, own_id.as_str())];
+        let issued = IssuedSession::over(&brought, OWN);
+        let (_, key, back) = went_by_size(&stated, tokens, &brought, &issued);
+        let own = issued.id().expect("an id of its own").to_owned();
+        assert_ne!(&own, id, "{header}");
+        assert_eq!(key.as_deref(), Some(own.as_str()), "{header}");
+        assert_eq!(back.as_deref(), Some(*header), "{header}");
+    }
+}

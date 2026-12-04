@@ -815,8 +815,14 @@ In this build a spec that states one of the four is refused where it also holds 
 | A `routing_key` with a target source, in any host. | `bindings[N].routing_key.sources[M].target` |
 | A binding with `sessions` whose key another binding of the same requests does not name, in a host whose catalog does not say `keying_by_binding`. | `bindings[N].sessions` |
 | A binding whose `shadow` profile has `prefix-affinity` or `warmup-slice`. | `bindings[N].shadow` |
-| A profile with `consistent-hash`. | `profiles.NAME` |
+| A profile with `consistent-hash` and no `prefix_tokens`. | `profiles.NAME` |
+| A second profile with `consistent-hash`. | `profiles.NAME`, the later name |
 | A second profile with `prefix-affinity` or `warmup-slice` for one model's requests, which reads rows of its own, in a host whose catalog does not say `asking_by_placing_calls`. | `bindings[N].profile` or `bindings[N].profiles.single`, the later binding |
+
+Such a spec holds one profile that reads a hash ring, by a prompt's heads: `consistent-hash` with `prefix_tokens`.
+It is counted over the whole spec, named by a binding or not, where the profiles that read who holds a prompt are counted over one model's requests.
+Every request of a model that can take the ring's profile is stated its heads' places on the ring.
+A request that another profile decides reads none of them.
 
 Such a spec holds its profiles that read who holds a prompt by model.
 Bindings of models that share no id can each name one.
@@ -936,6 +942,7 @@ In this build such a spec is refused where it holds one of these:
 |---|---|
 | A `pd-pair` or `epd` binding, in the standalone service. | `bindings[N].plan` |
 | A side of either plan whose profile holds `prefix-affinity` or `warmup-slice`. | `bindings[N].profiles.prefill`, `bindings[N].profiles.decode` or `bindings[N].profiles.encode` |
+| A side of either plan whose profile holds `consistent-hash`, or such a side of either plan's `canary`. | `bindings[N].profiles.prefill`, `bindings[N].profiles.decode` or `bindings[N].profiles.encode`, or the same side under `bindings[N].canary` |
 | A `pd-pair` or `epd` binding that says `override: allowed`. | `bindings[N].override` |
 | A `pd-pair` or `epd` binding with a `routing_key`, in any host. | `bindings[N].routing_key` |
 | An `epd` binding with a `canary`, in any host. | `bindings[N].canary` |

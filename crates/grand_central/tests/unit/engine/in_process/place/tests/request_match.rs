@@ -6,6 +6,7 @@ use super::*;
 use crate::engine::{framework::InTheWay, view::fingerprint};
 
 mod keys;
+mod rings;
 mod sessions;
 mod shadows;
 

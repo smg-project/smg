@@ -329,6 +329,7 @@ Every host refuses these things beside such a field, on a binding of either plan
 They are a side that reads who holds a prompt, `override: allowed`, a routing key and a shadow.
 A routing key is refused since no case of this build holds a pair's two decisions to one key read by its own binding's sources, and a shadow since a pair's sides ask their shadows of the model alone.
 An `epd` binding's `canary` is refused there too: no encode request's pair is decided under one beside such a field yet.
+A side whose profile reads the hash ring is refused there too, the binding's own and its canary's: what answers the ring's question for such a model names no profile of a side.
 
 A binding of either plan matches by a tenant or a band under a host that states that fact, as a binding of one profile does.
 A sessions rule stands on a binding of either plan: each of a pair's decisions reads the rule of the binding its request takes, and so does an encode request's pass.
@@ -5004,8 +5005,8 @@ It is bounded by the tree's size bound and the time between two eviction passes.
 
 ### What is missing, part by part
 
-- Bindings by a fact of the request: its prompt size, tenant, priority or a header (`match.prompt_tokens`, `match.tenant`, `match.priority`, `match.header`): built where no profile of the document reads a hash ring, no shadow names a profile that reads who holds a prompt, no routing key names a target source, and the profiles that read who holds a prompt for one model's requests are named the same rows, or read rows of their own in a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), which keeps a table of holders for each;
-  built under the `pd-pair` plan and the `epd` plan too, by any of those fields in a host's own process, where the bindings one model's requests can take state one plan, one decode profile, one encode profile, one overload block and one set of labels and no side of the plan reads who holds a prompt;
+- Bindings by a fact of the request: its prompt size, tenant, priority or a header (`match.prompt_tokens`, `match.tenant`, `match.priority`, `match.header`): built where one profile of the document at most reads a hash ring, and that one by a prompt's heads, no shadow names a profile that reads who holds a prompt, no routing key names a target source, and the profiles that read who holds a prompt for one model's requests are named the same rows, or read rows of their own in a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), which keeps a table of holders for each;
+  built under the `pd-pair` plan and the `epd` plan too, by any of those fields in a host's own process, where the bindings one model's requests can take state one plan, one decode profile, one encode profile, one overload block and one set of labels and no side of the plan reads who holds a prompt or a hash ring;
   a `pd-pair` binding's `canary` stands there, where those bindings name one decode profile for a canary's pairs, a binding that names no canary its own;
   not built: a plan of several sides beside such a field through a served controller, a routing key, a shadow or `override: allowed` on a binding of such a plan there, a `canary` on an `epd` binding there, and a decode profile or an encode profile chosen by the request;
   a document that states such a field beside one of those is refused as not in this build, by the path of what stands beside it;

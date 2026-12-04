@@ -940,6 +940,39 @@ impl Engine {
         None
     }
 
+    /// The profiles a request of `phase` for `model` is placed by on a
+    /// lent ring where no one binding takes the model's every request
+    /// ([`Self::ring_profiles`]'s miss): the first profile that reads a
+    /// ring among the bindings a request of the model can take
+    /// ([`Self::takers`]). The validator leaves a document that matches by
+    /// a request one profile that reads a ring, and refuses it on a
+    /// pair's side: no decode profile stands beside the answer. It is the
+    /// model's answer and no request's own: a request another of those
+    /// bindings takes is stated the same places, and its profile reads
+    /// none. Neither profile where none of those bindings reads a ring,
+    /// under a document that states no request field, and for a model no
+    /// binding names.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn asked_ring(&self, model: &str, phase: Phase) -> super::RingProfiles {
+        // Under a document that states no request field the miss is a
+        // model no binding names: it pays this one test, and no binding
+        // is walked for it.
+        if !self.matches_requests() {
+            return (None, None);
+        }
+        let reads = |index: &u16| {
+            let needs = self.profile_needs.get(usize::from(*index));
+            needs.is_some_and(|needs| needs.ring)
+        };
+        let mut takers = self.takers(model, phase);
+        let found = takers.find_map(|(entry, _)| {
+            let own = profile_index(&entry.binding, phase);
+            own.filter(reads)
+        });
+        (found.map(usize::from), None)
+    }
+
     /// Whether the request of `facts` is named who holds its prompt, under
     /// a document a binding of which matches by a fact of the request: a
     /// binding of the request's phase reads the holders, and the profile

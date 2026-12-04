@@ -116,8 +116,10 @@ pub(crate) fn decide(
 /// No shadow is due where the binding names none, where its canary took
 /// the request, and where no binding took it. A document's check refuses
 /// a shadow profile that reads who holds a prompt beside such a match, so
-/// a shadow there is named no rows of its own. It refuses a profile that
-/// reads a ring there too, so a shadow is lent none ([`Lends`]).
+/// a shadow there is named no rows of its own. `lends` is what the request
+/// lends a shadow profile alone ([`Lends`]): the document's one profile
+/// that reads a ring may be a binding's shadow, and is stated its own
+/// place inside its run as under one binding.
 ///
 /// Every worker's record is written, as [`decide`] writes it, for a
 /// request whose binding names no shadow too: the word is its model's.
@@ -128,10 +130,11 @@ pub(crate) fn decide_by_request(
     live: &Live<'_>,
     facts: &mut RequestFacts<'_>,
     cx: &Constraints<'_>,
+    lends: Lends<'_>,
 ) -> (Decision, Shadow) {
     facts.now_micros = live.now_micros;
     // The binding and its word are the live decision's to find.
-    let unfound: (u32, ShadowRows, Lends<'_>) = (u32::MAX, ShadowRows::Apart, &|_| None);
+    let unfound = (u32::MAX, ShadowRows::Apart, lends);
     decide_as::<true, true>(engine, pool, workers, live, facts, cx, unfound)
 }
 
