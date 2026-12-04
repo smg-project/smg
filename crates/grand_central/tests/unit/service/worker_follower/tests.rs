@@ -8,12 +8,12 @@ use std::{
         atomic::{AtomicUsize, Ordering::Relaxed},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{extract::Request as HttpRequest, Router};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
-use smg_worker::registry::WorkerRegistry;
+use smg_worker::{health::circuit_breaker::CircuitState, registry::WorkerRegistry};
 use tokio::{
     net::TcpListener,
     sync::{mpsc, oneshot},
@@ -31,7 +31,7 @@ use super::{
     PemFile, Tls, WorkerFollower, WorkerFollowerSettings, FIRST_RETRY, REDIRECTS,
 };
 use crate::{
-    document::operator::test_support::Logged,
+    document::operator::test_support::{Logged, RANDOM},
     engine::view::WorkerId,
     service::{
         client::DecisionUnavailable,
@@ -39,11 +39,13 @@ use crate::{
             config::tests::valid, tls::install_crypto_provider, worker_wire, Controller, Scope,
             State, PRINCIPAL_ENTRY,
         },
-        proto::{self, grand_central_client::GrandCentralClient, worker_event::Event},
+        proto::{
+            self, gateway_veto, grand_central_client::GrandCentralClient, worker_event::Event,
+        },
         protocol::{gateway_id, SESSION_REPLACED},
     },
     store::{MemoryStore, Reachability, WorkerFacts, WorkerStatus},
-    worker_host::{Members, Objects},
+    worker_host::{tests::stand, Members, Objects},
 };
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -165,6 +167,10 @@ async fn until(what: &str, mut reached: impl FnMut() -> bool) {
 struct Serving {
     address: SocketAddr,
     control: GrandCentralClient<Channel>,
+    /// The controller's own store and its holder of worker objects: a
+    /// case's hand on a worker's health there.
+    store: Arc<MemoryStore>,
+    workers: Arc<Objects<Members>>,
     stop: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -187,6 +193,7 @@ impl Serving {
             }
             let address = controller.addresses().of(Scope::Gateway).unwrap();
             let control = controller.addresses().of(Scope::Control).unwrap();
+            let (store, workers) = (controller.store(), controller.workers());
             let mut readiness = controller.readiness();
             let (stop, stopped) = oneshot::channel();
             #[expect(
@@ -208,6 +215,8 @@ impl Serving {
             Self {
                 address,
                 control,
+                store,
+                workers,
                 stop,
                 task,
             }
@@ -310,8 +319,13 @@ impl Authority {
 
     /// A certificate for `127.0.0.1` and its key, as PEM.
     fn issue(&self, name: &str) -> (String, String) {
+        self.issue_to("127.0.0.1", name)
+    }
+
+    /// A certificate that names `host` alone, and its key, as PEM.
+    fn issue_to(&self, host: &str, name: &str) -> (String, String) {
         let key = KeyPair::generate().unwrap();
-        let mut params = CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
+        let mut params = CertificateParams::new(vec![host.to_owned()]).unwrap();
         params.distinguished_name.push(DnType::CommonName, name);
         let cert = params.signed_by(&key, &self.issuer).unwrap();
         (cert.pem(), key.serialize_pem())
@@ -363,6 +377,141 @@ async fn a_keeper_authenticates_with_the_configured_tls_files() {
     })
     .await
     .expect("the keeper takes a snapshot over mutual TLS within five seconds");
+}
+
+/// A block that decodes and is no certificate.
+const NO_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+
+/// The file at `path` as the root of a dial, under the name a host set it
+/// by.
+fn root_at(path: &std::path::Path) -> PemFile {
+    PemFile::of("--root-file", path.to_str().unwrap().to_owned())
+}
+
+/// The files a host may name as the root of its dial, under `dir`, where
+/// `root` is an authority's certificate. Each stands with the words the
+/// check says of it behind its setting and its path, and a file a dial can
+/// use stands with none. They are a path nobody can read, a file of words,
+/// a block that decodes and is no certificate, a block cut short behind the
+/// root, the root, and the root beside a block that is no certificate. The
+/// block cut short is the root's first four lines again, with no end.
+fn root_files(dir: &std::path::Path, root: &str) -> Vec<(std::path::PathBuf, Option<String>)> {
+    let missing = dir.join("missing.pem");
+    let reason = std::fs::read(&missing).unwrap_err();
+    let cut: Vec<&str> = root.lines().take(4).collect();
+    let cut = format!("{root}\n{}\n", cut.join("\n"));
+    let none = " holds no certificate";
+    let written = [
+        ("words.pem", "words that are no certificate\n", Some(none)),
+        ("hollow.pem", NO_CERTIFICATE, Some(none)),
+        ("cut.pem", &cut, Some(" holds a block that does not decode")),
+        ("root.pem", root, None),
+        ("beside.pem", &format!("{root}\n{NO_CERTIFICATE}"), None),
+    ];
+    let mut files = vec![(missing, Some(format!(": {reason}")))];
+    for (name, text, fault) in written {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        files.push((path, fault.map(str::to_owned)));
+    }
+    files
+}
+
+/// The check of a root file refuses each file no dial can use in words of
+/// the setting and the path, with the fault behind them: the system's
+/// reason for a path nobody can read, no certificate, or a block that does
+/// not decode. The words hold nothing of the file. It passes the root, and
+/// the root beside a block that is no certificate.
+#[test]
+fn the_check_of_a_root_file_refuses_in_words_of_its_setting_and_its_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = Authority::mint("controller-ca").pem;
+    for (path, fault) in root_files(dir.path(), &root) {
+        let shown = path.to_str().unwrap();
+        let said = fault.map_or(Ok(()), |fault| Err(format!("--root-file {shown:?}{fault}")));
+        let checked = root_at(&path).check_as_root();
+        assert_eq!(checked.map_err(|refused| refused.to_string()), said);
+    }
+}
+
+/// A replica that leads under a certificate of `authority` that names
+/// `host` alone. It asks no certificate of its caller.
+async fn leading_as(authority: &Authority, host: &str) -> Leading {
+    let (cert, key) = authority.issue_to(host, "controller");
+    let tls = ServerTlsConfig::new().identity(Identity::from_pem(cert, key));
+    Leading::under(Some(tls), |_| quiet()).await
+}
+
+/// A dial of `address` under `root` alone, as far as it gets: whether the
+/// keeper's own endpoint builds over the file, and whether it reaches the
+/// controller there, with the line of the failure where it does not.
+async fn dial(address: SocketAddr, root: &std::path::Path) -> (bool, Result<(), String>) {
+    let settings = WorkerFollowerSettings {
+        tls: Some(Tls::of(root_at(root), None)),
+        ..settings(address)
+    };
+    match settings.endpoint(&settings.address).await {
+        Err(error) => (false, Err(with_sources(&error))),
+        Ok(endpoint) => {
+            let reached = endpoint.connect().await;
+            (
+                true,
+                reached.map(drop).map_err(|error| with_sources(&error)),
+            )
+        }
+    }
+}
+
+/// The check passes the files under which a dial reaches its controller,
+/// and no other. The controller serves under a certificate of the
+/// authority whose root the files hold. A file with no certificate is the
+/// check's alone to refuse: the dial's own endpoint builds over it with an
+/// empty store, and proves no controller.
+#[tokio::test]
+async fn the_check_passes_the_root_files_a_dial_reaches_its_controller_under() {
+    time::timeout(WAIT, async {
+        install_crypto_provider();
+        let authority = Authority::mint("controller-ca");
+        let leader = leading_as(&authority, "127.0.0.1").await;
+        let dir = tempfile::tempdir().unwrap();
+        for (path, fault) in root_files(dir.path(), &authority.pem) {
+            let checked = root_at(&path).check_as_root().is_ok();
+            let (built, reached) = dial(leader.address, &path).await;
+            assert_eq!(checked, reached.is_ok(), "{path:?}: {reached:?}");
+            let empty = fault.as_deref() == Some(" holds no certificate");
+            assert_eq!(built, checked || empty, "{path:?}: {reached:?}");
+        }
+    })
+    .await
+    .expect("six dials end within five seconds");
+}
+
+/// A dial holds its controller's certificate to the host of the address it
+/// dials. Two controllers serve under certificates of one authority, and
+/// both dials trust that authority's root. The dial reaches the controller
+/// whose certificate names the address's host, and not the one whose
+/// certificate names another host alone: its endpoint builds, and the dial
+/// fails at the certificate.
+#[tokio::test]
+async fn a_dial_reaches_no_controller_whose_certificate_lacks_the_dialed_host() {
+    time::timeout(WAIT, async {
+        install_crypto_provider();
+        let authority = Authority::mint("controller-ca");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root.pem");
+        std::fs::write(&root, &authority.pem).unwrap();
+
+        let named = leading_as(&authority, "127.0.0.1").await;
+        let (_, reached) = dial(named.address, &root).await;
+        assert_eq!(reached, Ok(()), "a certificate that names the dialed host");
+
+        let other = leading_as(&authority, "controller.example").await;
+        let (built, reached) = dial(other.address, &root).await;
+        let line = reached.expect_err("a certificate that names another host alone");
+        assert!(built && line.contains("certificate"), "{line}");
+    })
+    .await
+    .expect("two dials end within five seconds");
 }
 
 fn grpc<T: prost::Message>(
@@ -618,6 +767,129 @@ async fn a_follower_is_a_keeper_under_its_older_name() {
         .expect("the stop returns");
     assert_eq!(calls.missed.load(Relaxed), 0, "each call found them");
     controller.stop().await;
+}
+
+/// A keeper lifts its link's veto of the breaker's kind behind a status its
+/// watch lays. A served controller tells a worker ready, and a keeper whose
+/// host turned the saying on follows it. The breaker of the keeper's own
+/// object opens, the link says a veto of half a minute, and the controller
+/// counts it. The controller then tells the worker away and back. The lay
+/// of the return puts the breaker on trial, and the keeper says the lift
+/// behind it: the link holds the veto no more and the controller counts
+/// none, inside the veto's length.
+#[tokio::test]
+async fn a_keeper_lifts_its_links_breaker_veto_behind_a_status_its_watch_lays() {
+    const HALF_MINUTE: Duration = Duration::from_secs(30);
+    let mut controller = Serving::start().await;
+    let told = time::timeout(WAIT, register(&mut controller.control, 31014))
+        .await
+        .unwrap();
+    let row = WorkerId(told.id);
+    let (theirs, table) = (&controller.workers, &controller.store);
+    stand(theirs, table, row, WorkerStatus::Ready);
+    let store = Arc::new(MemoryStore::new());
+    let (keeper, calls) = keeping(settings(controller.address), &store);
+    let link = keeper.link().clone();
+    link.say_breaker_vetoes();
+    let ready = || {
+        let object = calls.objects.object_of(row);
+        object.filter(|object| object.is_healthy())
+    };
+    until("the worker told ready", || ready().is_some()).await;
+
+    // Five failures in a row open the breaker, by the worker crate's
+    // default.
+    let refused = ready().expect("the row's object");
+    for _ in 0..5 {
+        refused.record_circuit_breaker_outcome(false);
+    }
+    assert_eq!(refused.circuit_breaker_state(), CircuitState::Open);
+    let said = Instant::now();
+    let veto = link.veto(row, gateway_veto::Kind::Breaker, HALF_MINUTE);
+    veto.expect("a veto");
+    let counted = || table.vetoing(Instant::now()).get(&row).copied();
+    until("the veto at the controller", || counted() == Some(1)).await;
+
+    stand(theirs, table, row, WorkerStatus::NotReady);
+    stand(theirs, table, row, WorkerStatus::Ready);
+    until("the keeper's lift", || {
+        !link.breaker_vetoes().contains(&row)
+    })
+    .await;
+    until("the lift at the controller", || counted().is_none()).await;
+    assert!(said.elapsed() < HALF_MINUTE, "inside the veto's length");
+    assert_eq!(refused.circuit_breaker_state(), CircuitState::HalfOpen);
+
+    keeper.stop().await;
+    controller.stop().await;
+}
+
+/// A request in flight returns to a controller that starts anew. That run
+/// numbers its workers anew, so the page of the request's lease names a
+/// worker it lists under no id. The keeper told its link each worker's key
+/// behind the lays of its watch, and the link's page states that key
+/// beside the worker. The new run restores the lease on the worker it
+/// registered under the key: its `Welcome` counts one lease restored, and
+/// the lease books that worker there.
+#[tokio::test]
+async fn a_request_in_flight_returns_to_a_controller_started_anew_by_its_workers_key() {
+    let file = reads_pushes::spec_file(RANDOM);
+    let mut first = Serving::running(Some(file.path())).await;
+    let told = time::timeout(WAIT, register(&mut first.control, 31016))
+        .await
+        .unwrap();
+    let row = WorkerId(told.id);
+    stand(&first.workers, &first.store, row, WorkerStatus::Ready);
+    let store = Arc::new(MemoryStore::new());
+    let (keeper, _calls) = keeping(settings(first.address), &store);
+    let link = keeper.link().clone();
+    until("the first snapshot", || keeper.has_first_snapshot()).await;
+
+    // A request takes its lease on the worker, and its dispatch is said.
+    let mut request = ask();
+    request.facts.as_mut().expect("its facts").budget_micros = 5_000_000;
+    let asked = time::timeout(WAIT, link.ask(request, WAIT)).await.unwrap();
+    let (decision, _) = asked.expect("the controller places the request");
+    let [held] = decision.leases.as_slice() else {
+        panic!("a single's pick under one lease: {decision:?}");
+    };
+    link.queue_frame(proto::gateway_frame::Frame::Dispatched(proto::Dispatched {
+        lease_id: held.id,
+        target_index: held.target_index,
+        side: held.side,
+        since_decision_micros: 0,
+    }));
+    let booked = |workers: &Objects<Members>, row: WorkerId| {
+        let object = workers.object_of(row);
+        object.map_or(0, |object| object.load())
+    };
+    until("the dispatch at the controller", || {
+        booked(&first.workers, row) == 1
+    })
+    .await;
+
+    first.stop().await;
+    until("the session's end", || !link.stands()).await;
+
+    // A controller starts anew, and registers the worker under its key.
+    let mut second = Serving::running(Some(file.path())).await;
+    let again = time::timeout(WAIT, register(&mut second.control, 31016))
+        .await
+        .unwrap();
+    let anew = WorkerId(again.id);
+    assert_ne!(anew, row, "the new run numbers the worker anew");
+    let endpoint = Channel::from_shared(format!("http://{}", second.address)).unwrap();
+    let dialed = time::timeout(WAIT, link.redial(endpoint, "test-gateway")).await;
+    dialed.unwrap().expect("the new run welcomes the link");
+    assert_eq!(link.welcome().leases_restored, 1);
+    assert_eq!(
+        booked(&second.workers, anew),
+        1,
+        "the lease books the worker of its key"
+    );
+
+    keeper.stop().await;
+    second.stop().await;
 }
 
 /// The frames of a response the test keeps open: what it sends follows the

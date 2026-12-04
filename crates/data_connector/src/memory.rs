@@ -885,12 +885,14 @@ impl MemoryResponseStorage {
     /// `store_response`.
     pub fn replace_response(&self, response: StoredResponse) -> ResponseId {
         let now = Utc::now();
-        // Built before the lock: the shared record and the id the caller gets
-        // are no work of the store, so no writer or reader waits for them.
+        // Built before the lock: the shared record, the id the caller gets and the
+        // ids the store files the record under are no work of the store, so no
+        // writer or reader waits for them.
         let response_id = response.id.clone();
+        let ids = [response.id.clone(), response.id.clone()];
         let stored = Arc::new(response);
         let mut store = self.store.write();
-        store.insert(stored, now);
+        store.insert_with_ids(stored, ids, now);
         store.evict(&self.bounds, now);
         response_id
     }
@@ -1003,8 +1005,20 @@ impl InnerStore {
     /// place. Answers the record as stored. It takes the shared record, so a
     /// caller that always writes builds it before it takes the lock.
     fn insert(&mut self, stored: Arc<StoredResponse>, now: DateTime<Utc>) -> Arc<StoredResponse> {
-        let response_id = stored.id.clone();
-        let replaced = self.responses.insert(response_id.clone(), stored.clone());
+        let ids = [stored.id.clone(), stored.id.clone()];
+        self.insert_with_ids(stored, ids, now)
+    }
+
+    /// [`Self::insert`] with the two copies of the record's id it files the
+    /// record under, the key of the index and the entry of the order, so that
+    /// a caller that always writes copies them before it takes the lock.
+    fn insert_with_ids(
+        &mut self,
+        stored: Arc<StoredResponse>,
+        [key, entry]: [ResponseId; 2],
+        now: DateTime<Utc>,
+    ) -> Arc<StoredResponse> {
+        let replaced = self.responses.insert(key, stored.clone());
         // A record stored again with its identifier is listed already. One
         // stored again with another identifier, or with none, leaves the list
         // of the identifier it had (one walk of that list), and every drop
@@ -1021,11 +1035,11 @@ impl InnerStore {
                 self.identifier_index
                     .entry(safety_identifier.clone())
                     .or_default()
-                    .push(response_id.clone());
+                    .push(entry.clone());
             }
         }
         if replaced.is_none() {
-            self.order.push(now, response_id);
+            self.order.push(now, entry);
         }
         tracing::debug!(
             memory_store_size = self.responses.len(),
@@ -1117,7 +1131,7 @@ impl ResponseStorage for MemoryResponseStorage {
         max_depth: Option<usize>,
     ) -> ResponseResult<ResponseChain> {
         let mut chain = ResponseChain::new();
-        let max_depth = max_depth.unwrap_or(100); // Default max depth to prevent infinite loops
+        let max_depth = max_depth.unwrap_or(CHAIN_DEPTH_LIMIT);
 
         // Single lock acquisition: walk the chain and collect responses atomically
         // to prevent concurrent writers from causing silent data loss between reads.

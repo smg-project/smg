@@ -167,7 +167,7 @@ const NO_TABLE: &str = "none";
 /// (`MalformedReason`, in its order, each under the crate's own spelling of it), so a dashboard
 /// tells a stray tag from a call written in the wrong syntax without the sampled line, and
 /// `other` for a reason this build does not know (the crate's enum is non-exhaustive).
-const REASONS: [&str; 31] = [
+const REASONS: [&str; 33] = [
     "unterminated_region",
     "invalid_arguments",
     "unknown_tool",
@@ -198,6 +198,8 @@ const REASONS: [&str; 31] = [
     "marker_out_of_place",
     "open_at_the_stop",
     "open_at_the_marker",
+    "open_at_a_siblings_tag",
+    "stray_closing_tag",
     "other",
 ];
 /// The place of `other` in [`REASONS`]: a reason the match below does not know.
@@ -276,6 +278,8 @@ fn reason_index(why: MalformedReason) -> usize {
         MalformedReason::MarkerOutOfPlace => 27,
         MalformedReason::OpenAtTheStop => 28,
         MalformedReason::OpenAtTheMarker => 29,
+        MalformedReason::OpenAtASiblingsTag => 30,
+        MalformedReason::StrayClosingTag => 31,
         _ => OTHER_REASON,
     }
 }

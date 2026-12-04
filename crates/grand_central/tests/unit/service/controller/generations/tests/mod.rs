@@ -1,3 +1,4 @@
+mod audit;
 mod dry_run;
 mod enforce;
 mod follow;
@@ -59,6 +60,18 @@ impl Generations {
     /// lead ahead of a read ([`Generations::lead`]).
     pub(in crate::service::controller) fn source_writes(&self) -> bool {
         self.lead().is_some()
+    }
+
+    /// What an audit of `document` with no guard, as YAML, ran, on a door
+    /// that leads and holds a standing document: the audit of a call
+    /// whose turn it is ([`Generations::audit_in_turn`]).
+    pub(in crate::service::controller) fn audit_now(
+        &self,
+        document: impl Into<Vec<u8>>,
+    ) -> Result<(u64, Digest), SpecRejected> {
+        self.audited("", document.into(), Format::Yaml)
+            .expect("no guard, a lead and a standing document")
+            .ran
     }
 }
 

@@ -14,7 +14,7 @@ use smg_data_connector::{
 };
 use smg_external_router::realtime::webrtc::default_bind_addr;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use smg_grand_central::service::worker_follower::LinkKeeper;
+use smg_grand_central::service::worker_follower::{LinkKeeper, PemFile, Tls};
 use smg_grand_central::{
     document::{AppliedSpec, IndexKind, LeftOut, PolicySpec},
     engine::{CacheIndexes, InProcess, Members, WorkerData},
@@ -42,7 +42,7 @@ use tracing::{debug, info};
 use crate::{
     admin::worker_service::WorkerService,
     config::{validation::ConfigValidator, RouterConfig},
-    middleware::{AuthConfig, TokenBucket},
+    middleware::{scheduler::settings_from_config, AuthConfig, TokenBucket},
     observability::inflight_tracker::InFlightRequestTracker,
     policies::{kv_index::event_monitor::KvEventMonitor, EngineCaches, PolicyRegistry},
     rate_limit::RateLimitManager,
@@ -64,7 +64,7 @@ use crate::{
             utils::{Names, ALIASES},
         },
     },
-    server::http_client_builder,
+    server::worker_client_builder,
     wasm::{config::WasmRuntimeConfig, module_manager::WasmModuleManager},
     workflow::{data::RegistrationNotes, JobQueue, TokenizerLoadFailures, WorkflowEngines},
 };
@@ -106,7 +106,8 @@ impl std::error::Error for AppContextBuildError {}
 /// follows the controller's worker list on that link's channel, and which
 /// keeps the reader of the policy specs the controller pushes over it
 /// ([`LinkKeeper::read_pushes`]). Dropped unstopped, the keeper ends
-/// without a wait. The crate's client builds on Linux and macOS (the
+/// without a wait, and empties the cell the gateway's requests ask
+/// through. The crate's client builds on Linux and macOS (the
 /// manifest says why). On any other target no such thing exists, and the
 /// validator refuses a controller's address there.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -180,6 +181,9 @@ pub struct AppContext {
     /// reader of the specs the controller pushes. Both end when the last
     /// clone of this context is dropped.
     pub(crate) worker_follower: Option<Arc<ListFollower>>,
+    /// The name this gateway states to its controller, where it is under
+    /// one: the gateway's ID in the controller's own calls.
+    pub(crate) stated_name: Option<String>,
     engine_connector: Arc<dyn EngineConnector>,
     pub prefill_admission: Option<Arc<PrefillAdmission>>,
     pub policy_registry: Arc<PolicyRegistry>,
@@ -287,6 +291,7 @@ pub struct AppContextBuilder {
     tool_parser_factory: Option<ToolParserFactory>,
     worker_registry: Option<Arc<WorkerRegistry>>,
     worker_follower: Option<Arc<ListFollower>>,
+    stated_name: Option<String>,
     engine_connector: Arc<dyn EngineConnector>,
     policy_registry: Option<Arc<PolicyRegistry>>,
     gateway: Option<Arc<Gateway>>,
@@ -321,6 +326,10 @@ impl WorkflowHost for AppContext {
 
     fn registration_settings(&self) -> &RegistrationSettings {
         &self.registration_settings
+    }
+
+    fn discovers_zmq_ranks(&self) -> bool {
+        !self.follows_controller()
     }
 
     fn engine_connector(&self) -> Arc<dyn EngineConnector> {
@@ -445,6 +454,36 @@ fn gateway_name(hostname: Option<String>, port: u16) -> String {
         .unwrap_or_else(|| format!("smg-{}", uuid::Uuid::now_v7()))
 }
 
+/// The flag that names the root of the dial to a controller, as a failed
+/// read says it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const CONTROLLER_ROOT: &str = "--grand-central-ca-cert-path";
+
+/// The TLS of this gateway's dial to its controller: the one root file its
+/// configuration names (`grand_central_ca_cert_path`), which proves the
+/// controller's certificate. With no file the dial is plain. With one it is
+/// never plain: the keeper dials under TLS, trusts that root alone and
+/// holds the certificate to the address's host. The gateway presents no
+/// certificate of its own.
+///
+/// The file is checked once here as the root of that dial
+/// ([`PemFile::check_as_root`]), which holds it to what the keeper's dial
+/// holds it to at each dial. So a start under a path nobody can read, under
+/// a file with a block that does not decode, or under one of which the
+/// dial's root store takes no certificate, is refused, in words that name
+/// the flag and the path and nothing of the file. A start that went on
+/// would fail at every dial and hold no worker.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn controller_tls(config: &RouterConfig) -> Result<Option<Tls>, String> {
+    let Some(path) = &config.grand_central_ca_cert_path else {
+        return Ok(None);
+    };
+    let root = PemFile::of(CONTROLLER_ROOT, path.clone());
+    root.check_as_root()
+        .map_err(|unusable| format!("Grand Central: {unusable}"))?;
+    Ok(Some(Tls::of(root, None)))
+}
+
 impl AppContextBuilder {
     pub fn new() -> Self {
         Self::new_with_connector(None)
@@ -461,6 +500,7 @@ impl AppContextBuilder {
             tool_parser_factory: None,
             worker_registry: None,
             worker_follower: None,
+            stated_name: None,
             // A host's connector is wrapped once: the gateway fronts each
             // gRPC connection it makes.
             engine_connector: connector.map_or_else(BackendConnector::shared, Fronting::around),
@@ -757,6 +797,7 @@ impl AppContextBuilder {
             tool_parser_factory: self.tool_parser_factory,
             worker_registry,
             worker_follower: self.worker_follower,
+            stated_name: self.stated_name,
             engine_connector: self.engine_connector,
             prefill_admission,
             policy_registry,
@@ -828,7 +869,7 @@ impl AppContextBuilder {
         // words. The engine is started last, from the document that was
         // checked here. A host's table is made the gateway's first, with
         // this gateway's own words (`RouterConfig::stage_table`): it lends
-        // its ring, states a request's caller and judges a caller's match.
+        // its ring, states a request's caller and says what a caller can be.
         let policy_stages = policy_stages.map(|own| router_config.stage_table(Some(own)));
         let policy = Self::policy_in_force(&router_config, policy_stages.as_ref())?;
         // The maker of every later spec takes the very table that check
@@ -941,7 +982,7 @@ impl AppContextBuilder {
         }
 
         let make_builder = || {
-            let mut client_builder = http_client_builder()
+            let mut client_builder = worker_client_builder()
                 .pool_idle_timeout(pool_idle_timeout)
                 .pool_max_idle_per_host(500)
                 .timeout(Duration::from_secs(timeout_secs))
@@ -1134,7 +1175,7 @@ impl AppContextBuilder {
         }
         // PD dispatch waits here, not in the decode engine's queue, when the
         // pair's running window is full.
-        pd_admission::set_pd_admission_wait_secs(config.pd_admission_wait_secs);
+        pd_admission::configure(config.pd_admission_wait_secs, config.disable_pd_admission);
         self.worker_monitor = Some(monitor);
         Ok(self)
     }
@@ -1151,6 +1192,19 @@ impl AppContextBuilder {
     ///
     /// A document that is refused ends the start with the refusal's own
     /// words, before a store is opened and before the gateway listens.
+    ///
+    /// A document that reads a request's priority band ends the start too
+    /// where the priority scheduler's settings are not read, with that
+    /// scheduler on or off. An admission that is on and states a line
+    /// judges a request by its band, under log-only as well: one of
+    /// limits alone reads no band. A binding that matches by a priority
+    /// takes a request by it. This gateway reads a band's class by those
+    /// settings. The refusal names such an admission, or with none the
+    /// first such binding's field, and the settings' own fault: the
+    /// field, its value, which is the file's path for a fault of the file,
+    /// and the reason. It stands ahead of the document's check. Under any
+    /// other document this test ends no start, and the policy registry
+    /// says in one warning that every request is in band 0.
     ///
     /// The classic policies stay in place with the option off, and with it
     /// on in a gateway whose every router is one provider's
@@ -1207,6 +1261,22 @@ impl AppContextBuilder {
         let document = config
             .policy_document_in_force_over(stages)
             .map_err(|refused| format!("Grand Central: {refused}"))?;
+        // A spec that reads a request's band needs one this gateway can
+        // state: an admission that is on and states a line reads it, and
+        // so does a binding that matches by a priority. An admission of
+        // limits alone holds no request and reads none. The scheduler's
+        // settings are read here for that one question.
+        let mut admissions = document.admissions.iter();
+        let on = admissions.find(|(_, admission)| admission.enabled && !admission.lines.is_empty());
+        let on = on.map(|(name, _)| format!("admissions.{name}.enabled = true"));
+        let mut bindings = document.bindings.iter();
+        let banded = bindings.position(|binding| binding.matcher.priority.is_some());
+        let banded = banded.map(|at| format!("bindings[{at}].match.priority"));
+        if let Some(reads) = on.or(banded) {
+            settings_from_config(config).map_err(|unread| {
+                format!("Grand Central: {reads} needs a request's priority band, and this gateway reads none: {unread}")
+            })?;
+        }
         let checked = config.hosted_policy(&document, stages);
         let spec = checked.map_err(|refused| format!("Grand Central: {refused}"))?;
         // A hash entry keys a pair's side at the view's boundaries by the
@@ -1425,11 +1495,13 @@ impl AppContextBuilder {
         config: &RouterConfig,
         stages: Option<StageRegistry>,
     ) -> Result<Self, String> {
+        // Held ahead of the address's own read: a root given with no
+        // address is one of the refusals.
+        ConfigValidator::validate_grand_central_address(config)
+            .map_err(|refused| format!("Grand Central: {refused}"))?;
         let Some(address) = &config.grand_central_address else {
             return Ok(self);
         };
-        ConfigValidator::validate_grand_central_address(config)
-            .map_err(|refused| format!("Grand Central: {refused}"))?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use smg_grand_central::{
@@ -1460,11 +1532,19 @@ impl AppContextBuilder {
                     config.followed_worker_http_client_settings(),
                 )));
             let objects = Arc::new(objects);
+            // A root file the dial could not use refuses the start here,
+            // ahead of the first dial.
+            let tls = controller_tls(config)?;
             let name = gateway_name(std::env::var("HOSTNAME").ok(), config.port);
+            // With no root the line reads as it did, to the letter.
+            let dial = if tls.is_some() { ", under TLS" } else { "" };
             info!(
-                "Grand Central: gateway {name} follows the workers of the controller at {address}"
+                "Grand Central: gateway {name} follows the workers of the controller at {address}{dial}"
             );
-            let settings = WorkerFollowerSettings::of(address.clone(), None, name);
+            // Kept for the explain route's 404, which tells an operator
+            // the ID its controller knows this gateway by.
+            self.stated_name = Some(name.clone());
+            let settings = WorkerFollowerSettings::of(address.clone(), tls, name);
             let store = Arc::new(MemoryStore::new());
             let engine = policies.engine().ok_or(
                 "Grand Central must be started before the reader of its controller's specs",
@@ -1474,6 +1554,9 @@ impl AppContextBuilder {
             // made, as the start's own spec is.
             let stages = stages.unwrap_or_else(|| config.stage_table(None));
             let denied = config.denied_view_headers().map(str::to_owned);
+            // Where an answer names a worker this gateway's own circuit
+            // breaker refuses, the link says the gateway's veto of it.
+            keeper.link().say_breaker_vetoes();
             // The registry's cell is the keeper's: a request's ask of the
             // controller goes through the link, and names each worker by
             // the holder's record. The keeper empties it where it stops.
@@ -2785,19 +2868,40 @@ mod tests {
         );
         assert!(!logs.contain(LINE), "a step of the start said it");
         // A document the check refuses: the start ends by the refusal alone.
-        // The gateway hands the engine no profile a request names, so its
-        // check refuses a document that lets a request name one.
-        let mut overriding = document;
-        overriding.bindings[0].profile_override = Override::Allowed;
+        // Its first binding names a profile the document does not write.
+        let mut unwritten = document.clone();
+        unwritten.bindings[0].profile = Some("unwritten".to_owned());
         let refused = RouterConfig {
-            policy_spec: Some(overriding),
+            policy_spec: Some(unwritten),
             ..hashed.clone()
         };
         assert!(
             matches!(step(&refused), Err(refusal) if refusal.starts_with("Grand Central: ")),
-            "the check refuses a request that names its profile"
+            "the check refuses a binding whose profile is not written"
         );
         assert!(!logs.contain(LINE), "a refused start said it");
+        // The gateway hands the engine the profile a request names, so its
+        // check takes a document that lets a request name one. A supplied
+        // document that differs from the settings' stands beside the
+        // default settings alone.
+        let stock = RouterConfig {
+            grand_central: true,
+            ..RouterConfig::default()
+        };
+        let mut overriding = stock
+            .policy_document_in_force()
+            .expect("the default settings' document");
+        overriding.bindings[0].profile_override = Override::Allowed;
+        let named = RouterConfig {
+            policy_spec: Some(overriding),
+            ..stock
+        };
+        let taken = step(&named);
+        assert!(
+            matches!(taken, Ok(Some(_))),
+            "the check takes a request that names its profile: {:?}",
+            taken.err()
+        );
 
         let context = AppContext::from_config(hashed, 30, None, None)
             .await
@@ -3290,6 +3394,7 @@ pub(crate) mod testing {
             rate_limit_manager: None,
             worker_registry: Arc::clone(&worker_registry),
             worker_follower: None,
+            stated_name: None,
             engine_connector: BackendConnector::shared(),
             prefill_admission: None,
             policy_registry: Arc::new(

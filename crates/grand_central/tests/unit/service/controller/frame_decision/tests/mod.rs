@@ -13,6 +13,9 @@
 //! - `encode`: an encode request's frame;
 //! - `found`: a frame over workers a provider found;
 //! - `named`: a frame whose request names its worker;
+//! - `profiles`: a frame whose request names its profile;
+//! - `ring`: a frame that states its request's place on its gateway's
+//!   ring, and an encode request whose keys carry their text;
 //! - `vetoes`: a veto where the worker list and the world disagree on a
 //!   worker's models;
 //! - `wildcard`: a frame that states the worker crate's wildcard for its
@@ -86,10 +89,13 @@ mod decode_call;
 mod demands;
 mod encode;
 mod found;
+mod held;
 mod labelled;
 mod leaving;
 mod named;
 mod pair;
+mod profiles;
+mod ring;
 mod sessions;
 mod single;
 mod vetoes;
@@ -653,7 +659,8 @@ fn at_call(n: u8, lease: LeaseId, wires: WireModes, hint: Option<u32>) -> proto:
 /// published, and the decider's place at the files of leases where the
 /// case lends one.
 ///
-/// The case states the pair and no date of its lease.
+/// The case states the pair, no date of its lease and no word of its
+/// canary.
 fn served_call(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -665,7 +672,7 @@ fn served_call(
     let request = Checked::new(frame).expect("a frame the record holds");
     let taken = taken_at(&request, gateway, (now, now), place);
     let (mut frames, own) = (FrameBuffers::default(), Part::default());
-    let held = (held.0, held.1, Default::default(), 0, false);
+    let held = (held.0, held.1, Default::default(), 0, false, false);
     let decided = store.deciding(|world| {
         decide_decode(
             store,
@@ -946,6 +953,7 @@ fn a_frame_is_decided_over_rows_that_state_demand_facts_as_over_rows_that_state_
         host_pipeline: true,
         window: 16,
         decoding: 3,
+        realtime: true,
     };
     assert_eq!(answers(stated), answers(DemandFacts::default()));
 }

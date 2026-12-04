@@ -51,6 +51,25 @@ fn register(store: &MemoryStore, workers: &WorkerObjects, facts: WorkerFacts) {
     assert!(change.is_some(), "the store took the registration");
 }
 
+/// The indexes a replica's worker objects hand its store lend the trees
+/// of sent prefixes its holder was handed: the ones the holder tells a
+/// row that leaves. The engine is lent a model's tree for a single
+/// request, and none for a side's phase.
+#[test]
+fn the_replicas_indexes_lend_the_trees_its_holder_tells() {
+    use crate::engine::Phase;
+
+    let (_store, workers) = replica();
+    let indexes = workers.cache_indexes();
+    let lent = indexes.token_tree("m", Phase::Single).expect("a tree");
+    let told = workers
+        .objects()
+        .sent_trees()
+        .expect("the holder keeps trees");
+    assert!(Arc::ptr_eq(&lent, &told.token_tree("m")));
+    assert!(indexes.token_tree("m", Phase::Decode).is_none());
+}
+
 /// A replica's object states its row's overload thresholds, each over
 /// the program's default, which its start states. The start's own
 /// default is the worker crate's two numbers, and the count is the

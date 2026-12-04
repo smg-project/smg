@@ -4,11 +4,16 @@
 //! the controller is gone, the gateway's own engine decides the pair.
 //! Under a spec that picks the decode after its prefill, the route asks its
 //! controller for the pair's decode again behind the prefill's answer.
+//! A pair that an admission holds waits in the route under a controller's
+//! address too.
 //!
 //! The cases stand on the two targets that build the controller's client.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
 
 use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
 use serde_json::json;
@@ -27,9 +32,9 @@ use super::{
     *,
 };
 use crate::{
-    app_context::worker_follower_tests::controller_config,
+    app_context::worker_follower_tests::{controller_config, gateway_no_controller_answers},
     config::{RouterConfig, RoutingMode},
-    routers::grpc::backend_client::BasicWorkerBuilder,
+    routers::{common::placement::hold::holding_spec_by, grpc::backend_client::BasicWorkerBuilder},
     tenant::TenantKey,
 };
 
@@ -1214,4 +1219,26 @@ async fn two_pairs_of_one_session_at_once_are_each_asked_under_their_own_id() {
     };
     let (served, ()) = tokio::join!(served, gateway);
     served.expect("the controller stops clean");
+}
+
+/// A pair that an admission holds waits in the pair route under a
+/// controller's address too. Nobody serves the address here, so the ask
+/// finds no answer and the gateway's own engine decides the pair, lent its
+/// hold. The spec's line reads a load report of the prefill pool, and none
+/// reaches a gateway under a controller: the line stands crossed. The pair
+/// takes a ticket of the gateway's own, whose turn never comes, waits its
+/// whole wait and is answered the hold's 429. Neither worker is sent a
+/// byte: no worker stands at either address.
+#[tokio::test]
+async fn a_pair_no_controller_answers_waits_its_whole_wait() {
+    let spec = holding_spec_by(true, 300, true);
+    let app = gateway_no_controller_answers(pair_config(None), spec).await;
+    let router = PDRouter::new(&app).await.expect("the pair router");
+    hold_here(&router, "http://prefill.invalid:1", WorkerType::Prefill);
+    hold_here(&router, "http://decode.invalid:1", WorkerType::Decode);
+    let asked = Instant::now();
+    let answered = one_chat(&router).await;
+    let waited = asked.elapsed();
+    assert_eq!(answered, StatusCode::TOO_MANY_REQUESTS);
+    assert!(waited >= Duration::from_millis(300), "{waited:?}");
 }

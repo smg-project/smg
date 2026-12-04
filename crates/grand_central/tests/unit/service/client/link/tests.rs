@@ -1,10 +1,12 @@
+// The leases a link holds for its host, and the pages its hello sends.
+mod leases;
+
 use std::{
     future::Future,
     pin::Pin,
     task::{Context, Poll, Waker},
 };
 
-use prost::Message as _;
 use tokio::time::{advance, timeout};
 
 use super::*;
@@ -14,8 +16,8 @@ use crate::{
         client::{tests::sized, GrandCentralClient, Principal, MAX_FRAME},
         proto::{
             busy, controller_frame, decide_answer, released, Completed, Credit, EncodeItems,
-            Header, Identity, Lease, NotLeader, Phase as FramePhase, Released, RequestFacts, Side,
-            Target,
+            Header, Identity, Lease, NotLeader, Phase as FramePhase, Principal as Echoed, Released,
+            RequestFacts, Side, Target,
         },
     },
 };
@@ -77,8 +79,17 @@ impl Peer {
     }
 
     /// Opens the next session of `link` as a redial does past its
-    /// dial, and holds the controller's ends of it.
+    /// dial, and holds the controller's ends of it. The replica's `Leader`
+    /// answer offers the version its welcome picks.
     fn session(link: Link, endpoint: Endpoint, told: Welcome) -> Self {
+        let offered = told.protocol;
+        Self::offered(link, endpoint, told, offered)
+    }
+
+    /// As [`Self::session`], at a replica whose `Leader` answer offers the
+    /// protocol version `offered` as its newest, whatever its welcome
+    /// picks: behind one address the two can be replicas of two builds.
+    pub(crate) fn offered(link: Link, endpoint: Endpoint, told: Welcome, offered: u32) -> Self {
         let (report, reports) = mpsc::channel(FRAME_QUEUE);
         let (request, requests) = mpsc::unbounded_channel();
         let (controller, session) = mpsc::unbounded_channel();
@@ -86,7 +97,7 @@ impl Peer {
         let shared = &link.shared;
         let (seat, floor) = shared.seat(stub(endpoint), LEADER_TERM, report, request);
         let number = seat.session;
-        let first = shared.hello(GATEWAY, floor);
+        let first = shared.hello(GATEWAY, floor, offered);
         let reports = Box::pin(shared.session_frames(number, first, reports));
         let requests = Box::pin(shared.decide_requests(number, requests));
         let readers = shared
@@ -116,6 +127,35 @@ impl Peer {
         let link = self.link.clone();
         let next = Self::session(link, Endpoint::from_static(NOWHERE), welcome(window, GRACE));
         mem::replace(self, next)
+    }
+
+    /// The link's next session as [`Self::redial`] opens it, under a
+    /// welcome that echoes `subject` as its principal's, or no principal.
+    pub(crate) fn redial_as(&mut self, window: u32, subject: Option<&str>) -> Self {
+        let told = Welcome {
+            principal: subject.map(echoed),
+            ..welcome(window, GRACE)
+        };
+        let next = Self::session(self.link.clone(), Endpoint::from_static(NOWHERE), told);
+        mem::replace(self, next)
+    }
+
+    /// What `link`'s next session sends while `during` runs and its
+    /// welcome has not come, the hello first, beside what `during`
+    /// answers. The session is seated as [`opening`] seats it, and let go
+    /// behind the call: no peer of it is kept.
+    pub(crate) fn ahead_of_a_welcome<T>(
+        link: &Link,
+        during: impl FnOnce() -> T,
+    ) -> (T, Vec<GatewayFrame>) {
+        let (seat, mut frames) = opening(link);
+        let answered = during();
+        let mut sent = Vec::new();
+        while let Poll::Ready(Some(frame)) = poll(pin!(frames.next())) {
+            sent.push(frame);
+        }
+        drop(seat);
+        (answered, sent)
     }
 
     /// Ends the session by its stream's clean end, and waits for the
@@ -197,6 +237,12 @@ pub(crate) fn poll<T>(future: Pin<&mut impl Future<Output = T>>) -> Poll<T> {
     future.poll(&mut Context::from_waker(Waker::noop()))
 }
 
+/// The key the link's pages state beside `worker`: the one its keeper told
+/// of that worker's row, and 0 where it told none.
+pub(crate) fn key_of(link: &Link, worker: WorkerId) -> u64 {
+    link.shared.keys.lock().of(worker.0)
+}
+
 async fn closes(link: &Link, end: impl FnOnce()) {
     let mut closed = pin!(link.closed());
     assert!(poll(closed.as_mut()).is_pending());
@@ -205,12 +251,22 @@ async fn closes(link: &Link, end: impl FnOnce()) {
 }
 
 /// A welcome that grants `window` asks and tells `grace` as its grace
-/// period.
+/// period. It echoes its session's principal, as a controller's does: the
+/// name these cases dial as ([`GATEWAY`]).
 fn welcome(window: u32, grace: Duration) -> Welcome {
     Welcome {
         decide_window: window,
         grace_period_ms: u32::try_from(grace.as_millis()).expect("a grace period in range"),
+        principal: Some(echoed(GATEWAY)),
         ..Welcome::default()
+    }
+}
+
+/// The principal a welcome echoes for a session of `subject`.
+fn echoed(subject: &str) -> Echoed {
+    Echoed {
+        subject: subject.to_owned(),
+        ..Echoed::default()
     }
 }
 
@@ -443,6 +499,26 @@ async fn an_ask_out_of_the_calls_ranges_sends_nothing_and_the_link_stands() {
         ),
         "{refused:?}"
     );
+    // So is a ticket of 0, and a ticket on a decode call's frame.
+    let no_number = DecideRequest {
+        ticket: Some(0),
+        ..request(1)
+    };
+    let beside_a_decode = DecideRequest {
+        ticket: Some(7),
+        decode_of: Some(9),
+        ..request(1)
+    };
+    for wrong in [no_number, beside_a_decode] {
+        let refused = peer.link.ask(wrong, WAIT).await;
+        assert!(
+            matches!(
+                refused,
+                Err(DecisionUnavailable::Unsent(Error::OutOfRange("ticket")))
+            ),
+            "{refused:?}"
+        );
+    }
     assert!(poll(Box::pin(peer.requests.next()).as_mut()).is_pending());
     assert!(peer.link.stands() && peer.link.ended().is_none());
     // The window of one is whole: the next ask is sent.
@@ -696,6 +772,47 @@ async fn an_ask_whose_demand_is_out_of_range_or_unread_sends_nothing_and_the_lin
         let mut asked = Box::pin(peer.link.ask(none.clone(), WAIT));
         assert!(poll(asked.as_mut()).is_pending());
         assert_eq!(within(peer.requests.next()).await, Some(none));
+    }
+}
+
+/// The range of the profile a frame's request names is the controller's
+/// check's too: the link's door refuses a name over 256 bytes by its
+/// field, sends nothing, spends no credit and stands. A session on
+/// protocol 3 is sent a name as it is, the longest one too. A session on
+/// an older protocol, or one whose welcome states none, is sent the frame
+/// with no name: such a controller reads none, and decides the request by
+/// its binding's own profile.
+#[tokio::test]
+async fn an_ask_states_its_named_profile_to_a_session_that_reads_one() {
+    let naming = |id: u8, name: &[u8]| DecideRequest {
+        named_profile: name.to_vec(),
+        ..request(id)
+    };
+    let mut peer = Peer::speaking(1, 3);
+    let refused = peer.link.ask(naming(1, &[b'n'; 257]), WAIT).await;
+    assert!(
+        matches!(
+            refused,
+            Err(DecisionUnavailable::Unsent(Error::OutOfRange(
+                "named_profile"
+            )))
+        ),
+        "{refused:?}"
+    );
+    assert!(poll(Box::pin(peer.requests.next()).as_mut()).is_pending());
+    assert!(peer.link.stands() && peer.link.ended().is_none());
+    // The window of one is whole: the longest name is sent.
+    let whole = naming(1, &[b'n'; 256]);
+    let mut asked = Box::pin(peer.link.ask(whole.clone(), WAIT));
+    assert!(poll(asked.as_mut()).is_pending());
+    assert_eq!(within(peer.requests.next()).await, Some(whole));
+
+    for protocol in [0, 1, 2] {
+        let mut peer = Peer::speaking(1, protocol);
+        let mut asked = Box::pin(peer.link.ask(naming(1, b"turns"), WAIT));
+        assert!(poll(asked.as_mut()).is_pending(), "protocol {protocol}");
+        let sent = within(peer.requests.next()).await;
+        assert_eq!(sent, Some(request(1)), "protocol {protocol}: no name");
     }
 }
 
@@ -1006,7 +1123,7 @@ async fn a_closed_queue_leaves_the_end_to_its_reader() {
         assert!(matches!(
             peer.link.ended().as_deref(),
             Some(Error::Status(status))
-                if status.code() == tonic::Code::Unavailable
+                if status.code() == Code::Unavailable
                     && status.message() == "the stream was reset"
         ));
     }
@@ -1070,10 +1187,10 @@ async fn check_end(session: bool, closed: Option<bool>) {
     let said = match (session, closed, &*ended) {
         (_, Some(clean), Error::Status(status)) => {
             let (code, message) = match (clean, session) {
-                (true, true) => (tonic::Code::Ok, SESSION_ENDED),
-                (true, false) => (tonic::Code::Ok, DECIDE_ENDED),
-                (false, true) => (tonic::Code::Unavailable, "session ended"),
-                (false, false) => (tonic::Code::Unavailable, "decide ended"),
+                (true, true) => (Code::Ok, SESSION_ENDED),
+                (true, false) => (Code::Ok, DECIDE_ENDED),
+                (false, true) => (Code::Unavailable, "session ended"),
+                (false, false) => (Code::Unavailable, "decide ended"),
             };
             status.code() == code && status.message() == message
         }
@@ -1694,12 +1811,21 @@ fn veto_frame(worker: u64, kind: gateway_veto::Kind, for_micros: u32) -> gateway
 /// past its dial, and answers its seat beside the frames it sends: its
 /// hello first, then its queue.
 fn opening(link: &Link) -> (SessionPlace<'_>, Pin<Box<dyn Stream<Item = GatewayFrame>>>) {
+    opening_under(link, 0)
+}
+
+/// [`opening`] at a replica whose `Leader` answer offers the protocol
+/// version `offered` as its newest.
+fn opening_under(
+    link: &Link,
+    offered: u32,
+) -> (SessionPlace<'_>, Pin<Box<dyn Stream<Item = GatewayFrame>>>) {
     let (report, reports) = mpsc::channel(FRAME_QUEUE);
     let (request, _) = mpsc::unbounded_channel();
     let endpoint = Endpoint::from_static(NOWHERE);
     let shared = &link.shared;
     let (seat, floor) = shared.seat(stub(endpoint), LEADER_TERM, report, request);
-    let first = shared.hello(GATEWAY, floor);
+    let first = shared.hello(GATEWAY, floor, offered);
     let frames = Box::pin(shared.session_frames(seat.session, first, reports));
     (seat, frames)
 }
@@ -2119,4 +2245,248 @@ async fn an_ask_sent_again_is_fitted_to_the_calls_size_with_its_word() {
         ..small
     };
     assert_eq!(sent, Some(said), "the refused ask's id kept the word");
+}
+
+/// A breaker's open window is said once. The crate's own saying of it
+/// sends one frame, and a second reading of that window's end sends none:
+/// the same end, one inside the grain of the breaker's clock, or an
+/// earlier one. Another worker's window is its own. A later end is another
+/// window's and is said. A veto the link holds to a later end stands as it
+/// is. The word that turns the saying on reaches every clone. The link's
+/// next session is seated with no veto of the breaker's kind: its hello
+/// lists none, and a window still open is said again there.
+#[tokio::test(start_paused = true)]
+async fn a_breakers_window_is_said_once_and_a_later_window_again() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let link = peer.link.clone();
+    assert!(!link.says_breaker_vetoes(), "a link that was not told");
+    peer.link.say_breaker_vetoes();
+    assert!(link.says_breaker_vetoes(), "a clone hears the word");
+    let (session, _) = link.standing_session().expect("a session stands");
+
+    link.veto_window(WorkerId(7), HALF_MINUTE, &[], session);
+    let said = within(peer.reports.next()).await.expect("a frame");
+    assert_eq!(said.frame, Some(veto_frame(7, BREAKER, 30_000_000)));
+    link.veto_window(WorkerId(7), HALF_MINUTE + WINDOW_GRAIN, &[], session);
+    link.veto_window(WorkerId(7), HALF_MINUTE, &[], session);
+    link.veto_window(WorkerId(7), Duration::from_secs(29), &[], session);
+    assert!(poll(pin!(peer.reports.next())).is_pending(), "one frame");
+
+    link.veto_window(WorkerId(8), HALF_MINUTE, &[], session);
+    let said = within(peer.reports.next()).await.expect("a frame");
+    assert_eq!(said.frame, Some(veto_frame(8, BREAKER, 30_000_000)));
+
+    link.veto(WorkerId(9), BREAKER, Duration::from_secs(60))
+        .expect("a host's own veto");
+    let said = within(peer.reports.next()).await.expect("a frame");
+    assert_eq!(said.frame, Some(veto_frame(9, BREAKER, 60_000_000)));
+    link.veto_window(WorkerId(9), HALF_MINUTE, &[], session);
+    assert!(poll(pin!(peer.reports.next())).is_pending(), "a later end");
+
+    // The window passed, and the breaker opened again.
+    advance(Duration::from_secs(31)).await;
+    link.veto_window(WorkerId(7), HALF_MINUTE, &[], session);
+    let said = within(peer.reports.next()).await.expect("a frame");
+    assert_eq!(said.frame, Some(veto_frame(7, BREAKER, 30_000_000)));
+
+    drop(peer.redial(1));
+    let first = within(peer.reports.next()).await;
+    assert!(listed(first).is_empty(), "none of the breaker's kind");
+    let (next, _) = link.standing_session().expect("a session stands");
+    link.veto_window(WorkerId(7), HALF_MINUTE, &[], next);
+    let said = within(peer.reports.next()).await.expect("a frame");
+    assert_eq!(said.frame, Some(veto_frame(7, BREAKER, 30_000_000)));
+}
+
+/// On a link that says its breaker's vetoes itself, a veto of the
+/// breaker's kind stands for one session: that session's welcome counted
+/// it, and the next welcome can name another gateway. The next session is
+/// seated with none, the crate's own or one the host said itself. Its
+/// hello lists the host's veto of the other kind alone, and the link
+/// bears no other. A link that was not told keeps every veto of its host
+/// through a redial.
+#[tokio::test(start_paused = true)]
+async fn a_veto_of_the_breakers_kind_ends_with_its_session_where_the_crate_says_them() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let link = peer.link.clone();
+    link.veto(WorkerId(8), BREAKER, HALF_MINUTE)
+        .expect("a host's veto");
+    link.veto(WorkerId(9), LIVENESS, HALF_MINUTE)
+        .expect("a host's veto");
+    drop(peer.redial(1));
+    let first = within(peer.reports.next()).await;
+    let both = [(8, BREAKER, 30_000_000), (9, LIVENESS, 30_000_000)];
+    assert_eq!(listed(first), both, "a link that was not told");
+
+    link.say_breaker_vetoes();
+    let (session, _) = link.standing_session().expect("a session stands");
+    link.veto_window(WorkerId(7), HALF_MINUTE, &[], session);
+    assert!(link.vetoed(WorkerId(7)), "the crate's own saying");
+    drop(peer.redial_as(1, Some("gateway-b")));
+    let first = within(peer.reports.next()).await;
+    assert_eq!(listed(first), [(9, LIVENESS, 30_000_000)]);
+    assert!(!link.vetoed(WorkerId(7)), "the crate's own saying");
+    assert!(!link.vetoed(WorkerId(8)), "the host's veto of that kind");
+    assert!(
+        link.vetoed(WorkerId(9)),
+        "the host's veto of the other kind"
+    );
+}
+
+/// The crate's saying is counted and said under one session. A window's
+/// veto counted under a session that was let go since is said nowhere and
+/// kept nowhere. Ahead of the next session's welcome its queue takes no
+/// frame behind the hello: that welcome can name a gateway the count did
+/// not read. Behind the welcome the old count is not said either. No
+/// session stands in between, so none is there to count under. A count
+/// under the session that stands is said.
+#[tokio::test(start_paused = true)]
+async fn a_window_counted_under_one_session_is_not_said_under_the_next() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let link = peer.link.clone();
+    link.say_breaker_vetoes();
+    let own = gateway_id(GATEWAY);
+    let (counted, gateway) = link.standing_session().expect("a session stands");
+    assert_eq!(gateway, Some(own));
+
+    // The link is dialed again: its next session is seated, and that
+    // session's welcome has not come.
+    let (seat, mut frames) = opening(&link);
+    assert_eq!(link.standing_session(), None, "no session stands");
+    assert_eq!(link.gateway(), Some(own), "the last welcome is kept");
+    link.veto_window(WorkerId(7), HALF_MINUTE, &[], counted);
+    assert!(!link.vetoed(WorkerId(7)), "nothing is kept");
+    let first = within(frames.next()).await;
+    assert!(listed(first).is_empty(), "the hello lists none");
+    assert!(poll(pin!(frames.next())).is_pending(), "the hello alone");
+    drop(seat);
+
+    // The next session is welcomed under another subject.
+    drop(peer.redial_as(1, Some("gateway-b")));
+    peer.read_hello().await;
+    link.veto_window(WorkerId(7), HALF_MINUTE, &[], counted);
+    assert!(!link.vetoed(WorkerId(7)), "nothing is kept");
+    assert!(poll(pin!(peer.reports.next())).is_pending(), "no frame");
+
+    let (stands, gateway) = link.standing_session().expect("a session stands");
+    assert_eq!(gateway, Some(gateway_id("gateway-b")));
+    assert_ne!(stands, counted, "another session");
+    link.veto_window(WorkerId(7), HALF_MINUTE, &[], stands);
+    let said = within(peer.reports.next()).await.expect("a frame");
+    assert_eq!(said.frame, Some(veto_frame(7, BREAKER, 30_000_000)));
+}
+
+/// The link's list of a veto's kinds is the contract's: every kind the
+/// contract names but the unspecified one, in the contract's order. A kind
+/// the contract gains fails here until the list holds it, so every read
+/// of whether a worker is vetoed asks it too.
+#[test]
+fn the_links_kinds_of_a_veto_are_the_contracts() {
+    let named: Vec<gateway_veto::Kind> = (0..=i32::from(u8::MAX))
+        .filter_map(|number| gateway_veto::Kind::try_from(number).ok())
+        .filter(|kind| *kind != gateway_veto::Kind::Unspecified)
+        .collect();
+    assert_eq!(named, VETO_KINDS);
+}
+
+/// A link reads the key of the gateway it is at its controller off the
+/// welcome it keeps: the store's key of the subject that welcome echoes,
+/// as a controller makes it of a call's principal. A link that never
+/// dialed reads none, and a dial that fails moves none, under any name:
+/// the dial here reaches a listener that answers nothing. So a link in
+/// session keeps its session's key through such a dial under another
+/// name. A session welcomed under another subject moves the key. A
+/// welcome that echoes no principal, or one with no subject, reads none.
+#[tokio::test(start_paused = true)]
+async fn a_link_bears_the_key_of_the_subject_its_welcome_echoes() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a listener that answers nothing");
+    let address = listener.local_addr().expect("the listener's address");
+    let endpoint = Endpoint::from_shared(format!("http://{address}")).expect("a URI");
+    let link = Link::idle();
+    assert_eq!(link.gateway(), None);
+    let dialed = link.redial(endpoint.clone(), "gateway-a").await;
+    assert!(matches!(dialed, Err(Error::NoAnswer { .. })), "{dialed:?}");
+    assert_eq!(link.gateway(), None, "no session started");
+
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let link = peer.link.clone();
+    let (own, other) = (gateway_id(GATEWAY), gateway_id("gateway-b"));
+    assert_ne!(own, other);
+    assert_ne!(own, GatewayId::LOCAL);
+    assert_eq!(link.gateway(), Some(own));
+    let dialed = link.redial(endpoint, "gateway-b").await;
+    assert!(matches!(dialed, Err(Error::NoAnswer { .. })), "{dialed:?}");
+    assert!(link.stands(), "a dial that failed lets no session go");
+    assert_eq!(link.gateway(), Some(own), "the standing session's key");
+
+    drop(peer.redial_as(1, Some("gateway-b")));
+    assert_eq!(link.gateway(), Some(other), "the next session's subject");
+    drop(peer.redial_as(1, Some("")));
+    assert_eq!(link.gateway(), None, "a principal with no subject");
+    drop(peer.redial_as(1, Some(GATEWAY)));
+    assert_eq!(link.gateway(), Some(own));
+    drop(peer.redial_as(1, None));
+    assert_eq!(link.gateway(), None, "a welcome that echoes no principal");
+}
+
+/// The link reads which workers bear a veto of its own, of any kind: one
+/// whose window the crate said and one the host vetoed itself, of either
+/// kind, each until its end. A veto its host lifted and one whose end
+/// passed are none. A window's veto is said beside workers that bear
+/// none, and not beside one that bears a veto of either kind: the write
+/// tests them itself.
+#[tokio::test(start_paused = true)]
+async fn the_link_reads_which_workers_bear_a_veto_of_any_kind() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let link = peer.link.clone();
+    let (session, _) = link.standing_session().expect("a session stands");
+    assert!(!link.vetoed(WorkerId(7)), "no veto was said");
+    link.veto_window(WorkerId(7), HALF_MINUTE, &[], session);
+    let minute = Duration::from_secs(60);
+    link.veto(WorkerId(8), BREAKER, minute)
+        .expect("a host's veto");
+    link.veto(WorkerId(9), LIVENESS, minute)
+        .expect("a host's veto");
+    assert!(link.vetoed(WorkerId(7)), "the crate's own saying");
+    assert!(link.vetoed(WorkerId(8)), "the host's own veto");
+    assert!(
+        link.vetoed(WorkerId(9)),
+        "the host's veto of the other kind"
+    );
+    link.veto(WorkerId(8), BREAKER, Duration::ZERO)
+        .expect("a lift");
+    assert!(!link.vetoed(WorkerId(8)), "a lifted veto");
+    // Beside a worker that bears a veto nothing is said, of either kind,
+    // and beside ones that bear none it is.
+    for _ in 0..4 {
+        within(peer.reports.next())
+            .await
+            .expect("a frame said above");
+    }
+    let shorter = Duration::from_secs(20);
+    let beside = [WorkerId(8), WorkerId(7)];
+    link.veto_window(WorkerId(10), shorter, &beside, session);
+    assert!(!link.vetoed(WorkerId(10)), "beside a vetoed worker");
+    assert!(poll(pin!(peer.reports.next())).is_pending(), "no frame");
+    let beside = [WorkerId(8), WorkerId(9)];
+    link.veto_window(WorkerId(10), shorter, &beside, session);
+    assert!(
+        !link.vetoed(WorkerId(10)),
+        "beside a worker of the other kind"
+    );
+    assert!(poll(pin!(peer.reports.next())).is_pending(), "no frame");
+    let beside = [WorkerId(8), WorkerId(11)];
+    link.veto_window(WorkerId(10), HALF_MINUTE, &beside, session);
+    assert!(link.vetoed(WorkerId(10)), "beside free workers");
+    let said = within(peer.reports.next()).await.expect("a frame");
+    assert_eq!(said.frame, Some(veto_frame(10, BREAKER, 30_000_000)));
+    advance(Duration::from_secs(31)).await;
+    assert!(!link.vetoed(WorkerId(7)), "the window passed");
 }

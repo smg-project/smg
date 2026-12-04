@@ -204,10 +204,25 @@ async fn assert_python_rendering_disabled(source: &Path, authorized_source: Opti
     assert!(forwarded_ids(&requests).is_empty());
 }
 
+/// A gateway started without remote code answers a checkpoint whose
+/// renderer is Python code as the release did: it has no chat template.
+async fn assert_no_chat_template(source: &Path) {
+    let (app, requests) = gateway(None).await;
+    let state = register(&app, source, None).await;
+    assert_eq!(state["status"], "completed", "{state}");
+    let (status, answer) = call(&app, "POST", CHAT, user_prompt()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert!(
+        answer.contains("The model has no chat template"),
+        "{answer}"
+    );
+    assert!(forwarded_ids(&requests).is_empty());
+}
+
 #[tokio::test]
 async fn registered_python_renderer_requires_trust() {
     let dir = checkpoint(true);
-    assert_python_rendering_disabled(dir.path(), None).await;
+    assert_no_chat_template(dir.path()).await;
 }
 
 /// Run the checkpoint's API directly in a separate interpreter. Cases carry
@@ -335,7 +350,7 @@ async fn custom_autotokenizer_renders_chat_requests_and_is_reused() {
     );
     assert_eq!(forwarded_ids(&requests), expected);
     // The trusted renderer is still live in another gateway in this process.
-    assert_python_rendering_disabled(&source, None).await;
+    assert_no_chat_template(&source).await;
 
     let mut request = chat(json!([
         {"role":"user", "content":"hello"},
@@ -454,16 +469,11 @@ async fn jinja_keeps_precedence_and_its_errors() {
         r#"{"chat_template":[]}"#,
     )
     .unwrap();
+    // Without remote code a discovered template that does not load leaves
+    // the tiktoken load standing, as the release did.
     let (app, _) = gateway(None).await;
     let state = register(&app, dir.path(), None).await;
-    assert_eq!(state["status"], "failed", "{state}");
-    assert!(
-        state["message"]
-            .as_str()
-            .unwrap()
-            .contains("chat_template.json does not contain a valid template"),
-        "{state}"
-    );
+    assert_eq!(state["status"], "completed", "{state}");
 }
 
 #[tokio::test]
@@ -495,8 +505,9 @@ async fn undiscovered_jinja_template_does_not_prevent_registration() {
             assert_eq!(state["status"], "completed", "{state}");
             let (status, answer) = call(&app, "POST", CHAT, user_prompt()).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+            // Without remote code the answer is that of the release.
             let message = match (source, use_named_template) {
-                (None, _) => "--trust-remote-code",
+                (None, _) => "The model has no chat template",
                 (_, true) => "no supported chat_template entry",
                 (_, false) => "Checkpoint chat template has no usable entry",
             };

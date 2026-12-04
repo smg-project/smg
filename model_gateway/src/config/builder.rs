@@ -105,6 +105,13 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Dial that controller under TLS, trusting the root in the PEM file at
+    /// this path alone. With none the dial is plain.
+    pub fn maybe_grand_central_ca_cert_path(mut self, path: Option<impl Into<String>>) -> Self {
+        self.config.grand_central_ca_cert_path = path.map(Into::into);
+        self
+    }
+
     pub fn cache_boundaries(mut self, boundaries: Vec<usize>) -> Self {
         self.config.cache_boundaries = boundaries;
         self
@@ -154,10 +161,35 @@ impl RouterConfigBuilder {
         self
     }
 
-    /// DP engines per startup ZMQ worker (grouped worker; see
-    /// `RouterConfig::zmq_engine_count`).
+    #[doc(hidden)]
     pub fn zmq_engine_count(mut self, count: Option<usize>) -> Self {
         self.config.zmq_engine_count = count;
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn decode_zmq_engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.decode_zmq_engine_count = count;
+        self
+    }
+
+    pub fn engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.engine_count = count;
+        self
+    }
+
+    pub fn prefill_engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.prefill_engine_count = count;
+        self
+    }
+
+    pub fn decode_engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.decode_engine_count = count;
+        self
+    }
+
+    pub fn encode_engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.encode_engine_count = count;
         self
     }
 
@@ -349,6 +381,11 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn disable_pd_admission(mut self, disabled: bool) -> Self {
+        self.config.disable_pd_admission = disabled;
+        self
+    }
+
     pub fn disable_load_monitoring(mut self, disabled: bool) -> Self {
         self.config.disable_load_monitoring = disabled;
         self
@@ -424,6 +461,24 @@ impl RouterConfigBuilder {
     /// Video download timeout in milliseconds; unset uses env/default.
     pub fn mm_video_fetch_timeout_ms(mut self, timeout: Option<u64>) -> Self {
         self.config.mm_video_fetch_timeout_ms = timeout;
+        self
+    }
+
+    /// Maximum retries for transient media URL fetch failures (`0` disables retries).
+    pub fn mm_fetch_max_retries(mut self, max_retries: Option<u32>) -> Self {
+        self.config.mm_fetch_max_retries = max_retries;
+        self
+    }
+
+    /// Initial backoff delay before the first media URL fetch retry, in milliseconds.
+    pub fn mm_fetch_initial_backoff_ms(mut self, backoff_ms: Option<u64>) -> Self {
+        self.config.mm_fetch_initial_backoff_ms = backoff_ms;
+        self
+    }
+
+    /// Maximum backoff delay between media URL fetch retries, in milliseconds.
+    pub fn mm_fetch_max_backoff_ms(mut self, backoff_ms: Option<u64>) -> Self {
+        self.config.mm_fetch_max_backoff_ms = backoff_ms;
         self
     }
 
@@ -778,10 +833,27 @@ impl RouterConfigBuilder {
     // ==================== Boolean Setters ====================
     // Accept bool parameters to conditionally set flags without if statements
 
-    /// Deprecated, accepted and ignored: every registration reads an
-    /// engine's data-parallel size and registers one worker per rank.
+    /// Deprecated global DP-awareness switch, kept for existing callers.
     pub fn dp_aware(mut self, enable: bool) -> Self {
         self.config.dp_aware = enable;
+        self
+    }
+
+    /// Whether the prefill pool exposes each routable DP rank as a worker.
+    pub fn prefill_dp_aware(mut self, enabled: bool) -> Self {
+        self.config.prefill_dp_aware = enabled;
+        self
+    }
+
+    /// Whether the decode pool exposes each routable DP rank as a worker.
+    pub fn decode_dp_aware(mut self, enabled: bool) -> Self {
+        self.config.decode_dp_aware = enabled;
+        self
+    }
+
+    /// Whether the encode pool exposes each routable DP rank as a worker.
+    pub fn encode_dp_aware(mut self, enabled: bool) -> Self {
+        self.config.encode_dp_aware = enabled;
         self
     }
 

@@ -1161,6 +1161,16 @@ async fn apply_probe_completion<G: Generation>(
         liveness::on_probe_passed(&worker);
     }
 
+    // Expansion runs in a label refresh, serialized with registration and
+    // removal. Keep the single pending worker out of placement until the
+    // same connected link has a worker for each of its engines.
+    #[cfg(feature = "workflow")]
+    if probe_ok && needs_rank_refresh(&worker) {
+        if let Some(queue) = refresh_queue {
+            submit_label_refresh(&worker, queue).await;
+            return ProbeAnswer::Stood(worker.status());
+        }
+    }
     let answer = sink.probe_outcome(&worker_id, probe_ok, expected_revision, launched_status);
     if answer == ProbeAnswer::Stale {
         debug!(
@@ -1327,6 +1337,15 @@ async fn apply_connect_signal_and_refresh<G: Generation>(
     config: &WorkerManagerConfig,
     job_queue: Option<&dyn WorkerJobs>,
 ) {
+    #[cfg(feature = "workflow")]
+    if let Some(queue) = job_queue {
+        if let Some(worker) = registry.get_by_url(&connected.url) {
+            if worker.revision() == connected.revision && needs_rank_refresh(&worker) {
+                submit_label_refresh(&worker, queue).await;
+                return;
+            }
+        }
+    }
     let Some((worker_id, worker)) =
         apply_connect_signal(registry, sink, connected, next_check, config)
     else {
@@ -1337,6 +1356,16 @@ async fn apply_connect_signal_and_refresh<G: Generation>(
             submit_label_refresh(&worker, jq).await;
         }
     }
+}
+
+#[cfg(feature = "workflow")]
+fn needs_rank_refresh(worker: &Arc<dyn Worker>) -> bool {
+    use crate::identity::basic::BasicWorker;
+
+    worker
+        .as_any()
+        .downcast_ref::<BasicWorker>()
+        .is_some_and(|worker| worker.discovered_zmq_ranks().is_some())
 }
 
 /// Act on a connect signal: a backend handshake that just completed, or a

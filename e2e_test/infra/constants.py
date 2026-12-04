@@ -673,6 +673,13 @@ def sglang_transfer_backend() -> str:
 ENV_VLLM_MORIIO_MODE = "E2E_VLLM_MORIIO_MODE"
 ENV_VLLM_MORIIO_BACKEND = "E2E_VLLM_MORIIO_BACKEND"
 ENV_MORIIO_HOST = "E2E_MORIIO_HOST"
+ENV_PD_REQUIRE_RDMA = "E2E_PD_REQUIRE_RDMA"
+
+
+def pd_rdma_required(env: Mapping[str, str] | None = None) -> bool:
+    """Whether single-host PD workers explicitly opt into RDMA over NICs."""
+    source = os.environ if env is None else env
+    return source.get(ENV_PD_REQUIRE_RDMA, "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def vllm_moriio_mode() -> str:

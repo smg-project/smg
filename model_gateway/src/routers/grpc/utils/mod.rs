@@ -17,6 +17,8 @@ pub(crate) use aliases::thought_only;
 #[cfg(test)]
 pub(crate) use aliases::THOUGHT_ONLY;
 pub use aliases::{answering_to, gives_way, ALIASES, UNANSWERED};
+#[cfg(test)]
+pub(crate) use chat_utils::process_content_format_with_order;
 pub(crate) use chat_utils::{
     completion_finish_reason, decode_ids_blocking, encode_blocking, encode_blocking_in_batch,
     encode_prompt_blocking, encode_texts_blocking, generate_tool_call_id, keep_first_tool_call,

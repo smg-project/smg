@@ -34,6 +34,8 @@ clock, a lease's issue instant), and each file's comments name them.
   its default band when the field is absent.
   A `DecideRequest`'s facts may state `session_key_from_rid`, and the controller
   reads a session key as a header's when the field is absent.
+  They may state `ring_positions`, and the controller's own ring places the
+  request when the list is absent or empty.
   An empty filter mask is a present, empty `survivors` message and
   sheds the request; it is never a decline. `Hello` carries the protocol
   range and `Welcome` the chosen version; the controller speaks N and N-1 and

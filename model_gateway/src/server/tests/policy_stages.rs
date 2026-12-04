@@ -1,11 +1,11 @@
 //! A host's own policy stages through the context built at startup.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::http::{HeaderMap, HeaderValue};
 use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
 use smg_grand_central::{
-    document::PolicySpec,
+    document::{Admission, BindingAdmission, PolicySpec},
     engine::{fingerprint, Candidate, Constraints, Filter, RequestFacts, WorkerId},
     stages::StageRegistry,
 };
@@ -189,7 +189,7 @@ const TENANT: &str = "auth:acme";
 
 /// A gateway that runs Grand Central under a supplied spec whose first
 /// binding matches by `matcher`, with its priority scheduler on or off.
-/// Under the scheduler every tenant's highest class is `system`.
+/// By the scheduler's settings every tenant's highest class is `system`.
 fn matching(matcher: serde_json::Value, scheduler: bool) -> RouterConfig {
     let document: PolicySpec = serde_json::from_value(serde_json::json!({
         "apiVersion": "smg.policy/v1",
@@ -245,25 +245,439 @@ async fn the_start_takes_a_spec_that_matches_by_a_tenant() {
     }
 }
 
-/// The catalog says the gateway states a band under its priority
-/// scheduler alone. With the scheduler off, a spec that matches by a band
-/// ends the start in the gateway's own reason, over either table. With it
-/// on, the start takes the spec, and the engine is told a request's band
-/// under the scheduler's classes.
+/// The gateway's catalog says the sum of the placing calls, which read a
+/// request's key off the binding that takes the request. So the start
+/// takes a spec that names a routing key, a sessions rule and a shadow
+/// beside a match on the request, over the stock table and over a host's
+/// own. A request is placed by the binding its prompt's size names: the
+/// first binding's shadow is counted once for each long prompt, and never
+/// for a short one. A target source beside such a match ends the start by
+/// the source's path, in the validator's words.
 #[tokio::test]
-async fn the_start_takes_a_band_match_under_the_scheduler_alone() {
-    let by_band = |scheduler| matching(serde_json::json!({ "priority": { "min": 1 } }), scheduler);
-    let reason = "Grand Central: bindings[0].match.priority = {\"min\":1} is not a band any \
-                  request is in while priority_scheduler_enabled is off";
+async fn the_start_takes_a_routing_key_and_a_shadow_beside_a_match() {
+    const KEY: &str = "x-smg-routing-key";
+    let keyed = |sources: serde_json::Value| {
+        let document: PolicySpec = serde_json::from_value(serde_json::json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": {
+                "default": { "pick": "random" },
+                "twin": { "pick": "round-robin" },
+            },
+            "bindings": [
+                {
+                    "match": { "model": "*", "prompt_tokens": { "min": 8 } },
+                    "profile": "default",
+                    "routing_key": { "sources": sources },
+                    "sessions": { "ttl_s": 600 },
+                    "shadow": "twin",
+                },
+                { "match": { "model": "*" }, "profile": "default" },
+            ],
+        }))
+        .expect("a policy spec");
+        RouterConfig {
+            grand_central: true,
+            policy_spec: Some(document),
+            ..RouterConfig::default()
+        }
+    };
     for host in tables() {
-        let ended = refusal(by_band(false), host).await;
-        assert!(ended.starts_with(reason), "{ended}");
-    }
-    for host in tables() {
-        let app = build_app_context(&ServerConfig::minimal(by_band(true)), host)
+        let config = keyed(serde_json::json!([{ "header": KEY }]));
+        let app = build_app_context(&ServerConfig::minimal(config), host)
             .await
-            .expect("the scheduler is on");
-        let stated = stated_by(&app);
-        assert_eq!((stated.tenant, stated.priority), (0, 200));
+            .expect("the gateway keys a request by its binding");
+        let engine = app.policy_registry.engine().expect("the engine started");
+        register_workers(&app);
+        let shadowed = || {
+            let mut counted = 0;
+            let _ = engine.shadow_counts(|count| {
+                if count.binding == 0 {
+                    counted += count.count;
+                }
+            });
+            counted
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(KEY, HeaderValue::from_static("conversation-1"));
+        let tokens = [7_u32; 8];
+        for (prompt, counted) in [(&tokens[..], 1), (&tokens[..7], 1), (&tokens[..], 2)] {
+            let inputs = PlacementInputs {
+                tokens: Some(prompt),
+                headers: Some(&headers),
+                ..PlacementInputs::default()
+            };
+            let placed = select_single(
+                &app.worker_registry,
+                &app.policy_registry,
+                MODEL,
+                RoutingPool::HttpRegular,
+                None,
+                inputs,
+                Stated::nothing,
+            );
+            assert!(placed.is_ok(), "{} tokens", prompt.len());
+            assert_eq!(shadowed(), counted, "{} tokens", prompt.len());
+        }
     }
+    let named = serde_json::json!([
+        { "header": KEY },
+        { "header": "x-smg-target-worker", "target": true },
+    ]);
+    for host in tables() {
+        let ended = refusal(keyed(named.clone()), host).await;
+        assert_eq!(
+            ended,
+            "Grand Central: bindings[0].routing_key.sources[1].target: a target source in a \
+             document that matches by a fact of the request is not in this build"
+        );
+    }
+}
+
+/// The gateway lends the engine its hash ring, and the start takes a spec
+/// that holds one profile that reads the ring by a prompt's heads beside a
+/// match on the request, over the stock table and over a host's own. A
+/// long prompt is the ring's binding's: on the model's filled ring it
+/// keeps one worker, placed again and again. A short prompt is the other
+/// binding's, whose random pick
+/// spreads it over the workers. A second profile that reads a ring, one
+/// that no binding of the spec names, ends the start by that profile's
+/// path, in the validator's words.
+#[tokio::test]
+async fn the_start_takes_one_ring_profile_beside_a_match() {
+    let ringed = |rings: &[&str]| {
+        let mut profiles = serde_json::json!({ "default": { "pick": "random" } });
+        for name in rings {
+            profiles[*name] = serde_json::json!({
+                "score": [{ "consistent-hash": { "prefix_tokens": 256 } }],
+                "pick": "best",
+            });
+        }
+        let document: PolicySpec = serde_json::from_value(serde_json::json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": profiles,
+            "bindings": [
+                { "match": { "model": "*", "prompt_tokens": { "min": 256 } }, "profile": "ring" },
+                { "match": { "model": "*" }, "profile": "default" },
+            ],
+        }))
+        .expect("a policy spec");
+        RouterConfig {
+            grand_central: true,
+            policy_spec: Some(document),
+            ..RouterConfig::default()
+        }
+    };
+    for host in tables() {
+        let app = build_app_context(&ServerConfig::minimal(ringed(&["ring"])), host)
+            .await
+            .expect("the gateway lends its ring");
+        register_workers(&app);
+        // A model's ring follows a registration by one fill of the task
+        // that keeps the rings: until then a head reaches no worker.
+        let filled = async {
+            while !app
+                .policy_registry
+                .hash_rings_are_current(&app.worker_registry)
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let filled = tokio::time::timeout(Duration::from_secs(10), filled).await;
+        assert!(filled.is_ok(), "the rings follow the registration");
+        let placed = |prompt: &[u32]| {
+            let inputs = PlacementInputs {
+                tokens: Some(prompt),
+                ..PlacementInputs::default()
+            };
+            let placed = select_single(
+                &app.worker_registry,
+                &app.policy_registry,
+                MODEL,
+                RoutingPool::HttpRegular,
+                None,
+                inputs,
+                Stated::nothing,
+            )
+            .expect("a worker takes the request");
+            placed.worker().url().to_owned()
+        };
+        let long = [7_u32; 256];
+        let kept = placed(&long);
+        assert!((0..32).all(|_| placed(&long) == kept), "a long prompt");
+        let short = &long[..255];
+        assert!(
+            (0..64).any(|_| placed(short) != placed(short)),
+            "a short one"
+        );
+    }
+    for host in tables() {
+        let ended = refusal(ringed(&["ring", "spare"]), host).await;
+        assert_eq!(
+            ended,
+            "Grand Central: profiles.spare: a second profile that reads a hash ring in a \
+             document that matches by a fact of the request is not in this build"
+        );
+    }
+}
+
+/// The gateway lends the engine its hash ring and says the sum of the
+/// placing calls, whose requests state a canary profile's own places. So
+/// the start takes a canary profile that reads the ring behind a binding's
+/// own profile that reads none, over the stock table and over a host's
+/// own. The canary takes the requests that carry a header, and places a
+/// prompt by its heads: on the model's filled ring such a request keeps
+/// one worker, placed again and again. A request without the header is
+/// the binding's own profile's, whose random pick spreads it over the
+/// workers.
+#[tokio::test]
+async fn the_start_takes_a_canary_profile_with_a_ring_place_of_its_own() {
+    const BY: &str = "x-canary";
+    let document: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": { "headers": [BY] },
+        "profiles": {
+            "default": { "pick": "random" },
+            "ring": {
+                "score": [{ "consistent-hash": { "prefix_tokens": 256 } }],
+                "pick": "best",
+            },
+        },
+        "bindings": [{
+            "match": { "model": "*" },
+            "profile": "default",
+            "canary": { "profile": "ring", "header": { "name": BY, "values": ["on"] } },
+        }],
+    }))
+    .expect("a policy spec");
+    for host in tables() {
+        let config = RouterConfig {
+            grand_central: true,
+            policy_spec: Some(document.clone()),
+            ..RouterConfig::default()
+        };
+        let app = build_app_context(&ServerConfig::minimal(config), host)
+            .await
+            .expect("the gateway's requests state a canary profile's places");
+        register_workers(&app);
+        // A model's ring follows a registration by one fill of the task
+        // that keeps the rings: until then a head reaches no worker.
+        let filled = async {
+            while !app
+                .policy_registry
+                .hash_rings_are_current(&app.worker_registry)
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let filled = tokio::time::timeout(Duration::from_secs(10), filled).await;
+        assert!(filled.is_ok(), "the rings follow the registration");
+        let mut taken = HeaderMap::new();
+        taken.insert(BY, HeaderValue::from_static("on"));
+        let left = HeaderMap::new();
+        let long = [7_u32; 256];
+        let placed = |headers: &HeaderMap| {
+            let inputs = PlacementInputs {
+                tokens: Some(&long),
+                headers: Some(headers),
+                ..PlacementInputs::default()
+            };
+            let placed = select_single(
+                &app.worker_registry,
+                &app.policy_registry,
+                MODEL,
+                RoutingPool::HttpRegular,
+                None,
+                inputs,
+                Stated::nothing,
+            )
+            .expect("a worker takes the request");
+            placed.worker().url().to_owned()
+        };
+        let kept = placed(&taken);
+        assert!((0..32).all(|_| placed(&taken) == kept), "the canary's");
+        assert!(
+            (0..64).any(|_| placed(&left) != placed(&left)),
+            "the binding's own"
+        );
+    }
+}
+
+/// The catalog says the gateway states a band with its priority scheduler
+/// on or off. The start takes a spec that matches by a band either way,
+/// over either table, and the engine is told a request's band under the
+/// scheduler's classes.
+#[tokio::test]
+async fn the_start_takes_a_band_match_with_the_scheduler_on_or_off() {
+    let by_band = |scheduler| matching(serde_json::json!({ "priority": { "min": 1 } }), scheduler);
+    for scheduler in [false, true] {
+        for host in tables() {
+            let app = build_app_context(&ServerConfig::minimal(by_band(scheduler)), host)
+                .await
+                .expect("the gateway states a band");
+            let stated = stated_by(&app);
+            assert_eq!((stated.tenant, stated.priority), (0, 200), "{scheduler}");
+        }
+    }
+}
+
+/// The name of the one admission of these cases' specs.
+const ADMISSION: &str = "low";
+
+/// An admission, on or off: under `log-only`, with one line of four sends
+/// a worker. It holds the bands under zero.
+fn admission(enabled: bool) -> Admission {
+    let admission = serde_json::json!({
+        "enabled": enabled,
+        "lines": [{ "used": { "sent.requests": 1 }, "capacity": 4 }],
+        "queue_timeout_ms": 1000,
+        "queue_size": 8,
+        "retry_after_s": { "min": 1, "max": 2 },
+    });
+    serde_json::from_value(admission).expect("an admission")
+}
+
+/// A gateway under a supplied spec whose first binding matches by
+/// `matcher` and which lists one admission, on or off. Its priority
+/// scheduler is off, and its settings name `file`, which does not exist:
+/// the gateway reads no class for a band.
+fn admitting(enabled: bool, matcher: serde_json::Value, file: &str) -> RouterConfig {
+    let mut config = matching(matcher, false);
+    let document = config.policy_spec.as_mut().expect("a supplied spec");
+    document
+        .admissions
+        .insert(ADMISSION.to_owned(), admission(enabled));
+    config.priority_scheduler_config = Some(file.to_owned());
+    config
+}
+
+/// An admission that is on judges every request of its bindings by its
+/// band, so its spec reads the band though no binding matches by one. The
+/// start takes such a spec with the scheduler off, and a request that
+/// asks for the `system` class states its band. The same spec with the
+/// admission off reads nothing of a caller: the request states no band.
+#[tokio::test]
+async fn the_start_states_a_band_to_an_admission_that_is_on() {
+    for (enabled, band) in [(true, 200), (false, 0)] {
+        let mut config = matching(serde_json::json!({ "model": "*" }), false);
+        let document = config.policy_spec.as_mut().expect("a supplied spec");
+        document.bindings.truncate(1);
+        document.bindings[0].admission = Some(BindingAdmission::Named(ADMISSION.to_owned()));
+        document
+            .admissions
+            .insert(ADMISSION.to_owned(), admission(enabled));
+        let app = build_app_context(&ServerConfig::minimal(config), Extensions::new())
+            .await
+            .expect("the gateway reads a band");
+        assert_eq!(stated_by(&app).priority, band, "{enabled}");
+    }
+}
+
+/// A spec may list admissions that are off, with bindings that name them.
+/// The start takes it, and the engine decides as under the same spec with
+/// no such section: every request lands on the one worker the host's
+/// stage keeps, under both.
+#[tokio::test]
+async fn the_start_takes_admissions_that_are_off_and_decides_as_without_them() {
+    let landed = |config: RouterConfig| async move {
+        let host = Extensions::new().policy_stages(host_stages());
+        let app = build_app_context(&ServerConfig::minimal(config), host)
+            .await
+            .expect("the start takes the spec");
+        register_workers(&app);
+        let land = |_| {
+            let (pool, inputs) = (RoutingPool::HttpRegular, PlacementInputs::default());
+            let (workers, policies) = (&app.worker_registry, &app.policy_registry);
+            let placed = select_single(
+                workers,
+                policies,
+                MODEL,
+                pool,
+                None,
+                inputs,
+                Stated::nothing,
+            );
+            let placed = placed.expect("the stage keeps one worker");
+            placed.worker().url().to_owned()
+        };
+        (0..32).map(land).collect::<Vec<_>>()
+    };
+    let mut listing = configuration();
+    let document = listing.policy_spec.as_mut().expect("a supplied spec");
+    let bindings = serde_json::json!([
+        { "match": { "model": MODEL }, "profile": "default", "admission": ADMISSION },
+        { "match": { "model": "other-*" }, "profile": "default", "admission": "batch" },
+    ]);
+    document.bindings = serde_json::from_value(bindings).expect("two bindings");
+    for name in [ADMISSION, "batch"] {
+        document
+            .admissions
+            .insert(name.to_owned(), admission(false));
+    }
+    let without = landed(configuration()).await;
+    assert_eq!(without, [KEPT; 32]);
+    assert_eq!(landed(listing).await, without);
+}
+
+/// A spec reads a request's band where an admission of it is on and
+/// states a line, under log-only too, or where a binding matches by a
+/// priority, and the gateway reads a band's class by the priority
+/// scheduler's settings. Where they are not read the start ends ahead of
+/// the spec's own check: by the admission's name, or with none such by
+/// the binding's field, and then by the settings' field, the file and the
+/// reason.
+#[tokio::test]
+async fn the_start_refuses_a_spec_that_reads_a_band_where_it_reads_none() {
+    let folder = tempdir().expect("a folder");
+    let file = folder.path().join("classes.yaml");
+    let file = file.to_str().expect("a path in UTF-8");
+    let by_band = || serde_json::json!({ "priority": { "min": 1 } });
+    let on = format!("admissions.{ADMISSION}.enabled = true");
+    for (enabled, field) in [(true, on.as_str()), (false, "bindings[0].match.priority")] {
+        let ended = refusal(admitting(enabled, by_band(), file), Extensions::new()).await;
+        let named = format!(
+            "Grand Central: {field} needs a request's priority band, and this gateway reads none: priority_scheduler_config `{file}`: reading {file}: "
+        );
+        assert!(ended.starts_with(&named), "{ended}");
+    }
+}
+
+/// Under a spec that reads no band the same settings end no start. The
+/// spec's one admission is off and its bindings match by a model: the
+/// gateway runs, and the policy registry's warning says that every
+/// request is in band 0.
+#[tokio::test]
+async fn the_start_runs_under_a_spec_that_reads_no_band_where_it_reads_none() {
+    let folder = tempdir().expect("a folder");
+    let file = folder.path().join("classes.yaml");
+    let file = file.to_str().expect("a path in UTF-8");
+    let config = admitting(false, serde_json::json!({ "model": "other-*" }), file);
+    let app = build_app_context(&ServerConfig::minimal(config), Extensions::new())
+        .await
+        .expect("the spec reads no band");
+    assert_eq!(stated_by(&app).priority, 0);
+}
+
+/// An admission of limits alone holds no request, so it reads no band:
+/// one that is on ends no start for the band where the scheduler's
+/// settings are not read. The spec's own check ends none either: a
+/// gateway counts the admission's limits. So the gateway runs, and every
+/// request is in band 0.
+#[tokio::test]
+async fn the_start_asks_no_band_of_an_admission_of_limits_alone() {
+    let folder = tempdir().expect("a folder");
+    let file = folder.path().join("classes.yaml");
+    let file = file.to_str().expect("a path in UTF-8");
+    let mut config = admitting(false, serde_json::json!({ "model": "other-*" }), file);
+    let limit = serde_json::json!({ "requests_per_minute": 600 });
+    let limits = serde_json::json!({ "enabled": true, "limits": [limit] });
+    let limits: Admission = serde_json::from_value(limits).expect("an admission");
+    let document = config.policy_spec.as_mut().expect("a supplied spec");
+    document.admissions.insert(ADMISSION.to_owned(), limits);
+    let app = build_app_context(&ServerConfig::minimal(config), Extensions::new())
+        .await
+        .expect("a gateway counts a limit of an admission that is on");
+    assert_eq!(stated_by(&app).priority, 0);
 }

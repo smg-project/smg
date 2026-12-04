@@ -3,12 +3,19 @@
 //! the meta its context kept, under the limit the decode's first answer
 //! kept. The spec in force gives one tenant a prefill profile of its own,
 //! and the bands over `default` another.
+//!
+//! The last two cases hold two shapes a `pd-pair` binding takes: labels of
+//! its own beside a match on the prompt's size, and a shadow for each side
+//! under a sessions rule. Each spec is checked by the gateway's own check
+//! over its own table, and pairs are placed under it.
 
+use openai_protocol::model_card::ModelCard;
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec},
-    engine::{Candidate, RequestFacts, Scorer, TieBand},
+    engine::{Candidate, RequestFacts, Scorer, ShadowKind, ShadowSide, TieBand},
     stages::{Lifecycle, StageRegistry},
 };
+use smg_worker::{identity::basic::ConnectionMode, test_support::no_health_check};
 
 use super::{
     tests::{prepared_ctx_of, register_pd_workers, retained_plan, round_robin_pd_stage},
@@ -20,9 +27,12 @@ use crate::{
         scheduler::{Class, StaticTenantPolicyResolver},
         TenantRequestMeta,
     },
-    routers::common::{
-        place_request::callers::{asking, Said, OWN_TENANT},
-        placement::tests::engine_on,
+    routers::{
+        common::{
+            place_request::callers::{asking, Said, OWN_TENANT},
+            placement::tests::engine_on,
+        },
+        grpc::backend_client::BasicWorkerBuilder,
     },
     tenant::TenantKey,
 };
@@ -30,9 +40,10 @@ use crate::{
 const MODEL: &str = "test-model";
 
 /// A scorer that ranks every worker alike and says its profile's name for
-/// each request it is shown.
+/// each request it is shown. The encode mode's cases of a caller take it
+/// too.
 #[derive(Debug)]
-struct SaysProfile(Said, &'static str);
+pub(super) struct SaysProfile(pub(super) Said, pub(super) &'static str);
 
 impl Lifecycle for SaysProfile {}
 
@@ -131,7 +142,7 @@ fn pair_ctx(
 /// What the profiles said since the last read, a name once where it was
 /// said in a row: how often one decision asks its scorer is the engine's
 /// own.
-fn said_since(said: &Said) -> Vec<&'static str> {
+pub(super) fn said_since(said: &Said) -> Vec<&'static str> {
     let mut words = std::mem::take(&mut *said.lock().expect("the profiles said"));
     words.dedup();
     words
@@ -235,5 +246,199 @@ async fn a_pairs_canary_by_tenants_takes_its_tenants_pairs_and_no_others() {
         let mut retry = Box::new(first).into_dispatch().expect("the build");
         stage.reselect(&mut retry, &plan).await.expect("a retry");
         assert_eq!(said_since(&said), profiles, "{tenant:?}, the retry");
+    }
+}
+
+/// The addresses of the two prefills and of the two decodes that the cases
+/// below place a pair over.
+const PREFILLS: [&str; 2] = ["grpc://127.0.0.1:8000", "grpc://127.0.0.1:8001"];
+const DECODES: [&str; 2] = ["grpc://127.0.0.1:8100", "grpc://127.0.0.1:8101"];
+
+/// Puts the spec of `text` in force on `stage`. The spec is checked as a
+/// gateway checks the one it hosts (`RouterConfig::hosted_policy`), over
+/// the gateway's own table of stages.
+fn host(stage: &WorkerSelectionStage, text: &str) {
+    let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
+    let config = RouterConfig::default();
+    let table = config.stage_table(None);
+    let spec = config
+        .hosted_policy(&document, &table)
+        .unwrap_or_else(|refused| panic!("the gateway's own check takes the spec: {refused}"));
+    engine_on(&stage.policy_registry, spec);
+}
+
+/// The prefill and the decode that one pair of `tokens` token ids is
+/// placed on, by their addresses. With `key` the request carries it under
+/// the header `x-talk`.
+async fn placed_pair(
+    stage: &WorkerSelectionStage,
+    registry: &Arc<WorkerRegistry>,
+    tokens: usize,
+    key: Option<&str>,
+) -> (String, String) {
+    let mut ctx = pair_ctx(registry, None, None, false);
+    ctx.state.preparation = Some(PreparationOutput::Generate {
+        original_text: None,
+        token_ids: vec![7; tokens],
+    });
+    ctx.input.headers = key.map(|key| {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-talk", key.parse().expect("a header value"));
+        headers
+    });
+    stage.execute(&mut ctx).await.expect("a pair");
+    match ctx.state.workers.as_ref().expect("a selection") {
+        WorkerSelection::Disaggregated {
+            prefill, decode, ..
+        } => (prefill.url().to_owned(), decode.worker().url().to_owned()),
+        WorkerSelection::Single { .. } => panic!("a pair"),
+    }
+}
+
+/// A pair stage over two prefills and two decodes of [`MODEL`], where the
+/// second prefill and the first decode carry the label `tier=gold`. The
+/// spec's two `pd-pair` bindings list labels of their own: a prompt of
+/// eight token ids or more is held to the workers that carry the label,
+/// and every other pair to none. Each side takes its workers in turn.
+fn gold_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
+    let registry = Arc::new(WorkerRegistry::new());
+    let sides = [
+        (PREFILLS, WorkerType::Prefill, [false, true]),
+        (DECODES, WorkerType::Decode, [true, false]),
+    ];
+    for (urls, side, gold) in sides {
+        for (url, gold) in urls.into_iter().zip(gold) {
+            let worker = BasicWorkerBuilder::new(url)
+                .model(ModelCard::new(MODEL))
+                .worker_type(side)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check());
+            let worker = if gold {
+                worker.label("tier", "gold")
+            } else {
+                worker
+            };
+            let registered = registry.register(Arc::new(worker.build()));
+            registered.expect("a worker registers");
+        }
+    }
+    let stage = round_robin_pd_stage(Arc::clone(&registry));
+    let sides = r#""plan":"pd-pair","profiles":{"prefill":"first","decode":"second"}"#;
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{{"labels":["tier=gold"]}},
+            "profiles":{{"first":{{"pick":"round-robin"}},
+                         "second":{{"pick":"round-robin"}}}},
+            "bindings":[
+                {{"match":{{"model":"*","prompt_tokens":{{"min":8}},
+                           "labels":["tier=gold"]}},{sides}}},
+                {{"match":{{"model":"*"}},{sides}}}]}}"#
+    );
+    host(&stage, &text);
+    (stage, registry)
+}
+
+/// A fact of the request chooses the labels a pair is held to: those of
+/// the binding its prompt's size names. A prompt of eight token ids is
+/// placed on the prefill and the decode that carry the label at every
+/// turn, though the other worker of each side is as free. A shorter
+/// prompt's binding lists no label, and its pairs take each side's two
+/// workers in turn.
+#[tokio::test]
+async fn a_long_prompts_pair_is_held_to_the_labels_of_its_own_binding() {
+    let (stage, registry) = gold_stage();
+    let gold = (PREFILLS[1].to_owned(), DECODES[0].to_owned());
+    for turn in 0..4 {
+        let pair = placed_pair(&stage, &registry, 8, None).await;
+        assert_eq!(pair, gold, "a long prompt, turn {turn}");
+    }
+    let (mut prefills, mut decodes) = (Vec::new(), Vec::new());
+    for _ in 0..4 {
+        let (prefill, decode) = placed_pair(&stage, &registry, 7, None).await;
+        prefills.push(prefill);
+        decodes.push(decode);
+    }
+    for mut side in [prefills, decodes] {
+        side.sort_unstable();
+        side.dedup();
+        assert_eq!(side.len(), 2, "a short prompt takes both in turn");
+    }
+}
+
+/// A pair stage over two prefills and two decodes of [`MODEL`], under a
+/// spec whose one `pd-pair` binding states a sessions rule and a shadow
+/// for each side. The rule keys a pair by the header `x-talk`, leaves a
+/// new key to each side's profile and holds no cap. The live profiles and
+/// the shadows' one take their workers in turn.
+fn shadowed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
+    let registry = Arc::new(WorkerRegistry::new());
+    register_pd_workers(&registry, MODEL, 2);
+    let stage = round_robin_pd_stage(Arc::clone(&registry));
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"headers":["x-talk"]},
+        "profiles":{"first":{"pick":"round-robin"},
+                    "second":{"pick":"round-robin"},
+                    "twin":{"pick":"round-robin"}},
+        "bindings":[{"match":{"model":"*"},
+            "plan":"pd-pair","profiles":{"prefill":"first","decode":"second"},
+            "sessions":{"sticky_header":"x-talk","inflight_cap":65535},
+            "shadow":{"prefill":"twin","decode":"twin"}}]}"#;
+    host(&stage, text);
+    (stage, registry)
+}
+
+/// What the engine of `stage` counted of the shadows of a pair's two
+/// sides at the pair's first decision, the prefill's first. Each side's
+/// three counts are the shadow decisions that agreed with the live side,
+/// those that named another worker, and every other. The stage decides a
+/// pair once, over its two lists: a count beside any other decision fails
+/// the case.
+fn side_shadows(stage: &WorkerSelectionStage) -> [[u64; 3]; 2] {
+    let engine = stage.policy_registry.engine().expect("the engine");
+    let mut counted = [[0; 3]; 2];
+    let _ = engine.shadow_counts(|count| {
+        let side = match count.side {
+            ShadowSide::Prefill => &mut counted[0],
+            ShadowSide::Decode => &mut counted[1],
+            other => return assert_eq!(count.count, 0, "{other:?} counts none"),
+        };
+        let kind = match count.kind {
+            ShadowKind::Agreed => &mut side[0],
+            ShadowKind::OtherTarget => &mut side[1],
+            _ => &mut side[2],
+        };
+        *kind += count.count;
+    });
+    counted
+}
+
+/// A pair's shadows under a sessions rule are counted by their own word,
+/// through the stage. The first pair of a key finds no pin: each side is
+/// placed by its profile, and its shadow decides by its own stages. The
+/// key's next pair follows the pins on both sides, and each side's shadow
+/// follows them as its live side does, so it agrees. A pair with no key is
+/// placed by its sides' profiles, and both shadows are asked. No side's
+/// shadow is counted as skipped.
+#[tokio::test]
+async fn a_pairs_shadows_are_counted_beside_the_sides_its_sessions_rule_places() {
+    let (stage, registry) = shadowed_stage();
+    let first = placed_pair(&stage, &registry, 3, Some("a")).await;
+    let unpinned = side_shadows(&stage);
+    for [agreed, other, rest] in unpinned {
+        assert_eq!((agreed + other, rest), (1, 0), "no pin: {unpinned:?}");
+    }
+
+    let next = placed_pair(&stage, &registry, 3, Some("a")).await;
+    assert_eq!(next, first, "the key's next pair follows its pins");
+    let pinned = side_shadows(&stage);
+    for ([agreed, other, rest], [before, others, _]) in pinned.into_iter().zip(unpinned) {
+        let grew = (agreed, other, rest) == (before + 1, others, 0);
+        assert!(grew, "the pins: {unpinned:?} then {pinned:?}");
+    }
+
+    placed_pair(&stage, &registry, 3, None).await;
+    let unkeyed = side_shadows(&stage);
+    for [agreed, other, rest] in unkeyed {
+        assert_eq!((agreed + other, rest), (3, 0), "no key: {unkeyed:?}");
     }
 }

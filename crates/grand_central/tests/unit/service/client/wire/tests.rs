@@ -243,6 +243,36 @@ fn a_request_copies_no_more_hashes_than_a_frame_holds() {
     assert_eq!(left_out, 1_000);
 }
 
+/// The places a request states on the ring its host lent cross as it
+/// states them, in their order, and the controller keeps them as they
+/// came. A list longer than the field's range crosses as its first 64: a
+/// frame the controller reads. A request that states none sends none.
+#[test]
+fn a_requests_places_on_its_hosts_ring_cross_inside_their_range() {
+    use crate::service::protocol::frame_ranges::MAX_RING_POSITIONS;
+    let crossed = |places: &[u64]| {
+        let asked = Request {
+            id: b"a request",
+            facts: RequestFacts {
+                model: "model-a",
+                session_key: Identity::plain("session-a"),
+                ring_positions: places,
+                budget_micros: 2_000,
+                ..RequestFacts::default()
+            },
+            constraints: Constraints::default(),
+        };
+        let (sent, _) = request(&asked, None);
+        let checked = Checked::new(sent).expect("the controller reads the request");
+        checked.ring_places().to_vec()
+    };
+    assert!(crossed(&[]).is_empty());
+    assert_eq!(crossed(&[0xf73b_ad05_1bc2_1359]), [0xf73b_ad05_1bc2_1359]);
+    assert_eq!(crossed(&[3, 1, 2]), [3, 1, 2]);
+    let long: Vec<u64> = (0..MAX_RING_POSITIONS as u64 + 9).collect();
+    assert_eq!(crossed(&long), long[..MAX_RING_POSITIONS]);
+}
+
 /// An empty text is a key at the door in process, and the controller
 /// reads an empty text as no key. The empty key crosses as its hash, so
 /// the controller decides over the same tenant and session.
@@ -458,6 +488,7 @@ fn a_requests_demands_cross_the_wire_part_by_part() {
         input_window: 4_096,
         output_window: 512,
         decoding: 255,
+        realtime: true,
     };
     let stated = proto::Demands {
         runtime: 7,
@@ -466,6 +497,7 @@ fn a_requests_demands_cross_the_wire_part_by_part() {
         input_window: 4_096,
         output_window: 512,
         decoding: 255,
+        realtime: true,
     };
     assert_eq!(read(whole), (Some(stated), whole));
     // One part alone is a demand: it is stated, and comes back alone.
@@ -494,6 +526,10 @@ fn a_requests_demands_cross_the_wire_part_by_part() {
         },
         Demands {
             decoding: 1,
+            ..none
+        },
+        Demands {
+            realtime: true,
             ..none
         },
     ];
@@ -548,6 +584,7 @@ fn told(decision: Decision, lease: Option<Leased>) -> proto::Decision {
         decision,
         lease,
         encode: None,
+        minted: None,
     }
     .frame();
     let Some(Answer::Decision(told)) = answer.answer else {
@@ -665,9 +702,8 @@ fn a_shed_keeps_its_reason_and_pacing_and_a_queue_keeps_its_ticket() {
 /// A shed keeps the stage a demand sheds its pool under, each by its name:
 /// a host answers by it, as it does in process. A stage of the
 /// controller's own document reads `controller`. So does a text that only
-/// looks like a kept name, a demand's stage or one of the engine's two own
-/// (the cases behind this one hold those two by name), and so does the
-/// engine's third public name, which no frame brings a controller to say.
+/// looks like a kept name, a demand's stage or one of the engine's three
+/// own (the cases behind this one hold those three by name).
 #[test]
 fn a_shed_keeps_a_demands_stage_and_reads_a_documents_stage_as_the_controllers() {
     use crate::engine::demands::UnmetDemand;
@@ -695,6 +731,7 @@ fn a_shed_keeps_a_demands_stage_and_reads_a_documents_stage_as_the_controllers()
         UnmetDemand::Pipeline,
         UnmetDemand::Window,
         UnmetDemand::Decoding,
+        UnmetDemand::Realtime,
     ] {
         assert_eq!(read(demand.stage()), demand.stage(), "{demand:?}");
     }
@@ -709,7 +746,8 @@ fn a_shed_keeps_a_demands_stage_and_reads_a_documents_stage_as_the_controllers()
         "binding ",
         "Target-Worker",
         "target-worker ",
-        decision::PROFILE_OVERRIDE,
+        "Profile-Override",
+        "profile-override ",
     ] {
         assert_eq!(read(other), "controller", "{other:?}");
     }
@@ -768,6 +806,32 @@ fn a_shed_keeps_the_name_a_named_worker_is_shed_under() {
             (reason, decision::TARGET_WORKER)
         );
     }
+}
+
+/// A shed keeps the name the engine declines a request under where its
+/// binding cannot take the profile it names
+/// ([`decision::PROFILE_OVERRIDE`]): a controller says it of a frame that
+/// names such a profile. A host answers the request as its own engine's
+/// call declines it in process, and no stage of a document bears the name.
+#[test]
+fn a_shed_keeps_the_name_a_named_profile_is_declined_under() {
+    let named = Shed {
+        reason: ShedReason::PolicyDeclined,
+        emptied_by: decision::PROFILE_OVERRIDE,
+        retry_after_secs: 0,
+        wait_allowed: false,
+        side: None,
+        trace: trace(Survivors::counted(0)),
+    };
+    let wire = told(Decision::Shed(named), None);
+    let read = match decided(&wire, Instant::now()).expect("a shed").decision {
+        Decision::Shed(shed) => shed,
+        other => panic!("a shed, got {other:?}"),
+    };
+    assert_eq!(
+        (read.reason, read.emptied_by, read.side),
+        (ShedReason::PolicyDeclined, decision::PROFILE_OVERRIDE, None)
+    );
 }
 
 /// A shed made ahead of every profile goes out with the mark over a

@@ -534,7 +534,7 @@ fn compute_source_key(modality: EncoderModality, item: &EncoderMediaItem) -> Opt
     hasher.update(modality.as_str().as_bytes());
     let detail_tag = match item.detail.as_deref() {
         None | Some("") => 0u8,
-        Some(d) if d.eq_ignore_ascii_case("auto") => 1u8,
+        Some(d) if d.eq_ignore_ascii_case("auto") || d.eq_ignore_ascii_case("default") => 1u8,
         Some(d) if d.eq_ignore_ascii_case("low") => 2u8,
         Some(d) if d.eq_ignore_ascii_case("high") => 3u8,
         Some(_) => return None,
@@ -864,8 +864,7 @@ impl EncoderRuntime {
             || request.mm_items.is_empty()
             || request.mm_items.len() > self.config.max_images
             || (!request.item_options.is_empty()
-                && (modality != EncoderModality::Image
-                    || request.item_options.len() != request.mm_items.len()
+                && (request.item_options.len() != request.mm_items.len()
                     || request
                         .item_options
                         .iter()
@@ -1413,10 +1412,11 @@ impl Drop for CancelOnDrop {
     }
 }
 
-/// Return whether an image detail override is empty or one of `auto`, `low`, or `high`.
+/// Return whether a media detail override is empty or one of `auto`, `default`, `low`, or `high`.
 fn is_valid_detail(detail: &str) -> bool {
     detail.is_empty()
         || detail.eq_ignore_ascii_case("auto")
+        || detail.eq_ignore_ascii_case("default")
         || detail.eq_ignore_ascii_case("low")
         || detail.eq_ignore_ascii_case("high")
 }

@@ -26,9 +26,12 @@ use smg_worker::metrics::handles;
 use tokio::{runtime, sync::oneshot, task::JoinSet};
 use tonic::{metadata::AsciiMetadataValue, Request};
 
-use super::{filled, model, threads::RUNTIME, Fleet, Shape};
+use super::{filled, model, threads::RUNTIME, Fleet, Road, Shape};
 
 const PRESET: &str = "least_load";
+/// The document of a row of hashed prompts: the preset that reads sent
+/// prefixes.
+const HASHED_PRESET: &str = "cache_aware";
 
 /// The pair plan of the pair count cell: the plan of the engine's own
 /// pair cells (`pair_classes`), least load on each side.
@@ -247,13 +250,16 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, shape: Shape) {
     let mut document = if shape.road.pair() {
         serde_json::from_str::<PolicySpec>(PAIR_PLAN).expect("a well-formed document")
     } else {
-        PolicySpec::preset(PRESET).expect("a preset of this build")
+        let hashed = shape.road == Road::Hashed;
+        let preset = if hashed { HASHED_PRESET } else { PRESET };
+        PolicySpec::preset(preset).expect("a preset of this build")
     };
     document.generation = 1;
     if let Ok(sample) = env::var("DECIDE_STREAM_EXPLAIN_SAMPLE") {
         document.explain.sample = sample.parse().expect("an unsigned sampling rate");
     }
-    if let (false, Ok(shadow)) = (shape.road.pair(), env::var("DECIDE_STREAM_SHADOW")) {
+    let plain = shape.road == Road::Single;
+    if let (true, Ok(shadow)) = (plain, env::var("DECIDE_STREAM_SHADOW")) {
         let twin = document.profiles[PRESET].clone();
         document.profiles.insert("twin".to_owned(), twin);
         let named = Some(ShadowSpec::Profile("twin".to_owned()));

@@ -32,7 +32,7 @@ use std::{
 
 use smg_grand_central::{
     document::MANUAL_SESSION_HEADER,
-    engine::{Identity, PlaceRequest, PromptEntry, TokenKey, WorkerLists},
+    engine::{Identity, PlaceRequest, PromptEntry, ShedReason, TokenKey, Unplaced, WorkerLists},
     policies::consistent_hashing::LentRing,
     tracking::{Outcome, Placement, Side, TransportClass},
 };
@@ -228,6 +228,63 @@ pub(super) fn turn(host: &Host, prompt: &conversations::Turn<'_>, rule: bool) ->
         said(placement);
     }
     Some(worker)
+}
+
+/// The tenants the requests of a run under `--limit tenant` take turns
+/// among: a limit by tenant then holds as many counters.
+const TENANTS: u64 = 1_024;
+
+/// One request by the one call that states a tenant: the model, the list,
+/// a prompt of the plain request's size, and the fingerprint of the tenant
+/// `seed` names among [`TENANTS`]. A run under `--limit tenant` asks it in
+/// [`one`]'s place, so no other run's turn holds a test of a tenant.
+pub(super) fn of_tenant(host: &Host, seed: u64) -> Option<u32> {
+    let request = {
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
+        request.prompt.tokens = Some(&PROMPT);
+        request.prompt.entry = Some(&Whole);
+        // Never zero, which states none, and mixed over every bit, as a
+        // host's fingerprint is.
+        request.tenant_hash = (seed % TENANTS + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        request
+    };
+    let mut answer = host.engine.place(&request);
+    let placement = answer.as_mut().ok()?;
+    if placement.owes_events() {
+        said(placement);
+    }
+    Some(0)
+}
+
+/// One request by the one call under a limit that refuses it
+/// (`--limit-mode refused`): the model, the list, a prompt of the plain
+/// request's size, and the tenant's fingerprint that [`of_tenant`] states
+/// where `tenant` says so. A budget's first request is placed. Every
+/// other is shed under the limits' reason, and a turn answered so counts:
+/// no other refusal does.
+pub(super) fn limited(host: &Host, seed: u64, tenant: bool) -> Option<u32> {
+    let request = {
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
+        request.prompt.tokens = Some(&PROMPT);
+        request.prompt.entry = Some(&Whole);
+        if tenant {
+            request.tenant_hash = (seed % TENANTS + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+        request
+    };
+    match host.engine.place(&request) {
+        Ok(mut placement) => {
+            if placement.owes_events() {
+                said(&mut placement);
+            }
+            Some(0)
+        }
+        Err(Unplaced::Shed {
+            reason: ShedReason::FlowLimit,
+            ..
+        }) => Some(0),
+        Err(_) => None,
+    }
 }
 
 /// The dispatch and the end a host says of a placement, in a function of

@@ -55,11 +55,11 @@ fn applied(preset: &str) -> AppliedSpec {
 }
 
 /// Whether a decision under `spec` may write its rows at rest, by the
-/// engine's word for the binding of [`MODEL`]
+/// engine's word for the binding a request of [`MODEL`] takes
 /// ([`Engine::rows_stand_under`]): the document's own word where it
 /// stands whole.
 fn stands_of(spec: &AppliedSpec) -> bool {
-    spec.engine().rows_stand_under(MODEL, || false)
+    spec.engine().rows_stand_under(&single(), || false)
 }
 
 /// A snapshot that holds one report a worker of `queued`, by position:

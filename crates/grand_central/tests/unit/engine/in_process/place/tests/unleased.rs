@@ -1,9 +1,9 @@
 //! The cases of a placement that owes its send under no lease
 //! ([`Placement::taken`]): under which documents a single request the
-//! placing call decides is issued no lease, over its bare facts and over
-//! the request the call made, that a count of sends is fed alike by a
-//! lease's dispatch and by such a placement's send, and what the placement
-//! answers its host.
+//! placing call decides is issued no lease, over its bare facts, at a
+//! place one pick decides and over the request the call made, that a count
+//! of sends is fed alike by a lease's dispatch and by such a placement's
+//! send, and what the placement answers its host.
 
 use super::{
     bare::{leveled, stated, word_under, Noted},
@@ -574,13 +574,13 @@ fn a_placement_answers_its_host_alike_under_a_lease_and_under_none() {
 
 /// A single request the placing call makes is issued as its bare decision
 /// is. Under a document where a count of sends is all that takes a word of
-/// a lease, and every count counts a send whole, it holds no lease and
-/// takes no id of the engine's counter. The call makes a second attempt
-/// and a request that states a key under the `power_of_two` preset, and
-/// every request under the `least_load` and the `cache_aware` presets,
-/// whose places read a request made. Each send is counted once, with the
-/// tokens its request states. The engine's own entry, whose host holds the
-/// decision and no placement, keeps its lease under each.
+/// a lease, it holds no lease and takes no id of the engine's counter. The
+/// call makes a second attempt and a request that states a key under the
+/// `power_of_two` preset, and every request under the `least_load` and the
+/// `cache_aware` presets, whose places read a request made. Each send is
+/// counted once, with the tokens its request states. The engine's own
+/// entry, whose host holds the decision and no placement, keeps its lease
+/// under each.
 #[test]
 fn a_request_the_call_made_is_issued_no_lease_where_sends_alone_are_counted() {
     let tokens: Vec<u32> = (0..300).collect();
@@ -595,7 +595,7 @@ fn a_request_the_call_made_is_issued_no_lease_where_sends_alone_are_counted() {
         (hosted(preset("cache_aware")), 0),
     ];
     for (at, (engine, attempt)) in made.into_iter().enumerate() {
-        assert!(engine.loaded().document.owes_made_sends, "engine {at}");
+        assert!(engine.loaded().document.owes_sends_alone, "engine {at}");
         // The preset's own place alone is decided with no request made,
         // and a second attempt at it is not plain.
         assert_eq!(word_under(engine).is_some(), at == 0, "engine {at}");
@@ -631,8 +631,8 @@ fn a_request_the_call_made_is_issued_no_lease_where_sends_alone_are_counted() {
 /// lease's words. No pick of a document that owes its sends alone is a
 /// sessions rule's, then. A request decided beside a shadow profile keeps
 /// its lease under the preset as it stands: its issue is the whole
-/// decision's. Each lease's dispatch feeds the count once. Under a count
-/// that credits a send's remainder a request made keeps its lease too:
+/// decision's. Each lease's dispatch feeds the count once. A count that
+/// credits a send's remainder no longer keeps a request's lease by itself:
 /// the case of the uncached credit, at this file's end, holds it.
 #[test]
 fn a_request_the_call_made_keeps_its_lease_under_every_other_document() {
@@ -831,17 +831,17 @@ fn cache_aware_hashed(credits: bool) -> &'static InProcess {
 /// A count that credits a send's remainder loses nothing to the placements
 /// that owe a send under no lease. The uncached credit is a word of a
 /// profile's `prefix-affinity`, and that stage reads the request: a
-/// request of the profile is made, and under the credit its pick keeps its
-/// lease, though the document's sends alone are counted. So the placing
-/// call's send of a prompt its worker holds whole counts the mean prefill
-/// of the profile's `least-load`, by the lease's dispatch. With the word
-/// unset every count counts a send whole: the request made is issued no
-/// lease, and its placement's send counts the whole prompt, as its lease's
-/// dispatch did. The document says the same of a request decided with none
-/// made, with the credit and without: it states no holding, and is issued
-/// no lease under either.
+/// request of the profile is made. Its pick is issued no lease, with the
+/// credit and without: the document's sends alone are counted. Under the
+/// credit the placing call's send of a prompt its worker holds whole
+/// counts the mean prefill of the profile's `least-load`, as its lease's
+/// dispatch did: the placement states what its decision said the worker
+/// holds. With the word unset every count counts a send whole, and the
+/// send counts the whole prompt. The document says the same of a request
+/// decided with none made: it states no holding, and is issued no lease
+/// under either.
 #[test]
-fn a_send_under_the_uncached_credit_keeps_its_lease_and_counts_what_is_left() {
+fn a_send_under_the_uncached_credit_holds_no_lease_and_counts_what_is_left() {
     use super::prompt_entry::{stating, Entry};
     use crate::stages::DEFAULT_MEAN_PREFILL_TOKENS;
     let tokens: Vec<u32> = (0..PROMPT).collect();
@@ -856,9 +856,6 @@ fn a_send_under_the_uncached_credit_keeps_its_lease_and_counts_what_is_left() {
             owes,
             "credits {credits}: a count alone takes a lease's word"
         );
-        // A request made owes its send where every count counts it whole.
-        let made = engine.loaded().document.owes_made_sends;
-        assert_eq!(made, !credits, "credits {credits}: a request made");
         let word = word_under(engine);
         assert_ne!(word, Some(AloneAsks::Bare), "its requests are made");
         let ids = || engine.leases.0.load(atomic::Ordering::Relaxed);
@@ -879,9 +876,81 @@ fn a_send_under_the_uncached_credit_keeps_its_lease_and_counts_what_is_left() {
         assert_eq!(send(), holder, "the prompt goes back to its worker");
         let sent = counted(engine, holder).0[1] - whole;
         assert_eq!(sent, second, "credits {credits}: the second send");
-        // A thread takes its ids a run at once: the counter moved under
-        // the credit, and no id is taken where every send counts whole.
-        assert_eq!(ids() > before, credits, "credits {credits}: its leases");
+        assert_eq!(ids(), before, "credits {credits}: no id is taken");
+    }
+}
+
+/// A document of two counts of sends, one of which credits a send's
+/// remainder, counts a send that no lease states in both, each as it
+/// counts a lease's dispatch: the count that credits takes what is left to
+/// prefill, and the count with no floor takes the prompt whole. The second
+/// profile, `late`, has the preset's stages without the credit, under a
+/// time limit of its own and bound to a model no request asks for: it
+/// keeps a count of its own.
+#[test]
+fn a_send_under_no_lease_counts_whole_in_the_count_beside_one_that_credits() {
+    use super::prompt_entry::{stating, Entry};
+    use crate::{
+        document::spec::{BindingSpec, Match},
+        engine::in_process::single::tests::lending,
+        stages::DEFAULT_MEAN_PREFILL_TOKENS,
+    };
+    let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    document.generation = 1;
+    let mut late = document.profiles["cache_aware"].clone();
+    late.sent_ttl_ms = Some(60_000);
+    document.profiles.insert("late".into(), late);
+    // The credit is a word of the profile `cache_aware` alone.
+    credit(&mut document, true);
+    let elsewhere = BindingSpec {
+        matcher: Match {
+            model: "elsewhere".into(),
+            ..Match::default()
+        },
+        profile: Some("late".into()),
+        ..BindingSpec::default()
+    };
+    document.bindings.insert(0, elsewhere);
+    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let engine = hosted(lending(spec).0);
+    let owes = engine.loaded().document.owes_sends_alone;
+    assert!(owes, "a count alone takes a lease's word");
+    let tokens: Vec<u32> = (0..PROMPT).collect();
+    let members = PublishedList::new(pool(2));
+    let entry = Entry::of(&tokens);
+    let request = stating(&members, &entry, None);
+    let send = || {
+        let mut placement = engine.place(&request).expect("a placement");
+        placement.sent(Side::Single);
+        placement.id()
+    };
+    // Each count's tokens for a worker, with whether the count credits.
+    let read = |worker: WorkerId| -> Vec<(bool, u64)> {
+        let row = Candidate {
+            id: worker,
+            ..Candidate::default()
+        };
+        let spec = engine.standing_spec();
+        let counts = spec.engine().sent_credits.iter();
+        counts
+            .map(|count| {
+                let held = count.read(&RequestFacts::default(), &row);
+                (count.credits_remainder(), held.tokens)
+            })
+            .collect()
+    };
+    // The prompt's first send is a miss, and each count takes it whole.
+    let holder = send();
+    let first = read(holder);
+    assert_eq!(first.len(), 2, "a count a time limit");
+    assert_eq!(send(), holder, "the prompt goes back to its worker");
+    for ((credits, before), (_, after)) in first.into_iter().zip(read(holder)) {
+        let left = if credits {
+            DEFAULT_MEAN_PREFILL_TOKENS
+        } else {
+            PROMPT
+        };
+        assert_eq!(after - before, u64::from(left), "credits {credits}");
     }
 }
 
@@ -929,10 +998,9 @@ fn said_behind_a_reload(hashed: bool, credits: [bool; 2], sample: bool, other: b
         lending(first).0
     };
     let engine = hosted(engine);
-    // A request made holds no lease where every count counts a send whole
-    // and no sample is kept.
-    let made = engine.loaded().document.owes_made_sends;
-    assert_eq!(made, !(credits[0] || sample), "a request made");
+    // A request made holds no lease where no sample is kept.
+    let made = engine.loaded().document.owes_sends_alone;
+    assert_eq!(made, !sample, "a request made");
     let members = PublishedList::new(pool(8));
     let entry = Entry::of(&tokens);
     let first = engine.place(&stating(&members, &entry, None));
@@ -963,8 +1031,8 @@ fn said_behind_a_reload(hashed: bool, credits: [bool; 2], sample: bool, other: b
 /// A send said behind a reload of the uncached credit is counted alike
 /// under a lease and under none: by the count in force at the send, and by
 /// what the send's decision said its worker holds. A request placed under
-/// a document whose counts count a send whole holds no lease, and its
-/// placement's send states that share itself. Behind a document that turns
+/// a document that keeps no sample holds no lease, and its placement's
+/// send states that share itself. Behind a document that turns
 /// the credit on, the send to the prompt's holder counts the mean prefill
 /// of the profile's `least-load`, where a send that stated no share
 /// counted the whole prompt. A send to another target of the decision
@@ -1017,7 +1085,7 @@ fn a_labelled_bindings_request_owes_its_send_where_its_sends_are_counted() {
     let counting = holding(&serde_json::from_str(text).expect("a well-formed document"));
     for (engine, owes) in [(turned_among_gold(false), false), (counting, true)] {
         let words = engine.loaded().document;
-        let roads = (words.picks_labelled, words.owes_made_sends);
+        let roads = (words.picks_labelled, words.owes_sends_alone);
         assert_eq!(roads, (!owes, owes), "one short road a document");
         let ids = || engine.leases.0.load(atomic::Ordering::Relaxed);
         let before = ids();
@@ -1044,6 +1112,48 @@ fn a_labelled_bindings_request_owes_its_send_where_its_sends_are_counted() {
             assert_eq!(sent, went, "each send on the rank of its worker");
         }
     }
+}
+
+/// A place one pick decides owes its send where another profile of its
+/// document counts sends. The rotation's binding takes no word of a lease,
+/// and its workers' sends are the other profile's to read: the placement
+/// states each send, and the count takes it on the rank of the worker
+/// taken, as it takes a lease's dispatch. No id of the engine's counter is
+/// taken.
+#[test]
+fn a_place_beside_another_profiles_count_of_sends_owes_its_send() {
+    let mut document = PolicySpec::preset("least_load").expect("a built-in preset");
+    let turns = PolicySpec::preset("round_robin").expect("a built-in preset");
+    document.generation = 1;
+    let mut plain = turns.bindings[0].clone();
+    "plain".clone_into(&mut plain.matcher.model);
+    document.profiles.extend(turns.profiles);
+    document.bindings.insert(0, plain);
+    let engine = hosted(engine_of(&document));
+    assert!(engine.loaded().document.owes_sends_alone);
+    let ids = || engine.leases.0.load(atomic::Ordering::Relaxed);
+    let before = ids();
+    let list = pool(8);
+    let members = PublishedList::new(Arc::clone(&list));
+    let mut went = [0_u64; 8];
+    for _ in 0..16 {
+        let request = PlaceRequest {
+            model: "plain",
+            ..stated(&members, Prompt::NONE)
+        };
+        let mut placement = engine.place(&request).expect("a placement");
+        assert!(placement.owes_events(), "its send is owed");
+        let taken = |worker: &Arc<dyn Worker>| Arc::ptr_eq(worker, &placement.worker);
+        let at = list.iter().position(taken);
+        went[at.expect("a worker of the list")] += 1;
+        placement.sent(Side::Single);
+        placement.ended(Side::Single, ok());
+    }
+    assert_eq!(went, [2; 8], "the rotation's turns");
+    assert_eq!(ids(), before, "no id is taken");
+    let sent = |worker: &Arc<dyn Worker>| counted(engine, worker_id(worker.as_ref())).0[0];
+    let sent: Vec<u64> = list.iter().map(sent).collect();
+    assert_eq!(sent, went, "each send on the rank of its worker");
 }
 
 /// Under a hash index the placing call's send to a holder of the prompt's

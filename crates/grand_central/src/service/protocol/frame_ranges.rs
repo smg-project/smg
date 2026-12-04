@@ -48,10 +48,29 @@ pub(crate) const MAX_FRAME: usize = 64 * 1024;
 /// reaches is one its next `Hello` can carry.
 pub(crate) const VETOES_MAX: usize = 4_096;
 
+/// How many leases a `Hello` counts for its pages at most. A controller
+/// refuses a `Hello` that counts more, so a link that holds more lists
+/// none.
+pub(crate) const HELLO_LEASES: u32 = 65_536;
+
 /// The most keys an encode request's items hold (`EncodeItems.keys`): a
 /// longer list is out of the field's range. The engine states no bound of
 /// its own, so the contract does.
 pub(crate) const MAX_ITEMS: usize = 256;
+
+/// The most places a frame states of its request on its host's hash ring
+/// (`RequestFacts.ring_positions`): a longer list is out of the field's
+/// range. A stage reads the list from its first place, and a host whose
+/// request stands at more places states the first of them: the engine
+/// states no bound of its own, so the contract does.
+pub(crate) const MAX_RING_POSITIONS: usize = 64;
+
+/// The longest name a frame states for the profile its request names
+/// (`DecideRequest.named_profile`), in bytes: a longer one is out of the
+/// field's range. A document bounds no profile's name, so the contract
+/// does. The engine's read of the name a host's header states is held to
+/// the same bound, and the one number stands with it.
+pub(crate) use crate::engine::in_process::MAX_NAMED_PROFILE;
 
 /// The lease a frame asks the decode side of (`DecideRequest.decode_of`),
 /// `0` where it asks none. An id of 0 is no lease's and out of the field's
@@ -61,6 +80,22 @@ pub(crate) const MAX_ITEMS: usize = 256;
 pub(crate) fn asked_decode(decode_of: Option<u64>) -> Result<u64, Refusal> {
     match decode_of {
         Some(0) => Err(Refusal::OutOfRange("decode_of")),
+        asked => Ok(asked.unwrap_or(0)),
+    }
+}
+
+/// The ticket a frame's request holds (`DecideRequest.ticket`), `0` where
+/// it holds none. A number of 0 is no ticket's and out of the field's
+/// range. So is a ticket on a frame that asks a lease's decode side
+/// (`decode_of`, as [`asked_decode`] read it): that frame is no request's
+/// first decision, and no admission holds it. The check of a frame
+/// received reads the field here, and so does a sender whose callers share
+/// one stream.
+#[inline(always)]
+pub(crate) fn asked_ticket(ticket: Option<u64>, decode_of: u64) -> Result<u64, Refusal> {
+    match ticket {
+        Some(0) => Err(Refusal::OutOfRange("ticket")),
+        Some(_) if decode_of != 0 => Err(Refusal::OutOfRange("ticket")),
         asked => Ok(asked.unwrap_or(0)),
     }
 }
@@ -107,6 +142,11 @@ pub(crate) fn ranges(facts: &proto::RequestFacts) -> Result<(Phase, HashKind, u6
     {
         return Err(Refusal::OutOfRange("facts.headers.name"));
     }
+    // The places by their count: eight bytes each, so the frame's size
+    // bounds them only far past what any stage reads.
+    if facts.ring_positions.len() > MAX_RING_POSITIONS {
+        return Err(Refusal::OutOfRange("facts.ring_positions"));
+    }
     // A session key's hash form is the session's value: the key's
     // fingerprint is read back from it within the request's model and
     // phase. A value of zero is no session.
@@ -149,6 +189,19 @@ pub(crate) fn stated_items(
     }
 }
 
+/// The range of the profile a frame's request names
+/// (`DecideRequest.named_profile`): [`MAX_NAMED_PROFILE`] bytes at most. An
+/// empty field names none, on any frame. The check of a frame received
+/// reads the field here (`Checked::new`), and so does a sender whose
+/// callers share one stream, as both read [`ranges`].
+#[inline(always)]
+pub(crate) fn named_profile(named: &[u8]) -> Result<(), Refusal> {
+    if named.len() > MAX_NAMED_PROFILE {
+        return Err(Refusal::OutOfRange("named_profile"));
+    }
+    Ok(())
+}
+
 /// The hard demands a frame states (`DecideRequest.demands`), or the field
 /// that puts them out of range. A message with no part demands nothing, on
 /// any frame. A stated demand is read on every frame: a part out of its
@@ -171,6 +224,7 @@ pub(crate) fn stated_demands(stated: &proto::Demands) -> Result<Demands, Refusal
         input_window,
         output_window,
         decoding,
+        realtime,
     } = *stated;
     let references = match proto::demands::References::try_from(references) {
         Ok(proto::demands::References::None) => References::None,
@@ -189,5 +243,6 @@ pub(crate) fn stated_demands(stated: &proto::Demands) -> Result<Demands, Refusal
         input_window,
         output_window,
         decoding,
+        realtime,
     })
 }

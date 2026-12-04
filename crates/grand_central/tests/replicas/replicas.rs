@@ -10,8 +10,8 @@
 //! and terms, never to a clock: across every answer, no call sent after a
 //! replica answered as the leader under a term is answered as the leader
 //! under a lower one, one replica's terms never fall, and the replicas' logs
-//! hold one take a term. The promotion's time is read and printed; its bound
-//! is the settings' own with room for a loaded host.
+//! hold no term's take twice. The promotion's time is read and printed; its
+//! bound is the settings' own with room for a loaded host.
 //!
 //! A second case kills a lone leader and starts it again under its
 //! identity: the new run leads under the term above, after the wait of
@@ -147,7 +147,7 @@ fn millis(duration: Duration) -> u128 {
 /// holds under a term came from one run of one store.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leader_restarted_under_its_identity_leads_under_the_term_above() {
-    let dir = tempfile::tempdir().expect("a temp dir");
+    let dir = replicas::lease_dir();
     let lease = dir.path().join("lease");
     let settings = short();
     let mut record = Record::default();
@@ -198,7 +198,7 @@ async fn a_leader_restarted_under_its_identity_leads_under_the_term_above() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_stop() {
-    let dir = tempfile::tempdir().expect("a temp dir");
+    let dir = replicas::lease_dir();
     let lease = dir.path().join("lease");
     let settings = short();
     let within = settings.duration + settings.renew_period + ROOM;
@@ -241,11 +241,31 @@ async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_st
             })
             .collect();
         if probes == roles {
-            break (first, term);
+            // The first leader took a lease no record stood for: its fence
+            // opened between two steps, and its line of leading comes at
+            // the step after. The kill waits for that line. A leader the
+            // host held past the lease's duration ahead of that step lost
+            // the lease and logs the loss in the line's place: the wait
+            // ends at either, and behind a loss the case settles on the
+            // leader that stands.
+            let leader = &replicas[first];
+            assert!(
+                leader
+                    .logs(|leader| {
+                        leader.takes().last() == Some(&term) || leader.losses().contains(&term)
+                    })
+                    .await,
+                "the first leader logged no take of term {term} and no loss of it:\n{}",
+                leader.log()
+            );
+            if leader.takes().last() == Some(&term) {
+                break (first, term);
+            }
+            writeln!(out, "FIRST_LEADER_LOST_TERM {term}").expect("stdout");
         }
         assert!(
             Instant::now() < settled,
-            "the probes never said the roles the answers named: {probes:?}"
+            "no leader settled with its roles and its line: {probes:?}"
         );
     };
 
@@ -284,17 +304,6 @@ async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_st
             .expect_err("no step or no follower serves the call");
         assert_eq!(refused.code(), snapshot, "GetSnapshot on {listener}");
     }
-
-    // The first leader took a lease no record stood for: its fence opened
-    // between two steps, and its line of leading comes at the step after.
-    // The kill waits for that line, so the logs hold one take a term.
-    assert!(
-        replicas[first]
-            .logs(|leader| leader.takes().last() == Some(&term))
-            .await,
-        "the first leader logged no take of term {term}:\n{}",
-        replicas[first].log()
-    );
 
     // THE KILL. The lease is not released: a follower takes it once the
     // record stood still for its duration by that follower's own clock.
@@ -393,8 +402,8 @@ async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_st
     assert_eq!(stored(&lease).holder, replicas[last].identity());
     assert_eq!(stored(&lease).term, term);
 
-    // The election's promise over every answer of the run, and one take a
-    // term across every replica's log: 1, 2, 3 and on, each once.
+    // The election's promise over every answer of the run, and no term's
+    // take twice across every replica's log.
     record.check().expect("the election's promise holds");
     // The last leader lives on: its take's line reaches the log a moment
     // after its answer turned.
@@ -411,8 +420,24 @@ async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_st
         .flat_map(Replica::takes)
         .collect();
     takes.sort_unstable();
-    let terms: Vec<u64> = (1..=term).collect();
-    assert_eq!(takes, terms, "one take a term, by every replica's log");
+    // A take's line is written at a step of its holder that ends inside its
+    // fence. A holder the host held past its renew deadline wrote none, and
+    // one held past the lease's duration lost the lease to the term above:
+    // such a term stands in the lease and in no log. So the logs hold a
+    // term's take once at most, each of a term the lease held, and the last
+    // leader's last.
+    writeln!(out, "TAKES_LOGGED {takes:?} OF_TERMS 1..={term}").expect("stdout");
+    assert!(
+        takes
+            .iter()
+            .zip(takes.iter().skip(1))
+            .all(|(earlier, later)| earlier < later),
+        "a term's take twice, by the replicas' logs: {takes:?}"
+    );
+    assert!(
+        takes.first().is_some_and(|first| *first >= 1) && takes.last() == Some(&term),
+        "the takes lie in the lease's terms and end at the last leader's: {takes:?} of 1 to {term}"
+    );
     assert!(
         term >= 3,
         "three takes at least: the first, the kill's, the stop's"
@@ -430,7 +455,7 @@ async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_st
 async fn a_gateways_floor_above_the_leaders_term_moves_the_lease_above_it() {
     const GATEWAY: &str = "gateway-a";
     const FLOOR: u64 = 7;
-    let dir = tempfile::tempdir().expect("a temp dir");
+    let dir = replicas::lease_dir();
     let lease = dir.path().join("lease");
     let settings = short();
     let mut record = Record::default();

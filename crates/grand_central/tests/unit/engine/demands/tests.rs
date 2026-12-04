@@ -222,6 +222,39 @@ fn a_decided_constraint_is_met_by_the_same_number_alone() {
     assert_eq!(long.unmet_by(false, narrow), Some(UnmetDemand::Window));
 }
 
+/// A realtime session's set-up is met by the workers that take such a
+/// session alone: a worker that states nothing meets no demand for one.
+/// It is judged last, behind the way a constraint was decided, and no
+/// role sets it down.
+#[test]
+fn a_realtime_set_up_is_met_by_the_workers_that_take_one_alone() {
+    let takes = |realtime: bool| DemandFacts {
+        realtime,
+        ..DemandFacts::default()
+    };
+    let set_up = Demands {
+        realtime: true,
+        ..Demands::default()
+    };
+    assert!(!set_up.is_none());
+    assert_eq!(
+        [takes(true), takes(false)].map(|facts| set_up.unmet_by(false, facts)),
+        [None, Some(UnmetDemand::Realtime)]
+    );
+    assert!(Demands::default().met_by(false, takes(false)));
+    let retried = Demands {
+        decoding: 5,
+        ..set_up
+    };
+    assert_eq!(
+        retried.unmet_by(false, takes(false)),
+        Some(UnmetDemand::Decoding)
+    );
+    for role in [Role::Single, Role::Prefill, Role::Decode, Role::Encode] {
+        assert_eq!(set_up.held_by(role), set_up, "{role:?}");
+    }
+}
+
 /// The test of a request that demands nothing reads every field: the
 /// default demands nothing, and a request that states one demand alone
 /// demands something, whichever it is.
@@ -229,7 +262,7 @@ fn a_decided_constraint_is_met_by_the_same_number_alone() {
 fn a_request_that_states_one_demand_alone_demands_something() {
     let nothing = Demands::default();
     assert!(nothing.is_none());
-    let mut alone = [nothing; 8];
+    let mut alone = [nothing; 9];
     alone[0].runtime = 1;
     alone[1].vision = true;
     alone[2].references = References::Any;
@@ -238,6 +271,7 @@ fn a_request_that_states_one_demand_alone_demands_something() {
     alone[5].input_window = 1;
     alone[6].output_window = 1;
     alone[7].decoding = 1;
+    alone[8].realtime = true;
     for demands in alone {
         assert!(!demands.is_none(), "{demands:?}");
     }
@@ -256,6 +290,7 @@ fn a_prefill_is_held_to_the_input_alone() {
         input_window: 40,
         output_window: 400,
         decoding: 5,
+        realtime: true,
     };
     let input_alone = Demands {
         output_window: 0,
@@ -288,6 +323,7 @@ fn an_encoder_and_a_pair_beside_it_split_a_requests_demand() {
         input_window: 40,
         output_window: 400,
         decoding: 5,
+        realtime: false,
     };
     let the_media = Demands {
         input_window: 0,
@@ -331,6 +367,7 @@ fn the_demands_stand_in_a_hosts_order_each_with_its_stage() {
         UnmetDemand::Pipeline,
         UnmetDemand::Window,
         UnmetDemand::Decoding,
+        UnmetDemand::Realtime,
     ];
     assert!(order.is_sorted());
     assert_eq!(
@@ -341,7 +378,8 @@ fn the_demands_stand_in_a_hosts_order_each_with_its_stage() {
             "references",
             "pipeline",
             "context-window",
-            "decoding"
+            "decoding",
+            "realtime"
         ]
     );
 }

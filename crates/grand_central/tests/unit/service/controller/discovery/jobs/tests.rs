@@ -9,7 +9,7 @@ use std::{
 use smg_service_discovery::{DiscoveryConfig, FileDiscoveryConfig};
 use smg_worker::{
     health::overload::OverloadThresholds,
-    identity::builder::rank_url,
+    identity::{basic::ConnectionMode, builder::rank_url},
     jobs::{
         queue::{JobOutcomeError, JobQueue, JobQueueConfig},
         WorkerJob, WorkerJobAsker, WorkerRegistrationMode,
@@ -38,7 +38,7 @@ use crate::{
         },
         elector::{ElectionSettings, Elector},
     },
-    store::{MemoryStore, Registrant, WorkerFacts, WorkerStatus},
+    store::{HttpVersion, MemoryStore, Registrant, WorkerFacts, WorkerStatus},
 };
 
 const TERM: u64 = 3;
@@ -344,8 +344,8 @@ async fn an_update_and_a_labels_refresh_are_refused() {
 /// its default overload thresholds, and how long a worker that is still
 /// starting is waited for. A start that states no timing waits as a gateway
 /// that states none: no delay, a probe every 30 seconds, for 1800 seconds.
-/// The rest is fixed: HTTP/1.1, and the worker crate's default checks on
-/// the row.
+/// The rest is fixed: a probe of the worker's HTTP version, and the worker
+/// crate's default checks on the row.
 ///
 /// A job waits its worker's whole start: the delay and the timeout, and 30
 /// seconds behind them. A sum past the most a wait holds stops there.
@@ -363,7 +363,7 @@ async fn a_registrations_settings_state_the_starts_thresholds_and_its_timing() {
     let fixed = super::settings(started, stock);
     assert_eq!(fixed.overload_defaults, started);
     assert_eq!(timing_of(&fixed), (1800, 0, 30));
-    assert!(!fixed.upstream_http2);
+    assert!(fixed.upstream_http2);
     assert_eq!(fixed.health, HealthCheckConfig::default());
 
     let stated = StartTiming {
@@ -375,7 +375,7 @@ async fn a_registrations_settings_state_the_starts_thresholds_and_its_timing() {
     assert_eq!(timing_of(&jobs.settings), (600, 20, 5));
     assert_eq!(jobs.registration_wait(), Duration::from_secs(650));
     let other = super::settings(started, stated);
-    assert!(!other.upstream_http2);
+    assert!(other.upstream_http2);
     assert_eq!(other.health, fixed.health);
     assert_eq!(other.overload_defaults, started);
 
@@ -502,4 +502,134 @@ async fn the_state_of_a_run_no_job_waits_for_is_swept_behind_its_end() {
     };
     let gone = tokio::time::timeout(Duration::from_secs(7200), swept).await;
     assert!(gone.is_ok(), "no sweep took the state of the ended run");
+}
+
+/// What an engine answers a registration's read of its models: `model`
+/// alone.
+fn models_of(model: &str) -> serde_json::Value {
+    let served = serde_json::json!({ "id": model, "object": "model", "owned_by": "vllm" });
+    serde_json::json!({ "object": "list", "data": [served] })
+}
+
+/// A stand-in engine that serves `model` over HTTP, on a clear-text URL:
+/// its health route and its list of models, and no other route. It answers
+/// HTTP/1.1, and HTTP/2 by prior knowledge. Beside its address: its task.
+async fn http_engine(model: &'static str) -> (String, JoinSet<()>) {
+    use axum::{extract::Request, http::StatusCode, response::IntoResponse, Json, Router};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let addr = listener.local_addr().expect("the port's address");
+    let routes = Router::new().fallback(move |request: Request| async move {
+        match request.uri().path() {
+            "/health" => StatusCode::OK.into_response(),
+            "/v1/models" => Json(models_of(model)).into_response(),
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }
+    });
+    let mut task = JoinSet::new();
+    task.spawn(async move {
+        let _ = axum::serve(listener, routes).await;
+    });
+    (format!("http://{addr}"), task)
+}
+
+/// [`http_engine`] that answers HTTP/1.1 alone: a caller that opens with
+/// HTTP/2's preface is closed unanswered. A connection takes one request.
+async fn http1_engine(model: &'static str) -> (String, JoinSet<()>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let addr = listener.local_addr().expect("the port's address");
+    let mut task = JoinSet::new();
+    task.spawn(async move {
+        let mut callers = JoinSet::new();
+        while let Ok((mut caller, _)) = listener.accept().await {
+            callers.spawn(async move {
+                let (mut head, mut chunk) = (Vec::new(), [0_u8; 1024]);
+                while !head.windows(4).any(|end| end == b"\r\n\r\n") {
+                    match caller.read(&mut chunk).await {
+                        Ok(read) if read > 0 => head.extend_from_slice(&chunk[..read]),
+                        _ => return,
+                    }
+                }
+                let head = String::from_utf8_lossy(&head);
+                let body = match head.split(' ').nth(1) {
+                    _ if head.starts_with("PRI ") => return,
+                    Some("/health") => Some(String::new()),
+                    Some("/v1/models") => Some(models_of(model).to_string()),
+                    _ => None,
+                };
+                let (status, body) = match body {
+                    Some(body) => ("200 OK", body),
+                    None => ("404 Not Found", String::new()),
+                };
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = caller.write_all(answer.as_bytes()).await;
+            });
+        }
+    });
+    (format!("http://{addr}"), task)
+}
+
+/// A registration finds the HTTP version of a worker whose address states
+/// `http://`, and the row it writes states it: HTTP/2 where the worker
+/// answers the prior-knowledge probe, and HTTP/1.1 where it answers that
+/// version alone. A worker on the gRPC wire states none.
+///
+/// An address with no scheme, as a discovery source lists one, is probed
+/// over HTTP/1.1 alone beside gRPC. A gRPC server answers the HTTP/2 probe
+/// with a status of success, and it stays a gRPC worker here. A worker that
+/// would answer HTTP/2 states HTTP/1.1 under such an address.
+///
+/// The object that stands for each row is dialed over HTTP/1.1 all the
+/// same: the controller's own clients are not built for HTTP/2 upstreams.
+#[tokio::test]
+async fn a_registrations_row_states_the_http_version_its_worker_answered() {
+    use ConnectionMode::{Grpc, Http};
+
+    let bare = |url: String| {
+        let address = url.split_once("://").map(|(_, address)| address.to_owned());
+        address.expect("a scheme")
+    };
+    let (both, _both_task) = http_engine("served").await;
+    let (first_alone, _first_task) = http1_engine("served").await;
+    let (grpc, _grpc_stop, _grpc_task) = grpc_engine("served").await;
+    let (bare_both, _bare_both_task) = http_engine("served").await;
+    let (bare_grpc, _bare_grpc_stop, _bare_grpc_task) = grpc_engine("served").await;
+    let (bare_both, bare_grpc) = (bare(bare_both), bare(bare_grpc));
+    let (store, jobs, queue) = queue(true);
+
+    let workers = [
+        (&both, Http, HttpVersion::Http2),
+        (&first_alone, Http, HttpVersion::Http11),
+        (&grpc, Grpc, HttpVersion::Unknown),
+        (&bare_grpc, Grpc, HttpVersion::Unknown),
+        (&bare_both, Http, HttpVersion::Http11),
+    ];
+    for (url, wire, answered) in workers {
+        queue
+            .submit_and_wait(found(url), WAIT)
+            .await
+            .expect("the registration");
+        // A bare address stands under the scheme of the wire its
+        // registration found.
+        let http = format!("http://{url}");
+        let stands_at = match url.contains("://") {
+            true => url.clone(),
+            false if jobs.registry.get_by_url(&http).is_some() => http,
+            false => format!("grpc://{url}"),
+        };
+        let object = jobs.registry.get_by_url(&stands_at);
+        let object = object.expect("the row's object");
+        assert_eq!(object.connection_mode(), &wire, "{url}");
+        assert!(!object.http2(), "{url}: dialed over HTTP/1.1 here");
+        let row = jobs.objects.told_row_under(&store, &stands_at);
+        let row = row.expect("the worker's row");
+        assert_eq!(row.facts.models, ["served"], "{url}");
+        assert_eq!(row.facts.http_version, answered, "{url}");
+    }
 }

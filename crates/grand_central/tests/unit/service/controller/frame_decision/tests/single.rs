@@ -5,16 +5,20 @@
 //! objects, for a request whose host states what the workers hold of its
 //! prompt. One asks which documents are given the load snapshot. Two ask
 //! [`decide_alone`] for a prefill and for a decode frame that stands alone.
+//! One holds that a controller refuses a second profile that reads who
+//! holds a prompt by rows of its own. One holds that it says no word of a
+//! lent ring.
 
 use smg_worker::kv_events::port::BatchOutcome;
 
 use super::*;
 use crate::{
+    document::spec::SpecError,
     engine::{
         decision::{Overlap, OverlapSource},
         in_process::LendsLists,
     },
-    service::controller::worker_objects::WorkerObjects,
+    service::controller::{worker_objects::WorkerObjects, Controller},
     store::Signals,
     worker_host::tests::stored_chain,
 };
@@ -928,4 +932,83 @@ fn a_served_dispatch_behind_its_picks_first_target_counts_whole_under_the_credit
     sent_at(3, PickRecord::of(&targets), 0);
     let whole = sent_tokens(&store, first);
     assert_eq!(whole, 1_024 + 4_096, "a record that keeps no statement");
+}
+
+/// A controller says no word of who holds a prompt by a profile's own
+/// rows: no case shows that a frame's decision reads them. So it takes
+/// the word off whatever catalog it is handed. It refuses the later of
+/// two profiles that read rows of their own for one model's requests, by
+/// the field that names it, in the words of a host that keeps one table.
+#[test]
+fn a_controller_refuses_a_second_holders_profile_by_rows_of_its_own_over_any_catalog() {
+    let aware = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    let aware = aware.profiles.into_values().next().expect("its profile");
+    let mut apart = aware.clone();
+    apart.filter.truncate(1);
+    let mut spec: PolicySpec = serde_json::from_str(
+        r#"{
+          "apiVersion": "smg.policy/v1",
+          "profiles": {},
+          "bindings": [
+            { "match": { "model": "m", "prompt_tokens": { "min": 1 } }, "profile": "held" },
+            { "profile": "apart" }
+          ]
+        }"#,
+    )
+    .expect("a policy document");
+    spec.profiles
+        .extend([("held".to_owned(), aware), ("apart".to_owned(), apart)]);
+    let says = StageRegistry::builtin().reading_holders_by_profile();
+    assert!(spec.validate_in(&says, &[]).is_ok());
+    for handed in [StageRegistry::builtin(), says] {
+        let served = Controller::served_catalog(handed);
+        let refused = match spec.validate_in(&served, &[]) {
+            Err(SpecError::NotInBuild { path, what }) => (path, what),
+            other => panic!("not refused as lacking: {:?}", other.err()),
+        };
+        let at = "bindings[1].profile".to_owned();
+        let lacks = "a second profile that reads who holds a prompt by rows of its own for one model's requests in a document that matches by a fact of the request";
+        assert_eq!(refused, (at, lacks));
+    }
+}
+
+/// A controller lends its ring to a request whose frame states its place,
+/// and a frame may state none. So it says no word that it lends its ring
+/// to every request, and takes that word off whatever catalog it is
+/// handed. It holds a prefix depth to the view's blocks, by the depth's
+/// path and in the stock check's sentence. It takes a canary whose profile
+/// reads a ring by a place of its own, which a lender with a maker of its
+/// own refuses.
+#[test]
+fn a_controller_says_no_word_of_a_lent_ring_over_any_catalog() {
+    let depth: PolicySpec = serde_json::from_str(
+        r#"{
+          "apiVersion": "smg.policy/v1",
+          "view": { "block_size": 512 },
+          "profiles": {
+            "p": { "score": [{ "consistent-hash": { "prefix_tokens": 256 } }], "pick": "best" }
+          }
+        }"#,
+    )
+    .expect("a policy document");
+    let mut canary = PolicySpec::preset("least_load").expect("a built-in preset");
+    let ring = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
+    canary.view = ring.view.clone();
+    canary.index = ring.index.clone();
+    let profile = ring.profiles.into_values().next().expect("its profile");
+    canary.profiles.insert("zz-next".to_owned(), profile);
+    let share = serde_json::json!({ "profile": "zz-next", "percent": 5 });
+    canary.bindings[0].canary = serde_json::from_value(share).ok();
+    canary.generation = 1;
+    let lender = StageRegistry::builtin().lending_rings();
+    assert_eq!(depth.validate_in(&lender, &[]).err(), None);
+    let apart = canary.validate_in(&lender, &[]).err();
+    assert!(matches!(apart, Some(SpecError::NotInBuild { .. })));
+    for handed in [StageRegistry::builtin(), lender] {
+        let served = Controller::served_catalog(handed);
+        let held = depth.validate_in(&served, &[]).err();
+        let sentence = "profiles.p.score[0].consistent-hash.prefix_tokens = 256 is not at least one block of view.block_size";
+        assert_eq!(held.map(|held| held.to_string()), Some(sentence.to_owned()));
+        assert_eq!(canary.validate_in(&served, &[]).err(), None);
+    }
 }

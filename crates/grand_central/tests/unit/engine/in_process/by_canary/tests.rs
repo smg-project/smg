@@ -25,8 +25,8 @@ use super::super::{
 };
 use crate::{
     document::spec::{
-        AffinitySource, AppliedSpec, Assignment, Needs, PolicySpec, PrefixAffinityParams,
-        ProfileSpec, ScoreStage, SpecError, WarmupSliceParams,
+        AffinitySource, AppliedSpec, Assignment, ConsistentHashParams, Needs, PolicySpec,
+        PrefixAffinityParams, ProfileSpec, ScoreStage, SpecError, WarmupSliceParams,
     },
     engine::{
         decision::{Decision, ShadowKind},
@@ -609,26 +609,45 @@ fn a_bindings_needs_hold_its_own_its_shadows_and_its_canarys() {
 }
 
 /// What this build does not decide is refused by the canary's own path:
-/// a canary whose profile would be named affinity rows of its own, and
-/// one that reads a hash ring its binding's profile reads none of.
+/// a canary whose profile would be named affinity rows of its own, under
+/// every host, and one that reads a hash ring by a place of its own under
+/// a lender with a maker of its own.
+///
+/// A canary profile reads a hash ring by a place of its own behind an own
+/// profile that reads none, behind one that reads the ring by another form,
+/// and behind one of the prefix form that cuts a request by another depth.
+/// A host that lends no ring takes each: every ring stage places by its
+/// own ring there. So does a lender that asks by the placing calls, whose
+/// requests state the canary profile's places for the requests the canary
+/// takes. A lender that does not say that sum states a request one list
+/// of places, and refuses each in the words it always did.
 #[test]
 fn a_canary_its_profile_cannot_decide_for_is_refused_by_its_path() {
-    let refused = |live: &str, canary: &str| {
+    let refused_in = |catalog: &StageRegistry, live: &str, canary: &str, depth: Option<u32>| {
         let mut document = PolicySpec::preset(live).expect("a built-in preset");
         let other = PolicySpec::preset(canary).expect("a built-in preset");
         document.view = other.view.clone();
         document.index = other.index.clone();
-        let (name, profile) = other.profiles.into_iter().next().expect("its profile");
-        let binding = serde_json::json!({ "profile": name, "percent": 5 });
-        document.profiles.insert(name, profile);
+        let (_, mut profile) = other.profiles.into_iter().next().expect("its profile");
+        if let Some(depth) = depth {
+            profile.score[0] = ScoreStage::ConsistentHash(ConsistentHashParams {
+                prefix_tokens: Some(depth),
+                ..ConsistentHashParams::default()
+            })
+            .into();
+        }
+        let binding = serde_json::json!({ "profile": "zz-next", "percent": 5 });
+        document.profiles.insert("zz-next".into(), profile);
         document.bindings[0].canary = serde_json::from_value(binding).ok();
         document.generation = 1;
-        match AppliedSpec::validate(&document) {
+        match AppliedSpec::validate_in(&document, catalog, &[]) {
             Err(SpecError::NotInBuild { path, what }) => Some((path, what)),
             Ok(_) => None,
             Err(other) => panic!("refused as {other:?}"),
         }
     };
+    let stock = StageRegistry::builtin();
+    let refused = |live: &str, canary: &str| refused_in(&stock, live, canary, None);
     let path = || "bindings[0].canary.profile".to_owned();
     assert_eq!(
         refused("least_load", "cache_aware"),
@@ -637,18 +656,42 @@ fn a_canary_its_profile_cannot_decide_for_is_refused_by_its_path() {
             "a canary profile that reads affinity rows of its own"
         ))
     );
-    assert_eq!(
-        refused("least_load", "consistent_hashing"),
-        Some((
-            path(),
-            "a canary profile that reads a hash ring by a place of its own"
-        ))
-    );
     // A canary that reads less than its binding's profile decides: no
     // affinity column, no ring.
     assert_eq!(refused("cache_aware", "least_load"), None);
     assert_eq!(refused("consistent_hashing", "least_load"), None);
     assert_eq!(refused("round_robin", "power_of_two"), None);
+
+    // A ring place of its own, in its three shapes: beside no ring, by
+    // another form, and by another depth of the prefix form.
+    let lender = StageRegistry::builtin().lending_rings();
+    let by_calls = StageRegistry::builtin()
+        .lending_rings()
+        .asking_by_placing_calls();
+    let apart = Some((
+        path(),
+        "a canary profile that reads a hash ring by a place of its own",
+    ));
+    for (live, canary, depth) in [
+        ("least_load", "consistent_hashing", None),
+        ("least_load", "prefix_hash", None),
+        ("consistent_hashing", "prefix_hash", None),
+        ("prefix_hash", "consistent_hashing", None),
+        ("prefix_hash", "prefix_hash", Some(16)),
+    ] {
+        let shape = format!("{canary} behind {live}, {depth:?}");
+        assert_eq!(refused_in(&stock, live, canary, depth), None, "{shape}");
+        assert_eq!(refused_in(&by_calls, live, canary, depth), None, "{shape}");
+        assert_eq!(refused_in(&lender, live, canary, depth), apart, "{shape}");
+    }
+    // A canary of the binding's own depth reads the ring by the binding's
+    // place, under every host.
+    for catalog in [&stock, &by_calls, &lender] {
+        assert_eq!(
+            refused_in(catalog, "prefix_hash", "prefix_hash", None),
+            None
+        );
+    }
 }
 
 /// The spec in force says what a canary binding's request reads. A request
@@ -1269,6 +1312,74 @@ fn a_pairs_canary_profile_that_shows_its_rows_is_taken_and_its_place_says_so() {
     }
     // The binding's own decode profile shows its rows.
     assert_eq!(said("prefill", Some("decode")), [false, true]);
+}
+
+/// An `epd` binding's canary names a profile a side, its encode side's
+/// among them, and each is held to its side as a pair's canary profile is:
+/// the encode side's against the binding's own encode profile. One that
+/// reads another column than its side's pool carries and one that reads a
+/// hash ring by a place of its own are each refused by that side's path.
+/// One that shows its rows to a plugin is taken, and the binding's places
+/// say so as a pair's do: the prefill side's at every phase, the decode
+/// side's at the decode's alone, and the encode side's at the encode's
+/// alone. A profile that does none of the three is taken on any side, and
+/// leaves the word unsaid.
+#[test]
+fn an_epd_bindings_canary_profile_is_held_to_its_side_as_a_pairs_is() {
+    let (stages, ..) = shown_stages();
+    let stages = stages.following_first_decisions();
+    // What the validator answers where the canary names the profile of the
+    // preset `of` for `side`, with the stage that shows its rows or less
+    // it: the refusal, or the word at the prefill's phase, the decode's
+    // and the encode's.
+    let answer = |side: &str, of: &str, shows: bool| {
+        let own = "least_load";
+        let document = PolicySpec::epd_presets(own, own, own);
+        let mut document = document.expect("the epd presets");
+        let other = PolicySpec::preset(of).expect("a built-in preset");
+        document.view = other.view.clone();
+        document.index = other.index.clone();
+        let next = other.profiles.into_values().next();
+        let mut next = next.expect("the preset's profile");
+        if shows {
+            next.filter.push("shown".into());
+        }
+        document.profiles.insert("zz-next".into(), next);
+        let share = serde_json::json!({ "profiles": { side: "zz-next" }, "percent": 5 });
+        document.bindings[0].canary = serde_json::from_value(share).ok();
+        assert!(document.bindings[0].canary.is_some());
+        document.generation = 1;
+        match AppliedSpec::validate_in(&document, &stages, &[]) {
+            Err(SpecError::NotInBuild { path, what }) => Err((path, what)),
+            Ok(spec) => {
+                let said = |phase| spec.engine().reads_for(MODEL, phase).1;
+                Ok([Phase::Prefill, Phase::Decode, Phase::Encode].map(said))
+            }
+            Err(other) => panic!("refused as {other:?}"),
+        }
+    };
+    for (side, shown) in [
+        ("prefill", [true, true, true]),
+        ("decode", [false, true, false]),
+        ("encode", [false, false, true]),
+    ] {
+        let path = format!("bindings[0].canary.profiles.{side}");
+        for (of, what) in [
+            (
+                "cache_aware",
+                "a canary profile that reads affinity rows of its own",
+            ),
+            (
+                "consistent_hashing",
+                "a canary profile that reads a hash ring by a place of its own",
+            ),
+        ] {
+            let refused = Err((path.clone(), what));
+            assert_eq!(answer(side, of, false), refused, "{side}, {of}");
+        }
+        assert_eq!(answer(side, "least_load", true), Ok(shown), "{side}");
+        assert_eq!(answer(side, "least_load", false), Ok([false; 3]), "{side}");
+    }
 }
 
 /// Under a document that matches by a fact of the request, a request is

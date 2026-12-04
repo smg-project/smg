@@ -282,3 +282,42 @@ async fn repeated_failures_lengthen_the_wait_per_peer() {
     assert_eq!(retry_managers["peer-b"].attempt_count(), 0);
     assert_eq!(retry_managers["peer-a"].attempt_count(), 2);
 }
+
+/// A probe answer under the name of this node leaves the entry of this
+/// node as it stands, whatever status and address the answer carries.
+#[tokio::test]
+async fn a_probe_answer_under_the_name_of_this_node_leaves_its_entry_as_it_stands() {
+    use super::NodeUpdate;
+
+    let own = NodeState {
+        address: "127.0.0.1:9".to_string(),
+        version: 4,
+        ..node("self")
+    };
+    let state = Arc::new(RwLock::new(BTreeMap::from([(
+        "self".to_string(),
+        own.clone(),
+    )])));
+    let controller = GossipController::new(
+        Arc::clone(&state),
+        "127.0.0.1:9".parse().unwrap(),
+        "self",
+        Vec::new(),
+        Dialer::new(None),
+    );
+
+    for status in [NodeStatus::Leaving, NodeStatus::Alive] {
+        controller
+            .record_answer(NodeUpdate {
+                name: "self".to_string(),
+                address: "127.0.0.1:7".to_string(),
+                status: status as i32,
+            })
+            .await;
+        assert_eq!(
+            state.read().get("self"),
+            Some(&own),
+            "an answer under the name of this node moved its entry ({status:?})"
+        );
+    }
+}

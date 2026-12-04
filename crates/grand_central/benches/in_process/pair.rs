@@ -426,6 +426,9 @@ struct Decodes {
     /// Whether the run's rule takes the prefills behind the first alone
     /// ([`ruled::ALONE`]): each request is then shed behind the rule.
     alone: bool,
+    /// The cell a request by the one call lends beside its rule, where
+    /// the run's entry lends one ([`ruled::kept`]).
+    kept: ruled::Kept,
 }
 
 /// One turn's pair request as its host states it: the request of
@@ -501,6 +504,7 @@ impl Decodes {
         request.prompt.tokens = Some(&place::PROMPT);
         request.prompt.entry = Some(&place::Whole);
         request.admits = ruled::admits(rule);
+        request.admits_kept = self.kept;
         request.demands = self.demands;
         if named {
             request.headers = &NUMBER;
@@ -773,6 +777,21 @@ pub(super) fn returned() -> String {
     format!(" turns={carried} prefill_return_rate={prefill:.4} decode_return_rate={decode:.4}")
 }
 
+/// Names a copy of each side's profile of `document`'s one binding as that
+/// side's shadow: a pair's cell's, and an encode request's, whose pair is
+/// shadowed so at its first decision. The encode side takes none.
+pub(super) fn shadow_each_side(document: &mut PolicySpec) {
+    let sides = document.bindings[0].profiles.clone();
+    let mut shadows = BTreeMap::new();
+    for (side, live) in sides.into_iter().filter(|(side, _)| side != "encode") {
+        let twin = format!("{side}-twin");
+        let profile = document.profiles[&live].clone();
+        document.profiles.insert(twin.clone(), profile);
+        shadows.insert(side, twin);
+    }
+    document.bindings[0].shadow = Some(ShadowSpec::Sides(shadows));
+}
+
 /// Runs the cell of `run` where it is a pair's, one named `pair_...`, and
 /// says whether it did. The cell's request reads nothing the cell makes
 /// behind its engine, and none is made ahead of that.
@@ -840,17 +859,7 @@ pub(super) fn runs(run: &Run) -> bool {
         labelled::held(&mut document, 0);
     }
     if run.shadow == Shadowed::Twin {
-        // A copy of each side's profile shadows that side. The encode side
-        // takes none.
-        let sides = document.bindings[0].profiles.clone();
-        let mut shadows = BTreeMap::new();
-        for (side, live) in sides.into_iter().filter(|(side, _)| side != "encode") {
-            let twin = format!("{side}-twin");
-            let profile = document.profiles[&live].clone();
-            document.profiles.insert(twin.clone(), profile);
-            shadows.insert(side, twin);
-        }
-        document.bindings[0].shadow = Some(ShadowSpec::Sides(shadows));
+        shadow_each_side(&mut document);
     }
     if run.canary != 0 {
         // A copy of each side's profile, as the binding's canary by side,
@@ -879,7 +888,16 @@ pub(super) fn runs(run: &Run) -> bool {
             binding.overload = Some(overload);
         }
     }
-    let spec = validated(&document);
+    assert!(
+        !super::admitted::states_tenants(run),
+        "--limit tenant takes a single request's cell: a pair's request states no tenant here"
+    );
+    assert!(
+        !super::admitted::refuses(run),
+        "--limit-mode refused takes a single request's cell: a pair's turn counts no limit's shed"
+    );
+    super::admitted::named(run, &mut document);
+    let spec = super::admitted::applied(run, validated, &document);
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
     behind(engine);
     // Every prefill pairs with every decode: one partner class a side.
@@ -928,6 +946,7 @@ pub(super) fn runs(run: &Run) -> bool {
             Duration::from_secs(ends + 1)
         }),
         alone,
+        kept: ruled::kept(run),
     };
     let mut receiver = None;
     let feed = TestFeed::attached_to(|loads| receiver = loads);

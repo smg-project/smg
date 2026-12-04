@@ -689,11 +689,7 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         // the breaker on backpressure would amplify a load spike into
         // unavailability, and crediting a success would close a half-open
         // breaker on a request the worker refused.
-        if self
-            .resilience()
-            .capacity_status_codes
-            .contains(&status_code)
-        {
+        if self.resilience().is_capacity_status(status_code) {
             return;
         }
         self.record_circuit_breaker_outcome(!self.is_breaker_failure(status_code));
@@ -705,9 +701,10 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// `routers::common::attempt_ledger` asks this before charging, so a
     /// request's retries charge a worker once.
     fn is_breaker_failure(&self, status_code: u16) -> bool {
+        // Most statuses are successes, which no retryable set holds: asked
+        // first, it answers them in one read.
         let resilience = self.resilience();
-        !resilience.capacity_status_codes.contains(&status_code)
-            && resilience.retryable_status_codes.contains(&status_code)
+        resilience.is_retryable_status(status_code) && !resilience.is_capacity_status(status_code)
     }
 
     /// Get the resolved resilience config for this worker.
@@ -1099,8 +1096,25 @@ pub trait RequestCompletionSink: Send + Sync + fmt::Debug {
     fn request_completed(&self, worker: &dyn Worker);
 }
 
+/// How registration uses the topology of a ZMQ connection. A discovered
+/// rank remembers its original registration so a removal already queued
+/// against that registration can still select it.
+#[derive(Debug, Default, Clone)]
+pub(crate) enum ZmqRankDiscovery {
+    #[default]
+    Disabled,
+    #[cfg(feature = "workflow")]
+    AwaitingHandshake,
+    #[cfg(feature = "workflow")]
+    Expanded {
+        id: crate::registry::WorkerId,
+        revision: u64,
+    },
+}
+
 /// Basic worker implementation
 pub struct BasicWorker {
+    pub(crate) zmq_rank_discovery: ZmqRankDiscovery,
     pub metadata: WorkerMetadata,
     /// The prepared-input capability among the worker's labels, parsed once
     /// by the builder beside the pairing descriptor; `Worker::prepared_input`
@@ -1172,6 +1186,7 @@ impl Clone for BasicWorker {
     fn clone(&self) -> Self {
         Self {
             metadata: self.metadata.clone(),
+            zmq_rank_discovery: self.zmq_rank_discovery.clone(),
             prepared_input: self.prepared_input.clone(),
             completion_sink: Arc::clone(&self.completion_sink),
             metric_handles: Arc::clone(&self.metric_handles),
@@ -1221,8 +1236,7 @@ impl BasicWorker {
         self.circuit_breaker.load().config().clone()
     }
 
-    fn update_running_requests_metrics(&self) {
-        let load = self.load();
+    fn update_running_requests_metrics(&self, load: usize) {
         Metrics::set_worker_requests_active(&self.metric_handles, load);
     }
 
@@ -1424,6 +1438,22 @@ impl BasicWorker {
 }
 
 impl BasicWorker {
+    /// Rank workers still to be registered once an opted-in endpoint has
+    /// connected. A single engine keeps its original address.
+    #[cfg(feature = "workflow")]
+    pub fn discovered_zmq_ranks(&self) -> Option<usize> {
+        if matches!(self.zmq_rank_discovery, ZmqRankDiscovery::AwaitingHandshake) {
+            return self
+                .engine_connection
+                .load_full()
+                .get()
+                .filter(|connection| connection.is_alive())?
+                .routable_zmq_ranks()
+                .filter(|size| *size > 1);
+        }
+        None
+    }
+
     /// The model cards this worker answers for, read in place: the lazily
     /// discovered list when one was set, the metadata's cards otherwise. The
     /// one place that chooses, so `models` and `any_model` cannot drift
@@ -1751,26 +1781,29 @@ impl Worker for BasicWorker {
     }
 
     fn increment_load(&self) {
-        self.runtime.load().increment_load();
-        self.update_running_requests_metrics();
+        let runtime = self.runtime.load();
+        runtime.increment_load();
+        self.update_running_requests_metrics(runtime.load());
     }
 
     fn try_increment_load(&self, max: usize) -> bool {
-        let incremented = self.runtime.load().try_increment_load(max);
+        let runtime = self.runtime.load();
+        let incremented = runtime.try_increment_load(max);
         if incremented {
-            self.update_running_requests_metrics();
+            self.update_running_requests_metrics(runtime.load());
         }
         incremented
     }
 
     fn decrement_load(&self) {
-        if !self.runtime.load().try_decrement_load() {
+        let runtime = self.runtime.load();
+        if !runtime.try_decrement_load() {
             tracing::warn!(
                 worker_url = %self.metadata.redacted_url,
                 "Attempted to decrement load counter that is already at 0"
             );
         }
-        self.update_running_requests_metrics();
+        self.update_running_requests_metrics(runtime.load());
     }
 
     fn try_admit_pd(&self, count: usize, window: usize) -> bool {

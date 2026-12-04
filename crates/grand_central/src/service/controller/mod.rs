@@ -52,6 +52,7 @@ mod frame_request;
 mod gateway_places;
 mod gateways;
 mod generations;
+mod hello_pages;
 #[cfg(test)]
 #[path = "../../../tests/unit/service/controller/kv_feed/mod.rs"]
 mod kv_feed;
@@ -369,12 +370,17 @@ impl Controller {
 
     /// The catalog a controller validates a policy document over: the
     /// stages `catalog` holds, with what the controller says of itself as
-    /// their host. Every controller says the same five words, over the
-    /// stock build's stages and over a host's own.
+    /// their host. Every controller says the same words, over the stock
+    /// build's stages and over a host's own.
     ///
-    /// It finds a pair's binding by its model alone, so the validator
-    /// refuses through it a pair's plan beside a match on a fact of the
-    /// request.
+    /// It finds a pair's binding by the request it decides, as a host
+    /// that links the library does, and says no word for it. A pair's
+    /// first decision is made of its frame's own facts, and so is the
+    /// pass of an encode request that carries its items: the frame is
+    /// handed to the calls a linking host asks. A decode decided again
+    /// is made of its call's frame. Each runs under the binding its
+    /// request takes. So a plan of several sides stands through it
+    /// beside a match on a fact of the request, as under every host.
     ///
     /// It states each request's tenant and its priority band: a decision's
     /// facts take both off the frame of the client that asks. The
@@ -395,26 +401,80 @@ impl Controller {
     /// (`InProcess::place_asked`): it makes the frame's request as the
     /// engine's own placing call does. A client of its own writing asks
     /// [`AppliedSpec::key_sources_of`](crate::document::AppliedSpec::key_sources_of).
-    /// One that reads the sources by the model states no key for a model
-    /// whose first binding asks a fact of the request: the controller pins
-    /// no request of that model, and says no word of it. A host that
-    /// follows a controller and does not say the word on its own catalog
-    /// refuses a pushed sessions rule beside such a match, by the rule's
-    /// path, and keeps the document it ran.
+    /// One that reads the sources by the model states the key that the
+    /// bindings a model's requests can take name alike. Where they name
+    /// two keys it states none for a model whose first binding asks a
+    /// fact of the request: the controller pins no request of that model,
+    /// and says no word of it. A host that follows a controller and does
+    /// not say the word on its own catalog refuses a pushed document
+    /// whose bindings name two keys for one request, by the rule's path,
+    /// and keeps the document it ran.
+    /// It refuses one that states a routing key beside a match on such
+    /// a fact too, by the key's path, with one key or with two.
     ///
-    /// It takes one word off whatever catalog it is handed: that a decode
-    /// decided again is handed its pair's first decision. It decides that
-    /// decode off its file of leases, where a decode call names a lease
-    /// and no first decision: the validator refuses a pair's canary
-    /// through it, which follows that decision.
+    /// It hands the engine the profile a request names, by its clients'
+    /// word: a decision takes the name its client's frame states
+    /// (`DecideRequest.named_profile`), on every frame it decides, a decode
+    /// call's too. A frame that states none names none, and so does every
+    /// frame of a client on a protocol older than the field: its requests
+    /// are decided by their bindings' own profiles. A host that follows a
+    /// controller and does not say the word on its own catalog refuses a
+    /// pushed spec that says `override: allowed`, by the field's path, and
+    /// keeps the document it ran.
+    ///
+    /// It counts no admission's limits yet: a controller's count is one
+    /// counter for every gateway, charged at the ask it decides. So the
+    /// validator refuses through it a limit of an admission that is on,
+    /// by the limits' path.
+    ///
+    /// It reads no admission's `share`: it keeps one room for every
+    /// gateway, and a share is the part of a room that a gateway may use
+    /// where it decides alone. So the validator builds each hold through
+    /// it at the whole share, whatever the document states.
+    ///
+    /// It hands a decode decided again its pair's first decision, by its
+    /// file of leases: a decode call names a lease, and the file keeps
+    /// beside the pair's decode side whether the binding's canary decided
+    /// the pair. The call's decode follows that word and asks the canary
+    /// nothing, whatever the call's frame states. So the validator takes
+    /// a pair's canary through it, over whatever catalog it is handed.
+    ///
+    /// It takes one word off whatever catalog it is handed: that the host
+    /// issues session ids. A decision takes the key its client's frame
+    /// states, and no frame asks an id. So the validator refuses through
+    /// it a rule that says `issue_session_id`.
+    ///
+    /// It takes another word off too: that the host reads who holds a
+    /// prompt by each profile's own rows. That word is the placing
+    /// calls' to say, by a case through them: no case shows it of a
+    /// decision made for a frame. So the validator refuses through it the
+    /// later of two profiles that read rows of their own for one model's
+    /// requests, in a document that matches by a fact of the request.
+    ///
+    /// It takes a third word off: that the host lends its ring to every
+    /// request a ring places. A controller lends its ring to a request
+    /// whose frame states its place, and a frame may state none: that
+    /// request is placed by the stage's own ring, which counts in blocks.
+    /// So the validator holds through it each prefix depth to the view's
+    /// blocks. It takes through it a `single` binding's canary whose
+    /// profile reads a ring by a place of its own, as over a catalog that
+    /// lends no ring. A frame states one list of places, by the word of
+    /// the binding's own profile. A request such a canary takes is decided
+    /// over that list, and by the stage's own ring where the frame states
+    /// none.
     fn served_catalog(catalog: StageRegistry) -> StageRegistry {
         catalog
-            .without_pairs_by_request()
             .stating_tenants()
             .stating_priorities()
             .holding_labels()
             .keying_by_binding()
-            .following_no_first_decision()
+            .naming_profiles()
+            .following_first_decisions()
+            .issuing_no_session_id()
+            .without_counted_limits()
+            .reading_no_share()
+            .reading_no_holders_by_profile()
+            .lending_no_rings()
     }
 
     /// Validates the configuration, installs the process crypto provider,
@@ -438,11 +498,20 @@ impl Controller {
     /// is of none, and one that states no band is in band zero. A `single`
     /// binding's canary is served as in a host's own process: the frame
     /// carries the key or the seed its share is drawn by, and the tenant
-    /// a canary by tenants asks. One a binding of which lists labels is
+    /// a canary by tenants asks. A `pd-pair` or an `epd` binding's canary is
+    /// served too: the pair's first decision asks it of that frame's facts, and
+    /// the pair's decode call follows the word the file of leases keeps
+    /// of it. One a binding of which lists labels is
     /// served too: each of that binding's requests is held to the workers
     /// that carry them. One whose sessions rule stands beside a match on a
     /// fact of the request is served too: a decision pins by the key its
     /// client's frame states, and the controller derives none.
+    /// One whose `pd-pair` or `epd` binding names a shadow for a side is
+    /// served as well: the pair's first decision asks each such side's
+    /// shadow, an encode request's as a pair's own, and what the two said
+    /// is counted once the pair's leases are filed. The
+    /// pair's decode call asks the decode side's shadow beside the decode
+    /// decided again, and its word is counted once that side is issued.
     pub async fn bind_with(config: Config, catalog: StageRegistry) -> Result<Self, Error> {
         config.validate()?;
         tls::install_crypto_provider();
@@ -1132,6 +1201,15 @@ impl Controller {
         let sweep = shared.presence_task(stop.subscribe());
         tasks.spawn(async move {
             sweep.await;
+            Ok(())
+        });
+        // The store's engine runs no task of its own, so this one tells it
+        // each publication of the load monitor: the lines of an admission
+        // that is on read it (`frame_loads::tell_engine`).
+        let (published, told_stop) = (shared.loads.clone(), stop.subscribe());
+        let told = frame_loads::tell_engine(Arc::clone(&store), published, told_stop);
+        tasks.spawn(async move {
+            told.await;
             Ok(())
         });
         // The restores' clock: a leader lets go of a snapshot's cut whose

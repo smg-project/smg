@@ -1,0 +1,122 @@
+//! The cases of a ticket whose answer does not leave. The answer that
+//! minted it tells its gateway no number, so its decider gives the ticket
+//! up. A ticket the frame stated itself stands: its gateway holds it from
+//! an earlier answer.
+
+use super::*;
+use crate::service::controller::frame_decision::{self, FrameBuffers};
+
+/// The first ticket the bed's file mints under its term.
+const FIRST: u64 = 1 << LeaseId::MINTED_UNDER | 1;
+
+/// A leading bed whose document holds every band under zero, with its
+/// one line full. The line's whole limit is under a request's part, so the
+/// first request of such a band takes the idle line whole. The bed asks
+/// that one at the engine, where no lease is filed and its booking stands.
+/// Each request of such a band behind it takes a ticket.
+fn holds(steps: impl IntoIterator<Item = Step>) -> Bed {
+    let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
+    document.generation = 1;
+    let lines = serde_json::json!([{ "used": { "sent.requests": 8 }, "capacity": 1 }]);
+    let spec = holding_with(document, lines, StageRegistry::builtin());
+    let bed = bed(Some(spec), true, (1, 8), steps);
+    let fills = at_the_engine(&bed, held_frame(9, None));
+    assert!(fills.pick().is_some(), "the idle line's room: {fills:?}");
+    bed
+}
+
+/// The frame of request `id` in a held band, which states `ticket`. Its
+/// host holds requests.
+fn held_frame(id: u8, ticket: Option<u64>) -> proto::DecideRequest {
+    let mut frame = frame(id, u64::from(id));
+    frame.facts.as_mut().expect("the frame's facts").priority = -100;
+    frame.ticket = ticket;
+    frame.holds_requests = true;
+    frame
+}
+
+/// The ticket a queue answer names.
+fn ticket_of(decision: &Decision) -> u64 {
+    match decision {
+        Decision::Queue(queue) => queue.ticket,
+        other => panic!("no ticket: {other:?}"),
+    }
+}
+
+/// What `frame` is answered at the engine itself, past the decider's
+/// fence and clock: a case reads the file of tickets by it. A request
+/// that states a ticket on file is answered that ticket again, and any
+/// other takes the file's next number.
+fn at_the_engine(bed: &Bed, frame: proto::DecideRequest) -> Decision {
+    let request = checked(frame);
+    let now = Instant::now();
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let (store, objects) = (&bed.store, &bed.reads.objects);
+    let decided = store.deciding(|world| {
+        frame_decision::decide(store, world, objects, &taken, &mut frames, &loads, &own)
+    });
+    decided.expect("the engine decides").0
+}
+
+/// A decider of the case's own, at work at its file on the case's thread.
+fn at_work(bed: &Bed) -> Deciding {
+    let mut decider = deciding(bed);
+    decider.working = Some(bed.store.at_work());
+    decider
+}
+
+/// The fence closes between a held frame's decision and its hand-over:
+/// `Busy` leaves in the answer's place, and names no number. The ticket
+/// the decision minted is given up there. Asked again with that number,
+/// the request is a new arrival.
+#[test]
+fn a_ticket_whose_answer_leaves_as_busy_is_given_up() {
+    let bed = holds([Duration::ZERO, FENCED].map(Step::At));
+    let mut decider = at_work(&bed);
+    let busy = decider.answer(checked(held_frame(1, None)), GATEWAY, bed.script.taken);
+    assert!(matches!(busy, wire::Decided::Frame(_)), "{busy:?}");
+    let again = at_the_engine(&bed, held_frame(1, Some(FIRST)));
+    assert_eq!(ticket_of(&again), FIRST + 1, "the first was given up");
+}
+
+/// An answer its stream does not take gives up the ticket it minted, as
+/// it gives up a lease: no gateway heard the number. A frame that states
+/// its ticket is answered that ticket again, and that answer minted none:
+/// refused by its stream, it leaves the ticket where its gateway holds it.
+#[test]
+fn a_ticket_whose_answer_no_stream_took_is_given_up_and_a_stated_one_stands() {
+    let bed = holds([]);
+    let mut decider = at_work(&bed);
+    // The first answer leaves, and its gateway holds the ticket.
+    let first = ticket_of(&at_the_engine(&bed, held_frame(1, None)));
+    assert_eq!(first, FIRST);
+    let again = decider.answer(
+        checked(held_frame(1, Some(first))),
+        GATEWAY,
+        bed.script.taken,
+    );
+    let stated = matches!(again, wire::Decided::Decision { minted: None, .. });
+    assert!(stated, "the frame's own ticket: {again:?}");
+    decider.unsent(GATEWAY, again);
+    let stands = at_the_engine(&bed, held_frame(1, Some(first)));
+    assert_eq!(ticket_of(&stands), first, "a stated ticket stands");
+
+    let anew = decider.answer(checked(held_frame(2, None)), GATEWAY, bed.script.taken);
+    let wire::Decided::Decision {
+        minted: Some(ticket),
+        ..
+    } = anew
+    else {
+        panic!("a queue answer that minted its ticket: {anew:?}");
+    };
+    assert_eq!(ticket, first + 1);
+    decider.unsent(GATEWAY, anew);
+    let gone = at_the_engine(&bed, held_frame(2, Some(ticket)));
+    assert_eq!(
+        ticket_of(&gone),
+        ticket + 1,
+        "the unheard ticket was given up"
+    );
+}

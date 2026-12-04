@@ -27,7 +27,9 @@ use std::{
 };
 
 #[cfg(feature = "in-process")]
-use smg_grand_central::engine::{GivenUp, TextKey, TokenKey};
+use smg_grand_central::engine::Declined;
+#[cfg(feature = "in-process")]
+use smg_grand_central::engine::{GivenUp, Refusal, TextKey, TokenKey};
 use smg_grand_central::{
     document::Needs,
     engine::{
@@ -167,6 +169,40 @@ fn a_match_on_the_word_of_an_answer_given_up_keeps_an_arm_for_the_rest() {
         _ => ANOTHER,
     };
     assert_eq!(word(GivenUp::NoTargetHeld), "no-target-held");
+}
+
+/// What a placing call says of a refusal is matched with the case it has
+/// today and an arm for the rest: an admission's hold adds its cases to the
+/// same read. On every build of the engine in process.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_match_on_a_refusal_names_todays_case_and_keeps_an_arm_for_the_rest() {
+    let word = |refusal: Refusal| match refusal {
+        Refusal::Limit { retry_after: None } => "limit, no retry helps",
+        Refusal::Limit { .. } => "limit",
+        _ => ANOTHER,
+    };
+    let hint = std::num::NonZeroU16::new(7);
+    assert_eq!(word(Refusal::Limit { retry_after: hint }), "limit");
+    let none = Refusal::Limit { retry_after: None };
+    assert_eq!(word(none), "limit, no retry helps");
+}
+
+/// What the engine declined a request by name for is matched with the
+/// three answers it has today and an arm for the rest, on every build of
+/// the engine in process.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_match_on_a_decline_by_name_keeps_an_arm_for_the_rest() {
+    let word = |word: Declined| match word {
+        Declined::Unbound => "unbound",
+        Declined::Profile => "profile",
+        Declined::By(name) => name,
+        _ => ANOTHER,
+    };
+    assert_eq!(word(Declined::Unbound), "unbound");
+    assert_eq!(word(Declined::Profile), "profile");
+    assert_eq!(word(Declined::By("a-picker")), "a-picker");
 }
 
 /// The two records a stage answers with are made by their calls, and a
@@ -386,12 +422,22 @@ fn a_pools_word_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
 }
 
 /// A prompt's entry in a host's token tree is made by its call and read by
-/// a pattern that ends open.
+/// a pattern that ends open. The unit of its pages is zero from the call,
+/// and a host whose ids are no token ids states one by assignment.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_token_key_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
-    let TokenKey { tokens, marker, .. } = TokenKey::of(Cow::Borrowed(&[5, 6, 7]), 1);
-    assert_eq!((&tokens[..], marker), (&[5, 6, 7][..], 1));
+    let mut key = TokenKey::of(Cow::Borrowed(&[5, 6, 7]), 1);
+    assert_eq!(key.page_tokens, 0, "an id is a token");
+    // A later field joins by assignment.
+    key.page_tokens = 16;
+    let TokenKey {
+        tokens,
+        marker,
+        page_tokens,
+        ..
+    } = key;
+    assert_eq!((&tokens[..], marker, page_tokens), (&[5, 6, 7][..], 1, 16));
 }
 
 /// A prompt's entry in a host's string tree is made by its call and read

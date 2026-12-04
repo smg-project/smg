@@ -8,10 +8,18 @@ use std::{
     },
 };
 
+use http::{header::LOCATION, StatusCode};
+use tonic::service::Routes;
+
 use super::*;
 use crate::{
+    connection::client_factory::worker_client_builder,
     test_support::{RefusedAddress, ScriptedAnswers, ScriptedConnector},
-    workflow::host::testing::worker_client,
+    worker::HttpPoolConfig,
+    workflow::host::{
+        testing::{worker_client, ProbingHost},
+        WorkflowHost,
+    },
 };
 
 struct DropFlag(Arc<AtomicBool>);
@@ -20,6 +28,38 @@ impl Drop for DropFlag {
     fn drop(&mut self) {
         self.0.store(true, Ordering::SeqCst);
     }
+}
+
+/// `app` served on a listener of its own, over HTTP/1.1 and over HTTP/2 by
+/// prior knowledge, at the address answered: one that states no scheme.
+async fn serve(app: axum::Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("an address");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test server lives for the duration of the test process"
+    )]
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+    address.to_string()
+}
+
+/// A worker-directed client that speaks HTTP/2 by prior knowledge, as the
+/// detection step's probe does where the host speaks HTTP/2 to its workers.
+fn http2_client() -> Arc<Client> {
+    ProbingHost::new(true, ScriptedConnector::default())
+        .worker_client_cache()
+        .get(&HttpPoolConfig::default(), true)
+        .expect("a client")
+}
+
+/// A health route that answers 200 under the one header `name: value`.
+fn health_under(name: &'static str, value: &'static str) -> axum::Router {
+    let answer = move || async move { ([(name, value)], "ok") };
+    axum::Router::new().route("/health", axum::routing::get(answer))
 }
 
 #[test]
@@ -57,6 +97,73 @@ async fn a_failed_http_probe_goes_without_the_clients_url() {
         .expect_err("nothing listens at the address");
 
     assert!(!err.contains("s3cret"), "{err}");
+}
+
+/// A gRPC server answers the health route's GET with the HTTP status 200
+/// and states its refusal in its headers: the case's server is a gRPC
+/// server's own router, with no service. Its port is no HTTP worker's,
+/// asked over HTTP/2 by prior knowledge or over HTTP/1.1. The refusal says
+/// why and names no part of the request.
+#[tokio::test]
+async fn a_grpc_servers_answer_is_no_http_workers() {
+    let address = serve(Routes::default().into_axum_router()).await;
+
+    for client in [http2_client(), worker_client()] {
+        let refusal = try_http_reachable(&address, 1, &client)
+            .await
+            .expect_err("a gRPC server answered");
+        assert_eq!(
+            refusal,
+            "Health check failed: the answer is a gRPC server's, by its headers"
+        );
+    }
+}
+
+/// Either header marks a 2xx answer as a gRPC server's: a gRPC content
+/// type, whatever codec it names and in any case, or a gRPC status, a
+/// healthy one too. A health route that answers 200 under neither is an
+/// HTTP worker's, as it was: so is one whose content type only begins like
+/// the gRPC one, and one whose header only ends like the status's name.
+#[tokio::test]
+async fn either_grpc_header_marks_an_answer_and_no_other_does() {
+    let client = worker_client();
+    for (name, value, grpc) in [
+        ("content-type", "application/grpc", true),
+        ("content-type", "application/grpc+proto", true),
+        ("content-type", "Application/gRPC-Web", true),
+        ("grpc-status", "0", true),
+        ("content-type", "application/json", false),
+        ("content-type", "application/grp", false),
+        ("x-grpc-status", "12", false),
+    ] {
+        let address = serve(health_under(name, value)).await;
+        let reached = try_http_reachable(&address, 1, &client).await;
+        assert_eq!(reached.is_err(), grpc, "{name}: {value}");
+    }
+}
+
+/// A health route that answers every request with `status`, and a
+/// `Location` where `status` is a redirect.
+fn health_answering(status: StatusCode) -> axum::Router {
+    axum::Router::new().fallback(move || async move { (status, [(LOCATION, "/elsewhere")]) })
+}
+
+/// A worker client follows no redirect, so a health route that answers with
+/// one has given no health answer: the probe fails on it, as on any answer
+/// but a 2xx, and passes on a 2xx.
+#[tokio::test]
+async fn a_redirect_answer_of_the_health_route_is_not_reachable() {
+    let client = worker_client_builder().build().expect("a worker client");
+    let redirecting = serve(health_answering(StatusCode::TEMPORARY_REDIRECT)).await;
+    let healthy = serve(health_answering(StatusCode::OK)).await;
+
+    let err = try_http_reachable(&redirecting, 5, &client)
+        .await
+        .expect_err("a redirect is no health answer");
+    assert!(err.contains("307"), "{err}");
+    try_http_reachable(&healthy, 5, &client)
+        .await
+        .expect("a 2xx is a health answer");
 }
 
 #[test]

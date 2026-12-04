@@ -69,8 +69,7 @@ pub(crate) fn asking(class: &'static str) -> HeaderMap {
     headers
 }
 
-/// The catalog of a gateway whose scheduler is on: it states a request's
-/// tenant and its band.
+/// The catalog of a gateway: it states a request's tenant and its band.
 fn catalog() -> StageRegistry {
     StageRegistry::builtin()
         .stating_tenants()
@@ -175,12 +174,34 @@ fn reading(matcher: &str, highest: Class) -> Callers {
             "bindings":[{{"match":{{"model":"*"{matcher}}},"profile":"p"}},
                         {{"match":{{"model":"*"}},"profile":"p"}}]}}"#
     );
-    let document: PolicySpec = serde_json::from_str(&text).expect("a policy spec");
+    read_off(&text, highest)
+}
+
+/// What [`Callers`] reads off the spec that `text` writes, with every
+/// tenant's highest class at `highest`.
+fn read_off(text: &str, highest: Class) -> Callers {
+    let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
     let spec = AppliedSpec::validate_in(&document, &catalog(), &[]).expect("a valid spec");
     let callers = Callers::default();
-    callers.read_spec(spec.engine());
+    callers.read_spec(&spec);
     callers.set_classes(StaticTenantPolicyResolver::with_default(highest));
     callers
+}
+
+/// Sets by hand the word [`Callers::read_spec`] stores under a spec whose
+/// admission states a limit of tokens, beside what `callers` read already.
+/// No spec that validates states such a limit in an admission that is on
+/// yet ([`AppliedSpec::limits_tokens`]), so the cases of what a route
+/// states under one set it here.
+fn limiting(callers: &Callers) {
+    callers.asked.fetch_or(Callers::SIZES, Ordering::Release);
+}
+
+/// [`limiting`] on the registry's own callers, for a route's case: every
+/// later request of `policies` is decided as under a limit of tokens,
+/// until its spec is read again.
+pub(crate) fn limiting_tokens_on(policies: &PolicyRegistry) {
+    limiting(policies.callers());
 }
 
 const BY_TENANT: &str = r#","tenant":"auth:acme""#;
@@ -189,7 +210,9 @@ const BY_BAND: &str = r#","priority":{"min":1}"#;
 /// Under a spec that matches by no caller a request states none: the
 /// record comes back as it went, whatever the request's headers and its
 /// meta hold, and a route that looks its meta up is not asked for it. A
-/// spec that matches by a prompt size is such a spec.
+/// spec that matches by a prompt size is such a spec. No spec limits
+/// tokens yet, so no body is walked for its size, and a route that sends
+/// a body on unread still states its request.
 #[test]
 fn a_spec_that_matches_by_no_caller_reads_none() {
     let meta = RouteRequestMeta::new(TenantKey::new(OWN_TENANT));
@@ -202,7 +225,69 @@ fn a_spec_that_matches_by_no_caller_reads_none() {
         let unasked = || panic!("no caller is looked up");
         let answer = callers.states_by(stated, Some(&headers), unasked);
         assert_eq!(answer, stated, "{matcher}");
+        let unwalked = || panic!("no body is walked");
+        let answer = callers.states_sized(stated, Some(&headers), Some(&meta), unwalked);
+        assert_eq!(answer, stated, "{matcher}");
+        let unasked = || panic!("no caller is looked up");
+        let answer = callers.states_unread(stated, Some(&headers), unasked);
+        assert_eq!(answer, Some(stated), "{matcher}");
     }
+}
+
+/// Under a limit of tokens a route that holds its request's body states
+/// the body's own size, beside the caller's facts the spec matches by, and
+/// a route that would send the body on unread states nothing: its request
+/// is handed back. A route that holds no body states its caller as
+/// before. Under a spec that matches by a caller and limits no tokens, no
+/// body is walked.
+#[test]
+fn under_a_limit_of_tokens_a_route_states_its_bodys_size() {
+    let meta = RouteRequestMeta::new(TenantKey::new(OWN_TENANT));
+    let headers = asking("interactive");
+    let stated = Stated::of_limit(Some(64));
+    let own = fingerprint(OWN_TENANT.as_bytes());
+    let size = || 48;
+    let unasked = || panic!("no caller is looked up");
+
+    let limited = reading("", Class::System);
+    limiting(&limited);
+    let answer = limited.states_sized(stated, Some(&headers), Some(&meta), size);
+    assert_eq!(answer, stated.sized(48));
+    assert_eq!(limited.states_unread(stated, Some(&headers), unasked), None);
+    assert_eq!(limited.states(stated, Some(&headers), Some(&meta)), stated);
+
+    let by_tenant = reading(BY_TENANT, Class::System);
+    let unwalked = || panic!("no body is walked");
+    let answer = by_tenant.states_sized(stated, Some(&headers), Some(&meta), unwalked);
+    assert_eq!(answer, stated.of_caller(own, 0));
+    let caller = || Some(&meta);
+    let answer = by_tenant.states_unread(stated, Some(&headers), caller);
+    assert_eq!(answer, Some(stated.of_caller(own, 0)));
+
+    limiting(&by_tenant);
+    let answer = by_tenant.states_sized(stated, Some(&headers), Some(&meta), size);
+    assert_eq!(answer, stated.sized(48).of_caller(own, 0));
+    assert_eq!(
+        by_tenant.states_unread(stated, Some(&headers), unasked),
+        None
+    );
+}
+
+/// The word of a limit of tokens is the spec's own: a spec read again
+/// stores its three answers together, so the word set by hand goes with
+/// the next read of a spec that limits none.
+#[test]
+fn a_spec_read_again_stores_its_limits_word_with_its_callers() {
+    let callers = reading(BY_TENANT, Class::System);
+    limiting(&callers);
+    let stated = Stated::nothing();
+    let unasked = || panic!("no caller is looked up");
+    assert_eq!(callers.states_unread(stated, None, unasked), None);
+    callers.read_spec(&callers_spec(&Said::default(), false));
+    let unwalked = || panic!("no body is walked");
+    let meta = RouteRequestMeta::new(TenantKey::new(OWN_TENANT));
+    let answer = callers.states_sized(stated, None, Some(&meta), unwalked);
+    assert_eq!(answer.tenant, fingerprint(OWN_TENANT.as_bytes()));
 }
 
 /// A request states the facts of its caller the spec matches by, and no
@@ -228,6 +313,34 @@ fn a_request_states_the_facts_of_its_caller_the_spec_matches_by() {
     assert_eq!(by_band.states(stated, Some(&headers), None), stated);
 }
 
+/// An admission that is on judges a request by its band, so a request
+/// states its band under such a spec though no binding matches by one:
+/// here a request that asks `bulk`. Under the same spec with the
+/// admission off a request states no caller.
+#[test]
+fn a_request_states_its_band_to_an_admission_that_is_on() {
+    let reading = |enabled: bool| {
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
+                "admissions":{{"batch":{{"enabled":{enabled},
+                    "lines":[{{"used":{{"sent.requests":1}},"capacity":2}}],
+                    "queue_timeout_ms":1000,"queue_size":8,
+                    "retry_after_s":{{"min":1,"max":2}}}}}},
+                "bindings":[{{"match":{{"model":"*"}},"profile":"p",
+                              "admission":"batch"}}]}}"#
+        );
+        read_off(&text, Class::System)
+    };
+    let meta = RouteRequestMeta::new(TenantKey::new(OWN_TENANT));
+    let headers = asking("bulk");
+    let stated = Stated::of_limit(Some(64));
+    let answer = reading(true).states(stated, Some(&headers), Some(&meta));
+    assert_eq!(answer, stated.of_caller(0, -100));
+    let answer = reading(false).states(stated, Some(&headers), Some(&meta));
+    assert_eq!(answer, stated);
+}
+
 /// The band a request states is the class of its priority header under
 /// its tenant's highest class, by its number: no header lifts a request
 /// over its tenant's clamp, and an unknown word is `default`'s. With no
@@ -250,7 +363,7 @@ fn a_band_is_the_headers_class_under_the_tenants_highest() {
     }
 
     let unset = Callers::default();
-    unset.read_spec(callers_spec(&Said::default(), false).engine());
+    unset.read_spec(&callers_spec(&Said::default(), false));
     let stated = unset.states(Stated::nothing(), Some(&asking("system")), Some(&meta));
     assert_eq!(stated.priority, 0);
 }
@@ -278,9 +391,9 @@ fn a_routes_call_states_its_own_words_with_its_callers() {
 }
 
 /// The registry of a gateway whose engine decides takes the scheduler's
-/// word of each tenant's highest class at its start, where the scheduler
-/// is on: a band is read under it. With the scheduler off it takes none,
-/// and every request is in band zero.
+/// word of each tenant's highest class at its start, with the scheduler on
+/// or off: a band is read under it either way. Here a request that asks
+/// `system` is held to its tenant's `interactive`.
 #[test]
 fn the_registry_reads_a_band_under_the_schedulers_classes() {
     let band = |scheduler: bool| {
@@ -299,34 +412,45 @@ fn the_registry_reads_a_band_under_the_schedulers_classes() {
         stated.priority
     };
     assert_eq!(band(true), 100);
-    assert_eq!(band(false), 0);
+    assert_eq!(band(false), 100);
 }
 
 /// Where the registry's read of the scheduler's settings fails, it takes no
 /// classes: every request is in band zero, and one warning line says so,
-/// with the field at fault. The start's own check read the settings ahead
-/// of this read, so the failure is a file that changed in between: here a
-/// settings file that is gone.
+/// with the field at fault. With the scheduler on, or under a spec that
+/// reads a band, the start read the settings ahead of this read, so the
+/// failure is a file that changed in between. At any other start this read
+/// is their first. Here a settings file that is gone, either way, and each
+/// of the two starts says its line.
 #[test]
 #[traced_test]
 fn a_failed_read_of_the_schedulers_settings_is_said_in_one_line() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let gone = dir.path().join("priority-scheduler.yaml");
-    let config = RouterConfig {
-        grand_central: true,
-        priority_scheduler_enabled: true,
-        priority_scheduler_config: Some(gone.to_string_lossy().into_owned()),
-        ..RouterConfig::default()
-    };
-    let policies = PolicyRegistry::of_config(&config);
-    engine_on(&policies, callers_spec(&Said::default(), false));
-    let meta = RouteRequestMeta::new(TenantKey::new("auth:other"));
-    let headers = asking("system");
-    let callers = policies.callers();
-    let stated = callers.states(Stated::nothing(), Some(&headers), Some(&meta));
-    assert_eq!(stated.priority, 0);
-    assert!(logs_contain(
-        "every request is in priority band 0 until the gateway starts again"
-    ));
-    assert!(logs_contain("priority_scheduler_config"));
+    for scheduler in [true, false] {
+        let config = RouterConfig {
+            grand_central: true,
+            priority_scheduler_enabled: scheduler,
+            priority_scheduler_config: Some(gone.to_string_lossy().into_owned()),
+            ..RouterConfig::default()
+        };
+        let policies = PolicyRegistry::of_config(&config);
+        engine_on(&policies, callers_spec(&Said::default(), false));
+        let meta = RouteRequestMeta::new(TenantKey::new("auth:other"));
+        let headers = asking("system");
+        let callers = policies.callers();
+        let stated = callers.states(Stated::nothing(), Some(&headers), Some(&meta));
+        assert_eq!(stated.priority, 0, "{scheduler}");
+    }
+    logs_assert(|lines: &[&str]| {
+        let said = "every request is in priority band 0 until the gateway starts again";
+        let said = lines.iter().filter(|line| line.contains(said));
+        match said
+            .filter(|line| line.contains("priority_scheduler_config"))
+            .count()
+        {
+            2 => Ok(()),
+            said => Err(format!("{said} lines of two starts")),
+        }
+    });
 }

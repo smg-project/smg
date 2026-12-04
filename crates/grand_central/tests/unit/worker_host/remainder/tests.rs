@@ -17,8 +17,8 @@ use crate::{
     store::{
         encoding::{EncodeHandoff, EncodeOffer},
         pairing::PairingDescriptor,
-        GatewayId, HealthPolicy, MemoryStore, Overload, Reachability, Registrant, Signals,
-        WorkerFacts, WorkerPatch, WorkerRow, WorkerStatus,
+        GatewayId, HealthPolicy, HttpVersion, MemoryStore, Overload, Reachability, Registrant,
+        Signals, WorkerFacts, WorkerPatch, WorkerRow, WorkerStatus,
     },
     worker_host::{facts, objects::tests::stand, Members, Objects},
 };
@@ -314,6 +314,7 @@ fn a_rows_context_window_reads_back_as_the_row_states_it() {
             host_pipeline: true,
             window: 8_192,
             decoding: 3,
+            realtime: true,
         },
         ..at("grpc://stated:9000")
     };
@@ -501,6 +502,8 @@ fn stated() -> WorkerFacts {
             window: 8_192,
             ..DemandFacts::default()
         },
+        http_version: HttpVersion::Http2,
+        wire_number: 16_777_986,
     }
 }
 
@@ -510,7 +513,7 @@ type Move = (&'static str, fn(&mut WorkerFacts));
 /// One move of each fact a row can change within one life: every fact
 /// but the key and the incarnation. Each moves [`stated`]'s row, and the
 /// row a bare worker is found with.
-fn moves() -> [Move; 22] {
+fn moves() -> [Move; 24] {
     [
         ("engine", |facts: &mut WorkerFacts| {
             facts.engine = "grpc://moved:9000".to_owned();
@@ -592,6 +595,12 @@ fn moves() -> [Move; 22] {
                 window: 4_096,
                 ..DemandFacts::default()
             };
+        }),
+        ("http_version", |facts: &mut WorkerFacts| {
+            facts.http_version = HttpVersion::Http11;
+        }),
+        ("wire_number", |facts: &mut WorkerFacts| {
+            facts.wire_number = 16_778_242;
         }),
     ]
 }

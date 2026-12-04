@@ -385,7 +385,8 @@ where
 /// future: a pass ended by another input's error, or dropped by a client
 /// gone, still counts its running jobs against the bound. A job the pool has
 /// not begun when this future is dropped is taken off the pool: the pool
-/// thread that reaches it drops it, and its permit, without running it.
+/// thread that reaches it drops it, and its permit, without running it. A
+/// job that panics fails the call with [`POOL_JOB_PANICKED`].
 async fn pool_on<T, F>(permits: &'static Semaphore, work: F) -> anyhow::Result<T>
 where
     T: Send + 'static,
@@ -400,7 +401,26 @@ where
         work()
     }))
     .await
-    .map_err(|e| anyhow!("tokenizer task failed: {e}"))?
+    .map_err(|e| {
+        if e.is_panic() {
+            anyhow!(panicked_on_pool(&e))
+        } else {
+            anyhow!("tokenizer task failed: {e}")
+        }
+    })?
+}
+
+/// The error a job on the blocking pool that panicked fails with, an
+/// encode's or a render's: one fixed sentence, so nothing the panic said
+/// reaches an answer. The join error, the panic's message with it, stays on
+/// the ERROR line of [`panicked_on_pool`].
+const POOL_JOB_PANICKED: &str = "tokenizer task failed: the job panicked";
+
+/// The error of a job on the blocking pool that panicked: the fixed
+/// [`POOL_JOB_PANICKED`], with `failed` on one ERROR line.
+fn panicked_on_pool(failed: &tokio::task::JoinError) -> &'static str {
+    error!(error = %failed, "A job on the blocking pool panicked");
+    POOL_JOB_PANICKED
 }
 
 /// Tokenize `text` through the offload policy of [`offload`]: a prompt below
@@ -1343,7 +1363,7 @@ fn results_read() -> u64 {
 /// [`process_content_format_keyed`] for a caller that holds no table's answer
 /// on a turn with calls.
 #[cfg(test)]
-fn process_content_format_with_order(
+pub(crate) fn process_content_format_with_order(
     messages: &[ChatMessage],
     content_format: ChatTemplateContentFormat,
     placeholder_tokens: Option<&PlaceholderTokens>,
@@ -1590,7 +1610,9 @@ pub fn request_as_rendered(
 /// another template, a filter, a test or a function that is not there. A
 /// template is its deployment's to fix, so this one cause is answered in the
 /// server's class ([`Self::answer`]) and a broken template alerts instead of
-/// reading as its clients' mistakes.
+/// reading as its clients' mistakes. A render job that panicked on the
+/// blocking pool takes this variant too, under its fixed text: the fault is
+/// the gateway's, whatever the request holds.
 ///
 /// Every other cause is [`Self::Failed`], which is also what a bare message
 /// converts into: a failure nobody typed as the request's is the
@@ -1614,7 +1636,9 @@ impl PromptError {
         matches!(self, Self::Refused(_))
     }
 
-    /// Whether the model's chat template failed on its own account.
+    /// Whether the model's chat template failed on its own account, or a
+    /// render job panicked on the blocking pool: the causes answered in the
+    /// server's class.
     pub fn is_template_failure(&self) -> bool {
         matches!(self, Self::TemplateFailed(_))
     }
@@ -1636,7 +1660,8 @@ impl PromptError {
     }
 
     /// The answer to the client, under the failure's own text: a 500
-    /// `chat_template_render_failed` for the template's own failure, the 400
+    /// `chat_template_render_failed` for the template's own failure and a
+    /// render job that panicked, the 400
     /// `process_messages_failed` for every other cause. The one mapping for
     /// the chat stage, the Messages stage and the token count, so the three
     /// answer a conversation alike.
@@ -1886,10 +1911,11 @@ impl ChatRender {
 /// lent to it and handed back with the render, and neither is copied. The
 /// job runs inside the span the request's task is in, so a line the render
 /// logs names its request as a render in place does. A render that panics
-/// goes on unwinding in the request's task, where a render
-/// in place would have raised it; a job the pool ends before it ran (a
-/// runtime that shuts down) took the lent copy with it: the request is
-/// narrowed again and rendered in place.
+/// on the pool fails the render with the fixed text a pooled encode that
+/// panics fails with ([`POOL_JOB_PANICKED`]; each stage answers it under its
+/// own code), where one in place goes on unwinding in the request's task; a
+/// job the pool ends before it ran (a runtime that shuts down) took the lent
+/// copy with it: the request is narrowed again and rendered in place.
 ///
 /// `call_turns` and `needs_tool_descriptions` are the two askers of the
 /// render, borrowed from the request's task: a render in place is handed
@@ -1965,9 +1991,14 @@ where
             }
             render
         }
-        Err(failed) => match failed.try_into_panic() {
-            Ok(panic) => std::panic::resume_unwind(panic),
-            Err(_) => {
+        Err(failed) => match failed {
+            // A job that panicked fails the render with the fixed text a
+            // pooled encode fails with, and the request is answered in the
+            // server's class, as a pooled encode that panicked is.
+            failed if failed.is_panic() => Err(PromptError::TemplateFailed(
+                panicked_on_pool(&failed).to_owned(),
+            )),
+            _ => {
                 *rendered = request_as_rendered(request);
                 render_or_prepare_chat(
                     rendered,

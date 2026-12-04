@@ -20,9 +20,11 @@ use smg_worker::identity::basic::Worker;
 use super::{picked, sendable, Made, PlaceRequest, Unplaced};
 use crate::{
     engine::{
-        decision::PROFILE_OVERRIDE,
+        decision::{Target, PROFILE_OVERRIDE},
         decision_engine::{DecideOutcome, DecisionRefused, DecodeRefused, HeldDecision},
-        in_process::{encode::EncodeLists, single, InProcess, LendsLists, WorkerLists},
+        framework::admission::booked::Key,
+        in_process::{encode::EncodeLists, hold, single, InProcess, LendsLists, WorkerLists},
+        lease_events,
         records::worker_id,
     },
     tracking::DecisionGuard,
@@ -38,8 +40,8 @@ impl InProcess {
     /// call's placement names its own: the key the decision read, under
     /// the binding that takes the request as this call states it.
     ///
-    /// `named` is the number of the profile the pair named, where a named
-    /// profile decided it ([`Self::place_overriding`]): the decision is
+    /// `named` is the number of the profile the pair named, its binding's
+    /// own profile's too ([`Self::place_overriding`]): the decision is
     /// then made under the document held for that name
     /// ([`Self::decode_named`]).
     ///
@@ -93,7 +95,7 @@ impl InProcess {
                 Some(named) => door.decode_named(named, request, &made, held, now),
             }
         };
-        let placed = held.decode_placed_under(now, decide, |target| {
+        let walk = |target: &Target| {
             let place = target.pair.map(|pair| pair.decode_position);
             let worker = place.and_then(|place| decodes?.workers.get(place as usize));
             debug_assert_eq!(
@@ -110,7 +112,17 @@ impl InProcess {
             };
             taken = worker.filter(sends).cloned();
             taken.is_some()
-        });
+        };
+        // A call that takes no decode leaves the pair as before the call,
+        // its decode chosen again: a part its request booked on an
+        // admission's lines stands there again. One test of the pick's
+        // word for a pair that booked none.
+        let stands_again = |held: &HeldDecision<'_>| {
+            if let Some(key) = lease_events::booked(held.decision, held.lease) {
+                engine.decode_stands_again(key);
+            }
+        };
+        let placed = held.decode_placed_under(now, decide, walk, stands_again);
         // The route's rule panicked inside the decision, at the question
         // of where the prompt goes. The walk held no decode, the guard
         // stands as it stood before the call, and the panic is the
@@ -128,6 +140,18 @@ impl InProcess {
         }
     }
 
+    /// Behind a decode call of a placement that took no decode: the part
+    /// the pair booked under `key` stands on its admission's lines again
+    /// ([`hold::decode_stands_again`]), by the document in force. Out of
+    /// line and cold: a call that takes its decode runs none of it, and
+    /// neither does a pair that booked no part.
+    #[cold]
+    #[inline(never)]
+    fn decode_stands_again(&self, key: Key) {
+        let document = self.in_force();
+        hold::decode_stands_again(self.under(&document), key);
+    }
+
     /// The engine's decode entry
     /// ([`Decides::decide_decode_under`](crate::engine::decision_engine::Decides::decide_decode_under))
     /// for a pair that named its profile, whose placement kept the name by
@@ -140,6 +164,12 @@ impl InProcess {
     /// longer says `override: allowed`, or whose own two sides hold that
     /// profile now, the document in force decides.
     ///
+    /// The binding is the one that takes `request` as this call states it.
+    /// Where no one binding answers for the request's model, it is found
+    /// by what a match reads of the request, off the call's own `maker`
+    /// ([`Self::taker_by`]), as the pair's first call found it. Where none
+    /// takes the request, the document in force decides.
+    ///
     /// A binding that says the word and cannot take the name declines the
     /// call under [`PROFILE_OVERRIDE`]: the request takes the profile it
     /// named or none. `held` is the pair's first decision beside the decode
@@ -148,13 +178,23 @@ impl InProcess {
         &self,
         named: NonZeroU16,
         request: &PlaceRequest<'_>,
-        maker: &impl LendsLists,
+        maker: &Made<'_, '_>,
         held: (&HeldDecision<'_>, Option<u64>),
         now: Instant,
     ) -> Result<DecideOutcome, DecisionRefused> {
         let document = self.in_force();
         let engine = document.spec.engine();
-        let binding = engine.binding_position(request.model, request.phase());
+        let binding = match engine.binding_position(request.model, request.phase()) {
+            // No one binding answers for a model whose first binding asks a
+            // fact of the request: the call's request finds its own. It is
+            // looked up under a document a binding of which says the word.
+            // Under any other the document in force decides, whichever
+            // binding takes the request.
+            None if engine.names_any() && engine.matches_requests() => {
+                self.taker_by(&document, maker)?
+            }
+            found => found,
+        };
         match binding.map(|binding| document.kept(binding, named)) {
             Some(Ok(Some(kept))) => {
                 // The caller may hand this call lists no call has read:

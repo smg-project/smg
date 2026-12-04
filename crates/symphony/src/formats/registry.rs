@@ -33,9 +33,9 @@ use rustc_hash::FxBuildHasher;
 use super::{
     command, deepseek_v3, deepseek_v3_1, deepseek_v3_2, deepseek_v4, deepseek_v4_1, dots3, ergo,
     function_gemma, gemma4, glm, glm4, gpt_oss, hy4, hy_v3, inkling, inkling2, iquest, json,
-    k2_horizon, kimi, kimi_k2, kimi_k3, lfm2_5, ling, llama4, llama_nemotron, longcat, minicpm5,
-    minimax_m2, minimax_m3, mistral, mistral_v13, muse_spark, olmo3, plain, qwen2_5, qwen3, ripple,
-    seed_oss, steptml, xlam,
+    k2_horizon, kimi, kimi_k2, kimi_k3, lfm2_5, lfm2_5_quoted, ling, llama4, llama_nemotron,
+    longcat, minicpm5, minimax_m2, minimax_m3, mistral, mistral_v13, muse_spark, olmo3, plain,
+    qwen2_5, qwen3, ripple, seed_oss, step5, steptml, xlam, zaya,
 };
 use crate::{
     format::{CallSyntax, Format},
@@ -116,6 +116,8 @@ tables! {
     Olmo3 => "olmo3", olmo3;
     /// [`lfm2_5()`].
     Lfm2_5 => "lfm2.5", lfm2_5;
+    /// [`lfm2_5_quoted()`].
+    Lfm2_5Quoted => "lfm2.5_quoted", lfm2_5_quoted;
     /// [`xlam()`].
     Xlam => "xlam", xlam;
     /// [`json()`].
@@ -207,6 +209,10 @@ tables! {
     Ergo => "ergo", ergo;
     /// [`ripple()`].
     Ripple => "ripple", ripple;
+    /// [`zaya()`].
+    Zaya => "zaya", zaya;
+    /// [`step5()`].
+    Step5 => "step5", step5;
 }
 
 /// A table's row in the registry: the table, its name and the function that builds it. The rows
@@ -912,8 +918,8 @@ mod tests {
             ("openbmb/MiniCPM-OCR-1.0-AWQ", Table::Qwen3Tagged),
             ("openbmb/MiniCPM-OCR-1.0-GPTQ", Table::Qwen3Tagged),
             ("XHToken/Spark-X2.6-1.7B", Table::Glm),
-            ("stepfun-ai/Step-5-Preview-NVFP4", Table::Qwen3Tagged),
-            ("stepfun-ai/Step-5-Preview-BF16", Table::Qwen3Tagged),
+            ("stepfun-ai/Step-5-Preview-NVFP4", Table::Step5),
+            ("stepfun-ai/Step-5-Preview-BF16", Table::Step5),
         ] {
             assert_eq!(table_for(model), Some(table), "{model}");
             assert!(for_model(model).is_some(), "{model}");
@@ -1196,6 +1202,18 @@ mod tests {
             assert_eq!(flash.turn_opener(), primary.turn_opener(), "{model}");
         }
         assert!(for_model("MiniMax-M3.1").is_none());
+    }
+
+    /// The XML syntax is the MiniMax M3 table's alone. It is the one syntax that names a stray
+    /// closing tag by a reason of its own (`MalformedReason::StrayClosingTag`), inside a call
+    /// and between a block's calls, so no other table counts a tag under that reason.
+    #[test]
+    fn only_the_minimax_m3_table_reads_its_calls_with_the_xml_syntax() {
+        let xml: Vec<Table> = Table::ALL
+            .into_iter()
+            .filter(|table| matches!(table.format().call_syntax(), Some(CallSyntax::Xml)))
+            .collect();
+        assert_eq!(xml, [Table::MinimaxM3]);
     }
 
     #[test]

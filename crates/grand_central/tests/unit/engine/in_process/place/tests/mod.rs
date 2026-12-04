@@ -8,13 +8,17 @@ mod by_answer;
 mod drawn;
 mod encode;
 mod first_ask;
+mod issued;
 mod kept_names;
+mod key_first;
 mod lent_ring;
+mod lent_ring_canary;
 mod lent_ring_shadows;
 mod no_hash_cell;
 mod overriding;
 mod pair;
 mod prompt_entry;
+mod refusal;
 mod request;
 mod request_match;
 mod ring_owner;
@@ -380,8 +384,10 @@ fn keyed() -> InProcess {
 
 /// A whole decision's pick is handed on. A shed hands on its reason, the
 /// stage that left nobody, its retry hint and the side of a pair it names,
-/// and a queue ticket is answered as queued. The side costs the answer no
-/// byte: it stands in one the shed's answer had spare.
+/// and a queue ticket is answered as queued: a controller's answer is read
+/// so, whatever number its queue names. The side costs the answer no byte:
+/// it stands in one the shed's answer had spare. A queue of a decision the
+/// engine made itself hands its ticket on, with the wait left to it.
 #[test]
 fn a_decision_that_placed_nothing_says_why() {
     assert!(picked(&Decision::Pick(Pick::default())).is_ok());
@@ -405,13 +411,22 @@ fn a_decision_that_placed_nothing_says_why() {
     assert_eq!(size_of::<Unplaced>(), 24);
     let queue = Queue {
         ticket: 1,
-        max_wait_micros: 0,
+        max_wait_micros: 9,
         trace: Trace::default(),
     };
     assert_eq!(
         picked(&Decision::Queue(queue)).err(),
         Some(Unplaced::Queued)
     );
+    let held = Ticket {
+        id: 1,
+        max_wait_micros: 9,
+    };
+    assert_eq!(
+        picked_own(&Decision::Queue(queue)).err(),
+        Some(Unplaced::Held(held))
+    );
+    assert!(picked_own(&Decision::Pick(Pick::default())).is_ok());
 }
 
 /// A plain request is placed on the worker at the place the engine picked,
@@ -835,6 +850,58 @@ fn a_request_with_no_worker_is_answered_why() {
         Some(Unplaced::Refused(DecisionRefused::Faulted))
     );
     assert_eq!(faulty.faults(), 1);
+}
+
+/// The engine's three names are read in one method
+/// ([`Unplaced::declined`]). A decline under `binding` that names no side
+/// is a spec that binds no plan: the engine declines so ahead of either
+/// side. A decline under `profile-override` is a name the binding cannot
+/// take, whichever side it names. Any other decline names what the engine
+/// declined the request under, and so does a shed under the worker a
+/// request names, whatever its reason. A decline under `binding` for a
+/// side is read as any other decline: the engine's own names no side, and
+/// no policy spec that names a stage of that name validates. A shed for
+/// another reason under any other name is no decline, and neither is an
+/// answer that is no shed. The two typed reads share no shed: one that the
+/// engine's typed word reads ([`Unplaced::refusal`]) is no decline, and a
+/// closed step's bears a decline's reason.
+#[test]
+fn a_decline_is_read_by_its_name_in_one_method() {
+    let shed = |reason, emptied_by, side| Unplaced::Shed {
+        reason,
+        emptied_by,
+        retry_after_secs: 1,
+        side,
+    };
+    let read_for = |reason, emptied_by, side| shed(reason, emptied_by, side).declined();
+    let read = |reason, emptied_by| read_for(reason, emptied_by, None);
+    let by = |name| Some(Declined::By(name));
+    let prefills = Some(PairSide::Prefill);
+    let unbound = read(ShedReason::PolicyDeclined, BINDING);
+    assert_eq!(unbound, Some(Declined::Unbound));
+    let sided = read_for(ShedReason::PolicyDeclined, BINDING, prefills);
+    assert_eq!(sided, by("binding"));
+    let profile = Some(Declined::Profile);
+    assert_eq!(read(ShedReason::PolicyDeclined, PROFILE_OVERRIDE), profile);
+    let decodes = Some(PairSide::Decode);
+    let sided = read_for(ShedReason::PolicyDeclined, PROFILE_OVERRIDE, decodes);
+    assert_eq!(sided, profile);
+    assert_eq!(read(ShedReason::NoEndpoints, PROFILE_OVERRIDE), None);
+    assert_eq!(read(ShedReason::PolicyDeclined, "a-picker"), by("a-picker"));
+    let named = by("target-worker");
+    assert_eq!(read(ShedReason::PolicyDeclined, TARGET_WORKER), named);
+    assert_eq!(read(ShedReason::NoEndpoints, TARGET_WORKER), named);
+    assert_eq!(read(ShedReason::NoEndpoints, BINDING), None);
+    assert_eq!(read(ShedReason::Saturated, "overload"), None);
+    for typed in [ADMISSION, ADMISSION_CLOSED, ADMISSION_LIMIT] {
+        let typed_shed = shed(ShedReason::PolicyDeclined, typed, None);
+        assert!(typed_shed.refusal().is_some(), "{typed}");
+        assert_eq!(typed_shed.declined(), None, "{typed}");
+    }
+    assert_eq!(Unplaced::NoWorkers.declined(), None);
+    assert_eq!(Unplaced::Queued.declined(), None);
+    assert_eq!(Unplaced::PrefillsFull.declined(), None);
+    assert_eq!(Unplaced::Refused(DecisionRefused::Faulted).declined(), None);
 }
 
 /// A placement names the request's routing value where its document

@@ -156,10 +156,11 @@ fn a_name_that_would_read_the_holders_by_rows_of_its_own_declines_the_request() 
         document.profiles.insert("alike".to_owned(), alike);
         document.profiles.insert("apart".to_owned(), apart);
         document.bindings = sized.bindings;
-        (hosted(naming(&document)), own)
+        (document, own)
     };
 
-    let (engine, own) = matched("alike");
+    let (document, own) = matched("alike");
+    let engine = hosted(naming(&document));
     let members = PublishedList::new(pool(4));
     let long = |name, id: &str| asked(engine, &members, 8, name, id);
     assert_eq!(long(None, "own"), Ok((own.as_str(), Some(0))));
@@ -171,7 +172,19 @@ fn a_name_that_would_read_the_holders_by_rows_of_its_own_declines_the_request() 
     let short = asked(engine, &members, 7, Some("apart"), "short");
     assert_eq!(short, Ok(("alike", Some(1))));
 
-    let (engine, _) = matched("turns");
+    let engine = hosted(naming(&matched("turns").0));
+    let members = PublishedList::new(pool(4));
+    let taken = asked(engine, &members, 8, Some("apart"), "apart");
+    assert_eq!(taken, Ok(("apart", Some(0))));
+
+    // A host of the placing calls reads holders by the profile, and its
+    // catalog says so in their sum. There the name is taken beside
+    // `alike`, and `apart` decides the long prompt over rows of its own.
+    let catalog = StageRegistry::builtin()
+        .naming_profiles()
+        .asking_by_placing_calls();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let engine = hosted(InProcess::new(spec.expect("the document validates")));
     let members = PublishedList::new(pool(4));
     let taken = asked(engine, &members, 8, Some("apart"), "apart");
     assert_eq!(taken, Ok(("apart", Some(0))));
@@ -402,7 +415,8 @@ fn the_spec_in_force_says_what_a_named_request_reads_beside_a_match() {
         let profiles = engine.profiles().iter();
         let every = profiles.fold(Needs::default(), |all, profile| all.or(profile.needs()));
         let named = in_force.named(0, b"cache_aware").ok().flatten();
-        let named = named.map(|(named, _)| named.spec.engine().needs_for(MODEL, Phase::Single));
+        let named = named.and_then(|(named, _)| named);
+        let named = named.map(|named| named.spec.engine().needs_for(MODEL, Phase::Single));
         let answers = [
             engine.needs_for(MODEL, Phase::Single),
             engine.needs_for_phase(Phase::Single),

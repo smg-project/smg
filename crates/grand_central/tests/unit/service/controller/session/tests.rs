@@ -30,12 +30,16 @@ use tonic::{
 use tonic_prost::ProstCodec;
 
 use super::{
-    floor, judge, refusal, release, serve, spoken, Answers, Frames, GRACE_PERIOD, HELLO_DEADLINE,
-    LEADER_POLL, LISTED_MAX, OUT_QUEUE, PRESENT_MAX, RELEASE_MAX,
+    floor, handed_on, judge, refusal, release, serve, spoken, tell_turns, Answers, Frames,
+    GRACE_PERIOD, HELLO_DEADLINE, LEADER_POLL, LISTED_MAX, OUT_QUEUE, PAGES_DEADLINES, PRESENT_MAX,
+    RELEASE_MAX,
 };
 use crate::{
     document::{AppliedSpec, PolicySpec},
-    engine::view::{Role, WireModes, WorkerId},
+    engine::{
+        in_process::Turned,
+        view::{fingerprint, Role, Session, WireModes, WorkerId},
+    },
     service::{
         controller::{
             config::Scope,
@@ -47,6 +51,10 @@ use crate::{
                 Gateways, Refused, SpecAnswer, ANSWER_ERROR_MAX, KINDS_MAX,
             },
             generations::{tests::switched, Format},
+            hello_pages::{
+                tests::{keyed_document, page, pin, single},
+                LEASES_MAX,
+            },
             lifecycle::tests::{a_completed, a_dispatched, a_released, worker},
             principal::{tests::told, Layer, ENTRY},
             replication::journaled_at,
@@ -58,9 +66,9 @@ use crate::{
             self, completed::Class, controller_frame, gateway_frame::Frame,
             grand_central_client::GrandCentralClient,
         },
-        protocol::frame_ranges::VETOES_MAX,
+        protocol::{frame_ranges::VETOES_MAX, PAGE_NAMED},
     },
-    store::{LeaseState, LookOutcome, MemoryStore},
+    store::{identity, LeaseState, LookOutcome, MemoryStore},
     tracking::lease::LeaseId,
 };
 
@@ -539,6 +547,34 @@ async fn a_replica_that_does_not_lead_answers_a_hello_with_not_leader_and_the_le
     assert!(!bed.present(Instant::now()));
 }
 
+/// A replica that does not lead reads no page. A Hello that counts a
+/// lease is answered `NotLeader` where its first page is owed, with no
+/// wait for that page: the case hands none and moves no clock.
+#[tokio::test(start_paused = true)]
+async fn a_replica_that_does_not_lead_answers_a_counting_hello_ahead_of_its_pages() {
+    let bed = bed(PATIENT).await;
+    bed.step("controller-1@10.0.0.8:30100", 4);
+    let Some(Frame::Hello(said)) = hello(GATEWAY).frame else {
+        panic!("a Hello");
+    };
+    let counts = proto::Hello {
+        lease_count: 1,
+        ..said
+    };
+    let mut refused = Driven::over(&bed.shared);
+    refused.begins(0);
+    refused.hand(&frame(0, Some(Frame::Hello(counts))));
+    let mut told = Vec::new();
+    for _ in 0..4 {
+        if let Poll::Ready(Some(answer)) = refused.poll() {
+            told.push(answer.map_err(|ended| ended.code()));
+        }
+    }
+    let sent_on = not_leader(1, 4, "10.0.0.8:30100");
+    assert_eq!(told, [Ok(sent_on), Err(Code::FailedPrecondition)]);
+    assert!(!bed.present(Instant::now()));
+}
+
 #[tokio::test]
 async fn a_floor_above_the_term_is_refused_at_the_hello_and_at_a_frame() {
     let mut bed = bed(PATIENT).await;
@@ -830,7 +866,7 @@ async fn a_kind_no_step_serves_yet_is_refused_by_its_name() {
         (
             Frame::HelloPage(proto::HelloPage::default()),
             Code::Unimplemented,
-            "HelloPage is not served by this build",
+            "HelloPage is not served behind a Welcome: a gateway's pages follow a Hello that counts them, on protocol 3",
         ),
         (
             Frame::Hello(proto::Hello::default()),
@@ -1242,6 +1278,492 @@ async fn the_lifecycles_three_frames_are_applied_by_the_session() {
     assert_eq!(state(3), None);
 }
 
+/// A `Hello` of the gateway on protocol 3 that counts `leases` on its
+/// pages.
+fn counting(leases: u32) -> proto::GatewayFrame {
+    let Some(Frame::Hello(said)) = hello(GATEWAY).frame else {
+        panic!("a Hello");
+    };
+    let counts = proto::Hello {
+        lease_count: leases,
+        ..said
+    };
+    frame(0, Some(Frame::Hello(counts)))
+}
+
+/// One page of `leases` behind such a `Hello`, under the floor `floor`.
+fn paged(floor: u64, leases: Vec<proto::LeaseAssertion>, last: bool) -> proto::GatewayFrame {
+    frame(floor, Some(Frame::HelloPage(page(leases, last))))
+}
+
+/// A leader that issued none of a gateway's leases learns them from the
+/// pages behind its `Hello`. The `Welcome` waits for the last page and
+/// counts what stands. A dispatched lease is on file, booked on its
+/// worker, and a later frame finds it; one that waited is filed by its
+/// own `Dispatched`.
+#[tokio::test]
+async fn a_new_leader_restores_the_leases_its_gateways_pages_list_ahead_of_its_welcome() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    // The store's term is the led one: the listed ids are of a term
+    // before it, an earlier leader's.
+    bed.store.set_term(1);
+    let gateway = told(GATEWAY).gateway();
+    let objects = Arc::clone(&bed.shared.objects);
+    let served = ready(
+        &bed.store,
+        &objects,
+        "a",
+        "m",
+        Role::Single,
+        WireModes::HTTP,
+    );
+    let said = |id: u64, dispatched: bool| proto::LeaseAssertion {
+        worker_id: served.0,
+        dispatched,
+        ..single(id)
+    };
+    let load = || objects.object_of(served).expect("its object").load();
+    let state =
+        |id: u64| MemoryStore::get(&bed.store, gateway, LeaseId(id)).map(|record| record.state);
+    assert_eq!(load(), 0);
+
+    let mut session = open(bed.addr).await;
+    session.send(counting(3)).await;
+    session.send(paged(0, vec![said(1, true)], false)).await;
+    let early = timeout(Duration::from_millis(200), session.answers.message()).await;
+    assert!(early.is_err(), "no Welcome ahead of the last page");
+    assert_eq!(state(1), None, "and no lease ahead of it");
+    session
+        .send(paged(0, vec![said(2, true), said(3, false)], true))
+        .await;
+    let answer = session.frame().await;
+    let Some(controller_frame::Frame::Welcome(welcome)) = answer.frame else {
+        panic!("a Welcome answers the last page: {answer:?}");
+    };
+    assert_eq!((answer.seq, answer.term), (1, 1));
+    assert_eq!((welcome.leases_restored, welcome.pins_restored), (3, 0));
+    for id in [1, 2] {
+        assert!(
+            matches!(state(id), Some(LeaseState::Dispatched { .. })),
+            "{:?}",
+            state(id)
+        );
+    }
+    assert_eq!(state(3), None, "it waits for its dispatch");
+    assert_eq!(load(), 2, "each dispatched lease books its worker");
+    assert_eq!(MemoryStore::live(&bed.store, gateway), 2);
+
+    session
+        .send(frame(1, Some(Frame::Completed(a_completed(1, served)))))
+        .await;
+    session
+        .send(frame(1, Some(Frame::Dispatched(a_dispatched(3)))))
+        .await;
+    // A second Hello is refused by name: the two before it were read.
+    session.send(hello(GATEWAY)).await;
+    assert_eq!(session.status().await.0, Code::FailedPrecondition);
+    assert_eq!(state(1), None, "its end found the lease");
+    assert!(matches!(state(3), Some(LeaseState::Dispatched { .. })));
+    assert_eq!(load(), 2);
+}
+
+/// A leader that took none of a gateway's decisions learns its session
+/// pins from the pages too, behind the leases. The `Welcome` counts the
+/// pins that stand, and the session table holds each key on its page's
+/// worker. A pin on a worker this replica does not list is read and not
+/// restored.
+#[tokio::test]
+async fn a_new_leader_restores_the_pins_its_gateways_pages_list_behind_the_leases() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    bed.store.set_term(1);
+    let running = AppliedSpec::validate(&keyed_document(600, 60)).expect("a valid document");
+    bed.store.apply(running).expect("above the unbound start");
+    let objects = Arc::clone(&bed.shared.objects);
+    let served = ready(
+        &bed.store,
+        &objects,
+        "a",
+        "m",
+        Role::Single,
+        WireModes::HTTP,
+    );
+    let Some(Frame::Hello(said)) = hello(GATEWAY).frame else {
+        panic!("a Hello");
+    };
+    let counts = proto::Hello {
+        lease_count: 1,
+        pin_count: 3,
+        ..said
+    };
+    let listed = proto::HelloPage {
+        pins: vec![
+            pin(41, served.0, 30),
+            pin(42, served.0 + 1, 30),
+            pin(43, served.0, 5),
+        ],
+        ..page(
+            vec![proto::LeaseAssertion {
+                worker_id: served.0,
+                dispatched: true,
+                ..single(1)
+            }],
+            true,
+        )
+    };
+
+    let mut session = open(bed.addr).await;
+    session.send(frame(0, Some(Frame::Hello(counts)))).await;
+    session.send(frame(0, Some(Frame::HelloPage(listed)))).await;
+    let answer = session.frame().await;
+    let Some(controller_frame::Frame::Welcome(welcome)) = answer.frame else {
+        panic!("a Welcome answers the last page: {answer:?}");
+    };
+    assert_eq!((welcome.leases_restored, welcome.pins_restored), (1, 2));
+    let pinned = |key: u64| {
+        let key = Session::from_raw(key);
+        MemoryStore::with_snapshot(&bed.store, |world| {
+            world.spec().engine().sessions().pins(key)
+        })
+    };
+    assert_eq!(pinned(41), Some([served, WorkerId(0)]));
+    assert_eq!(pinned(42), None, "on a worker that is not listed");
+    assert_eq!(pinned(43), Some([served, WorkerId(0)]));
+}
+
+/// A controller that starts anew numbers its workers anew: no page of the
+/// run before names a worker it lists by that worker's id. Each row of a
+/// page states the fingerprint of its worker's registration key beside
+/// the id, and the controller reads the row on the worker it registered
+/// under that key. The `Welcome` counts the lease and the pin, the lease
+/// books that worker, and the session's key is pinned on it. A row that
+/// states no key, as a gateway of a build before the field does, names a
+/// worker this controller does not list.
+#[tokio::test]
+async fn a_controller_started_anew_restores_a_lease_and_a_pin_by_their_workers_key() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    bed.store.set_term(1);
+    let running = AppliedSpec::validate(&keyed_document(600, 60)).expect("a valid document");
+    bed.store.apply(running).expect("above the unbound start");
+    let gateway = told(GATEWAY).gateway();
+    let objects = Arc::clone(&bed.shared.objects);
+    let served = ready(
+        &bed.store,
+        &objects,
+        "a",
+        "m",
+        Role::Single,
+        WireModes::HTTP,
+    );
+    // The id the run before gave the worker, and its key's fingerprint.
+    let key = "http://a:8000";
+    let (was, worker_key) = (identity(key, 77), fingerprint(key.as_bytes()));
+    assert!(was != served && !bed.store.holds(was));
+    let Some(Frame::Hello(said)) = hello(GATEWAY).frame else {
+        panic!("a Hello");
+    };
+    let counts = proto::Hello {
+        lease_count: 2,
+        pin_count: 2,
+        ..said
+    };
+    let lease = |id: u64, worker_key: u64| proto::LeaseAssertion {
+        worker_id: was.0,
+        worker_key,
+        dispatched: true,
+        ..single(id)
+    };
+    let pinned = |session: u64, worker_key: u64| proto::Pin {
+        worker_key,
+        ..pin(session, was.0, 30)
+    };
+    let listed = proto::HelloPage {
+        pins: vec![pinned(41, worker_key), pinned(42, 0)],
+        ..page(vec![lease(1, worker_key), lease(2, 0)], true)
+    };
+
+    let mut session = open(bed.addr).await;
+    session.send(frame(0, Some(Frame::Hello(counts)))).await;
+    session.send(frame(0, Some(Frame::HelloPage(listed)))).await;
+    let answer = session.frame().await;
+    let Some(controller_frame::Frame::Welcome(welcome)) = answer.frame else {
+        panic!("a Welcome answers the last page: {answer:?}");
+    };
+    assert_eq!((welcome.leases_restored, welcome.pins_restored), (1, 1));
+    let filed = |id: u64| {
+        let record = MemoryStore::get(&bed.store, gateway, LeaseId(id));
+        record.map(|record| (record.target, record.state))
+    };
+    assert!(
+        matches!(filed(1), Some((target, LeaseState::Dispatched { .. })) if target == served),
+        "{:?}",
+        filed(1)
+    );
+    assert_eq!(filed(2), None, "it states no key");
+    let load = objects.object_of(served).expect("its object").load();
+    assert_eq!(load, 1, "the lease books the worker of its key");
+    let pins = |key: u64| {
+        let key = Session::from_raw(key);
+        MemoryStore::with_snapshot(&bed.store, |world| {
+            world.spec().engine().sessions().pins(key)
+        })
+    };
+    assert_eq!(pins(41), Some([served, WorkerId(0)]));
+    assert_eq!(pins(42), None, "it states no key");
+}
+
+/// A stream that is let go once its pages are restored, ahead of its
+/// `Welcome`, leaves those leases on file: its gateway's dial read no
+/// welcome inside its wait. The gateway's next hello pages the same leases.
+/// Its `Welcome` counts them as held, and each still books its worker
+/// once.
+#[tokio::test]
+async fn a_stream_let_go_ahead_of_its_welcome_leaves_its_restored_leases_for_the_next_hello() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    bed.store.set_term(1);
+    let gateway = told(GATEWAY).gateway();
+    let objects = Arc::clone(&bed.shared.objects);
+    let served = ready(
+        &bed.store,
+        &objects,
+        "a",
+        "m",
+        Role::Single,
+        WireModes::HTTP,
+    );
+    let pages = || {
+        let said = |id: u64| proto::LeaseAssertion {
+            worker_id: served.0,
+            dispatched: true,
+            ..single(id)
+        };
+        paged(0, vec![said(1), said(2)], true)
+    };
+    let load = || objects.object_of(served).expect("its object").load();
+    let state =
+        |id: u64| MemoryStore::get(&bed.store, gateway, LeaseId(id)).map(|record| record.state);
+    let on_file = || {
+        [1, 2]
+            .into_iter()
+            .all(|id| matches!(state(id), Some(LeaseState::Dispatched { .. })))
+    };
+
+    // The first stream reads no frame: its gateway's wait for the welcome
+    // ran out, and it lets the stream go behind the restore.
+    let gone = open(bed.addr).await;
+    gone.send(counting(2)).await;
+    gone.send(pages()).await;
+    let restored = async {
+        while !on_file() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    timeout(Duration::from_secs(5), restored)
+        .await
+        .expect("the pages are restored");
+    drop(gone);
+
+    let mut session = open(bed.addr).await;
+    session.send(counting(2)).await;
+    session.send(pages()).await;
+    let answer = session.frame().await;
+    let Some(controller_frame::Frame::Welcome(welcome)) = answer.frame else {
+        panic!("a Welcome answers the last page: {answer:?}");
+    };
+    assert_eq!((welcome.leases_restored, welcome.pins_restored), (2, 0));
+    assert!(on_file(), "the leases stand as the first stream left them");
+    assert_eq!(load(), 2, "each lease books its worker once");
+    assert_eq!(MemoryStore::live(&bed.store, gateway), 2);
+}
+
+/// What ends a stream that owes its pages: a frame of another kind, a
+/// wait past the deadline, a `Hello` that counts past the bound, a page
+/// that reads wrong and a floor above the term on a page. None makes a
+/// session, and none restores a lease.
+#[tokio::test]
+async fn a_stream_that_owes_its_pages_is_ended_by_name_and_restores_nothing() {
+    let mut bed = bed_with(PATIENT, None, Some(Duration::from_secs(1))).await;
+    bed.leads(1);
+    bed.store.set_term(1);
+    let gateway = told(GATEWAY).gateway();
+    let objects = Arc::clone(&bed.shared.objects);
+    let served = ready(
+        &bed.store,
+        &objects,
+        "a",
+        "m",
+        Role::Single,
+        WireModes::HTTP,
+    );
+    let said = |id: u64| proto::LeaseAssertion {
+        worker_id: served.0,
+        dispatched: true,
+        ..single(id)
+    };
+    let nameless = proto::LeaseAssertion {
+        worker_id: 0,
+        ..said(2)
+    };
+    let dispatched = frame(0, Some(Frame::Dispatched(a_dispatched(1))));
+    let past = format!(
+        "Hello counts {} leases and 0 pins: a Hello counts {LEASES_MAX} of each at most",
+        LEASES_MAX + 1
+    );
+    let owed: [(u32, Vec<proto::GatewayFrame>, Code, &str); 5] = [
+        (
+            1,
+            vec![dispatched],
+            Code::FailedPrecondition,
+            "a Hello that counts a lease or a pin is followed by its pages: Dispatched came",
+        ),
+        (
+            2,
+            vec![paged(0, vec![said(1)], false)],
+            Code::DeadlineExceeded,
+            "no HelloPage came within 1s of the frame before it, or within six times that of its Hello",
+        ),
+        (LEASES_MAX + 1, Vec::new(), Code::ResourceExhausted, &past),
+        (
+            2,
+            vec![paged(0, vec![said(1), nameless], true)],
+            Code::InvalidArgument,
+            "HelloPage.leases[1].worker_id is 0, which names none",
+        ),
+        (
+            1,
+            vec![paged(7, vec![said(1)], true)],
+            Code::FailedPrecondition,
+            "the gateway's term floor 7 is above this controller's term 1",
+        ),
+    ];
+    for (count, frames, code, why) in owed {
+        let mut session = open(bed.addr).await;
+        session.send(counting(count)).await;
+        for frame in frames {
+            session.send(frame).await;
+        }
+        assert_eq!(session.status().await, (code, why.to_owned()));
+        // The page that reads wrong alone is refused in words that begin
+        // with the page's name: a link tells a refusal of its pages from
+        // one behind them by that word.
+        let named = why.starts_with(PAGE_NAMED);
+        assert_eq!(named, code == Code::InvalidArgument, "{why}");
+        assert!(!bed.present(Instant::now()), "{why}");
+        assert_eq!(MemoryStore::live(&bed.store, gateway), 0, "{why}");
+    }
+}
+
+/// A stream that waits for its pages reads the election's steps, as one
+/// that waits for its `Hello` does: it ends at the step that finds the
+/// fence closed.
+#[tokio::test]
+async fn a_stream_that_waits_for_its_pages_ends_at_the_step_that_finds_the_fence_closed() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let mut session = open(bed.addr).await;
+    session.send(counting(1)).await;
+    // The Hello is read, and the session waits for a page.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(bed.elector.release().expect("the release"));
+    bed.step("", 1);
+    assert_eq!(session.frame().await, not_leader(1, 1, ""));
+    assert_eq!(
+        session.status().await,
+        (
+            Code::FailedPrecondition,
+            "this controller does not lead: find the leader through Leader".to_owned()
+        )
+    );
+}
+
+/// The pages of a `Hello` come within six of its deadlines in all. A
+/// stream that hands one page inside each deadline is read on until that
+/// time ends. The wait for its next page ends there, short of that page's
+/// own deadline, and no gateway is welcomed. A page may list one pin
+/// alone, so without the bound a stream could owe its pages for as long
+/// as it counted pins.
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_drips_its_pages_is_ended_by_their_whole_wait() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    assert_eq!(HELLO_DEADLINE * PAGES_DEADLINES, Duration::from_secs(30));
+    let Some(Frame::Hello(said)) = hello(GATEWAY).frame else {
+        panic!("a Hello");
+    };
+    let counts = proto::Hello {
+        pin_count: 64,
+        ..said
+    };
+    let one_pin = proto::HelloPage {
+        pins: vec![proto::Pin::default()],
+        ..proto::HelloPage::default()
+    };
+    let one_pin = frame(0, Some(Frame::HelloPage(one_pin)));
+    let mut dripped = Driven::over(&bed.shared);
+    dripped.begins(0);
+    dripped.hand(&frame(0, Some(Frame::Hello(counts))));
+    assert!(dripped.poll().is_pending(), "the Hello is read");
+    // Seven pages, each four seconds behind the frame before it: inside
+    // its own deadline, and the seventh at 28 seconds.
+    for page in 1..=7 {
+        tokio::time::advance(Duration::from_secs(4)).await;
+        dripped.hand(&one_pin);
+        assert!(dripped.poll().is_pending(), "page {page} is read");
+    }
+    // The eighth page's own deadline would end at 33 seconds. Its wait
+    // ends at 30, with the pages' wait in all.
+    tokio::time::advance(Duration::from_millis(1_999)).await;
+    assert!(
+        dripped.poll().is_pending(),
+        "the pages' wait has a millisecond left"
+    );
+    tokio::time::advance(Duration::from_millis(1)).await;
+    match dripped.poll() {
+        Poll::Ready(Some(Err(ended))) => assert_eq!(
+            (ended.code(), ended.message()),
+            (
+                Code::DeadlineExceeded,
+                "no HelloPage came within 5s of the frame before it, or within six times that of its Hello"
+            )
+        ),
+        other => panic!("the pages' whole wait did not end the stream: {other:?}"),
+    }
+    assert!(!bed.present(Instant::now()));
+}
+
+/// A session of the protocol before owes no page, whatever its `Hello`
+/// counts: it is welcomed at once, with no lease restored, as a controller
+/// of that protocol answers. A page it sends behind its `Welcome` ends it,
+/// as that controller ends it.
+#[tokio::test]
+async fn a_session_of_the_protocol_before_is_asked_for_no_page() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let Some(Frame::Hello(said)) = counting(4).frame else {
+        panic!("a Hello");
+    };
+    let older = proto::Hello {
+        protocol_min: PROTOCOL_FLOOR,
+        protocol_max: PROTOCOL_FLOOR,
+        ..said
+    };
+    let mut session = open(bed.addr).await;
+    session.send(frame(0, Some(Frame::Hello(older)))).await;
+    let answer = session.frame().await;
+    let Some(controller_frame::Frame::Welcome(welcome)) = answer.frame else {
+        panic!("a Welcome answers the Hello: {answer:?}");
+    };
+    assert_eq!(
+        (welcome.protocol, welcome.leases_restored),
+        (PROTOCOL_FLOOR, 0)
+    );
+    session.send(paged(1, vec![single(1)], true)).await;
+    assert_eq!(session.status().await.0, Code::Unimplemented);
+}
+
 /// The bound on a session's failed ends under own ids is heard once. The
 /// first failed end it keeps from a breaker writes one line, with the
 /// gateway and the worker, and a later one writes none. Such an end has
@@ -1470,6 +1992,145 @@ async fn a_lifecycle_frame_that_reads_wrong_ends_the_session_by_its_fields_name(
             (Code::InvalidArgument, named.to_owned())
         );
     }
+}
+
+/// The tickets a `Turns` frame of `frame` names, with the frame's term.
+fn turns_of(frame: proto::ControllerFrame) -> (u64, Vec<u64>) {
+    match frame.frame {
+        Some(controller_frame::Frame::Turns(turns)) => (frame.term, turns.tickets),
+        other => panic!("a Turns frame: {other:?}"),
+    }
+}
+
+/// The turns the engine lists for a session's gateway are told on the
+/// session as `Turns`, in the order they were listed and under the
+/// session's term. A list that grew while no session stood is told where
+/// one starts. A frame names 1,024 tickets at most, and a longer list
+/// goes on in the frame behind it.
+#[tokio::test]
+async fn a_session_tells_the_turns_listed_for_its_gateway() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let turns = bed.shared.turned_of(told(GATEWAY).gateway());
+    turns.tell(7);
+    let mut session = open(bed.addr).await;
+    session.welcomed(1).await;
+    let ahead = turns_of(session.frame().await);
+    assert_eq!(ahead, (1, vec![7]), "listed ahead of the session");
+
+    turns.tell(8);
+    turns.tell(9);
+    assert_eq!(turns_of(session.frame().await), (1, vec![8, 9]));
+
+    for id in 100..1_130 {
+        turns.tell(id);
+    }
+    let (_, first) = turns_of(session.frame().await);
+    let (_, rest) = turns_of(session.frame().await);
+    assert_eq!((first.len(), rest.len()), (1_024, 6));
+    assert_eq!(
+        (first[0], first[1_023], rest[0], rest[5]),
+        (100, 1_123, 1_124, 1_129)
+    );
+}
+
+/// A session that a newer one replaced tells no turn: a frame on its
+/// stream may reach no reader. Woken by its gateway's list, it leaves the
+/// list as it stands and says the list's word again, so the session in
+/// its place tells the list. A session that stands is not turned away,
+/// and says no word.
+#[tokio::test]
+async fn a_replaced_session_leaves_its_gateways_turns_to_the_one_in_its_place() {
+    let turns = Turned::default();
+    turns.tell(7);
+    // The replaced session is woken: the list's word is spent.
+    turns.told().await;
+    assert!(handed_on(Some(&turns), true));
+    let said = timeout(Duration::from_secs(5), turns.told()).await;
+    said.expect("the word is said again for the newer session");
+    assert_eq!(turns.take(), [7], "the list stands");
+
+    assert!(!handed_on(Some(&turns), false), "a session that stands");
+    let silent = timeout(Duration::from_millis(50), turns.told()).await;
+    assert!(silent.is_err(), "no word where the session tells the list");
+}
+
+/// A session that a newer one replaces between its wake and its take
+/// takes no turn off the list. It was woken by the list, and its seat
+/// stood at its first question. A newer session then took the seat and
+/// the gateway's list. The older one asks its seat again where it takes
+/// the list, under the list's lock: it takes nothing, writes no frame and
+/// says the list's word again. The newer session tells the turn.
+#[tokio::test]
+async fn a_session_replaced_behind_its_wake_takes_no_turn_off_the_list() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let gateway = told(GATEWAY).gateway();
+    let now = Instant::now();
+    let welcome = || bed.shared.gateways.welcome(gateway, GATEWAY, 1, now);
+    let seat = welcome().expect("a seat");
+    let turns = bed.shared.turned_of(gateway);
+    turns.tell(7);
+    turns.told().await;
+    assert!(!handed_on(Some(&turns), seat.replaced()), "its seat stands");
+
+    let newer = welcome().expect("a seat");
+    let theirs = bed.shared.turned_of(gateway);
+    let (sender, mut written) = mpsc::channel(OUT_QUEUE);
+    let mut answers = Answers { sender, seq: 0 };
+    let stands = tell_turns(Some(&turns), || seat.replaced(), 1, &mut answers).await;
+    assert!(!stands, "the seat is asked again where the list is taken");
+    assert!(written.try_recv().is_err(), "no frame on its stream");
+
+    let said = timeout(Duration::from_secs(5), theirs.told()).await;
+    said.expect("the word is said again for the newer session");
+    let stands = tell_turns(Some(&theirs), || newer.replaced(), 1, &mut answers).await;
+    assert!(stands, "the newer session's seat");
+    let frame = written.try_recv().expect("a frame").expect("no status");
+    assert_eq!(turns_of(frame), (1, vec![7]), "the turn, told once");
+}
+
+/// A session that speaks a version older than the first that takes
+/// tickets is told no turn. What the engine lists for its gateway stays
+/// listed.
+#[tokio::test]
+async fn a_session_of_an_older_version_is_told_no_turn() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let turns = bed.shared.turned_of(told(GATEWAY).gateway());
+    turns.tell(7);
+    let mut session = open(bed.addr).await;
+    let mut offered = hello(GATEWAY);
+    if let Some(Frame::Hello(hello)) = offered.frame.as_mut() {
+        (hello.protocol_min, hello.protocol_max) = (2, 2);
+    }
+    session.send(offered).await;
+    let welcome = session.frame().await;
+    let welcomed = matches!(welcome.frame, Some(controller_frame::Frame::Welcome(_)));
+    assert!(welcomed, "{welcome:?}");
+    let silent = timeout(Duration::from_millis(100), session.answers.message()).await;
+    assert!(silent.is_err(), "no frame behind the Welcome: {silent:?}");
+    assert_eq!(turns.take(), [7], "it stays listed");
+}
+
+/// A replica that leads no more tells no turn. A turn listed behind a
+/// fence that closed ends the session as a frame would: the `NotLeader`
+/// goes first, and the ticket stays listed.
+#[tokio::test]
+async fn a_turn_listed_under_a_closed_fence_is_not_told() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let turns = bed.shared.turned_of(told(GATEWAY).gateway());
+    let mut session = open(bed.addr).await;
+    session.welcomed(1).await;
+
+    // The lease is given up and no step is published: the session
+    // learns of the closed fence at the turn alone.
+    assert!(bed.elector.release().expect("the release"));
+    turns.tell(7);
+    assert_eq!(session.frame().await, not_leader(2, 1, ""));
+    assert_eq!(session.status().await, (Code::Aborted, ENDED.to_owned()));
+    assert_eq!(turns.take(), [7], "it stays listed");
 }
 
 /// A hand given back stays a hand of its gateway: the frame it hands

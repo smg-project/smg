@@ -100,6 +100,13 @@ impl Assembler {
         self
     }
 
+    /// The object names the call at the key `name` alone and holds its arguments at the key
+    /// `arguments` alone, as the shape of an envelope names them.
+    pub fn keyed(mut self, name: &str, arguments: &str) -> Self {
+        self.scanner = std::mem::take(&mut self.scanner).keyed(name, arguments);
+        self
+    }
+
     /// Whether the object ended where its arguments stopped being a JSON prefix: it ends there
     /// ([`Self::ending_where_refused`]), and they did. An object that ended where its outline
     /// stopped, or one that closed after its arguments broke, did not.

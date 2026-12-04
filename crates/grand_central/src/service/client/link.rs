@@ -2,9 +2,21 @@
 //! one decide stream carries the host's concurrent asks. A watch opens on
 //! the same channel in a stream of its own.
 
-use std::{collections::VecDeque, mem, pin::pin, sync::Arc, time::Duration};
+use std::{
+    borrow::Borrow,
+    collections::{hash_map::Entry, VecDeque},
+    hash::{Hash, Hasher},
+    mem,
+    pin::pin,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use parking_lot::{Mutex, MutexGuard};
+use prost::{length_delimiter_len, Message as _};
 use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::{
     sync::{mpsc, oneshot, watch, Mutex as AsyncMutex},
@@ -12,27 +24,37 @@ use tokio::{
     time::{timeout_at, Instant},
 };
 use tokio_stream::{
-    once,
+    iter,
     wrappers::{ReceiverStream, UnboundedReceiverStream},
     Stream, StreamExt,
 };
-use tonic::{transport::Endpoint, Status};
+use tonic::{transport::Endpoint, Code, Status};
+use tracing::warn;
 
 use super::{
-    dial_leader, fit, hello, kept_alive, numbered, reads_demands, Answer, Decide, Error, Session,
-    Stub, VetoRefused, Watch, ANSWER_WAIT,
+    dial_leader, fit, hello, kept_alive, numbered, reads_demands, reads_names, Answer, Decide,
+    Error, Session, Stub, VetoRefused, Watch, ANSWER_WAIT,
 };
 use crate::{
-    engine::view::{Phase, WorkerId},
+    engine::{
+        decision::MAX_TARGETS,
+        in_process::Waiter,
+        view::{Phase, WorkerId},
+    },
     service::{
         proto::{
-            busy, controller_frame, decide_answer, gateway_frame, gateway_veto, released, Busy,
-            ControllerFrame, DecideAnswer, DecideRequest, Decision, Demands, EncodePlaced,
-            GatewayFrame, GatewayVeto, Released, Side, SpecAck, SpecPush, VetoAssertion,
-            WatchWorkersRequest, Welcome,
+            busy, controller_frame, decide_answer, decision, gateway_frame, gateway_veto, released,
+            Busy, ControllerFrame, DecideAnswer, DecideRequest, Decision, Demands, EncodePlaced,
+            GatewayFrame, GatewayVeto, HelloPage, Lease, LeaseAssertion, Pin, Released, Side,
+            SpecAck, SpecPush, VetoAssertion, WatchWorkersRequest, Welcome,
         },
-        protocol::frame_ranges::{self, Refusal, VETOES_MAX},
+        protocol::{
+            frame_ranges::{self, Refusal, HELLO_LEASES, MAX_FRAME, MAX_REQUEST_ID, VETOES_MAX},
+            gateway_id, PAGED_FROM, PAGE_NAMED,
+        },
     },
+    store::GatewayId,
+    tracking::lease::{DISPATCH_TTL, REMEMBERED_FOR},
 };
 
 /// About six seconds at ten thousand reports a second, and about three
@@ -47,6 +69,53 @@ const LINE: usize = FRAME_QUEUE / 2;
 /// The ids a link keeps for the word of an ask sent again at most
 /// ([`Link::ask`]).
 const UNANSWERED: usize = 4_096;
+
+/// The longest request id the link keeps in place, in bytes ([`Id`]). A
+/// UUID in text fits under a prefix of twelve bytes.
+const ID_KEPT: usize = 48;
+
+/// The leases one page lists at most. A page is held to a frame's bound as
+/// encoded too ([`MAX_FRAME`]): a request's id can take 256 bytes of its
+/// lease's entry.
+const PAGE_LEASES: usize = 512;
+
+/// The room a page keeps for one more lease: an entry at its longest as
+/// encoded, and the frame around the page. A request's id takes 256 bytes
+/// of an entry. Every other field of the entry, its worker's key among
+/// them, and of the frame takes under 170 together.
+const ENTRY_MAX: usize = MAX_REQUEST_ID + 170;
+
+/// How far apart two readings of the end of one open window of a circuit
+/// breaker lie at the most: the worker crate's breaker counts its window in
+/// whole milliseconds, on a clock of its own. A window's veto said again
+/// inside this much of the end the link holds is that window's own, and
+/// one frame says it ([`Link::veto_window`]).
+const WINDOW_GRAIN: Duration = Duration::from_millis(2);
+
+/// The kinds of a gateway's veto, as the contract names them: each is a
+/// key of the link's table beside its worker. A worker is vetoed for the
+/// gateway while one kind stands, so a read of whether a worker is vetoed
+/// asks each. A case holds the list to the contract's kinds.
+const VETO_KINDS: [gateway_veto::Kind; 2] =
+    [gateway_veto::Kind::Breaker, gateway_veto::Kind::Liveness];
+
+/// The pins one page lists at most. A pin takes 41 bytes of a page at its
+/// longest as encoded: three fixed numbers, two short ones, no model, and
+/// its entry's tag and length.
+const PAGE_PINS: usize = 1_024;
+
+/// The keys one generation of the link's pins holds at most ([`Pins`]):
+/// its two generations hold what a hello counts.
+const PIN_GENERATION: usize = HELLO_LEASES as usize / 2;
+
+/// The turns a link keeps of tickets nobody waits on yet, at most
+/// ([`State::turn`]), and the tickets it remembers that it let go
+/// ([`Link::lets_go`]).
+const TURNS: usize = 1_024;
+
+/// The workers one generation of the keys of those that left holds at most
+/// ([`Keys`]): as many keys as a store files as gone.
+const KEYS_LEFT: usize = 4_096;
 
 /// A stream's clean end, as the message of the `OK` status the link keeps
 /// of it ([`Link::ended`]).
@@ -68,6 +137,23 @@ const DECIDE_ENDED: &str = "the decide stream ended";
 ///
 /// A host says its vetoes of workers through the link ([`Link::veto`]).
 /// The link keeps the ones that stand, and every hello lists them whole.
+/// A host can leave the vetoes of its circuit breakers to the crate
+/// ([`Link::say_breaker_vetoes`]): a veto of that kind then ends with its
+/// session, and no later hello lists it.
+///
+/// The link keeps each lease its asks were answered, from the answer its
+/// asker took to the report of the lease's end: a single's, and each side
+/// of a pair's to that side's own end. A decode that no call issued and
+/// no dispatch booked has no end of its own: it leaves with its prefill.
+/// A hello to a controller that reads pages counts those sides, and its
+/// pages list them ([`Link::redial`]): a controller that took the lead
+/// holds none of them otherwise.
+///
+/// The link keeps a session's pin too: the worker each keyed request, or
+/// keyed side of a pair, was last sent to, and when, for the keys it sent
+/// last. The pages list them behind the leases, so a controller that took
+/// the lead places the session's next request where its last one went.
+/// Where an encode request's items went is in no page.
 #[derive(Clone, Debug)]
 pub struct Link {
     shared: Arc<Shared>,
@@ -154,6 +240,20 @@ impl Link {
     /// works on them. So a request that outlasts its session still reports
     /// its dispatch and its end where the controller reads them.
     ///
+    /// A replica that took the lead holds none of them. Where the replica's
+    /// `Leader` answer offers protocol 3, the hello counts the leases the
+    /// link holds, a pair's as its two sides, and its pages list them, so
+    /// that replica holds each from its welcome on. A controller that refuses the pages
+    /// by name is sent none by the next hello: by `UNIMPLEMENTED` or
+    /// `INVALID_ARGUMENT` in words that begin `HelloPage`, ahead of its
+    /// welcome or, where it reads no page, behind it. No other end does
+    /// so: not a refusal that names no page, behind the pages or behind
+    /// the welcome, and not the word that the replica does not lead.
+    /// The hello behind the next welcome pages again. A lease no dispatch
+    /// was reported of is listed until 120 seconds past its dispatch
+    /// deadline, and a dispatched one until the report of its end. A
+    /// pair's decode is listed while its prefill is, whatever its age.
+    ///
     /// A session that still stands is let go once the dial and its `Leader`
     /// ask have answered, ahead of the next session's welcome
     /// ([`Error::Redialed`]): the controller lets it go at the next
@@ -176,16 +276,21 @@ impl Link {
         // session.
         let _turn = shared.dialing.lock().await;
         let endpoint = kept_alive(endpoint);
-        let (mut stub, floor) = dial_leader(endpoint.connect(), gateway_id, ANSWER_WAIT).await?;
+        let (mut stub, floor, offered) =
+            dial_leader(endpoint.connect(), gateway_id, ANSWER_WAIT).await?;
         let (report, reports) = mpsc::channel(FRAME_QUEUE);
         let (request, requests) = mpsc::unbounded_channel();
         // Dropped ahead of the session's start, by an open that failed or
         // by a caller that left, the seat lets its session go.
         let (seat, floor) = shared.seat(stub.clone(), floor, report, request);
         let session = seat.session;
-        let frames = shared.session_frames(session, shared.hello(gateway_id, floor), reports);
-        let (controller, welcome, term) =
-            Session::welcomed(&mut stub, frames, floor, ANSWER_WAIT).await?;
+        let first = shared.hello(gateway_id, floor, offered);
+        let frames = shared.session_frames(session, first, reports);
+        // A controller that refuses the pages ahead of its welcome is sent
+        // none by the next hello.
+        let (controller, welcome, term) = Session::welcomed(&mut stub, frames, floor, ANSWER_WAIT)
+            .await
+            .inspect_err(|why| shared.state.lock().refused(why))?;
         let requests = shared.decide_requests(session, requests);
         let decisions = Decide::opened(&mut stub, requests, ANSWER_WAIT).await?;
         match shared.start(session, welcome, term, controller, decisions) {
@@ -204,11 +309,11 @@ impl Link {
     /// Whether a frame asked over this link states the later decode its
     /// request states (`DecideRequest.decode_later`); `later` is the
     /// request's own word. The two words of a later decode are older than
-    /// protocol 2, and a controller of protocol 1 may predate them. So the
-    /// frame states the word over a session whose welcome chose protocol 2
-    /// or a later version the hello offered. The request's word is read
-    /// first: a request that states no later decode takes no lock of the
-    /// link here.
+    /// protocol 2, and a controller older than that version may predate
+    /// them. So the frame states the word over a session whose welcome
+    /// chose protocol 2 or a later version the hello offered. The request's
+    /// word is read first: a request that states no later decode takes no
+    /// lock of the link here.
     ///
     /// The session can change between this read and the send, and the link
     /// tests no word of a later decode under the lock its frame is queued
@@ -228,8 +333,9 @@ impl Link {
     /// cause. The first cause is kept, including the whole status of the
     /// session or decide stream. A clean end reads as an `OK` status that
     /// names the stream. A frame below the term floor, a replica that
-    /// stopped leading, an empty answer, a full report queue or the link's
-    /// next dial ([`Error::Redialed`]) can also end a session.
+    /// stopped leading, an empty answer, a full report queue, a turn the
+    /// link has no room to keep or the link's next dial
+    /// ([`Error::Redialed`]) can also end a session.
     pub fn ended(&self) -> Option<Arc<Error>> {
         self.shared.state.lock().ended.clone()
     }
@@ -324,6 +430,14 @@ impl Link {
     /// [`DecisionUnavailable::InFlight`], so no ask takes an answer made for an
     /// earlier one.
     ///
+    /// **A lease the link keeps.** The link keeps the lease of an answer
+    /// its asker took until the report of its end, a pair's a side at a
+    /// time ([`Self::queue_frame`]): the pages of its hellos list it
+    /// ([`Self::redial`]). So a host that does not dispatch the request
+    /// reports the lease released. An entry with no dispatch and no end
+    /// reported leaves at the first hello 120 seconds past its dispatch
+    /// deadline, and stays until that hello.
+    ///
     /// **An ask sent again.** A session's end can leave an ask with no
     /// answer read: its asker read [`DecisionUnavailable::Ended`], or left
     /// ahead of the answer. The link keeps that id, and the next ask it
@@ -362,13 +476,20 @@ impl Link {
     /// A request that states a hard demand (`DecideRequest.demands`) is
     /// sent only over a session whose welcome chose protocol 2 or later.
     /// Over any other it is refused here by `demands`, and nothing is
-    /// sent. A controller of protocol 1 reads no demand, and would decide
-    /// the request among the workers its demand rules out.
+    /// sent. A controller older than protocol 2 reads no demand, and would
+    /// decide the request among the workers its demand rules out.
     ///
     /// A request that names a decode call's lease
     /// (`DecideRequest.decode_of`) is sent over such a session alone too,
     /// and refused over any other by `decode_of`. A controller of protocol
     /// 1 may predate the word, and would decide the frame as a new pair's.
+    ///
+    /// A request that names its profile (`DecideRequest.named_profile`) is
+    /// sent with the name over a session whose welcome chose protocol 3 or
+    /// later. Over any other the name leaves the frame: such a controller
+    /// reads none, and decides the request by its binding's profile. A
+    /// name of more than 256 bytes is refused here by `named_profile`,
+    /// over a session of any protocol, and nothing is sent.
     pub async fn ask(
         &self,
         request: DecideRequest,
@@ -478,6 +599,17 @@ impl Link {
     /// session at the controller's own count of them, and the next hello
     /// is inside the bound.
     ///
+    /// A host that turned the saying of its breaker vetoes on leaves the
+    /// breaker's kind to the crate ([`Self::say_breaker_vetoes`]): a veto
+    /// of that kind said here and the crate's own move each other's end.
+    /// A link keeper lifts a veto of that kind too, one said here among
+    /// them: behind an event it lays of the worker, where that worker's
+    /// breaker lets a request through.
+    /// Each stands for one session then: the one that takes its frame.
+    /// The link's next session is seated with neither and its hello lists
+    /// neither, so one said here with no session standing and none seated
+    /// reaches no controller.
+    ///
     /// # Errors
     ///
     /// [`VetoRefused::NoKind`] for the kind that is none.
@@ -492,7 +624,241 @@ impl Link {
         kind: gateway_veto::Kind,
         standing: Duration,
     ) -> Result<(), VetoRefused> {
-        self.shared.veto(worker, kind, standing)
+        self.shared.veto(worker, kind, standing, None)
+    }
+
+    /// Turns on the saying of the host's breaker vetoes over this link,
+    /// for every clone of it and for good. A link that was not told says
+    /// none, and no call turns the saying off.
+    ///
+    /// From this call the second half of the host's asked call says a veto
+    /// where it passes a controller's target over for the host's own
+    /// circuit breaker ([`Asked::place`](crate::engine::Asked::place)): the
+    /// worker is ready by its status, and the breaker of the host's own
+    /// object refuses it. That is what a host alone knows of a worker at
+    /// the instant of a send. The veto is of the breaker's kind and stands
+    /// for what is left of the breaker's open window. So the controller
+    /// answers the host that worker no more while the veto stands, and it
+    /// answers every other host as before.
+    ///
+    /// The veto is said only where another worker stands for the host. A
+    /// controller sheds a request all of whose workers its host vetoed,
+    /// and that shed is the request's answer. So the list the target was
+    /// found in must hold another worker that the controller can still
+    /// answer this host. That worker is ready by its status, this host
+    /// dials it, it states every wire the refused worker states, and it
+    /// bears no veto of any kind of this link. A worker that names more
+    /// than one model is held to that among each such model's workers of
+    /// its role, as the holder's registry lists them. A worker the veto
+    /// would leave alone says nothing: the controller answers it on, and
+    /// the host passes it over as a host that says no veto does.
+    ///
+    /// The lists are read as they stand at the pass-over, and the link's
+    /// own vetoes again under the lock that writes this one. A list can
+    /// still go empty while the veto stands: its other workers leave,
+    /// turn not ready, go behind the controller's own breaker, or come
+    /// under a veto the host says itself. The controller then sheds the
+    /// host's requests of that list until the veto ends.
+    ///
+    /// The veto ends by its length or with its session. A host whose link
+    /// keeper follows the controller's workers takes it back sooner
+    /// ([`LinkKeeper`](crate::service::worker_follower::LinkKeeper)). A
+    /// worker's status that the watch tells is laid on the host's object,
+    /// and a status that turns ready puts an open breaker on trial ahead
+    /// of its window. Behind each event of a worker it lays, and behind a
+    /// snapshot, the keeper lifts the veto of a worker whose breaker lets
+    /// a request through again. The lift follows the breaker and not the
+    /// status: a lay that leaves the breaker open says nothing. A breaker
+    /// that lets requests through with nothing told of its worker, as one
+    /// its host closes by hand, leaves the veto standing to the window's
+    /// end.
+    /// Until then the controller sheds a request that the refused worker
+    /// alone can take, by a demand its frame states or by the labels of
+    /// its binding, where the host's own engine would place it.
+    ///
+    /// One frame is said a window in one session, however many targets it
+    /// refuses. A target passed over for its status or for an object that
+    /// left says nothing. Neither does one the route's rule refuses while
+    /// its breaker lets it through: the rule is asked of a ready worker
+    /// alone, so a worker both refuse says the veto. Nor does a worker
+    /// whose object is not the worker crate's own: it states no window.
+    ///
+    /// A veto is judged and said under one session. The crate counts the
+    /// workers a veto leaves the host by the welcome of the session that
+    /// stands, and says the veto on that session alone. A link dialed
+    /// again meanwhile says nothing: its next welcome can name another
+    /// gateway, which dials other workers. So a veto of the breaker's
+    /// kind ends at the link with its session. The next session is seated
+    /// with none and its hello lists none. That lifts each at the
+    /// controller for the gateway the next welcome names: under another
+    /// name the controller keeps the old name's until they end, or until
+    /// that name's grace period ends with no new hello. A window
+    /// still open says its veto again at its next target passed over,
+    /// counted by the welcome that stands then.
+    ///
+    /// A host that turns the saying on leaves the breaker's kind to the
+    /// crate. A veto of that kind it says itself ([`Self::veto`]) is moved
+    /// by the crate's next one where that one ends later. Its lift lifts
+    /// the crate's, the keeper's lift lifts its own, and it ends with its
+    /// session as the crate's does. The liveness kind stays the host's
+    /// own, and every hello lists it.
+    pub fn say_breaker_vetoes(&self) {
+        self.shared.says_breaker.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the host turned the saying of its breaker vetoes on
+    /// ([`Self::say_breaker_vetoes`]): one relaxed load, and no lock.
+    pub(crate) fn says_breaker_vetoes(&self) -> bool {
+        self.shared.says_breaker.load(Ordering::Relaxed)
+    }
+
+    /// Says the host's veto of the breaker's kind on `worker` for `left`,
+    /// what is left of the open window of the host's own breaker, once a
+    /// window ([`Self::say_breaker_vetoes`]). Nothing is said where the
+    /// link holds a veto of that kind on that worker to the same end or a
+    /// later one. Two readings of one window's end lie inside
+    /// [`WINDOW_GRAIN`] of each other, and count as one end. Else the veto
+    /// is said as [`Self::veto`] says one. A link that holds as many
+    /// vetoes as a controller keeps says nothing more.
+    ///
+    /// `beside` are the workers its caller found the veto to leave the
+    /// host. The veto is said only while the link holds no veto of any
+    /// kind on any of them, tested under the lock that writes it. So of
+    /// two sayings at one instant, each beside the other's worker, one is
+    /// said.
+    ///
+    /// `session` is the session its caller found them under
+    /// ([`Self::standing_session`]): its welcome names the gateway they
+    /// were counted for. The veto is said only while that session stands,
+    /// tested under the same lock. A session seated since takes none of
+    /// it, ahead of its welcome or behind it, and the link keeps none.
+    pub(crate) fn veto_window(
+        &self,
+        worker: WorkerId,
+        left: Duration,
+        beside: &[WorkerId],
+        session: u64,
+    ) {
+        let breaker = gateway_veto::Kind::Breaker;
+        // A full table refuses the veto: the worker is passed over as it
+        // was, and its window's next target says the veto again.
+        let _ = self
+            .shared
+            .veto(worker, breaker, left, Some((beside, session)));
+    }
+
+    /// Whether the link holds a veto on `worker` whose end has not passed,
+    /// of any kind: one the crate said of a breaker's window
+    /// ([`Self::veto_window`]), or one the host said itself, of either
+    /// kind ([`Self::veto`]). A worker is vetoed for the gateway while one
+    /// kind stands, and the controller answers the host no such worker.
+    /// One lock and one lookup a kind, asked where a target is passed over.
+    pub(crate) fn vetoed(&self, worker: WorkerId) -> bool {
+        self.shared.state.lock().vetoed(worker, Instant::now())
+    }
+
+    /// The store's key of the gateway this link is at its controller
+    /// ([`gateway_id`]): what the controller keys it by, and names for a
+    /// worker this gateway alone dials. It is the key of the subject the
+    /// link's welcome echoes: the welcome of the session that stands, or
+    /// of the last one ([`Self::welcome`]). `None` where that welcome
+    /// echoes no principal, or one with no subject. A link that never had
+    /// a session reads so.
+    ///
+    /// The link keeps no key. It reads the welcome under its lock where
+    /// it is asked: where a target is passed over, and where a watch
+    /// opens on the link (`Watcher::open_on`). So the two read one
+    /// filter. Nothing a dial states makes the key, and a dial that fails
+    /// moves none.
+    pub(crate) fn gateway(&self) -> Option<GatewayId> {
+        self.shared.state.lock().gateway()
+    }
+
+    /// The session that stands, by its number, beside the key of the
+    /// gateway this link is under it ([`Self::gateway`]): one lock reads
+    /// both. A veto the crate says is counted by that key and said under
+    /// that session ([`Self::veto_window`]). `None` while no session
+    /// stands. From a session's end to the next one's welcome the link
+    /// keeps the welcome of the last one, and nothing is counted by it.
+    pub(crate) fn standing_session(&self) -> Option<(u64, Option<GatewayId>)> {
+        let state = self.shared.state.lock();
+        let stands = state.open.is_some();
+        stands.then(|| (state.session, state.gateway()))
+    }
+
+    /// The workers the link holds a veto of the breaker's kind on whose
+    /// end has not passed. A veto of the other kind names none here. The
+    /// follower of the controller's workers asks it behind an event it
+    /// lays, to lift the veto of a worker whose breaker lets a request
+    /// through again ([`Self::say_breaker_vetoes`]). One lock and one walk
+    /// of the link's vetoes. A link that holds none builds no list.
+    pub(crate) fn breaker_vetoes(&self) -> Vec<WorkerId> {
+        let now = Instant::now();
+        let state = self.shared.state.lock();
+        let stands = |(&(worker, kind), end): (&(WorkerId, gateway_veto::Kind), &Instant)| {
+            (kind == gateway_veto::Kind::Breaker && *end > now).then_some(worker)
+        };
+        state.vetoes.iter().filter_map(stands).collect()
+    }
+
+    /// Files `waiter` for the ticket of number `id`, which an answer of
+    /// the link's controller queued a request under: the session's reader
+    /// tells it the ticket's turn. A turn told ahead of this call is told
+    /// here: the answer was still on the other stream.
+    pub(crate) fn holds(&self, id: u64, waiter: &Arc<Waiter>) {
+        let mut state = self.shared.state.lock();
+        let early = state.turned.iter().position(|(told, _)| *told == id);
+        if let Some(early) = early {
+            state.turned.swap_remove(early);
+            waiter.turned();
+        }
+        state.tickets.insert(id, Arc::clone(waiter));
+    }
+
+    /// The ticket of number `id` ended at its host, filed here or given
+    /// up ahead of that: the reader tells no turn of it from here, and a
+    /// turn kept for it goes. The link remembers the [`TURNS`] tickets it
+    /// let go last, and keeps no turn told of one ([`State::turn`]): such
+    /// a turn crossed the word that ended its ticket.
+    pub(crate) fn lets_go(&self, id: u64) {
+        let mut state = self.shared.state.lock();
+        state.tickets.remove(&id);
+        state.turned.retain(|(told, _)| *told != id);
+        state.gone.push_front(id);
+        state.gone.truncate(TURNS);
+    }
+
+    /// The keeper's word of one event its watch laid ([`Keys`]): the row
+    /// `left` stands in its list of workers no more, and the row `laid`
+    /// entered it, with the fingerprint of the registration key that row
+    /// states. A replacement says both, a removal the first and a
+    /// registration the second. One lock of the keys.
+    pub(crate) fn key_row(&self, left: Option<WorkerId>, laid: Option<(WorkerId, u64)>) {
+        let mut keys = self.shared.keys.lock();
+        if let Some(left) = left {
+            if let Some(key) = keys.listed.remove(&left.0) {
+                keys.leaves(left.0, key);
+            }
+        }
+        if let Some((laid, key)) = laid {
+            keys.listed.insert(laid.0, key);
+        }
+    }
+
+    /// The keeper's word of a snapshot its watch laid ([`Keys`]): `rows`
+    /// are its list of workers whole, each with the fingerprint of the
+    /// registration key it states. Every worker the keys listed that
+    /// `rows` do not hold left the list. The table is made ahead of the
+    /// lock.
+    pub(crate) fn key_rows(&self, rows: Vec<(WorkerId, u64)>) {
+        let listed = rows.into_iter().map(|(row, key)| (row.0, key)).collect();
+        let mut keys = self.shared.keys.lock();
+        let before = mem::replace(&mut keys.listed, listed);
+        for (row, key) in before {
+            if !keys.listed.contains_key(&row) {
+                keys.leaves(row, key);
+            }
+        }
     }
 
     /// Gives back the leases of a decision its host could not read.
@@ -503,20 +869,21 @@ impl Link {
 
 /// The ranges the controller's check reads in a request, by that check's
 /// own functions: the lease a decode call names, then the facts, then the
-/// items of an encode request, then the hard demands it states. A request
-/// with no facts reads as one that leaves every field of them unset, a
-/// single's.
+/// ticket the request holds, then the items of an encode request, then the
+/// hard demands it states, then the profile it names. A request with no
+/// facts reads as one that leaves every field of them unset, a single's.
 fn in_range(request: &DecideRequest) -> Result<(), Error> {
     let checked = frame_ranges::asked_decode(request.decode_of).and_then(|decode_of| {
         let phase = match &request.facts {
             Some(facts) => frame_ranges::ranges(facts)?.0,
             None => Phase::Single,
         };
+        frame_ranges::asked_ticket(request.ticket, decode_of)?;
         frame_ranges::stated_items(request.encode.as_ref(), phase, decode_of)?;
-        match &request.demands {
-            None => Ok(()),
-            Some(stated) => frame_ranges::stated_demands(stated).map(|_| ()),
+        if let Some(stated) = &request.demands {
+            frame_ranges::stated_demands(stated)?;
         }
+        frame_ranges::named_profile(&request.named_profile)
     });
     match checked {
         Ok(()) => Ok(()),
@@ -539,6 +906,13 @@ struct Shared {
     dialing: AsyncMutex<()>,
     // The document the controller pushed last, for the link's holder.
     spec: watch::Sender<Option<Arc<SpecPush>>>,
+    // Whether the host turned the saying of its breaker vetoes on
+    // (`Link::say_breaker_vetoes`). It is never turned off.
+    says_breaker: AtomicBool,
+    // The key of each worker a page can name, as the link's keeper told it
+    // (`Link::key_row`). A lock of its own: a hello reads it and the
+    // keeper writes it, and no request's road takes it.
+    keys: Mutex<Keys>,
 }
 
 #[derive(Debug)]
@@ -573,14 +947,407 @@ struct State {
     generation: u64,
     // The end of each veto the host said, by its worker and kind. One
     // whose end passed leaves at the next hello, or where the table is
-    // full. Every hello lists the rest.
+    // full. Every hello lists the rest. On a link that says its breaker's
+    // vetoes itself, one of that kind leaves where the next session is
+    // seated: it stood for the session it was said under.
     vetoes: FxHashMap<(WorkerId, gateway_veto::Kind), Instant>,
     // The ids the ended sessions' tables held with no answer read. The
     // next ask under one says so.
     unanswered: Unanswered,
+    // Each lease an asker took, by its id, until the report of its end
+    // leaves the link: what a hello's pages list. The entry is the lease's
+    // own side: a single's, or a pair's prefill. One no dispatch was
+    // reported of leaves at a hello too, once its controller can file
+    // nothing of it.
+    leases: FxHashMap<u64, Held>,
+    // Each pair's decode side, by the pair's id: held and listed as its
+    // prefill is, until the report of its own end leaves the link. One
+    // that still stands chosen leaves with its prefill.
+    decodes: FxHashMap<u64, Decode>,
+    // Where each keyed side was sent last, by its session key: what a
+    // hello's pages list of pins.
+    pins: Pins,
+    // Whether the hello made last sent pages: the hello of the session
+    // seated last, made under its dial's turn.
+    paged: bool,
+    // A controller refused the pages of the hello before, by name: the
+    // next hello sends none. The welcome after it clears the word.
+    unpaged: bool,
+    // Who waits for the turn of each ticket the controller's answers
+    // queued this host's requests under, by the ticket's number.
+    tickets: FxHashMap<u64, Arc<Waiter>>,
+    // The turns told of tickets nobody waits on yet, each with the
+    // instant it was told.
+    turned: Vec<(u64, Instant)>,
+    // The tickets the host let go last, the newest first.
+    gone: VecDeque<u64>,
+}
+
+/// Where a keyed request, or a keyed side of a pair, was sent last: the
+/// worker and the rank its `Dispatched` named, and the instant of that
+/// report.
+#[derive(Clone, Copy, Debug)]
+struct Pinned {
+    worker: u64,
+    rank: u32,
+    at: Instant,
+}
+
+/// The session pins a link lists: for each session key, where its last
+/// request was sent ([`Pinned`]). The pin follows the dispatch, as
+/// a controller's own table does, and it stays behind the request's end:
+/// a page lists a session that idles.
+///
+/// The keys stand in two generations. A dispatch writes the younger one.
+/// Once that holds [`PIN_GENERATION`] keys and a key outside it is sent,
+/// it becomes the older one, and the keys of the older one before it
+/// leave: those no request was sent of while a whole generation of other
+/// keys was. So the two hold 65,536 keys at the most, what a hello counts.
+///
+/// A dispatch pays one write of a map. At most one dispatch in 32,768
+/// turns the generations, and that one pays two more things under the
+/// same lock: a map of a generation's size is made, and the older
+/// generation is freed whole. No pass walks the table.
+///
+/// The link applies no idle time of its own. It lists a key however long
+/// the session idled, and the controller restores none past its rules'
+/// idle time.
+///
+/// The pins stand in the link's state, under the lock a report takes
+/// already, and leave with the link.
+#[derive(Debug, Default)]
+struct Pins {
+    young: FxHashMap<u64, Pinned>,
+    old: FxHashMap<u64, Pinned>,
+}
+
+impl Pins {
+    /// A request of the session `key` was sent to `to` at `now`: a single,
+    /// or one side of a pair under that side's own key.
+    fn sent(&mut self, key: u64, to: (u64, u32), now: Instant) {
+        if self.young.len() >= PIN_GENERATION && !self.young.contains_key(&key) {
+            let next = FxHashMap::with_capacity_and_hasher(PIN_GENERATION, Default::default());
+            self.old = mem::replace(&mut self.young, next);
+        }
+        let (worker, rank) = to;
+        let pinned = Pinned {
+            worker,
+            rank,
+            at: now,
+        };
+        self.young.insert(key, pinned);
+    }
+
+    /// What a hello's pages say of the pins at `now`: each key once, by
+    /// its newest dispatch, with the time since it. A time longer than the
+    /// page's field can say, 49.7 days, is stated at the field's most: a
+    /// controller reads that as this long or longer. The model is stated
+    /// empty: a session's key holds its model already.
+    fn listed(&self, now: Instant) -> Vec<Pin> {
+        let older = self.old.iter();
+        let older = older.filter(|(key, _)| !self.young.contains_key(*key));
+        let said = |(key, pinned): (&u64, &Pinned)| Pin {
+            key: *key,
+            worker_id: pinned.worker,
+            dp_rank: pinned.rank,
+            idle_ms: u32::try_from(now.saturating_duration_since(pinned.at).as_millis())
+                .unwrap_or(u32::MAX),
+            model: String::new(),
+            // Stated where the hello is made, off the link's keys.
+            worker_key: 0,
+        };
+        self.young.iter().chain(older).map(said).collect()
+    }
+}
+
+/// The registration key of each worker a page can name, by the worker's
+/// id: the key's fingerprint as the worker's row stated it, kept where the
+/// link's keeper lays the row ([`Link::key_row`], [`Link::key_rows`]). A
+/// hello's pages state it beside the worker of a side and of a pin. A
+/// controller that lists no worker under the id finds the worker by it.
+///
+/// A row of the keeper's list of workers stands in `listed`. One that left
+/// the list keeps its key in two generations, as the pins stand in theirs
+/// ([`Pins`]): a side the link still holds and a session's pin can name a
+/// worker that left. A leave writes the younger generation. Once that
+/// holds [`KEYS_LEFT`] workers it becomes the older one, and the keys of
+/// the older one before it are forgotten. So the link keeps the keys of at
+/// least the [`KEYS_LEFT`] workers that left last, and of twice as many at
+/// the most. A worker the keys do not hold is stated with no key: its side
+/// or its pin is restored by its id alone.
+///
+/// The keys stand under a lock of their own. The keeper writes them behind
+/// a lay of its watch and a hello reads them: no request's road takes that
+/// lock. A link with no keeper holds none.
+#[derive(Debug, Default)]
+struct Keys {
+    listed: FxHashMap<u64, u64>,
+    left: [FxHashMap<u64, u64>; 2],
+}
+
+impl Keys {
+    /// The key the row of `worker` stated, and 0 for a worker the keys do
+    /// not hold.
+    fn of(&self, worker: u64) -> u64 {
+        let [young, old] = &self.left;
+        let listed = self.listed.get(&worker);
+        let held = listed.or_else(|| young.get(&worker).or_else(|| old.get(&worker)));
+        held.copied().unwrap_or(0)
+    }
+
+    /// `worker` left the list, with the key its row stated.
+    fn leaves(&mut self, worker: u64, key: u64) {
+        let [young, old] = &mut self.left;
+        if young.len() >= KEYS_LEFT {
+            *old = mem::take(young);
+        }
+        young.insert(worker, key);
+    }
+}
+
+/// A request's id as the link keeps it: the key of its pending ask, its
+/// asker's handle, and each side its answer books hold one. An id of
+/// [`ID_KEPT`] bytes or fewer is kept in place, so the link allocates
+/// nothing for it. A longer one is shared. Two ids are equal where their
+/// bytes are, and an id hashes as its bytes do: a table keyed by ids is
+/// read by an id's bytes.
+#[derive(Clone, Debug)]
+enum Id {
+    Kept { length: u8, bytes: [u8; ID_KEPT] },
+    Shared(Arc<[u8]>),
+}
+
+impl Id {
+    fn of(id: &[u8]) -> Self {
+        let mut bytes = [0; ID_KEPT];
+        match (u8::try_from(id.len()), bytes.get_mut(..id.len())) {
+            (Ok(length), Some(kept)) => {
+                kept.copy_from_slice(id);
+                Self::Kept { length, bytes }
+            }
+            _ => Self::Shared(Arc::from(id)),
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Kept { length, bytes } => bytes.get(..usize::from(*length)).unwrap_or(bytes),
+            Self::Shared(id) => id,
+        }
+    }
+}
+
+impl PartialEq for Id {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for Id {}
+
+impl Hash for Id {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+impl Borrow<[u8]> for Id {
+    fn borrow(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+/// One side of a lease the link holds for its host: what a page says of
+/// it. A single's lease is one side. A pair's is two under one id, its
+/// prefill and its decode ([`Decode`]).
+#[derive(Clone, Debug)]
+struct Held {
+    lease: Lease,
+    request: Id,
+    // The side's targets in its pick, each by its worker and rank: a
+    // dispatch names one by its index.
+    targets: [(u64, u32); MAX_TARGETS],
+    // The index its `Dispatched` named, once that report was made.
+    sent: Option<u32>,
+    // When its asker took the side's answer. A pair's decode no dispatch
+    // was reported of is dated anew as its prefill leaves: the span it
+    // lapses by counts from there. A dispatched side keeps its date.
+    made: Instant,
+    // A pair's decode that its first decision named and no call issued.
+    chosen: bool,
+}
+
+/// A pair's decode side the link holds, beside the pair's prefill.
+#[derive(Clone, Debug)]
+struct Decode {
+    side: Held,
+    // The decodes the first decision named, where it issued none: the side
+    // holds them again once an ask takes a call's issue back.
+    named: Option<[(u64, u32); MAX_TARGETS]>,
+}
+
+impl Decode {
+    /// A decode call asked again takes back the issue of an earlier call
+    /// that no dispatch named (`DecideRequest.again`): the side stands
+    /// chosen again, on the decodes the first decision named.
+    fn taken_back(&mut self) {
+        if let Some(named) = self.named.filter(|_| self.side.sent.is_none()) {
+            self.side.targets = named;
+            self.side.chosen = true;
+        }
+    }
+}
+
+impl Held {
+    /// The sides `decision` books for the request `request`, by their
+    /// lease's id: the lease's own side, then a pair's decode side. A
+    /// single's lease is its own side alone. A pair's pick is its prefill
+    /// and its decode: issued beside it, or chosen where the pick issues
+    /// the prefill alone and names a decode beside its first target. A
+    /// decode call's answer is the decode side alone. `None` for a
+    /// decision a page lists nothing of: a shed, an encode's lease, and one
+    /// whose pick holds no first target.
+    fn of(decision: &Decision, request: &Id) -> Option<(u64, Option<Self>, Option<Self>)> {
+        let Some(decision::Outcome::Pick(pick)) = &decision.outcome else {
+            return None;
+        };
+        let (own, issued) = match decision.leases.as_slice() {
+            [own] => (own, None),
+            [own, decode] if decode.id == own.id && decode.side() == Side::Decode => {
+                (own, Some(*decode))
+            }
+            _ => return None,
+        };
+        let made = Instant::now();
+        // A decode side stands on the decode beside each target.
+        let side = |lease: Lease, decode: bool| {
+            let mut targets = [(0, 0); MAX_TARGETS];
+            for (kept, target) in targets.iter_mut().zip(&pick.targets) {
+                let beside = target.pair.as_ref();
+                let beside = beside.map(|pair| (pair.decode_id, pair.decode_dp_rank));
+                *kept = if decode {
+                    beside.unwrap_or_default()
+                } else {
+                    (target.id, target.dp_rank)
+                };
+            }
+            let held = Self {
+                lease,
+                request: request.clone(),
+                targets,
+                sent: None,
+                made,
+                chosen: false,
+            };
+            held.target(0).map(|_| held)
+        };
+        let sides = match (own.side(), issued) {
+            (Side::Single, None) => (side(*own, false), None),
+            (Side::Decode, None) => (None, side(*own, true)),
+            (Side::Prefill, issued) => {
+                // The side no lease was issued for is stated under the
+                // prefill's, as its controller files it. The link knows no
+                // session key of it.
+                let named = Lease {
+                    side: Side::Decode.into(),
+                    session_key: 0,
+                    ..*own
+                };
+                let mut decode = side(issued.unwrap_or(named), true);
+                if let Some(decode) = &mut decode {
+                    decode.chosen = issued.is_none();
+                }
+                (Some(side(*own, false)?), decode)
+            }
+            _ => return None,
+        };
+        let listed = own.id != 0 && (sides.0.is_some() || sides.1.is_some());
+        listed.then_some((own.id, sides.0, sides.1))
+    }
+
+    /// The worker and the rank at `index` of the pick, where it holds a
+    /// target there.
+    fn target(&self, index: u32) -> Option<(u64, u32)> {
+        let target = *self.targets.get(usize::try_from(index).ok()?)?;
+        (target.0 != 0).then_some(target)
+    }
+
+    /// Whether a controller can file nothing of the lease at `now`: no
+    /// dispatch of it was reported, and its dispatch deadline passed
+    /// longer ago than a file remembers a lease behind that end
+    /// ([`REMEMBERED_FOR`]). A `Dispatched` said later files nothing, at
+    /// the leader that issued the lease or at one that restored it.
+    fn lapsed(&self, now: Instant) -> bool {
+        let span = Duration::from_millis(self.lease.dispatch_ttl_ms.into()) + REMEMBERED_FOR;
+        self.sent.is_none() && now.saturating_duration_since(self.made) > span
+    }
+
+    /// What a page says of the side at `now`: dispatched on the worker
+    /// its report named, or waiting on the first target of its pick. That
+    /// is the one a `Dispatched` names by index 0, where a controller that
+    /// did not issue the lease files it. A decode no call issued is stated
+    /// chosen until its dispatch. The worker's key is stated where the
+    /// hello is made, off the link's keys ([`Shared::hello`]).
+    fn asserted(&self, now: Instant) -> LeaseAssertion {
+        let index = self.sent.unwrap_or(0);
+        let (worker_id, dp_rank) = self.target(index).unwrap_or_default();
+        LeaseAssertion {
+            lease: Some(self.lease),
+            request_id: self.request.as_slice().to_vec(),
+            worker_id,
+            dp_rank,
+            dispatched: self.sent.is_some(),
+            age_ms: u32::try_from(now.duration_since(self.made).as_millis()).unwrap_or(u32::MAX),
+            chosen: self.stands_chosen(),
+            worker_key: 0,
+        }
+    }
+
+    /// Whether the side still stands chosen: a pair's decode that its
+    /// first decision named, that no call issued and no dispatch booked.
+    fn stands_chosen(&self) -> bool {
+        self.chosen && self.sent.is_none()
+    }
+}
+
+/// The lease `frame` ends, and the side of it: a completion's, or a
+/// release's that names a lease. A release that names no side ends both
+/// sides of a pair.
+fn ended(frame: &gateway_frame::Frame) -> Option<(u64, Side)> {
+    match frame {
+        gateway_frame::Frame::Completed(ended) => Some((ended.lease_id, ended.side())),
+        gateway_frame::Frame::Released(
+            released @ Released {
+                what: Some(released::What::LeaseId(lease)),
+                ..
+            },
+        ) => Some((*lease, released.side())),
+        _ => None,
+    }
 }
 
 impl State {
+    /// The store's key of the subject the welcome echoes
+    /// ([`Link::gateway`]): `None` where it echoes no principal, or one
+    /// with no subject.
+    fn gateway(&self) -> Option<GatewayId> {
+        let by = self.welcome.principal.as_ref();
+        let subject = by.map(|by| by.subject.as_str());
+        subject
+            .filter(|subject| !subject.is_empty())
+            .map(gateway_id)
+    }
+
+    /// Whether the table holds a veto on `worker`, of any kind, whose end
+    /// has not passed at `now` ([`VETO_KINDS`]).
+    fn vetoed(&self, worker: WorkerId, now: Instant) -> bool {
+        let stands = |kind: &gateway_veto::Kind| {
+            let held = self.vetoes.get(&(worker, *kind));
+            held.is_some_and(|end| *end > now)
+        };
+        VETO_KINDS.iter().any(stands)
+    }
+
     fn observe(&mut self, term: u64) -> Option<&mut Open> {
         let open = self.open.as_mut()?;
         if term < self.floor {
@@ -590,15 +1357,50 @@ impl State {
         Some(open)
     }
 
+    /// The turn of the ticket of number `id` came, told at `now`: its
+    /// waiter is told. With none on file the turn is kept for the one
+    /// that files behind it ([`Link::holds`]): the answer that queued the
+    /// request may still be on the other stream. A turn is kept for a
+    /// lease's dispatch deadline, [`TURNS`] of them at most. Its
+    /// controller ends a turn nobody takes up by then. The turn of a
+    /// ticket the host let go is kept for nobody ([`Link::lets_go`]): the
+    /// turns kept are those of answers still on their way.
+    ///
+    /// `false` where the link keeps [`TURNS`] turns already. The turn is
+    /// not kept then, and the reader ends its session for it
+    /// ([`Shared::read_session`]).
+    fn turn(&mut self, id: u64, now: Instant) -> bool {
+        if let Some(waiter) = self.tickets.get(&id) {
+            waiter.turned();
+            return true;
+        }
+        if self.gone.contains(&id) {
+            return true;
+        }
+        let fresh =
+            |(_, told): &(u64, Instant)| now.saturating_duration_since(*told) < DISPATCH_TTL;
+        self.turned.retain(fresh);
+        let room = self.turned.len() < TURNS;
+        if room {
+            self.turned.push((id, now));
+        }
+        room
+    }
+
     /// Whether the session `session` is seated or stands.
     fn holds(&self, session: u64) -> bool {
         self.session == session && (self.open.is_some() || self.seated.is_some())
     }
 
     /// Takes the queues and waiters of the session that stands, and writes
-    /// why it ended. The caller drops them outside the lock.
+    /// why it ended. The caller drops them outside the lock. The end is
+    /// read as a hello's is ([`Self::refused`]): a controller that reads
+    /// no page welcomes at the hello and refuses the first page behind
+    /// it, by the page's name. An end that names no page refuses none,
+    /// under any code.
     fn close(&mut self, why: Error) -> Option<Open> {
         let open = self.open.take()?;
+        self.refused(&why);
         self.ended = Some(Arc::new(why));
         // An ask this session read no answer for: its asker reads the end,
         // or left ahead of the answer. An answer the link delivered, or
@@ -614,13 +1416,152 @@ impl State {
     /// A report with no session to take it joins the line for the next
     /// one. A line at its bound drops its oldest report for it. No report
     /// is dropped by its age: only the controller knows whether it still
-    /// holds the report's lease.
+    /// holds the report's lease. A dropped end takes its lease out of the
+    /// table, so the next hello omits it. Where that hello sends a page,
+    /// for another lease or for a pin, its controller frees the omitted
+    /// one. A hello that lists no lease and no pin sends no page, and its
+    /// controller frees nothing by it.
     fn wait(&mut self, frame: gateway_frame::Frame) {
         if self.line.len() == LINE {
-            self.line.pop_front();
+            let dropped = self.line.pop_front();
+            self.left(dropped.as_ref().and_then(|(_, frame)| ended(frame)));
             self.dropped += 1;
         }
         self.line.push_back((Instant::now(), frame));
+    }
+
+    /// Enters the sides that an answer its asker took books under `lease`
+    /// ([`Held::of`]): the lease's own side, and a pair's decode beside
+    /// it. A decode call's answer brings the decode alone. It takes the
+    /// place of the pair's decode where that side stands chosen, and
+    /// nothing is entered under a lease whose decode does not.
+    fn enter(&mut self, lease: u64, own: Option<Held>, decode: Option<Held>) {
+        let Some(own) = own else {
+            let chosen = |held: &&mut Decode| held.side.stands_chosen();
+            if let (Some(called), Some(held)) =
+                (decode, self.decodes.get_mut(&lease).filter(chosen))
+            {
+                held.side = called;
+            }
+            return;
+        };
+        self.leases.insert(lease, own);
+        if let Some(side) = decode {
+            let named = side.chosen.then_some(side.targets);
+            self.decodes.insert(lease, Decode { side, named });
+        }
+    }
+
+    /// The report of a side's end left the link: a session's queue took
+    /// it, or the line dropped it. The side is listed no more: a single's
+    /// lease, one side of a pair, or both where the report names no side.
+    /// A single's lease ends under any side its host names: its end can
+    /// state the side its request was served under. An encode's end of a
+    /// pair's lease is of no side the table holds.
+    ///
+    /// A decode that still stands chosen leaves with its prefill. Its host
+    /// says no word of its own for it, and its controller's file lets the
+    /// pair go at that end: no later hello is waited for. A decode no
+    /// dispatch was reported of counts its own span from its prefill's
+    /// leaving: its controller held it while that prefill ran.
+    fn left(&mut self, ended: Option<(u64, Side)>) {
+        let Some((lease, side)) = ended else {
+            return;
+        };
+        match side {
+            Side::Single | Side::Prefill | Side::Unspecified => {
+                self.leases.remove(&lease);
+            }
+            Side::Decode | Side::Encode => {
+                if let Entry::Occupied(own) = self.leases.entry(lease) {
+                    if own.get().lease.side() == Side::Single {
+                        own.remove();
+                    }
+                }
+            }
+        }
+        // A link that holds no pair reads no decode's table at an end.
+        if self.decodes.is_empty() {
+            return;
+        }
+        match side {
+            Side::Decode | Side::Unspecified => {
+                self.decodes.remove(&lease);
+            }
+            Side::Prefill => {
+                if let Entry::Occupied(mut decode) = self.decodes.entry(lease) {
+                    let held = &mut decode.get_mut().side;
+                    if held.stands_chosen() {
+                        decode.remove();
+                    } else if held.sent.is_none() {
+                        held.made = Instant::now();
+                    }
+                }
+            }
+            Side::Single | Side::Encode => {}
+        }
+    }
+
+    /// The session of the hello made last ended with `why`: ahead of its
+    /// welcome, where the dial reads it, or behind it ([`Self::close`]).
+    /// Where the hello sent pages and its controller refused them by
+    /// name, the next hello sends none: the same pages would be refused
+    /// again, and the link would keep no session. Such a status is
+    /// `UNIMPLEMENTED` or `INVALID_ARGUMENT` in words that begin with the
+    /// page's name ([`PAGE_NAMED`]). A controller that reads pages refuses
+    /// one ahead of its welcome. One that reads none welcomes at the
+    /// hello and refuses the first page behind it.
+    ///
+    /// Any other end leaves the next hello its pages. A controller reads
+    /// the pages whole and can refuse the hello behind them: for a term
+    /// floor above its term, or a presence table at its ceiling. A
+    /// session that stood can end with a code a page is refused by: a
+    /// veto past the controller's count ends one so. A replica that does
+    /// not lead ends a session otherwise ([`Error::NotLeader`]), and so
+    /// does a dial that fails. That next hello is often the one a new
+    /// leader restores from.
+    fn refused(&mut self, why: &Error) {
+        let Error::Status(status) = why else {
+            return;
+        };
+        let named = matches!(status.code(), Code::Unimplemented | Code::InvalidArgument)
+            && status.message().starts_with(PAGE_NAMED);
+        self.unpaged |= self.paged && named;
+    }
+
+    /// The sides and the pins the hello made at `now` lists, where its
+    /// controller reads pages: `offered` is the newest protocol version
+    /// the `Leader` answer of its replica offers. A side its controller
+    /// can file nothing of leaves the table first ([`Held::lapsed`]): a
+    /// pair's decode only once its prefill is listed no more. The table is
+    /// pruned by age here alone: such an entry stays until the first hello
+    /// past that age, however long the session between stands. A decode
+    /// still chosen is no such entry: it left with its prefill
+    /// ([`Self::left`]).
+    ///
+    /// Nothing is listed where the controller reads no page, where one
+    /// refused the pages of the hello before, and where the table holds
+    /// more sides than a hello counts leases: a list cut short would have
+    /// the controller free the sides it left out, and so would pages that
+    /// list pins alone.
+    fn listed(&mut self, offered: u32, now: Instant) -> (Vec<Held>, Vec<Pin>) {
+        self.leases.retain(|_, held| !held.lapsed(now));
+        let own = &self.leases;
+        self.decodes
+            .retain(|lease, decode| own.contains_key(lease) || !decode.side.lapsed(now));
+        let decodes = self.decodes.values().map(|decode| &decode.side);
+        let held = u32::try_from(self.leases.len() + self.decodes.len()).unwrap_or(u32::MAX);
+        let read = offered >= PAGED_FROM && !self.unpaged;
+        if read && held > HELLO_LEASES {
+            warn!(held, "a hello lists no lease: the link holds too many");
+        }
+        let (mut leases, mut pins) = (Vec::new(), Vec::new());
+        if read && held <= HELLO_LEASES {
+            leases = self.leases.values().chain(decodes).cloned().collect();
+            pins = self.pins.listed(now);
+        }
+        self.paged = !(leases.is_empty() && pins.is_empty());
+        (leases, pins)
     }
 }
 
@@ -630,14 +1571,14 @@ impl State {
 /// one. The ids of one end are kept in no order of their own.
 #[derive(Debug, Default)]
 struct Unanswered {
-    ids: FxHashSet<Arc<[u8]>>,
+    ids: FxHashSet<Id>,
     // The same ids, the oldest first.
-    oldest_first: VecDeque<Arc<[u8]>>,
+    oldest_first: VecDeque<Id>,
 }
 
 impl Unanswered {
-    fn keep(&mut self, id: &Arc<[u8]>) {
-        if !self.ids.insert(Arc::clone(id)) {
+    fn keep(&mut self, id: &Id) {
+        if !self.ids.insert(id.clone()) {
             return;
         }
         if self.oldest_first.len() == UNANSWERED {
@@ -645,13 +1586,13 @@ impl Unanswered {
                 self.ids.remove(&oldest);
             }
         }
-        self.oldest_first.push_back(Arc::clone(id));
+        self.oldest_first.push_back(id.clone());
     }
 
     /// Lets the id go: an ask under it left with the word.
     fn said(&mut self, id: &[u8]) {
         if self.ids.remove(id) {
-            self.oldest_first.retain(|kept| kept.as_ref() != id);
+            self.oldest_first.retain(|kept| kept.as_slice() != id);
         }
     }
 }
@@ -666,7 +1607,7 @@ struct Open {
     // welcome's window, so the queue has no separate limit.
     requests: mpsc::UnboundedSender<DecideRequest>,
     credit: u32,
-    pending: FxHashMap<Arc<[u8]>, Waiting>,
+    pending: FxHashMap<Id, Waiting>,
     // Dropped with the queues and waiters to wake both stream readers.
     _stop: watch::Sender<()>,
 }
@@ -756,9 +1697,19 @@ impl Shared {
                 generation: 0,
                 vetoes: FxHashMap::default(),
                 unanswered: Unanswered::default(),
+                leases: FxHashMap::default(),
+                decodes: FxHashMap::default(),
+                pins: Pins::default(),
+                paged: false,
+                unpaged: false,
+                tickets: FxHashMap::default(),
+                turned: Vec::new(),
+                gone: VecDeque::new(),
             }),
             dialing: AsyncMutex::new(()),
             spec: watch::Sender::new(None),
+            says_breaker: AtomicBool::new(false),
+            keys: Mutex::default(),
         })
     }
 
@@ -766,6 +1717,13 @@ impl Shared {
     /// the session's seat, and the floor its hello states: the link's
     /// floor never falls. The session stands once its welcome comes
     /// ([`Self::start`]).
+    ///
+    /// On a link that says its breaker's vetoes itself
+    /// ([`Link::say_breaker_vetoes`]), the vetoes of the breaker's kind
+    /// leave the table here. Each was counted by the welcome of a session
+    /// that is let go, and the next welcome can name another gateway. So
+    /// the next hello lists none of them, and the controller lifts each
+    /// for the gateway it welcomes that session as.
     fn seat(
         &self,
         stub: Stub,
@@ -776,6 +1734,10 @@ impl Shared {
         let (stop, stopped) = watch::channel(());
         let mut state = self.state.lock();
         let before = (state.close(Error::Redialed), state.seated.take());
+        if self.says_breaker.load(Ordering::Relaxed) {
+            let breaker = gateway_veto::Kind::Breaker;
+            state.vetoes.retain(|(_, kind), _| *kind != breaker);
+        }
         state.floor = state.floor.max(floor);
         state.session += 1;
         state.stopped = stopped;
@@ -810,15 +1772,18 @@ impl Shared {
         drop(seated);
     }
 
+    /// The frames of the session `session`: `first`, its hello with the
+    /// pages behind it, then what its queue takes, numbered on from them.
+    /// So no frame of the queue stands between two pages.
     fn session_frames(
         self: &Arc<Self>,
         session: u64,
-        first: GatewayFrame,
+        first: Vec<GatewayFrame>,
         queued: mpsc::Receiver<gateway_frame::Frame>,
     ) -> impl Stream<Item = GatewayFrame> + use<> {
         let shared = Arc::downgrade(self);
-        let mut seq = first.seq;
-        once(first).chain(ReceiverStream::new(queued).map_while(move |frame| {
+        let mut seq = first.last().map_or(0, |last| last.seq);
+        iter(first).chain(ReceiverStream::new(queued).map_while(move |frame| {
             let shared = shared.upgrade()?;
             let state = shared.state.lock();
             state.holds(session).then_some(())?;
@@ -863,6 +1828,7 @@ impl Shared {
             let mut line = mem::take(&mut state.line);
             while let Some((made, frame)) = line.pop_front() {
                 let late = made.elapsed() >= grace;
+                let lease = ended(&frame);
                 // The line is no longer than half the session's queue, so
                 // only a queue whose stream is gone refuses. What it
                 // refuses waits for the next session with the rest, as a
@@ -872,11 +1838,13 @@ impl Shared {
                     state.line = mem::take(&mut line);
                     break;
                 }
+                state.left(lease);
             }
             if term >= state.floor {
                 state.floor = term;
                 open.credit = welcome.decide_window;
             }
+            state.unpaged = false;
             state.welcome = Arc::new(welcome);
             state.open = Some(open);
             state.ended = None;
@@ -915,12 +1883,31 @@ impl Shared {
         drop(open);
     }
 
-    /// The hello of the link's next session. It states the generation the
-    /// holder took last, and lists the vetoes that stand with the time each
-    /// has left. A veto whose end passed leaves the table here.
-    fn hello(&self, gateway_id: &str, floor: u64) -> GatewayFrame {
+    /// The hello of the link's next session, and the pages behind it. The
+    /// hello states the generation the holder took last, and lists the
+    /// vetoes that stand with the time each has left. A veto whose end
+    /// passed leaves the table here.
+    ///
+    /// Where the session's controller reads pages ([`State::listed`]) the
+    /// hello counts the sides the link holds, a pair's lease as two, and
+    /// the pages list them:
+    /// [`PAGE_LEASES`] a page at most and a frame's bound as encoded. The
+    /// table is copied under the lock, and the frames are made outside it.
+    /// A side is listed dispatched where its `Dispatched` was reported, on
+    /// the worker that report named, and waiting on the first target of
+    /// its pick otherwise. A pair's decode that no call issued is listed
+    /// chosen, on the decode its first decision named.
+    ///
+    /// The hello counts the link's pins too ([`Pins`]), and pages of their
+    /// own list them behind the leases, [`PAGE_PINS`] a page at most. The
+    /// last page of all says so.
+    ///
+    /// Each side and each pin states the key of its worker, where the
+    /// link's keys hold it ([`Keys`]): read under the keys' own lock,
+    /// behind the state's.
+    fn hello(&self, gateway_id: &str, floor: u64, offered: u32) -> Vec<GatewayFrame> {
         let now = Instant::now();
-        let (generation, vetoes) = {
+        let (generation, vetoes, (held, mut pins)) = {
             let mut state = self.state.lock();
             state.vetoes.retain(|_, end| *end > now);
             let vetoes = state
@@ -932,16 +1919,65 @@ impl Shared {
                     remaining_micros: micros(end.duration_since(now)),
                 })
                 .collect();
-            (state.generation, vetoes)
+            (state.generation, vetoes, state.listed(offered, now))
         };
-        hello(gateway_id, floor, generation, vetoes)
+        let mut first = hello(gateway_id, floor, generation, vetoes);
+        if let Some(gateway_frame::Frame::Hello(said)) = &mut first.frame {
+            said.lease_count = u32::try_from(held.len()).unwrap_or(u32::MAX);
+            said.pin_count = u32::try_from(pins.len()).unwrap_or(u32::MAX);
+        }
+        let mut pages = Vec::new();
+        let (mut page, mut size) = (HelloPage::default(), 0);
+        let keys = self.keys.lock();
+        for (at, lease) in held.iter().enumerate() {
+            let mut said = lease.asserted(now);
+            said.worker_key = keys.of(said.worker_id);
+            let body = said.encoded_len();
+            // An entry of the page's list, with its tag and its length.
+            size += 1 + length_delimiter_len(body) + body;
+            page.leases.push(said);
+            // The page leaves where one entry more could pass a bound.
+            let whole = page.leases.len() == PAGE_LEASES || size + ENTRY_MAX > MAX_FRAME;
+            if whole || at + 1 == held.len() {
+                pages.push(mem::take(&mut page));
+                size = 0;
+            }
+        }
+        for pin in &mut pins {
+            pin.worker_key = keys.of(pin.worker_id);
+        }
+        drop(keys);
+        for listed in pins.chunks(PAGE_PINS) {
+            pages.push(HelloPage {
+                pins: listed.to_vec(),
+                ..HelloPage::default()
+            });
+        }
+        if let Some(last) = pages.last_mut() {
+            last.last = true;
+        }
+        let mut seq = first.seq;
+        let mut frames = vec![first];
+        for page in pages {
+            seq += 1;
+            frames.push(numbered(seq, floor, gateway_frame::Frame::HelloPage(page)));
+        }
+        frames
     }
 
+    /// A veto's write: the table first, then a frame ([`Link::veto`]).
+    /// `window` is the crate's own saying of a breaker's open window, said
+    /// once a window ([`Link::veto_window`]), with the workers it is said
+    /// beside and the session they were found under. Nothing is written
+    /// where that session no longer stands, or where the table holds that
+    /// veto to the same end or a later one, or a veto of any kind on one
+    /// of those workers.
     fn veto(
         &self,
         worker: WorkerId,
         kind: gateway_veto::Kind,
         standing: Duration,
+        window: Option<(&[WorkerId], u64)>,
     ) -> Result<(), VetoRefused> {
         if kind == gateway_veto::Kind::Unspecified {
             return Err(VetoRefused::NoKind);
@@ -956,19 +1992,37 @@ impl Shared {
         let key = (worker, kind);
         let now = Instant::now();
         let mut state = self.state.lock();
+        // A window's veto was counted by one session's welcome, and that
+        // session takes it or none does. A session stands under the number
+        // seated last, and this lock seats and starts each.
+        if window.is_some_and(|(_, session)| state.open.is_none() || state.session != session) {
+            return Ok(());
+        }
         // The table first, a queue second. A hello built behind this lists
         // the veto, and a session seated ahead of it takes the frame: the
         // controller is told by one of them, or by both.
         if for_micros == 0 {
             state.vetoes.remove(&key);
         } else {
+            let end = now + Duration::from_micros(for_micros.into());
+            // One frame a window: the table holds this window's veto, to
+            // an end inside the grain of this one, or a later veto.
+            let stands = |held: &Instant| *held + WINDOW_GRAIN >= end;
+            if window.is_some() && state.vetoes.get(&key).is_some_and(stands) {
+                return Ok(());
+            }
+            // A window's veto is said beside workers that bear no veto of
+            // any kind: read here, under the lock of the write.
+            let vetoed = |row: &WorkerId| state.vetoed(*row, now);
+            if window.is_some_and(|(beside, _)| beside.iter().any(vetoed)) {
+                return Ok(());
+            }
             if state.vetoes.len() >= VETOES_MAX && !state.vetoes.contains_key(&key) {
                 state.vetoes.retain(|_, end| *end > now);
                 if state.vetoes.len() >= VETOES_MAX {
                     return Err(VetoRefused::Full);
                 }
             }
-            let end = now + Duration::from_micros(for_micros.into());
             state.vetoes.insert(key, end);
         }
         let frame = gateway_frame::Frame::Veto(GatewayVeto {
@@ -1037,14 +2091,42 @@ impl Shared {
         }
     }
 
+    /// Queues `frame`, and keeps the table of the sides a hello lists by
+    /// it. A dispatch marks its side with the target it names, in a queue
+    /// or in the line: the request was sent, whenever the controller hears
+    /// of it. Where the side's lease states a session key, that target is
+    /// the key's pin from here on ([`Pins::sent`]). An end takes its side
+    /// out of the table where a session's queue takes the report: one that
+    /// waits in the line stays listed, so the next session's controller
+    /// holds the side when its end comes.
     fn report(&self, frame: gateway_frame::Frame) {
         let mut state = self.state.lock();
+        if let gateway_frame::Frame::Dispatched(sent) = &frame {
+            let held = match sent.side() {
+                Side::Decode => {
+                    let decode = state.decodes.get_mut(&sent.lease_id);
+                    decode.map(|decode| &mut decode.side)
+                }
+                // An encode's dispatch is of no side the table holds.
+                Side::Encode => None,
+                _ => state.leases.get_mut(&sent.lease_id),
+            };
+            let named = held.and_then(|held| {
+                let target = held.target(sent.target_index)?;
+                held.sent = Some(sent.target_index);
+                Some((held.lease.session_key, target))
+            });
+            if let Some((key, target)) = named.filter(|(key, _)| *key != 0) {
+                state.pins.sent(key, target, Instant::now());
+            }
+        }
+        let lease = ended(&frame);
         let Some(open) = state.open.as_ref() else {
             state.wait(frame);
             return;
         };
         match open.reports.try_send(frame) {
-            Ok(()) => {}
+            Ok(()) => state.left(lease),
             // The session took no report for as long as its queue covers:
             // it ends, and this report waits for the next one.
             Err(mpsc::error::TrySendError::Full(frame)) => {
@@ -1096,13 +2178,20 @@ impl Shared {
         if !reads_demands(protocol) && request.decode_of.is_some() {
             return Err(DecisionUnavailable::Unsent(Error::OutOfRange("decode_of")));
         }
+        // A controller on a protocol that reads no named profile holds no
+        // document that lets a request name one: it decides the request by
+        // its binding's profile, as it would with the field unread. The
+        // name leaves the frame, which only shrinks under its fitted size.
+        if !reads_names(protocol) {
+            request.named_profile.clear();
+        }
         if open.pending.contains_key(request.request_id.as_slice()) {
             return Err(DecisionUnavailable::InFlight);
         }
         if open.credit == 0 {
             return Err(DecisionUnavailable::NoCredit);
         }
-        let id = Arc::<[u8]>::from(request.request_id.as_slice());
+        let id = Id::of(request.request_id.as_slice());
         // The word of an ask sent again leaves with the frame queued under
         // its id, once. An ask refused above, or by a queue that is gone,
         // keeps the id for the next one.
@@ -1114,17 +2203,22 @@ impl Shared {
             // ends the stream: the frame is fitted again with them.
             cut += fit(&mut request).map_err(DecisionUnavailable::Unsent)?;
         }
+        let back = request.decode_of.filter(|_| request.again);
         if open.requests.send(request).is_err() {
             return Err(DecisionUnavailable::Ended);
         }
         if again {
-            state.unanswered.said(&id);
+            state.unanswered.said(id.as_slice());
+        }
+        // The word beside a decode call takes that side's last issue back.
+        if let Some(decode) = back.and_then(|lease| state.decodes.get_mut(&lease)) {
+            decode.taken_back();
         }
         open.credit -= 1;
         // A reader takes this same lock before it can deliver an answer.
         let (sender, answer) = oneshot::channel();
         open.pending.insert(
-            Arc::clone(&id),
+            id.clone(),
             Waiting {
                 deadline,
                 answer: Some(sender),
@@ -1207,6 +2301,17 @@ impl Shared {
                 drop(state);
                 drop(before);
             }
+            // The turns of tickets this host holds. A turn the link has no
+            // room to keep ends the session, as a full report queue does.
+            // The next session is told every turn that stands again, so
+            // the turns kept here go with this one.
+            Some(controller_frame::Frame::Turns(turns)) => {
+                let now = Instant::now();
+                if !turns.tickets.into_iter().all(|id| state.turn(id, now)) {
+                    state.turned.clear();
+                    Self::end(state, session, Error::FrameQueueFull);
+                }
+            }
             _ => {}
         }
     }
@@ -1245,6 +2350,17 @@ impl Shared {
             }
         };
         let id = frame.request_id.as_slice();
+        // A lease its asker takes is held from here, for the next hello's
+        // pages: read ahead of the hand-over, entered behind it. An asker
+        // that leaves with no handle gives the lease back by a report,
+        // which takes the entry out.
+        let held = match &answer {
+            Answer::Decision(decision, _) => {
+                let asked = open.pending.get_key_value(id);
+                asked.and_then(|(request, _)| Held::of(decision, request))
+            }
+            Answer::Busy(_) => None,
+        };
         let waiting = open.pending.get_mut(id);
         // An asker that left ahead of this answer kept its id for it.
         let left = waiting.as_ref().is_some_and(|waiting| waiting.left());
@@ -1254,6 +2370,9 @@ impl Shared {
         };
         if left {
             open.pending.remove(id);
+        }
+        if let (Some((lease, own, decode)), None) = (held, &undelivered) {
+            state.enter(lease, own, decode);
         }
         drop(state);
         if let Some(Answer::Decision(decision, _)) = undelivered {
@@ -1288,7 +2407,7 @@ struct Pending<'a> {
     shared: &'a Shared,
     // The session the ask went out on.
     session: u64,
-    id: Arc<[u8]>,
+    id: Id,
     // The deadline the ask was registered under.
     deadline: Option<Instant>,
     answer: oneshot::Receiver<Answer>,
@@ -1322,13 +2441,13 @@ impl Drop for Pending<'_> {
         // A later session's table holds nothing of this ask.
         let own = state.session == self.session;
         if let Some(open) = state.open.as_mut().filter(|_| own) {
-            match open.pending.get_mut(self.id.as_ref()) {
+            match open.pending.get_mut(self.id.as_slice()) {
                 // The asker leaves ahead of its answer. The id stays taken
                 // until that answer arrives: an ask under it in between
                 // would take an answer made for this one.
                 Some(waiting) if !waiting.answered => waiting.answer = None,
                 _ => {
-                    open.pending.remove(self.id.as_ref());
+                    open.pending.remove(self.id.as_slice());
                 }
             }
         }

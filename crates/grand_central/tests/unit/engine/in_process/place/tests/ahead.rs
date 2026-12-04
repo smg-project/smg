@@ -1,13 +1,17 @@
 //! The cases of a single request's place asked ahead of the request's
 //! maker ([`place_ahead`]): which documents have the call ask it first,
 //! that its pick is the one a decision makes, once a request, and what a
-//! request it does not place is asked behind it.
+//! request it does not place is asked behind it. The cases of a document
+//! that matches by a fact of the request stand apart ([`by_request`]):
+//! there the pick is under the binding a request's own facts find.
 
 use super::*;
 use crate::{
     engine::in_process::{document::SingleFirst, lists::ListCell},
     tracking::lease::LeaseId,
 };
+
+mod by_request;
 
 /// A picker that places by itself and takes turns of the pool's word: each
 /// pick alone steps the word once, whether or not it keeps a worker, and
@@ -129,9 +133,9 @@ fn place_in(list: &[Arc<dyn Worker>], placement: &Placement<'_>) -> usize {
 /// and so has `bucket`, whose one pick takes a lease. The preset that names
 /// a target source is asked the worker a request names. Where one pick
 /// decides the place and the document asks more of it, a decision is asked
-/// too: a sample kept, a stage that takes a word on a lease, a session
-/// table that takes one. The same picker that takes no word has the place
-/// asked.
+/// too: a sample kept, a stage that takes a word on a lease. Where a
+/// session table alone takes one, the request's key is asked. The same
+/// picker that takes no word has the place asked.
 #[test]
 fn a_document_says_what_a_single_request_is_asked_first() {
     for name in ["round_robin", "random", "passthrough"] {
@@ -139,12 +143,17 @@ fn a_document_says_what_a_single_request_is_asked_first() {
         assert!(alone_under(&engine), "{name}");
         assert_eq!(first_under(&engine), SingleFirst::Place, "{name}");
     }
-    let whole = ["least_load", "cache_aware"];
-    for name in whole.into_iter().chain(["prefix_hash", "manual"]) {
+    for name in ["least_load", "cache_aware", "prefix_hash"] {
         let engine = preset(name);
         assert!(!alone_under(&engine), "{name}");
         assert_eq!(first_under(&engine), SingleFirst::Decision, "{name}");
     }
+    // The preset whose sessions rule alone stands in the way of one pick
+    // is asked a request's key ([`super::key_first`] holds each test of the
+    // word).
+    let keyed = preset("manual");
+    assert!(!alone_under(&keyed), "manual");
+    assert_eq!(first_under(&keyed), SingleFirst::Key, "manual");
     // The preset whose picker draws two rows is asked that draw
     // ([`super::drawn`] holds each test of the word).
     let drawn = preset("power_of_two");
@@ -164,15 +173,15 @@ fn a_document_says_what_a_single_request_is_asked_first() {
     let ruled = PolicySpec::preset("round_robin").expect("a built-in preset");
     let ruled = engine_of(&ruled_ahead(ruled));
     let (hearing, _) = by_turn(EventSet::LEASE, false);
-    let more = [
-        (&sampled, "a sample"),
-        (&ruled, "the table's word"),
-        (hearing, "a stage's word"),
-    ];
+    let more = [(&sampled, "a sample"), (hearing, "a stage's word")];
     for (engine, why) in more {
         assert!(alone_under(engine), "{why}: one pick decides the place");
         assert_eq!(first_under(engine), SingleFirst::Decision, "{why}");
     }
+    // The table's word alone: one pick decides the place of a binding
+    // that states no rule, and the document has a request's key asked.
+    assert!(alone_under(&ruled), "one pick decides the place");
+    assert_eq!(first_under(&ruled), SingleFirst::Key, "the table's word");
     let (silent, _) = by_turn(EventSet::NONE, false);
     assert!(alone_under(silent), "one pick decides the place");
     assert_eq!(first_under(silent), SingleFirst::Place);
@@ -358,6 +367,41 @@ fn a_pick_ahead_that_panics_costs_its_request_alone() {
     let request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
     assert_eq!(engine.place(&request).err(), faulted, "the pick's fill");
     assert_eq!(engine.faults(), 1);
+}
+
+/// The charge and the pick of a charged place run under the engine's
+/// catch, with the list's value that they read, as a whole decision's do:
+/// a failure there is answered a fault and counted, and nothing unwinds.
+///
+/// The charge's own step takes no input that fails, and through the call
+/// the pick ahead makes the list's value first. So the road's own
+/// function is asked over a list whose value is not made yet, lent with
+/// facts of another count than its workers.
+#[test]
+fn a_fault_at_a_charged_place_costs_its_request_alone() {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{"turns":{"filter":["healthy","not-overloaded","not-tried"],
+          "pick":"round-robin"}},
+        "admissions":{"batch":{"enabled":true,
+          "limits":[{"by":"admission","requests_per_minute":600}]}},
+        "bindings":[{"match":{"model":"*"},"profile":"turns","admission":"batch"}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    let engine = hosted(engine_of(&document));
+    assert_eq!(first_under(engine), SingleFirst::Place);
+    let list = pool(3);
+    let (short, cell) = ([FixedFacts::default(); 2], ListCell::default());
+    let lent = LentList {
+        workers: &list,
+        cell: &cell,
+        facts: Some(&short),
+    };
+    let request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
+    let faulted = Some(Unplaced::Refused(DecisionRefused::Faulted));
+    for fault in 1..=2 {
+        let answer = charged_ahead(engine.loaded(), &request, lent);
+        assert_eq!(answer.err(), faulted, "the list's fill");
+        assert_eq!(engine.faults(), fault);
+    }
 }
 
 /// A budget sheds no first decision, behind a pick too. Over a list no

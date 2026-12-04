@@ -2,6 +2,8 @@
 //! document's bindings: bindings that differ on it are refused, and a
 //! generation that enters states its word on the holder. The uncached
 //! credit: a document that writes it passes, on every pass of the door.
+//! An admission that is on: the catalog a controller serves takes it
+//! under `log-only`, and refuses `enforce`.
 
 use std::sync::Arc;
 
@@ -24,7 +26,8 @@ use crate::{
         spec::AppliedSpec,
     },
     engine::view::WorkerId,
-    service::elector::Fence,
+    service::{controller::Controller, elector::Fence},
+    stages::registry::StageRegistry,
     store::{MemoryStore, Registrant, WorkerFacts, WorkerStatus},
     worker_host::{Members, Objects},
 };
@@ -120,6 +123,49 @@ fn a_document_that_writes_the_uncached_credit_passes_every_pass_of_a_controllers
     let (store, standby) = generations_under(elector.fence());
     followed(&standby, &sent(&leader)).expect("above the unbound one");
     assert!(credits(&store), "a followed generation");
+}
+
+/// A controller's door takes a document with an admission that is on
+/// under `log-only`, by the catalog a controller validates over: its
+/// engine is told each publication of its load monitor, so its lines are
+/// restated. The same admission under `enforce` is refused at its mode,
+/// by what the host lacks: the catalog a controller serves holds no
+/// request. That apply leaves the standing generation, and a dry run
+/// answers what the apply would.
+#[test]
+fn a_controllers_door_takes_a_log_only_admission_and_refuses_enforce() {
+    const REFUSED: &str = "admissions.batch.mode: an admission in `enforce`, under a host that \
+                           holds no request is not in this build";
+    let admitting = |mode: &str| {
+        let head = "apiVersion: smg.policy/v1\nprofiles:\n  p:\n    pick: random\n";
+        let on = format!("    enabled: true\n    mode: {mode}\n");
+        let lines = "    lines:\n      - used: { sent.requests: 1 }\n        capacity: 4\n";
+        let rest =
+            "    queue_timeout_ms: 60000\n    queue_size: 8\n    retry_after_s: { min: 1, max: 2 }\n";
+        let bindings = "bindings:\n  - profile: p\n    admission: batch\n";
+        format!("{head}admissions:\n  batch:\n{on}{lines}{rest}{bindings}")
+    };
+    let store = Arc::new(MemoryStore::new());
+    let served = Controller::served_catalog(StageRegistry::builtin());
+    let door = Generations::new(Arc::clone(&store), Arc::new(served));
+    yaml(&door, admitting("log-only")).expect("an admission under log-only");
+    let own = standing(&store);
+
+    let refused = yaml(&door, admitting("enforce")).expect_err("an admission under enforce");
+    assert_eq!(refused.to_string(), REFUSED);
+    let SpecRejected::Invalid(invalid) = &refused else {
+        panic!("the pass refuses it: {refused:?}");
+    };
+    assert_eq!(invalid.field_path(), "admissions.batch.mode");
+    assert_eq!(standing(&store), own, "the standing generation stays");
+
+    let dry = door.dry_run("", admitting("enforce").as_bytes(), Format::Yaml);
+    let would = dry.expect("no guard").would_run;
+    assert_eq!(
+        would.map_err(|refused| refused.to_string()),
+        Err(REFUSED.to_owned())
+    );
+    assert_eq!(standing(&store), own, "a dry run applies nothing");
 }
 
 /// The thresholds a start states, as the holder of these cases is

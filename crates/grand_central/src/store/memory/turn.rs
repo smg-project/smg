@@ -1172,10 +1172,11 @@ impl MemoryStore {
     /// at an index a chosen side's pick holds no target at moves nothing
     /// and is handed on all the same.
     ///
-    /// One word that found no lease is told all the same: the dispatch
-    /// that names a lease the file remembers behind its deadline's end
-    /// ([`Self::missed`]). The file is asked what it remembers there alone:
-    /// a word that found its lease reads none of it.
+    /// Two dispatches that moved no side here are told all the same
+    /// ([`Self::missed`]): the one that names a lease the file remembers
+    /// behind its deadline's end, and the one on a side that end took while
+    /// the pair's other side was in flight. The file is asked what it
+    /// remembers there alone: a word that found its lease reads none of it.
     ///
     /// A side a decode call issued stands in the place of the chosen side
     /// the pair's first decision filed. A release that ends the issued
@@ -1235,9 +1236,13 @@ impl MemoryStore {
     /// A word that moved no side of a lease on file comes here too: one on
     /// a side the lease does not hold, or on a side that had ended. Its
     /// dispatch files nothing over that lease and tells nothing, as before
-    /// the file remembered any. What a pair's lease keeps of a dispatch
-    /// that names the encode side, its door wrote already
-    /// ([`Leases::dispatched_side`]).
+    /// the file remembered any, with one exception. A side the deadline's
+    /// pass ended while the pair's other side was in flight is taken up
+    /// again on file ([`Leases::taken_up`]), and the engine is handed the
+    /// lease as it stood, that side released as abandoned: its teller
+    /// tells the side's issue again ahead of the dispatch. What a pair's
+    /// lease keeps of a dispatch that names the encode side, its door
+    /// wrote already ([`Leases::dispatched_side`]).
     ///
     /// Cold and out of line: the frame's door reads what the file
     /// remembers here alone, so a word that found its lease pays nothing

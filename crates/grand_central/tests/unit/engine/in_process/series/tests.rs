@@ -1,0 +1,264 @@
+//! The cases of the engine's series at the door of a gateway's own
+//! process: what `InProcess::render_series` appends to a page under a
+//! document that turns an admission on, and under one that turns none on.
+//! The text's own cases stand with its writer
+//! (tests/unit/engine/framework/series), and the cases of what an
+//! admission counts with the admission step
+//! (tests/unit/engine/in_process/admitted).
+
+use std::{sync::Arc, time::Instant};
+
+use serde_json::json;
+use smg_worker::{identity::basic::Worker, test_support::ready_worker};
+
+use crate::{
+    document::spec::{Admission, AppliedSpec, BindingAdmission, PolicySpec},
+    engine::{
+        in_process::{
+            lists::PublishedList,
+            task::tests::{url, MODEL},
+            InProcess, WorkerLists,
+        },
+        DecisionEngine, PlaceRequest, Ticket, Turn, Unplaced,
+    },
+    stages::registry::StageRegistry,
+    tracking::lease::{ReleaseReason, Side},
+};
+
+/// What stood on a page ahead of the engine's text in these cases.
+const EARLIER: &str = "# TYPE an_earlier_family counter\nan_earlier_family 1\n";
+
+/// The engine of the stock round-robin document under a host that states
+/// each request's priority band. Where `admitting` says so its one binding
+/// names the admission `batch`: on, under `log-only`, holding every band
+/// under zero by one line, two sends a worker.
+fn engine(admitting: bool) -> &'static InProcess {
+    let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
+    if admitting {
+        let written = json!({
+            "enabled": true,
+            "lines": [{ "used": { "sent.requests": 1 }, "capacity": 2 }],
+            "queue_timeout_ms": 1000,
+            "queue_size": 8,
+            "retry_after_s": { "min": 1, "max": 2 },
+        });
+        let admission: Admission = serde_json::from_value(written).expect("a well-formed one");
+        document.admissions.insert("batch".to_owned(), admission);
+        document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    }
+    let catalog = StageRegistry::builtin().stating_priorities();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    Box::leak(Box::new(InProcess::new(
+        applied.expect("the document validates"),
+    )))
+}
+
+/// The stock round-robin document under the generation `number`, as a
+/// host validates it that states each request's priority band and holds
+/// requests. Its one binding names the admission `batch`: on, under
+/// `mode`, holding every band under zero by one line, one send a worker,
+/// and at most eight tickets.
+fn admitted_under(number: u64, mode: &str) -> AppliedSpec {
+    let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
+    let written = json!({
+        "enabled": true,
+        "mode": mode,
+        "lines": [{ "used": { "sent.requests": 1 }, "capacity": 1 }],
+        "queue_timeout_ms": 1000,
+        "queue_size": 8,
+        "retry_after_s": { "min": 1, "max": 2 },
+    });
+    let admission: Admission = serde_json::from_value(written).expect("a well-formed one");
+    document.generation = number;
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    let catalog = StageRegistry::builtin()
+        .stating_priorities()
+        .holding_requests();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    applied.expect("the document validates")
+}
+
+/// The engine of such a document under `enforce`, as its host holds it.
+fn holding() -> &'static InProcess {
+    Box::leak(Box::new(InProcess::new(admitted_under(1, "enforce"))))
+}
+
+/// What `engine` appends to a page that holds [`EARLIER`]: what stood
+/// there stands, in every case.
+fn appended(engine: &InProcess) -> String {
+    let mut page = String::from(EARLIER);
+    engine.render_series(&mut page);
+    assert!(page.starts_with(EARLIER), "{page}");
+    page.split_off(EARLIER.len())
+}
+
+/// How many rows of `text` read `row`.
+fn times(text: &str, row: &str) -> usize {
+    text.lines().filter(|line| *line == row).count()
+}
+
+/// Under a document that turns no admission on the page is left as it
+/// was, to the byte.
+#[test]
+fn a_page_is_left_as_it_was_with_no_admission_on() {
+    assert_eq!(appended(engine(false)), "");
+}
+
+/// An admission that is on shows its rows from the first page, ahead of
+/// any request: the counts of each band it holds, at zero, and the three
+/// families of its tickets, at zero. No model was asked yet, so no line
+/// is shown, and the page gains four families.
+#[test]
+fn an_admission_that_is_on_shows_its_rows_ahead_of_any_request() {
+    let told = appended(engine(true));
+    for row in [
+        r#"smg_policy_admission_requests_total{admission="batch",band="-100",result="passed"} 0"#,
+        r#"smg_policy_admission_requests_total{admission="batch",band="other",result="would-hold"} 0"#,
+        r#"smg_policy_admission_tickets_total{admission="batch",band="-100",end="turn"} 0"#,
+        r#"smg_policy_admission_held{admission="batch"} 0"#,
+        r#"smg_policy_admission_wait_seconds_count{admission="batch"} 0"#,
+    ] {
+        assert_eq!(times(&told, row), 1, "{row}: {told}");
+    }
+    assert_eq!(told.matches("# TYPE ").count(), 4, "{told}");
+    assert!(!told.contains("smg_policy_admission_line_"), "{told}");
+}
+
+/// What the engine counted is what its page shows. Behind one request of
+/// a held band that was sent, the band's count of the requests that
+/// passed reads one, and the line of the request's model shows its use
+/// over the limit of its two workers, and those workers. The page holds
+/// the six families.
+#[test]
+fn a_page_shows_what_the_engine_counted() {
+    let engine = engine(true);
+    let list: Arc<[Arc<dyn Worker>]> = (0..2).map(|at| ready_worker(&url(at), MODEL)).collect();
+    let members = PublishedList::new(list);
+    let request = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    let mut placement = engine.place(&request).expect("a placement");
+    placement.sent(Side::Single);
+    let told = appended(engine);
+    let labels = format!(r#"{{admission="batch",model="{MODEL}",line="0"}}"#);
+    for row in [
+        r#"smg_policy_admission_requests_total{admission="batch",band="-100",result="passed"} 1"#,
+        &format!("smg_policy_admission_line_use_ratio{labels} 0.25"),
+        &format!("smg_policy_admission_line_workers{labels} 2"),
+    ] {
+        assert_eq!(times(&told, row), 1, "{row}: {told}");
+    }
+    assert_eq!(told.matches("# TYPE ").count(), 6, "{told}");
+    drop(placement);
+}
+
+/// Under an admission that holds requests the page shows its tickets as
+/// the engine counts them. A request with no room takes a ticket: the
+/// page shows it held, and no end. A ticket its host gives up is held no
+/// more, and counts as its client's. A ticket whose turn came is held no
+/// more either, and counts as a turn once its request is placed with it.
+/// On each page the count of the waits is the sum of the tickets' rows:
+/// one wait a ticket that ended, under the last of the bounds.
+#[tokio::test]
+async fn a_page_shows_the_tickets_of_an_admission_that_holds_requests() {
+    let engine = holding();
+    // Two workers of one send each: the line's limit is two.
+    let list: Arc<[Arc<dyn Worker>]> = (0..2).map(|at| ready_worker(&url(at), MODEL)).collect();
+    let members = PublishedList::new(list);
+    let place = |ticket: Option<Ticket>| {
+        let request = PlaceRequest {
+            priority: -100,
+            ticket,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        engine.place(&request)
+    };
+    let fitted: Vec<_> = (0..2).map(|_| place(None).expect("room")).collect();
+    let held = |_| {
+        let waits = place(None).map(|_| ());
+        let Err(Unplaced::Held(ticket)) = waits else {
+            panic!("the line is full: {waits:?}");
+        };
+        ticket
+    };
+    let [left, turned] = [0, 1].map(held);
+    // The page of `held` tickets held, behind `client` given up and `turn`
+    // turns taken up.
+    let shows = |held: u64, client: u64, turn: u64| {
+        let told = appended(engine);
+        let ended = client + turn;
+        let labels = r#"{admission="batch",band="-100","#;
+        for row in [
+            format!(r#"smg_policy_admission_held{{admission="batch"}} {held}"#),
+            format!(r#"smg_policy_admission_tickets_total{labels}end="client"}} {client}"#),
+            format!(r#"smg_policy_admission_tickets_total{labels}end="turn"}} {turn}"#),
+            format!(r#"smg_policy_admission_requests_total{labels}result="held"}} 2"#),
+            format!(r#"smg_policy_admission_wait_seconds_count{{admission="batch"}} {ended}"#),
+            format!(
+                r#"smg_policy_admission_wait_seconds_bucket{{admission="batch",le="3600"}} {ended}"#
+            ),
+            format!(
+                r#"smg_policy_admission_wait_seconds_bucket{{admission="batch",le="+Inf"}} {ended}"#
+            ),
+        ] {
+            assert_eq!(times(&told, &row), 1, "{row}: {told}");
+        }
+        let tickets = |row: &&str| row.starts_with("smg_policy_admission_tickets_total{");
+        let count = |row: &str| row.rsplit(' ').next().and_then(|count| count.parse().ok());
+        let rows: Vec<u64> = told.lines().filter(tickets).filter_map(count).collect();
+        assert_eq!(rows.len(), 10, "two bands under five ends: {told}");
+        assert_eq!(rows.iter().sum::<u64>(), ended, "one wait an end: {told}");
+    };
+    shows(2, 0, 0);
+    engine.give_up(left, ReleaseReason::ClientGone);
+    shows(1, 1, 0);
+
+    drop(fitted);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(turned).await, Turn::Now);
+    // A turn that stands is held no more, and is no end yet.
+    shows(0, 1, 0);
+    let placed = place(Some(turned)).expect("its turn came");
+    shows(0, 1, 1);
+    drop(placed);
+}
+
+/// A spec that turns an admission from `enforce` to `log-only` ends its
+/// hold: the ticket it held gets its turn at the push. The name keeps its
+/// counts, so the page of the later spec shows that ticket as a `turn`
+/// with its wait, and none held. The requests' rows are the later mode's.
+#[test]
+fn a_push_to_log_only_shows_the_ticket_it_frees_as_a_turn() {
+    let engine = holding();
+    let list: Arc<[Arc<dyn Worker>]> = (0..2).map(|at| ready_worker(&url(at), MODEL)).collect();
+    let members = PublishedList::new(list);
+    let place = || {
+        let request = PlaceRequest {
+            priority: -100,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        engine.place(&request)
+    };
+    let fitted: Vec<_> = (0..2).map(|_| place().expect("room")).collect();
+    let waits = place().map(|_| ());
+    assert!(matches!(waits, Err(Unplaced::Held(_))), "{waits:?}");
+    let held = r#"smg_policy_admission_held{admission="batch"}"#;
+    assert_eq!(times(&appended(engine), &format!("{held} 1")), 1);
+
+    let logged = admitted_under(2, "log-only");
+    engine.apply(logged).expect("a number above the standing");
+    let told = appended(engine);
+    let labels = r#"{admission="batch",band="-100","#;
+    for row in [
+        format!("{held} 0"),
+        format!(r#"smg_policy_admission_tickets_total{labels}end="turn"}} 1"#),
+        r#"smg_policy_admission_wait_seconds_count{admission="batch"} 1"#.to_owned(),
+        format!(r#"smg_policy_admission_requests_total{labels}result="would-hold"}} 0"#),
+    ] {
+        assert_eq!(times(&told, &row), 1, "{row}: {told}");
+    }
+    assert!(!told.contains(r#"result="held""#), "{told}");
+    drop(fitted);
+}

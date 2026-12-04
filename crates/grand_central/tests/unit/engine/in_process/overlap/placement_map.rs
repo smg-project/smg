@@ -365,10 +365,7 @@ fn a_placement_map_is_written_for_the_first_target_its_caller_sends_to() {
     let place = |key: &[u32], marker: usize, sent: &[u32]| {
         let hashes = hashed(key.get(marker..).unwrap_or_default());
         let asked = RefCell::new(Vec::new());
-        let entry = TokenKey {
-            tokens: Cow::Borrowed(key),
-            marker,
-        };
+        let entry = TokenKey::of(Cow::Borrowed(key), marker);
         decide(
             &bed.affinity,
             &bed.pool,
@@ -429,6 +426,33 @@ fn a_request_that_names_no_entry_in_a_lent_placement_map_is_named_nobody() {
         assert_eq!((named.holders.as_slice(), named.tree), (nobody, None));
     }
     assert!(placed.is_empty());
+}
+
+/// A placement map is keyed by token ids, at boundaries counted in tokens.
+/// So an entry whose key states a unit for its pages
+/// ([`TokenKey::page_tokens`]) names nobody there and writes nothing,
+/// though its ids reach a boundary. The same ids with no unit are written
+/// for the worker picked, and named it.
+#[test]
+fn an_entry_that_states_a_unit_names_nobody_in_a_lent_placement_map() {
+    let asked = tokens(1_000, 4);
+    let (affinity, _, placed) = lending_placed(false);
+    let bed = Bed::new(affinity, hashed_at(&[BLOCK], 60), 4);
+    let named = |unit: u32, target: Option<u32>| {
+        let mut key = TokenKey::of(Cow::Borrowed(&asked[..]), 0);
+        key.page_tokens = unit;
+        let named = bed.decide_keyed(&request(&hashed(&asked), 7, NOW), Some(key), target);
+        named.expect("rows named")
+    };
+    for _ in 0..2 {
+        let paged = named(BLOCK, Some(1));
+        assert!(paged.holders.is_empty());
+        assert_eq!(paged.tree, None);
+    }
+    assert!(placed.is_empty());
+    assert!(named(0, Some(1)).holders.is_empty());
+    assert_eq!(named(0, None).holders, [(1, 0, 1)]);
+    assert_eq!(placed.len(), 1);
 }
 
 /// Under a hash index the table asks its host for the map only where the

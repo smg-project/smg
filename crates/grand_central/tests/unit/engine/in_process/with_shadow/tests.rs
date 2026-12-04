@@ -13,6 +13,7 @@
 //! request is served is not changed by it.
 
 use std::{
+    collections::BTreeMap,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -106,6 +107,26 @@ impl InProcess {
             if (count.binding, count.side) == (binding, ShadowSide::Single) {
                 kinds[count.kind.index()] = count.count;
             }
+        });
+        kinds
+    }
+
+    /// The counts of the shadows beside the pairs of each binding that
+    /// names one, read as a host is told them ([`Self::shadow_counts`]):
+    /// the prefill's and the decode's beside a first decision, then the
+    /// decode's beside a decode decided again. Each is agreed, another
+    /// target, another outcome, skipped. A host is told no count of a
+    /// binding that names no shadow.
+    pub(crate) fn pair_shadow_kinds(&self) -> BTreeMap<u32, [[u64; 4]; 3]> {
+        let mut kinds = BTreeMap::<u32, [[u64; 4]; 3]>::new();
+        let _ = self.shadow_counts(|count| {
+            let side = match count.side {
+                ShadowSide::Prefill => 0,
+                ShadowSide::Decode => 1,
+                ShadowSide::DecodeAgain => 2,
+                other => return assert_eq!(count.count, 0, "{other:?} counts none"),
+            };
+            kinds.entry(count.binding).or_default()[side][count.kind.index()] = count.count;
         });
         kinds
     }
@@ -565,6 +586,58 @@ fn a_shadow_beside_a_decision_without_a_lease_is_counted_by_its_caller() {
     unshadowed.count_shadow(none);
     assert_eq!(seen.shadows(), 0);
     assert!(unshadowed.in_force().shadow_tables().get().is_none());
+}
+
+/// Under a document that matches by a fact of the request a shadow is its
+/// binding's, and the entry that issues no lease answers its word as the
+/// leasing entry counts it: the entry a controller's deciding thread asks.
+/// Here long prompts are the first binding's, which names no shadow, and
+/// every other request is the second's, which names one. A short prompt's
+/// decision answers the shadow's word under the second binding's position,
+/// and its caller counts it there. A long prompt's answers none. The
+/// leasing entry counts a short prompt's shadow by itself, under the same
+/// position.
+#[test]
+fn a_shadow_beside_a_request_match_is_answered_by_the_entry_that_issues_no_lease() {
+    let text = r#"{"apiVersion":"smg.policy/v1",
+        "profiles":{
+          "live":{"filter":["healthy"],"pick":"round-robin"},
+          "rest":{"filter":["healthy"],"pick":"round-robin"},
+          "twin":{"filter":["healthy"],"pick":"random"}},
+        "bindings":[
+          {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"rest"},
+          {"match":{"model":"*"},"profile":"live","shadow":"twin"}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    let engine = engine_of(document, &StageRegistry::builtin());
+    let list = pool(3);
+    let members = PublishedList::new(Arc::clone(&list));
+    let sized = |seed: u64, tokens: u32| {
+        let mut request = request(seed);
+        request.facts.prompt_tokens = tokens;
+        request
+    };
+    let counted = |binding: u32| kinds_at(&engine, binding).iter().sum::<u64>();
+
+    let short = Asks::of(sized(7, 0), Some(&members));
+    let answer = engine.decide_without_lease(&short, Instant::now());
+    let (decision, said) = answer.expect("a decision");
+    assert!(decision.pick().is_some());
+    let said = said.expect("the shadow's word");
+    assert_eq!(said.binding, 1, "the request's own binding");
+    assert_eq!(counted(1), 0, "nothing counted yet");
+    engine.count_shadow(Some(said));
+    assert_eq!((counted(0), counted(1)), (0, 1));
+
+    let long = Asks::of(sized(7, 8), Some(&members));
+    let answer = engine.decide_without_lease(&long, Instant::now());
+    let (decision, said) = answer.expect("a decision");
+    assert!(decision.pick().is_some());
+    assert_eq!(said, None, "the first binding names no shadow");
+
+    // The leasing entry counts by itself.
+    let _ = placed(&engine, &list, sized(8, 0));
+    let _ = placed(&engine, &list, sized(8, 8));
+    assert_eq!((counted(0), counted(1)), (0, 2));
 }
 
 /// A shadow's word is counted in the tables of the document its decision

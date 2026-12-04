@@ -16,6 +16,7 @@
 //! workers 600 times each, and the ruled ones to the third.
 
 use super::*;
+use crate::document::spec::Bounds;
 
 /// A fresh engine under the stock pair document of round robin on both
 /// sides.
@@ -28,7 +29,7 @@ pub(super) fn turning() -> &'static InProcess {
 /// [`turning`] with [`InOrder`] in the place of the pick of the profile
 /// `side`: a picker that keeps no order, beside one that takes turns. With
 /// it, what that picker heard of its leases.
-fn turning_beside_in_order(side: &str) -> (&'static InProcess, HeardBy) {
+pub(super) fn turning_beside_in_order(side: &str) -> (&'static InProcess, HeardBy) {
     let heard = HeardBy::default();
     let kept = Arc::clone(&heard);
     let mut stages = StageRegistry::builtin();
@@ -53,7 +54,7 @@ fn turning_beside_in_order(side: &str) -> (&'static InProcess, HeardBy) {
 
 /// The places in its two lists one pair of `engine` is placed on over
 /// `lists`, under `admits`, its route's rule, where it states one.
-fn placed_by(
+pub(super) fn placed_by(
     engine: &'static InProcess,
     lists: &Lists,
     admits: Option<WorkerRule<'_>>,
@@ -82,7 +83,7 @@ fn placed_under(
 
 /// The id of the worker at `place` of a list of `lists`: the prefills'
 /// (`0`) or the decodes' (`1`).
-fn id_at(lists: &Lists, list: usize, place: usize) -> WorkerId {
+pub(super) fn id_at(lists: &Lists, list: usize, place: usize) -> WorkerId {
     if list == 0 {
         lists.prefill_id(place)
     } else {
@@ -93,7 +94,7 @@ fn id_at(lists: &Lists, list: usize, place: usize) -> WorkerId {
 /// The calls of its rule a pair placed at `at` pays under the hold, over
 /// lists of `workers` a side: each prefill in the list's order, each
 /// decode in the list's order, then the two workers of the pick.
-fn calls_of(lists: &Lists, workers: usize, at: [usize; 2]) -> Vec<WorkerId> {
+pub(super) fn calls_of(lists: &Lists, workers: usize, at: [usize; 2]) -> Vec<WorkerId> {
     let prefills = (0..workers).map(|place| (0, place));
     let decodes = (0..workers).map(|place| (1, place));
     let asked = prefills.chain(decodes).chain([(0, at[0]), (1, at[1])]);
@@ -885,4 +886,244 @@ fn a_ruled_labelled_pair_is_held_to_the_meet_of_its_labels_and_its_rule() {
         side: Some(PairSide::Decode),
     };
     assert_eq!(none, Err(shed));
+}
+
+/// A prompt the first binding of a document by size takes, and one it
+/// leaves to the second ([`by_size`]).
+pub(in super::super) const LONG: &[u32] = &[7; 8];
+pub(in super::super) const SHORT: &[u32] = &[7; 7];
+
+/// Puts a second binding ahead of `document`'s one binding, for a prompt
+/// of eight token ids or more: the model's first binding then asks a fact
+/// of the request, and no one binding answers for the model. That binding
+/// names the profile `long` for its prefill side where the document holds
+/// one, and the one binding's own prefill profile otherwise.
+pub(in super::super) fn by_size(document: &mut PolicySpec) {
+    let rest = document.bindings[0].clone();
+    let mut long = rest.clone();
+    long.matcher.prompt_tokens = Some(Bounds {
+        min: Some(8),
+        max: None,
+    });
+    if document.profiles.contains_key("long") {
+        let sides = &mut long.profiles;
+        sides.insert("prefill".to_owned(), "long".to_owned());
+    }
+    document.bindings = vec![long, rest];
+}
+
+/// [`turning`] under two bindings by a prompt's size ([`by_size`]), which
+/// name the same two profiles.
+fn turning_by_size() -> &'static InProcess {
+    let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    document.generation = 1;
+    by_size(&mut document);
+    hosted(engine_of(&document))
+}
+
+/// [`placed_by`] for a pair whose prompt is `tokens`.
+fn placed_sized(
+    engine: &'static InProcess,
+    lists: &Lists,
+    tokens: &[u32],
+    admits: Option<WorkerRule<'_>>,
+) -> [usize; 2] {
+    let classes = lists.every();
+    let request = PlaceRequest {
+        admits,
+        prompt: Prompt {
+            tokens: Some(tokens),
+            ..Prompt::NONE
+        },
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    let placement = engine.place(&request).expect("a placement");
+    let (prefill, decode) = lists.places(&placement);
+    [prefill, decode]
+}
+
+/// A ruled pair is held ahead where its request's facts choose among its
+/// model's pair bindings. The call asks ahead of those facts, so the hold
+/// reads the pickers of every pair binding the model's requests can take.
+/// Under round robin on both sides of two such bindings, a pair that
+/// states a route's rule takes its turn on each list among the workers the
+/// rule takes there, whichever binding its prompt's size names and
+/// whichever worker of either list the rule refuses. Before, no pair of
+/// such a model was held: its first decision took a turn of each whole
+/// list, and one pick in three of them fell on the refused worker.
+#[test]
+fn a_ruled_pair_is_held_ahead_where_its_requests_facts_choose_its_binding() {
+    for (size, tokens) in [("long", LONG), ("short", SHORT)] {
+        for list in 0..2 {
+            for refused in 0..3 {
+                let engine = turning_by_size();
+                let lists = Lists::of(3, 3);
+                let rule = id_at(&lists, list, refused);
+                let admits = |worker: &dyn Worker| worker_id(worker) != rule;
+                let placed = || placed_sized(engine, &lists, tokens, Some(&admits));
+                let case = format!("a {size} prompt, list {list}, {refused} refused");
+                holds_the_turn_among_the_rules_workers(&case, list, refused, placed);
+            }
+        }
+    }
+}
+
+/// A pair nobody can take takes no turn of a list where its request's
+/// facts choose its binding either. A side is said to take none where
+/// every binding the model's requests can take runs it under the crate's
+/// own rotation. Run 600 times over three workers a list, two pairs with
+/// no rule and then one whose rule takes no worker of a list: the pairs
+/// with no rule go 400, 400 and 400 on each list.
+#[test]
+fn a_pair_nobody_can_take_takes_no_turn_where_its_facts_choose_its_binding() {
+    for list in 0..2 {
+        let engine = turning_by_size();
+        let lists = Lists::of(3, 3);
+        let none_of_it = |worker: &dyn Worker| {
+            let id = worker_id(worker);
+            (0..3).all(|place| id_at(&lists, list, place) != id)
+        };
+        let classes = lists.every();
+        let mut shares = [[0_usize; 3]; 2];
+        for _ in 0..600 {
+            for _ in 0..2 {
+                let [prefill, decode] = placed_sized(engine, &lists, LONG, None);
+                shares[0][prefill] += 1;
+                shares[1][decode] += 1;
+            }
+            let request = PlaceRequest {
+                admits: Some(&none_of_it),
+                prompt: Prompt {
+                    tokens: Some(LONG),
+                    ..Prompt::NONE
+                },
+                ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            };
+            assert!(engine.place(&request).is_err(), "list {list}");
+        }
+        assert_eq!(shares, [[400; 3]; 2], "list {list}");
+    }
+}
+
+/// The hold stands for a model where any pair binding its requests can
+/// take has a picker that takes turns: its call asks ahead of the facts
+/// that choose the binding. Here a long prompt pairs under a prefill
+/// profile of round robin, and every other request under two pickers that
+/// keep no order. A rule that takes every worker of three prefills and
+/// three decodes is asked of the six ahead of the decision and then of the
+/// pick's two, whichever binding the request takes. A request under the
+/// pickers that keep no order pays that pass, and is decided among its
+/// rule's workers.
+#[test]
+fn a_pair_is_held_ahead_where_another_binding_of_its_model_takes_turns() {
+    let mut document = PolicySpec::pair_presets("power_of_two", "power_of_two").expect("presets");
+    document.generation = 1;
+    let mut lent = PolicySpec::preset("round_robin").expect("a built-in preset");
+    let long = lent.profiles.remove("round_robin");
+    let long = long.expect("the preset's profile");
+    document.profiles.insert("long".into(), long);
+    by_size(&mut document);
+    let engine = hosted(engine_of(&document));
+    let lists = Lists::of(3, 3);
+    for (size, tokens) in [("long", LONG), ("short", SHORT)] {
+        let asked = Cell::new(0);
+        let every = |_: &dyn Worker| {
+            asked.set(asked.get() + 1);
+            true
+        };
+        placed_sized(engine, &lists, tokens, Some(&every));
+        assert_eq!(asked.get(), 8, "a {size} prompt: the six, then the pick");
+    }
+}
+
+/// The hold reads a binding's canary too: a pair the canary takes is
+/// decided by the canary's profiles. Under a binding whose own two pickers
+/// keep no order and a canary whose prefill profile takes turns, a rule
+/// that refuses the first of three prefills sends six pairs the canary
+/// takes to the two others turn about. Before, no pair of that binding was
+/// held: one first decision in three of the canary's took the first
+/// prefill's turn, and the pair was decided again.
+#[test]
+fn a_pair_is_held_ahead_where_its_bindings_canary_takes_turns() {
+    let stages = StageRegistry::builtin().following_first_decisions();
+    let mut document = PolicySpec::pair_presets("power_of_two", "power_of_two").expect("presets");
+    document.generation = 1;
+    document.view.headers.insert(0, "x-canary".to_owned());
+    let mut lent = PolicySpec::preset("round_robin").expect("a built-in preset");
+    let next = lent.profiles.remove("round_robin");
+    let next = next.expect("the preset's profile");
+    document.profiles.insert("next-prefill".into(), next);
+    let sides = r#"{ "prefill": "next-prefill" }"#;
+    let canary = format!(r#"{{ "profiles": {sides}, "header": {{ "name": "x-canary" }} }}"#);
+    document.bindings[0].canary = serde_json::from_str(&canary).ok();
+    assert!(document.bindings[0].canary.is_some(), "{canary}");
+    let spec = AppliedSpec::validate_in(&document, &stages, &[]);
+    let engine = hosted(InProcess::new(spec.expect("a valid document")));
+    let lists = Lists::of(3, 3);
+    let classes = lists.every();
+    let first = lists.prefill_id(0);
+    let admits = |worker: &dyn Worker| worker_id(worker) != first;
+    let carried: &dyn HeaderRead = &[("x-canary", "on")];
+    let placed = |_| {
+        let request = PlaceRequest {
+            admits: Some(&admits),
+            headers: carried,
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        };
+        let placement = engine.place(&request).expect("a placement");
+        lists.places(&placement).0
+    };
+    let six: Vec<usize> = (0..6).map(placed).collect();
+    assert!(turn_about(&six), "{six:?}");
+    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+}
+
+/// A side is said to take no turn of a list where every binding its
+/// model's requests can take runs it under the crate's own rotation: the
+/// word is said ahead of the decision that finds the request's binding.
+/// Here a long prompt pairs under a prefill picker that keeps no order,
+/// and every other request under round robin on both sides. A pair of a
+/// long prompt whose rule takes no decode has that picker asked for its
+/// pick at the call's first decision, as under no word. A word said of the
+/// other binding's rotation there took the first prefill the stages kept,
+/// and asked that picker nothing.
+#[test]
+fn a_side_another_binding_of_its_model_picks_by_another_picker_is_said_no_word() {
+    let budgets = Budgets::default();
+    let told = Arc::clone(&budgets);
+    let mut stages = StageRegistry::builtin().asking_by_placing_calls();
+    let added = stages.picker("in-order", move || {
+        Box::new(InOrder {
+            heard: Heard::default(),
+            budgets: Arc::clone(&told),
+            panics: false,
+        })
+    });
+    added.expect("a free name");
+    let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    document.generation = 1;
+    let own = document.profiles.get("prefill");
+    let mut long = own.expect("the side's profile").clone();
+    long.pick = "in-order".into();
+    document.profiles.insert("long".to_owned(), long);
+    by_size(&mut document);
+    let spec = AppliedSpec::validate_in(&document, &stages, &[]);
+    let engine = hosted(InProcess::new(spec.expect("a valid document")));
+    let lists = Lists::of(3, 3);
+    let classes = lists.every();
+    let no_decode = |worker: &dyn Worker| {
+        let id = worker_id(worker);
+        (0..3).all(|place| lists.decode_id(place) != id)
+    };
+    let nobody = PlaceRequest {
+        admits: Some(&no_decode),
+        prompt: Prompt {
+            tokens: Some(LONG),
+            ..Prompt::NONE
+        },
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    assert!(engine.place(&nobody).is_err(), "nobody takes it");
+    assert_eq!(budgets.lock().len(), 1, "a pick at the first decision");
+    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use openai_protocol::model_card::ModelCard;
 use smg_worker::{
-    identity::basic::{WorkerType, NIXL_CONNECTOR},
+    identity::basic::{ConnectionMode, WorkerType, NIXL_CONNECTOR},
     test_support::no_health_check,
 };
 
@@ -835,6 +835,7 @@ fn hinted_image(url: &str, max_long_side_pixel: u32) -> MediaContentPart {
 fn hinted_video(url: &str, fps: Option<f64>, max_long_side_pixel: Option<u32>) -> MediaContentPart {
     MediaContentPart::VideoUrl {
         url: url.to_string().into(),
+        detail: None,
         uuid: None,
         fps,
         max_long_side_pixel,
@@ -1251,15 +1252,16 @@ fn a_hinted_request_pinned_to_sglang_keeps_the_router_pipeline() {
     assert_eq!(resolve(false), Some(MmProcessing::Worker));
 }
 
-/// A hinted image that sets its `detail` stays with the router's pipeline,
-/// which applies the detail a media reference has no field for: under
-/// `worker` placement it is preprocessed here (`hint_fallback`) even for a
-/// fleet that applies hints. `auto`, the default, is no detail of its own and
-/// forwards.
+/// A hinted image of a detail-resizing family that sets its `detail` stays with
+/// the router's pipeline, which applies the detail a media reference has no
+/// field for: under `worker` placement it is preprocessed here
+/// (`detail_fallback`) even for a fleet that applies hints. `auto`, the
+/// default, is no detail of its own and forwards.
 #[test]
 fn a_hinted_image_that_sets_its_detail_keeps_the_router_pipeline() {
     let components = components(MmProcessingMode::Worker);
-    let placeholders = image_and_video_placeholders();
+    let mut placeholders = image_and_video_placeholders();
+    placeholders.set_resizes_source_images(true);
     let fleet = registry_with(vec![
         applies_hints("grpc://127.0.0.1:9940"),
         applies_hints("grpc://127.0.0.1:9941"),
@@ -1284,6 +1286,204 @@ fn a_hinted_image_that_sets_its_detail_keeps_the_router_pipeline() {
             "{detail:?}"
         );
     }
+}
+
+/// For families whose spec resizes media by `detail`, a video or image with
+/// non-default `detail` (`low` / `high`) stays on the router pipeline for
+/// ordinary workers in both `auto` and `worker` modes (whether or not sizing
+/// hints like `fps` are present), while forwarding to SGLang `PreparedInput`
+/// encode pools that carry `ImageOption.detail`. Models without a spec
+/// (`worker_only`) and non-resizing families ignore `detail` and keep
+/// forwarding to capable workers; mixed encode pools retain forwarding for
+/// requests without `detail`.
+#[test]
+fn non_default_image_and_video_detail_respects_worker_transport_capability() {
+    let non_resizing = image_and_video_placeholders();
+    let mut resizing = image_and_video_placeholders();
+    resizing.set_resizes_source_images(true);
+    let worker_only = PlaceholderTokens::worker_only();
+
+    let vllm_fleet = registry_with(vec![
+        applies_hints("grpc://127.0.0.1:9940"),
+        applies_hints("grpc://127.0.0.1:9941"),
+    ]);
+    let sglang_encode: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9942")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Encode)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(no_health_check())
+            .label(MM_PROCESSOR_LABEL, "smg")
+            .build(),
+    );
+    let vllm_push_encode: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9943")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Encode)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .health_config(no_health_check())
+            .label(MM_PROCESSOR_LABEL, "inprocess")
+            .label("supports_ec_transfer", "true")
+            .build(),
+    );
+    let sglang_epd_fleet = registry_with(vec![Arc::clone(&sglang_encode)]);
+    let mixed_epd_fleet = registry_with(vec![sglang_encode, vllm_push_encode]);
+
+    let video = |detail, fps| {
+        plan(vec![MediaContentPart::VideoUrl {
+            url: "https://a/1.mp4".to_string().into(),
+            detail,
+            uuid: None,
+            fps,
+            max_long_side_pixel: None,
+        }])
+    };
+    let image = |detail| {
+        plan(vec![MediaContentPart::ImageUrl {
+            url: "https://a/1.png".to_string().into(),
+            detail,
+            uuid: None,
+            max_long_side_pixel: None,
+        }])
+    };
+
+    for mode in [MmProcessingMode::Auto, MmProcessingMode::Worker] {
+        let comp = components(mode);
+        // Ordinary vLLM workers have no `MediaRef.detail` field yet: for a
+        // detail-resizing spec, non-default detail on video (with or without
+        // fps) or image must stay on router.
+        for (p, expected) in [
+            (
+                video(Some(ImageDetail::High), Some(2.0)),
+                MmProcessing::Router,
+            ),
+            (video(Some(ImageDetail::Low), None), MmProcessing::Router),
+            (video(Some(ImageDetail::High), None), MmProcessing::Router),
+            (image(Some(ImageDetail::High)), MmProcessing::Router),
+            (video(Some(ImageDetail::Auto), None), MmProcessing::Worker),
+            (video(None, None), MmProcessing::Worker),
+        ] {
+            assert_eq!(
+                resolve_mm_processing(&comp, &vllm_fleet, MODEL, &p, &resizing).ok(),
+                Some(expected),
+                "vllm resizing mode={mode:?}"
+            );
+        }
+        // SGLang Managed EPD (`PreparedInput`) carries `ImageOption.detail` for
+        // unhinted images and videos in both `auto` and `worker` modes.
+        for p in [
+            video(Some(ImageDetail::High), None),
+            video(Some(ImageDetail::Low), None),
+            image(Some(ImageDetail::High)),
+        ] {
+            assert_eq!(
+                resolve_mm_processing(&comp, &sglang_epd_fleet, MODEL, &p, &resizing).ok(),
+                Some(MmProcessing::Worker),
+                "sglang epd mode={mode:?}"
+            );
+        }
+        // Models without a spec (`worker_only`) and non-resizing specs ignore
+        // `detail` on the router and must keep forwarding to capable workers
+        // rather than refusing or falling back.
+        for (label, ph) in [
+            ("worker_only", &worker_only),
+            ("non_resizing", &non_resizing),
+        ] {
+            for p in [
+                image(Some(ImageDetail::High)),
+                video(Some(ImageDetail::High), None),
+            ] {
+                assert_eq!(
+                    resolve_mm_processing(&comp, &vllm_fleet, MODEL, &p, ph),
+                    Ok(MmProcessing::Worker),
+                    "{label} mode={mode:?}"
+                );
+            }
+        }
+    }
+
+    // Mixed encode pools (`PreparedInput` + `Push` with EC transfer) keep
+    // forwarding requests without `detail` under `auto`, while falling back to
+    // the router when a resizing spec requires `detail` on every encoder.
+    let auto = components(MmProcessingMode::Auto);
+    assert_eq!(
+        resolve_mm_processing(&auto, &mixed_epd_fleet, MODEL, &image(None), &worker_only),
+        Ok(MmProcessing::Worker)
+    );
+    assert_eq!(
+        resolve_mm_processing(&auto, &mixed_epd_fleet, MODEL, &image(None), &resizing),
+        Ok(MmProcessing::Worker)
+    );
+    assert_eq!(
+        resolve_mm_processing(
+            &auto,
+            &mixed_epd_fleet,
+            MODEL,
+            &image(Some(ImageDetail::High)),
+            &resizing
+        ),
+        Ok(MmProcessing::Router)
+    );
+
+    // Unhinted non-default `detail` fallback emits `reason="detail_fallback"`
+    // under both `worker` and `auto` modes when the fleet would otherwise
+    // forward, while a non-uniform fleet under `auto` preserves `auto_mixed`.
+    for mode in [MmProcessingMode::Auto, MmProcessingMode::Worker] {
+        let comp = components(mode);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let resolved = metrics::with_local_recorder(&recorder, || {
+            resolve_mm_processing(
+                &comp,
+                &vllm_fleet,
+                MODEL,
+                &image(Some(ImageDetail::High)),
+                &resizing,
+            )
+        });
+        assert_eq!(resolved, Ok(MmProcessing::Router), "mode={mode:?}");
+        let rendered = handle.render();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.starts_with("smg_mm_processing_total{")
+                    && line.contains(r#"mode="router""#)
+                    && line.contains(r#"reason="detail_fallback""#)),
+            "mode={mode:?} metrics:\n{rendered}"
+        );
+    }
+    let mixed_vllm_fleet = registry_with(vec![
+        applies_hints("grpc://127.0.0.1:9944"),
+        worker(
+            "grpc://127.0.0.1:9945",
+            RuntimeType::Vllm,
+            ConnectionMode::Grpc,
+            &[],
+        ),
+    ]);
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let resolved = metrics::with_local_recorder(&recorder, || {
+        resolve_mm_processing(
+            &auto,
+            &mixed_vllm_fleet,
+            MODEL,
+            &image(Some(ImageDetail::High)),
+            &resizing,
+        )
+    });
+    assert_eq!(resolved, Ok(MmProcessing::Router));
+    let rendered = handle.render();
+    assert!(
+        rendered
+            .lines()
+            .any(|line| line.starts_with("smg_mm_processing_total{")
+                && line.contains(r#"mode="router""#)
+                && line.contains(r#"reason="auto_mixed""#)),
+        "mixed fleet metrics:\n{rendered}"
+    );
 }
 
 /// A hinted image of a family the engine's processor does not expand is
@@ -1852,6 +2052,7 @@ fn assemble_keeps_prompt_order_and_maps_modalities() {
         image_url("https://a/1.png"),
         MediaContentPart::VideoUrl {
             url: "data:video/mp4;base64,AAAA".to_string().into(),
+            detail: None,
             uuid: None,
             fps: None,
             max_long_side_pixel: None,

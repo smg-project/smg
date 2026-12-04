@@ -127,6 +127,22 @@ pub(crate) fn reads_demands(protocol: u32) -> bool {
     (DEMANDS_PROTOCOL..=PROTOCOL_VERSION).contains(&protocol)
 }
 
+/// The first protocol version whose frames state the profile a request
+/// names (`DecideRequest.named_profile`).
+const NAMES_PROTOCOL: u32 = 3;
+
+/// Whether a session welcomed on `protocol` reads the profile a frame's
+/// request names. It does from [`NAMES_PROTOCOL`] to the newest version
+/// this client offers. A controller of an older version reads no such
+/// field: its build takes no document that lets a request name its
+/// profile, and decides each request by its binding's own. So the placing
+/// call states a name over no such session, and the link takes the name
+/// off a frame an older session is about to take. [`Client::decide`] sends
+/// the frame its caller wrote.
+pub(crate) fn reads_names(protocol: u32) -> bool {
+    (NAMES_PROTOCOL..=PROTOCOL_VERSION).contains(&protocol)
+}
+
 type Stub = GrandCentralClient<InterceptedService<Channel, Principal>>;
 
 /// Why a call of the client failed.
@@ -203,6 +219,9 @@ pub enum Error {
     /// where its controller would not hold it
     /// ([`DecisionGuard::asked`](crate::tracking::decision_guard::DecisionGuard::asked)).
     /// The handle names `constraints.demands`. The link names `demands`.
+    ///
+    /// So is the profile a request names, where the name is longer than a
+    /// frame carries. The link names `named_profile`.
     #[error("an ask's {0} is out of its range in this protocol version")]
     OutOfRange(&'static str),
     /// A link's report queue was full: its session took no report for as
@@ -210,6 +229,10 @@ pub enum Error {
     /// queue held are lost with it ([`Link::queue_frame`]). A dial answers
     /// it too, where a veto said ahead of its session's welcome found no
     /// room to spare in that session's queue ([`Link::veto`]).
+    ///
+    /// A session ends under it too where its controller told more turns
+    /// ahead of their answers than the link keeps. The next session is
+    /// told every turn that stands again.
     #[error("the link's report queue was full")]
     FrameQueueFull,
     /// A watch was asked of a link with no session standing.
@@ -487,19 +510,20 @@ async fn ask_leader(stub: &mut Stub, wait: Duration) -> Result<LeaderInfo, Error
         .into_inner())
 }
 
-/// Dials as `gateway_id` and takes the floor from the peer's leader answer.
+/// Dials as `gateway_id` and takes the floor from the peer's leader answer,
+/// and the newest protocol version that answer offers.
 async fn dial_leader(
     dial: impl Future<Output = Result<Channel, tonic::transport::Error>>,
     gateway_id: &str,
     wait: Duration,
-) -> Result<(Stub, u64), Error> {
+) -> Result<(Stub, u64, u32), Error> {
     let principal = Principal::of(gateway_id)?;
     let channel = answered("the dial", wait, dial)
         .await?
         .map_err(Error::Connect)?;
     let mut stub = GrandCentralClient::with_interceptor(channel, principal);
-    let floor = ask_leader(&mut stub, wait).await?.term;
-    Ok((stub, floor))
+    let leader = ask_leader(&mut stub, wait).await?;
+    Ok((stub, leader.term, leader.protocol_max))
 }
 
 /// What the controller answered one ask.
@@ -841,7 +865,7 @@ impl Client {
         gateway_id: &str,
         wait: Duration,
     ) -> Result<Self, Error> {
-        let (mut stub, floor) = dial_leader(dial, gateway_id, wait).await?;
+        let (mut stub, floor, _) = dial_leader(dial, gateway_id, wait).await?;
         let (session, term) = Session::open(&mut stub, gateway_id, floor, wait).await?;
         Ok(Self {
             gateway_id: gateway_id.to_owned(),
@@ -917,9 +941,9 @@ impl Client {
     ///
     /// The client holds no frame to what its session's controller reads. A
     /// host states a hard demand (`DecideRequest.demands`) only where
-    /// [`Client::welcome`] chose protocol 2 or later. A controller of
-    /// protocol 1 reads none, and would decide the request among the
-    /// workers its demand rules out.
+    /// [`Client::welcome`] chose protocol 2 or later. A controller older
+    /// than that version reads none, and would decide the request among
+    /// the workers its demand rules out.
     ///
     /// An answer under a term below the floor is [`Error::BelowFloor`];
     /// one that is no answer to the ask is [`Error::NoDecision`]; a stream

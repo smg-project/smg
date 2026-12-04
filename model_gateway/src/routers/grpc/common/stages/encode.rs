@@ -36,7 +36,6 @@ use async_trait::async_trait;
 use axum::response::Response;
 use futures::future::try_join_all;
 use llm_multimodal::{ImageDetail, MediaContentPart};
-use rand::RngExt;
 use sha2::{Digest, Sha256};
 #[cfg(test)]
 use smg_grpc_client::sglang_managed::proto;
@@ -57,7 +56,11 @@ use smg_worker::{
 use tracing::error;
 use uuid::Uuid;
 
-use super::{helpers::bootstrap_rendezvous, pd_protocol::EncodeHandoff, PipelineStage};
+use super::{
+    helpers::{bootstrap_rendezvous, mint_room},
+    pd_protocol::{DpPlacement, EncodeHandoff},
+    PipelineStage,
+};
 #[cfg(test)]
 use crate::routers::grpc::context;
 use crate::routers::{
@@ -443,11 +446,10 @@ fn build_plan(
             ));
         }
 
-        // 63-bit room: no in-flight dedup, so a 2^31 space birthday-collides
-        // under load (silent embedding cross-wire). See the proto field doc.
-        let bootstrap_room = rand::rng().random_range(0..i64::MAX);
-
         let worker = &assignment.worker;
+        // The encoder and prefill use the same room for the embedding. Its
+        // residue sends a rank-aware assignment to the selected encoder.
+        let bootstrap_room = mint_room(DpPlacement::RoomResidue, worker, i64::MAX);
         let backend = backend_client_if_initialized(worker.as_ref())?;
         let (bootstrap_host, bootstrap_port) = bootstrap_rendezvous(
             worker.bootstrap_host(),
@@ -551,6 +553,7 @@ fn backend_name(client: &BackendClient) -> &'static str {
 
 /// Bounded handoff budget for E encode, P layout export, and D admission; once D is
 /// submitted, total decode duration (streaming or buffered) follows `--grpc-request-timeout-secs`.
+/// Grand Central's `tracking::lease::REMEMBERED_FOR` follows this budget: raise the two together.
 const PREPARED_INPUT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Maximum total media reference bytes accepted ahead of encoder dispatch (256 MiB encoder
@@ -612,7 +615,8 @@ pub(crate) fn plan_prepared_input(
     for part in plan.parts() {
         match part {
             MediaContentPart::ImageUrl { detail, .. }
-            | MediaContentPart::ImageBase64 { detail, .. } => details.push(*detail),
+            | MediaContentPart::ImageBase64 { detail, .. }
+            | MediaContentPart::VideoUrl { detail, .. } => details.push(*detail),
             MediaContentPart::AudioUrl { .. }
             | MediaContentPart::AudioBase64 { .. }
             | MediaContentPart::AudioData { .. } => {
@@ -671,6 +675,15 @@ pub(crate) fn plan_prepared_input(
         digests,
         deadline: Instant::now() + PREPARED_INPUT_TIMEOUT,
     }))
+}
+
+/// Convert a multimodal [`ImageDetail`] hint into the managed encoder wire enum.
+fn to_prepared_detail(detail: ImageDetail) -> PreparedDetail {
+    match detail {
+        ImageDetail::Low => PreparedDetail::Low,
+        ImageDetail::High => PreparedDetail::High,
+        ImageDetail::Auto => PreparedDetail::Auto,
+    }
 }
 
 /// Compute a deterministic SHA-256 routing digest for one media item and its OpenAI detail level.
@@ -766,15 +779,14 @@ impl PreparedInputPlan {
             .zip(self.details)
             .map(|(item, detail)| {
                 if item.modality == common_proto::Modality::Video as i32 {
-                    PreparedMedia::Video { url: item.url }
+                    PreparedMedia::Video {
+                        url: item.url,
+                        detail: detail.map(to_prepared_detail),
+                    }
                 } else {
                     PreparedMedia::Image {
                         url: item.url,
-                        detail: detail.map(|detail| match detail {
-                            ImageDetail::Low => PreparedDetail::Low,
-                            ImageDetail::High => PreparedDetail::High,
-                            ImageDetail::Auto => PreparedDetail::Auto,
-                        }),
+                        detail: detail.map(to_prepared_detail),
                     }
                 }
             });

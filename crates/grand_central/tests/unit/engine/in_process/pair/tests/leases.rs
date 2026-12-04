@@ -639,12 +639,12 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
             |_| None,
             |_| true,
             SessionCountedUnder::default,
+            None,
         );
         let outcome = super::super::decided(
             leasing.engine.loaded(),
             &leased.1,
             &mut leased.0,
-            None,
             None,
             now,
             |_| None,
@@ -653,6 +653,9 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
             SessionCountedUnder::default,
             &|_| None,
             false,
+            None,
+            (),
+            &|(), outcome| outcome,
         );
         assert!(outcome.lease.is_some(), "the leasing form issues its pick");
         assert_eq!(alone.picked(&decision), leasing.picked(&outcome.decision));
@@ -671,12 +674,12 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         |_| None,
         |_| true,
         SessionCountedUnder::default,
+        None,
     );
     let outcome = super::super::decided(
         leasing.engine.loaded(),
         &leased.1,
         &mut leased.0,
-        None,
         None,
         now,
         |_| None,
@@ -685,6 +688,9 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         SessionCountedUnder::default,
         &|_| None,
         false,
+        None,
+        (),
+        &|(), outcome| outcome,
     );
     assert_eq!(alone.picked(&first), leasing.picked(&outcome.decision));
     let (ours, theirs) = (target_at(&first, 0), target_at(&outcome.decision, 0));
@@ -713,12 +719,13 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         |_| None,
         |_| true,
         SessionCountedUnder::default,
+        None,
     );
-    let issued = super::super::decided(
+    let issued = decided_again(
         leasing.engine.loaded(),
         &leased.1,
         &mut leased.0,
-        Some((&held, &held)),
+        (&held, &held),
         None,
         call,
         |_| None,
@@ -744,6 +751,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         |_| None,
         |_| true,
         SessionCountedUnder::default,
+        None,
     ) {
         Decision::Shed(shed) => assert_eq!(
             (shed.reason, shed.emptied_by),
@@ -756,20 +764,40 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
     let mut refused = leasing.asks(&classes, true);
     refused.0.constraints.wire_modes = WireModes::ZMQ;
     for behind in [None, Some((&held, &held))] {
-        let declined = super::super::decided(
-            leasing.engine.loaded(),
-            &refused.1,
-            &mut refused.0,
-            behind,
-            None,
-            call,
-            |_| None,
-            overlap::no_list,
-            |_| true,
-            SessionCountedUnder::default,
-            &|_| None,
-            false,
-        );
+        let own = leasing.engine.loaded();
+        let (lists, request) = (&refused.1, &mut refused.0);
+        let declined = match behind {
+            None => super::super::decided(
+                own,
+                lists,
+                request,
+                None,
+                call,
+                |_| None,
+                overlap::no_list,
+                |_| true,
+                SessionCountedUnder::default,
+                &|_| None,
+                false,
+                None,
+                (),
+                &|(), outcome| outcome,
+            ),
+            Some(held) => decided_again(
+                own,
+                lists,
+                request,
+                held,
+                None,
+                call,
+                |_| None,
+                overlap::no_list,
+                |_| true,
+                SessionCountedUnder::default,
+                &|_| None,
+                false,
+            ),
+        };
         assert!(matches!(&declined.decision, Decision::Shed(shed) if shed.emptied_by == WIRES));
         assert!(declined.lease.is_none());
         assert_eq!(declined.decode_session, Session::NONE);
@@ -1714,6 +1742,82 @@ fn a_count_of_sends_takes_a_side_by_the_sides_own_word() {
             let told = side == Side::Prefill && kept != Some(RulePlaced::Untold);
             assert_eq!(counted, told, "{prefill:?}, {decode:?}: {side:?}");
         }
+    }
+}
+
+/// Under a document that turns an admission on beside a sessions rule that
+/// keeps its picks from the profile, the admissions' own count takes a
+/// side by the side's own word, where no count of sends takes it: a side
+/// the rule keeps, at its dispatch, the prefill in the prefills' count and
+/// the decode in the decodes'. No issue counts a kept decode. A side the
+/// stages hear of moves neither count of the admissions' own.
+#[test]
+fn the_admissions_own_count_takes_a_kept_side_at_its_dispatch() {
+    let document = PolicySpec::pair_presets("round_robin", "round_robin");
+    let mut document = document.expect("the pair presets");
+    let lines = serde_json::json!([
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 8 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 8 },
+    ]);
+    let written = serde_json::json!({
+        "enabled": true,
+        "lines": lines,
+        "queue_timeout_ms": 1000,
+        "queue_size": 8,
+        "retry_after_s": { "min": 1, "max": 2 },
+    });
+    let admission = serde_json::from_value(written).expect("a well-formed admission");
+    document.generation = 1;
+    document.admissions.insert("batch".to_owned(), admission);
+    let named = serde_json::from_value(serde_json::json!("batch"));
+    document.bindings[0].admission = Some(named.expect("an admission's name"));
+    document.view.headers = vec!["x-talk".to_owned()];
+    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    let catalog = StageRegistry::builtin().stating_priorities();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("a valid document");
+    let engine = spec.engine();
+    let admitted = engine.admitted().expect("an admission that is on");
+    // The sends the admissions' own counts hold of the prefill, worker 1,
+    // and of the first decode, worker 101.
+    let own = || {
+        let row = |id: u64| Candidate {
+            id: WorkerId(id),
+            ..Default::default()
+        };
+        [
+            admitted.untold_sent(0, &row(1)),
+            admitted.untold_sent(1, &row(101)),
+        ]
+    };
+    let kept = |word: Option<RulePlaced>| u32::from(word == Some(RulePlaced::Untold));
+    let words = [None, Some(RulePlaced::Told), Some(RulePlaced::Untold)];
+    for (prefill, decode) in words.into_iter().flat_map(|p| words.map(|d| (p, d))) {
+        let decision = placed(prefill, decode);
+        let before = own();
+        let issued = issue(engine, &facts(), &decision, LeaseId(9), false);
+        let (lease, session) = issued.expect("a pair's lease");
+        assert_eq!(own(), before, "{prefill:?}, {decode:?}: the issue");
+        let taken = first_target(&decision);
+        let held = HeldDecision {
+            decision: &decision,
+            lease: &lease,
+            index: 0,
+            target: &taken,
+            decode: HeldDecode {
+                session,
+                tokens: lease.tokens,
+                chars: lease.chars,
+                bytes: lease.bytes,
+                chosen: false,
+            },
+        };
+        tell(engine, &held, dispatched(Side::Prefill, 0));
+        let stepped = [before[0] + kept(prefill), before[1]];
+        assert_eq!(own(), stepped, "{prefill:?}, {decode:?}: the prefill");
+        tell(engine, &held, dispatched(Side::Decode, 0));
+        let stepped = [stepped[0], stepped[1] + kept(decode)];
+        assert_eq!(own(), stepped, "{prefill:?}, {decode:?}: the decode");
     }
 }
 

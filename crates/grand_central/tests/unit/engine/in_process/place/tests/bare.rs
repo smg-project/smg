@@ -8,9 +8,12 @@ use super::*;
 use crate::engine::{
     decision_engine::Decides,
     framework::AloneAsks,
-    in_process::single::{
-        self,
-        tests::{request, Asks},
+    in_process::{
+        hold::NoAsker,
+        single::{
+            self,
+            tests::{request, Asks},
+        },
     },
 };
 
@@ -123,6 +126,14 @@ pub(super) fn stated<'a>(members: &'a PublishedList, prompt: Prompt<'a>) -> Plac
     }
 }
 
+/// A prompt of `tokens`.
+pub(super) fn of_tokens(tokens: &[u32]) -> Prompt<'_> {
+    Prompt {
+        tokens: Some(tokens),
+        ..Prompt::NONE
+    }
+}
+
 /// A plain request of a place whose stages say they read of a request its
 /// seed and the instant alone is decided with no request made: its stages
 /// are handed the bare facts, in which a fact the request states stands at
@@ -212,8 +223,15 @@ fn the_bare_decision_is_the_made_requests_at_one_seed() {
                 let mut whole = loaded.made(&made);
                 whole.facts.seed = seed;
                 let mut said = None;
-                let decision =
-                    loaded.decide_made(&made, Some(&made), &mut whole, own, now, &mut said);
+                let decision = loaded.decide_made(
+                    &made,
+                    Some(&made),
+                    NoAsker,
+                    &mut whole,
+                    own,
+                    now,
+                    &mut said,
+                );
                 assert!(said.is_none(), "no shadow");
                 let whole = single::issued(loaded, decision, &whole, now);
 

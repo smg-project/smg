@@ -47,7 +47,8 @@ use smg_worker::load::state::LoadSnapshot;
 use super::{
     overlap,
     pair::{
-        issued, listed, not_decided, said_apart, stamp, tried_engines, Buffers, PairLists, BUFFERS,
+        count_sides, issued, listed, not_decided, said_apart, sides_under, stamp, tried_engines,
+        Buffers, PairLists, Room, SidesSaid, BUFFERS,
     },
     signals, single, InProcess, LendsLists, Loaded, PoolMembers, WorkerLists,
 };
@@ -62,9 +63,13 @@ use crate::{
         },
         decision_engine::{DecideOutcome, DecisionRefused, Request},
         demands::{Demands, UnmetDemand},
-        framework::{EncodeItems, EncodePlaced, EncodePool, EncoderFacts, PairPools},
+        explain::shadow::Shadowed,
+        framework::{
+            admission::{DECODES, FIRST},
+            EncodeItems, EncodePlaced, EncodePool, EncoderFacts, PairPools,
+        },
         in_process::lists::LentList,
-        records::{HeldCells, Live, PoolRecords},
+        records::{with_shadow::Lends, HeldCells, Live, PoolRecords},
         view::{AffinityFacts, Constraints, Phase, RequestFacts, Session, SessionCountedUnder},
         TokenKey,
     },
@@ -271,6 +276,13 @@ impl EncodeLists<'_> {
     /// A request held to wires is not declined here: that entry tests the
     /// lists' wires ahead of this call. The decision itself leaves out an
     /// encoder dialed on none of them.
+    ///
+    /// Under a document that turns an admission on, the request is asked
+    /// of its binding's admission ahead of the decision, as a pair is at
+    /// its lists' own decision ([`PairLists::decide`]). No call says here
+    /// that it decides again, so each call is charged and judged once. A
+    /// request that a limit in `enforce` refuses is answered with the
+    /// limits' shed, and `placed` is left empty.
     pub fn decide(
         &self,
         engine: &InProcess,
@@ -282,6 +294,15 @@ impl EncodeLists<'_> {
     ) -> Decision {
         let document = engine.in_force();
         let engine = engine.under(&document);
+        // The decision below asks no admission, and declines no request
+        // ahead of its pass: the ask stands here.
+        if engine.document.admits {
+            let refused = asked_of_its_admission(engine, self, request, None, loads, None, now);
+            if let Some(refused) = refused {
+                placed.clear();
+                return refused;
+            }
+        }
         let sides = self.asked(engine);
         // No maker names an entry in a tree here: no tree is asked for.
         self.decide_over::<false>(
@@ -297,6 +318,7 @@ impl EncodeLists<'_> {
             |_| true,
             |_| true,
             SessionCountedUnder::default,
+            None,
         )
     }
 
@@ -464,6 +486,29 @@ impl EncodeLists<'_> {
     /// it under no name: an item goes by its side's policy, whatever the
     /// request's key. Every entry hands its maker's word, and the lists' own
     /// decision, which holds no maker, the key's own text ([`Self::decide`]).
+    ///
+    /// `room` is what an entry lends for its pair's side shadows
+    /// ([`Room`]). Each side's shadow is then asked right behind the
+    /// engine's pass, under the constraints the pass decided its pair
+    /// under, which the pass's own buffers keep ([`sides_under`]). The pass
+    /// is handed nothing for it. What each said is left in the room. An
+    /// entry that lends none asks none, and pays one test of its room.
+    ///
+    /// The shadows are held against the pass's answer. Where a key finds no
+    /// encoder behind its pair's pick, that answer is the key's shed, and
+    /// each side that is due is said as skipped, as beside a pair that was
+    /// shed.
+    ///
+    /// An answer made ahead of the pass's pair decision asks no side's
+    /// shadow, as a pair's refusal ahead of its profiles asks none: a
+    /// decline or a shed of the encode side, a hard demand that left a side
+    /// nobody, and what these lists hand to their pair's own decision to
+    /// refuse (a subset hint, or places or a mask of the request's own).
+    /// A limit stands among them. Over a list of the pair that holds no
+    /// worker, an encode request that states a subset hint, places or a
+    /// mask of its own, or a hard demand that leaves a side nobody, is
+    /// answered as its pair alone and counts no side. A pair's own request
+    /// there counts each side as skipped.
     #[expect(
         clippy::too_many_arguments,
         reason = "a pair's inputs and the encode side's"
@@ -482,23 +527,21 @@ impl EncodeLists<'_> {
         sends_to: impl Fn(&Target) -> bool,
         sends_to_encoder: impl Fn(u32) -> bool,
         counted: impl FnOnce() -> SessionCountedUnder,
+        mut room: Option<Room<'_, '_>>,
     ) -> Decision {
         let (spec, clock) = (&engine.document.spec, &engine.clock);
+        // The engine as its pair's side shadows take it: the name stands
+        // for the document's engine inside the decision below.
+        let loaded = engine;
         let pair = &self.pair;
         // A hard demand is judged below for each side of the pair that it
         // holds, and kept by the pass for the encoders. What these lists do
         // not decide beside it is the pair's to answer: a subset hint, and
         // places or a mask of the request's own.
         let demanded = !request.constraints.demands.is_none();
-        if not_decided(&request.constraints).is_some() {
-            let undemanding = Constraints {
-                demands: Demands::default(),
-                ..request.constraints
-            };
-            if !demanded || not_decided(&undemanding).is_some() {
-                placed.clear();
-                return pair.decide_over(engine, (prefill, decode), loads, now, request, None);
-            }
+        if left_to_its_pair(&request.constraints) {
+            placed.clear();
+            return pair.decide_over(engine, (prefill, decode), loads, now, request, None);
         }
         // The name each side of the pair reads the count of the key's
         // requests under, as a pair's own decision names it. It is the one
@@ -563,7 +606,8 @@ impl EncodeLists<'_> {
             // veto beside any. A request the encode side lays no pass for
             // is its pair's alone ([`EncodeItems::lays_a_pass`]): it runs
             // no stage of the encode profile, and is asked the pair's word.
-            // The engine asks which only where a binding answers. The word
+            // The engine asks which only where a binding answers: the one
+            // the request takes, as its decision finds it. The word
             // the lists were asked under is kept for the encoders, which
             // are written behind the host's admission. A request the pass
             // may spread is read from the objects all the same: it states
@@ -571,7 +615,7 @@ impl EncodeLists<'_> {
             // spread takes the encoders by their count of requests under
             // every profile, and a row filled so states no count.
             let laid = || items.lays_a_pass(facts.media.holds_pixels());
-            let stands = spec.engine().rows_stand_under(facts.model, laid);
+            let stands = spec.engine().rows_stand_under(facts, laid);
             let mut asked_under = 0;
             let prepared =
                 |of: &EncoderFacts| of.handoff == crate::store::EncodeHandoff::PreparedInput;
@@ -631,13 +675,15 @@ impl EncodeLists<'_> {
             // the places they left. Under a document a stage of which reads
             // a named signal, each of the three sides that reads one is
             // lent its list's cells for this call. A document that asks
-            // neither leaves by the one test with nothing made, and what
-            // follows is then a request's path as it stood under any
-            // document.
+            // neither and names no admission that is on leaves by the one
+            // test with nothing made, and what follows is then a request's
+            // path as it stood under any document.
             let held;
             let lent = if engine.document.asks_ahead {
                 // A document that asks a word ahead and lists no label
-                // reads a named signal: that one is asked no second word.
+                // reads a named signal, or names an admission that is on.
+                // Neither is asked a second word: a side that reads no
+                // signal is lent nothing.
                 let labelled = engine.document.holds_labels;
                 held = if labelled && prefill.asks_ahead(spec, facts.model, Phase::Prefill) {
                     let carries = !items.keys.is_empty();
@@ -766,10 +812,26 @@ impl EncodeLists<'_> {
                 };
                 let mut placed = placed.borrow_mut();
                 let (engine, placed) = (spec.engine(), &mut **placed);
-                engine.decide_encode_pair_judged(
+                let decision = engine.decide_encode_pair_judged(
                     facts, &pool, pools, encode, items, prefill_cx, decode_cx, encode_cx, unmet,
                     scratch, placed,
-                )
+                );
+                // An entry that lent room for its pair's side shadows: each
+                // is asked here, right behind the pass, under the
+                // constraints the pass decided its pair under and on the
+                // scratch as that decision left it. What each said is left
+                // in the room. A pass that decided no pair asks none.
+                if let Some((said, lends)) = room.as_mut() {
+                    let sides = (prefill_cx, decode_cx);
+                    let asked = scratch.beside_encode_pair(sides, |cx, decode_cx, scratch| {
+                        let (request, sides) = ((facts, *lends), (cx, decode_cx));
+                        sides_under(loaded, request, sides, &pool, pools, &decision, scratch)
+                    });
+                    if let Some(asked) = asked {
+                        **said = asked;
+                    }
+                }
+                decision
             };
             // Behind the pick, each side's record keeps where the prompt
             // went, as behind a pair's: nowhere, where the request's caller
@@ -870,6 +932,15 @@ impl InProcess {
     /// where the list holds encoders and none of them is. A request with
     /// no item reads no encoder's wire.
     ///
+    /// Under a document whose binding names a shadow for a side of the
+    /// pair, that side's shadow is asked once, behind the decision, and
+    /// counted under its side as beside a pair's first decision
+    /// ([`Self::shadow_counts`]): once for each decision the pair's
+    /// profiles made. A side's shadow reads the workers its live side
+    /// read. Where an item then finds no encoder the request is turned
+    /// away, and each such side is counted as skipped, as beside a pair
+    /// that was shed.
+    ///
     /// A request that states the later decode is declined under
     /// `decode-later` where it asks images of its decode
     /// ([`EncodeItems::decode_images`]), and where it carries references
@@ -898,7 +969,7 @@ impl InProcess {
     ) -> Result<(DecideOutcome, bool), DecisionRefused> {
         let document = self.in_force();
         self.under(&document)
-            .decide_encode_at(maker, items, placed, clock)
+            .decide_encode_at(maker, items, placed, clock, None)
     }
 }
 
@@ -907,13 +978,27 @@ impl Loaded<'_, '_> {
     /// lease is issued, no id is taken and no stage is told. For a host
     /// that files a pick's lease itself, as [`Self::decide_without_lease`]
     /// is for a single request and for a pair, under the document this
-    /// value holds. The wires' test stands in it.
+    /// value holds. The wires' test stands in it. Under a document that
+    /// turns an admission on, the request is asked of its admission ahead
+    /// of the decision, at each call ([`asked_of_its_admission`]).
     ///
     /// It hands its maker's word of where a key's requests are counted, as
     /// the entry that issues a lease does. Under a document that reads the
     /// count each side's records carry it, and an encoder's carry none. A
     /// host that serves no request counts by the leases it holds on file
     /// ([`RequestMaker::session_counted_under`]).
+    ///
+    /// `sides` is the room its caller lends for what the pair's sides'
+    /// shadows say beside the request's first decision. Under a document
+    /// that names a shadow, each side of the pair whose binding names one
+    /// is decided once more by it, right behind the engine's pass
+    /// ([`decide`]), and what the two said is left there, the prefill's
+    /// word then the decode's. They are counted nowhere here: the caller
+    /// counts them once its own filing of the pick's leases stands, and a
+    /// shed's all the same ([`Self::count_sides`]). A pass that ends ahead
+    /// of its pair leaves the room as it found it, and so does every
+    /// request under a document that names no shadow, which pays one test
+    /// of that word. A caller that lends none has no side asked.
     ///
     /// # Errors
     ///
@@ -931,15 +1016,37 @@ impl Loaded<'_, '_> {
         items: EncodeItems<'_>,
         placed: &mut EncodePlaced,
         now: Instant,
+        sides: Option<&mut [Option<Shadowed>; 2]>,
     ) -> Result<Decision, DecisionRefused> {
         self.over_three(maker, placed, |lists, request, loads, placed| {
             let sends_to = |target: &_| maker.sends_to(target);
             let encoder = |place| maker.sends_to_encoder(place);
             let token_key = |page| maker.token_key(page);
             let counted = || maker.session_counted_under();
+            // The room for the sides' shadows is the caller's, lent on
+            // under a document that names a shadow, with what the request
+            // lends a side's shadow profile.
+            let spec = &self.document.spec;
+            let lends: Lends<'_> = &|shadow| maker.shadow_ring(spec, shadow);
+            // The decision below asks no admission: a first decision is
+            // asked here, as a pair's is at this thread's entry.
+            if self.document.admits {
+                // The ask reads a copy: the decision's own items are
+                // lent to no call, and stay where the pass keeps them.
+                let copy = items;
+                let asked = Some(&copy);
+                let refused = asked_of_its_admission(self, lists, request, asked, loads, None, now);
+                if let Some(refused) = refused {
+                    placed.clear();
+                    return refused;
+                }
+            }
+            let room = sides
+                .filter(|_| self.document.any_shadow)
+                .map(|said| (said, lends));
             decide(
                 self, lists, request, items, loads, placed, now, token_key, sends_to, encoder,
-                counted,
+                counted, room,
             )
         })
     }
@@ -947,12 +1054,18 @@ impl Loaded<'_, '_> {
     /// [`InProcess::decide_encode_at`] under the document this value
     /// holds: for a caller that reads that document further behind the
     /// decision, as the call that places a request does.
+    ///
+    /// `late` is the request as the engine's own call made it, which names
+    /// its call: the request is asked of its admission at that call's
+    /// first ask alone ([`asked_of_its_admission`]). A host's own maker
+    /// hands none, and its decision is asked.
     pub(super) fn decide_encode_at(
         self,
         maker: &impl LendsLists,
         items: EncodeItems<'_>,
         placed: &mut EncodePlaced,
         clock: impl FnOnce() -> Instant,
+        late: Option<&super::place::Made<'_, '_>>,
     ) -> Result<(DecideOutcome, bool), DecisionRefused> {
         self.over_three(maker, placed, |lists, request, loads, placed| {
             let later = request.constraints.decode_later;
@@ -960,6 +1073,8 @@ impl Loaded<'_, '_> {
             let encoder = |place| maker.sends_to_encoder(place);
             let token_key = |page| maker.token_key(page);
             let counted = || maker.session_counted_under();
+            let spec = &self.document.spec;
+            let lends = |shadow| maker.shadow_ring(spec, shadow);
             let decided = decided(
                 self,
                 lists,
@@ -972,6 +1087,8 @@ impl Loaded<'_, '_> {
                 sends_to,
                 encoder,
                 counted,
+                &lends,
+                late,
             );
             (decided, later)
         })
@@ -1066,6 +1183,7 @@ pub(super) fn decide<'p>(
     sends_to: impl Fn(&Target) -> bool,
     sends_to_encoder: impl Fn(u32) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
+    room: Option<Room<'_, '_>>,
 ) -> Decision {
     // The engine's own value of each of the pair's lists, asked of the
     // list's cell once. The encoders' is asked where it is read: here
@@ -1073,32 +1191,15 @@ pub(super) fn decide<'p>(
     // wires, and else where their rows are written.
     let sides = lists.asked(own);
     let mut encoders = None;
-    let wires = request.constraints.wire_modes;
-    if !wires.is_empty() {
-        let (prefill, decode) = sides;
-        // The pair's two lists are their host's to hand on the request's
-        // wires: every worker of both is dialed on one.
-        let mut on_wires = wires.contains(prefill.wires().union(decode.wires()));
-        if on_wires && !items.keys.is_empty() {
-            // The encoders are held to less: the decision leaves out each
-            // one dialed on no stated wire, so the list answers where one
-            // of its encoders is dialed on one. A list of no encoder is
-            // the encode side's own gap.
-            let asked = own.members_of(lists.encoders);
-            let theirs = asked.wires();
-            on_wires = theirs.is_empty() || theirs.intersects(wires);
-            encoders = Some(asked);
-        }
+    if !request.constraints.wire_modes.is_empty() {
+        let (on_wires, asked) = on_its_wires(own, lists, sides, &items, &request.constraints);
+        encoders = asked;
         if !on_wires {
             placed.clear();
             return single::declined(own, request, WIRES);
         }
     }
-    // A decode asked again takes no items: it reads no image fact, and it
-    // holds the decode to the whole demand, the media's part with it.
-    let images = items.holds_decode_to_images(request.facts.media.holds_pixels());
-    let cx = &request.constraints;
-    if cx.decode_later && (images || splits(&items, cx.demands)) {
+    if held_from_a_later_decode(request, &items) {
         placed.clear();
         return single::declined(own, request, DECODE_LATER);
     }
@@ -1120,6 +1221,7 @@ pub(super) fn decide<'p>(
             sends_to,
             sends_to_encoder,
             counted,
+            room,
         );
     }
     lists.decide_over::<false>(
@@ -1135,7 +1237,185 @@ pub(super) fn decide<'p>(
         sends_to,
         sends_to_encoder,
         counted,
+        room,
     )
+}
+
+/// Whether these lists leave a request of `cx` to its pair: it states a
+/// subset hint, or places or a mask of its own, with no hard demand that
+/// these lists decide beside them. Its pair's own decision answers such a
+/// request ([`PairLists::decide_over`]), and asks its admission too.
+///
+/// In line at its callers: the decision's pass keeps the rows it had.
+#[inline(always)]
+fn left_to_its_pair(cx: &Constraints<'_>) -> bool {
+    if not_decided(cx).is_none() {
+        return false;
+    }
+    let undemanding = Constraints {
+        demands: Demands::default(),
+        ..*cx
+    };
+    cx.demands.is_none() || not_decided(&undemanding).is_some()
+}
+
+/// The wires' test of an encode request whose constraints `cx` state
+/// wires, over its lists: whether every worker of its pair's two lists is
+/// dialed on one of them and, where it carries an item, its encoders'
+/// list holds no encoder at all or one dialed on a stated wire. With the
+/// answer comes the engine's value of the encoders' list, where the test
+/// asked it of its cell.
+///
+/// A request that fails the test is declined under the wires' name
+/// ([`decide`]), and is asked nothing of its admission
+/// ([`asked_of_its_admission`]): one function is both tests. In line at
+/// both: the decision lends its items to no call.
+#[inline(always)]
+fn on_its_wires<'m>(
+    own: Loaded<'_, '_>,
+    lists: &EncodeLists<'m>,
+    (prefill, decode): (&PoolMembers, &PoolMembers),
+    items: &EncodeItems<'_>,
+    cx: &Constraints<'_>,
+) -> (bool, Option<&'m PoolMembers>) {
+    let wires = cx.wire_modes;
+    // The pair's two lists are their host's to hand on the request's
+    // wires: every worker of both is dialed on one.
+    let on_wires = wires.contains(prefill.wires().union(decode.wires()));
+    if !on_wires || items.keys.is_empty() {
+        return (on_wires, None);
+    }
+    // The encoders are held to less: the decision leaves out each one
+    // dialed on no stated wire, so the list answers where one of its
+    // encoders is dialed on one. A list of no encoder is the encode
+    // side's own gap.
+    let asked = own.members_of(lists.encoders);
+    let theirs = asked.wires();
+    (theirs.is_empty() || theirs.intersects(wires), Some(asked))
+}
+
+/// Whether an encode request that states the later decode is declined for
+/// it ([`DECODE_LATER`]): its items hold its decode to the ones that take
+/// images, or its hard demand names its media ([`splits`]). The test
+/// reads the request's own facts and no list.
+///
+/// A request it declines is asked nothing of its admission
+/// ([`asked_of_its_admission`]): one function is both tests. In line at
+/// both: the decision lends its items to no call.
+#[inline(always)]
+fn held_from_a_later_decode(request: &Request<'_>, items: &EncodeItems<'_>) -> bool {
+    // A decode asked again takes no items: it reads no image fact, and it
+    // holds the decode to the whole demand, the media's part with it.
+    let images = items.holds_decode_to_images(request.facts.media.holds_pixels());
+    let cx = &request.constraints;
+    cx.decode_later && (images || splits(items, cx.demands))
+}
+
+/// What an encode request is asked of its admission ahead of its decision,
+/// at its call's first ask: what a pair is asked there, over the lists of
+/// its prefills and of its decodes. A request with an item is a request of
+/// its binding's admission as its pair is. Every entry of an encode
+/// request makes this call ahead of its decision: the one that issues a
+/// lease ([`decided`]), the one that issues none
+/// ([`Loaded::decide_encode_without_lease`]) and the lists' own
+/// ([`EncodeLists::decide`]). So a request is charged and judged once by
+/// whichever call decides it.
+///
+/// Two requests are asked nothing here. One is a request that these lists
+/// leave to its pair ([`left_to_its_pair`]): the pair's own decision asks
+/// it. The other is a request that its entry's decision declines ahead of
+/// its pass, for its wires or for the later decode ([`on_its_wires`],
+/// [`held_from_a_later_decode`]). Such a request is its host's to place,
+/// and is neither charged nor judged, as a pair declined for its wires is
+/// not ([`admitted::pair`](super::admitted::pair)). `declined_by` are the
+/// request's items at an entry whose decision makes those two tests
+/// ([`decide`]), and none at the lists' own decision, which declines
+/// nobody so.
+///
+/// A request whose binding is of another plan is asked all the same. The
+/// ask reads the admission by the request's model and phase, whatever
+/// plan the binding states, as a pair's ask does. Its limits charge such
+/// a request and its `log-only` lines count it. Lines under `enforce`
+/// take no step here, so no hold takes it. Its decision then declines it
+/// under the binding's name
+/// ([`BINDING`](crate::engine::decision::BINDING)). A limit in `enforce`
+/// with no room answers it the limits' shed ahead of that decline.
+///
+/// The limits come first
+/// ([`admitted::charge`](super::admitted::charge)). The answer is the shed
+/// of a request that a limit in `enforce` refuses, and its judge is not
+/// asked. `None` for a request that goes on.
+///
+/// Then the judge ([`admitted::judge`](super::admitted::judge)). Under
+/// `log-only` the request is judged and counted, and is decided at once
+/// whatever the answer. Its lines read the pools of its pair's two sides.
+/// No line reads its encoders' pool: the validator refuses a line of the
+/// `encode` side.
+///
+/// An admission that keeps a booking under `log-only`, one at a `share`
+/// under 1, is not judged by that call: the judge answers its lines, for
+/// a road that keeps the booking. No lease that these entries issue ends
+/// a booking yet. So the request takes the admission's step here
+/// ([`hold::step`](super::hold::step)) and its booking ends at once, as a
+/// pair's does at an entry that issues no lease
+/// ([`admitted::pair_unleased`](super::admitted::pair_unleased)). It is
+/// counted against the room that the kept bookings leave, and no part of
+/// it stays booked. The step is handed no asker's word: under `log-only`
+/// it takes no ticket back. A controller's engine is built at the whole
+/// `share`, so no request of its takes this step.
+///
+/// Three lists with no item that the placing call places are not asked
+/// here: they are placed as their pair
+/// (`place::encode::three`), and the pair's
+/// own road keeps such a request's booking under its lease, as a pair's.
+///
+/// No admission holds a request under the plan `epd`. This road issues no
+/// ticket, and the validator refuses `mode: enforce` beside a line there.
+/// So the pair's holding road has no twin here, and a request of a band
+/// that another model's admission holds is charged here all the same.
+///
+/// Out of line and cold: a document that turns no admission on runs none
+/// of it.
+#[cold]
+#[inline(never)]
+fn asked_of_its_admission(
+    own: Loaded<'_, '_>,
+    lists: &EncodeLists<'_>,
+    request: &Request<'_>,
+    declined_by: Option<&EncodeItems<'_>>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    late: Option<&super::place::Made<'_, '_>>,
+    now: Instant,
+) -> Option<Decision> {
+    let cx = &request.constraints;
+    if !super::place::first_ask(late) || left_to_its_pair(cx) {
+        return None;
+    }
+    let (prefill, decode) = lists.asked(own);
+    if let Some(items) = declined_by {
+        let stated = !cx.wire_modes.is_empty();
+        let off_wires = stated && !on_its_wires(own, lists, (prefill, decode), items, cx).0;
+        if off_wires || held_from_a_later_decode(request, items) {
+            return None;
+        }
+    }
+    let (facts, on) = (&request.facts, FIRST | DECODES);
+    if own.document.charges {
+        let stated = super::place::body_tokens(late);
+        // No asker's word: this road issues no ticket.
+        let refused = super::admitted::charge(own, facts, stated, on, late, None, now);
+        if refused.is_some() {
+            return refused;
+        }
+    }
+    let lines = super::admitted::judge(own, facts, &[prefill, decode], loads, now);
+    if let Some(lines) = lines.filter(|lines| !lines.hold().enforce) {
+        // The booking ends at this value's drop.
+        drop(super::hold::step(
+            own, lines, facts, on, None, None, now, true,
+        ));
+    }
+    None
 }
 
 /// One decision of an encode request by `own`, the engine of a gateway's
@@ -1145,9 +1425,29 @@ pub(super) fn decide<'p>(
 /// nothing for an encoder: no stage is told of one. A decision that picks
 /// no pair issues nothing. `sends_to` and `sends_to_encoder` are handed to
 /// [`decide`] as they stand.
+///
+/// Under a document that names a shadow, the decision is lent room for
+/// what each side's shadow of its pair says beside it ([`SidesSaid`]),
+/// with what the request lends such a shadow (`lends`), and each word is
+/// counted under its side ahead of the issue ([`count_sides`]), as beside
+/// a pair's first decision ([`super::pair::decided`]). A document that
+/// names none pays the test of that word here, the hand-on of what the
+/// request lends, and one test of the room behind the pass, and no call.
+/// The pass itself writes its word of the pair for every request: one
+/// byte pair at its start and one where it decides the pair.
+///
+/// Under a document that names an admission that is on, the request is
+/// asked of its admission ahead of the decision
+/// ([`asked_of_its_admission`]). `late` is the request as the engine's own
+/// call made it. One test of the document's word stands here for it: a
+/// document that turns no admission on runs no instruction of the ask.
+/// Its pass still pays for the place of that call, in the moves that
+/// keep its values where a call leaves them. A request its admission
+/// refuses is answered ahead of its shadows: none is asked, and none is
+/// counted.
 #[expect(
     clippy::too_many_arguments,
-    reason = "an encode request's inputs, and where its caller sends it"
+    reason = "an encode request's inputs, where its caller sends it and its call's request"
 )]
 pub(super) fn decided<'p>(
     own: Loaded<'_, '_>,
@@ -1161,7 +1461,24 @@ pub(super) fn decided<'p>(
     sends_to: impl Fn(&Target) -> bool,
     sends_to_encoder: impl Fn(u32) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
+    lends: Lends<'_>,
+    late: Option<&super::place::Made<'_, '_>>,
 ) -> DecideOutcome {
+    if own.document.admits {
+        // The ask reads a copy: the decision's own items are lent to no
+        // call, and stay where the pass keeps them.
+        let copy = items;
+        let asked = Some(&copy);
+        let refused = asked_of_its_admission(own, lists, request, asked, loads, late, now);
+        if let Some(refused) = refused {
+            // Answered as a pair's refusal is: no lease, and no encoder.
+            placed.clear();
+            return issued(own, request, refused, None, now, false);
+        }
+    }
+    let shadowed = own.document.any_shadow;
+    let mut said: SidesSaid = [None; 2];
+    let room = shadowed.then_some((&mut said, lends));
     let decision = decide(
         own,
         lists,
@@ -1174,7 +1491,11 @@ pub(super) fn decided<'p>(
         sends_to,
         sends_to_encoder,
         counted,
+        room,
     );
+    if shadowed {
+        count_sides(own, said, false);
+    }
     // An encode request's pair always takes its lease.
     issued(own, request, decision, None, now, true)
 }

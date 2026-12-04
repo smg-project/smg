@@ -55,8 +55,10 @@ pub mod registry;
 pub mod ripple;
 pub mod sarashina;
 pub mod seed_oss;
+pub mod step5;
 pub mod steptml;
 pub mod xlam;
+pub mod zaya;
 
 pub use command::command;
 pub use deepseek_v3::deepseek_v3;
@@ -81,7 +83,7 @@ pub use json::json;
 pub use k2_horizon::k2_horizon;
 pub use kimi_k2::{kimi, kimi_k2};
 pub use kimi_k3::kimi_k3;
-pub use lfm2_5::lfm2_5;
+pub use lfm2_5::{lfm2_5, lfm2_5_quoted};
 pub use ling::ling;
 pub use llama4::llama4;
 pub use llama_nemotron::llama_nemotron;
@@ -103,8 +105,10 @@ pub use registry::{
 pub use ripple::ripple;
 pub use sarashina::sarashina;
 pub use seed_oss::seed_oss;
+pub use step5::step5;
 pub use steptml::steptml;
 pub use xlam::xlam;
+pub use zaya::zaya;
 
 /// The parts of its chat template's layout a registry table that thinks carries: the thought
 /// closed by `close`, `after` written after the close before the content or the first call

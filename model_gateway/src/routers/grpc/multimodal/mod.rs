@@ -259,8 +259,10 @@ pub(crate) fn is_request_media_fault(error: &anyhow::Error) -> bool {
 /// chain names the hub's address. The response is left retryable: nothing of
 /// the model is kept from the failed attempt, so the next request resolves
 /// the checkpoint again (unlike a media host's transient fault, which the
-/// same host would repeat). The cause (the file, the hub's answer) is for the
-/// log at the call site. `None` for any other failure.
+/// same host would repeat); a passing fault of the hub may clear by then, but
+/// a file the hub announces above the fetch ceiling is refused the same way on
+/// every try. The cause (the file, the hub's answer) is for the log at the
+/// call site. `None` for any other failure.
 pub(crate) fn config_unavailable_response(error: &anyhow::Error) -> Option<Response> {
     HubFetchError::is(error).then(|| {
         error::bad_gateway(
