@@ -4194,7 +4194,7 @@ So do the encode pass's own stages, which name the shed of an encode request who
 What a worker states for the other demands crosses already **[built]**: a registration states it and the log's row tells it, so a standby and a watcher hold it.
 A worker that a controller finds states two of those facts by its own word **[built]**: whether it processes media by reference, and whether by the gateway's own pipeline.
 The controller reads both of the worker's runtime, its wire and its `mm_processor` label, by the worker crate's rule.
-A gateway's own selection reads a worker by the same rule, which its own file states: the rule stands in two places.
+A gateway's own selection reads a worker by the same rule: its file calls the worker crate's two functions.
 A worker whose row states none meets no demand for media by reference or for a way to decide a constraint, and it takes a request of any size.
 It meets a demand for a runtime by its row's wire number alone (`WorkerRow.wire_number`).
 
