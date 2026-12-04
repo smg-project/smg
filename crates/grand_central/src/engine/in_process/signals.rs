@@ -273,6 +273,10 @@ pub(super) fn lend<M: RequestMaker + ?Sized>(
         },
         ..*request
     };
+    // The binding the labels' road lent the request goes on with the
+    // copy: the word names the facts it was stated for, and the copy's
+    // are others.
+    let _lending = spec.engine().lend_on(&request.facts, &lent.facts);
     let decision = own.decide_with_loads(&mut lent, members, maker, late, loads, now, said);
     hand_back(request, &lent);
     decision

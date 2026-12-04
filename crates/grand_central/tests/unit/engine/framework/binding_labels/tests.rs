@@ -112,17 +112,22 @@ fn a_models_requests_can_be_held_where_a_binding_they_can_take_lists_a_label() {
     assert_eq!(held, [true, false, true]);
 }
 
-/// The labels' road asks a request's mask with the word that lends the
-/// binding found to a copy of the request. Where a fact of the request
-/// chooses among a model's bindings the word names that binding, whether
-/// it lists a label or not, and a decision's lookup reads it off the
-/// copy's facts: it answers the binding and the profile that the lookup
-/// by the request's own facts answers. So does the word under a document
-/// of more bindings that name an id than the engine walks. A request no
-/// binding takes is lent none, and under a document the engine walks no
-/// request is. The facts print a short word in the binding's place.
+/// The labels' road asks a request's mask with the place of the binding
+/// found, and states that place for the decision it makes next. Where a
+/// fact of the request chooses among a model's bindings the place is that
+/// binding's, whether it lists a label or not: the lookup that reads the
+/// word answers the binding and the profile that the lookup by the
+/// request's own facts answers. So it is under a document of more
+/// bindings that name an id than the engine walks. A request no binding
+/// takes has no place, and under a document the engine walks no request
+/// has one.
+///
+/// The word stands for the very facts it was stated for, under the engine
+/// that stated it, for the span of its statement. A copy of the facts
+/// reads none, another engine reads none, and a word stated inside the
+/// span gives way to it again.
 #[test]
-fn the_labels_road_is_lent_the_binding_its_lookup_found() {
+fn the_labels_road_lends_the_place_of_the_binding_its_lookup_found() {
     let sized = engine_of(
         r#"{"match":{"model":"sized-*","prompt_tokens":{"min":8},"labels":["zone"]},
             "profile":"turns"},
@@ -139,36 +144,68 @@ fn the_labels_road_is_lent_the_binding_its_lookup_found() {
         prompt_tokens,
         ..RequestFacts::default()
     };
-    for (engine, tokens, mask) in [(&sized, 8, 0b010), (&sized, 7, 0), (&tabled, 8, 0b010)] {
+    for (engine, other, tokens, mask) in [
+        (&sized, &tabled, 8, 0b010),
+        (&sized, &tabled, 7, 0),
+        (&tabled, &sized, 8, 0b010),
+    ] {
         let facts = of(tokens);
-        let (held, binding) = engine.labels_lent(&facts);
+        let (held, at) = engine.labels_lent(&facts);
         assert_eq!(held, mask, "{tokens} tokens");
-        assert!(!binding.is_none(), "{tokens} tokens");
-        let lent = RequestFacts { binding, ..facts };
+        let at = at.expect("a place under a table of bindings");
+        let position = engine.binding_position_of(&facts, Phase::Single);
+        assert_eq!(position, u32::try_from(at).ok(), "{tokens} tokens");
         let found = engine.resolve_of(&facts, Phase::Single);
-        let (found, at, _) = found.expect("a binding takes the request");
-        let (read, read_at, _) = engine.resolve_lent(&lent).expect("the binding lent");
+        let (found, index, _) = found.expect("a binding takes the request");
+        assert_eq!(engine.lent_place(&facts), None, "no word is stated yet");
+
+        let lending = engine.lend_binding(&facts, at);
+        assert_eq!(engine.lent_place(&facts), Some(at), "{tokens} tokens");
+        let (read, read_index, _) = engine.resolve_lent(&facts).expect("the binding lent");
         assert!(
-            std::ptr::eq(found, read) && at == read_at,
+            std::ptr::eq(found, read) && index == read_index,
             "{tokens} tokens"
         );
-        assert!(format!("{lent:?}").contains("binding: Lent"));
-        assert!(format!("{facts:?}").contains("binding: None"));
+        let copy = facts;
+        assert_eq!(engine.lent_place(&copy), None, "a copy stands elsewhere");
+        assert_eq!(other.lent_place(&facts), None, "another engine");
+        // The unchanged copy under another document's engine: its own
+        // lookup's binding, by its own table.
+        let theirs = other.resolve_of(&copy, Phase::Single);
+        let (theirs, their_index, _) = theirs.expect("the other document takes the request");
+        let (read, read_index, _) = other.resolve_lent(&copy).expect("its own binding");
+        assert!(
+            std::ptr::eq(theirs, read) && their_index == read_index,
+            "{tokens} tokens"
+        );
+
+        let inner = engine.lend_binding(&copy, at);
+        assert_eq!(engine.lent_place(&facts), None, "the inner word stands");
+        assert_eq!(engine.lent_place(&copy), Some(at), "the inner word");
+        drop(inner);
+        assert_eq!(engine.lent_place(&facts), Some(at), "the outer word again");
+        drop(lending);
+        assert_eq!(engine.lent_place(&facts), None, "the word ended");
+
+        // A decision that unwinds leaves the thread no word.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _lending = engine.lend_binding(&facts, at);
+            std::panic::resume_unwind(Box::new("a decision that unwinds"));
+        }));
+        assert!(unwound.is_err(), "{tokens} tokens");
+        assert_eq!(engine.lent_place(&facts), None, "no word behind an unwind");
     }
 
     let stray = RequestFacts {
         model: "other-1",
         ..RequestFacts::default()
     };
-    let (held, binding) = sized.labels_lent(&stray);
-    assert!(held == 0 && binding.is_none(), "no binding takes it");
+    let (held, at) = sized.labels_lent(&stray);
+    assert!(held == 0 && at.is_none(), "no binding takes it");
 
     let walked = engine_of(r#"{"match":{"model":"*","labels":["zone"]},"profile":"turns"}"#);
-    let (held, binding) = walked.labels_lent(&of(8));
-    assert!(
-        held == 0b010 && binding.is_none(),
-        "a document the engine walks"
-    );
+    let (held, at) = walked.labels_lent(&of(8));
+    assert!(held == 0b010 && at.is_none(), "a document the engine walks");
 }
 
 /// An entry is a selector the view lists, to the letter: one the view

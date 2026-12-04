@@ -7609,40 +7609,6 @@ struct Entry {
     canary: Option<Canary>,
 }
 
-/// The binding a request resolves to at its own phase, found once and lent
-/// with a copy of the request's facts ([`RequestFacts::binding`]). A
-/// decision made over the copy reads the binding here and looks nothing up
-/// ([`Engine::resolve_lent`]).
-///
-/// It is lent by reference, so the copy that carries it ends with the
-/// engine the binding was found under. That the same engine decides the
-/// copy is held by the road, not by the type: one document decides a
-/// request from its lookup to its answer, and a debug build holds the
-/// binding lent to the one the lookup finds, at each read
-/// ([`Engine::resolve_lent`]). The engine's own lookup makes the one that
-/// names a binding ([`Engine::lend_of`]): a request as its host states it
-/// bears none, and its decision finds its binding itself.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct LentBinding<'a>(Option<&'a Entry>);
-
-impl LentBinding<'_> {
-    /// Whether the word names no binding: the request's decision then
-    /// finds its binding itself, so no copy of the request is made to
-    /// carry the word.
-    #[cfg(feature = "in-process")]
-    pub(crate) const fn is_none(self) -> bool {
-        self.0.is_none()
-    }
-}
-
-/// A short word in the binding's place: a request's facts print whole, and
-/// the binding a document declared is no fact of the request.
-impl Debug for LentBinding<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(if self.0.is_some() { "Lent" } else { "None" })
-    }
-}
-
 /// The sides of a pair that run under the pair's binding whatever binding
 /// covers their phase first: the decode side of every pair, and the encode
 /// side of an `epd` pair. The prefill side is the lookup's own.
@@ -11201,8 +11167,8 @@ impl Engine {
         }
         // The keeping entry by a request asks its one lookup for the place
         // of the binding too, and keeps it below for the request's shadow.
-        // Every other entry reads the binding its facts were lent, and
-        // else runs the lookup it ran.
+        // Every other entry takes the binding the labels' road lent these
+        // very facts, and else runs the lookup it ran.
         let found = if KEEPS && CANARY == ASKED {
             self.resolve_placed_of(facts, facts.phase)
         } else {

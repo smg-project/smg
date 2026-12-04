@@ -572,9 +572,6 @@ impl Checked {
             // field states nothing: its frame reads false, and a prefix
             // ring places it by its key, as before the field.
             session_key_from_rid: facts.session_key_from_rid,
-            // No frame carries a binding: the engine that decides the
-            // frame's request finds its binding itself.
-            binding: Default::default(),
         }
     }
 

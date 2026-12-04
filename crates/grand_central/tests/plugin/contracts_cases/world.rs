@@ -65,7 +65,6 @@ fn wit_mirrors() -> Vec<WitMirror> {
                 "ring_positions",
                 "decode_ring_positions",
                 "session_key_from_rid",
-                "binding",
             ],
             before: &[],
             beside: &[],

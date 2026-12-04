@@ -225,7 +225,6 @@ pub fn request_facts() -> &'static [&'static str] {
             ring_positions,
             decode_ring_positions,
             session_key_from_rid,
-            binding,
         }
     )
 }

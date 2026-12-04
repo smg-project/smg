@@ -1366,15 +1366,6 @@ pub struct RequestFacts<'a> {
     /// frame states false. A frame of a host older than the field reads
     /// false: under that host the prefix form places by any session key.
     pub session_key_from_rid: bool,
-    /// The binding the request resolves to at its own phase, where the
-    /// engine found it ahead of this decision and lent it with a copy of
-    /// the request ([`super::framework::LentBinding`]): the decision reads
-    /// it and looks nothing up. No host states it. A request as its host
-    /// makes it bears none, and its decision finds the binding itself. A
-    /// copy of the facts that changes the model, the phase or a fact a
-    /// binding's match reads states none. In-process only: no frame
-    /// carries it.
-    pub(crate) binding: super::framework::LentBinding<'a>,
 }
 
 /// The multiplier that spreads a session's model and phase over its key.

@@ -87,12 +87,15 @@ thread_local! {
 ///
 /// Under a document the engine walks it is one lookup more than the
 /// decision makes itself. Where the engine holds a table of its bindings,
-/// as under every document that states a request field, the copy carries
-/// the binding found
-/// ([`RequestFacts::binding`](crate::engine::RequestFacts::binding)), and
-/// the decision over it looks nothing up. A request whose binding lists
-/// no label is there decided over a copy too, as it was made, and what
-/// its decision wrote is handed back ([`signals::hand_back`]).
+/// as under every document that states a request field, the road states
+/// the place of the binding found as the calling thread's word for the
+/// facts it decides over
+/// ([`Engine::lend_binding`](crate::engine::Engine::lend_binding)), and
+/// the decision looks nothing up. The word names those very facts: a
+/// stage's copy of them is lent nothing and finds its binding itself. The
+/// crate's own copies on the way to the decision, a retry's and the
+/// signals' road's, are lent the word on
+/// ([`Engine::lend_on`](crate::engine::Engine::lend_on)).
 ///
 /// Out of line, behind the signals' road's first test
 /// ([`signals::decide`]). A document none of whose bindings lists a label
@@ -119,19 +122,15 @@ pub(super) fn decide(
     said: &mut Option<Shadowed>,
 ) -> Decision {
     let spec = &own.document.spec;
-    let (mask, binding) = spec.engine().labels_lent(&request.facts);
+    let (mask, at) = spec.engine().labels_lent(&request.facts);
     if mask == 0 {
-        if binding.is_none() {
-            return behind(own, request, members, maker, late, loads, now, said);
-        }
-        // Another binding's request, under a document whose lookup the
-        // word spares: it is decided as it was made, over a copy that
-        // carries its binding.
-        let mut found = *request;
-        found.facts.binding = binding;
-        let decision = behind(own, &mut found, members, maker, late, loads, now, said);
-        signals::hand_back(request, &found);
-        return decision;
+        // Another binding's request is decided as it was made. Under a
+        // document whose lookup the word spares, its decision takes the
+        // binding found here.
+        return match at {
+            Some(at) => lent(own, request, at, members, maker, late, loads, now, said),
+            None => behind(own, request, members, maker, late, loads, now, said),
+        };
     }
     let stated = request.constraints.places;
     let records = members.records(spec, &own.clock);
@@ -149,8 +148,10 @@ pub(super) fn decide(
             },
             ..*request
         };
-        held.facts.binding = binding;
-        let decision = behind(own, &mut held, members, maker, late, loads, now, said);
+        let decision = match at {
+            Some(at) => lent(own, &mut held, at, members, maker, late, loads, now, said),
+            None => behind(own, &mut held, members, maker, late, loads, now, said),
+        };
         signals::hand_back(request, &held);
         decision
     };
@@ -181,6 +182,32 @@ fn names_the_shed(request: &Request<'_>, members: &PoolMembers) -> bool {
     let declined = cx.subset_hint.is_some()
         || (!cx.wire_modes.is_empty() && !cx.wire_modes.contains(members.wires()));
     !(held_to_none || declined || members.workers.is_empty())
+}
+
+/// [`behind`] with the request's binding lent its decision: the binding
+/// at `at` is stated as the calling thread's word over the facts
+/// of the request this is handed
+/// ([`Engine::lend_binding`](crate::engine::Engine::lend_binding)), and
+/// the same request goes to the decision. So the facts stand where the
+/// word names them for as long as it stands, and the word ends with the
+/// decision.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what the decision behind the road takes, and the place of the request's binding"
+)]
+fn lent(
+    own: Loaded<'_, '_>,
+    request: &mut Request<'_>,
+    at: usize,
+    members: &PoolMembers,
+    maker: &dyn RequestMaker,
+    late: Option<&Made<'_, '_>>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+    said: &mut Option<Shadowed>,
+) -> Decision {
+    let _lending = own.document.spec.engine().lend_binding(&request.facts, at);
+    behind(own, request, members, maker, late, loads, now, said)
 }
 
 /// The decision behind the labels' road, of the request as it now stands:

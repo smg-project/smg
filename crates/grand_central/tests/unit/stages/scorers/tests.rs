@@ -39,8 +39,6 @@ pub(crate) fn kept(n: u32) -> Vec<u32> {
 ///
 /// Written with no base: a fact the record gains is stated here before
 /// the crate's cases build.
-/// The binding a request is lent is the one fact left as the default
-/// has it: no stage reads it.
 pub(crate) fn unlike_the_default(seed: u64, now_micros: u64) -> RequestFacts<'static> {
     use crate::{
         engine::view::{
@@ -111,9 +109,6 @@ pub(crate) fn unlike_the_default(seed: u64, now_micros: u64) -> RequestFacts<'st
         ring_positions: &[21],
         decode_ring_positions: Some(&[22]),
         session_key_from_rid: true,
-        // The engine's lookup alone makes and reads the binding a
-        // request is lent: no stage is shown one, and none stands here.
-        binding: Default::default(),
     }
 }
 
