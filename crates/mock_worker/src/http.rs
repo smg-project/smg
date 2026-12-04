@@ -1814,7 +1814,8 @@ fn text_of_part(part: &Value) -> Option<&str> {
 /// each image, audio or video part of a message where the part stands among
 /// the words, as an engine lays out the tokens of an item: each a stable
 /// hash of the strings the part holds (its URL or its inline data) and of
-/// its place in the item, so the same item yields the same ids. The words
+/// its place in the item, so the same item yields the same ids whatever the
+/// order of its members. The words
 /// are the ones [`extract_prompt_text`] reads, in its order.
 fn prompt_token_ids(v: &Value, text: &str, per_item: u32) -> Vec<u32> {
     let messages = match v.get("messages").and_then(Value::as_array) {
@@ -1848,12 +1849,19 @@ fn is_media_part(part: &Value) -> bool {
     )
 }
 
-/// `h` with every string `value` holds folded in.
+/// `h` with every string `value` holds folded in, the members of an object
+/// in the order of their keys: a client may write them in any order.
 fn hash_strings(value: &Value, h: u32) -> u32 {
     match value {
         Value::String(s) => fnv1a(h, s.as_bytes()),
         Value::Array(items) => items.iter().fold(h, |h, item| hash_strings(item, h)),
-        Value::Object(map) => map.values().fold(h, |h, item| hash_strings(item, h)),
+        Value::Object(map) => {
+            let mut members: Vec<_> = map.iter().collect();
+            members.sort_unstable_by_key(|&(key, _)| key);
+            members
+                .into_iter()
+                .fold(h, |h, (_, item)| hash_strings(item, h))
+        }
         _ => h,
     }
 }
@@ -2371,6 +2379,26 @@ mod tests {
         assert_ne!(a[..2], b[..2], "the image leads: {a:?} against {b:?}");
         assert_eq!(a[2..], words[..], "the words follow the image: {a:?}");
         assert_eq!(b[2..], words[..], "the words follow the image: {b:?}");
+    }
+
+    /// The ids of a media part follow what it holds, not the order of its
+    /// members: a client may write the members of a part, or of the object
+    /// inside it, in any order, and the same image keeps its ids, so its
+    /// prefix cache hits and its scripted answer.
+    #[test]
+    fn media_ids_do_not_follow_the_order_of_the_members_of_a_part() {
+        let ids = |part: Value| {
+            let body = json!({"messages": [{"role": "user", "content": [
+                part,
+                {"type": "text", "text": "what is in the picture"},
+            ]}]});
+            prompt_token_ids(&body, &extract_prompt_text(&body), 2)
+        };
+        let url = "https://example.com/a.png";
+        let written = ids(json!({"type": "image_url", "image_url": {"url": url, "detail": "low"}}));
+        let reordered =
+            ids(json!({"image_url": {"detail": "low", "url": url}, "type": "image_url"}));
+        assert_eq!(written, reordered);
     }
 
     /// The Messages stop reason follows the finish reason: a realistic answer
