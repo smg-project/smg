@@ -315,8 +315,10 @@ fn cached_file(dir: &Path, filename: &str) -> Option<PathBuf> {
 /// the tokenizer files, and the sizes the Hub announces for them and for the
 /// config files beside them. A file that stands in the cached snapshot folder
 /// `cached` counts its size on the disk, and the Hub is asked only for the
-/// files the snapshot fetches. A config file whose size the Hub does not
-/// answer counts nothing, as its fetch is best-effort.
+/// files the snapshot fetches. A config file the Hub answers 404 for counts
+/// nothing (the repository does not ship it); any other failure of a size
+/// request fails the snapshot, since the file's fetch would stand outside
+/// the bounds.
 async fn hold_to_bounds(
     api: &Api,
     repo: &ApiRepo,
@@ -345,10 +347,10 @@ async fn hold_to_bounds(
         };
         let size = match size {
             Ok(size) => size,
-            Err(_) if !selected => 0,
+            Err(error) if !selected && is_absent(&error) => 0,
             Err(error) => {
                 return Err(anyhow::anyhow!(
-                    "Failed to read the size of tokenizer file '{file}' from model '{model_name}': {}",
+                    "Failed to read the size of '{file}' from model '{model_name}': {}",
                     describe(&error)
                 ));
             }
@@ -636,7 +638,14 @@ mod tests {
     /// A Hub that lists `files` for any repository, announces `announced`
     /// bytes for every file and answers 404 to any other file request.
     fn stub_hub(files: &[String], announced: u64) -> StubHub {
+        stub_hub_failing(files, announced, None)
+    }
+
+    /// [`stub_hub`], answering 503 to the size request of `failing`.
+    fn stub_hub_failing(files: &[String], announced: u64, failing: Option<&str>) -> StubHub {
         use std::io::Write;
+
+        let failing = failing.map(|file| format!("/{file} http/1.1"));
 
         const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
         let siblings: Vec<_> = files
@@ -660,6 +669,12 @@ mod tests {
                     )
                 } else if head.contains("\r\nrange: bytes=0-0\r\n") {
                     sizes.fetch_add(1, Ordering::SeqCst);
+                    if failing.as_deref().is_some_and(|path| head.contains(path)) {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        );
+                        continue;
+                    }
                     format!(
                         "HTTP/1.1 206 Partial Content\r\netag: \"stub\"\r\nx-repo-commit: {COMMIT}\r\ncontent-range: bytes 0-0/{announced}\r\ncontent-length: 1\r\nconnection: close\r\n\r\nx"
                     )
@@ -747,6 +762,20 @@ mod tests {
         let ordering = Ordering::SeqCst;
         assert_eq!(hub.size_requests.load(ordering), 2);
         assert_eq!(hub.file_requests.load(ordering), 0);
+    }
+
+    /// A config file whose size request fails for a cause other than its
+    /// absence fails the snapshot before any fetch.
+    #[tokio::test]
+    async fn a_config_file_whose_size_request_fails_refuses_the_snapshot_before_any_fetch() {
+        let files = ["tokenizer.json".to_string()];
+        let hub = stub_hub_failing(&files, 1, Some("config.json"));
+        let cache = tempfile::tempdir().expect("a cache folder");
+
+        let error = snapshot_of(&hub, &cache).await.err().expect("refused");
+
+        assert!(error.to_string().contains("'config.json'"), "{error}");
+        assert_eq!(hub.file_requests.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
