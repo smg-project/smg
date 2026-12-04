@@ -4126,6 +4126,9 @@ Any other stage reads `controller` there.
 So do the encode pass's own stages, which name the shed of an encode request whose demand no encoder meets.
 `wires` and `vision` also name the controller's own shed of a gateway's reach and of an encode request's media, as they do in process.
 What a worker states for the other demands crosses already **[built]**: a registration states it and the log's row tells it, so a standby and a watcher hold it.
+A worker that a controller finds states two of those facts by its own word **[built]**: whether it processes media by reference, and whether by the gateway's own pipeline.
+The controller reads both of the worker's runtime, its wire and its `mm_processor` label, by the worker crate's rule.
+A gateway's own selection reads a worker by the same rule, which its own file states: the rule stands in two places.
 A worker whose row states none meets no demand for media by reference or for a way to decide a constraint, and it takes a request of any size.
 It meets a demand for a runtime by its row's wire number alone (`WorkerRow.wire_number`).
 
@@ -4284,11 +4287,13 @@ Of the 26 facts a worker's record holds:
 Five of the eleven have a place of the object's own that a record does not fill.
 The object's priority is unsigned where a record's is signed.
 The object derives its pairing facts when it is built, and its admission window too, from a label.
-Its cards state context windows of their own, and its `supports_vision` label states whether it takes images.
+Its cards state context windows of their own, and its `mm_processor` label states how it processes media by reference: both are demand facts.
+Its `supports_vision` label states whether it takes images.
 
 Of the five a found worker's row takes the last two.
 It takes the widest window its cards state, where it is dialed over gRPC and every card states one above 0.
-It takes the image bit of that label: no images where the label says `false`, images for any other value and for no label.
+It takes whether the worker processes media by reference, and whether by the gateway's own pipeline, of the worker's runtime, its wire and its `mm_processor` label.
+It takes the image bit of the `supports_vision` label: no images where the label says `false`, images for any other value and for no label.
 
 A fact leaves the remainder when the worker object gets a field that holds it as stated (decision 10).
 

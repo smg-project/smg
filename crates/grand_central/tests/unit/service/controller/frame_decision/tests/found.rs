@@ -1,14 +1,14 @@
 //! The cases of a frame decided over workers a provider found. Such a
 //! worker's row holds the facts the provider's reading states of its
-//! worker object ([`worker_host::facts`]), its context window and whether
-//! it takes images among them, and is written through the holder as any
-//! row is.
+//! worker object ([`worker_host::facts`]), its context window, whether it
+//! takes images and how it processes media by reference among them, and
+//! is written through the holder as any row is.
 
 use std::{sync::Arc, time::Instant};
 
 use smg_worker::{
     identity::{basic::Worker, builder::BasicWorkerBuilder},
-    labels::SUPPORTS_VISION_LABEL,
+    labels::{MM_PROCESSOR_LABEL, SUPPORTS_VISION_LABEL},
     model_card::ModelCard,
     worker::{ConnectionMode, HealthCheckConfig, WorkerType},
 };
@@ -25,8 +25,9 @@ use crate::{
     service::proto,
     store::{MembershipChange, MemoryStore, Registrant, WorkerFacts, WorkerPatch},
     worker_host::{
-        self, tests::HolderDoor, Members, MembershipWriteOutcome, MembershipWriter as _, Objects,
-        Over, Precondition,
+        self,
+        tests::{processing, HolderDoor},
+        Members, MembershipWriteOutcome, MembershipWriter as _, Objects, Over, Precondition,
     },
 };
 
@@ -37,6 +38,13 @@ const WINDOW: Shed = Some((ShedReason::NoEndpoints, "context-window"));
 
 /// The shed of a frame that demands vision where no worker takes images.
 const VISION: Shed = Some((ShedReason::NoEndpoints, "vision"));
+
+/// The shed of a frame whose media by reference no worker processes.
+const REFERENCES: Shed = Some((ShedReason::NoEndpoints, "references"));
+
+/// The shed of a frame whose media by reference the workers process by
+/// another pipeline than the one it demands.
+const PIPELINE: Shed = Some((ShedReason::NoEndpoints, "pipeline"));
 
 /// A store under the `random` preset, and the holder of its objects.
 fn bed() -> (Arc<MemoryStore>, Arc<Objects<Members>>) {
@@ -106,6 +114,21 @@ fn seeing(name: &str, says: Option<&str>) -> Arc<dyn Worker> {
         Some(says) => object.label(SUPPORTS_VISION_LABEL, says),
         None => object,
     };
+    Arc::new(object.build())
+}
+
+/// The classic media rows' worker that runs its registering host's
+/// pipeline ([`processing`]), found at `name`: of the runtime and on the
+/// wire its row records, with its checks off. It serves [`MODEL`] under
+/// its `mm_processor` label where `labelled`, else under no such label.
+fn processing_at(name: &str, labelled: bool) -> Arc<dyn Worker> {
+    let object = processing()
+        .at(&address(name), labelled.then_some(MM_PROCESSOR_LABEL))
+        .model(ModelCard::new(MODEL))
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..HealthCheckConfig::default()
+        });
     Arc::new(object.build())
 }
 
@@ -249,6 +272,72 @@ fn a_found_worker_takes_images_unless_its_label_says_it_takes_none() {
         assert_eq!(wrote, Some(MembershipChange::Relabelled { id }));
         let held = if takes { Ok(vec![id]) } else { Err(VISION) };
         assert_eq!(answered(&store, &objects, vision), held, "to {says:?}");
+    }
+}
+
+/// A worker a provider found takes a frame whose media goes to a worker
+/// by reference as a gateway's own selection reads the worker: by the
+/// worker crate's rule over its runtime, its wire and its `mm_processor`
+/// label. The classic media rows' worker that runs its registering
+/// host's pipeline takes a frame that demands any worker for its
+/// references, and one that demands that pipeline. A frame that demands
+/// a pipeline of the worker's own is shed with no endpoint, under
+/// `pipeline`. Under no such label the same worker takes none of the
+/// three: each is shed with no endpoint, under `references`. Either is
+/// answered a frame that demands none.
+///
+/// A worker written again where it stands, under a label that moves its
+/// words, keeps its id, and the frames behind that write are answered by
+/// the new words.
+#[test]
+fn a_found_worker_takes_media_by_reference_as_its_label_says() {
+    use proto::demands::References::{Any, Caller, Worker as Own};
+    let now = Instant::now();
+    let answered = |store: &MemoryStore, objects: &Objects<Members>, demands| {
+        named((1..=16_u8).map(|n| {
+            let frame = demanding(frame_for(MODEL, n, u64::from(n)), demands);
+            served(store, objects, frame, GATEWAY, (now, now), None)
+        }))
+    };
+    let none = proto::Demands::default();
+    // The worker of `id` is asked the three demands and none, and
+    // answers as its label says.
+    let holds = |store: &MemoryStore, objects: &Objects<Members>, id, labelled: bool| {
+        let worker = Ok(vec![id]);
+        let asked = [Any, Caller, Own].map(|references| {
+            let demands = proto::Demands {
+                references: references.into(),
+                ..none
+            };
+            answered(store, objects, demands)
+        });
+        let held = if labelled {
+            [worker.clone(), worker.clone(), Err(PIPELINE)]
+        } else {
+            [Err(REFERENCES), Err(REFERENCES), Err(REFERENCES)]
+        };
+        assert_eq!(asked, held, "labelled {labelled}");
+        assert_eq!(answered(store, objects, none), worker, "{labelled}");
+    };
+    for labelled in [true, false] {
+        let (store, objects) = bed();
+        let facts = read(processing_at("f0", labelled).as_ref());
+        let block = facts.demand_facts;
+        let words = (block.references, block.host_pipeline);
+        assert_eq!(words, (labelled, labelled));
+        let id = written_ready(&store, &objects, facts);
+        holds(&store, &objects, id, labelled);
+    }
+
+    let (store, objects) = bed();
+    let bare = read(processing_at("f0", false).as_ref());
+    let id = written_ready(&store, &objects, bare);
+    holds(&store, &objects, id, false);
+    for labelled in [true, false] {
+        let facts = read(processing_at("f0", labelled).as_ref());
+        let wrote = objects.upsert(&store, facts, Registrant::Control);
+        assert_eq!(wrote, Some(MembershipChange::Relabelled { id }));
+        holds(&store, &objects, id, labelled);
     }
 }
 

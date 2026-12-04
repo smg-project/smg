@@ -59,8 +59,9 @@ use crate::{
 /// decision or a collector reads of the row alone. Five of them have a
 /// place of the object's own that no row fills: its priority is unsigned,
 /// it derives its pairing facts at its build, it reads its admission
-/// window off a label, its cards state context windows of their own, and
-/// a label says whether it takes images.
+/// window off a label, its cards state context windows of their own
+/// beside a label that says how it processes media by reference, and a
+/// label says whether it takes images.
 /// The row's id and revision, who made it and when stand here too.
 ///
 /// It stays inside the crate: its readers are the crate's own, and a fact

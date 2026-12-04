@@ -1,8 +1,9 @@
-use std::{sync::Arc, time::Instant};
+use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
+use serde::Deserialize;
 use smg_worker::{
     identity::{basic::Worker, builder::BasicWorkerBuilder},
-    labels::SUPPORTS_VISION_LABEL,
+    labels::{MM_PROCESSOR_LABEL, SUPPORTS_VISION_LABEL},
     model_card::ModelCard,
     pd::pairing::{layout_labels, PairingMismatch, PdPairingMode},
     worker::{
@@ -123,6 +124,7 @@ fn a_fact_the_object_does_not_carry_is_the_standing_rows() {
         reachable_from: Reachability::Gateway(GatewayId(42)),
         demand_facts: DemandFacts {
             runtime: 7,
+            decoding: 2,
             ..DemandFacts::default()
         },
         ..bare.clone()
@@ -131,6 +133,16 @@ fn a_fact_the_object_does_not_carry_is_the_standing_rows() {
         key: "http://old".to_owned(),
         role: Role::Decode,
         labels: [("old".to_owned(), "label".to_owned())].into(),
+        // The block's two words on media by reference are the worker's
+        // own, as its image bit is: this worker advertises no processor,
+        // so the words another hand laid on the row do not outlast the
+        // reading. The block's runtime and its way to decide a constraint
+        // are the row's.
+        demand_facts: DemandFacts {
+            references: true,
+            host_pipeline: true,
+            ..expected.demand_facts
+        },
         ..expected.clone()
     };
     let defaults = WorkerFacts::default();
@@ -195,6 +207,151 @@ fn a_found_worker_takes_images_unless_its_label_says_false() {
             for verb in verbs {
                 let said = stated(&worker, over, verb).vision;
                 assert_eq!(said, takes, "{says:?} over {bit}");
+            }
+        }
+    }
+}
+
+/// The sheet of the classic media rows, as it was recorded of a gateway.
+/// Each of its workers states its runtime, its wire and the `mm_processor`
+/// label it registered, beside what the gateway's own selection read of
+/// the three.
+const MEDIA_SHEET: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/classic/sheets/media_refs.json"
+));
+
+/// One worker of [`MEDIA_SHEET`] as its row records it: its runtime, its
+/// wire and its `mm_processor` label, where it registered one, and the two
+/// facts the gateway read of them. A case that needs a worker of one of
+/// those words takes it here, runtime and all, and names no runtime.
+#[derive(Debug, Deserialize)]
+pub(crate) struct Recorded {
+    runtime: RuntimeType,
+    transport: ConnectionMode,
+    mm_processor: Option<String>,
+    /// Whether it processes media by reference.
+    processes_references: bool,
+    /// Whether by the gateway's own pipeline.
+    gateway_pipeline: bool,
+}
+
+impl Recorded {
+    /// The two facts its row records: whether it processes media by
+    /// reference, and whether by the gateway's own pipeline.
+    pub(crate) fn words(&self) -> (bool, bool) {
+        (self.processes_references, self.gateway_pipeline)
+    }
+
+    /// A builder of the worker at `url`: of its runtime and on its wire,
+    /// with the value it registered as its `mm_processor` under the label
+    /// `label`. Under no label where `label` is none, and where it
+    /// registered none.
+    pub(crate) fn at(&self, url: &str, label: Option<&str>) -> BasicWorkerBuilder {
+        let built = <BasicWorkerBuilder>::new(url)
+            .runtime_type(self.runtime)
+            .connection_mode(self.transport);
+        match label.zip(self.mm_processor.as_deref()) {
+            Some((label, says)) => built.label(label, says),
+            None => built,
+        }
+    }
+}
+
+/// The workers of [`MEDIA_SHEET`], in its order.
+fn recorded() -> Vec<Recorded> {
+    #[derive(Deserialize)]
+    struct Row {
+        workers: Vec<Recorded>,
+    }
+    #[derive(Deserialize)]
+    struct Sheet {
+        rows: Vec<Row>,
+    }
+    let sheet: Sheet = serde_json::from_str(MEDIA_SHEET).expect("the sheet of the media rows");
+    sheet.rows.into_iter().flat_map(|row| row.workers).collect()
+}
+
+/// The sheet's first worker that processes media by reference, by the
+/// gateway's own pipeline: both of its words are set.
+pub(crate) fn processing() -> Recorded {
+    let mut workers = recorded().into_iter();
+    let own = workers.find(|one| one.words() == (true, true));
+    own.expect("the sheet records a worker that runs the gateway's pipeline")
+}
+
+/// Whether a found worker processes media by reference, and whether by
+/// its registering host's own pipeline, are the worker's own words: the
+/// worker crate's rule over its runtime, its wire and its `mm_processor`
+/// label, as a gateway's own selection reads them. Each worker of the
+/// classic media rows' sheet, built as its row records it, states the two
+/// words the gateway read of it, and under no such label it states
+/// neither. The standing row has no word in either: the reading states
+/// the same over no row and over a row of any block, and so does every
+/// door's. The block's runtime and its way to decide a constraint stay
+/// the standing row's. So does its window, but at a replacement by id:
+/// these workers hold no card, so each states no window of its own.
+#[test]
+fn a_found_worker_states_its_media_by_reference_by_its_own_word() {
+    let workers = recorded();
+    let words: BTreeSet<_> = workers.iter().map(Recorded::words).collect();
+    let each = [(false, false), (true, false), (true, true)];
+    assert_eq!(words, BTreeSet::from(each), "the words the sheet records");
+    // The blocks a standing row may state: each word of the two, and the
+    // pipeline's bit alone, beside the three other parts.
+    let blocks = [(false, false), (true, false), (true, true), (false, true)].map(
+        |(references, host_pipeline)| DemandFacts {
+            runtime: 7,
+            references,
+            host_pipeline,
+            window: 4_096,
+            decoding: 2,
+        },
+    );
+    let none = DemandFacts::default();
+    let labels = [Some(MM_PROCESSOR_LABEL), None];
+    let built = workers
+        .iter()
+        .flat_map(|one| labels.map(|label| (one, label)));
+    for (one, label) in built {
+        let worker = one.at(URL, label).build();
+        let object: Arc<dyn Worker> = Arc::new(one.at(URL, label).build());
+        let verbs = [
+            None,
+            Some(Over::Replaced(&object)),
+            Some(Over::Updated(&object)),
+        ];
+        // The worker's own words, laid on a block.
+        let (references, host_pipeline) = label.map_or((false, false), |_| one.words());
+        let own = |block: DemandFacts| DemandFacts {
+            references,
+            host_pipeline,
+            ..block
+        };
+        assert_eq!(facts(&worker, None).demand_facts, own(none), "{one:?}");
+        for verb in verbs {
+            let said = stated(&worker, None, verb).demand_facts;
+            assert_eq!(said, own(none), "{one:?}");
+        }
+        for block in blocks {
+            let standing = WorkerFacts {
+                demand_facts: block,
+                ..WorkerFacts::default()
+            };
+            let over = Some(&standing);
+            let said = facts(&worker, over).demand_facts;
+            assert_eq!(said, own(block), "{one:?} over {block:?}");
+            for verb in verbs {
+                let window = match verb {
+                    Some(Over::Replaced(_)) => 0,
+                    Some(Over::Updated(_)) | None => block.window,
+                };
+                let said = stated(&worker, over, verb).demand_facts;
+                let held = DemandFacts {
+                    window,
+                    ..own(block)
+                };
+                assert_eq!(said, held, "{one:?} over {block:?}");
             }
         }
     }
@@ -658,8 +815,10 @@ fn a_found_worker_states_the_widest_window_its_cards_state_on_the_grpc_wire() {
 /// none leaves the row's: under a write that names no verb, as an upsert
 /// and an add are read, and under an update in place. A replacement by id
 /// states the worker's alone, none where it states none. The block's
-/// other parts are the row's under every verb, and with no standing row a
-/// worker states its own window or none.
+/// runtime and its way to decide a constraint are the row's under every
+/// verb. Its two words on media by reference are the worker's own: none
+/// here, where no worker bears the label, whatever the row says. With no
+/// standing row a worker states its own window or none.
 #[test]
 fn a_window_is_stated_over_a_standing_rows_and_alone_at_a_replacement_by_id() {
     let row = DemandFacts {
@@ -673,7 +832,12 @@ fn a_window_is_stated_over_a_standing_rows_and_alone_at_a_replacement_by_id() {
         demand_facts: row,
         ..WorkerFacts::default()
     };
-    let with = |window| DemandFacts { window, ..row };
+    let with = |window| DemandFacts {
+        window,
+        references: false,
+        host_pipeline: false,
+        ..row
+    };
     let object: Arc<dyn Worker> = Arc::new(carded(ConnectionMode::Grpc, &[]));
     let read = |mode, windows: &[Option<u32>], verb: Option<Over<'_>>| {
         stated(&carded(mode, windows), Some(&standing), verb).demand_facts
