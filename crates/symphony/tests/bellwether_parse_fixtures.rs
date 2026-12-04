@@ -589,6 +589,7 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     ),
     ("dogr", GenerationPrompt::Plain),
     ("dots.mocr", GenerationPrompt::Plain),
+    ("dots.ocr.base", GenerationPrompt::Plain),
     // Python calls: Olmo 3 has no thought; LFM2.5's template adds nothing to the turn opener in
     // either thinking setting (its render set), and the model writes `<think>` itself or not.
     ("olmo-3-7b-instruct", GenerationPrompt::Plain),
