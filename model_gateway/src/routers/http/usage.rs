@@ -710,7 +710,8 @@ impl SseUsageTracker {
     /// finish reason: that frame's two counts are the sample's, and no
     /// other frame is read. A frame that states a null finish reason is
     /// scanned past unparsed, as a frame without `usage` is on the other
-    /// routes.
+    /// routes. The scan runs from the frame's end, where `meta_info` stands
+    /// behind the frame's text.
     ///
     /// A stream of one prompt with one sample names no place in its frames,
     /// and reports its prompt and its output. A frame of a batch or of
@@ -731,7 +732,7 @@ impl SseUsageTracker {
             prompt_tokens: u64,
             completion_tokens: u64,
         }
-        if memchr::memmem::find(data, b"\"finish_reason\":null").is_some() {
+        if memchr::memmem::rfind(data, b"\"finish_reason\":null").is_some() {
             return;
         }
         let Ok(Frame { index, meta_info }) = serde_json::from_slice::<Frame>(data) else {
