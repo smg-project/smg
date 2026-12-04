@@ -636,6 +636,21 @@ def test_preflight_explicit_ucx_net_devices_and_mc_force_hca_port_selection(tmp_
                 "E2E_GPU_TIER": "4",
                 "E2E_TEST_FILTER": "-k TestPDMixedTransport",
             },
+            {
+                "E2E_TEST_DIRS": "e2e_test/router/.",
+                "E2E_GPU_TIER": "4",
+                "UCX_TLS": "all",
+            },
+            {
+                "E2E_TEST_DIRS": "e2e_test/./router",
+                "E2E_GPU_TIER": "4",
+                "UCX_TLS": "all",
+            },
+            {
+                "E2E_TEST_DIRS": "./",
+                "E2E_GPU_TIER": "4",
+                "E2E_TEST_FILTER": "-k TestPDMixedTransport",
+            },
         ):
             out_case, err_case = io.StringIO(), io.StringIO()
             rc_case = preflight.run_preflight(
@@ -973,24 +988,29 @@ def test_preflight_moriio_xgmi_does_not_require_rdma(tmp_path):
     assert err.getvalue() == ""
 
 
-def test_preflight_per_hca_sysfs_fallback_keeps_verified_down_and_timeout_distinct(
-    tmp_path, monkeypatch
-):
+def test_preflight_ibv_device_errors_and_timeouts_do_not_fall_back_to_sysfs(tmp_path, monkeypatch):
     sysfs = _make_ib_sysfs(
         tmp_path,
         {"mlx5_0": "rdma0"},
         port_states={"mlx5_0": {"1": "4: ACTIVE\n"}},
     )
 
-    def fail_on_dev(cmd, **_kwargs):
+    def forbid_sysfs(*_args, **_kwargs):
+        raise AssertionError("ibv_devinfo -d error/timeout must not fall back to sysfs read")
+
+    monkeypatch.setattr(preflight, "_read_sysfs_port_states", forbid_sysfs)
+
+    # Nonzero exit (e.g. missing /dev/infiniband/uverbs* permission in a non-privileged pod)
+    # must fail preflight and surface stderr rather than falsely passing via sysfs.
+    def permission_error_on_dev(cmd, **_kwargs):
         if cmd == ["ibv_devinfo", "-l"]:
-            return SimpleNamespace(returncode=0, stdout="1 HCA\n", stderr="")
+            return SimpleNamespace(returncode=0, stdout="0 HCAs found\n", stderr="")
         if cmd == ["ibv_devinfo", "-d", "mlx5_0"]:
-            return SimpleNamespace(returncode=1, stdout="", stderr="permission denied")
+            return SimpleNamespace(returncode=1, stdout="", stderr="Failed to open device")
         return SimpleNamespace(returncode=0, stdout="GPU0\tNV12\n", stderr="")
 
-    out_fb, err_fb = io.StringIO(), io.StringIO()
-    rc_fb = preflight.run_preflight(
+    out_err, err_err = io.StringIO(), io.StringIO()
+    rc_err = preflight.run_preflight(
         {
             "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
             "E2E_PD_REQUIRE_RDMA": "1",
@@ -998,13 +1018,13 @@ def test_preflight_per_hca_sysfs_fallback_keeps_verified_down_and_timeout_distin
         "nvidia",
         sysfs_root=sysfs,
         memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
-        run_cmd=fail_on_dev,
-        out=out_fb,
-        err=err_fb,
+        run_cmd=permission_error_on_dev,
+        out=out_err,
+        err=err_err,
     )
-    assert rc_fb == 0
-    assert "sysfs_state=port 1: 4: ACTIVE" in out_fb.getvalue()
-    assert err_fb.getvalue() == ""
+    assert rc_err == 1
+    assert "mlx5_0: ibv_devinfo error (rc=1: Failed to open device)" in out_err.getvalue()
+    assert "No ACTIVE RDMA HCA verified on port 1" in err_err.getvalue()
 
     # A timed-out ibv_devinfo -d call must NOT fall back to unbounded sysfs read_text().
     def timeout_on_dev(cmd, **_kwargs):
@@ -1014,10 +1034,6 @@ def test_preflight_per_hca_sysfs_fallback_keeps_verified_down_and_timeout_distin
             raise subprocess.TimeoutExpired(cmd, timeout=2)
         return SimpleNamespace(returncode=0, stdout="GPU0\tNV12\n", stderr="")
 
-    def forbid_sysfs(*_args, **_kwargs):
-        raise AssertionError("timed-out HCA must not fall back to sysfs read")
-
-    monkeypatch.setattr(preflight, "_read_sysfs_port_states", forbid_sysfs)
     out_to, err_to = io.StringIO(), io.StringIO()
     rc_to = preflight.run_preflight(
         {

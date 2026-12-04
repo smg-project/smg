@@ -143,11 +143,9 @@ def _split_shell_targets(raw: str) -> list[str]:
 
 
 def _normalize_target_path(path_part: str) -> str:
-    """Normalize a pytest target path (strip redundant ``./`` prefix and trailing ``/``)."""
-    normalized = path_part.strip()
-    while normalized.startswith("./"):
-        normalized = normalized[2:]
-    return normalized.rstrip("/")
+    """Normalize a pytest target path (``./``, ``x/.``, ``x/./y`` -> canonical form)."""
+    stripped = path_part.strip()
+    return os.path.normpath(stripped) if stripped else stripped
 
 
 def _is_pd_scope(env: Mapping[str, str]) -> bool:
@@ -321,11 +319,8 @@ def inspect_infiniband_devices(
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         ibv_available = False
 
-    for dev in devices:
-        port_states: dict[str, str] = {}
-        from_ibv = False
-        timed_out = False
-        if ibv_available:
+    if ibv_available:
+        for dev in devices:
             try:
                 res = run_cmd(
                     ["ibv_devinfo", "-d", dev],
@@ -334,42 +329,50 @@ def inspect_infiniband_devices(
                     timeout=2,
                 )
             except subprocess.TimeoutExpired:
-                res = None
-                timed_out = True
-            except (FileNotFoundError, OSError):
-                res = None
-            if res is not None and res.returncode == 0:
-                port_states = _parse_ibv_port_states(res.stdout)
-                from_ibv = bool(port_states)
+                active_ports[dev] = []
+                details.append(f"{dev}: ibv_devinfo timed out")
+                continue
+            except (FileNotFoundError, OSError) as exc:
+                active_ports[dev] = []
+                details.append(f"{dev}: ibv_devinfo failed ({exc})")
+                continue
 
-        if from_ibv:
+            if res.returncode != 0:
+                # Preserve verbs open/permission errors instead of falling back to sysfs:
+                # sysfs link state does not prove libibverbs (UCX/Mooncake) can open the HCA.
+                err_detail = (res.stderr or res.stdout or "").strip()
+                suffix = f": {err_detail}" if err_detail else ""
+                active_ports[dev] = []
+                details.append(f"{dev}: ibv_devinfo error (rc={res.returncode}{suffix})")
+                continue
+
+            port_states = _parse_ibv_port_states(res.stdout)
             dev_active = [port for port, state in port_states.items() if "PORT_ACTIVE" in state]
-            state_summary = "; ".join(
-                f"port {port}: {state}" for port, state in port_states.items()
+            active_ports[dev] = dev_active
+            if WORKER_RDMA_PORT in dev_active:
+                active_any.append(dev)
+                if dev in fabric:
+                    active_fabric.append(dev)
+            state_summary = (
+                "; ".join(f"port {port}: {state}" for port, state in port_states.items())
+                if port_states
+                else "state: unknown"
             )
             details.append(f"{dev}: {state_summary}")
-        elif timed_out:
-            # A timed-out ibv_devinfo call typically indicates a wedged HCA query_port
-            # firmware command; do not re-issue the same blocking query via unbounded
-            # sysfs read_text().
-            dev_active = []
-            details.append(f"{dev}: ibv_devinfo timed out")
-        else:
+    else:
+        for dev in devices:
             port_states = _read_sysfs_port_states(sysfs_root, dev)
             dev_active = [
                 port for port, state in port_states.items() if _SYSFS_ACTIVE_RE.search(state)
             ]
+            active_ports[dev] = dev_active
+            if WORKER_RDMA_PORT in dev_active:
+                active_any.append(dev)
+                if dev in fabric:
+                    active_fabric.append(dev)
             if port_states:
                 summary = "; ".join(f"port {port}: {state}" for port, state in port_states.items())
                 details.append(f"{dev}: sysfs_state={summary}")
-            elif ibv_available:
-                details.append(f"{dev}: state: unknown")
-
-        active_ports[dev] = dev_active
-        if WORKER_RDMA_PORT in dev_active:
-            active_any.append(dev)
-            if dev in fabric:
-                active_fabric.append(dev)
 
     return {
         "present": devices,
