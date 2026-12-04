@@ -6194,6 +6194,20 @@ mod tests {
             engine_kind: &str,
             number: u32,
         ) {
+            tell_labelled(holder, store, url, role, (engine_kind, number), None);
+        }
+
+        /// [`tell_stated`] for a worker that carries `label` too, its key
+        /// and then its value, as a registration's label states one.
+        fn tell_labelled(
+            holder: &Objects<Members>,
+            store: &Arc<MemoryStore>,
+            url: &str,
+            role: Role,
+            (engine_kind, number): (&str, u32),
+            label: Option<(&str, &str)>,
+        ) {
+            let label = label.map(|(key, value)| (key.to_owned(), value.to_owned()));
             let mut stated = WorkerFacts {
                 key: url.to_owned(),
                 engine: url.to_owned(),
@@ -6203,6 +6217,7 @@ mod tests {
                 dp_size: 1,
                 wire_modes: WireModes::GRPC,
                 engine_kind: engine_kind.to_owned(),
+                labels: label.into_iter().collect(),
                 health: HealthPolicy {
                     probes: false,
                     ..HealthPolicy::default()
@@ -7541,6 +7556,34 @@ mod tests {
             decodes.filter_map(policy).collect()
         }
 
+        /// One turn of the pair stage of `app` for a prompt of `tokens`
+        /// token ids, under a recorder of its own: the two workers it
+        /// selected, the prefill then the decode, and the policy values its
+        /// decode's selection was counted under.
+        async fn sized_turn(
+            app: &AppContext,
+            stage: &WorkerSelectionStage,
+            tokens: usize,
+        ) -> ([String; 2], Vec<String>) {
+            let mut ctx = generate_ctx(app);
+            ctx.state.preparation = Some(PreparationOutput::Generate {
+                original_text: None,
+                token_ids: vec![7; tokens],
+            });
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            {
+                let turn = stage.execute(&mut ctx);
+                let mut turn = std::pin::pin!(turn);
+                let polled = std::future::poll_fn(|context| {
+                    metrics::with_local_recorder(&recorder, || Future::poll(turn.as_mut(), context))
+                });
+                polled.await.expect("a pair for the model");
+            }
+            let (prefill, decode) = selected_pair(ctx.state.workers.take());
+            let pair = [prefill, decode.url().to_owned()];
+            (pair, decodes_counted_under(&recorder))
+        }
+
         /// A gateway under a controller follows a spec that names two decode
         /// profiles beside a pair's canary. A prompt of eight token ids or
         /// more takes the first `pd-pair` binding: its decode profile is
@@ -7598,26 +7641,9 @@ mod tests {
                 let turn = |tokens: usize| {
                     let (app, stage) = (&app, &stage);
                     async move {
-                        let mut ctx = generate_ctx(app);
-                        ctx.state.preparation = Some(PreparationOutput::Generate {
-                            original_text: None,
-                            token_ids: vec![7; tokens],
-                        });
-                        let recorder =
-                            metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-                        {
-                            let turn = stage.execute(&mut ctx);
-                            let mut turn = std::pin::pin!(turn);
-                            let polled = std::future::poll_fn(|context| {
-                                metrics::with_local_recorder(&recorder, || {
-                                    Future::poll(turn.as_mut(), context)
-                                })
-                            });
-                            polled.await.expect("a pair for the model");
-                        }
-                        let (prefill, decode) = selected_pair(ctx.state.workers.take());
-                        assert_eq!([prefill.as_str(), decode.url()], PAIR);
-                        decodes_counted_under(&recorder)
+                        let (pair, counted) = sized_turn(app, stage, tokens).await;
+                        assert_eq!(pair, PAIR);
+                        counted
                     }
                 };
 
@@ -7640,6 +7666,130 @@ mod tests {
                 until("the session's end", || !link(&app).stands()).await;
                 assert_eq!(turn(8).await, ["next-d"], "a long prompt is the canary's");
                 assert_eq!(turn(7).await, ["decode"], "a short prompt is its binding's");
+            };
+            let (served, ()) = tokio::join!(served, gateway);
+            served.expect("the controller stops clean");
+        }
+
+        /// A gateway under a controller follows a spec that holds a long
+        /// prompt's pair to labelled workers. A prompt of eight token ids or
+        /// more takes the first `pd-pair` binding, which lists the label
+        /// `tier=gold`. Every other pair takes the second binding, which
+        /// lists none. The controller is told two prefills and two decodes,
+        /// and one of each carries the label.
+        ///
+        /// While the controller answers, its answer places a long prompt's
+        /// pair on the two labelled workers at every turn: the gateway's ask
+        /// states the prompt's size, and the controller decides under the
+        /// binding that size takes. A short prompt's pairs take both workers
+        /// of each side. Once the controller is gone the gateway's own
+        /// engine holds a long prompt's pair so too, by the labels the
+        /// workers it follows carry.
+        #[tokio::test]
+        async fn a_controller_holds_a_long_prompts_pair_to_the_labels_of_its_binding() {
+            const GOLD: [&str; 2] = ["grpc://127.0.0.1:8431", "grpc://127.0.0.1:8432"];
+            const PLAIN: [&str; 2] = ["grpc://127.0.0.1:8433", "grpc://127.0.0.1:8434"];
+            let mut spec = pair_spec();
+            let gold = vec!["tier=gold".to_owned()];
+            spec.view.labels.clone_from(&gold);
+            let mut long = spec.bindings[0].clone();
+            let sized = serde_json::json!({ "min": 8 });
+            long.matcher.prompt_tokens = serde_json::from_value(sized).expect("a size's bounds");
+            long.matcher.labels = gold;
+            spec.bindings.insert(0, long);
+            let written = serde_json::to_string(&spec).expect("the spec's text");
+            let (controller, _spec) = controller_holding(&written).await;
+            let address = controller
+                .addresses()
+                .of(Scope::Gateway)
+                .expect("the gateway scope is mounted");
+            let mut readiness = controller.readiness();
+            let (store, holder) = (controller.store(), controller.workers());
+            let (stop, stopped) = oneshot::channel::<()>();
+            let served = controller.serve(async {
+                let _ = stopped.await;
+            });
+
+            let gateway = async {
+                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                tell_pair(&store, &holder, PLAIN);
+                let app = gateway_following_a_pair(address, PLAIN).await;
+                for (url, role) in GOLD.into_iter().zip([Role::Prefill, Role::Decode]) {
+                    tell_labelled(&holder, &store, url, role, ("", 0), Some(("tier", "gold")));
+                }
+                let all = || {
+                    let workers = app.worker_registry.get_all();
+                    workers.len() == 4 && workers.iter().all(|worker| worker.is_healthy())
+                };
+                until("the labelled pair the controller told", all).await;
+                let pushed = spec.digest().expect("the spec's digest");
+                let engine = app.policy_registry.engine().expect("the engine runs");
+                let held = || engine.spec().digest() == Some(pushed);
+                until("the controller's spec in force", held).await;
+                let stage = pair_stage_of(&app);
+
+                // A long prompt's pair is the labelled one whoever decides
+                // it. The case counts the turns the controller answered: an
+                // answer behind the wait leaves a pair to the gateway's own
+                // engine, which is no fault.
+                let long = async {
+                    let mut answered = 0;
+                    while answered < 4 {
+                        let (pair, counted) = sized_turn(&app, &stage, 8).await;
+                        assert_eq!(pair, GOLD, "a long prompt's pair");
+                        if counted == ["controller"] {
+                            answered += 1;
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(10), long)
+                    .await
+                    .expect("four long pairs of the controller's");
+
+                // A short prompt's binding lists no label: the controller's
+                // answers take both workers of each side.
+                let short = async {
+                    let mut sides: [Vec<String>; 2] = Default::default();
+                    while sides.iter().any(|side| side.len() < 2) {
+                        let (pair, counted) = sized_turn(&app, &stage, 7).await;
+                        if counted != ["controller"] {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                            continue;
+                        }
+                        for (side, url) in sides.iter_mut().zip(pair) {
+                            if !side.contains(&url) {
+                                side.push(url);
+                            }
+                        }
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(10), short)
+                    .await
+                    .expect("short pairs of the controller's on both workers of each side");
+
+                // The controller stops: the session ends, and the gateway's
+                // own engine holds a long prompt's pair to the labels too.
+                stop.send(()).expect("the controller still serves");
+                until("the session's end", || !link(&app).stands()).await;
+                for turn in 0..4 {
+                    let (pair, counted) = sized_turn(&app, &stage, 8).await;
+                    assert_eq!(pair, GOLD, "the gateway's own engine, turn {turn}");
+                    assert_eq!(counted, ["decode"], "turn {turn}");
+                }
+                let mut sides: [Vec<String>; 2] = Default::default();
+                for _ in 0..4 {
+                    let (pair, _) = sized_turn(&app, &stage, 7).await;
+                    for (side, url) in sides.iter_mut().zip(pair) {
+                        side.push(url);
+                    }
+                }
+                for mut side in sides {
+                    side.sort_unstable();
+                    side.dedup();
+                    assert_eq!(side.len(), 2, "a short prompt takes both in turn");
+                }
             };
             let (served, ()) = tokio::join!(served, gateway);
             served.expect("the controller stops clean");
