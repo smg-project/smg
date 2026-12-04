@@ -7,6 +7,10 @@
 //! no other ([`end_reads`]): on those three routes and on
 //! `/v1/completions`, for the regular router and for the disaggregated
 //! router's decode side. One scan of an answer feeds both readers.
+//!
+//! A whole `/generate` answer states its tokens on its request's end too,
+//! read by the tenant rate limiter's own reader ([`usage_from_body`]). A
+//! `/generate` stream is not read.
 
 use std::sync::Arc;
 
@@ -15,6 +19,7 @@ use openai_protocol::event_types::ResponseEvent;
 use serde::Deserialize;
 use serde_json::{value::RawValue, Map, Value};
 
+use super::tenant_rate_limit::usage_from_body;
 use crate::{
     observability::metrics::{metrics_labels, Metrics},
     routers::common::{place_request::Callers, placement::RequestEnd},
@@ -32,6 +37,10 @@ pub(crate) const MESSAGES_ROUTE: &str = "/v1/messages";
 /// Its answers carry chat's `usage`. It is read for a request's end alone:
 /// the tenant metrics do not cover it.
 const COMPLETIONS_ROUTE: &str = "/v1/completions";
+/// Its whole answers report their counts in `meta_info`, an entry a
+/// sample. They are read for a request's end alone, by the tenant rate
+/// limiter's reader ([`generate_usage`]).
+const GENERATE_ROUTE: &str = "/generate";
 
 /// Bound buffered SSE line/event bytes so an oversized frame cannot bloat
 /// memory while passive usage sniffing runs on a stream.
@@ -58,10 +67,19 @@ fn reads_usage(route: &str) -> bool {
 /// of tokens is what asks for an answer's own counts, so under every other
 /// spec no answer is read for its end. The handle is tested first: a
 /// request the classic policies placed pays that one test. Laid by force
-/// into its two callers, which are laid by force into their routes.
+/// into a stream's observer, which is laid by force into its routes.
 #[inline(always)]
 fn end_reads(route: &str, end: &RequestEnd, callers: &Callers) -> bool {
     !end.is_empty() && callers.limits_tokens() && reads_usage(route)
+}
+
+/// [`end_reads`] for a whole answer: `/generate`'s is read too, which no
+/// stream's is. The handle is tested first here as well, so a request the
+/// classic policies placed pays the same one test. Laid by force into
+/// [`read_whole`], which is laid by force into its routes.
+#[inline(always)]
+fn end_reads_whole(route: &str, end: &RequestEnd, callers: &Callers) -> bool {
+    !end.is_empty() && callers.limits_tokens() && (reads_usage(route) || route == GENERATE_ROUTE)
 }
 
 /// Normalized worker-reported token counts for a single response.
@@ -171,8 +189,13 @@ impl InterruptedUsage {
 /// A whole answer's usage, read once for both of its readers. The tenant
 /// metrics record it for `target`, where the route holds one, as they did
 /// before a request's end read it. The request's `end` takes the answer's
-/// tokens under a spec that limits tokens ([`end_reads`]): they are stated
-/// ahead of the end's report.
+/// tokens under a spec that limits tokens ([`end_reads_whole`]): they are
+/// stated ahead of the end's report.
+///
+/// `samples` is how many answers each prompt of the request gets, where the
+/// route read its request: a `/generate` answer is counted by it
+/// ([`generate_usage`]). The answer of a request that went unread states
+/// none on that route.
 ///
 /// With neither reader the body is not read. A request the classic policies
 /// placed, with no target, pays the test of its empty handle: both tests
@@ -185,10 +208,11 @@ pub(crate) fn read_whole(
     target: Option<&TenantUsageTarget>,
     end: &RequestEnd,
     callers: &Callers,
+    samples: Option<u32>,
 ) {
-    let stated = end_reads(route, end, callers);
+    let stated = end_reads_whole(route, end, callers);
     if target.is_some() || stated {
-        read_for(route, body, target, end, stated);
+        read_for(route, body, target, end, stated, samples);
     }
 }
 
@@ -202,15 +226,36 @@ fn read_for(
     target: Option<&TenantUsageTarget>,
     end: &RequestEnd,
     stated: bool,
+    samples: Option<u32>,
 ) {
-    // A target reads by its own route, as it always did.
-    let reported = extract_buffered_usage(target.map_or(route, |target| target.route), body);
+    let reported = match target {
+        // A target reads by its own route, as it always did.
+        Some(target) => extract_buffered_usage(target.route, body),
+        None if route == GENERATE_ROUTE => generate_usage(samples, body),
+        None => extract_buffered_usage(route, body),
+    };
     if let (true, Some(usage)) = (stated, reported) {
         usage.state(end);
     }
     if let Some(target) = target {
         target.record(reported.map_or(UsageOutcome::Unreported, UsageOutcome::Reported));
     }
+}
+
+/// The usage of a whole `/generate` answer, by the tenant rate limiter's
+/// reader ([`usage_from_body`]): a reservation settles by these counts, so
+/// a spec's limit and the limiter count one number. `samples` is how many
+/// answers each prompt of the request gets: every entry of a prompt repeats
+/// its count, and the reader counts each prompt once. `None` where nobody
+/// read the request, and for an answer the reader does not read whole.
+fn generate_usage(samples: Option<u32>, body: &[u8]) -> Option<ReportedUsage> {
+    let usage = usage_from_body(GENERATE_ROUTE, samples?, body)?;
+    Some(ReportedUsage {
+        input_tokens: u64::from(usage.actual_input_tokens),
+        output_tokens: u64::from(usage.completion_tokens),
+        cached_tokens: None,
+        cache_write_tokens: None,
+    })
 }
 
 /// Extract worker-reported usage from a buffered JSON response body.

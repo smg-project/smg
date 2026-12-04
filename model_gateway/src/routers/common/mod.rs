@@ -796,6 +796,7 @@ pub mod bench_support {
                         None,
                         &asked,
                         policies.callers(),
+                        Some(1),
                     );
                     drop((asked, guard));
                     black_box(&worker).ended(200, || true);
@@ -910,6 +911,7 @@ pub mod bench_support {
                     None,
                     &reader,
                     policies.callers(),
+                    Some(1),
                 );
                 reader.report(200, || false);
             }
