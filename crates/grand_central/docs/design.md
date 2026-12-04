@@ -362,8 +362,7 @@ A pair's sides ask the shadows of the binding its request takes, and each word i
 An encode request's pair asks the same way, right behind its pass.
 A decode decided after its prefill asks the decode side's shadow of the binding its own call's request takes, as the call finds its decode profile.
 Where none of them takes that request, it asks the shadow of the first, which the call runs under.
-One lookup finds that binding, by the request, under a document one of whose pair bindings names a shadow beside such a field.
-Under any other document one test says so, and the lookup of the model alone answers as before.
+Each of those decisions hands its sides' shadows the place of the binding it ran under: no lookup stands beside the decision's own, under any document.
 A side's shadow that reads who holds a prompt is refused there, and so is one that reads the hash ring, each at the side's own path under the binding's `shadow` and in words that name the binding's plan.
 
 Every host refuses these things beside such a field, on a binding of either plan.

@@ -70,6 +70,34 @@ fn paired(engine: &Engine, facts: &RequestFacts<'_>) -> Decision {
     )
 }
 
+/// The shadow word a pair's decision leaves its sides, for a request of
+/// `tokens` token ids for the model `m`: the word of the binding at the
+/// place the decision kept in its scratch ([`Engine::shadow_found`]), and
+/// whether it names shadows by side. The decision is a first one, or a
+/// decode call behind its prefill (`again`), over three prefills and
+/// three decodes that all pair, on a scratch of its own.
+#[cfg(feature = "in-process")]
+fn kept_word(engine: &Engine, tokens: u32, again: bool) -> Option<(u32, bool)> {
+    use crate::engine::framework::ShadowRows;
+
+    let (prefills, decodes) = (side(3), side(3));
+    let pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        ..PairPools::default()
+    };
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    let (facts, mut scratch) = (sized("m", tokens), Scratch::new());
+    let _decided = if again {
+        let held = prefills[0].id;
+        engine.decide_decode(&facts, &pool, pools, held, None, &cx, &mut scratch)
+    } else {
+        engine.decide_pair(&facts, &pool, pools, &cx, &cx, &mut scratch)
+    };
+    let word = engine.shadow_found(&scratch);
+    word.map(|(at, rows)| (at, rows == ShadowRows::Sides))
+}
+
 /// A pair's first decision runs under the binding its request takes: the
 /// first of the model's pair bindings whose every request field holds for
 /// it. The pick's trace names that binding's prefill profile. A model no
@@ -1475,33 +1503,28 @@ fn a_pairs_routing_key_beside_a_match_is_refused_and_its_shadows_stand_by_side()
     }
 }
 
-/// A pair's sides ask their shadows of the binding their request takes:
-/// the word is that binding's, whichever of a model's pair bindings names
-/// the shadows, and none for a request of a binding that names none. A
-/// decode call behind its prefill is answered by its own request's
-/// binding too, and by the first of the model's pair bindings where none
-/// takes its request. A first decision no binding takes has no word. A
-/// model one binding takes whole is answered by that binding, whatever
+/// A pair's sides ask their shadows of the binding their request takes.
+/// Each of the pair's decisions keeps the place of the binding it ran
+/// under, and the word is read at that place: no binding is looked up
+/// again. The word is that binding's, whichever of a model's pair
+/// bindings names the shadows, and none for a request of a binding that
+/// names none. A decode call behind its prefill keeps its own request's
+/// binding too, and the first of the model's pair bindings where none
+/// takes its request. A first decision no binding takes keeps no place.
+/// A model one binding takes whole is answered by that binding, whatever
 /// its request states. A document none of whose pair bindings names a
-/// shadow says so by one word.
+/// shadow has no word.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_pairs_shadow_word_is_its_requests_bindings() {
-    use crate::engine::framework::{ShadowRows, PAIR_SHADOWS_ASKED};
-
     const SHADOW: &str = r#""shadow":{"prefill":"first","decode":"first"}"#;
     // Short prompts pair under a binding of their own, and a prompt of a
     // size between the two is no binding's.
     const SHORT: &str = r#""match":{"model":"m","prompt_tokens":{"max":99}}"#;
-    let word = |engine: &Engine, tokens: u32, again: bool| {
-        let word = engine.pair_shadow_of(&sized("m", tokens), again);
-        word.map(|(at, rows)| (at, rows == ShadowRows::Sides))
-    };
-    let asked = |engine: &Engine| engine.seat_flags() & PAIR_SHADOWS_ASKED != 0;
+    let word = kept_word;
 
     // The long prompts' binding names the shadows.
     let long = engine_of(&format!("{{{SIZED},{PAIR},{SHADOW}}},{{{SHORT},{PAIR}}}"));
-    assert!(asked(&long));
     for again in [false, true] {
         assert_eq!(word(&long, 4_096, again), Some((0, true)), "{again}");
         assert_eq!(word(&long, 9, again), None, "{again}");
@@ -1515,7 +1538,6 @@ fn a_pairs_shadow_word_is_its_requests_bindings() {
 
     // The short prompts' binding names them.
     let short = engine_of(&format!("{{{SIZED},{PAIR}}},{{{SHORT},{PAIR},{SHADOW}}}"));
-    assert!(asked(&short));
     for again in [false, true] {
         assert_eq!(word(&short, 9, again), Some((1, true)), "{again}");
         assert_eq!(word(&short, 4_096, again), None, "{again}");
@@ -1526,14 +1548,12 @@ fn a_pairs_shadow_word_is_its_requests_bindings() {
     let other = r#"{"match":{"model":"other","prompt_tokens":{"min":1}},"profile":"third"}"#;
     let whole = format!(r#"{other},{{"match":{{"model":"m"}},{PAIR},{SHADOW}}}"#);
     let whole = engine_of(&whole);
-    assert!(asked(&whole));
     for (tokens, again) in [(0, false), (4_096, false), (1_000, true)] {
         assert_eq!(word(&whole, tokens, again), Some((1, true)), "{tokens}");
     }
 
-    // No pair binding names a shadow: one word says so.
+    // No pair binding names a shadow: no decision's place has a word.
     let none = engine_of(&format!("{{{SIZED},{PAIR}}},{{{SHORT},{PAIR}}}"));
-    assert!(!asked(&none));
     for (tokens, again) in [(4_096, false), (9, false), (1_000, true)] {
         assert_eq!(word(&none, tokens, again), None, "{tokens}");
     }

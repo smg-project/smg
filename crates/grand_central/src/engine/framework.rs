@@ -1589,8 +1589,16 @@ pub struct Scratch {
     /// request's shadow, which reads its binding there and looks none up
     /// ([`Engine::shadow_kept`]). `None` where the binding's canary took
     /// the request and where no binding took it. That entry forgets the
-    /// place before it first and writes it at each decision: no other
-    /// entry writes it, and the shadow behind that entry alone reads it.
+    /// place before it first and writes it at each decision, and the
+    /// shadow behind that entry reads it.
+    ///
+    /// A pair's decision keeps here the place of the binding it runs
+    /// under, a first decision's and a decode's decided again
+    /// ([`Engine::decide_pair`], [`Engine::decode_again`]): each writes it
+    /// behind its one lookup, whatever the binding's canary answers. The
+    /// pair's side shadows read their binding there, right behind a
+    /// decision that a profile made, and look none up
+    /// ([`Engine::shadow_found`]).
     found: Option<u32>,
     /// Whether the keeping entry made the last decision with this scratch.
     /// Only a debug build keeps it, for the shadow's stop on a mix of the
@@ -6830,14 +6838,6 @@ pub(crate) const PAIR_CANARIES: u8 = 32;
 /// A binding of the generation names an admission that is on and states a
 /// line ([`Engine::admit`]).
 pub(crate) const ADMISSIONS: u8 = 64;
-/// A pair binding of the generation names a side's shadow, under a
-/// document one of whose bindings asks a fact of the request
-/// ([`Engine::match_requests`]). A pair of the document then asks its
-/// sides' shadows of its request's own binding
-/// ([`Engine::pair_shadow_of`]). Under any other document a pair that is
-/// lent room for its shadows tests this word, and asks them of its model
-/// alone as before.
-pub(crate) const PAIR_SHADOWS_ASKED: u8 = 128;
 
 /// How a send told out of line reaches the tallies of sends
 /// (`Engine::tells`): one byte of two bits, the first for a tally that
@@ -7624,6 +7624,10 @@ fn rest_under(
 #[derive(Debug)]
 struct Entry {
     binding: Binding,
+    /// The binding's place in this generation, written once when the
+    /// engine is built. A pair's decision keeps it for its sides' shadows
+    /// ([`Scratch::found`]): no other decision reads it.
+    place: u32,
     /// What the binding's model pattern asks ([`Binding::pattern`]), read
     /// once when the engine is built.
     glob: Glob,
@@ -8404,7 +8408,8 @@ impl Engine {
         let mut every_pair = true;
         let bindings = bindings
             .into_iter()
-            .map(|binding| {
+            .enumerate()
+            .map(|(place, binding)| {
                 let by_assignment = binding.plan == Plan::Single
                     && marks
                         .get(usize::from(binding.profile))
@@ -8520,6 +8525,9 @@ impl Engine {
                     }
                 }
                 Entry {
+                    // An engine holds fewer bindings than this: a place
+                    // past it would name no binding's shadow.
+                    place: u32::try_from(place).unwrap_or(u32::MAX),
                     glob: binding.pattern().glob(),
                     placing: placed_by(declared, by_assignment),
                     vetoed: AllVetoed::default(),
@@ -11408,6 +11416,7 @@ impl Engine {
         binding_labels::debug_assert_held(entry.labels, candidates, cx);
         let Entry {
             binding,
+            place: _,
             glob: _,
             placing,
             vetoed,
@@ -11693,6 +11702,14 @@ impl Engine {
     /// shadow, where its canary took the request, and where no binding took
     /// it: a shadow's answer is held against the binding's own profile's,
     /// so a request the canary decides asks none.
+    ///
+    /// Behind a pair's decision that a profile made it is the word of the
+    /// binding that decision ran under ([`Self::decide_pair`],
+    /// [`Self::decode_again`]): the pair's sides ask their shadows of it.
+    /// The decision's own lookup found the binding, by the request where a
+    /// binding of the document asks a fact of one, and no call beside it
+    /// finds the binding again. A pair's canary is asked apart
+    /// ([`Self::pair_canary_takes`]).
     #[cfg(feature = "in-process")]
     pub(crate) fn shadow_found(&self, scratch: &Scratch) -> Option<(u32, ShadowRows)> {
         self.shadow_at(scratch.found?)
