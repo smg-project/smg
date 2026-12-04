@@ -4,7 +4,9 @@
 //! whose pages a controller refused by name, and the lease that leaves the
 //! table with no report of its end. Then the pins the link keeps: where
 //! each keyed single was sent last, the pages that list them, and the keys
-//! the table lets go.
+//! the table lets go. A pair's two sides have a module of their own.
+
+mod pairs;
 
 use super::*;
 // The contract's pin, where the cases above this module name the standard
@@ -215,11 +217,33 @@ async fn a_single_lease_is_listed_from_its_answer_to_the_report_of_its_end() {
     }
 }
 
-/// The table takes a single's lease under a pick and nothing else: no
-/// shed, no pair's lease, no encode request's, no lease whose pick holds
-/// no first target, and no answer its asker did not take.
+/// A single's lease ends under any side its host names: a completion can
+/// state the side its request was served under, a decode's or an encode's.
+/// Such an end takes the lease out, as one that states the single's does.
+/// No hello lists a request that ended as one in flight.
 #[tokio::test]
-async fn the_table_takes_a_single_under_a_pick_and_no_other_answer() {
+async fn a_singles_lease_ends_under_any_side_its_end_names() {
+    let mut peer = Peer::speaking(4, PAGED);
+    let link = peer.link.clone();
+    for (lease, side) in [(7, Side::Decode), (8, Side::Encode), (9, Side::Prefill)] {
+        let _ = taken(&mut peer, 1, picked(lease, &[70])).await;
+        link.queue_frame(sent(lease, 0));
+        assert_eq!(said(&link, PAGED).0, 1);
+        let ended = Completed {
+            lease_id: lease,
+            side: side.into(),
+            ..Completed::default()
+        };
+        link.queue_frame(gateway_frame::Frame::Completed(ended));
+        assert_eq!(said(&link, PAGED), (0, Vec::new()), "under {side:?}");
+    }
+}
+
+/// The table takes a lease under a pick and nothing else: no shed, no two
+/// leases that name no pair's sides, no encode's lease, no lease whose
+/// pick holds no first target, and no answer its asker did not take.
+#[tokio::test]
+async fn the_table_takes_a_lease_under_a_pick_and_no_other_answer() {
     let mut peer = Peer::speaking(8, PAGED);
     let link = peer.link.clone();
     let _ = taken(&mut peer, 1, decision(11, &[Side::Single])).await;
@@ -336,9 +360,9 @@ fn held(link: &Link, count: u64, id_bytes: usize) {
         let mut id = vec![7; id_bytes];
         id[..8].copy_from_slice(&lease.to_be_bytes());
         let request = Arc::<[u8]>::from(id);
-        let (lease, entry) =
+        let (lease, own, decode) =
             Held::of(&picked_of(lease, Side::Single, &[70]), &request).expect("a single's entry");
-        state.leases.insert(lease, entry);
+        state.enter(lease, own, decode);
     }
 }
 

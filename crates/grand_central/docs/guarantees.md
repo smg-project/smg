@@ -527,7 +527,8 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 **What a restored pin carries.**
 
-- Behind the leases, the controller restores the session pins the pages list: a single request's pin, on a worker it lists at the page's rank.
+- Behind the leases, the controller restores the session pins the pages list, each on a worker it lists at the page's rank.
+  A pin is a single request's key's, or the key's of one side of a pair.
   `Welcome.pins_restored` counts the pins that stand.
 
 - The key then holds that one worker, read last where its page says: `idle_ms` before the controller read the last page.
@@ -554,18 +555,32 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 **What a gateway that follows a controller through this crate lists.**
 
-- Its link keeps each single request's lease, from the answer the request took until the report of the lease's end leaves the link.
-  Each `Hello` to a replica whose `Leader` answer offers protocol 3 counts them, and its pages list them.
+- Its link keeps each lease a request took, from the answer the request took until the report of the lease's end leaves the link.
+  A pair's lease is kept as its two sides, each until the report of its own end leaves.
 
-- A lease whose dispatch the gateway reported is listed as dispatched, on the worker that report named.
+- Each `Hello` to a replica whose `Leader` answer offers protocol 3 counts those sides, and its pages list them.
+
+- A side whose dispatch the gateway reported is listed as dispatched, on the worker that report named.
   Any other is listed as waiting, on the first target of its pick.
 
-- A lease whose end still waits for a session stays listed.
+- A pair's decode that its first decision named and no call issued is listed as chosen, on the first decode that decision named.
+  It is stated under its prefill's lease and no session key: the link holds no lease of that side.
+
+- A decode call's answer takes the chosen side's place: the side is listed as waiting on that answer's first decode.
+  A call asked again with `again` takes that issue back, and the side is listed as chosen until the call's own answer.
+
+- A side listed as chosen behind such a call keeps the lease the earlier call issued, and that lease's session key.
+
+- A side whose end still waits for a session stays listed.
   Its controller holds it when the report comes behind the `Welcome`.
 
 - A link that holds no such lease and no pin sends no page, so its controller releases nothing.
-  A link that holds more than 65,536 leases lists none, and no pin.
-  A lease no dispatch was reported of leaves the list 120 seconds past its dispatch deadline.
+  A link that holds more than 65,536 sides lists none, and no pin.
+
+- A side no dispatch was reported of leaves the list 120 seconds past its dispatch deadline.
+  A pair's decode leaves so only once its prefill is listed no more, counted from its prefill's end where one was reported.
+
+- A decode still listed as chosen leaves with its prefill: no report of its own follows.
 
 - A controller that refuses the pages names the page: `UNIMPLEMENTED` or `INVALID_ARGUMENT` in words that begin `HelloPage`.
   One that reads no page says so behind its `Welcome`.
@@ -581,8 +596,12 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - A lease listed as waiting can then be sent to another target of its pick.
   A leader that did not issue the lease files nothing for that `Dispatched` frame.
 
-- Its link keeps a pin for each session key: the worker and rank the key's last single request was dispatched to, and when.
+- Its link keeps a pin for each session key: the worker and rank the key's last request was dispatched to, and when.
   The pin stays behind the request's end, and pages of their own list the pins behind the leases.
+
+- A side of a pair pins its own key so.
+  A decode that no call issued states no key and pins none.
+  One whose call's issue was taken back keeps that call's key, and its dispatch pins it.
 
 - The link keeps at least the 32,768 keys it sent last, and 65,536 at the most.
   It applies no idle time: it lists a key however long the session idled, and the controller restores none past its rules' idle time.
@@ -605,14 +624,11 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - The worker a gateway's own engine chose.
   Such a request writes no pin: the link lists the pin of the key's last request its controller placed, where there was one.
 
-- A pair's pin.
-  The pages list a single request's alone.
+- The session key of a decode listed as chosen that no call issued.
+  Its page states none, so the restored side holds no key until a decode call issues it.
 
-- An encode request's lease and a lease the gateway's own engine minted.
-  The link lists neither.
-
-- A pair's lease of a gateway that follows a controller through this crate.
-  Its link lists no side of a pair yet, so the controller restores none of its pairs.
+- Where an encode request's items went, and a lease the gateway's own engine minted.
+  The link lists neither: an encode request's lease is listed as its pair's two sides.
 
 ## Updating a spec
 

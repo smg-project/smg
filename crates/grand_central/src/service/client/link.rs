@@ -3,7 +3,7 @@
 //! the same channel in a stream of its own.
 
 use std::{
-    collections::VecDeque,
+    collections::{hash_map::Entry, VecDeque},
     mem,
     pin::pin,
     sync::{
@@ -125,18 +125,19 @@ const DECIDE_ENDED: &str = "the decide stream ended";
 /// ([`Link::say_breaker_vetoes`]): a veto of that kind then ends with its
 /// session, and no later hello lists it.
 ///
-/// The link keeps each single request's lease its asks were answered,
-/// from the answer its asker took to the report of the lease's end. A
-/// hello to a controller that reads pages counts them, and its pages list
-/// them ([`Link::redial`]): a controller that took the lead holds none of
-/// them otherwise.
+/// The link keeps each lease its asks were answered, from the answer its
+/// asker took to the report of the lease's end: a single's, and each side
+/// of a pair's to that side's own end. A decode that no call issued and
+/// no dispatch booked has no end of its own: it leaves with its prefill.
+/// A hello to a controller that reads pages counts those sides, and its
+/// pages list them ([`Link::redial`]): a controller that took the lead
+/// holds none of them otherwise.
 ///
-/// The link keeps a session's pin too: the worker each keyed single
-/// request was last sent to, and when, for the keys it sent last.
-/// The pages list them behind the leases, so a controller that
-/// took the lead places the session's next request where its last one
-/// went. A pair's lease, an encode request's and a pair's pin are in no
-/// page yet.
+/// The link keeps a session's pin too: the worker each keyed request, or
+/// keyed side of a pair, was last sent to, and when, for the keys it sent
+/// last. The pages list them behind the leases, so a controller that took
+/// the lead places the session's next request where its last one went.
+/// Where an encode request's items went is in no page.
 #[derive(Clone, Debug)]
 pub struct Link {
     shared: Arc<Shared>,
@@ -224,9 +225,9 @@ impl Link {
     /// its dispatch and its end where the controller reads them.
     ///
     /// A replica that took the lead holds none of them. Where the replica's
-    /// `Leader` answer offers protocol 3, the hello counts the single
-    /// leases the link holds and its pages list them, so that replica
-    /// holds each from its welcome on. A controller that refuses the pages
+    /// `Leader` answer offers protocol 3, the hello counts the leases the
+    /// link holds, a pair's as its two sides, and its pages list them, so
+    /// that replica holds each from its welcome on. A controller that refuses the pages
     /// by name is sent none by the next hello: by `UNIMPLEMENTED` or
     /// `INVALID_ARGUMENT` in words that begin `HelloPage`, ahead of its
     /// welcome or, where it reads no page, behind it. No other end does
@@ -234,7 +235,8 @@ impl Link {
     /// the welcome, and not the word that the replica does not lead.
     /// The hello behind the next welcome pages again. A lease no dispatch
     /// was reported of is listed until 120 seconds past its dispatch
-    /// deadline, and a dispatched one until the report of its end.
+    /// deadline, and a dispatched one until the report of its end. A
+    /// pair's decode is listed while its prefill is, whatever its age.
     ///
     /// A session that still stands is let go once the dial and its `Leader`
     /// ask have answered, ahead of the next session's welcome
@@ -411,9 +413,9 @@ impl Link {
     /// [`DecisionUnavailable::InFlight`], so no ask takes an answer made for an
     /// earlier one.
     ///
-    /// **A lease the link keeps.** The link keeps the lease of a single
-    /// request's answer until the report of its end
-    /// ([`Self::queue_frame`]): the pages of its hellos list it
+    /// **A lease the link keeps.** The link keeps the lease of an answer
+    /// its asker took until the report of its end, a pair's a side at a
+    /// time ([`Self::queue_frame`]): the pages of its hellos list it
     /// ([`Self::redial`]). So a host that does not dispatch the request
     /// reports the lease released. An entry with no dispatch and no end
     /// reported leaves at the first hello 120 seconds past its dispatch
@@ -870,12 +872,17 @@ struct State {
     // The ids the ended sessions' tables held with no answer read. The
     // next ask under one says so.
     unanswered: Unanswered,
-    // Each single's lease an asker took, by its id, until the report of
-    // its end leaves the link: what a hello's pages list. One no dispatch
-    // was reported of leaves at a hello too, once its controller can file
+    // Each lease an asker took, by its id, until the report of its end
+    // leaves the link: what a hello's pages list. The entry is the lease's
+    // own side: a single's, or a pair's prefill. One no dispatch was
+    // reported of leaves at a hello too, once its controller can file
     // nothing of it.
     leases: FxHashMap<u64, Held>,
-    // Where each keyed single was sent last, by its session key: what a
+    // Each pair's decode side, by the pair's id: held and listed as its
+    // prefill is, until the report of its own end leaves the link. One
+    // that still stands chosen leaves with its prefill.
+    decodes: FxHashMap<u64, Decode>,
+    // Where each keyed side was sent last, by its session key: what a
     // hello's pages list of pins.
     pins: Pins,
     // Whether the hello made last sent pages: the hello of the session
@@ -886,8 +893,9 @@ struct State {
     unpaged: bool,
 }
 
-/// Where a keyed single request was sent last: the worker and the rank its
-/// `Dispatched` named, and the instant of that report.
+/// Where a keyed request, or a keyed side of a pair, was sent last: the
+/// worker and the rank its `Dispatched` named, and the instant of that
+/// report.
 #[derive(Clone, Copy, Debug)]
 struct Pinned {
     worker: u64,
@@ -896,7 +904,7 @@ struct Pinned {
 }
 
 /// The session pins a link lists: for each session key, where its last
-/// single request was sent ([`Pinned`]). The pin follows the dispatch, as
+/// request was sent ([`Pinned`]). The pin follows the dispatch, as
 /// a controller's own table does, and it stays behind the request's end:
 /// a page lists a session that idles.
 ///
@@ -924,7 +932,8 @@ struct Pins {
 }
 
 impl Pins {
-    /// A single request of the session `key` was sent to `to` at `now`.
+    /// A request of the session `key` was sent to `to` at `now`: a single,
+    /// or one side of a pair under that side's own key.
     fn sent(&mut self, key: u64, to: (u64, u32), now: Instant) {
         if self.young.len() >= PIN_GENERATION && !self.young.contains_key(&key) {
             let next = FxHashMap::with_capacity_and_hasher(PIN_GENERATION, Default::default());
@@ -959,45 +968,112 @@ impl Pins {
     }
 }
 
-/// A single's lease the link holds for its host: what a page says of it.
+/// One side of a lease the link holds for its host: what a page says of
+/// it. A single's lease is one side. A pair's is two under one id, its
+/// prefill and its decode ([`Decode`]).
 #[derive(Clone, Debug)]
 struct Held {
     lease: Lease,
     request: Arc<[u8]>,
-    // The pick's targets, each by its worker and rank: a dispatch names
-    // one by its index.
+    // The side's targets in its pick, each by its worker and rank: a
+    // dispatch names one by its index.
     targets: [(u64, u32); MAX_TARGETS],
     // The index its `Dispatched` named, once that report was made.
     sent: Option<u32>,
+    // When its asker took the side's answer. A pair's decode no dispatch
+    // was reported of is dated anew as its prefill leaves: the span it
+    // lapses by counts from there. A dispatched side keeps its date.
     made: Instant,
+    // A pair's decode that its first decision named and no call issued.
+    chosen: bool,
+}
+
+/// A pair's decode side the link holds, beside the pair's prefill.
+#[derive(Clone, Debug)]
+struct Decode {
+    side: Held,
+    // The decodes the first decision named, where it issued none: the side
+    // holds them again once an ask takes a call's issue back.
+    named: Option<[(u64, u32); MAX_TARGETS]>,
+}
+
+impl Decode {
+    /// A decode call asked again takes back the issue of an earlier call
+    /// that no dispatch named (`DecideRequest.again`): the side stands
+    /// chosen again, on the decodes the first decision named.
+    fn taken_back(&mut self) {
+        if let Some(named) = self.named.filter(|_| self.side.sent.is_none()) {
+            self.side.targets = named;
+            self.side.chosen = true;
+        }
+    }
 }
 
 impl Held {
-    /// The entry of the lease `decision` books for the request `request`,
-    /// by the lease's id. `None` for a decision a page lists nothing of: a
-    /// shed, a pair's, an encode request's, and one whose pick holds no
-    /// first target.
-    fn of(decision: &Decision, request: &Arc<[u8]>) -> Option<(u64, Self)> {
-        let ([lease], Some(decision::Outcome::Pick(pick))) =
-            (decision.leases.as_slice(), &decision.outcome)
-        else {
+    /// The sides `decision` books for the request `request`, by their
+    /// lease's id: the lease's own side, then a pair's decode side. A
+    /// single's lease is its own side alone. A pair's pick is its prefill
+    /// and its decode: issued beside it, or chosen where the pick issues
+    /// the prefill alone and names a decode beside its first target. A
+    /// decode call's answer is the decode side alone. `None` for a
+    /// decision a page lists nothing of: a shed, an encode's lease, and one
+    /// whose pick holds no first target.
+    fn of(decision: &Decision, request: &Arc<[u8]>) -> Option<(u64, Option<Self>, Option<Self>)> {
+        let Some(decision::Outcome::Pick(pick)) = &decision.outcome else {
             return None;
         };
-        if lease.id == 0 || lease.side() != Side::Single {
-            return None;
-        }
-        let mut targets = [(0, 0); MAX_TARGETS];
-        for (kept, target) in targets.iter_mut().zip(&pick.targets) {
-            *kept = (target.id, target.dp_rank);
-        }
-        let held = Self {
-            lease: *lease,
-            request: Arc::clone(request),
-            targets,
-            sent: None,
-            made: Instant::now(),
+        let (own, issued) = match decision.leases.as_slice() {
+            [own] => (own, None),
+            [own, decode] if decode.id == own.id && decode.side() == Side::Decode => {
+                (own, Some(*decode))
+            }
+            _ => return None,
         };
-        held.target(0).map(|_| (lease.id, held))
+        let made = Instant::now();
+        // A decode side stands on the decode beside each target.
+        let side = |lease: Lease, decode: bool| {
+            let mut targets = [(0, 0); MAX_TARGETS];
+            for (kept, target) in targets.iter_mut().zip(&pick.targets) {
+                let beside = target.pair.as_ref();
+                let beside = beside.map(|pair| (pair.decode_id, pair.decode_dp_rank));
+                *kept = if decode {
+                    beside.unwrap_or_default()
+                } else {
+                    (target.id, target.dp_rank)
+                };
+            }
+            let held = Self {
+                lease,
+                request: Arc::clone(request),
+                targets,
+                sent: None,
+                made,
+                chosen: false,
+            };
+            held.target(0).map(|_| held)
+        };
+        let sides = match (own.side(), issued) {
+            (Side::Single, None) => (side(*own, false), None),
+            (Side::Decode, None) => (None, side(*own, true)),
+            (Side::Prefill, issued) => {
+                // The side no lease was issued for is stated under the
+                // prefill's, as its controller files it. The link knows no
+                // session key of it.
+                let named = Lease {
+                    side: Side::Decode.into(),
+                    session_key: 0,
+                    ..*own
+                };
+                let mut decode = side(issued.unwrap_or(named), true);
+                if let Some(decode) = &mut decode {
+                    decode.chosen = issued.is_none();
+                }
+                (Some(side(*own, false)?), decode)
+            }
+            _ => return None,
+        };
+        let listed = own.id != 0 && (sides.0.is_some() || sides.1.is_some());
+        listed.then_some((own.id, sides.0, sides.1))
     }
 
     /// The worker and the rank at `index` of the pick, where it holds a
@@ -1017,10 +1093,11 @@ impl Held {
         self.sent.is_none() && now.saturating_duration_since(self.made) > span
     }
 
-    /// What a page says of the lease at `now`: dispatched on the worker
+    /// What a page says of the side at `now`: dispatched on the worker
     /// its report named, or waiting on the first target of its pick. That
     /// is the one a `Dispatched` names by index 0, where a controller that
-    /// did not issue the lease files it.
+    /// did not issue the lease files it. A decode no call issued is stated
+    /// chosen until its dispatch.
     fn asserted(&self, now: Instant) -> LeaseAssertion {
         let index = self.sent.unwrap_or(0);
         let (worker_id, dp_rank) = self.target(index).unwrap_or_default();
@@ -1031,19 +1108,29 @@ impl Held {
             dp_rank,
             dispatched: self.sent.is_some(),
             age_ms: u32::try_from(now.duration_since(self.made).as_millis()).unwrap_or(u32::MAX),
-            chosen: false,
+            chosen: self.stands_chosen(),
         }
+    }
+
+    /// Whether the side still stands chosen: a pair's decode that its
+    /// first decision named, that no call issued and no dispatch booked.
+    fn stands_chosen(&self) -> bool {
+        self.chosen && self.sent.is_none()
     }
 }
 
-/// The lease `frame` ends: a completion's, or a release's that names one.
-fn ended(frame: &gateway_frame::Frame) -> Option<u64> {
+/// The lease `frame` ends, and the side of it: a completion's, or a
+/// release's that names a lease. A release that names no side ends both
+/// sides of a pair.
+fn ended(frame: &gateway_frame::Frame) -> Option<(u64, Side)> {
     match frame {
-        gateway_frame::Frame::Completed(ended) => Some(ended.lease_id),
-        gateway_frame::Frame::Released(Released {
-            what: Some(released::What::LeaseId(lease)),
-            ..
-        }) => Some(*lease),
+        gateway_frame::Frame::Completed(ended) => Some((ended.lease_id, ended.side())),
+        gateway_frame::Frame::Released(
+            released @ Released {
+                what: Some(released::What::LeaseId(lease)),
+                ..
+            },
+        ) => Some((*lease, released.side())),
         _ => None,
     }
 }
@@ -1122,11 +1209,69 @@ impl State {
         self.line.push_back((Instant::now(), frame));
     }
 
-    /// The report of `lease`'s end left the link: a session's queue took
-    /// it, or the line dropped it. The lease is listed no more.
-    fn left(&mut self, lease: Option<u64>) {
-        if let Some(lease) = lease {
+    /// Enters the sides that an answer its asker took books under `lease`
+    /// ([`Held::of`]): the lease's own side, and a pair's decode beside
+    /// it. A decode call's answer brings the decode alone. It takes the
+    /// place of the pair's decode where that side stands chosen, and
+    /// nothing is entered under a lease whose decode does not.
+    fn enter(&mut self, lease: u64, own: Option<Held>, decode: Option<Held>) {
+        let Some(own) = own else {
+            let chosen = |held: &&mut Decode| held.side.stands_chosen();
+            if let (Some(called), Some(held)) =
+                (decode, self.decodes.get_mut(&lease).filter(chosen))
+            {
+                held.side = called;
+            }
+            return;
+        };
+        self.leases.insert(lease, own);
+        if let Some(side) = decode {
+            let named = side.chosen.then_some(side.targets);
+            self.decodes.insert(lease, Decode { side, named });
+        }
+    }
+
+    /// The report of a side's end left the link: a session's queue took
+    /// it, or the line dropped it. The side is listed no more: a single's
+    /// lease, one side of a pair, or both where the report names no side.
+    /// A single's lease ends under any side its host names: its end can
+    /// state the side its request was served under. An encode's end of a
+    /// pair's lease is of no side the table holds.
+    ///
+    /// A decode that still stands chosen leaves with its prefill. Its host
+    /// says no word of its own for it, and its controller's file lets the
+    /// pair go at that end: no later hello is waited for. A decode no
+    /// dispatch was reported of counts its own span from its prefill's
+    /// leaving: its controller held it while that prefill ran.
+    fn left(&mut self, ended: Option<(u64, Side)>) {
+        let Some((lease, side)) = ended else {
+            return;
+        };
+        let own = match side {
+            Side::Single | Side::Prefill | Side::Unspecified => true,
+            Side::Decode | Side::Encode => {
+                let single = |held: &Held| held.lease.side() == Side::Single;
+                self.leases.get(&lease).is_some_and(single)
+            }
+        };
+        if own {
             self.leases.remove(&lease);
+        }
+        match side {
+            Side::Decode | Side::Unspecified => {
+                self.decodes.remove(&lease);
+            }
+            Side::Prefill => {
+                if let Entry::Occupied(mut decode) = self.decodes.entry(lease) {
+                    let held = &mut decode.get_mut().side;
+                    if held.stands_chosen() {
+                        decode.remove();
+                    } else if held.sent.is_none() {
+                        held.made = Instant::now();
+                    }
+                }
+            }
+            Side::Single | Side::Encode => {}
         }
     }
 
@@ -1157,28 +1302,35 @@ impl State {
         self.unpaged |= self.paged && named;
     }
 
-    /// The leases and the pins the hello made at `now` lists, where its
+    /// The sides and the pins the hello made at `now` lists, where its
     /// controller reads pages: `offered` is the newest protocol version
-    /// the `Leader` answer of its replica offers. A lease its controller
-    /// can file nothing of leaves the table first ([`Held::lapsed`]). The
-    /// table is pruned here alone: such an entry stays until the first
-    /// hello past that age, however long the session between stands.
+    /// the `Leader` answer of its replica offers. A side its controller
+    /// can file nothing of leaves the table first ([`Held::lapsed`]): a
+    /// pair's decode only once its prefill is listed no more. The table is
+    /// pruned by age here alone: such an entry stays until the first hello
+    /// past that age, however long the session between stands. A decode
+    /// still chosen is no such entry: it left with its prefill
+    /// ([`Self::left`]).
     ///
     /// Nothing is listed where the controller reads no page, where one
     /// refused the pages of the hello before, and where the table holds
-    /// more leases than a hello counts: a list cut short would have the
-    /// controller free the leases it left out, and so would pages that
+    /// more sides than a hello counts leases: a list cut short would have
+    /// the controller free the sides it left out, and so would pages that
     /// list pins alone.
     fn listed(&mut self, offered: u32, now: Instant) -> (Vec<Held>, Vec<Pin>) {
         self.leases.retain(|_, held| !held.lapsed(now));
-        let held = u32::try_from(self.leases.len()).unwrap_or(u32::MAX);
+        let own = &self.leases;
+        self.decodes
+            .retain(|lease, decode| own.contains_key(lease) || !decode.side.lapsed(now));
+        let decodes = self.decodes.values().map(|decode| &decode.side);
+        let held = u32::try_from(self.leases.len() + self.decodes.len()).unwrap_or(u32::MAX);
         let read = offered >= PAGED_FROM && !self.unpaged;
         if read && held > HELLO_LEASES {
             warn!(held, "a hello lists no lease: the link holds too many");
         }
         let (mut leases, mut pins) = (Vec::new(), Vec::new());
         if read && held <= HELLO_LEASES {
-            leases = self.leases.values().cloned().collect();
+            leases = self.leases.values().chain(decodes).cloned().collect();
             pins = self.pins.listed(now);
         }
         self.paged = !(leases.is_empty() && pins.is_empty());
@@ -1319,6 +1471,7 @@ impl Shared {
                 vetoes: FxHashMap::default(),
                 unanswered: Unanswered::default(),
                 leases: FxHashMap::default(),
+                decodes: FxHashMap::default(),
                 pins: Pins::default(),
                 paged: false,
                 unpaged: false,
@@ -1505,12 +1658,14 @@ impl Shared {
     /// passed leaves the table here.
     ///
     /// Where the session's controller reads pages ([`State::listed`]) the
-    /// hello counts the leases the link holds, and the pages list them:
+    /// hello counts the sides the link holds, a pair's lease as two, and
+    /// the pages list them:
     /// [`PAGE_LEASES`] a page at most and a frame's bound as encoded. The
     /// table is copied under the lock, and the frames are made outside it.
-    /// A lease is listed dispatched where its `Dispatched` was reported, on
+    /// A side is listed dispatched where its `Dispatched` was reported, on
     /// the worker that report named, and waiting on the first target of
-    /// its pick otherwise.
+    /// its pick otherwise. A pair's decode that no call issued is listed
+    /// chosen, on the decode its first decision named.
     ///
     /// The hello counts the link's pins too ([`Pins`]), and pages of their
     /// own list them behind the leases, [`PAGE_PINS`] a page at most. The
@@ -1695,18 +1850,27 @@ impl Shared {
         }
     }
 
-    /// Queues `frame`, and keeps the table of the leases a hello lists by
-    /// it. A dispatch marks its lease with the target it names, in a queue
+    /// Queues `frame`, and keeps the table of the sides a hello lists by
+    /// it. A dispatch marks its side with the target it names, in a queue
     /// or in the line: the request was sent, whenever the controller hears
-    /// of it. Where the lease states a session key, that target is the
-    /// key's pin from here on ([`Pins::sent`]). An end takes its lease out
-    /// of the table where a session's queue takes the report: one that
+    /// of it. Where the side's lease states a session key, that target is
+    /// the key's pin from here on ([`Pins::sent`]). An end takes its side
+    /// out of the table where a session's queue takes the report: one that
     /// waits in the line stays listed, so the next session's controller
-    /// holds the lease when its end comes.
+    /// holds the side when its end comes.
     fn report(&self, frame: gateway_frame::Frame) {
         let mut state = self.state.lock();
         if let gateway_frame::Frame::Dispatched(sent) = &frame {
-            let named = state.leases.get_mut(&sent.lease_id).and_then(|held| {
+            let held = match sent.side() {
+                Side::Decode => {
+                    let decode = state.decodes.get_mut(&sent.lease_id);
+                    decode.map(|decode| &mut decode.side)
+                }
+                // An encode's dispatch is of no side the table holds.
+                Side::Encode => None,
+                _ => state.leases.get_mut(&sent.lease_id),
+            };
+            let named = held.and_then(|held| {
                 let target = held.target(sent.target_index)?;
                 held.sent = Some(sent.target_index);
                 Some((held.lease.session_key, target))
@@ -1798,11 +1962,16 @@ impl Shared {
             // ends the stream: the frame is fitted again with them.
             cut += fit(&mut request).map_err(DecisionUnavailable::Unsent)?;
         }
+        let back = request.decode_of.filter(|_| request.again);
         if open.requests.send(request).is_err() {
             return Err(DecisionUnavailable::Ended);
         }
         if again {
             state.unanswered.said(&id);
+        }
+        // The word beside a decode call takes that side's last issue back.
+        if let Some(decode) = back.and_then(|lease| state.decodes.get_mut(&lease)) {
+            decode.taken_back();
         }
         open.credit -= 1;
         // A reader takes this same lock before it can deliver an answer.
@@ -1929,10 +2098,10 @@ impl Shared {
             }
         };
         let id = frame.request_id.as_slice();
-        // A single's lease its asker takes is held from here, for the next
-        // hello's pages: read ahead of the hand-over, entered behind it.
-        // An asker that leaves with no handle gives the lease back by a
-        // report, which takes the entry out.
+        // A lease its asker takes is held from here, for the next hello's
+        // pages: read ahead of the hand-over, entered behind it. An asker
+        // that leaves with no handle gives the lease back by a report,
+        // which takes the entry out.
         let held = match &answer {
             Answer::Decision(decision, _) => {
                 let asked = open.pending.get_key_value(id);
@@ -1950,8 +2119,8 @@ impl Shared {
         if left {
             open.pending.remove(id);
         }
-        if let (Some((lease, held)), None) = (held, &undelivered) {
-            state.leases.insert(lease, held);
+        if let (Some((lease, own, decode)), None) = (held, &undelivered) {
+            state.enter(lease, own, decode);
         }
         drop(state);
         if let Some(Answer::Decision(decision, _)) = undelivered {

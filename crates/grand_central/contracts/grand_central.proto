@@ -211,8 +211,8 @@ message GatewayFrame {
 // the Welcome follows the Hello. On protocol 3 a Hello counts 65,536
 // leases at most, and as many pins: one past either is refused
 // RESOURCE_EXHAUSTED before a page is read. A gateway of this build counts
-// its single leases where its pages are read (HelloPage), and its
-// sessions' pins behind them.
+// its leases where its pages are read (HelloPage), a pair's lease as its
+// two sides, and its sessions' pins behind them.
 message Hello {
   // Must equal the principal's subject.
   string gateway_id = 1;
@@ -283,23 +283,29 @@ message Locality {
 // ceiling: such a status names no page. A replica that does not lead reads
 // no page: it answers NotLeader where a page is owed.
 //
-// A gateway of this build lists its single leases: each from the answer
-// its request took to the report of the lease's end, 512 a page at most.
-// One it reported no dispatch of leaves the list 120 seconds past its
-// dispatch deadline. It lists none where it holds more than a Hello
-// counts, and none on the Hello behind one whose pages a controller
-// refused by name, ahead of its Welcome or behind it: UNIMPLEMENTED or
-// INVALID_ARGUMENT in words that begin `HelloPage`. It lists no side of a
-// pair and no encode's lease.
+// A gateway of this build lists its leases, a single's and each side of a
+// pair's: a side from the answer its request took to the report of that
+// side's end, 512 a page at most. A side it reported no dispatch of leaves
+// the list 120 seconds past its dispatch deadline. A pair's decode leaves
+// so only once its prefill is listed no more, counted from that prefill's
+// end where one was reported. A decode that its first decision named and
+// no call issued is listed `chosen`, under its prefill's lease and no
+// session key. One whose call's issue an ask took back is listed `chosen`
+// under that call's lease, with its session key. A decode still `chosen`
+// leaves with its prefill. The gateway lists none where it holds more
+// sides than a Hello counts leases, and none on the Hello behind one whose
+// pages a controller refused by name, ahead of its Welcome or behind it:
+// UNIMPLEMENTED or INVALID_ARGUMENT in words that begin `HelloPage`. It
+// lists no encode's lease.
 //
 // It lists its sessions' pins on pages of their own behind the leases,
 // 1,024 a page at most: for each session key, the worker and rank its last
-// single request was dispatched to, and the time since. It keeps at least
-// the 32,768 keys it sent last, and 65,536 at the most, and lists a key
-// however long the session idled. It lists no pin where it lists no lease
-// for holding too many, and none of a pair. Pages that list a pin and no
-// lease have the controller release every dispatched single of the gateway
-// it has on file: the gateway holds none.
+// request, or its last side of a pair, was dispatched to, and the time
+// since. It keeps at least the 32,768 keys it sent last, and 65,536 at the
+// most, and lists a key however long the session idled. It lists no pin
+// where it lists no lease for holding too many. Pages that list a pin and
+// no lease have the controller release every dispatched single of the
+// gateway it has on file: the gateway holds none.
 message HelloPage {
   repeated LeaseAssertion leases = 1;
   repeated Pin pins = 2;
@@ -381,22 +387,22 @@ message LeaseAssertion {
   // where `dispatched` is false: the side is restored chosen, and its own
   // Dispatched frame books it. Of a prefill side it is not read: that side
   // stands as `dispatched` says. A controller of this build reads it, and
-  // no gateway of this build states it yet.
+  // a gateway of this build states it until the side's call or dispatch.
   bool chosen = 7;
 }
 
 // A session pin the gateway holds: the requests of the key went to this
 // worker, the last one `idle_ms` ago.
 //
-// A controller of this build restores the pin of a single request's key
-// where it lists the worker at this rank. A key that a decision of its own
-// began to follow keeps its pins until the controller forgets the key, and
-// so does a key a decision claims: no stated pin is written there. Of two
-// pins stated for one key the one of the later request stands, and a
-// decision's read of a restored pin counts as a request at its instant. A
-// pin stated on a worker the key holds already moves the key's dates
-// alone: its pins stand in their order, as behind a request the controller
-// itself sent to a pin the key held.
+// A controller of this build restores the pin of a key, a single request's
+// or a side's of a pair, where it lists the worker at this rank. A key that
+// a decision of its own began to follow keeps its pins until the controller
+// forgets the key, and so does a key a decision claims: no stated pin is
+// written there. Of two pins stated for one key the one of the later
+// request stands, and a decision's read of a restored pin counts as a
+// request at its instant. A pin stated on a worker the key holds already
+// moves the key's dates alone: its pins stand in their order, as behind a
+// request the controller itself sent to a pin the key held.
 //
 // The key's own rule is not known until a decision reads it. So the pin
 // ends as a key of the shortest idle time among the sessions rules of the
