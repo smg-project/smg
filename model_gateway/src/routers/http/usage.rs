@@ -61,25 +61,36 @@ fn reads_usage(route: &str) -> bool {
     is_usage_route(route) || route == COMPLETIONS_ROUTE
 }
 
-/// Whether the request's `end` takes the tokens of an answer to `route`:
-/// where a stage hears that end, the spec in force limits tokens
-/// ([`Callers::limits_tokens`]) and the route's usage is read here. A limit
-/// of tokens is what asks for an answer's own counts, so under every other
-/// spec no answer is read for its end. The handle is tested first: a
-/// request the classic policies placed pays that one test. Laid by force
-/// into a stream's observer, which is laid by force into its routes.
+/// Whether the request's `end` takes an answer's tokens at all: a stage
+/// hears that end, and the spec in force limits tokens
+/// ([`Callers::limits_tokens`]). A limit of tokens is what asks for an
+/// answer's own counts, so under every other spec no answer is read for
+/// its end.
+///
+/// It is the test a route makes ahead of a reader: a route builds a
+/// reader's arguments behind it, and a request no reader is owed builds
+/// none. The handle is tested first, where the route made it: a request the
+/// classic policies placed pays the one test of the word its guard keeps
+/// nothing in. Laid by force into its routes.
+#[inline(always)]
+pub(crate) fn end_takes(end: &RequestEnd, callers: &Callers) -> bool {
+    !end.is_empty() && callers.limits_tokens()
+}
+
+/// Whether the request's `end` takes the tokens of a stream to `route`:
+/// [`end_takes`], and the route's usage is read here. Laid by force into a
+/// stream's observer, which is laid by force into its routes.
 #[inline(always)]
 fn end_reads(route: &str, end: &RequestEnd, callers: &Callers) -> bool {
-    !end.is_empty() && callers.limits_tokens() && reads_usage(route)
+    end_takes(end, callers) && reads_usage(route)
 }
 
 /// [`end_reads`] for a whole answer: `/generate`'s is read too, which no
-/// stream's is. The handle is tested first here as well, so a request the
-/// classic policies placed pays the same one test. Laid by force into
-/// [`read_whole`], which is laid by force into its routes.
+/// stream's is. Laid by force into [`read_whole`], which is laid by force
+/// into its routes.
 #[inline(always)]
 fn end_reads_whole(route: &str, end: &RequestEnd, callers: &Callers) -> bool {
-    !end.is_empty() && callers.limits_tokens() && (reads_usage(route) || route == GENERATE_ROUTE)
+    end_takes(end, callers) && (reads_usage(route) || route == GENERATE_ROUTE)
 }
 
 /// Normalized worker-reported token counts for a single response.
@@ -197,10 +208,12 @@ impl InterruptedUsage {
 /// ([`generate_usage`]). The answer of a request that went unread states
 /// none on that route.
 ///
-/// With neither reader the body is not read. A request the classic policies
-/// placed, with no target, pays the test of its empty handle: both tests
-/// stand in the route, laid there by force, and the reading is a call
-/// behind them.
+/// With neither reader the body is not read: both tests stand in the
+/// route, laid there by force, and the reading is a call behind them. A
+/// route makes the same two tests first, in its own text ([`end_takes`],
+/// and its target's), and calls this behind them: so it asks a guard for
+/// its handle, and builds this call's arguments, only where a reader is
+/// owed.
 #[inline(always)]
 pub(crate) fn read_whole(
     route: &str,
@@ -722,7 +735,9 @@ impl StreamUsageObserver {
     /// where neither reads: the stream is then not scanned, and a classic
     /// request's stream pays the test of its empty handle. Both tests stand
     /// in the route, laid there by force, and the observer is made behind
-    /// them.
+    /// them. A route makes the same two tests first, in its own text
+    /// ([`end_takes`], and its target's), and builds this call's arguments
+    /// behind them.
     #[inline(always)]
     pub(crate) fn for_readers(
         target: Option<TenantUsageTarget>,

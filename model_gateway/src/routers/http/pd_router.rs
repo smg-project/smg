@@ -2883,11 +2883,13 @@ impl PDRouter {
             // Non-streaming response
             // Under a spec that limits tokens, the decode's whole body
             // states the answer's tokens on the decode's end, ahead of the
-            // report below. A pair states them on that end alone.
+            // report below. A pair states them on that end alone. The route
+            // makes the reader's test first, on the handle it holds for
+            // that report.
             let end = RequestEnd::of(&decode_guard);
             let stated = |decode_body: &[u8]| {
-                if status.is_success() {
-                    let callers = self.policy_registry.callers();
+                let callers = self.policy_registry.callers();
+                if status.is_success() && usage::end_takes(&end, callers) {
                     let samples = Some(context.samples);
                     usage::read_whole(context.route, decode_body, None, &end, callers, samples);
                 }
@@ -3358,10 +3360,13 @@ impl PDRouter {
         let hook = Self::decode_chunk_hook(prefill_logprobs, return_logprob);
         // The relay tells the decode's end through the handle of its guard,
         // asked here ahead of the guard's move. Under a spec that limits
-        // tokens the stream is scanned for that end's tokens.
+        // tokens the stream is scanned for that end's tokens. The route
+        // makes the reader's test first, on the handle it just made.
         let end = RequestEnd::of(&decode_guard);
         let callers = self.policy_registry.callers();
-        let usage = usage::StreamUsageObserver::for_readers(None, source.route(), &end, callers);
+        let usage = usage::end_takes(&end, callers)
+            .then(|| usage::StreamUsageObserver::for_readers(None, source.route(), &end, callers))
+            .flatten();
         relay_streaming_body(
             stream,
             Relay {
