@@ -308,6 +308,7 @@ def inspect_infiniband_devices(
         }
 
     ibv_available = False
+    use_sysfs_fallback = False
     try:
         probe = run_cmd(
             ["ibv_devinfo", "-l"],
@@ -315,9 +316,21 @@ def inspect_infiniband_devices(
             text=True,
             timeout=2,
         )
-        ibv_available = probe.returncode == 0
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        ibv_available = False
+    except FileNotFoundError:
+        use_sysfs_fallback = True
+    except subprocess.TimeoutExpired:
+        details.append("ibv_devinfo -l timed out; skipping sysfs port reads")
+    except OSError as exc:
+        details.append(f"ibv_devinfo -l failed ({exc}); skipping sysfs port reads")
+    else:
+        if probe.returncode == 0:
+            ibv_available = True
+        else:
+            err_detail = (probe.stderr or probe.stdout or "").strip()
+            suffix = f": {err_detail}" if err_detail else ""
+            details.append(
+                f"ibv_devinfo -l error (rc={probe.returncode}{suffix}); skipping sysfs port reads"
+            )
 
     if ibv_available:
         for dev in devices:
@@ -359,7 +372,7 @@ def inspect_infiniband_devices(
                 else "state: unknown"
             )
             details.append(f"{dev}: {state_summary}")
-    else:
+    elif use_sysfs_fallback:
         for dev in devices:
             port_states = _read_sysfs_port_states(sysfs_root, dev)
             dev_active = [

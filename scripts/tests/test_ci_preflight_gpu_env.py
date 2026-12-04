@@ -1067,6 +1067,54 @@ def test_preflight_ibv_device_errors_and_timeouts_do_not_fall_back_to_sysfs(tmp_
     assert rc_down == 1
     assert "No ACTIVE RDMA HCA verified on port 1" in err_down.getvalue()
 
+    # Initial `ibv_devinfo -l` timeout or nonzero exit (e.g. ENOSYS when ib_uverbs is
+    # unavailable) must also fail without falling back to unbounded sysfs reads.
+    def timeout_on_list(cmd, **_kwargs):
+        if cmd == ["ibv_devinfo", "-l"]:
+            raise subprocess.TimeoutExpired(cmd, timeout=2)
+        return SimpleNamespace(returncode=0, stdout="GPU0\tNV12\n", stderr="")
+
+    out_list_to, err_list_to = io.StringIO(), io.StringIO()
+    rc_list_to = preflight.run_preflight(
+        {
+            "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
+            "E2E_PD_REQUIRE_RDMA": "1",
+        },
+        "nvidia",
+        sysfs_root=sysfs,
+        memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+        run_cmd=timeout_on_list,
+        out=out_list_to,
+        err=err_list_to,
+    )
+    assert rc_list_to == 1
+    assert "ibv_devinfo -l timed out" in out_list_to.getvalue()
+
+    def error_on_list(cmd, **_kwargs):
+        if cmd == ["ibv_devinfo", "-l"]:
+            return SimpleNamespace(
+                returncode=255,
+                stdout="",
+                stderr="Failed to get IB devices list: Function not implemented",
+            )
+        return SimpleNamespace(returncode=0, stdout="GPU0\tNV12\n", stderr="")
+
+    out_list_err, err_list_err = io.StringIO(), io.StringIO()
+    rc_list_err = preflight.run_preflight(
+        {
+            "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
+            "E2E_PD_REQUIRE_RDMA": "1",
+        },
+        "nvidia",
+        sysfs_root=sysfs,
+        memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+        run_cmd=error_on_list,
+        out=out_list_err,
+        err=err_list_err,
+    )
+    assert rc_list_err == 1
+    assert "ibv_devinfo -l error (rc=255: Failed to get IB devices list" in out_list_err.getvalue()
+
 
 def test_preflight_ucx_tls_ignored_on_mooncake_tcp_and_enforced_on_default_e2e_dir(tmp_path):
     empty_sysfs = _make_ib_sysfs(tmp_path / "empty", {})
