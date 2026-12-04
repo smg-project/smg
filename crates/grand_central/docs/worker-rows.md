@@ -29,7 +29,7 @@ One that states a fact past its bound below is refused, and a refusal for a boun
 - A control call's row is weighed as the wire frames it.
 
 - A row that a job's step writes at the controller's door is weighed by the store's own measure (`WorkerFacts::weight`).
-  Its numbers weigh 160 bytes, and each text it counts weighs its bytes and 5 more.
+  Its numbers weigh 166 bytes, and each text it counts weighs its bytes and 5 more.
 
 - Such a row weighs 22 bytes more where its worker states a fact for a request's hard demands, and 3 more where it takes images.
   It weighs 11 more where its encode offer states anything.

@@ -738,18 +738,20 @@ impl WorkerSelectionStage {
                 } else {
                     let decider = own.decider(&self.policy_registry);
                     let answer = match &decider {
-                        // Under a controller a request pinned to no wire is
-                        // asked, by its plain facts and no rule of this
-                        // stage: no rule crosses in a frame. The ask states
-                        // the request's caller, as the selection behind the
+                        // Under a controller the request is asked, by its
+                        // plain facts and no rule of this stage: no rule
+                        // crosses in a frame. A request its route pins to a
+                        // wire states that wire (`select_regular` says how
+                        // a controller reads it). The ask states the
+                        // request's caller, as the selection behind the
                         // wait does. The `let` ends every borrow the ask
                         // took of the request ahead of the wait.
-                        placement::Decider::Controller(asking) if wire.is_none() => {
+                        placement::Decider::Controller(asking) => {
                             let ask = asking.ask(
                                 &self.worker_registry,
                                 model_id,
                                 RoutingPool::GrpcPipelineRegular,
-                                None,
+                                wire,
                                 &inputs.placement(None),
                                 caller().limited(context_requirements.output_tokens()),
                             );
@@ -763,10 +765,8 @@ impl WorkerSelectionStage {
                             }
                             Some(answer)
                         }
-                        // Under no controller, and for a request pinned to
-                        // a wire (`select_regular` says why), nobody is
-                        // asked.
-                        _ => None,
+                        // Under no controller nobody is asked.
+                        placement::Decider::Here(_) => None,
                     };
                     // The one selection, handed the answer: it holds the
                     // answer to the stage's rules over the pool as it
@@ -1104,6 +1104,46 @@ impl WorkerSelectionStage {
                     let stated = placement::Stated::nothing();
                     policies.callers().states(stated, headers, caller)
                 };
+                // The registry's engine is read once, as at a first
+                // attempt. A gateway that started none is under no
+                // controller: it reads nothing of who decides.
+                let own = placement::OwnPlacer(self.policy_registry.engine());
+                let rid = ctx.routing.rid.as_deref();
+                let decider = own.0.is_some().then(|| own.decider(&self.policy_registry));
+                let answer = match &decider {
+                    // Under a controller a retry is asked as a first
+                    // attempt is, by its plain facts: the wire of its
+                    // retained plan and the workers it tried, and no
+                    // rule of this stage. The `let` ends every borrow
+                    // the ask took of the request ahead of the wait.
+                    Some(placement::Decider::Controller(asking)) => {
+                        let asked = PlacementInputs {
+                            text,
+                            tokens,
+                            headers,
+                            rid_key,
+                            rid,
+                            cache_namespace,
+                            candidate_filter: None,
+                            tried: &ctx.tried,
+                            hold: None,
+                        };
+                        let ask = asking.ask(
+                            &self.worker_registry,
+                            model_id,
+                            RoutingPool::GrpcPipelineRegular,
+                            wire,
+                            &asked,
+                            restated().limited(context_requirements.output_tokens()),
+                        );
+                        Some(ask.await)
+                    }
+                    // Under no controller nobody is asked.
+                    Some(placement::Decider::Here(_)) | None => None,
+                };
+                // The one selection, handed the answer where one
+                // stands: it holds the answer to the retry's own rules
+                // over the pool as it stands behind the wait.
                 match self.select_regular(
                     model_id,
                     context_requirements,
@@ -1113,15 +1153,13 @@ impl WorkerSelectionStage {
                     tokens,
                     headers,
                     rid_key,
-                    ctx.routing.rid.as_deref(),
+                    rid,
                     cache_namespace,
                     wire,
                     &ctx.tried,
                     restated,
-                    // A retry is pinned to its retained plan's wire, and
-                    // the gateway's own placer decides it: nobody is asked.
-                    placement::OwnPlacer(self.policy_registry.engine()),
-                    None,
+                    own,
+                    answer,
                     None,
                 ) {
                     Ok(w) => WorkerSelection::Single { worker: w },
@@ -1504,10 +1542,9 @@ impl WorkerSelectionStage {
     /// under no lock of the admission. The admission's first pass places
     /// the answer ([`Self::placed_pd_pair_asked`]), as the pair arrives
     /// there: a pair that waits for a prefill's slot is the gateway's own.
-    /// A retry and a first attempt its route pins are asked of nobody, as
-    /// a single request's are. A pair nobody is asked for takes the
-    /// admission as it stood, behind one read of who decides
-    /// ([`Self::pair_decider`]).
+    /// A retry and a first attempt its route pins are asked of nobody. A
+    /// pair nobody is asked for takes the admission as it stood, behind
+    /// one read of who decides ([`Self::pair_decider`]).
     ///
     /// A first selection's wait stands inside the budget its queue bound
     /// leaves it ([`Self::admit_selection_within_budget`]): the bound cuts
@@ -2974,19 +3011,22 @@ impl WorkerSelectionStage {
     /// places the request by that answer, under the same filter and over
     /// the pool as it stands now, and falls to the gateway's own engine
     /// where the answer names no worker that holds. A caller that asked
-    /// nobody hands a literal none.
+    /// nobody hands none.
     ///
-    /// Only a request pinned to no wire is asked. A pin is a number the
-    /// gateway gives each worker of its own lists, for the worker's runtime
-    /// and transport. A controller meets a pin only for a row whose
-    /// registration stated that number, so it would refuse a request the
-    /// gateway can place. A retry, which is pinned to its retained plan's
-    /// wire, and a first attempt its route pins stay the gateway's own to
-    /// place.
+    /// A request pinned to a wire is asked too: a retry, which is pinned
+    /// to its retained plan's wire, and a first attempt its route pins. A
+    /// pin is a number the gateway gives each worker of its own lists, for
+    /// the worker's runtime and transport, and a controller reads its rows
+    /// by numbers of its own. The engine's asked call states the number
+    /// the controller reads the pinned workers' rows by, and asks nobody
+    /// where it reads them by no one number: the gateway's own engine then
+    /// places the request. An answer that names a worker off the wire is
+    /// passed over.
     ///
-    /// Laid into each caller by force, which knows where it calls whether
-    /// it holds an engine and an answer: a caller that holds neither runs
-    /// the classic selection with no test of either.
+    /// Laid into each caller by force. A first attempt knows where it
+    /// calls whether it holds an engine and an answer: with neither it
+    /// runs the classic selection with no test of either. A retry hands
+    /// what it holds, and its selection reads the engine as it did.
     #[inline(always)]
     #[expect(
         clippy::too_many_arguments,
@@ -6301,17 +6341,32 @@ mod tests {
             served.expect("the controller stops clean");
         }
 
-        /// A retry of a gRPC single request is the gateway's own to place
-        /// under a controller too. A retry is pinned to its retained plan's
-        /// wire, and this controller's row states no wire number, as a row
-        /// no gateway registered states none: asked, the controller refuses
-        /// the pinned request, and the retry answers 503. So the
-        /// re-selection asks nobody: each retry lands on the followed
-        /// worker by the gateway's own engine, whose placement tells no end
-        /// under this spec.
-        #[tokio::test]
-        async fn a_grpc_retry_pinned_to_its_wire_is_the_gateways_own_under_a_controller() {
-            const URL: &str = "grpc://127.0.0.1:8393";
+        /// The gRPC worker of the runtime that takes adapters, which a
+        /// controller is told in the cases of a pinned request.
+        const ON_WIRE: &str = "grpc://127.0.0.1:8393";
+        /// The gRPC worker of another runtime it is told beside that one.
+        const OFF_WIRE: &str = "grpc://127.0.0.1:8394";
+
+        /// One thread's runtime under a recorder of its own, as the first
+        /// case runs: the count `turns` reads is its case's alone.
+        fn counted_alone<F: Future<Output = ()>>(
+            turns: impl FnOnce(metrics_exporter_prometheus::PrometheusHandle) -> F,
+        ) {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let counted = recorder.handle();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime of one thread");
+            metrics::with_local_recorder(&recorder, || runtime.block_on(turns(counted)));
+        }
+
+        /// Serves a controller that is told the two workers of the pinned
+        /// cases, starts a gateway that follows both, and runs `turns`
+        /// over that gateway's regular stage.
+        async fn over_two_wires<F: Future<Output = ()>>(
+            turns: impl FnOnce(Arc<AppContext>, WorkerSelectionStage) -> F,
+        ) {
             let (controller, _spec) = controller_with_a_spec().await;
             let address = controller
                 .addresses()
@@ -6326,83 +6381,100 @@ mod tests {
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
-                tell_over(&store, &holder, URL, Role::Single, MODEL, WireModes::GRPC);
-                let app = gateway_following(address, URL).await;
+                tell_engine(&holder, &store, ON_WIRE, "sglang");
+                let app = gateway_following(address, ON_WIRE).await;
+                tell_engine(&holder, &store, OFF_WIRE, "vllm");
+                let both = || {
+                    let workers = app.worker_registry.get_all();
+                    workers.len() == 2 && workers.iter().all(|worker| worker.is_healthy())
+                };
+                until("the second worker the controller told", both).await;
                 let stage = stage_of(&app);
-                // The retained plan's wire is the followed worker's own.
-                let pool = app
-                    .worker_registry
-                    .get_routing_pool(MODEL, RoutingPool::GrpcPipelineRegular);
-                let followed = pool.iter().next().expect("the followed worker");
-                let wire = grpc_wire(followed.metadata().spec.runtime_type);
-
-                // Twenty retries: were one asked, the controller's refusal
-                // would be its answer wherever it came inside the wait.
-                for _ in 0..20 {
-                    let mut ctx = dispatch_ctx(MODEL, wire);
-                    stage
-                        .reselect(&mut ctx, &retained_plan(&[1, 2, 3]))
-                        .await
-                        .expect("a worker for the retry");
-                    let placed = selected(ctx.workers.take());
-                    assert_eq!(placed.url(), URL);
-                    assert!(!placed.tells_end());
-                }
-
+                turns(app, stage).await;
                 stop.send(()).expect("the controller still serves");
             };
             let (served, ()) = tokio::join!(served, gateway);
             served.expect("the controller stops clean");
         }
 
-        /// A first attempt its route pins to a wire is the gateway's own to
-        /// place under a controller too. A request that names an adapter is
-        /// pinned to the one runtime and transport that takes adapters, and
-        /// this controller's row states no wire number: asked, the
-        /// controller refuses the pinned request. So the stage's turn asks
-        /// nobody for it: each request lands on the followed worker, which
-        /// is on that wire, by the gateway's own engine.
-        #[tokio::test]
-        async fn a_grpc_first_attempt_pinned_to_a_wire_is_the_gateways_own_under_a_controller() {
-            const URL: &str = "grpc://127.0.0.1:8394";
-            let (controller, _spec) = controller_with_a_spec().await;
-            let address = controller
-                .addresses()
-                .of(Scope::Gateway)
-                .expect("the gateway scope is mounted");
-            let mut readiness = controller.readiness();
-            let (store, holder) = (controller.store(), controller.workers());
-            let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
-
-            let gateway = async {
-                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
-                tell_engine(&holder, &store, URL, "sglang");
-                let app = gateway_following(address, URL).await;
-                let stage = stage_of(&app);
-
-                for _ in 0..20 {
-                    let body = serde_json::json!({
-                        "model": MODEL,
-                        "text": "Hello",
-                        "lora_path": "an-adapter",
-                    });
-                    let mut ctx = ctx_of(&app, body);
-                    stage
-                        .execute(&mut ctx)
+        /// A retry of a gRPC single request is asked of its controller
+        /// too. A retry is pinned to its retained plan's wire. The
+        /// controller told each followed row its own number of the row's
+        /// runtime and transport, and the ask states the number of the
+        /// pinned workers' rows. So the controller's answer places the
+        /// retry on the followed worker of that wire, and the stage counts
+        /// that selection under the policy value `controller`. The worker
+        /// of the other runtime takes no retry, whoever decides it: an
+        /// answer that comes behind the wait leaves its retry to the
+        /// gateway's own engine, which holds it to the wire too.
+        #[test]
+        fn a_grpc_retry_pinned_to_its_wire_is_asked_of_its_controller() {
+            counted_alone(|counted| {
+                over_two_wires(move |app, stage| async move {
+                    // The gateway stands while its retries run: one
+                    // that is dropped leaves its controller, and its
+                    // stage then asks nobody.
+                    let _following = app;
+                    let wire = grpc_wire(RuntimeType::Sglang);
+                    let asked = async {
+                        loop {
+                            let mut ctx = dispatch_ctx(MODEL, wire);
+                            stage
+                                .reselect(&mut ctx, &retained_plan(&[1, 2, 3]))
+                                .await
+                                .expect("a worker for the retry");
+                            let placed = selected(ctx.workers.take());
+                            assert_eq!(placed.url(), ON_WIRE, "on the retry's wire");
+                            if counted_for_the_controller(&counted) {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    };
+                    tokio::time::timeout(Duration::from_secs(10), asked)
                         .await
-                        .expect("a worker for the pinned request");
-                    let placed = selected(ctx.state.workers.take());
-                    assert_eq!(placed.url(), URL);
-                    assert!(!placed.tells_end());
-                }
+                        .expect("a placement of the controller's");
+                })
+            });
+        }
 
-                stop.send(()).expect("the controller still serves");
-            };
-            let (served, ()) = tokio::join!(served, gateway);
-            served.expect("the controller stops clean");
+        /// A first attempt its route pins to a wire is asked of its
+        /// controller too. A request that names an adapter is pinned to
+        /// the one runtime and transport that takes adapters. The ask
+        /// states the controller's number of the pinned workers' rows, and
+        /// the controller's answer places the request on the followed
+        /// worker of that wire, counted under the policy value
+        /// `controller`. The worker of the other runtime takes no such
+        /// request, whoever decides it.
+        #[test]
+        fn a_grpc_first_attempt_pinned_to_a_wire_is_asked_of_its_controller() {
+            counted_alone(|counted| {
+                over_two_wires(move |app, stage| async move {
+                    let asked = async {
+                        loop {
+                            let body = serde_json::json!({
+                                "model": MODEL,
+                                "text": "Hello",
+                                "lora_path": "an-adapter",
+                            });
+                            let mut ctx = ctx_of(&app, body);
+                            stage
+                                .execute(&mut ctx)
+                                .await
+                                .expect("a worker for the pinned request");
+                            let placed = selected(ctx.state.workers.take());
+                            assert_eq!(placed.url(), ON_WIRE, "on the adapter's wire");
+                            if counted_for_the_controller(&counted) {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    };
+                    tokio::time::timeout(Duration::from_secs(10), asked)
+                        .await
+                        .expect("a placement of the controller's");
+                })
+            });
         }
 
         /// A controller's shed is a gRPC single request's answer too. The
@@ -6753,12 +6825,11 @@ mod tests {
         }
 
         /// A retry of a gRPC pair is the gateway's own to place under a
-        /// controller too, by the rule a single request's retry goes by: a
-        /// retry is pinned to its retained plan's wire, and a request
-        /// pinned to a wire is asked of nobody. So the re-selection asks
-        /// nobody: each retry lands on the followed pair by the gateway's
-        /// own engine, whose decode tells no end under this spec. A pair
-        /// the controller placed would tell it its end.
+        /// controller: a retry is pinned to its retained plan's wire, and
+        /// a pair pinned to a wire is asked of nobody. So the re-selection
+        /// asks nobody: each retry lands on the followed pair by the
+        /// gateway's own engine, whose decode tells no end under this
+        /// spec. A pair the controller placed would tell it its end.
         #[tokio::test]
         async fn a_grpc_pairs_retry_pinned_to_its_wire_is_the_gateways_own_under_a_controller() {
             const PAIR: [&str; 2] = ["grpc://127.0.0.1:8403", "grpc://127.0.0.1:8404"];

@@ -338,7 +338,9 @@ impl PromptEntry for PlacementInputs<'_> {
 /// each pair this gateway dials, and never zero, which states none. Two
 /// workers have one number exactly where a retained plan's wire holds them
 /// alike ([`WireConstraint::admits`]): the engine compares the numbers and
-/// reads no more of them.
+/// reads no more of them. The number is this gateway's own and crosses in
+/// no frame: a controller numbers its rows itself, and a request asked of
+/// one goes out under the controller's number of the pinned workers.
 #[must_use]
 pub(crate) const fn wire_number(runtime: RuntimeType, connection: ConnectionMode) -> u32 {
     // Every runtime and transport by its name and no rest: one added later

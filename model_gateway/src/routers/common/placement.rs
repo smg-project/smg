@@ -1300,6 +1300,9 @@ impl Asking {
     /// request again where the answer is placed: its own selection, over
     /// the snapshot it reads behind the wait
     /// ([`OwnPlacer::select_single_of`]).
+    /// A request pinned to a wire is asked too: the engine's call states
+    /// it under the number the controller reads the pinned workers' rows
+    /// by, and asks nobody where those rows bear no one number.
     pub(crate) fn ask(
         &self,
         registry: &WorkerRegistry,

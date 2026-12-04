@@ -730,3 +730,118 @@ fn an_encode_requests_canary_decides_both_calls_of_its_pair_at_a_controller() {
         "{taken} of 200 requests at a share of 50"
     );
 }
+
+/// An `epd` binding's canary by tenants at a controller's two calls. The
+/// listed tenant's encode request is the canary's at its first decision,
+/// and its decode call follows the lease's word, whatever tenant that
+/// call's frame states. Every other request is the binding's own, though
+/// its call states the listed tenant.
+#[test]
+fn an_encode_requests_canary_by_tenants_decides_both_calls_of_its_pair_at_a_controller() {
+    // The places of the pair's four profiles, as in the case above.
+    const DECODES: u16 = 0;
+    const NEXT_DECODES: u16 = 2;
+    const NEXT_PREFILLS: u16 = 3;
+    const PREFILLS: u16 = 4;
+    let document: PolicySpec = serde_json::from_str(
+        r#"{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "profiles": {
+            "decodes": { "filter": ["healthy"], "pick": "random" },
+            "encoders": { "filter": ["healthy"], "pick": "random" },
+            "next-decodes": { "filter": ["healthy"], "pick": "random" },
+            "next-prefills": { "filter": ["healthy"], "pick": "random" },
+            "prefills": { "filter": ["healthy"], "pick": "random" }
+          },
+          "bindings": [
+            { "plan": "epd",
+              "profiles": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" },
+              "canary": { "tenants": ["acme"],
+                "profiles": { "prefill": "next-prefills", "decode": "next-decodes" } } }
+          ]
+        }"#,
+    )
+    .expect("a policy document");
+    let served = Controller::served_catalog(StageRegistry::builtin());
+    let taken = document.validate_in(&served, &[]);
+    assert!(
+        taken.is_ok(),
+        "the served catalog refuses the spec: {:?}",
+        taken.err()
+    );
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(staged(&document, &served))
+        .expect("above the unbound start");
+    for (name, role) in [
+        ("p0", Role::Prefill),
+        ("d0", Role::Decode),
+        ("e0", Role::Encode),
+    ] {
+        member_of(&store, &objects, ENCODED, name, role, PUSHING);
+    }
+    MemoryStore::set_term(&store, 1);
+    let now = Instant::now();
+    let loads = Arc::new(LoadSnapshot::default());
+    let plain = |name: &str| {
+        Some(proto::Identity {
+            form: Some(Form::Plain(name.to_owned())),
+        })
+    };
+    for n in 1..=24_u8 {
+        // Every third request states the listed tenant, the next another
+        // tenant, and the last none.
+        let listed = n % 3 == 0;
+        let tenant = match n % 3 {
+            0 => plain("acme"),
+            1 => plain("other"),
+            _ => None,
+        };
+        let mut frame = frame_of(ENCODED, n, 1, WireModes::NONE, None);
+        frame.decode_later = true;
+        frame.facts.get_or_insert_with(Default::default).tenant = tenant;
+        let request = Checked::new(frame).expect("a frame the record holds");
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let asked = taken_at(&request, GATEWAY, (now, now), None);
+        let (first, prefill) = store.deciding(|world| {
+            let decided = decide_encode(&store, world, &objects, &asked, &mut frames, &loads, &own);
+            let (decision, booked) = decided.expect("the engine decides");
+            let filed = issue_pair(&store, world, &asked, 1, &decision, booked);
+            let (prefill, _) = filed.expect("the store's own term").expect("a pick");
+            (decision, prefill)
+        });
+        let (prefills, decodes) = if listed {
+            (NEXT_PREFILLS, NEXT_DECODES)
+        } else {
+            (PREFILLS, DECODES)
+        };
+        assert_eq!(first.trace().made_under(), Some(prefills), "request {n}");
+        let sent = Dispatch {
+            side: Side::Prefill,
+            target_index: 0,
+            since_decision_micros: 0,
+        };
+        assert!(MemoryStore::dispatched(
+            &store, GATEWAY, prefill.id, sent, now
+        ));
+        // The call's frame states the other tenant: the listed one for a
+        // pair the canary left, and another for a pair it took.
+        let mut call = frame_of(ENCODED, n.wrapping_add(100), 1, WireModes::NONE, None);
+        call.encode = None;
+        call.decode_of = Some(prefill.id.0);
+        call.facts.get_or_insert_with(Default::default).tenant = if listed {
+            plain("other")
+        } else {
+            plain("acme")
+        };
+        let (again, issued) = leased_call(&store, &objects, call, now);
+        assert_eq!(
+            again.trace().made_under(),
+            Some(decodes),
+            "request {n}'s call"
+        );
+        assert!(issued.is_some(), "request {n}'s decode side is issued");
+    }
+}

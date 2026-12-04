@@ -166,6 +166,7 @@ fn reading(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> (WorkerFacts,
             ..standing.demand_facts
         },
         http_version: standing.http_version,
+        wire_number: standing.wire_number,
     };
     (facts, context_window)
 }

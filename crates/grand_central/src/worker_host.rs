@@ -181,7 +181,9 @@ pub use membership_writer::{
 };
 pub use object::object;
 #[cfg(feature = "controller")]
-pub(crate) use object::{dial_address, runtime};
+pub(crate) use object::{dial_address, runtime, wire_number};
+#[cfg(feature = "follower")]
+pub(crate) use objects::HeldRows;
 pub use objects::Objects;
 #[cfg(feature = "controller")]
 pub(crate) use sent_trees::SentTrees;

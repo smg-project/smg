@@ -18,8 +18,8 @@ use crate::{
 /// holder keeps one beside each object, and the two together state the row
 /// ([`Objects::row_of`](super::Objects::row_of)).
 ///
-/// Of the 25 facts a row states it holds 19 as stated and one bit of a
-/// twentieth, the engine. Of the facts the object holds whole it keeps
+/// Of the 26 facts a row states it holds 20 as stated and one bit of a
+/// twenty-first, the engine. Of the facts the object holds whole it keeps
 /// one, the models: the key, the role, the labels, the cache block size
 /// and the bootstrap port are the object's alone, and so is the status.
 ///
@@ -55,7 +55,7 @@ use crate::{
 /// | `drain_settle_secs` | the window in force | a window stated equal to the object's default, which reads back as none with no word of the row |
 /// | `http_version` | the version its host dials it by: HTTP/2 where the row states it and the host's own clients are built for HTTP/2 upstreams | what the worker answered where its host dials another way, and HTTP/1.1 apart from none found |
 ///
-/// Ten are not carried to the object: the incarnation, and the facts a
+/// Eleven are not carried to the object: the incarnation, and the facts a
 /// decision or a collector reads of the row alone. Five of them have a
 /// place of the object's own that no row fills: its priority is unsigned,
 /// it derives its pairing facts at its build, it reads its admission
@@ -112,6 +112,9 @@ pub(crate) struct RowRemainder {
     pub demand_facts: DemandFacts,
     /// The HTTP version the worker answered its registration.
     pub http_version: HttpVersion,
+    /// The number the row's controller told of its runtime and transport,
+    /// on a followed row; `0` on every other.
+    pub wire_number: u32,
     /// The models as the row stated them, in its order: one id each, and
     /// no card.
     pub models: Box<[String]>,
@@ -156,6 +159,7 @@ impl RowRemainder {
             drain_settle_secs,
             demand_facts,
             http_version,
+            wire_number,
         } = facts;
         Self {
             standing: RowRevision {
@@ -183,6 +187,7 @@ impl RowRemainder {
             signals: *signals,
             demand_facts: *demand_facts,
             http_version: *http_version,
+            wire_number: *wire_number,
             models: models.as_slice().into(),
         }
     }
@@ -219,6 +224,7 @@ impl RowRemainder {
             signals,
             demand_facts,
             http_version,
+            wire_number,
             // A read of a row states the models its object serves now.
             models: _,
         } = self;
@@ -257,6 +263,7 @@ impl RowRemainder {
                 drain_settle_secs: *drain_settle_secs,
                 demand_facts: *demand_facts,
                 http_version: *http_version,
+                wire_number: *wire_number,
             },
             status: row_status(worker.status()),
             revision: standing.revision,

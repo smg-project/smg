@@ -266,7 +266,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   It ends by its length, or by a lift of the gateway that said it.
   Its row reads as stalled too, as under every veto of that gateway, so a filter that reads the stalled bit refuses it.
   The object's breaker hears a request's end from a gateway's `Completed` frame, for a lease on file and for a request the gateway decided itself: the service page has [the rule](docs/service.md#what-each-call-does).
-  The SMG gateway sends such a completion for each request it asks its controller for: a single request of its regular HTTP router, a first attempt of its gRPC routes, and a pair of its HTTP pair router with that pair's later decode.
+  The SMG gateway sends such a completion for each request it asks its controller for.
 
 - An engine connection over the host-local ZMQ wire.
   A controller built with the `worker-host` feature hands each worker object a gRPC connector alone, and an object connects to its engine at its first use.
@@ -316,8 +316,9 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 - A gateway that asks a standalone controller for an encode request that names its worker or carries no item.
   Its regular HTTP router asks for a single request, typed or streamed through, for a multipart transcription and for a realtime session's set-up.
   Its HTTP pair router asks for a pair, and for the pair's decode again behind its prefill.
-  Its gRPC routes ask for a first attempt, single or pair, and its gRPC encode stage for that of any other encode request, unless the request is held to one runtime and transport.
-  A retry there, and a first attempt that names an adapter or asks for token scoring, are so held and decided by the gateway itself.
+  Its gRPC routes ask for a single request's first attempt and retry.
+  They ask for a pair's first attempt, and the gRPC encode stage for that of any other encode request, unless that attempt is held to one runtime and transport.
+  The gateway itself decides a pair or an encode request so held, and the retry of either.
   Its gRPC pair route asks for a pair's decode again behind its prefill too, and its gRPC encode stage for an encode request's, by a call that states no hold.
 
 - These things of a followed worker's dial, on an SMG gateway under a controller.
