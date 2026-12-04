@@ -13,6 +13,7 @@ import argparse
 import os
 import re
 import resource
+import shlex
 import socket
 import subprocess
 import sys
@@ -42,6 +43,14 @@ _ROUTER_DIR_RE = re.compile(r"(?:^|\s)e2e_test/router/?(?:\s|$)")
 WORKER_RDMA_PORT = "1"
 _IBV_PORT_RE = re.compile(r"^port:\s*(\d+)\b")
 _SYSFS_ACTIVE_RE = re.compile(r"\bACTIVE\b", re.IGNORECASE)
+_PYTEST_K_TOKEN_RE = re.compile(r"\s*(\(|\)|[^\s()]+)")
+# Exact node IDs of the mixed NIXL+Mooncake tests in e2e_test/router/test_pd_topologies.py.
+_MIXED_TRANSPORT_TOPOLOGY_NODES = (
+    "e2e_test/router/test_pd_topologies.py::TestPDMixedTransport::"
+    "test_every_request_lands_on_a_matching_pair[2p2d-mixed-kv]",
+    "e2e_test/router/test_pd_topologies.py::TestPDMismatchedTransport::"
+    "test_request_is_refused_at_placement[1p1d-kv-mismatch]",
+)
 
 
 def _natural_device_key(name: str) -> tuple[tuple[int, int | str], ...]:
@@ -303,14 +312,113 @@ def inspect_infiniband_devices(
     }
 
 
+def _extract_pytest_k_expr(test_filter: str) -> str | None:
+    """Extract the effective ``-k`` expression from a pytest CLI filter string."""
+    if not test_filter.strip():
+        return None
+    try:
+        argv = shlex.split(test_filter)
+    except ValueError:
+        return None
+    expr: str | None = None
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg == "-k" and idx + 1 < len(argv):
+            expr = argv[idx + 1]
+            idx += 2
+            continue
+        if arg.startswith("-k") and len(arg) > 2:
+            expr = arg[2:]
+        elif arg.startswith("--keyword="):
+            expr = arg.split("=", 1)[1]
+        idx += 1
+    return expr
+
+
+def _eval_pytest_k_expr(expr: str, candidate: str) -> bool:
+    """Evaluate a pytest ``-k`` boolean expression against a candidate node ID.
+
+    Returns True conservatively if the expression cannot be parsed.
+    """
+    tokens = _PYTEST_K_TOKEN_RE.findall(expr)
+    if not tokens:
+        return True
+    haystack = candidate.lower()
+    idx = 0
+
+    def parse_or() -> bool:
+        nonlocal idx
+        val = parse_and()
+        while idx < len(tokens) and tokens[idx] == "or":
+            idx += 1
+            right = parse_and()
+            val = val or right
+        return val
+
+    def parse_and() -> bool:
+        nonlocal idx
+        val = parse_not()
+        while idx < len(tokens) and tokens[idx] == "and":
+            idx += 1
+            right = parse_not()
+            val = val and right
+        return val
+
+    def parse_not() -> bool:
+        nonlocal idx
+        if idx < len(tokens) and tokens[idx] == "not":
+            idx += 1
+            return not parse_not()
+        return parse_primary()
+
+    def parse_primary() -> bool:
+        nonlocal idx
+        if idx >= len(tokens):
+            raise ValueError("unexpected end of -k expression")
+        tok = tokens[idx]
+        if tok == "(":
+            idx += 1
+            val = parse_or()
+            if idx >= len(tokens) or tokens[idx] != ")":
+                raise ValueError("unclosed '(' in -k expression")
+            idx += 1
+            return val
+        if tok in (")", "and", "or"):
+            raise ValueError(f"unexpected token {tok!r}")
+        idx += 1
+        return tok.lower() in haystack
+
+    try:
+        result = parse_or()
+        if idx != len(tokens):
+            return True
+        return result
+    except ValueError:
+        return True
+
+
+def _topology_selects_mixed_transport(test_targets: str, test_filter: str) -> bool:
+    """Return True if the selected topology tests include mixed NIXL+Mooncake classes."""
+    if "::" in test_targets:
+        return any(
+            marker in test_targets
+            for marker in ("testpdmixedtransport", "testpdmismatchedtransport")
+        )
+    k_expr = _extract_pytest_k_expr(test_filter)
+    if k_expr is None:
+        return True
+    return any(_eval_pytest_k_expr(k_expr, node_id) for node_id in _MIXED_TRANSPORT_TOPOLOGY_NODES)
+
+
 def _active_kv_backends(env: Mapping[str, str], gpu_vendor: str) -> set[str]:
     """Return the KV transfer backend names active for the current lane.
 
     Mirrors ``Worker.effective_kv_backend()`` in ``e2e_test/infra/worker.py``:
     SGLang defaults to ``mooncake`` (``sglang_transfer_backend()``), TokenSpeed and
     mock always use ``mooncake``, and vLLM defaults to ``nixl`` (``vllm_kv_backend()``)
-    while also launching both ``nixl`` and ``mooncake`` in non-AMD
-    ``test_pd_topologies.py`` mixed-transport tests.
+    while also launching both ``nixl`` and ``mooncake`` when non-AMD
+    ``test_pd_topologies.py`` runs select the mixed-transport test classes.
     """
     backends: set[str] = set()
     kv = env.get("E2E_KV_BACKEND", "").strip().lower()
@@ -351,6 +459,7 @@ def _active_kv_backends(env: Mapping[str, str], gpu_vendor: str) -> set[str]:
             "test_pd_topologies" in test_targets
             or (_ROUTER_DIR_RE.search(test_targets) and _parse_gpu_tier(env) >= 4)
         )
+        and _topology_selects_mixed_transport(test_targets, env.get("E2E_TEST_FILTER", ""))
     ):
         # test_pd_topologies.py (TestPDMixedTransport / TestPDMismatchedTransport)
         # explicitly launches both nixl and mooncake workers on non-AMD vLLM lanes.

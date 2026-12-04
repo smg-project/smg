@@ -586,6 +586,33 @@ def test_preflight_explicit_ucx_net_devices_and_mc_force_hca_port_selection(tmp_
         assert rc_nightly_mc == 1
         assert "No ACTIVE RDMA HCA verified on port 1" in err_nightly_mc.getvalue()
 
+        # Filtered nightly Mooncake run ('-k 1p3d') excludes both mixed-backend classes,
+        # so it must validate Mooncake only and pass when port 2 is active.
+        out_nightly_1p3d, err_nightly_1p3d = io.StringIO(), io.StringIO()
+        rc_nightly_1p3d = preflight.run_preflight(
+            {
+                "E2E_ENGINE": "vllm",
+                "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
+                "E2E_TEST_FILTER": "-k 1p3d",
+                "E2E_KV_BACKEND": "mooncake",
+                "E2E_VLLM_KV_BACKEND": "mooncake",
+                "E2E_VLLM_EXTRA_KV_BACKENDS": "mooncake",
+                "E2E_PD_REQUIRE_RDMA": "1",
+            },
+            "nvidia",
+            sysfs_root=sysfs_p2_up,
+            memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+            run_cmd=_ibv_runner(
+                active=set(),
+                available=available,
+                per_device_ports={"mlx5_0": {"1": "PORT_DOWN (1)", "2": "PORT_ACTIVE (4)"}},
+            ),
+            out=out_nightly_1p3d,
+            err=err_nightly_1p3d,
+        )
+        assert rc_nightly_1p3d == 0
+        assert err_nightly_1p3d.getvalue() == ""
+
     # AMD NIXL enables UCX IB by default even without E2E_PD_REQUIRE_RDMA, so in a mixed
     # lane with active MC_FORCE_HCA=mlx5_0 and down UCX_NET_DEVICES=mlx5_1:1, preflight
     # must fail in both ibv_devinfo and sysfs fallback paths.
