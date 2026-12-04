@@ -152,6 +152,7 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
   Zero means no key.
 
 - A frame is also refused for text hashes with no block size, over 256 headers, a header position over 255, or `decode_of: 0`.
+  So is one that states `ticket: 0`, or a ticket beside a decode lease.
 
 - Encode items are refused outside the encode phase, beside a decode lease, or over 256 keys.
   A demand is refused for an unknown references number, or for a decoding value over 255.

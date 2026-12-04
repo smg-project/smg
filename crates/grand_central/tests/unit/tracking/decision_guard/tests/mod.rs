@@ -1444,6 +1444,7 @@ mod linked {
                 input_window: 4_096,
                 output_window: 512,
                 decoding: 3,
+                realtime: true,
             };
             peer.read_hello().await;
             let link = peer.link.clone();
@@ -1474,6 +1475,7 @@ mod linked {
                     input_window: 4_096,
                     output_window: 512,
                     decoding: 3,
+                    realtime: true,
                 }),
                 "{phase:?} {named:?}"
             );
@@ -1538,6 +1540,7 @@ mod linked {
                 input_window: 4_096,
                 output_window: 0,
                 decoding: 0,
+                realtime: false,
             })
         );
     }

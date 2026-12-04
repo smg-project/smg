@@ -88,7 +88,7 @@ use crate::{
         operator::{DryRun, EnforceOutcome, EnforceRefused, NeedsRow},
         spec::Digest,
     },
-    engine::{explain::DecisionRecord, framework::Engine, view::WorkerId},
+    engine::{explain::DecisionRecord, framework::Engine, in_process::Turned, view::WorkerId},
     service::{
         elector::Elector,
         proto::{
@@ -546,6 +546,14 @@ impl Shared {
         self.lead.identity()
     }
 
+    /// The list of the turns of the tickets `gateway` holds in the engine
+    /// of this state's store: what the gateway's session tells
+    /// ([`Turned`]).
+    pub(crate) fn turned_of(&self, gateway: GatewayId) -> Arc<Turned> {
+        self.store
+            .with_snapshot(|world| world.front().turned_of(gateway))
+    }
+
     /// A stream's hand at the leases' files of this state's store, opened
     /// for `gateway`'s frames: the one place a [`LeaseHand`] is made.
     pub(crate) fn hand(&self, gateway: GatewayId) -> LeaseHand {
@@ -788,6 +796,12 @@ impl LeaseHand {
     /// The frame reads wrong: it is refused by its field's name.
     pub(crate) fn released(&self, frame: &proto::Released) -> Result<(), Status> {
         lifecycle::released(&self.store, &self.hand, frame)
+    }
+
+    /// Gives up `ticket`, which an answer to the hand's gateway minted
+    /// and which did not leave ([`lifecycle::ticket_given_up`]).
+    pub(crate) fn unheard(&self, ticket: u64) {
+        lifecycle::ticket_given_up(&self.store, self.hand.gateway(), ticket);
     }
 
     /// The inverse rule of the pages the hand's gateway said behind its

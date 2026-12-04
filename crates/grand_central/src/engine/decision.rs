@@ -1375,6 +1375,11 @@ pub(crate) const CONTEXT_WINDOW: &str = "context-window";
 /// ([`UnmetDemand::Decoding`](crate::engine::demands::UnmetDemand::Decoding)).
 pub(crate) const DECODING: &str = "decoding";
 
+/// The stage a pool is shed under when none of its rows takes a realtime
+/// session
+/// ([`UnmetDemand::Realtime`](crate::engine::demands::UnmetDemand::Realtime)).
+pub(crate) const REALTIME: &str = "realtime";
+
 impl crate::engine::UnmetDemand {
     /// The stage a pool this demand left nobody is shed under. A runtime is
     /// the rest of a request's wire, and is shed as its gateway's wires
@@ -1391,6 +1396,7 @@ impl crate::engine::UnmetDemand {
             Self::Pipeline => PIPELINE,
             Self::Window => CONTEXT_WINDOW,
             Self::Decoding => DECODING,
+            Self::Realtime => REALTIME,
         }
     }
 }
@@ -1508,7 +1514,7 @@ pub(crate) const CONTROLLER: &str = "controller";
 /// [`refuses_under`] of a name before it ships a stage. Under
 /// [`CONTROLLER`] the client's door also reads a stage of the
 /// controller's own document.
-pub(crate) const KEPT: [&str; 34] = [
+pub(crate) const KEPT: [&str; 35] = [
     WIRES,
     SUBSET_HINT,
     PLACES,
@@ -1523,6 +1529,7 @@ pub(crate) const KEPT: [&str; 34] = [
     PIPELINE,
     CONTEXT_WINDOW,
     DECODING,
+    REALTIME,
     AFFINITY_COLUMN,
     WRITTEN_ROWS,
     SHADOW_FRAMES,

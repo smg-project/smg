@@ -230,7 +230,7 @@ It still calls the policy spec "the policy document".
 
 ## Not built yet
 
-- An SMG gateway that asks a standalone service for an encode request that names its worker or carries no item.
+- An SMG gateway that asks a standalone service for an encode request with an item that names its worker.
 
 - An SMG gateway that asks a standalone service for a gRPC pair or encode request at its retry, or held to one runtime and transport.
 
@@ -240,7 +240,7 @@ It still calls the policy spec "the policy document".
 
 - An SMG gateway that presents a certificate of its own to a standalone service.
 
-- A match on a prompt size, a header, a tenant or a priority beside a target source in a routing key, a second `consistent-hash` profile, or one without `prefix_tokens`.
+- A match on a prompt size, a header, a tenant or a priority beside a target source in a routing key or a second `consistent-hash` profile.
 
 - Such a match beside a shadow profile with `prefix-affinity` or `warmup-slice`.
 
@@ -248,7 +248,9 @@ It still calls the policy spec "the policy document".
 
 - A pair plan beside such a match on the road of an SMG gateway under a standalone service: no case checks that road yet.
 
-- An `overload` block or labels chosen by the request, and a decode profile chosen by it beside a canary.
+- An `overload` block chosen by the request, and a decode profile chosen by it beside a canary.
+
+- Labels chosen by the request under `epd`.
 
 - A canary's decode profile chosen by the request.
 
@@ -262,7 +264,7 @@ It still calls the policy spec "the policy document".
 
 - The `epd` plan under an admission.
 
-- A `share` under 1 with `log-only` and a `rule_placed: untold` sessions rule, each beside an admission's line.
+- A `rule_placed: untold` sessions rule beside an admission's line.
 
 - An admission's rate limit in the standalone service, and a limit that counts a response's tokens: [the rate limit](docs/rate-limit.md) is the design.
 

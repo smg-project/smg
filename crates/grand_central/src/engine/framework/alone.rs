@@ -563,6 +563,34 @@ impl Engine {
         Some(AloneProfile(index))
     }
 
+    /// Whether one pick decides every single place a binding of the
+    /// document names for a request that states no key of its place's
+    /// sessions rule. A document that names no single place answers yes,
+    /// as it does of one pick ([`Self::singles_alone`]). Each is a place
+    /// one pick decides for every request ([`OnePick::Every`]), or one
+    /// where a sessions rule alone stands in the way: its assignment draws
+    /// for a request with no key ([`OnePick::NoKey`]), or it places no such
+    /// request and the profile's picker picks ([`OnePick::NoKeyByPicker`]).
+    /// A request that states a key stays its rule's at both.
+    ///
+    /// The engine of a gateway's own process asks it once, where a
+    /// document is put in force: under such a document it asks a plain
+    /// single request whether it states a key ahead of the request's
+    /// maker, and picks the place of one that states none there. A ring's
+    /// place asks for a client's value behind a session's key
+    /// ([`OnePick::NoRingKey`]) and answers no.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn singles_alone_unkeyed(&self) -> bool {
+        let unkeyed = |place: Named<'_>| {
+            matches!(
+                self.one_pick(place),
+                OnePick::Every | OnePick::NoKey(_) | OnePick::NoKeyByPicker(_)
+            )
+        };
+        let mut singles = self.places().filter(|place| place.phase == Phase::Single);
+        singles.all(unkeyed)
+    }
+
     /// The picker of `profile`, an alone place this document answered
     /// ([`Self::place_for`]). `None` for a handle whose position is past
     /// this document's profiles: one that another document answered.

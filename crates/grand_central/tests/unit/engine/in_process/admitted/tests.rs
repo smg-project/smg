@@ -408,6 +408,79 @@ fn a_pair_decided_with_no_lease_is_judged_at_each_first_decision() {
     );
 }
 
+/// Under `log-only` at a `share` under 1 a pair's first decision is judged
+/// at the entries that issue no lease too. It is counted against the room
+/// that the kept bookings leave, and its own part ends at once: no
+/// lease's word would end it.
+#[test]
+fn a_pair_decided_with_no_lease_at_a_share_under_one_is_counted_and_books_nothing() {
+    // Two prefills of two sends each: this host's half of that room is two.
+    let lines = json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let mut document = admitting(presets, 1, lines);
+    let admission = document.admissions.get_mut("batch");
+    admission.expect("the admission").share = 0.5;
+    let engine = hosted(&document);
+    let prefills = side("prefill", WorkerType::Prefill, 2);
+    let decodes = side("decode", WorkerType::Decode, 2);
+    let published = [&prefills, &decodes].map(|list| PublishedList::new(Arc::clone(list)));
+    let classes = PartnerClasses::number(2, [&[0_u32, 1][..], &[0, 1][..]]);
+    let lists = paired(&published, &classes);
+    let facts = RequestFacts {
+        model: MODEL,
+        phase: Phase::Prefill,
+        priority: -100,
+        ..RequestFacts::default()
+    };
+    let stated = Request::of(b"request", facts);
+    let now = Instant::now();
+    let decide = || {
+        let mut request = stated;
+        lists.decide(engine, None, now, &mut request, None)
+    };
+
+    // Three in a row pass: a part that stayed booked would leave the
+    // third no room.
+    for _ in 0..3 {
+        let own = decide();
+        assert!(own.pick().is_some(), "no pick: {own:?}");
+    }
+    assert_eq!(
+        counted(engine, Some(-100)),
+        (3, 0),
+        "the lists' own decision"
+    );
+    assert_eq!(lines_of(engine), [(0.0, 4.0, 2)], "nothing stays booked");
+
+    // Two placed pairs keep their parts booked: this host's half is full.
+    let placing = request(-100, 0, WorkerLists::Pair(lists));
+    let place = |_| engine.place(&placing).expect("a placement");
+    let placed: Vec<_> = (0..2).map(place).collect();
+    assert_eq!(
+        counted(engine, Some(-100)),
+        (5, 0),
+        "a placed pair is counted once"
+    );
+    assert_eq!(lines_of(engine), [(2.0, 4.0, 2)], "two parts stand booked");
+    let own = decide();
+    assert!(own.pick().is_some(), "placed at once: {own:?}");
+    assert_eq!(
+        counted(engine, Some(-100)),
+        (5, 1),
+        "judged against the room the kept bookings leave"
+    );
+    let asked = engine.decide_without_lease(&Hands(stated, lists), now);
+    let (asked, _) = asked.expect("a decision");
+    assert!(asked.pick().is_some(), "no pick: {asked:?}");
+    assert_eq!(
+        counted(engine, Some(-100)),
+        (5, 2),
+        "a deciding thread's first decision"
+    );
+    assert_eq!(lines_of(engine), [(2.0, 4.0, 2)], "neither books a part");
+    drop(placed);
+}
+
 /// A pair that its decision declines for its wires is not judged: the
 /// decline stands ahead of every test of the decision, at the entry that
 /// issues a lease and at a deciding thread's. The same request with no

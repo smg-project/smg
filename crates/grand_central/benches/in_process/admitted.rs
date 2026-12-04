@@ -1,6 +1,6 @@
-//! `--admission held|unheld|enforced|enforced-unheld`: the cell's binding
-//! names an admission that is on, under `log-only` but for the two words
-//! of `enforced`. It keeps one
+//! `--admission held|unheld|enforced|enforced-unheld|shared|shared-unheld`:
+//! the cell's binding names an admission that is on, under `log-only` but
+//! for the two words of `enforced`. It keeps one
 //! pressure line a side of the binding's plan: the side's sends, against a
 //! capacity no run reaches, so its gate stands open. Under `held` the
 //! admission holds the band every
@@ -15,6 +15,11 @@
 //! `enforced-unheld` the admission holds the bands under zero under
 //! `enforce`: a request pays what it pays under `unheld`, and the count
 //! beside that word's is what the hold costs a band it does not hold.
+//! Under `shared` the admission holds band 0 under `log-only` at a `share`
+//! of 0.5: each request books its part as under `enforced`, and its send
+//! ends the booking. Under `shared-unheld` that admission holds the bands
+//! under zero: the count beside `unheld`'s is what the share costs a band
+//! it does not hold.
 //! The count beside the same run without the switch is what a log-only
 //! admission costs the requests of its binding. A cell whose host adds no
 //! stage takes the switch. An encode request's cell and a cell of three
@@ -209,6 +214,9 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         if run.enforced {
             written.push(r#""mode":"enforce""#.to_owned());
         }
+        if run.shared {
+            written.push(r#""share":0.5"#.to_owned());
+        }
         if held {
             written.push(r#""priority":{"max":0}"#.to_owned());
         }
@@ -325,8 +333,10 @@ pub(super) fn word(run: &Run) -> String {
         Some(_) if run.ticketed == Ticketed::Issue => " admission=enforced-issue",
         Some(_) if run.ticketed == Ticketed::Turn => " admission=enforced-turn",
         Some(true) if run.enforced => " admission=enforced",
+        Some(true) if run.shared => " admission=shared",
         Some(true) => " admission=held",
         Some(false) if run.enforced => " admission=enforced-unheld",
+        Some(false) if run.shared => " admission=shared-unheld",
         Some(false) => " admission=unheld",
         None => "",
     };

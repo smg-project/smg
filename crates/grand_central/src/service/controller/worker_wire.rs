@@ -251,14 +251,17 @@ fn stated_demand_facts(facts: DemandFacts) -> Option<proto::DemandFacts> {
         host_pipeline,
         window,
         decoding,
+        // No field of the block states it: a row's labels do.
+        realtime: _,
     } = facts;
-    (facts != DemandFacts::default()).then_some(proto::DemandFacts {
+    let block = proto::DemandFacts {
         runtime,
         references,
         host_pipeline,
         window,
         decoding: u32::from(decoding),
-    })
+    };
+    (block != proto::DemandFacts::default()).then_some(block)
 }
 
 /// The contract's block of a worker's end of the encode handoff: its

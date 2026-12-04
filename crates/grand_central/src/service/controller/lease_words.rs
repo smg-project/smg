@@ -16,12 +16,12 @@ use crate::{
     engine::{
         decision::Decision,
         decision_slot::DecisionSlot,
-        framework::{release, Issuing, Stood},
+        framework::{admission::booked::Key, release, Issuing, Stood},
         lease_events::{self, Hearers},
         view::WorkerId,
     },
     store::{MemoryStore, Sides, StoreSnapshot},
-    tracking::lease::{Lease, Said, Side},
+    tracking::lease::{Lease, LeaseId, Said, Side},
 };
 
 /// Tells the engine what was said of a lease: one function of the record
@@ -192,14 +192,80 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
         sends: world.spec().engine(),
         listed,
     };
+    // A request that booked its part on an admission's lines: its booking
+    // ends behind the word, at the drop of the value made below.
+    let booked = found.record.picked.booked();
+    let lease = found.record.lease.id;
     if found.decode.is_none() {
+        let _ends = booked.then(|| Unbooks(world, lease, lease_events::FIRST_POOL));
         found.with_held_single(said, |held| lease_events::single(&hearers, held, said));
         return;
     }
+    let _ends = booked.then(|| Unbooks(world, lease, ended_by(said)));
     let micros = |at| world.micros(at);
     found.with_held_pair(said, |held, said| {
         lease_events::pair(&hearers, held, said, micros);
     });
+}
+
+/// Ends, at its drop, the booking of a lease whose request booked its
+/// part on an admission's lines ([`PickRecord::booked`]), on the pools it
+/// names. A controller keeps that booking under the lease's number from
+/// the filing on. The teller makes this value ahead of a word of such a
+/// lease ([`tell`]), so the booking ends behind the word.
+///
+/// A single's lease ends its one pool at every word. A dispatch entered
+/// the request in the count of sends by then, a release gave it up, and
+/// an end leaves no booking behind it. A pair's lease ends the pools its
+/// word names ([`ended_by`]). A stage's call that unwinds the telling
+/// ends the booking all the same.
+///
+/// The engine in force is asked. A lease of an earlier document keeps no
+/// booking there: that document's lines went with it, and a later
+/// document's never held the part.
+///
+/// [`PickRecord::booked`]: crate::store::PickRecord
+struct Unbooks<'a>(&'a StoreSnapshot, LeaseId, u8);
+
+impl Drop for Unbooks<'_> {
+    /// Cold and out of line: a lease whose request booked nothing makes
+    /// no such value.
+    #[cold]
+    #[inline(never)]
+    fn drop(&mut self) {
+        let (world, lease, pools) = (self.0, self.1, self.2);
+        if let Some(admitted) = world.spec().engine().admitted() {
+            admitted.unbook(Key::Lease(lease.0), pools);
+        }
+    }
+}
+
+/// The pools on which a pair's booking ends behind `said`, a word of its
+/// lease. A dispatch ends its own side's part: a count of sends took the
+/// send. An end or a release of the decode's side ends the decodes' part.
+///
+/// An end or a release of the prefill's side ends both parts, and so does
+/// a release that names no side. A decode that stood chosen leaves with
+/// its prefill, and one that was issued ended its part at that issue. A
+/// word of a side that a pair does not hold ends none.
+fn ended_by(said: Said) -> u8 {
+    const BOTH: u8 = lease_events::FIRST_POOL | lease_events::DECODE_POOL;
+    let side = match said {
+        Said::Dispatched(dispatch, _) => {
+            return match dispatch.side {
+                Side::Prefill => lease_events::FIRST_POOL,
+                Side::Decode => lease_events::DECODE_POOL,
+                Side::Single | Side::Encode => 0,
+            };
+        }
+        Said::Completed(outcome) => Some(outcome.side),
+        Said::Released(side, _) => side,
+    };
+    match side {
+        None | Some(Side::Prefill) => BOTH,
+        Some(Side::Decode) => lease_events::DECODE_POOL,
+        Some(Side::Single | Side::Encode) => 0,
+    }
 }
 
 /// [`tell`] for the dispatch `said` that filed its lease again

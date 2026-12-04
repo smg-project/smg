@@ -35,6 +35,7 @@ use smg::{
         factory::router_ids, gateway::Gateway, grpc::backend_client::BasicWorkerBuilder,
         http::router::Router as HttpRouter, RouterTrait,
     },
+    server::connection_timeouts::ConnectionTimeouts,
     tenant::TenantKey,
 };
 use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType};
@@ -152,9 +153,15 @@ fn completion() -> CompletionRequest {
 #[tokio::test]
 async fn every_dispatch_moves_the_worker_request_counter() {
     let handle = recorder();
-    let (metrics_addr, _server) = start_metrics_server(handle, "127.0.0.1".to_string(), 0, None)
-        .await
-        .expect("metrics server binds an ephemeral port");
+    let (metrics_addr, _server) = start_metrics_server(
+        handle,
+        "127.0.0.1".to_string(),
+        0,
+        None,
+        ConnectionTimeouts::disabled(),
+    )
+    .await
+    .expect("metrics server binds an ephemeral port");
 
     // HTTP: the counter exists at zero from the registration, and moves once
     // per request sent to the worker.

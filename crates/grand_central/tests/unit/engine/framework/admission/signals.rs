@@ -100,7 +100,7 @@ fn a_line_sums_a_signals_term_and_scales_its_bound_by_a_signals_capacity() {
         "a queue depth and half of the value each, of each one's room less a quarter"
     );
     assert_eq!(
-        room.lines.judge(&request(-100)),
+        judge(&room.lines, &request(-100)),
         Some(Judged::WouldHold),
         "the third line is crossed"
     );
@@ -122,7 +122,7 @@ fn a_line_sums_a_signals_term_and_scales_its_bound_by_a_signals_capacity() {
         [(7.0, 200.0, 2), (2.0, 15.0, 2), (7.0, 15.0, 2)]
     );
     assert_eq!(
-        room.lines.judge(&request(-100)),
+        judge(&room.lines, &request(-100)),
         Some(Judged::Passed),
         "the values that landed clear it"
     );
@@ -163,7 +163,7 @@ fn a_line_that_names_a_signal_counts_a_worker_under_a_fresh_value_alone() {
     room.admitted.reported(&silent, &room.clock, later);
     assert_eq!(told(&room), [(3.0, 30.0, 3), (0.0, 0.0, 0)]);
     assert_eq!(
-        room.lines.judge(&request(-100)),
+        judge(&room.lines, &request(-100)),
         Some(Judged::WouldHold),
         "a line that counts nobody has no room"
     );
@@ -202,7 +202,7 @@ fn counts_no_worker_whose_capacity_reads(none: f64) {
         [(1.0, 4.0, 1)],
         "{none}: the worker that states a capacity"
     );
-    assert_eq!(room.lines.judge(&request(-100)), Some(Judged::Passed));
+    assert_eq!(judge(&room.lines, &request(-100)), Some(Judged::Passed));
     let later = start + Duration::from_secs(1);
     let next = stating(&room, &[(0, vec![stated("room", none)])], later);
     room.admitted.reported(&next, &room.clock, later);
@@ -211,7 +211,7 @@ fn counts_no_worker_whose_capacity_reads(none: f64) {
         [(0.0, 0.0, 0)],
         "{none}: nobody states a capacity"
     );
-    assert_eq!(room.lines.judge(&request(-100)), Some(Judged::WouldHold));
+    assert_eq!(judge(&room.lines, &request(-100)), Some(Judged::WouldHold));
 }
 
 #[test]

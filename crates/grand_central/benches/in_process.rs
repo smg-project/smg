@@ -68,6 +68,10 @@
 //! a request that takes a ticket and gives it up, and a ticket's turn
 //! taken up. One caller asks the one call (`--entry place`) of a single
 //! request's cell.
+//! `--admission shared` names one under `log-only` at a `share` under 1
+//! that holds their band: each request books its part as under `enforced`.
+//! `--admission shared-unheld` names that one where it holds no band of
+//! theirs.
 //! `--limit admission` has the cell's binding name an admission that is on
 //! and states one limit by admission, of amounts no run reaches: each
 //! request is charged in its one counter and placed. `--limit tenant`
@@ -674,6 +678,16 @@ const CELLS: &[Cell] = &[
         document: || preset("least_load"),
         ..Cell::PLAIN
     },
+    // The `least_load` cell under a canary that takes every request. The
+    // canary's profile places by a prompt's heads on a hash ring, and the
+    // binding's own reads none. By the one call each turn lends its ring
+    // and is stated the canary profile's places where the canary takes
+    // it. Counted against `least_load`, whose turn states no place.
+    Cell {
+        name: "least_load_ring_canary",
+        document: ring_canary,
+        ..Cell::PLAIN
+    },
     // The manual preset with a request that states no key: its rule places
     // no such request.
     Cell {
@@ -1214,6 +1228,21 @@ fn drawn_beside_a_ring() -> PolicySpec {
     document
 }
 
+/// The `least_load_ring_canary` cell's document: the `least_load` preset
+/// whose binding names the profile of the `prefix_hash` preset as its
+/// canary, for every request. That profile places by a prompt's heads on a
+/// hash ring, and the binding's own profile reads none: the canary reads
+/// the ring by a place of its own.
+fn ring_canary() -> PolicySpec {
+    let mut document = preset("least_load");
+    let ring = preset("prefix_hash").profiles.into_values().next();
+    let ring = ring.expect("the preset's profile");
+    document.profiles.insert("ring".to_owned(), ring);
+    let canary = r#"{"profile":"ring","percent":100}"#;
+    document.bindings[0].canary = serde_json::from_str(canary).ok();
+    document
+}
+
 /// The document of the three cells named `pair_..._by_size`: the pair
 /// document of the preset `name` behind a binding that takes the model's
 /// prompts of a million tokens and more for a second prefill profile, a
@@ -1643,6 +1672,9 @@ struct Run {
     /// What the run times of a ticket under such an admission: nothing,
     /// its issue or its turn.
     ticketed: admitted::Ticketed,
+    /// Whether the cell's admission states a `share` under 1, under
+    /// `log-only`.
+    shared: bool,
     callers: usize,
     /// How many in a hundred of the cell's requests a copy of the cell's
     /// profile decides, as its binding's canary; `0` names none.
@@ -1713,6 +1745,7 @@ fn run() -> Run {
         admission: None,
         enforced: false,
         ticketed: admitted::Ticketed::No,
+        shared: false,
         callers: 1,
         canary: 0,
         cell: Cell::named("round_robin"),
@@ -1750,9 +1783,12 @@ fn run() -> Run {
             "--admission" => {
                 run.enforced = value.starts_with("enforced");
                 run.ticketed = admitted::ticketed(&value);
+                run.shared = value.starts_with("shared");
                 run.admission = match value.as_str() {
-                    "held" | "enforced" | "enforced-issue" | "enforced-turn" => Some(true),
-                    "unheld" | "enforced-unheld" => Some(false),
+                    "held" | "enforced" | "enforced-issue" | "enforced-turn" | "shared" => {
+                        Some(true)
+                    }
+                    "unheld" | "enforced-unheld" | "shared-unheld" => Some(false),
                     other => panic!("no admission {other}"),
                 };
             }

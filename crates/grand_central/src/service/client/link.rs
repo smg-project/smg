@@ -3,7 +3,9 @@
 //! the same channel in a stream of its own.
 
 use std::{
+    borrow::Borrow,
     collections::{hash_map::Entry, VecDeque},
+    hash::{Hash, Hasher},
     mem,
     pin::pin,
     sync::{
@@ -66,6 +68,10 @@ const LINE: usize = FRAME_QUEUE / 2;
 /// The ids a link keeps for the word of an ask sent again at most
 /// ([`Link::ask`]).
 const UNANSWERED: usize = 4_096;
+
+/// The longest request id the link keeps in place, in bytes ([`Id`]). A
+/// UUID in text fits under a prefix of twelve bytes.
+const ID_KEPT: usize = 48;
 
 /// The leases one page lists at most. A page is held to a frame's bound as
 /// encoded too ([`MAX_FRAME`]): a request's id can take 256 bytes of its
@@ -968,13 +974,65 @@ impl Pins {
     }
 }
 
+/// A request's id as the link keeps it: the key of its pending ask, its
+/// asker's handle, and each side its answer books hold one. An id of
+/// [`ID_KEPT`] bytes or fewer is kept in place, so the link allocates
+/// nothing for it. A longer one is shared. Two ids are equal where their
+/// bytes are, and an id hashes as its bytes do: a table keyed by ids is
+/// read by an id's bytes.
+#[derive(Clone, Debug)]
+enum Id {
+    Kept { length: u8, bytes: [u8; ID_KEPT] },
+    Shared(Arc<[u8]>),
+}
+
+impl Id {
+    fn of(id: &[u8]) -> Self {
+        let mut bytes = [0; ID_KEPT];
+        match (u8::try_from(id.len()), bytes.get_mut(..id.len())) {
+            (Ok(length), Some(kept)) => {
+                kept.copy_from_slice(id);
+                Self::Kept { length, bytes }
+            }
+            _ => Self::Shared(Arc::from(id)),
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Kept { length, bytes } => bytes.get(..usize::from(*length)).unwrap_or(bytes),
+            Self::Shared(id) => id,
+        }
+    }
+}
+
+impl PartialEq for Id {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for Id {}
+
+impl Hash for Id {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+impl Borrow<[u8]> for Id {
+    fn borrow(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
 /// One side of a lease the link holds for its host: what a page says of
 /// it. A single's lease is one side. A pair's is two under one id, its
 /// prefill and its decode ([`Decode`]).
 #[derive(Clone, Debug)]
 struct Held {
     lease: Lease,
-    request: Arc<[u8]>,
+    request: Id,
     // The side's targets in its pick, each by its worker and rank: a
     // dispatch names one by its index.
     targets: [(u64, u32); MAX_TARGETS],
@@ -1018,7 +1076,7 @@ impl Held {
     /// decode call's answer is the decode side alone. `None` for a
     /// decision a page lists nothing of: a shed, an encode's lease, and one
     /// whose pick holds no first target.
-    fn of(decision: &Decision, request: &Arc<[u8]>) -> Option<(u64, Option<Self>, Option<Self>)> {
+    fn of(decision: &Decision, request: &Id) -> Option<(u64, Option<Self>, Option<Self>)> {
         let Some(decision::Outcome::Pick(pick)) = &decision.outcome else {
             return None;
         };
@@ -1044,7 +1102,7 @@ impl Held {
             }
             let held = Self {
                 lease,
-                request: Arc::clone(request),
+                request: request.clone(),
                 targets,
                 sent: None,
                 made,
@@ -1103,7 +1161,7 @@ impl Held {
         let (worker_id, dp_rank) = self.target(index).unwrap_or_default();
         LeaseAssertion {
             lease: Some(self.lease),
-            request_id: self.request.to_vec(),
+            request_id: self.request.as_slice().to_vec(),
             worker_id,
             dp_rank,
             dispatched: self.sent.is_some(),
@@ -1247,15 +1305,21 @@ impl State {
         let Some((lease, side)) = ended else {
             return;
         };
-        let own = match side {
-            Side::Single | Side::Prefill | Side::Unspecified => true,
-            Side::Decode | Side::Encode => {
-                let single = |held: &Held| held.lease.side() == Side::Single;
-                self.leases.get(&lease).is_some_and(single)
+        match side {
+            Side::Single | Side::Prefill | Side::Unspecified => {
+                self.leases.remove(&lease);
             }
-        };
-        if own {
-            self.leases.remove(&lease);
+            Side::Decode | Side::Encode => {
+                if let Entry::Occupied(own) = self.leases.entry(lease) {
+                    if own.get().lease.side() == Side::Single {
+                        own.remove();
+                    }
+                }
+            }
+        }
+        // A link that holds no pair reads no decode's table at an end.
+        if self.decodes.is_empty() {
+            return;
         }
         match side {
             Side::Decode | Side::Unspecified => {
@@ -1344,14 +1408,14 @@ impl State {
 /// one. The ids of one end are kept in no order of their own.
 #[derive(Debug, Default)]
 struct Unanswered {
-    ids: FxHashSet<Arc<[u8]>>,
+    ids: FxHashSet<Id>,
     // The same ids, the oldest first.
-    oldest_first: VecDeque<Arc<[u8]>>,
+    oldest_first: VecDeque<Id>,
 }
 
 impl Unanswered {
-    fn keep(&mut self, id: &Arc<[u8]>) {
-        if !self.ids.insert(Arc::clone(id)) {
+    fn keep(&mut self, id: &Id) {
+        if !self.ids.insert(id.clone()) {
             return;
         }
         if self.oldest_first.len() == UNANSWERED {
@@ -1359,13 +1423,13 @@ impl Unanswered {
                 self.ids.remove(&oldest);
             }
         }
-        self.oldest_first.push_back(Arc::clone(id));
+        self.oldest_first.push_back(id.clone());
     }
 
     /// Lets the id go: an ask under it left with the word.
     fn said(&mut self, id: &[u8]) {
         if self.ids.remove(id) {
-            self.oldest_first.retain(|kept| kept.as_ref() != id);
+            self.oldest_first.retain(|kept| kept.as_slice() != id);
         }
     }
 }
@@ -1380,7 +1444,7 @@ struct Open {
     // welcome's window, so the queue has no separate limit.
     requests: mpsc::UnboundedSender<DecideRequest>,
     credit: u32,
-    pending: FxHashMap<Arc<[u8]>, Waiting>,
+    pending: FxHashMap<Id, Waiting>,
     // Dropped with the queues and waiters to wake both stream readers.
     _stop: watch::Sender<()>,
 }
@@ -1950,7 +2014,7 @@ impl Shared {
         if open.credit == 0 {
             return Err(DecisionUnavailable::NoCredit);
         }
-        let id = Arc::<[u8]>::from(request.request_id.as_slice());
+        let id = Id::of(request.request_id.as_slice());
         // The word of an ask sent again leaves with the frame queued under
         // its id, once. An ask refused above, or by a queue that is gone,
         // keeps the id for the next one.
@@ -1967,7 +2031,7 @@ impl Shared {
             return Err(DecisionUnavailable::Ended);
         }
         if again {
-            state.unanswered.said(&id);
+            state.unanswered.said(id.as_slice());
         }
         // The word beside a decode call takes that side's last issue back.
         if let Some(decode) = back.and_then(|lease| state.decodes.get_mut(&lease)) {
@@ -1977,7 +2041,7 @@ impl Shared {
         // A reader takes this same lock before it can deliver an answer.
         let (sender, answer) = oneshot::channel();
         open.pending.insert(
-            Arc::clone(&id),
+            id.clone(),
             Waiting {
                 deadline,
                 answer: Some(sender),
@@ -2155,7 +2219,7 @@ struct Pending<'a> {
     shared: &'a Shared,
     // The session the ask went out on.
     session: u64,
-    id: Arc<[u8]>,
+    id: Id,
     // The deadline the ask was registered under.
     deadline: Option<Instant>,
     answer: oneshot::Receiver<Answer>,
@@ -2189,13 +2253,13 @@ impl Drop for Pending<'_> {
         // A later session's table holds nothing of this ask.
         let own = state.session == self.session;
         if let Some(open) = state.open.as_mut().filter(|_| own) {
-            match open.pending.get_mut(self.id.as_ref()) {
+            match open.pending.get_mut(self.id.as_slice()) {
                 // The asker leaves ahead of its answer. The id stays taken
                 // until that answer arrives: an ask under it in between
                 // would take an answer made for this one.
                 Some(waiting) if !waiting.answered => waiting.answer = None,
                 _ => {
-                    open.pending.remove(self.id.as_ref());
+                    open.pending.remove(self.id.as_slice());
                 }
             }
         }

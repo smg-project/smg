@@ -1701,3 +1701,33 @@ async fn a_link_under_the_root_that_points_outside_is_refused() {
         "{error:?}"
     );
 }
+
+/// Retry diagnostic logs strip userinfo, query parameters (such as presigned
+/// URL signatures), and fragments from the URL and error summary.
+#[test]
+fn retry_logs_redact_url_credentials_and_query_string() {
+    use std::time::Duration;
+
+    use url::Url;
+
+    use super::{redact_url_for_log, retry_error_summary};
+
+    let url = Url::parse(
+        "https://user:secret@bucket.example:8443/path/image.png?X-Amz-Signature=deadbeef&token=abc#frag",
+    )
+    .expect("valid URL");
+    let redacted = redact_url_for_log(&url);
+    assert_eq!(redacted, "https://bucket.example:8443/path/image.png");
+    assert!(!redacted.contains("secret"));
+    assert!(!redacted.contains("deadbeef"));
+    assert!(!redacted.contains("token"));
+    assert!(!redacted.contains("frag"));
+
+    let timeout_summary = retry_error_summary(&MediaConnectorError::Timeout {
+        url: url.to_string(),
+        budget: Duration::from_secs(5),
+    });
+    assert_eq!(timeout_summary, "timed out after 5s");
+    assert!(!timeout_summary.contains("deadbeef"));
+    assert!(!timeout_summary.contains("secret"));
+}

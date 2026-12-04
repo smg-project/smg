@@ -648,6 +648,9 @@ struct Router {
     mesh_tls_key: Option<String>,
     mm_allow_private_media_hosts: bool,
     mm_allowed_media_domains: Option<Vec<String>>,
+    mm_fetch_initial_backoff_ms: Option<u64>,
+    mm_fetch_max_backoff_ms: Option<u64>,
+    mm_fetch_max_retries: Option<u32>,
     mm_fetch_timeout_ms: Option<u64>,
     mm_per_request_image_limit: Option<usize>,
     mm_pixel_cache_mb: Option<usize>,
@@ -1606,6 +1609,9 @@ impl Router {
             .mm_turbojpeg(mm_turbojpeg)
             .mm_video_fetch_timeout_ms(self.mm_video_fetch_timeout_ms)
             .mm_fetch_timeout_ms(self.mm_fetch_timeout_ms)
+            .mm_fetch_max_retries(self.mm_fetch_max_retries)
+            .mm_fetch_initial_backoff_ms(self.mm_fetch_initial_backoff_ms)
+            .mm_fetch_max_backoff_ms(self.mm_fetch_max_backoff_ms)
             .rdma_listen_ip(self.rdma_listen_ip.clone())
             .rdma_slot_ttl_s(self.rdma_slot_ttl_s)
             .log_mm_timing(self.log_mm_timing)
@@ -1767,6 +1773,9 @@ impl Router {
         mesh_tls_key = None,
         mm_allow_private_media_hosts = false,
         mm_allowed_media_domains = None,
+        mm_fetch_initial_backoff_ms = None,
+        mm_fetch_max_backoff_ms = None,
+        mm_fetch_max_retries = None,
         mm_fetch_timeout_ms = None,
         mm_per_request_image_limit = None,
         mm_pixel_cache_mb = None,
@@ -2012,6 +2021,9 @@ impl Router {
         mesh_tls_key: Option<String>,
         mm_allow_private_media_hosts: bool,
         mm_allowed_media_domains: Option<Vec<String>>,
+        mm_fetch_initial_backoff_ms: Option<u64>,
+        mm_fetch_max_backoff_ms: Option<u64>,
+        mm_fetch_max_retries: Option<u32>,
         mm_fetch_timeout_ms: Option<u64>,
         mm_per_request_image_limit: Option<usize>,
         mm_pixel_cache_mb: Option<usize>,
@@ -2313,6 +2325,9 @@ impl Router {
             mesh_tls_key,
             mm_allow_private_media_hosts,
             mm_allowed_media_domains,
+            mm_fetch_initial_backoff_ms,
+            mm_fetch_max_backoff_ms,
+            mm_fetch_max_retries,
             mm_fetch_timeout_ms,
             mm_per_request_image_limit,
             mm_pixel_cache_mb,

@@ -223,6 +223,7 @@ use crate::{
         decision_slot::DecisionSlot,
         explain::{DecisionRecord, SampleCount, Samples},
         framework::{release, Engine, Issuing},
+        in_process::Asker,
         view::{fingerprint, Phase},
     },
     service::{
@@ -273,6 +274,9 @@ pub(crate) struct DecisionCall<'a, A> {
     /// None for a caller with no place, where no file's frames wait for a
     /// look.
     pub(crate) place: Option<&'a AtWork>,
+    /// The term the request was judged under: a ticket its decision
+    /// issues bears it ([`DecisionCall::asker`]).
+    pub(crate) term: u64,
 }
 
 impl<'a, A> DecisionCall<'a, A> {
@@ -895,11 +899,14 @@ impl Deciding {
     /// is through, and the file holds what the word left.
     #[cold]
     fn unsent(&self, gateway: GatewayId, answer: wire::Decided) {
-        let wire::Decided::Decision {
-            lease: Some(leased),
-            ..
-        } = answer
-        else {
+        let wire::Decided::Decision { lease, minted, .. } = answer else {
+            return;
+        };
+        // A ticket the answer minted goes too: no gateway heard its number.
+        if let Some(ticket) = minted {
+            lifecycle::ticket_given_up(&self.reads.store, gateway, ticket);
+        }
+        let Some(leased) = lease else {
             return;
         };
         let hand = Hand::new(gateway);
@@ -969,6 +976,9 @@ impl Deciding {
                 if lease.is_some_and(|leased| past_mark(leased.lease.id) && leased.minted()) {
                     self.marked = Some(term);
                 }
+                // A ticket the decision minted, read ahead of the id's
+                // move: it is given up where the answer does not leave.
+                let minted = wire::minted(&decision, request.ticket());
                 // An encode request's pick leaves with where its items go,
                 // as its decision left it on this thread.
                 let (id, encode) = if request.carries_items() {
@@ -984,6 +994,7 @@ impl Deciding {
                     decision,
                     lease,
                     encode,
+                    minted,
                 }
             }
             Ok(Err(reason)) => {
@@ -1070,7 +1081,7 @@ impl Deciding {
         if store.decides_nothing(now) {
             return Err(Reason::Unspecified);
         }
-        let taken = DecisionCall::at(request, gateway, received, now);
+        let taken = DecisionCall::at(request, gateway, term, received, now);
         Ok((term, taken.ok_or(Reason::BudgetGoneOnArrival)?))
     }
 
@@ -1275,6 +1286,11 @@ impl Deciding {
                     }
                 }
             }
+            // So does a ticket it minted: its gateway never hears the
+            // number.
+            if let Some(ticket) = wire::minted(&decision, taken.request.ticket()) {
+                world.front().given_up_by(taken.gateway, ticket);
+            }
             Err(busy)
         };
         store.deciding(|world| {
@@ -1294,14 +1310,15 @@ impl Deciding {
 }
 
 impl<'a> DecisionCall<'a, Checked> {
-    /// `request` as its decider takes it at `now`; `None` when its budget
-    /// is gone. The budget counts from the frame's receipt: what the queue
-    /// used of it is not the decision's. Under one microsecond left is
-    /// gone: the engine is told what is left in whole microseconds, and
-    /// reads 0 as none.
+    /// `request` as its decider takes it at `now`, under the `term` the
+    /// fence showed then; `None` when its budget is gone. The budget
+    /// counts from the frame's receipt: what the queue used of it is not
+    /// the decision's. Under one microsecond left is gone: the engine is
+    /// told what is left in whole microseconds, and reads 0 as none.
     fn at(
         request: &'a Checked,
         gateway: GatewayId,
+        term: u64,
         received: Instant,
         now: Instant,
     ) -> Option<Self> {
@@ -1314,7 +1331,27 @@ impl<'a> DecisionCall<'a, Checked> {
             now,
             left,
             place: None,
+            term,
         })
+    }
+
+    /// What the admission step reads of the request's asker: its gateway,
+    /// the ticket its frame states and the word of its term. It says too
+    /// whether the gateway's session takes tickets.
+    ///
+    /// The term is the one the request was judged under, and stands where
+    /// a lease's id bears it ([`LeaseId::MINTED_UNDER`]). It is under the
+    /// elector's ceiling, so the word never reaches the bit of a gateway's
+    /// own ids. A controller states no wait left: its file keeps each
+    /// ticket's own deadline, and the gateway its request's.
+    pub(crate) fn asker(&self) -> Asker {
+        Asker {
+            ticket: self.request.ticket(),
+            wait_left: None,
+            minted_under: self.term << LeaseId::MINTED_UNDER,
+            holds: self.request.takes_tickets(),
+            gateway: self.gateway,
+        }
     }
 
     /// The request with its decider's place at the leases' files.

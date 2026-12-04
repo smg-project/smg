@@ -523,11 +523,14 @@ impl<'a> Beside<'a> {
 }
 
 /// The labels' road of a pair's decision: the two sides of the pair of
-/// `model` as the labels of its binding hold them ([`held_to_labels`]),
-/// with the request's demand judged among the workers the labels left
-/// ([`Beside::meeting`]), each side by what its role is held to. `None`
-/// where that binding lists none ([`Engine::pair_labels`]): the sides
-/// then stand as they are, and their demand is the door's to judge.
+/// the request of `facts` as the labels of its own binding hold them
+/// ([`held_to_labels`]), with the request's demand judged among the
+/// workers the labels left ([`Beside::meeting`]), each side by what its
+/// role is held to. The binding is the one the request takes, at a pair's
+/// first decision and at its decode asked again, and the model's first
+/// pair binding where none takes it ([`Engine::pair_labels_of`]). `None`
+/// where that binding lists none: the sides then stand as they are, and
+/// their demand is the door's to judge.
 ///
 /// `rooms` are the lists the calling thread keeps for each side's places:
 /// what the labels left, the prefills' first and the decodes' behind it,
@@ -560,14 +563,14 @@ impl<'a> Beside<'a> {
 #[inline(never)]
 fn by_labels<'a>(
     spec: &AppliedSpec,
-    model: &str,
+    facts: &RequestFacts<'_>,
     sides: [Beside<'a>; 2],
     records: (&'a PoolRecords, &'a PoolRecords),
     (carrying, meeting, scratch): (&'a mut [Vec<u32>; 3], &'a mut [Vec<u32>; 2], &mut Scratch),
     demands: Demands,
     asks: (bool, bool),
 ) -> Option<([Beside<'a>; 2], bool)> {
-    let mask = spec.engine().pair_labels(model);
+    let mask = spec.engine().pair_labels_of(facts);
     if mask == 0 {
         return None;
     }
@@ -1234,7 +1237,7 @@ impl<'a> PairLists<'a> {
                     let records = (prefill_records, decode_records);
                     let rooms = (&mut buffers.carrying, &mut buffers.meeting, &mut *scratch);
                     let asks = (held.is_none(), cx.target_worker.is_some());
-                    by_labels(spec, facts.model, sides, records, rooms, cx.demands, asks)
+                    by_labels(spec, facts, sides, records, rooms, cx.demands, asks)
                 } else {
                     None
                 };
@@ -2099,14 +2102,14 @@ fn issue_decode_caught(
 /// tell in line ([`InForce::tells_in_line`](super::document::InForce)).
 /// Behind a lease of an earlier document the side's issue is told as its
 /// later words are: to the stages that stood under that document. Under a
-/// document one of whose admissions holds requests every lease comes
+/// document one of whose admissions keeps a booking every lease comes
 /// here. The issue behind that document's own lease is told as ever, and
 /// where it issues the side, the pair's booking ends on the decodes'
 /// lines ([`hold::decode_taken`]): a count of sends took the decode at
 /// that issue.
 ///
-/// Out of line and cold: a decode call under a document that holds no
-/// request, behind that document's lease, runs none of it. The issue is
+/// Out of line and cold: a decode call under a document that keeps no
+/// booking, behind that document's lease, runs none of it. The issue is
 /// told here to a hearer of this road's own ([`Holding`]), so the issue
 /// in line keeps its one caller.
 ///
@@ -2142,6 +2145,9 @@ fn issue_decode_apart(
 /// the target the pair holds it is the decode decided again behind that
 /// target's prefill ([`PairLists::decide`]). Both lists' records read their
 /// workers' reports in `loads`, as a single's do.
+///
+/// The decision holds no judge. Its caller judges a first decision ahead
+/// of it, and ahead of the hold where it asks one ([`judge_first`]).
 ///
 /// A request held to wires is its host's to hand lists for. Where a worker
 /// of either list is dialed on a wire the request does not state, the
@@ -2187,15 +2193,6 @@ pub(super) fn decide<'p>(
     counted: impl FnOnce() -> SessionCountedUnder,
     said: Option<Room<'_, '_>>,
 ) -> Decision {
-    // A first decision is judged here where its document turns an
-    // admission on: the decision below holds no judge. One it declines
-    // for its wires is not judged. A pair that a limit of its admission
-    // refuses is answered here, shed, and is decided no further.
-    let (facts, wires) = (&request.facts, request.constraints.wire_modes);
-    let refused = judge_first(own, lists, facts, wires, target.is_none(), loads, now);
-    if let Some(refused) = refused {
-        return refused;
-    }
     // A host's own maker hashes its request itself, and its caller is
     // handed the decision: its trace may be read.
     let hashed = overlap::no_list;
@@ -2209,22 +2206,26 @@ pub(super) fn decide<'p>(
 
 /// Judges a pair's first decision at an entry that is handed no call's
 /// request: the lists' own decision ([`PairLists::decide_over`]) and the
-/// one a deciding thread asks ([`decide`]). The pair's decision holds no
+/// one a deciding thread asks, ahead of [`decide`] and of the hold that
+/// entry asks ([`Loaded::decide_without_lease_beside`]). The pair's decision holds no
 /// judge, and the entry of the engine's own call judges by the byte it
 /// reads for its shadows ([`decided`]). An entry here reads that byte for
 /// the judge alone: one test, which a pair under a document that turns no
 /// admission on pays too. No call says here that it decides again, so
-/// each first decision is judged ([`admitted::pair`]). The judge counts
-/// for an admission that holds nothing. A request whose admission holds
-/// requests is the hold's, at the entries that ask it
-/// ([`decided_holding`]). `wires` are the wires the entry's decision
-/// declines a request for, and none where it declines nobody so.
+/// each first decision is judged ([`admitted::pair_unleased`]). The judge
+/// counts for an admission that keeps no booking. A pair whose admission
+/// keeps one under `log-only` is counted against the room that the kept
+/// bookings leave, and its own part ends there: no lease is issued here
+/// whose word would end it. A request whose admission holds requests is
+/// the hold's, at the entries that ask it ([`decided_holding`]). `wires`
+/// are the wires the entry's decision declines a request for, and none
+/// where it declines nobody so.
 ///
 /// The answer is the shed of a pair that a limit of its admission
-/// refuses ([`admitted::pair`]): the entry answers it in the place of
-/// its decision. `None` for every other pair.
+/// refuses ([`admitted::pair_unleased`]): the entry answers it in the
+/// place of its decision. `None` for every other pair.
 #[inline(always)]
-fn judge_first(
+pub(super) fn judge_first(
     own: Loaded<'_, '_>,
     lists: &PairLists<'_>,
     facts: &RequestFacts<'_>,
@@ -2238,7 +2239,7 @@ fn judge_first(
         PairBeside::Judges | PairBeside::Holds
     );
     if admits && first {
-        return admitted::pair(own, facts, lists, wires, None, loads, now);
+        return admitted::pair_unleased(own, facts, lists, wires, loads, now);
     }
     None
 }
@@ -2431,7 +2432,7 @@ fn claimed_decode(decision: &Decision) -> WorkerId {
 /// where the decision held the judge. One that a limit of its admission
 /// refuses is not decided: its shed is answered with no lease, as a
 /// hold's refusal is ([`issued`]). Under a document one of
-/// whose admissions holds requests, a first decision of a band they hold
+/// whose admissions keeps a booking, a first decision of a band they hold
 /// is the admission's to answer, by a road of its own
 /// ([`decided_holding`]). The pair's decision itself holds no judge.
 ///
@@ -2477,14 +2478,13 @@ pub(super) fn decided<'p, 'h, W, R>(
         PairBeside::Shadows => true,
         PairBeside::Judges | PairBeside::Holds => {
             // An admission is on. The pair is judged first, out of line:
-            // the judge counts a pair whose own admission holds nothing.
-            // A pair that a limit of its admission refuses is answered
-            // here as a hold's refusal is: shed, with no lease, by
-            // neither road.
-            // A pair of a band that an admission holds is then theirs to
-            // answer, by a road of its own. A document none of whose
-            // admissions holds requests has no such band. Every other
-            // pair is decided here.
+            // the judge counts a pair whose own admission keeps no
+            // booking. A pair that a limit of its admission refuses is
+            // answered here as a hold's refusal is: shed, with no lease,
+            // by neither road. A pair of a band that an admission which
+            // keeps a booking holds is then theirs to answer, by a road
+            // of its own. A document none of whose admissions keeps a
+            // booking has no such band. Every other pair is decided here.
             let (facts, wires) = (&request.facts, request.constraints.wire_modes);
             let refused = admitted::pair(own, facts, lists, wires, late, loads, now);
             if let Some(refused) = refused {
@@ -2614,17 +2614,17 @@ fn decided_beside<'p, 'h>(
 }
 
 /// [`decided`] for a pair's first decision of a band that an admission
-/// which holds requests may hold. The admission answers ahead of the
-/// decision ([`hold::pair`]): a ticket or a refusal is the answer, with no
-/// lease, and a pair that books its part is decided as ever and keeps its
-/// booking behind its issue, under its lease
+/// which keeps a booking may hold. The admission answers ahead of the
+/// decision ([`hold::pair`]): under `enforce` a ticket or a refusal is the
+/// answer, with no lease, and a pair that books its part is decided as
+/// ever and keeps its booking behind its issue, under its lease
 /// ([`hold::Booking::keep_pair`]). `late` names the ticket the pair's host
 /// hands back with it, and says whether the decision is its call's first
 /// ask. What each side's shadow said is counted behind the decision, as
 /// under any document that names one.
 ///
-/// Out of line and cold: a document none of whose admissions holds
-/// requests runs none of it, and neither does a pair of a band none of
+/// Out of line and cold: a document none of whose admissions keeps a
+/// booking runs none of it, and neither does a pair of a band none of
 /// them holds.
 ///
 /// It decides by a copy of the decision of its own. The decision stands
@@ -2654,7 +2654,7 @@ fn decided_holding<'p, 'h>(
     late: Option<&Made<'_, '_>>,
 ) -> DecideOutcome {
     let sides = [own.members_of(lists.prefill), own.members_of(lists.decode)];
-    let booking = match hold::pair(own, &request.facts, sides, late, loads, now) {
+    let booking = match hold::pair(own, &request.facts, sides, late, None, loads, now) {
         Step::Go => None,
         Step::Answer(decision) => return issued(own, request, decision, None, now, false),
         Step::Booked(booked) => Some(booked),

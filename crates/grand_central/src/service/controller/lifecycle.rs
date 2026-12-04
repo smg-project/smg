@@ -10,8 +10,8 @@
 //! A frame is read whole before its first write. One that reads wrong is
 //! refused by its field's name and writes nothing. A lease the store does
 //! not hold is no error: its dispatch deadline may have ended it. Nor is a
-//! ticket: this build issues none, so the one a `Released` names is one it
-//! does not hold.
+//! ticket the engine's file holds no more. A ticket a `Released` names is
+//! given up there, where its gateway still holds it ([`released`]).
 //!
 //! A `Dispatched` said behind that deadline's end is not lost while the
 //! lease's file remembers the lease: for 120 seconds from that end, and
@@ -100,7 +100,7 @@ use crate::{
         completed::Class,
         released::{Reason, What},
     },
-    store::{Hand, MemoryStore, Sides, StoreSnapshot},
+    store::{GatewayId, Hand, MemoryStore, Sides, StoreSnapshot},
     tracking::lease::{Dispatch, LeaseId, Outcome, ReleaseReason, Said, Side, TransportClass},
     worker_host::{Members, Objects},
 };
@@ -152,9 +152,13 @@ pub(crate) fn completed(
 }
 
 /// A `Released` frame: the gateway gives its lease up, on one side or on
-/// every side. A ticket is no error and writes nothing: a ticket this
-/// build never issued is a ticket not on file. Under a gateway's own id
-/// the frame is handed to no file ([`own`]).
+/// every side. Under a gateway's own id the frame is handed to no file
+/// ([`own`]).
+///
+/// A ticket holds no lease, so no file is handed it: the engine's file of
+/// tickets ends it here, at the word of the hand's gateway. A turn it held
+/// frees what it booked, and the tickets behind it move up. A ticket that
+/// another gateway holds stands. One on file no more is no error.
 ///
 /// # Errors
 ///
@@ -166,10 +170,26 @@ pub(crate) fn released(
     frame: &proto::Released,
 ) -> Result<(), Status> {
     let (lease, side, reason) = release(frame)?;
-    if let Some(lease) = lease.filter(|&lease| !own(lease)) {
-        store.hand(hand, lease, Said::Released(side, reason));
+    match lease {
+        Some(lease) if own(lease) => {}
+        Some(lease) => store.hand(hand, lease, Said::Released(side, reason)),
+        // No lease: the frame names a ticket.
+        None => {
+            if let Some(What::Ticket(ticket)) = frame.what {
+                ticket_given_up(store, hand.gateway(), ticket);
+            }
+        }
     }
     Ok(())
+}
+
+/// Gives up `ticket` in the engine's file at the word of `gateway`: its
+/// `Released` names the ticket, or the answer that minted it did not
+/// leave. Such an answer tells its gateway no number, so nobody holds the
+/// ticket. It would keep its place to its turn, and that turn's booking
+/// to the dispatch deadline.
+pub(crate) fn ticket_given_up(store: &MemoryStore, gateway: GatewayId, ticket: u64) {
+    store.with_snapshot(|world| world.front().given_up_by(gateway, ticket));
 }
 
 /// Whether `lease` is a gateway's own id ([`LeaseId::OWN`]): one the

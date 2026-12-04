@@ -317,6 +317,24 @@ pub(super) fn resampled_len(
         .map_err(|_| TransformError::ShapeError("resampled audio length exceeds usize".to_string()))
 }
 
+/// The length of a resample, refused where its output would hold more bytes
+/// than the decoded clip may (`SMG_AUDIO_MAX_DECODED_BYTES`), ahead of its
+/// kernel and its allocation: the resampled clip is held to the cap of the
+/// decoded one, and the length that passed it is the one reserved.
+fn ensure_resampled_within_cap(
+    samples: usize,
+    src_sample_rate: usize,
+    dst_sample_rate: usize,
+) -> Result<usize, TransformError> {
+    let resampled = resampled_len(samples, src_sample_rate, dst_sample_rate)?;
+    super::decode::ensure_audio_byte_limit(
+        "resampled",
+        resampled.saturating_mul(size_of::<f32>()),
+        super::decode::audio_max_decoded_bytes(),
+    )?;
+    Ok(resampled)
+}
+
 /// Match torchaudio's default `functional.resample`: band-limited sinc
 /// interpolation with a Hann window, filter width 6, and rolloff 0.99.
 pub(super) fn bandlimited_resample(
@@ -335,6 +353,7 @@ pub(super) fn bandlimited_resample(
     if samples.is_empty() || src_sample_rate == dst_sample_rate {
         return Ok(samples.to_vec());
     }
+    let target_len = ensure_resampled_within_cap(samples.len(), src_sample_rate, dst_sample_rate)?;
 
     let gcd = greatest_common_divisor(src_sample_rate, dst_sample_rate);
     let orig_freq = src_sample_rate / gcd;
@@ -373,7 +392,6 @@ pub(super) fn bandlimited_resample(
         )
     })?;
 
-    let target_len = resampled_len(samples.len(), src_sample_rate, dst_sample_rate)?;
     let mut output = Vec::new();
     output.try_reserve_exact(target_len).map_err(|error| {
         TransformError::ShapeError(format!("failed to allocate resampled audio: {error}"))
@@ -577,6 +595,7 @@ pub(super) fn bandlimited_resample_exact(
     if samples.is_empty() || src_sample_rate == dst_sample_rate {
         return Ok(samples.to_vec());
     }
+    let target_len = ensure_resampled_within_cap(samples.len(), src_sample_rate, dst_sample_rate)?;
 
     let gcd = greatest_common_divisor(src_sample_rate, dst_sample_rate);
     let orig_freq = src_sample_rate / gcd;
@@ -640,10 +659,6 @@ pub(super) fn bandlimited_resample_exact(
     );
     quantized.resize(width + samples.len() + kernel_len, 0);
 
-    let target_len_u128 = (samples.len() as u128 * new_freq as u128).div_ceil(orig_freq as u128);
-    let target_len = usize::try_from(target_len_u128).map_err(|_| {
-        TransformError::ShapeError("resampled audio length exceeds usize".to_string())
-    })?;
     let mut output = Vec::new();
     output.try_reserve_exact(target_len).map_err(|error| {
         TransformError::ShapeError(format!("failed to allocate resampled audio: {error}"))
@@ -697,6 +712,42 @@ fn greatest_common_divisor(mut lhs: usize, mut rhs: usize) -> usize {
 mod tests {
     use super::{bandlimited_resample, bandlimited_resample_exact, frexp_exponent};
     use crate::error::TransformError;
+
+    /// A clip whose resampled length holds more bytes than the decoded cap
+    /// (`SMG_AUDIO_MAX_DECODED_BYTES`, 256 MiB by default) is refused before
+    /// any output is built: 4,200 samples at 1 Hz pass it at 16 kHz.
+    /// Both resamplers hold it; a short clip at that rate still resamples.
+    #[test]
+    fn a_resample_past_the_decoded_cap_is_refused_before_its_output() {
+        let long = vec![0.0_f32; 4_200];
+        for result in [
+            bandlimited_resample(&long, 1, 16_000),
+            bandlimited_resample_exact(&long, 1, 16_000),
+        ] {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error, TransformError::DecodedTooLarge { .. }),
+                "{error}"
+            );
+            // The refusal names what it measured: the resampled payload.
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("resampled audio payload is 268800000 bytes"),
+                "{error}"
+            );
+        }
+        // A decoded clip over the cap is refused in the words it had.
+        let decoded = super::super::decode::ensure_decoded_byte_limit(12, 8).unwrap_err();
+        assert_eq!(
+            decoded.to_string(),
+            "decoded audio payload is 12 bytes, exceeding SMG_AUDIO_MAX_DECODED_BYTES=8"
+        );
+        assert_eq!(
+            bandlimited_resample(&[0.0; 3], 1, 16_000).unwrap().len(),
+            48_000
+        );
+    }
 
     #[test]
     fn bandlimited_resample_matches_torchaudio_golden_vector() {

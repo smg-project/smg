@@ -722,6 +722,32 @@ fn a_count_past_the_room_of_a_requests_end_saturates() {
     assert_eq!(last_heard(&heard), "completed Ok 200 in 4294967295 out 1");
 }
 
+/// The test a route makes ahead of a reader ([`end_takes`]): an end takes
+/// an answer's tokens where a stage hears it and the spec in force limits
+/// tokens, whatever the route. An empty handle takes none under such a
+/// spec, and a heard end takes none under a spec that limits no tokens: a
+/// route builds no reader's arguments for either. The readers' own tests
+/// stand on it, each with its route's.
+#[test]
+fn a_route_asks_its_end_before_it_builds_a_reading() {
+    let limited = limiting_tokens();
+    let unlimited = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let (_heard, guard, end) = heard_request();
+    let empty = RequestEnd::default();
+
+    assert!(end_takes(&end, limited.callers()));
+    assert!(!end_takes(&end, unlimited.callers()));
+    assert!(!end_takes(&empty, limited.callers()));
+    assert!(!end_takes(&empty, unlimited.callers()));
+
+    assert!(end_reads(CHAT_COMPLETIONS_ROUTE, &end, limited.callers()));
+    assert!(!end_reads("/v1/embeddings", &end, limited.callers()));
+    assert!(!end_reads(GENERATE_ROUTE, &end, limited.callers()));
+    assert!(end_reads_whole(GENERATE_ROUTE, &end, limited.callers()));
+    assert!(!end_reads_whole("/v1/embeddings", &end, limited.callers()));
+    drop((end, guard));
+}
+
 /// The option off: an empty handle asks for no reading of its own, under a
 /// limit of tokens too. A whole answer with a tenant's target is recorded
 /// for that tenant as it was before a request's end read it too, reported

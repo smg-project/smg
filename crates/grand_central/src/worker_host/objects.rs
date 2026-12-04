@@ -1981,6 +1981,8 @@ impl Objects<Members> {
     /// What the holder's rows say of each of `members`, in their order:
     /// whether the worker takes images, the row's id, what the worker
     /// states for a request's hard demands, and who can dial the worker.
+    /// Whether it takes a realtime session is asked of its object, by the
+    /// worker crate's own test: no row states that fact beside its labels.
     /// `None` for a member the holder holds no row's object for, which is
     /// counted.
     fn fixed_facts(&self, members: &[Arc<dyn Worker>]) -> Box<[Option<Stated>]> {
@@ -1999,7 +2001,13 @@ impl Objects<Members> {
                 facts: FixedFacts {
                     vision: laid.remainder.vision,
                     id: Some(laid.remainder.standing.row),
-                    demands: self.demands_of(&laid.remainder),
+                    // What the row states (`demands_of`), but for one fact
+                    // no registration's block states: whether the worker
+                    // takes a realtime session is its object's own answer.
+                    demands: DemandFacts {
+                        realtime: member.is_realtime_capable(),
+                        ..self.demands_of(&laid.remainder)
+                    },
                 },
                 reach: Reach::of(&laid.remainder),
             })

@@ -2,7 +2,10 @@
 //! refused before the hold is asked, on a single request's road and on a
 //! pair's, and a ticket's turn is known by the file's own test.
 
-use super::{super::counted, *};
+use super::{
+    super::{counted, validated},
+    *,
+};
 use crate::engine::{
     decision::{Decision, Shed, ADMISSION_LIMIT},
     framework::admission::AdmissionResult,
@@ -246,4 +249,85 @@ async fn a_tickets_turn_is_not_judged_again_and_any_other_ticket_is_a_new_arriva
     let placed = place(Some(ticket)).expect("its turn came");
     assert_eq!(judged(engine), (3, 2), "its turn is not judged again");
     drop(placed);
+}
+
+/// A ticket's turn is its request's own behind an apply that names the
+/// admission otherwise: the file passes the request on its model and its
+/// pools, and the limits' step reads the turn by that test. The request
+/// was charged when it took the ticket, so the renamed admission's limit
+/// charges it nothing, and a spent budget does not refuse it at its turn.
+#[tokio::test]
+async fn a_turn_behind_an_apply_that_renames_the_admission_is_charged_once() {
+    // Two workers of one send each: the line's limit is two. The budget is
+    // three requests a minute.
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let engine = hosted(&enforcing(stock("round_robin"), lines.clone(), 4, 3));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        let request = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    let fitted: Vec<_> = (0..2).map(|_| place(-100, None).expect("room")).collect();
+    let waits = place(-100, None).map(|_| ());
+    let Err(Unplaced::Held(ticket)) = waits else {
+        panic!("the line is full: {waits:?}");
+    };
+    assert_eq!(judged(engine), (3, 0), "charged where it took its ticket");
+    drop(fitted);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+
+    // The later spec names the admission otherwise, with a budget of one
+    // request a minute, which a request of a band it does not hold spends.
+    let mut next = enforcing(stock("round_robin"), lines, 4, 1);
+    next.generation = 2;
+    let admission = next.admissions.remove("batch").expect("the admission");
+    next.admissions.insert("bulk".to_owned(), admission);
+    next.bindings[0].admission = Some(BindingAdmission::Named("bulk".to_owned()));
+    engine
+        .apply(validated(&next))
+        .expect("a number above the standing");
+    let unheld = place(0, None).expect("a band the admission does not hold");
+    assert_eq!(
+        judged(engine),
+        (1, 0),
+        "the renamed admission's budget is spent"
+    );
+
+    let placed = place(-100, Some(ticket)).expect("its turn came, and no limit refuses it");
+    assert_eq!(judged(engine), (1, 0), "its turn is charged nowhere again");
+    drop((unheld, placed));
+}
+
+/// A pair that a controller asks for and a limit in `enforce` refuses
+/// takes no ticket. The entry that takes no lease judges the pair ahead
+/// of the step that the controller's word of the ask opens. It answers
+/// the limits' shed in the place of that step, where the hold would have
+/// held the pair: the refused pair charges no limit, and the hold counts
+/// no second request.
+#[test]
+fn a_pair_a_controller_asks_for_over_a_budget_takes_no_ticket() {
+    // Two prefills of one send each: the prefills' line holds two pairs.
+    let lines = json!([
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 1 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+    ]);
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let engine = hosted(&enforcing(presets, lines, 4, 3));
+    let sides = Sides::two();
+    let fitted: Vec<_> = (0..2)
+        .map(|_| engine.place(&sides.request(false)))
+        .collect();
+    assert!(fitted.iter().all(Result::is_ok), "room on both pools");
+    let waits = asked_by_a_controller(engine, &sides, 1);
+    assert!(matches!(waits, Decision::Queue(_)), "a ticket: {waits:?}");
+    assert_eq!(judged(engine), (3, 0), "the budget of three is spent");
+
+    let refused = asked_by_a_controller(engine, &sides, 2);
+    assert!(shed_over_a_budget(&refused), "{refused:?}");
+    assert_eq!(judged(engine), (3, 1), "refused, and charged nothing");
+    let held = counted(engine, AdmissionResult::Held);
+    assert_eq!(held, 1, "the hold was asked of no second pair");
+    drop(fitted);
 }

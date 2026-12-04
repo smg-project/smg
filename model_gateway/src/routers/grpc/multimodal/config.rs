@@ -743,6 +743,7 @@ impl MultimodalComponents {
             video_fetch_timeout: std::time::Duration::from_millis(
                 settings.video_fetch_timeout_ms.value,
             ),
+            fetch_retry: settings.media_fetch_retry_config(),
             ..MediaConnectorConfig::default()
         };
         // The line shows the allow-list as the connector enforces it (trimmed,
@@ -752,6 +753,7 @@ impl MultimodalComponents {
                 ?llm_multimodal::effective_allowed_domains(connector_config.allowed_domains.as_deref()),
             allow_private_media_hosts = connector_config.allow_private_hosts,
             allow_private_media_hosts_source = settings.allow_private_media_hosts.source.as_str(),
+            fetch_max_retries = connector_config.fetch_retry.max_retries,
             "media fetch policy for router-side processing"
         );
         let media_connector = build_with(

@@ -11,7 +11,7 @@ use std::{
 use parking_lot::Mutex;
 
 use super::{
-    super::{Admitted, Hold, LineRule, Lines},
+    super::{Admitted, Hold, LineRule, Lines, Part, FIRST},
     Edge, Said,
 };
 use crate::{
@@ -128,7 +128,7 @@ fn a_request_that_finds_a_line_at_its_limit_leaves_the_telling_to_the_next_resta
         prompt_tokens: 100,
         ..RequestFacts::default()
     };
-    assert!(lines.judge(&request).is_some());
+    assert!(!lines.book(Part::of(&request), FIRST), "it books nothing");
     assert!(lines.sums[0].crossed.load(Relaxed), "the request marked it");
     assert_eq!(said, [Said::default()]);
     lines.latched();

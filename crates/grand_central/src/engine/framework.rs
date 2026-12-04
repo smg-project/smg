@@ -1572,8 +1572,16 @@ pub struct Scratch {
     /// one pointer out of the scratch while the pair entry holds the rest.
     encode: Option<Box<encode::EncodeScratch>>,
     /// What the last decision made through the keeping entry read of its
-    /// session key, kept for the request's shadow ([`SessionsFound`]).
+    /// session key, kept for the request's shadow ([`SessionsFound`]). A
+    /// pair's prefill side that its rule places keeps its own here, where
+    /// its binding names a shadow for the side ([`Engine::placed_side`]).
     sessions_found: SessionsFound,
+    /// What the decode side of a pair read of its session key, kept for
+    /// the side's shadow as the prefill side's is kept above: a reading
+    /// of its own, since each side decides under a session of its own and
+    /// the decode is decided behind the prefill. It stands in the place
+    /// above for the decode's run and for its shadow's.
+    decode_found: SessionsFound,
     /// The place of the binding the last decision made through the keeping
     /// entry by a request found, where that binding's own profile decided
     /// ([`Engine::decide_keeping_by_request`]). It is kept for the
@@ -1645,7 +1653,9 @@ pub(crate) enum ShedOver {
 /// each at the step the live decision took it, against its own pins and
 /// its own pick ([`Engine::shadow`]). The keeping entry writes it
 /// ([`Engine::decide_keeping`]), and forgets the one before it first: the
-/// scratch holds a reading of its last keeping decision alone.
+/// scratch holds a reading of its last keeping decision alone. A side of
+/// a pair that its rule places writes one of its own, where its binding
+/// names a shadow for the side ([`Engine::placed_side`]).
 #[derive(Clone, Copy, Debug, Default)]
 struct SessionsFound {
     /// The request the reading is of: its key, its clock and its seed. A
@@ -9387,9 +9397,12 @@ impl Engine {
     /// answers. A caller that writes a request's facts itself asks it
     /// before it takes the place with the request's keys
     /// ([`KeySources::derive_keys`](crate::document::KeySources::derive_keys)).
-    /// `false` too for a model whose first binding asks a fact of the
-    /// request: a document that matches by a request holds no profile that
-    /// places by the routing value's text.
+    /// For a model whose first binding asks a fact of the request the
+    /// answer is the model's: that of the one profile that reads a ring
+    /// among the bindings its requests can take. Where that profile places
+    /// by the routing value's text, every request of the model is stated
+    /// its own key's place, and a request another profile decides reads
+    /// none.
     #[must_use]
     pub fn states_key_place(&self, model: &str, phase: Phase) -> bool {
         self.key_place_of(self.ring_profiles(model, phase))
@@ -9407,10 +9420,10 @@ impl Engine {
     /// binding answers, and the answer is the model's: the first profile
     /// that reads a ring among the bindings of one profile its requests
     /// can take ([`Self::asked_ring`]). The validator leaves such a
-    /// document one profile that reads a ring, by a request's heads. So a
-    /// request of the model that another profile decides is stated the
-    /// same places, and reads none: the profile named here is not said to
-    /// decide the request.
+    /// document one profile that reads a ring, by a request's heads or by
+    /// its routing value's text. So a request of the model that another
+    /// profile decides is stated its places by the same word, and reads
+    /// none: the profile named here is not said to decide the request.
     pub(crate) fn ring_profiles(&self, model: &str, phase: Phase) -> RingProfiles {
         let Some((entry, own, _)) = self.resolve(model, phase) else {
             return self.asked_ring(model, phase);
@@ -9462,7 +9475,8 @@ impl Engine {
     /// filter half where no filter of its profile declares the ring need
     /// ([`run_side_lent`]): a shadow that says none ahead of its profile
     /// ([`Self::shadow_side`]) and, there, one whose set the filters
-    /// emptied are asked nothing. `None` under every other binding: beside
+    /// emptied are asked nothing. A run put to its side's sessions rule or
+    /// assignment asks ahead. `None` under every other binding: beside
     /// a live side that reads the ring, a side's shadow reads the place
     /// the two live sides state, or none ([`Self::unlent`]). Each side's
     /// shadow is asked by its own word: two that cut a request by two
@@ -9703,15 +9717,18 @@ impl Engine {
     /// The pair binding that answers for `model` whatever a request of it
     /// states: the first binding its prefill lookup can take
     /// ([`Self::first_taker`]), where that binding's plan pairs. It answers
-    /// for what a model's pair bindings state alike: the plan, the labels
-    /// and the word for a pool the overload veto empties. Their decode
-    /// profiles may differ under either plan, and their encode profiles
-    /// under `epd`: no question of either is asked of it ahead of
-    /// a request ([`Self::pair_side`]). A decode decided after its prefill
-    /// finds its request's own binding first ([`Self::pair_entry_of`]), and
-    /// runs under this one where none of the model's pair bindings takes
-    /// that request: its decode profile may then be another than the one
-    /// its first decision ran.
+    /// for what a model's pair bindings state alike: the plan and the word
+    /// for a pool the overload veto empties, and under the `epd` plan the
+    /// labels. Their decode profiles may differ under either plan, and
+    /// their encode profiles under `epd`: no question of either is asked
+    /// of it ahead of a request ([`Self::pair_side`]). Under the `pd-pair`
+    /// plan their labels may differ too: a pair's decision is held to
+    /// those of its request's own binding. A decode decided after its
+    /// prefill finds its request's own binding first
+    /// ([`Self::pair_entry_of`]), and runs under this one where none of the
+    /// model's pair bindings takes that request: its decode profile and its
+    /// labels may then be others than the ones its first decision ran
+    /// under.
     fn pair_first_taker(&self, model: &str) -> Option<&Entry> {
         self.first_taker(model, Phase::Prefill).and_then(paired)
     }
@@ -11999,7 +12016,8 @@ impl Engine {
     /// ([`Engine::decide_keeping`]). Its live decision keeps that reading
     /// in the scratch, since its commit moves the pins and the shadow is
     /// asked behind it. The plain entry's keeps none, and a shadow keeps
-    /// none.
+    /// none. A pair's side that its rule places keeps it where its
+    /// binding names a shadow for the side ([`Self::placed_side`]).
     #[expect(
         clippy::too_many_arguments,
         reason = "the profile run's inputs, as run_profile takes them"
@@ -12743,6 +12761,19 @@ impl Engine {
                 || self.marks[usize::from(index)].by_assignment())
     }
 
+    /// Whether the shadow profile at `index` is placed as its live side
+    /// was, beside a side its binding's rule or its picker's assignment
+    /// placed ([`Self::places_side`]): under the rule for a request with a
+    /// session key, as the live side's own run is, and by the assignment
+    /// where the shadow's own picker leaves the placement to it. A shadow
+    /// with a picker of its own beside a side the assignment alone placed
+    /// runs its profile, as beside any other side.
+    #[inline(always)]
+    fn places_shadow(&self, binding: &Binding, index: u16, facts: &RequestFacts<'_>) -> bool {
+        (binding.sessions.is_some() && !facts.session_key.is_none())
+            || self.marks[usize::from(index)].by_assignment()
+    }
+
     /// One side of a pair that its binding's rule or its picker's
     /// assignment places ([`Self::places_side`]), as the single plan places
     /// such a request: under the rule a request with a session key goes to
@@ -12759,13 +12790,29 @@ impl Engine {
     /// does not: the prefill it places first may be passed over, and the
     /// pair's decision moves the pin where the pair forms.
     ///
+    /// `keeps` says that the binding names a shadow for the side. The
+    /// rule's live run then keeps what it read of the key, as the keeping
+    /// entry does for a single request ([`SessionsFound`]), and forgets
+    /// the reading before it first. So the reading that stands is the
+    /// last run's, the one the pair was formed by, and none where that
+    /// run ended ahead of its read. The decode side's reading is kept
+    /// apart from the prefill's ([`Scratch::decode_found`]), and the two
+    /// change places for a decode's run, as the buffers do.
+    ///
+    /// With `SHADOW` the run is the side's shadow's
+    /// ([`Engine::shadow_side`], [`Engine::shadow_decode_later`]):
+    /// `profile` is the shadow profile, and it is put to the rule or to
+    /// the assignment as the single plan's shadow is ([`Self::shadow`]).
+    /// The rule's run writes no pin and moves none, and it starts from
+    /// what the live side kept of the key.
+    ///
     /// Out of line: a pair under no rule holds nothing of it.
     #[inline(never)]
     #[expect(
         clippy::too_many_arguments,
         reason = "the profile run's inputs, as run_profile takes them"
     )]
-    fn placed_side<const DECODE: bool>(
+    fn placed_side<const DECODE: bool, const SHADOW: bool>(
         &self,
         binding: &Binding,
         index: u16,
@@ -12774,6 +12821,7 @@ impl Engine {
         pool: &PoolFacts<'_>,
         set: Set<'_>,
         cx: &Constraints<'_>,
+        keeps: bool,
         scratch: &mut Scratch,
     ) -> Decision {
         // The assignment that places, as the build writes it for a binding
@@ -12783,16 +12831,46 @@ impl Engine {
             .as_ref()
             .map_or(Assignment::Delegate, |rule| rule.assignment);
         let placing = placed_by(declared, self.marks[usize::from(index)].by_assignment());
+        // The decode side's reading of its key stands in the single plan's
+        // place for the run, where the run keeps one or starts from one.
+        let reads = DECODE && (SHADOW || keeps);
         if DECODE {
             std::mem::swap(&mut scratch.single, &mut scratch.decode);
         }
+        if reads {
+            std::mem::swap(&mut scratch.sessions_found, &mut scratch.decode_found);
+        }
         let decision = match &binding.sessions {
-            Some(rule) if !facts.session_key.is_none() => self
-                .decide_with_session::<false, true, DECODE, false>(
-                    profile, index, rule, placing, facts, pool, set, cx, scratch,
-                ),
+            Some(rule) if !facts.session_key.is_none() => {
+                if SHADOW {
+                    self.decide_with_session::<false, false, false, false>(
+                        profile, index, rule, placing, facts, pool, set, cx, scratch,
+                    )
+                } else if keeps {
+                    // A debug build holds a shadow to a reading that its
+                    // live decision kept ([`Scratch::kept_last`]).
+                    #[cfg(debug_assertions)]
+                    {
+                        scratch.kept_last = true;
+                    }
+                    // The reading before this run's is forgotten first, as
+                    // the keeping entry forgets it: a run that ends ahead
+                    // of its read keeps none.
+                    scratch.sessions_found.forget();
+                    self.decide_with_session::<false, true, DECODE, true>(
+                        profile, index, rule, placing, facts, pool, set, cx, scratch,
+                    )
+                } else {
+                    self.decide_with_session::<false, true, DECODE, false>(
+                        profile, index, rule, placing, facts, pool, set, cx, scratch,
+                    )
+                }
+            }
             _ => self.assign::<false>(profile, index, placing, facts, pool, set, cx, scratch),
         };
+        if reads {
+            std::mem::swap(&mut scratch.sessions_found, &mut scratch.decode_found);
+        }
         if DECODE {
             std::mem::swap(&mut scratch.single, &mut scratch.decode);
         }
@@ -12805,7 +12883,11 @@ impl Engine {
     /// partner's. The rule's run takes the whole scratch, so the classes
     /// its set reads are lent for the run and stand in the scratch again
     /// behind it. The profile and its place are the side's that decides
-    /// this pair: the binding's own, or its canary's.
+    /// this pair: the binding's own, or its canary's. `firsts` names the
+    /// classes by where they stand in the scratch: behind the pair's
+    /// decision the classes its prefill was shown stand in the other
+    /// place, and the side's shadow names them so. `keeps` and `SHADOW`
+    /// are the side's ([`Self::placed_side`]).
     ///
     /// Out of line: a pair whose prefill side its profile runs holds the
     /// test of it at each run and the two runs of its profile, as it did.
@@ -12814,9 +12896,9 @@ impl Engine {
         clippy::too_many_arguments,
         reason = "the profile run's inputs, as run_profile takes them"
     )]
-    fn placed_prefill(
+    fn placed_prefill<const SHADOW: bool>(
         &self,
-        firsts: bool,
+        (firsts, keeps): (bool, bool),
         binding: &Binding,
         (index, profile): (u16, &Profile),
         facts: &RequestFacts<'_>,
@@ -12832,8 +12914,9 @@ impl Engine {
         };
         let classes = std::mem::take(shown);
         let set = Set::side(prefills, None, Some(&classes));
-        let decision =
-            self.placed_side::<false>(binding, index, profile, facts, pool, set, cx, scratch);
+        let decision = self.placed_side::<false, SHADOW>(
+            binding, index, profile, facts, pool, set, cx, keeps, scratch,
+        );
         if firsts {
             scratch.firsts = classes;
         } else {

@@ -61,7 +61,7 @@ Validation then refuses a spec that names that stage.
 | `decode-vision` | `encode-column` | `encode-scope` | `decode-later` |
 | `encode-items` | `admits` | `budget` | `controller` |
 | `profile-override` | `shadow-frames` | `binding-labels` | `admission` |
-| `admission-closed` | `admission-limit` | | |
+| `admission-closed` | `admission-limit` | `realtime` | |
 
 ### What a host says on its catalog
 
@@ -119,10 +119,12 @@ This holds there in this build:
   Its retry hint is the wait in seconds, and zero says that no retry helps.
 
 - A request that hands a ticket back at the ticket's turn is charged no second time.
-  One that hands back any other ticket is a new arrival to the limits, as it is to the hold.
+  One that hands back any other ticket is a new arrival to the limits.
+  The hold takes it for one too, but answers again a ticket of its own admission that still waits.
 
 - `InProcess::decide_at` and `PairLists::decide` judge and charge at each decision.
   A host that asks one again for the same request states a later attempt, or the request is judged and charged again.
+  Under `log-only` at a `share` under 1 the pair is counted and keeps no booking: `PairLists::decide` issues no lease.
 
 - A host that places a request again at one attempt, with no ticket, states `PlaceRequest::asked_again`.
   That ask is charged, judged, counted and held nowhere, and without the word the request is judged and charged again.

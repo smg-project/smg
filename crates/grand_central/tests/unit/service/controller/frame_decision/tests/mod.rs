@@ -87,6 +87,7 @@ mod decode_call;
 mod demands;
 mod encode;
 mod found;
+mod held;
 mod labelled;
 mod leaving;
 mod named;
@@ -949,6 +950,7 @@ fn a_frame_is_decided_over_rows_that_state_demand_facts_as_over_rows_that_state_
         host_pipeline: true,
         window: 16,
         decoding: 3,
+        realtime: true,
     };
     assert_eq!(answers(stated), answers(DemandFacts::default()));
 }
