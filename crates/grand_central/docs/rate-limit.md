@@ -353,6 +353,7 @@ The request still charges every other limit that has room, so a limit under tria
 | Many limits fill a host's memory. | Each limit's bound is its own. Under one bound for all, a road that decision 3 names, one admission's flood would take another's counters. [Cost](#cost) states the worst sum. |
 | A prompt's size is an estimate. | A limit charges what the host states. A gateway states its own limiter's count: an estimate on HTTP, exact on gRPC. The lease's end corrects it. |
 | A host states no body size. | Its requests are charged no token, so a limit of tokens bounds nothing for them. A host that links the library states the size with each request. |
+| A client asks a stream for no usage frame. | A chat or completions stream states its counts only where its client asked for the usage frame. Else the limit counts that request's prompt alone. |
 | A limit of tokens ends the unread road. | A gateway then reads, parses and holds each body that main passes unread, up to the payload limit. One it cannot parse gets the gateway's 400. |
 | A new leader starts every counter full. | A tenant can spend two budgets in the minute of a change. Not answered: no counter is replicated. |
 | A controller gives no answer. | Each gateway limits alone, by `share`. With `share` at 1, each hands out a whole budget until an answer comes. |
@@ -470,7 +471,10 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
    Built over HTTP under a limit of tokens: an answer with usage on chat completions, completions, responses and messages.
 
    A whole `/generate` answer states them too, each prompt counted once however many samples it gets.
-   A `/generate` stream states none, and no other HTTP route states any.
+   A `/generate` stream states its output's tokens, and its prompt's too where one sample alone ends and its last frame names no `index`.
+   A stream whose frames name an `index`, as a list's or several samples' frames do, keeps its prompt's charge: a count that nobody stated corrects nothing.
+   A sample that is cut before its last frame states nothing, and neither does one whose last frame is over a megabyte.
+   No other HTTP route states any.
 
 5. **The list's shape.**
    Built: the fields, their checks and the schema, with the admission page's rows turned.
