@@ -1008,13 +1008,14 @@ impl Engine {
     /// that is gone until the session's idle time or two other workers end
     /// it, and is a routable pin again once a worker stands under its id.
     ///
-    /// `at_micros` is the change's instant on the engine's clock: zero
-    /// where its host states none. The tallies of sends note it beside
-    /// the worker the change names ([`DispatchCredit::membership_at`]),
-    /// and no stage is told it.
-    pub(crate) fn membership_stages_at(&self, change: &Membership<'_>, at_micros: u64) {
+    /// `now` is the engine's clock: it reads zero where its host states
+    /// no instant. Each tally of sends reads the change's instant on it
+    /// behind its own removal, and notes it beside the worker the
+    /// change names ([`DispatchCredit::membership_at`]). No stage is
+    /// told it.
+    pub(crate) fn membership_stages_at(&self, change: &Membership<'_>, now: &dyn Fn() -> u64) {
         for credit in &self.sent_credits {
-            credit.membership_at(change, at_micros);
+            credit.membership_at(change, now);
         }
         // The admissions' own counts of sends hear it as those do.
         #[cfg(feature = "in-process")]
@@ -1030,12 +1031,12 @@ impl Engine {
     }
 
     /// A change of membership as the engine hears it whole
-    /// ([`Lifecycle::on_membership`]), with the change's instant on the
-    /// engine's clock, `at_micros`: the session table, then the stages'
-    /// part ([`Self::membership_stages_at`]). A store's word of
-    /// membership states its instant through this, as a gateway's word
-    /// states it: zero where a host states none.
-    pub(crate) fn membership_heard_at(&self, change: &Membership<'_>, at_micros: u64) {
+    /// ([`Lifecycle::on_membership`]), with the engine's clock, `now`:
+    /// the session table, then the stages' part
+    /// ([`Self::membership_stages_at`]). A store's word of membership
+    /// hands its clock through this, as a gateway's word does: one that
+    /// reads zero where a host states no instant.
+    pub(crate) fn membership_heard_at(&self, change: &Membership<'_>, now: &dyn Fn() -> u64) {
         match change {
             // The pins of a worker that left stand for the absence's
             // time: its key may be registered again, and a host that
@@ -1052,7 +1053,7 @@ impl Engine {
             Membership::Snapshot(workers) => self.sessions.returned_all(workers),
             _ => {}
         }
-        self.membership_stages_at(change, at_micros);
+        self.membership_stages_at(change, now);
     }
 }
 
@@ -1094,7 +1095,7 @@ impl Lifecycle for Engine {
     /// A host that tells the engine a change of membership itself states
     /// no instant of it (`Engine::membership_heard_at`).
     fn on_membership(&self, change: &Membership<'_>) {
-        self.membership_heard_at(change, 0);
+        self.membership_heard_at(change, &|| 0);
     }
 
     fn on_signal(&self, signal: &Signal<'_>) {

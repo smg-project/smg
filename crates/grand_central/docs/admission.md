@@ -1031,7 +1031,7 @@ Log lines come at an edge, and none at a request:
 - **A request's end under a line.**
   Where an admission states a line, a single request's completion is told to the engine, under `log-only` too.
   A pair's was told before.
-  Each end adds its part to its worker's ended sends, under no lock.
+  Each end adds its part to its worker's ended sends, under one lock of the worker's row.
 
 - **An end costs** 244.2 to 252.0 instructions for a single request under `log-only`, and 567.9 to 585.8 for a pair.
   Under `enforce` it costs 277.0 to 282.6 and 549.7 to 556.8.
@@ -1039,6 +1039,9 @@ Log lines come at an edge, and none at a request:
 
 - **In a host that keeps each side to its end**, as a gateway does, a single pays 485.6 to 525.9 instructions and a pair 1,122.9 to 1,263.9, in either mode.
   That count frees each side on another thread.
+
+- **Those counts are older than that lock.**
+  It adds two atomic steps to an end for each count of sends, and no cell is counted again yet.
 
 - **The scheduler's words, as proposed.**
   A held band's request reads its entry's limit where it read the line's.

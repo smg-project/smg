@@ -1973,7 +1973,7 @@ fn a_send_born_ended_marks_the_row_that_holds_it_and_no_later_one() {
     credit.dispatched_ended(&early, &target(&row), Side::Single, DELAY, || true, 0);
     // The worker leaves and stands again, and a later send lays its row
     // anew.
-    credit.membership_at(&Membership::Removed(row.id), START + 400);
+    credit.membership_at(&Membership::Removed(row.id), &|| START + 400);
     credit.dispatched(&later, &target(&row), Side::Single, DELAY, || true);
     let pass = credit.pass(&clock(START + 600));
     let flying = pass.flying(&row);
@@ -2002,7 +2002,7 @@ fn a_count_that_takes_a_map_over_takes_the_notes_with_it() {
         ..Lease::default()
     };
     standing.dispatched(&lease(START), &target(&row), Side::Single, DELAY, || true);
-    standing.membership_at(&Membership::Removed(row.id), START + 400);
+    standing.membership_at(&Membership::Removed(row.id), &|| START + 400);
     let next = DispatchCredit::new(SentSettings::default());
     next.succeed(&standing);
     // The worker stands again under the next count, and the send decided

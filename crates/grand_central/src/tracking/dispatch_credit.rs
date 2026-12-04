@@ -368,10 +368,10 @@ impl DispatchCredit {
         self.credits().membership(change);
     }
 
-    /// [`Self::membership`] with the change's instant on the engine's
-    /// clock, `at_micros` ([`Credits::membership_at`]).
-    pub(crate) fn membership_at(&self, change: &Membership<'_>, at_micros: u64) {
-        self.credits().membership_at(change, at_micros);
+    /// [`Self::membership`] with the engine's clock, `now`, which the
+    /// count reads behind its removal ([`Credits::membership_at`]).
+    pub(crate) fn membership_at(&self, change: &Membership<'_>, now: &dyn Fn() -> u64) {
+        self.credits().membership_at(change, now);
     }
 
     /// Whether the count takes a send's end ([`Self::send_ended`]): one
@@ -663,15 +663,14 @@ impl DispatchCreditPass<'_> {
 
     /// [`Self::counts`] less the row's ended sends: the sends in flight,
     /// as an admission's line reads a count that takes ends
-    /// ([`DispatchCredit::takes_ends`]). The ended sends are read ahead
-    /// of the count and behind it, and the lower read is taken out: a
-    /// send is counted ahead of its end, and what the row's far bound
-    /// lets go leaves the ended sends ahead of the count. So a read that
-    /// an end or a settle crosses reads high, and never low. The count's
-    /// own release starts the ended sends anew where it runs through a
-    /// later instant than they count behind, ahead of its own steps
-    /// ([`RankCredit::start_ended`](super::rank_credit::RankCredit::start_ended)):
-    /// a read across it reads high too.
+    /// ([`DispatchCredit::takes_ends`]). The count's own release runs
+    /// first: it starts the ended sends anew where it runs through a
+    /// later instant than they count behind
+    /// ([`RankCredit::start_ended`](super::rank_credit::RankCredit::start_ended)).
+    /// The sends and the ended sends are then read under one lock of
+    /// the row, which no end, settle or release crosses
+    /// ([`RankCredit::flying_through`](super::rank_credit::RankCredit::flying_through)):
+    /// the read takes out no end of a send it does not count.
     /// Neither number reads under zero. Past the row's far bound the
     /// ended sends may stand under zero: the row then holds fewer sends
     /// than are in flight, and the read says the ones in flight.
@@ -681,18 +680,15 @@ impl DispatchCreditPass<'_> {
             return DispatchCounts::default();
         };
         let sample = row.load.map_or(0, |_| row.load_sampled_at_micros);
-        let through = self.through(sample);
-        let ahead = since.ended_so_far();
-        let counts = since.counts_through(through);
-        let behind = since.ended_so_far();
+        let (counts, ended) = since.flying_through(self.through(sample));
         let less = |held: u64, ended: i64| {
             let flying = i128::from(held) - i128::from(ended);
             u64::try_from(flying.max(0)).unwrap_or(u64::MAX)
         };
-        let requests = less(u64::from(counts.requests), ahead.0.min(behind.0));
+        let requests = less(u64::from(counts.requests), ended.0);
         DispatchCounts {
             requests: u32::try_from(requests).unwrap_or(u32::MAX),
-            tokens: less(counts.tokens, ahead.1.min(behind.1)),
+            tokens: less(counts.tokens, ended.1),
         }
     }
 

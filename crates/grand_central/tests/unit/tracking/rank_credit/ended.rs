@@ -25,8 +25,7 @@ fn behind(tally: &Credits, worker: WorkerId) -> u64 {
 /// What a line reads of `row` where its read releases through `through`:
 /// the requests and the tokens of the sends less the ended ones.
 fn flying(row: &RankCredit, through: u64) -> (i64, i64) {
-    let counts = row.counts_through(through);
-    let ended = row.ended_so_far();
+    let (counts, ended) = row.flying_through(through);
     let tokens = i64::try_from(counts.tokens).expect("tokens under 2^63");
     (i64::from(counts.requests) - ended.0, tokens - ended.1)
 }
@@ -99,32 +98,112 @@ fn an_end_of_a_send_at_or_ahead_of_the_rows_instant_takes_nothing() {
     assert_eq!(row.ended_so_far(), (1, 10), "a send behind it");
 }
 
-/// An end that a start overtakes takes its part back. The end adds its
-/// part under the instant it read. A release then starts the ended sends
-/// anew behind a later instant, which states the send, and clears the
-/// part with the others. The end's second half finds the instant moved
-/// past its send and takes the part back: the sums stand one part under,
-/// and a line reads one part more to the row's next start. An end of a
-/// send behind the new instant takes nothing back.
+/// An end told on either side of a release leaves no part under. Told
+/// ahead of it, its part goes with the send the release lets go. Told
+/// behind it, it finds the instant the release ran through and takes
+/// nothing. The row the release emptied reads no send in flight, at that
+/// report and at a later one.
 #[test]
-fn an_end_that_a_start_overtakes_takes_its_part_back() {
+fn an_end_told_around_a_release_leaves_no_part_under() {
     let row = RankCredit::default();
     row.record(420, SendSize::stated(10));
-    let since = row.end_added(10, 400).expect("a send behind instant zero");
-    assert_eq!(flying(&row, 450), (0, 0), "the start cleared the part");
-    row.end_settled(10, 400, since);
-    assert_eq!(row.ended_so_far(), (-1, -10), "one part under");
+    row.send_ended(10, 400);
+    assert_eq!(flying(&row, 450), (0, 0), "the release let the send go");
+    assert_eq!(row.ended_so_far(), (0, 0), "and its end with it");
 
     let row = RankCredit::default();
     row.record(420, SendSize::stated(10));
-    row.record(520, SendSize::stated(10));
-    let since = row.end_added(10, 500).expect("a send behind instant zero");
-    row.end_settled(10, 500, since);
-    assert_eq!(row.ended_so_far(), (1, 10), "no start between the halves");
-    let since = row.end_added(10, 500).expect("a send behind instant zero");
-    assert_eq!(flying(&row, 450), (1, 10), "the start cleared both parts");
-    row.end_settled(10, 500, since);
-    assert_eq!(row.ended_so_far(), (0, 0), "a send behind the new instant");
+    assert_eq!(flying(&row, 450), (0, 0), "the release let the send go");
+    row.send_ended(10, 400);
+    assert_eq!(row.ended_so_far(), (0, 0), "a send the report states");
+    assert_eq!(flying(&row, 9_000), (0, 0), "nor at a later report");
+}
+
+/// An end and a line's read each take the row's first lane, which a
+/// release holds with every other: while it is held, neither goes on.
+/// So no end and no line's read crosses a release's start of the ended
+/// sends, and no end crosses a line's read.
+#[test]
+fn an_end_and_a_lines_read_wait_for_the_first_lane() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let row = RankCredit::default();
+    row.record(420, SendSize::stated(10));
+    let (started, done, read) = (AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0));
+    std::thread::scope(|scope| {
+        let first = row.lanes[0].dispatches.lock();
+        scope.spawn(|| {
+            started.fetch_add(1, Ordering::SeqCst);
+            row.send_ended(10, 420);
+            done.fetch_add(1, Ordering::SeqCst);
+        });
+        scope.spawn(|| {
+            started.fetch_add(1, Ordering::SeqCst);
+            read.store(row.flying_through(0).0.requests, Ordering::SeqCst);
+            done.fetch_add(1, Ordering::SeqCst);
+        });
+        while started.load(Ordering::SeqCst) != 2 {
+            std::thread::yield_now();
+        }
+        for _ in 0..1_000 {
+            std::thread::yield_now();
+        }
+        assert_eq!(done.load(Ordering::SeqCst), 0, "both wait for the lane");
+        drop(first);
+    });
+    assert_eq!(done.load(Ordering::SeqCst), 2, "both went on behind it");
+    assert_eq!(read.load(Ordering::SeqCst), 1, "the row's one send");
+    assert_eq!(row.ended_so_far(), (1, 10), "the end, once");
+}
+
+/// A line's read releases first, and then reads the row's sends and its
+/// ended sends under one lock: the end of a send told behind that
+/// release is taken out with its own send, and with no other.
+#[test]
+fn a_lines_read_releases_first_and_takes_out_the_ends_of_sends_it_counts() {
+    let row = RankCredit::default();
+    row.record(100, SendSize::stated(10));
+    row.record(600, SendSize::stated(10));
+    row.send_ended(10, 100);
+    let (counts, ended) = row.flying_through(300);
+    assert_eq!((counts.requests, ended), (1, (0, 0)), "the send it left");
+    row.record(700, SendSize::stated(10));
+    row.send_ended(10, 650);
+    let (counts, ended) = row.flying_through(300);
+    assert_eq!((counts.requests, ended), (2, (1, 10)), "one told and ended");
+}
+
+/// A send whose dispatch found its row ahead of a membership change, and
+/// records behind that change's note, ends nothing on the row that
+/// stands for its worker again. A request issued at 450 dispatches at
+/// 460: it finds the row, the change takes the row out and notes the
+/// worker, and the record lands on the row that left. The change reads
+/// its instant behind the removal, so the note stands at or behind the
+/// issue of every send that found the row.
+#[test]
+fn a_send_recorded_behind_its_rows_removal_takes_no_part_of_the_next_row() {
+    let tally = Credits::default();
+    row_of(&tally).record(100, SendSize::stated(10));
+    // The engine's clock, read where the rank's row is gone.
+    let clock = || {
+        let stands = tally.tally.load().contains_key(&(WORKER, 0));
+        assert!(!stands, "read behind the removal");
+        460
+    };
+    tally.credit_rank(
+        (WORKER, 0),
+        460,
+        || SendSize::stated(10),
+        || true,
+        |row, at_micros, size| {
+            tally.membership_at(&Membership::Resized(WORKER), &clock);
+            row.record(at_micros, size);
+        },
+    );
+    assert_eq!(behind(&tally, WORKER), 460, "at or behind the send's issue");
+    let again = row_of(&tally);
+    again.record(500, SendSize::stated(10));
+    again.send_ended(10, 450);
+    assert_eq!(flying(&again, 0), (1, 10), "the send in flight");
 }
 
 /// What the far bound lets go leaves the row's ended sends too, ended or
@@ -267,9 +346,9 @@ fn a_change_that_states_its_instant_notes_its_worker_beside_it() {
     let tally = Credits::default();
     let row = row_of(&tally);
     row.record(100, SendSize::stated(10));
-    tally.membership_at(&Membership::Removed(WORKER), 400);
+    tally.membership_at(&Membership::Removed(WORKER), &|| 400);
     assert_eq!(behind(&tally, WORKER), 400, "the leave's instant");
-    tally.membership_at(&Membership::Added(WORKER), 450);
+    tally.membership_at(&Membership::Added(WORKER), &|| 450);
     assert_eq!(behind(&tally, WORKER), 450, "the join's, with no row");
     let again = row_of(&tally);
     again.record(500, SendSize::stated(10));
@@ -279,7 +358,7 @@ fn a_change_that_states_its_instant_notes_its_worker_beside_it() {
     assert_eq!(again.ended_so_far(), (0, 0), "a send no row took");
     again.send_ended(10, 480);
     assert_eq!(flying(&again, 0), (0, 0), "the row's own send ended");
-    tally.membership_at(&Membership::Removed(WORKER), 420);
+    tally.membership_at(&Membership::Removed(WORKER), &|| 420);
     assert_eq!(behind(&tally, WORKER), 500, "the row's newest send");
 }
 
@@ -396,7 +475,7 @@ fn a_tally_that_takes_rows_over_takes_the_standing_notes() {
     let standing = Credits::default();
     let row = row_of(&standing);
     row.record(100, SendSize::stated(10));
-    standing.membership_at(&Membership::Removed(WORKER), 400);
+    standing.membership_at(&Membership::Removed(WORKER), &|| 400);
     standing.dropped.lock().floor = 30;
     let copy = Credits::default();
     copy.copy_fullest(std::iter::once(&standing));
@@ -408,7 +487,7 @@ fn a_tally_that_takes_rows_over_takes_the_standing_notes() {
     assert_eq!(again.ended_so_far(), (0, 0), "decided ahead of the leave");
     // A note the taker holds never goes back, and a tally takes none
     // from itself.
-    copy.membership_at(&Membership::Removed(WORKER), 600);
+    copy.membership_at(&Membership::Removed(WORKER), &|| 600);
     copy.take_notes([&standing, &copy].into_iter());
     assert_eq!(behind(&copy, WORKER), 600);
     assert_eq!(copy.dropped.lock().notes.len(), 1);
@@ -431,7 +510,7 @@ fn a_membership_change_holds_the_notes_from_its_removal_to_its_note() {
         free.fetch_or(tally.dropped.try_lock().is_some(), Ordering::Relaxed);
         *worker == WORKER
     };
-    tally.forget(gone, Some(WORKER), 400);
+    tally.forget(gone, Some(WORKER), &|| 400);
     assert!(!free.load(Ordering::Relaxed), "held at every question");
     assert_eq!(behind(&tally, WORKER), 400, "noted under the same hold");
     let again = row_of(&tally);

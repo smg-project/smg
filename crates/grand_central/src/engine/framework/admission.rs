@@ -153,12 +153,6 @@
 //!   between its lease's issue and its dispatch: its end takes nothing.
 //!   Where no report follows, both stand to the worker's next membership
 //!   change.
-//! - *An end that races a new start* of its row's ended sends may leave
-//!   them one part under: the use reads one part high, to the worker's
-//!   next report. An end whose thread stops between its add and its
-//!   second read, across that start, counts for a send the report
-//!   states: one part low, until the thread goes on. Nothing starts
-//!   under a worker with no report, so neither stands there.
 //! - *A send that a row's far bound let go* counts on across a report
 //!   that falls short of the newest such send, ended or not, until a
 //!   report reaches that send: the use reads high.

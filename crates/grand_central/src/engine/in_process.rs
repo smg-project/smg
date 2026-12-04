@@ -867,8 +867,8 @@ impl InProcess {
     /// Its caller holds the telling's lock. A decision takes that lock
     /// nowhere.
     fn told(&self, engine: &Engine, change: &Membership<'_>) {
-        self.hears(engine, change, |engine, at_micros| {
-            self.word_caught(|| engine.membership_stages_at(change, at_micros));
+        self.hears(engine, change, |engine, now| {
+            self.word_caught(|| engine.membership_stages_at(change, now));
         });
     }
 
@@ -1027,8 +1027,8 @@ impl InProcess {
     pub(crate) fn on_membership(&self, word: &Membership<'_>) {
         let _held = self.telling.lock();
         let document = self.document.load();
-        self.hears(document.spec.engine(), word, |engine, at_micros| {
-            self.word_caught(|| engine.membership_heard_at(word, at_micros));
+        self.hears(document.spec.engine(), word, |engine, now| {
+            self.word_caught(|| engine.membership_heard_at(word, now));
         });
     }
 
@@ -1044,8 +1044,8 @@ impl InProcess {
         let document = self.document.load();
         let own = document.spec.generation();
         let new = document.spec.engine().hearing(|made| made == own);
-        self.hears(&new, word, |new, at_micros| {
-            self.word_caught(|| new.membership_heard_at(word, at_micros));
+        self.hears(&new, word, |new, now| {
+            self.word_caught(|| new.membership_heard_at(word, now));
         });
     }
 
@@ -1056,10 +1056,11 @@ impl InProcess {
     /// is told to ([`Engine::hearing`]). Its caller holds the telling's
     /// lock.
     ///
-    /// `core` is handed the change's instant on the decision clock, read
-    /// here for every host: a count of sends notes it beside the worker
-    /// the change names, and the end of a send decided ahead of it takes
-    /// nothing of that worker's next row.
+    /// `core` is handed the decision clock, for every host: a count of
+    /// sends reads the change's instant on it behind its removal of the
+    /// worker's rows and notes it beside the worker the change names.
+    /// The end of a send decided ahead of that instant takes nothing of
+    /// the worker's next row.
     ///
     /// | The word | The records of sent prefixes |
     /// |---|---|
@@ -1074,7 +1075,12 @@ impl InProcess {
     /// A worker that stands under its id and serves a model no more is
     /// forgotten whole, in every model's record: an entry is a prediction,
     /// and the next request of a prefix writes it again.
-    fn hears(&self, engine: &Engine, change: &Membership<'_>, core: impl FnOnce(&Engine, u64)) {
+    fn hears(
+        &self,
+        engine: &Engine,
+        change: &Membership<'_>,
+        core: impl FnOnce(&Engine, &dyn Fn() -> u64),
+    ) {
         match *change {
             Membership::Removed(id)
             | Membership::Replaced { old: id, .. }
@@ -1082,7 +1088,7 @@ impl InProcess {
             Membership::Snapshot(standing) => self.affinity.keep(standing),
             Membership::Added(_) | Membership::Relabelled(_) | Membership::Resized(_) => {}
         }
-        core(engine, self.clock.micros(Instant::now()));
+        core(engine, &|| self.clock.micros(Instant::now()));
     }
 
     /// The clock of the engine's decisions: a list's records are made on

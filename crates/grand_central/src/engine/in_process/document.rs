@@ -1559,7 +1559,7 @@ impl InProcess {
             // worker's true last change, which the take-over brings.
             let joined = Membership::Added(*id);
             self.hears(&new, &joined, |new, _| {
-                self.word_caught(|| new.membership_stages_at(&joined, 0));
+                self.word_caught(|| new.membership_stages_at(&joined, &|| 0));
             });
         }
         next.spec.engine().succeed(standing.spec.engine());
