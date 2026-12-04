@@ -6,7 +6,7 @@
 use std::sync::{atomic::AtomicBool, Mutex, PoisonError};
 
 use smg_grand_central::{
-    document::{BindingAdmission, DecodePick, PolicySpec},
+    document::{DecodePick, PolicySpec},
     engine::{Candidate, Decision, RequestFacts, Scorer, Target, TieBand, WorkerId},
     stages::{Lifecycle, StageRegistry},
     tracking::{EventSet, Lease, Outcome, ReleaseReason, Side},
@@ -19,6 +19,7 @@ use crate::{
     middleware::scheduler::{Class, StaticTenantPolicyResolver},
     routers::common::{
         place_request::callers::{asking, OWN_TENANT},
+        placement::hold::{limited_spec, until},
         snapshot::WorkerMonitor,
     },
 };
@@ -1010,29 +1011,13 @@ fn pair_router_limiting() -> (PDRouter, WorkerMonitor, Arc<PrefillAdmission>) {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
     let mut document = document.expect("the pair presets");
     document.generation = 1;
-    let limits = json!({
-        "enabled": true,
-        "limits": [{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }],
-    });
-    let limits = serde_json::from_value(limits).expect("an admission");
-    document.admissions.insert("batch".into(), limits);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".into()));
+    let limits = json!([{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]);
+    let document = limited_spec(document, limits);
     let stages = StageRegistry::builtin();
     let (mut router, monitor) = pair_router_started(&pair_config(document, false), &stages);
     let admission = Arc::new(PrefillAdmission::new(1, 1, PENDING_ANSWER));
     router.prefill_admission = Some(Arc::clone(&admission));
     (router, monitor, admission)
-}
-
-/// Waits until `reached` says so, ten seconds at the most.
-async fn until(what: &str, mut reached: impl FnMut() -> bool) {
-    let waits = async {
-        while !reached() {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-    };
-    let bound = std::time::Duration::from_secs(10);
-    assert!(tokio::time::timeout(bound, waits).await.is_ok(), "{what}");
 }
 
 /// A chat that waits for a prefill's slot under a limit in `enforce` is

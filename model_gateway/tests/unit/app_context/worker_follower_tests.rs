@@ -154,17 +154,11 @@ async fn counting_worker() -> (String, Arc<AtomicUsize>) {
     (format!("http://{address}"), count)
 }
 
-/// Waits until `reached` holds, or panics with `what` once [`WITHIN`] has
-/// passed: the follower's task is a task of its own.
-pub(crate) async fn until(what: &str, mut reached: impl FnMut() -> bool) {
-    let waited = tokio::time::timeout(WITHIN, async {
-        while !reached() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    });
-    waited
-        .await
-        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+/// Waits until `reached` holds, or panics with `what`: the follower's task
+/// is a task of its own. The wait is the one that the cases of every
+/// target read ([`placement::hold::until`]).
+pub(crate) async fn until(what: &str, reached: impl FnMut() -> bool) {
+    placement::hold::until(what, reached).await;
 }
 
 /// The status of one `/generate` request of [`MODEL`] through the gateway's
