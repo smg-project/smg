@@ -681,6 +681,54 @@ fn many_children_grow_the_table_and_stay_findable() {
     assert_eq!(index.debug_blocks(), reference.blocks());
 }
 
+/// First hashes that differ only above their low 32 bits share every low bit of the unkeyed
+/// mix, so they would share one home slot of the root table and lie in one probe run. Under
+/// each of a fixed set of index key words, the keyed mix spreads them over the table, and
+/// every one stays findable.
+#[test]
+fn a_child_home_slot_does_not_follow_from_its_hash_alone() {
+    let firsts: Vec<ContentHash> = (1..=512u64)
+        .map(|i| ContentHash(0x5EED_0000_1234_5678 ^ (i << 32)))
+        .collect();
+    // The key words are drawn by splitmix64 from a fixed seed, so every run reads the same.
+    let mut state = 0x5EED_u64;
+    for _ in 0..16 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut word = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        word = (word ^ (word >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let mut index = ChainIndex::with_max_workers(8);
+        index.child_key_xor = word ^ (word >> 31);
+        a_keyed_index_spreads_its_children(&index, &firsts);
+    }
+}
+
+fn a_keyed_index_spreads_its_children(index: &ChainIndex, firsts: &[ContentHash]) {
+    let w = index.intern_worker("w").expect("id");
+    let mut map = ChainBlockMap::default();
+    for &first in firsts {
+        index
+            .apply_stored(w, &blocks_of(&[first]), None, &mut map)
+            .expect("a first block");
+    }
+    let table = index.slab.run(ROOT).children.load(Ordering::Acquire);
+    let mask = index.arena.table_slots(table) as u64 - 1;
+    let homes: FxHashSet<u64> = index
+        .arena
+        .table_entries(table)
+        .into_iter()
+        .map(|(key, _, _)| key & mask)
+        .collect();
+    assert!(
+        homes.len() * 2 > firsts.len(),
+        "{} homes for {} children",
+        homes.len(),
+        firsts.len()
+    );
+    for &first in firsts {
+        assert_eq!(scores(index, &[first]), vec![(w, 1)]);
+    }
+}
+
 /// A run with thousands of children, every one of them unlinked in turn: each unlink lands on
 /// its child's slot by the child's key (its offset under the run and its first hash) in a few
 /// probes and never falls back to the scan of the whole table.
