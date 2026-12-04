@@ -185,7 +185,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 
 - A decode profile chosen by a fact of the request beside a canary.
   The bindings that can take one model's requests state one plan.
-  Under `pd-pair` or `epd` they state one `overload` block and one set of labels.
+  Under `pd-pair` or `epd` they state one `overload` block, and under `epd` one set of labels.
   Two `pd-pair` bindings one of which names a canary state one decode profile.
   The canaries of `pd-pair` bindings name one decode profile too: a canary that leaves its decode side out names its binding's own, and so does a binding that names no canary.
   One that differs is refused by that field's path, with the binding it differs from.

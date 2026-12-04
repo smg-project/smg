@@ -9706,15 +9706,18 @@ impl Engine {
     /// The pair binding that answers for `model` whatever a request of it
     /// states: the first binding its prefill lookup can take
     /// ([`Self::first_taker`]), where that binding's plan pairs. It answers
-    /// for what a model's pair bindings state alike: the plan, the labels
-    /// and the word for a pool the overload veto empties. Their decode
-    /// profiles may differ under either plan, and their encode profiles
-    /// under `epd`: no question of either is asked of it ahead of
-    /// a request ([`Self::pair_side`]). A decode decided after its prefill
-    /// finds its request's own binding first ([`Self::pair_entry_of`]), and
-    /// runs under this one where none of the model's pair bindings takes
-    /// that request: its decode profile may then be another than the one
-    /// its first decision ran.
+    /// for what a model's pair bindings state alike: the plan and the word
+    /// for a pool the overload veto empties, and under the `epd` plan the
+    /// labels. Their decode profiles may differ under either plan, and
+    /// their encode profiles under `epd`: no question of either is asked
+    /// of it ahead of a request ([`Self::pair_side`]). Under the `pd-pair`
+    /// plan their labels may differ too: a pair's decision is held to
+    /// those of its request's own binding. A decode decided after its
+    /// prefill finds its request's own binding first
+    /// ([`Self::pair_entry_of`]), and runs under this one where none of the
+    /// model's pair bindings takes that request: its decode profile and its
+    /// labels may then be others than the ones its first decision ran
+    /// under.
     fn pair_first_taker(&self, model: &str) -> Option<&Entry> {
         self.first_taker(model, Phase::Prefill).and_then(paired)
     }

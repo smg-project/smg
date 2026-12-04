@@ -523,11 +523,14 @@ impl<'a> Beside<'a> {
 }
 
 /// The labels' road of a pair's decision: the two sides of the pair of
-/// `model` as the labels of its binding hold them ([`held_to_labels`]),
-/// with the request's demand judged among the workers the labels left
-/// ([`Beside::meeting`]), each side by what its role is held to. `None`
-/// where that binding lists none ([`Engine::pair_labels`]): the sides
-/// then stand as they are, and their demand is the door's to judge.
+/// the request of `facts` as the labels of its own binding hold them
+/// ([`held_to_labels`]), with the request's demand judged among the
+/// workers the labels left ([`Beside::meeting`]), each side by what its
+/// role is held to. The binding is the one the request takes, at a pair's
+/// first decision and at its decode asked again, and the model's first
+/// pair binding where none takes it ([`Engine::pair_labels_of`]). `None`
+/// where that binding lists none: the sides then stand as they are, and
+/// their demand is the door's to judge.
 ///
 /// `rooms` are the lists the calling thread keeps for each side's places:
 /// what the labels left, the prefills' first and the decodes' behind it,
@@ -560,14 +563,14 @@ impl<'a> Beside<'a> {
 #[inline(never)]
 fn by_labels<'a>(
     spec: &AppliedSpec,
-    model: &str,
+    facts: &RequestFacts<'_>,
     sides: [Beside<'a>; 2],
     records: (&'a PoolRecords, &'a PoolRecords),
     (carrying, meeting, scratch): (&'a mut [Vec<u32>; 3], &'a mut [Vec<u32>; 2], &mut Scratch),
     demands: Demands,
     asks: (bool, bool),
 ) -> Option<([Beside<'a>; 2], bool)> {
-    let mask = spec.engine().pair_labels(model);
+    let mask = spec.engine().pair_labels_of(facts);
     if mask == 0 {
         return None;
     }
@@ -1234,7 +1237,7 @@ impl<'a> PairLists<'a> {
                     let records = (prefill_records, decode_records);
                     let rooms = (&mut buffers.carrying, &mut buffers.meeting, &mut *scratch);
                     let asks = (held.is_none(), cx.target_worker.is_some());
-                    by_labels(spec, facts.model, sides, records, rooms, cx.demands, asks)
+                    by_labels(spec, facts, sides, records, rooms, cx.demands, asks)
                 } else {
                     None
                 };

@@ -153,13 +153,14 @@ fn a_labelled_pair_is_decided_among_the_workers_of_each_side_that_carry_its_labe
     assert_eq!(decodes, BTreeSet::from([1, 3]));
 }
 
-/// The pair bindings a prompt's size chooses between list their labels
-/// alike, and a pair is held to them under either: the labels are asked of
-/// the pair's model, ahead of its request's facts. A long prompt and a
-/// short one both land on the workers that carry them, each under its own
-/// binding's prefill profile, and so does the decode decided again.
+/// The pair bindings a prompt's size chooses between list the same labels
+/// here, and a pair is held to them under either: each of a pair's
+/// decisions holds its sides to the labels of its request's own binding. A
+/// long prompt and a short one both land on the workers that carry them,
+/// each under its own binding's prefill profile, and so does the decode
+/// decided again.
 #[test]
-fn a_pair_whose_binding_its_prompts_size_chooses_is_held_to_its_models_labels() {
+fn a_pair_whose_binding_its_prompts_size_chooses_is_held_to_its_bindings_labels() {
     /// The fewest token ids of a prompt the first binding takes.
     const LONG: u32 = 4_096;
     let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");

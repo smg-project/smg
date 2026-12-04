@@ -144,11 +144,11 @@ fn a_models_epd_bindings_state_one_plan_and_one_overload_block() {
     assert!(validated.is_ok(), "{apart}: {:?}", validated.err());
 }
 
-/// A model's `epd` bindings list their labels alike, as its pair bindings
-/// do: the labels an encode request is held to are asked of its model,
-/// ahead of its request's facts. Two that list the same labels in another
-/// order are alike. A later binding that lists others, or none, is refused
-/// by the field's path, in words that name the `epd` plan.
+/// A model's `epd` bindings list their labels alike, where two bindings of
+/// a pair list their own: the labels an encode request is held to are
+/// asked of its model, ahead of its request's facts. Two that list the same
+/// labels in another order are alike. A later binding that lists others, or
+/// none, is refused by the field's path, in words that name the `epd` plan.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_models_epd_bindings_list_their_labels_alike() {

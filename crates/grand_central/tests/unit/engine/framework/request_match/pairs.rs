@@ -682,21 +682,22 @@ fn a_models_pair_bindings_differ_in_match_profiles_and_sessions_rule_alone() {
     );
 }
 
-/// A model's pair bindings list their labels alike: the labels a pair is
-/// held to are asked of its model, ahead of its request's facts. Two that
-/// list the same labels in another order are alike. A later binding that
-/// lists others, or none, is refused by the field's path, with the place
-/// of the earlier one.
+/// A model's pair bindings list labels of their own: each of a pair's
+/// decisions holds its sides to the labels of its request's own binding,
+/// so the labels are asked of no model ahead of a request's facts. A later
+/// binding of the `pd-pair` plan lists the same labels in another order,
+/// others, or none, and the mask a pair is held to is that of the binding
+/// its request takes. A pair of a model no binding names is held to none.
 #[cfg(feature = "in-process")]
 #[test]
-fn a_models_pair_bindings_list_their_labels_alike() {
+fn a_models_pair_bindings_list_labels_of_their_own() {
     let holding = StageRegistry::builtin().holding_labels();
-    let refused = |bindings: &str| {
+    let checked = |bindings: &str| {
         let mut document = document(bindings);
         document.view.labels = vec!["tier=gold".to_owned(), "zone=a".to_owned()];
-        document.validate_in(&holding, &[]).err()
+        document.validate_in(&holding, &[])
     };
-    let sized = concat!(
+    let long = concat!(
         r#""match":{"model":"m","prompt_tokens":{"min":4096},"#,
         r#""labels":["tier=gold","zone=a"]}"#
     );
@@ -704,13 +705,16 @@ fn a_models_pair_bindings_list_their_labels_alike() {
         let profiles = r#""plan":"pd-pair","profiles":{"prefill":"first","decode":"third"}"#;
         format!(r#"{{"match":{{"model":"m"{labels}}},{profiles}}}"#)
     };
-    let alike = rest(r#","labels":["zone=a","tier=gold"]"#);
-    assert_eq!(refused(&format!("{{{sized},{PAIR}}},{alike}")), None);
-    let what = "labels chosen by a fact of the request under the pd-pair plan";
-    for later in [rest(""), rest(r#","labels":["tier=gold"]"#)] {
-        let bindings = format!("{{{sized},{PAIR}}},{later}");
-        let differs = differs("bindings[1].match.labels", what, 0);
-        assert_eq!(refused(&bindings), Some(differs), "{later}");
+    for (later, mask) in [
+        (rest(r#","labels":["zone=a","tier=gold"]"#), 0b11),
+        (rest(r#","labels":["tier=gold"]"#), 0b01),
+        (rest(""), 0),
+    ] {
+        let engine = checked(&format!("{{{long},{PAIR}}},{later}"));
+        let engine = engine.unwrap_or_else(|refused| panic!("{later}: {refused}"));
+        let held = |model, tokens| engine.pair_labels_of(&sized(model, tokens));
+        assert_eq!([held("m", 4096), held("m", 4095)], [0b11, mask], "{later}");
+        assert_eq!(held("other", 4096), 0, "{later}");
     }
 }
 

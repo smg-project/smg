@@ -982,6 +982,52 @@ fn the_profiles_of_one_admission_keep_one_tally_a_side() {
     );
 }
 
+/// Two bindings of the `pd-pair` plan that take requests of one model may
+/// list other labels: each of a pair's decisions holds its sides to the
+/// labels of its request's own binding. Beside an admission that is on
+/// they may not: the bindings of one admission read the same workers,
+/// under that plan as under one profile, and the later one is refused at
+/// its `admission`.
+#[cfg(feature = "in-process")]
+#[test]
+fn the_pair_bindings_of_one_admission_state_the_same_labels() {
+    let catalog = StageRegistry::builtin().holding_labels();
+    let under = |admission: Option<&str>, later: &str| -> PolicySpec {
+        let pair = |matcher: Value| {
+            let mut binding = json!({
+                "match": matcher,
+                "plan": "pd-pair",
+                "profiles": { "prefill": "p", "decode": "d" }
+            });
+            if let Some(name) = admission {
+                binding["admission"] = json!(name);
+            }
+            binding
+        };
+        let sized = json!({ "model": "m", "prompt_tokens": { "max": 100 }, "labels": ["tier"] });
+        let rest = json!({ "model": "m", "labels": [later] });
+        // A pair's admission reads a side of its plan: the prefills here.
+        let admissions = match admission {
+            Some(name) => json!({ name: line(json!({ "pool": "prefill" })) }),
+            None => json!({}),
+        };
+        let mut written = document(admissions, json!([pair(sized), pair(rest)]));
+        written.view.labels = vec!["tier".to_owned(), "zone".to_owned()];
+        written
+    };
+    let refused = |document: PolicySpec| document.validate_in(&catalog, &[]).err();
+    assert_eq!(refused(under(None, "zone")), None);
+    assert_eq!(refused(under(Some("held"), "tier")), None);
+    assert_eq!(
+        refused(under(Some("held"), "zone")),
+        Some(SpecError::NotAlikeInBuild {
+            path: "bindings[1].admission".to_owned(),
+            what: OTHER_LABELS,
+            other: 0,
+        })
+    );
+}
+
 /// The bindings of one admission that take requests of one model state
 /// the same `match.labels`: they read the same workers. The labels are a
 /// set, so the order they are listed in says nothing.

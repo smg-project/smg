@@ -84,22 +84,39 @@ impl Engine {
         entry.map_or(0, |entry| entry.labels)
     }
 
-    /// The mask a pair of `model` is held to, a side at a time: that of the
-    /// first binding the model's requests can take
-    /// ([`Self::pair_first_taker`]), which is an encode request's too. The
-    /// pair bindings a model's requests can take list their labels alike,
-    /// by the spec's check: so the first answers for the one a request's
-    /// facts choose, at a pair's first decision and at a decode decided
-    /// again, whichever binding that call's request takes.
+    /// The mask an encode request of `model` is held to, a list at a time:
+    /// that of the first binding the model's requests can take
+    /// ([`Self::pair_first_taker`]). The `epd` bindings a model's requests
+    /// can take list their labels alike, by the spec's check: so the first
+    /// answers for the one a request's facts choose. A pair's own decision
+    /// asks its request's binding ([`Self::pair_labels_of`]).
     /// Zero where that binding lists no label, and where no pair binding
-    /// takes the model. Cold and out of line: asked for a pair under a
-    /// document that holds a binding to labels, and for one that names its
-    /// decode by a number.
+    /// takes the model. Cold and out of line: asked for an encode request
+    /// whose model a labelled binding can take.
     #[cfg(feature = "in-process")]
     #[cold]
     #[inline(never)]
     pub(crate) fn pair_labels(&self, model: &str) -> u64 {
         let entry = self.pair_first_taker(model);
+        entry.map_or(0, |entry| entry.labels)
+    }
+
+    /// The mask a pair's decision for the request of `facts` is held to, a
+    /// side at a time: that of the binding the request takes
+    /// ([`Self::pair_entry_of`]), the one each of a pair's decisions runs
+    /// under. So two pair bindings of one model may list other labels, and
+    /// a fact of the request chooses them. A request none of the model's
+    /// pair bindings takes is held to the first's
+    /// ([`Self::pair_first_taker`]): a decode decided after its prefill
+    /// runs under that binding. Zero where the binding lists no label, and
+    /// where no pair binding names the model. Cold and out of line: asked
+    /// for a pair whose model a labelled binding can take.
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn pair_labels_of(&self, facts: &RequestFacts<'_>) -> u64 {
+        let entry = self.pair_entry_of(facts);
+        let entry = entry.or_else(|| self.pair_first_taker(facts.model));
         entry.map_or(0, |entry| entry.labels)
     }
 
