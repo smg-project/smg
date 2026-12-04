@@ -173,9 +173,11 @@ use crate::{
 /// The engine reads the headers the document names: the sources of a
 /// request's routing value and of its client's value, the header a
 /// request names its worker by, and the headers its view shows a stage
-/// ([`AppliedSpec::view_headers`]). It reads one more where the request's
-/// host names it, for the id a kept decision is found by
-/// ([`PlaceRequest::explain_id_header`]), and no other.
+/// ([`AppliedSpec::view_headers`]). It reads two more where the request's
+/// host names them: one for the id a kept decision is found by
+/// ([`PlaceRequest::explain_id_header`]), and one for the profile a
+/// request names, by the host's own call ([`InProcess::named_profile`]).
+/// It reads no other.
 pub trait HeaderRead {
     /// The value of the header `name`, where the request carries it. `name`
     /// is lowercase, as a document writes it.

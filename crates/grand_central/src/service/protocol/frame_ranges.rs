@@ -61,8 +61,9 @@ pub(crate) const MAX_ITEMS: usize = 256;
 /// The longest name a frame states for the profile its request names
 /// (`DecideRequest.named_profile`), in bytes: a longer one is out of the
 /// field's range. A document bounds no profile's name, so the contract
-/// does.
-pub(crate) const MAX_NAMED_PROFILE: usize = 256;
+/// does. The engine's read of the name a host's header states is held to
+/// the same bound, and the one number stands with it.
+pub(crate) use crate::engine::in_process::MAX_NAMED_PROFILE;
 
 /// The lease a frame asks the decode side of (`DecideRequest.decode_of`),
 /// `0` where it asks none. An id of 0 is no lease's and out of the field's
