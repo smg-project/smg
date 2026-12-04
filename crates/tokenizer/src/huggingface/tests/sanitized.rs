@@ -3,11 +3,12 @@
 //! the text of a message are text, and every other added token reads as the
 //! flat encode reads it.
 
-use std::{collections::HashMap, fs};
+use std::{cell::Cell, collections::HashMap, fs};
 
 use serde_json::json;
 use tempfile::TempDir;
 
+use super::super::sanitized::seams_of;
 use crate::{
     chat_template::ChatTemplateParams,
     traits::{Decoder as _, Encoder as _, PromptEncoding, Tokenizer as _},
@@ -610,4 +611,32 @@ fn a_spelled_special_token_copies_no_pipeline_on_the_direct_path() {
     let core = &on.tokenizer.core;
     assert!(core.native.is_some(), "the vocabulary has a direct path");
     assert!(core.plain.get().is_none() && core.plain_after_control.get().is_none());
+}
+
+/// The seams of the pieces of an array (where a special token their text
+/// spells together opens and closes) are found item by item: the steps of
+/// finding them grow with the items times the log of the seams, where a scan
+/// of every seam for each item grows with the items times the seams.
+#[test]
+fn each_item_finds_its_seams_by_a_search_of_their_ordered_list() {
+    let steps = |items: usize| {
+        let seams: Vec<(usize, usize)> = (0..2 * items).map(|at| (at / 2, at)).collect();
+        let steps = Cell::new(0usize);
+        for index in 0..items {
+            let found = seams_of(&seams, index, |seam| {
+                steps.set(steps.get() + 1);
+                seam.0
+            });
+            let found: Vec<usize> = found.iter().map(|seam| seam.1).collect();
+            assert_eq!(found, [2 * index, 2 * index + 1]);
+        }
+        steps.get()
+    };
+    let (small, middle, large) = (steps(1_000), steps(4_000), steps(16_000));
+    // Four times the items: a little over four times the steps by a search,
+    // sixteen times by a scan.
+    assert!(
+        middle < 8 * small && large < 8 * middle,
+        "steps {small}, {middle} and {large} for 1,000, 4,000 and 16,000 items"
+    );
 }

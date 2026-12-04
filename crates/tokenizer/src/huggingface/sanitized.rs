@@ -110,16 +110,18 @@ impl Sanitized {
                     seams.push((glued.open.0, glued.open.1, true, number.clone()));
                     seams.push((glued.close.0, glued.close.1, false, number));
                 }
+                // In item order, the seams of one item in the order they came.
+                seams.sort_by_key(|seam| seam.0);
                 Value::Array(
                     items
                         .iter()
                         .enumerate()
                         .map(|(index, item)| {
-                            let seams: Vec<(usize, bool, &str)> = seams
-                                .iter()
-                                .filter(|seam| seam.0 == index)
-                                .map(|seam| (seam.1, seam.2, seam.3.as_str()))
-                                .collect();
+                            let seams: Vec<(usize, bool, &str)> =
+                                seams_of(&seams, index, |seam| seam.0)
+                                    .iter()
+                                    .map(|seam| (seam.1, seam.2, seam.3.as_str()))
+                                    .collect();
                             if seams.is_empty() {
                                 self.marked(item, next, spelled)
                             } else {
@@ -357,6 +359,15 @@ struct Glued {
     open: (usize, usize),
     close: (usize, usize),
     id: u32,
+}
+
+/// The seams of the item at `index`, `item` reading the item of a seam:
+/// `seams` stand in item order, so two searches find them, not a scan of
+/// every seam for every item.
+pub(super) fn seams_of<S>(seams: &[S], index: usize, item: impl Fn(&S) -> usize) -> &[S] {
+    let start = seams.partition_point(|seam| item(seam) < index);
+    let end = seams.partition_point(|seam| item(seam) <= index);
+    &seams[start..end]
 }
 
 /// The text an item of an array gives a template that writes the pieces of
