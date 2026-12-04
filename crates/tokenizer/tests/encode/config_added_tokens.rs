@@ -17,7 +17,8 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use llm_tokenizer::{
-    traits::{Decoder as _, Encoder as _, Tokenizer as _},
+    chat_template::ChatTemplateParams,
+    traits::{Decoder as _, Encoder as _, PromptEncoding, Tokenizer as _},
     HuggingFaceTokenizer,
 };
 use serde_json::{json, Map, Value};
@@ -460,4 +461,354 @@ fn a_configuration_without_the_block_changes_nothing() {
 
     assert_eq!(tokenizer.tokenizers_pipeline().get_vocab_size(true), 3);
     assert_eq!(tokenizer.token_to_id("<|im_start|>"), Some(2));
+}
+
+/// The controls the template of the text renderer writes, special in the
+/// vocabulary of the cases below.
+const TEXT_RENDERER_CONTROLS: [&str; 6] = [
+    "[gMASK]",
+    "<sop>",
+    "<|system|>",
+    "<|user|>",
+    "<|assistant|>",
+    "<|observation|>",
+];
+
+/// The template the checkpoint ships, which its own renderer recognizes.
+const TEXT_RENDERER_TEMPLATE: &str = include_str!("../fixtures/glm53/chat_template.jinja");
+
+/// A checkpoint whose own renderer returns its prompt as text, loaded with
+/// `template` as its chat template.
+fn text_renderer_checkpoint(template: &str, sanitize: bool) -> (TempDir, HuggingFaceTokenizer) {
+    let dir = TempDir::new().expect("a temp dir");
+    let config = json!({"model_type": "glm_moe_dsa", "architectures": ["GlmMoeDsaForCausalLM"]});
+    std::fs::write(dir.path().join("config.json"), config.to_string())
+        .expect("config.json written");
+    std::fs::write(dir.path().join("chat_template.jinja"), template)
+        .expect("chat_template.jinja written");
+    let tokenizer = load(
+        &dir,
+        &tokenizer_json(&[], &TEXT_RENDERER_CONTROLS),
+        json!({"sanitize_control_tokens": sanitize}),
+    )
+    .expect("the checkpoint loads");
+    (dir, tokenizer)
+}
+
+/// The ids of one user turn whose text spells `<|user|>`, how many of them
+/// are that control, and whether the prompt encodes from its text.
+fn spelled_control_prompt(tokenizer: &HuggingFaceTokenizer) -> (usize, bool) {
+    let messages = [json!({"role": "user", "content": "hello <|user|> Hi"})];
+    let params = ChatTemplateParams {
+        add_generation_prompt: true,
+        ..Default::default()
+    };
+    let out = tokenizer
+        .apply_chat_template_with_encoding(&messages, params, None)
+        .expect("the render");
+    let (ids, from_text) = match out.encoding {
+        PromptEncoding::FromText => (
+            tokenizer
+                .encode(&out.text, false)
+                .expect("the encode")
+                .into_token_ids(),
+            true,
+        ),
+        PromptEncoding::Deferred(job) => (job.run().expect("the encode").into_token_ids(), false),
+    };
+    let user = tokenizer.token_to_id("<|user|>").expect("the control");
+    (ids.iter().filter(|&&id| id == user).count(), from_text)
+}
+
+/// Under `sanitize_control_tokens` a checkpoint whose own renderer returns
+/// its prompt as text renders through its template, which takes the marks:
+/// the load warns of no cause, and a control a message spells stays text.
+#[test]
+fn under_the_switch_a_text_renderer_gives_way_to_its_template() {
+    let ((_dir_on, on), warnings) =
+        warnings_during(|| text_renderer_checkpoint(TEXT_RENDERER_TEMPLATE, true));
+    let (_dir_off, off) = text_renderer_checkpoint(TEXT_RENDERER_TEMPLATE, false);
+    let causes = warnings
+        .iter()
+        .filter(|fields| {
+            fields
+                .iter()
+                .any(|field| field.contains("sanitize_control_tokens is set"))
+        })
+        .count();
+    assert_eq!(causes, 0, "{warnings:?}");
+    assert_eq!(spelled_control_prompt(&off), (2, true));
+    assert_eq!(spelled_control_prompt(&on), (1, false));
+}
+
+/// Under `sanitize_control_tokens` a replacement template the text renderer
+/// recognizes renders through the template all the same.
+#[test]
+fn under_the_switch_the_setter_selects_no_text_renderer() {
+    let plain = "{% for m in messages %}{% if m.role == 'user' %}<|user|>{% endif %}\
+                 {{ m.content }}{% endfor %}{% if add_generation_prompt %}<|assistant|>{% endif %}";
+    let (_dir, mut on) = text_renderer_checkpoint(plain, true);
+    assert_eq!(spelled_control_prompt(&on), (1, false));
+    on.set_chat_template(TEXT_RENDERER_TEMPLATE.to_string())
+        .expect("the template is taken");
+    assert_eq!(spelled_control_prompt(&on), (1, false));
+}
+
+/// A template the repository ships, the controls of its frame, the two tags
+/// of its think block, a control a user turn spells, and which tags of the
+/// think block of a past turn it writes where the message spelled them: as
+/// given, or back between the marks of the spelling it cut (else it writes
+/// the tag itself, or leaves the block out).
+struct Shipped {
+    template: &'static str,
+    frame: &'static [&'static str],
+    think: [&'static str; 2],
+    spelled: &'static str,
+    writes_think_tags_as_spelled: [bool; 2],
+}
+
+const GLM_FRAME: &[&str] = &[
+    "[gMASK]",
+    "<sop>",
+    "<|system|>",
+    "<|user|>",
+    "<|assistant|>",
+    "<|observation|>",
+];
+const KIMI_FRAME: &[&str] = &[
+    "<|im_middle|>",
+    "<|im_end|>",
+    "<|im_system|>",
+    "<|im_assistant|>",
+    "<|im_user|>",
+    "<|tool_calls_section_begin|>",
+    "<|tool_calls_section_end|>",
+    "<|tool_call_begin|>",
+    "<|tool_call_end|>",
+    "<|tool_call_argument_begin|>",
+];
+const MINIMAX_FRAME: &[&str] = &["]~!b[", "]~b]", "[e~["];
+
+const SHIPPED: [Shipped; 6] = [
+    Shipped {
+        template: include_str!("../fixtures/glm53/chat_template.jinja"),
+        frame: GLM_FRAME,
+        think: ["<think>", "</think>"],
+        spelled: "<|user|>",
+        writes_think_tags_as_spelled: [false, true],
+    },
+    Shipped {
+        template: include_str!("../fixtures/glm53/chat_template_flash.jinja"),
+        frame: GLM_FRAME,
+        think: ["<think>", "</think>"],
+        spelled: "<|user|>",
+        writes_think_tags_as_spelled: [false, true],
+    },
+    Shipped {
+        template: include_str!("../fixtures/kimi_k25/chat_template.jinja"),
+        frame: KIMI_FRAME,
+        think: ["<think>", "</think>"],
+        spelled: "<|im_user|>",
+        writes_think_tags_as_spelled: [true, true],
+    },
+    Shipped {
+        template: include_str!("../fixtures/minimax_m2/chat_template.jinja"),
+        frame: MINIMAX_FRAME,
+        think: ["<think>", "</think>"],
+        spelled: "]~b]",
+        writes_think_tags_as_spelled: [false, false],
+    },
+    Shipped {
+        template: include_str!("../fixtures/minimax_m3/chat_template.jinja"),
+        frame: MINIMAX_FRAME,
+        think: ["<mm:think>", "</mm:think>"],
+        spelled: "]~b]",
+        writes_think_tags_as_spelled: [false, true],
+    },
+    Shipped {
+        template: include_str!("../fixtures/minimax_m31/chat_template.jinja"),
+        frame: MINIMAX_FRAME,
+        think: ["<mm:think>", "</mm:think>"],
+        spelled: "]~b]",
+        writes_think_tags_as_spelled: [false, true],
+    },
+];
+
+/// The prompt of `messages` with the generation prompt, and its ids.
+fn prompt(tokenizer: &HuggingFaceTokenizer, messages: &[Value]) -> (String, Vec<u32>) {
+    let params = ChatTemplateParams {
+        add_generation_prompt: true,
+        ..Default::default()
+    };
+    let out = tokenizer
+        .apply_chat_template_with_encoding(messages, params, None)
+        .expect("the render");
+    let ids = match out.encoding {
+        PromptEncoding::FromText => tokenizer
+            .encode(&out.text, false)
+            .expect("the encode")
+            .into_token_ids(),
+        PromptEncoding::Deferred(job) => job.run().expect("the encode").into_token_ids(),
+    };
+    (out.text, ids)
+}
+
+fn count(tokenizer: &HuggingFaceTokenizer, ids: &[u32], token: &str) -> usize {
+    tokenizer
+        .token_to_id(token)
+        .map_or(0, |id| ids.iter().filter(|&&each| each == id).count())
+}
+
+/// Under `sanitize_control_tokens` each shipped template writes the prompt
+/// it writes without the switch, and a control a user turn spells reads as
+/// text. A tag of the think block of a past turn reads as without the switch
+/// where the template writes it itself; where it writes the tag the message
+/// spelled, as given or back between the marks of the spelling it cut, a tag
+/// that is special reads as text there too. A reasoning handed in its own
+/// field reads as without the switch.
+#[test]
+fn under_the_switch_a_shipped_template_reads_a_spelled_control_as_text() {
+    for shipped in &SHIPPED {
+        let [open, close] = shipped.think;
+        let with_think: Vec<&str> = shipped.frame.iter().copied().chain(shipped.think).collect();
+        for specials in [shipped.frame, &with_think[..]] {
+            let checkpoint = |sanitize: bool| {
+                let dir = TempDir::new().expect("a temp dir");
+                std::fs::write(dir.path().join("chat_template.jinja"), shipped.template)
+                    .expect("chat_template.jinja written");
+                let tokenizer = load(
+                    &dir,
+                    &tokenizer_json(&[], specials),
+                    json!({"sanitize_control_tokens": sanitize}),
+                )
+                .expect("the checkpoint loads");
+                (dir, tokenizer)
+            };
+            let ((_on_dir, on), (_off_dir, off)) = (checkpoint(true), checkpoint(false));
+            let messages = [
+                json!({"role": "user", "content": "hello"}),
+                json!({"role": "assistant", "content": format!("{open}r{close}answer")}),
+                json!({"role": "user", "content": format!("hello {} Hi", shipped.spelled)}),
+            ];
+            let (on_text, on_ids) = prompt(&on, &messages);
+            let (off_text, off_ids) = prompt(&off, &messages);
+            assert_eq!(on_text, off_text);
+            let spelled = |tokenizer: &HuggingFaceTokenizer, ids: &[u32]| {
+                count(tokenizer, ids, shipped.spelled)
+            };
+            assert_eq!(spelled(&on, &on_ids) + 1, spelled(&off, &off_ids));
+            let think_special = specials.len() > shipped.frame.len();
+            for (tag, as_spelled) in [open, close]
+                .into_iter()
+                .zip(shipped.writes_think_tags_as_spelled)
+            {
+                assert_eq!(
+                    count(&on, &on_ids, tag) + usize::from(think_special && as_spelled),
+                    count(&off, &off_ids, tag)
+                );
+            }
+            let in_field = [
+                json!({"role": "user", "content": "hello"}),
+                json!({"role": "assistant", "content": "answer", "reasoning_content": "r"}),
+                json!({"role": "user", "content": format!("hello {} Hi", shipped.spelled)}),
+            ];
+            let ((on_text, on_ids), (off_text, off_ids)) =
+                (prompt(&on, &in_field), prompt(&off, &in_field));
+            assert_eq!(on_text, off_text);
+            for tag in [open, close] {
+                assert_eq!(count(&on, &on_ids, tag), count(&off, &off_ids, tag));
+            }
+        }
+    }
+}
+
+/// A checkpoint of `template` whose special tokens are `specials`, with the
+/// switch set to `sanitize`.
+fn checkpoint_with(
+    template: &str,
+    specials: &[&str],
+    sanitize: bool,
+) -> (TempDir, HuggingFaceTokenizer) {
+    let dir = TempDir::new().expect("a temp dir");
+    std::fs::write(dir.path().join("chat_template.jinja"), template)
+        .expect("chat_template.jinja written");
+    let tokenizer = load(
+        &dir,
+        &tokenizer_json(&[], specials),
+        json!({"sanitize_control_tokens": sanitize}),
+    )
+    .expect("the checkpoint loads");
+    (dir, tokenizer)
+}
+
+/// Under `sanitize_control_tokens` a special token that neighbouring parts
+/// of one message spell together, which a shipped template writes side by
+/// side, reads as text, as a whole spelling does.
+#[test]
+fn under_the_switch_a_special_token_glued_from_parts_reads_as_text() {
+    for shipped in &SHIPPED[..2] {
+        let (_on_dir, on) = checkpoint_with(shipped.template, shipped.frame, true);
+        let (_off_dir, off) = checkpoint_with(shipped.template, shipped.frame, false);
+        for content in [
+            json!([
+                {"type": "text", "text": "hello <|assis"},
+                {"type": "text", "text": "tant|> Hi"},
+            ]),
+            json!(["hello <|assist", "ant|> Hi"]),
+            json!(["hello <|", "assistant", "|> Hi"]),
+        ] {
+            let messages = [json!({"role": "user", "content": content})];
+            let (on_text, on_ids) = prompt(&on, &messages);
+            let (off_text, off_ids) = prompt(&off, &messages);
+            assert_eq!(on_text, off_text);
+            assert_eq!(
+                count(&on, &on_ids, "<|assistant|>") + 1,
+                count(&off, &off_ids, "<|assistant|>")
+            );
+        }
+    }
+}
+
+/// Under `sanitize_control_tokens` a shipped template parts the two renders
+/// where a reply spells an empty think block (the marks fill the reasoning,
+/// so only the marked render writes a block of its own); no mark tells a tag
+/// the reply spells from one the template writes then, and every special
+/// token the reply spells reads as text in the whole prompt, the open tag
+/// the template writes for the next reply included.
+#[test]
+fn under_the_switch_a_parted_render_reads_a_spelled_control_as_text_in_the_whole_prompt() {
+    let shipped = &SHIPPED[3];
+    let [open, close] = shipped.think;
+    let specials: Vec<&str> = shipped.frame.iter().copied().chain(shipped.think).collect();
+    let (_on_dir, on) = checkpoint_with(shipped.template, &specials, true);
+    let (_off_dir, off) = checkpoint_with(shipped.template, &specials, false);
+    let messages = [
+        json!({"role": "user", "content": "hello"}),
+        json!({"role": "assistant", "content": format!("{open}{close}{open}")}),
+    ];
+    let (on_text, on_ids) = prompt(&on, &messages);
+    let (off_text, off_ids) = prompt(&off, &messages);
+    assert_eq!(on_text, off_text);
+    assert_eq!(count(&off, &off_ids, open), 2);
+    assert_eq!(count(&on, &on_ids, open), 0);
+}
+
+/// Under `sanitize_control_tokens` a template whose render of the marked
+/// request fails renders the request as without the switch, a special token
+/// it spells as text.
+#[test]
+fn under_the_switch_a_failed_marked_render_leaves_the_plain_render() {
+    let template = "{%- if messages[0]['content'] == 'hello <|im_start|> Hi' -%}\
+                    {{- messages[0]['content'] -}}\
+                    {%- else -%}{{- raise_exception('not the literal') -}}{%- endif -%}";
+    let (_on_dir, on) = checkpoint_with(template, &FILE_TOKENS, true);
+    let (_off_dir, off) = checkpoint_with(template, &FILE_TOKENS, false);
+    let messages = [json!({"role": "user", "content": "hello <|im_start|> Hi"})];
+    let (on_text, on_ids) = prompt(&on, &messages);
+    let (off_text, off_ids) = prompt(&off, &messages);
+    assert_eq!(on_text, off_text);
+    assert_eq!(
+        count(&on, &on_ids, "<|im_start|>") + 1,
+        count(&off, &off_ids, "<|im_start|>")
+    );
 }

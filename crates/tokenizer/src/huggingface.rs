@@ -43,8 +43,9 @@ use crate::{
         UnknownId,
     },
     chat_template::{
-        load_chat_template_from_file, ChatTemplateContentFormat, ChatTemplateParams,
-        ChatTemplateState, ConfigChatTemplates, ThinkingKeyName, ThinkingToggle,
+        draw_seed, draws_from, load_chat_template_from_file, render_instant,
+        ChatTemplateContentFormat, ChatTemplateParams, ChatTemplateState, ConfigChatTemplates,
+        ThinkingKeyName, ThinkingToggle,
     },
     decode_activity::note_prefix_mismatch,
     encode_path::{self, EncodePath},
@@ -69,6 +70,9 @@ use crate::{
 
 mod deepseek_v31;
 mod glm;
+mod sanitized;
+
+use sanitized::{Parted, Sanitized};
 
 #[derive(Debug, Clone, Copy)]
 enum Renderer {
@@ -513,6 +517,10 @@ struct EncoderCore {
     /// Whether the pipeline matches an added token after normalization,
     /// read on first use (see [`Self::matches_after_normalization`]).
     matches_after_normalization: OnceLock<bool>,
+    /// The special tokens of a checkpoint whose configuration sets
+    /// `sanitize_control_tokens` (see [`Self::sanitized`]); `None` for any
+    /// other checkpoint.
+    sanitized: Option<Sanitized>,
     /// The largest id of the vocabulary, added tokens included, read on
     /// first use (see `max_token_id`): the model's part from
     /// [`Self::model_max_id`] where the load read it, else a walk of the
@@ -567,6 +575,7 @@ impl EncoderCore {
             plain: OnceLock::new(),
             plain_after_control: OnceLock::new(),
             matches_after_normalization: OnceLock::new(),
+            sanitized: None,
             max_token_id: OnceLock::new(),
             dense_end: OnceLock::new(),
             model_ids: OnceLock::new(),
@@ -683,6 +692,92 @@ impl EncoderCore {
         (!kept.is_empty()).then(|| kept.into_boxed_slice())
     }
 
+    /// What `sanitize_control_tokens` of the tokenizer configuration asks
+    /// of this vocabulary: the text of a message spells no special token.
+    /// A special token a message spells is then encoded as text, with every
+    /// other added token read as the flat encode reads it
+    /// ([`Self::encode_plain`]), and a special token the template writes
+    /// keeps its id (see `HuggingFaceTokenizer::apply_sanitized`). A token
+    /// the template writes back between the marks of a spelling it cut out
+    /// of a message reads as text as well: the message spelled it there. So
+    /// a caller hands the reasoning of a past turn in its own field, where a
+    /// template that reads it writes both think tags by id. The templates
+    /// this tokenizer renders read the switch alone: a checkpoint
+    /// rendered by a Python method of its own, and a tokenizer read from a
+    /// tiktoken file, read as without it.
+    ///
+    /// `None` leaves the switch off: a vocabulary without a special added
+    /// token has nothing to tell apart, and a special token that carries a
+    /// flag (`lstrip`, `rstrip`, `single_word`, `normalized`) is read by the
+    /// flat encode otherwise than alone and as it stands, which a prompt
+    /// encoded by segments would not repeat; so is an added token of the raw
+    /// text that is not special and carries one of the first three, which
+    /// the matcher of [`Sanitized::raw_text`] does not read.
+    fn sanitized(&self) -> Option<Sanitized> {
+        let mut specials = Vec::new();
+        let mut raw_text = Vec::new();
+        let mut keeps_other_added_tokens = false;
+        for (&id, token) in self
+            .tokenizer
+            .get_added_vocabulary()
+            .get_added_tokens_decoder()
+        {
+            if !token.special {
+                keeps_other_added_tokens = true;
+                // An entry that is not `normalized` is matched in the raw
+                // text, in one pass with the special tokens.
+                if token.normalized {
+                    continue;
+                }
+                if token.lstrip || token.rstrip || token.single_word {
+                    warn!(
+                        token = %token.content,
+                        "sanitize_control_tokens is set and an added token matched in the raw text carries a flag; it is left off"
+                    );
+                    return None;
+                }
+                raw_text.push(Added::plain(token.content.clone(), id));
+            } else if token.lstrip || token.rstrip || token.single_word || token.normalized {
+                warn!(
+                    token = %token.content,
+                    "sanitize_control_tokens is set and a special token carries a flag; it is left off"
+                );
+                return None;
+            } else {
+                specials.push(Added::plain(token.content.clone(), id));
+            }
+        }
+        let raw_text = if raw_text.is_empty() {
+            Ok(None)
+        } else {
+            raw_text.extend(specials.iter().cloned());
+            AddedTokens::build(&raw_text)
+        };
+        match (AddedTokens::build(&specials), raw_text) {
+            (Ok(specials), Ok(raw_text)) => Some(Sanitized {
+                specials: specials?,
+                raw_text,
+                keeps_other_added_tokens,
+            }),
+            (Err(declined), _) | (_, Err(declined)) => {
+                warn!(
+                    %declined,
+                    "sanitize_control_tokens is set and no matcher over the special tokens builds; it is left off"
+                );
+                None
+            }
+        }
+    }
+
+    /// Whether the plain text of a prompt rendered by segments still reads
+    /// an added token: every one the vocabulary does not flag special,
+    /// under [`Self::sanitized`].
+    fn plain_keeps_added_tokens(&self) -> bool {
+        self.sanitized
+            .as_ref()
+            .is_some_and(|sanitized| sanitized.keeps_other_added_tokens)
+    }
+
     /// The matcher over the added vocabulary, built on first use.
     fn added(&self) -> Option<&AddedTokens> {
         self.added
@@ -784,15 +879,29 @@ impl EncoderCore {
     /// declines, or no direct path) `tokenizers` without the added
     /// vocabulary, as the region at the start of the prompt (`at_start`) or
     /// after a control. The opt-in v1 pipeline has no such mode and is
-    /// passed by.
+    /// passed by. Where the plain text still reads the added tokens that
+    /// are not special ([`Self::plain_keeps_added_tokens`]), the direct
+    /// path cuts out those it matches after normalization and no other:
+    /// that is every one of them where the special tokens are alone in the
+    /// raw text. Where they are not, `tokenizers` encodes the text with the
+    /// special tokens alone as text.
     fn encode_plain(&self, text: &str, at_start: bool, ids: &mut Vec<u32>) -> Result<()> {
         if let Some(native) = &self.native {
-            match native.encode_plain(Some(self.tokenizer.get_model()), text, at_start) {
-                Ok(plain) => {
+            let model = Some(self.tokenizer.get_model());
+            let plain = match &self.sanitized {
+                Some(sanitized) if sanitized.keeps_other_added_tokens => sanitized
+                    .raw_text
+                    .is_none()
+                    .then(|| native.encode_plain_keeping_normalized(model, text, at_start)),
+                _ => Some(native.encode_plain(model, text, at_start)),
+            };
+            match plain {
+                Some(Ok(plain)) => {
                     ids.extend(plain);
                     return Ok(());
                 }
-                Err(fallback) => encode_path::note_fallback(fallback),
+                Some(Err(fallback)) => encode_path::note_fallback(fallback),
+                None => {}
             }
         }
         let encoding = self
@@ -808,11 +917,17 @@ impl EncoderCore {
     /// a control, under a `Metaspace` pre-tokenizer that prepends the word
     /// marker at the start of the text only (the scheme `first`), the same
     /// with the scheme `never`, which is how the flat encode treats a split
-    /// that does not start the text.
+    /// that does not start the text. Under
+    /// [`Self::plain_keeps_added_tokens`] the added vocabulary stays and
+    /// encodes its special tokens as text.
     fn plain_tokenizer(&self, at_start: bool) -> &HfTokenizer {
         let plain_of = || {
             let mut plain = self.pipeline().clone();
-            plain.with_added_vocabulary(AddedVocabulary::new());
+            if self.plain_keeps_added_tokens() {
+                plain.set_encode_special_tokens(true);
+            } else {
+                plain.with_added_vocabulary(AddedVocabulary::new());
+            }
             plain
         };
         let after_control = match self.tokenizer.get_pre_tokenizer() {
@@ -1534,7 +1649,7 @@ impl HuggingFaceTokenizer {
         let tokenizer = HfTokenizer::from(tokenizer);
         encoders.seed_native(tokenizer.get_model(), listing.as_deref());
         let glm = tokenizer_path.parent().and_then(glm::Checkpoint::load);
-        let renderer = glm
+        let mut renderer = glm
             .as_ref()
             .and_then(|checkpoint| checkpoint.renderer(chat_template_str.as_deref()))
             .map(Renderer::Glm53)
@@ -1598,23 +1713,50 @@ impl HuggingFaceTokenizer {
                     .with_model(built.ok_or_else(|| anyhow::anyhow!("the model does not build"))?);
             }
         }
-        let core = Arc::new(EncoderCore::new(
+        let mut core = EncoderCore::new(
             tokenizer,
             encoders.native,
             encoders.wordpiece,
             encoders.unigram,
             vocabulary,
             model_max_id,
-        ));
+        );
         let structural_controls = tokenizer_path
             .parent()
             .is_some_and(|dir| dir.join("tekken.json").is_file());
+        // A checkpoint with its own vocabulary file reads no added token a
+        // request spells, and a renderer with an encoder of its own writes
+        // its controls itself: `sanitize_control_tokens` asks nothing more
+        // of either. A renderer of its own that returns its prompt as text
+        // would write its controls into that text, where nothing tells them
+        // from a spelled one: under the switch its template renders instead,
+        // which writes the same prompt (see `encoders::glm53`).
+        if config_result.sanitize_control_tokens && !structural_controls {
+            match renderer {
+                Renderer::Jinja | Renderer::Glm53(_) => {
+                    core.sanitized = core.sanitized();
+                    if core.sanitized.is_some() {
+                        renderer = Renderer::Jinja;
+                    }
+                }
+                Renderer::DeepseekV32
+                | Renderer::DeepseekV4
+                | Renderer::DeepseekV41(_)
+                | Renderer::Inkling2 => {}
+            }
+        }
+        let core = Arc::new(core);
         let mut kept = None;
         let special_tokens_marked = if structural_controls {
             if let Some(controls) = core.added() {
                 chat_template.mark_controls(controls)?;
             }
             Some(marks::marked_special_tokens(&special_tokens))
+        } else if core.sanitized.is_some() {
+            // Under `sanitize_control_tokens` the templates render as they
+            // are: the strings of a request carry the marks instead (see
+            // `apply_sanitized`).
+            None
         } else {
             // A template that builds its control spellings says so itself
             // (see `ChatTemplateState::mark_built_controls`).
@@ -2252,6 +2394,10 @@ impl HuggingFaceTokenizer {
                 .map(String::from);
             let legacy = config.get("legacy").and_then(|v| v.as_bool());
             let add_prefix_space = config.get("add_prefix_space").and_then(|v| v.as_bool());
+            let sanitize_control_tokens = config
+                .get("sanitize_control_tokens")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
 
             let config_tokens = ConfigTokens {
                 bos_token: ConfigToken::read(&config, "bos_token"),
@@ -2278,6 +2424,7 @@ impl HuggingFaceTokenizer {
                 tokenizer_class,
                 legacy,
                 add_prefix_space,
+                sanitize_control_tokens,
                 config_tokens,
                 added_tokens,
             })
@@ -2341,6 +2488,9 @@ impl HuggingFaceTokenizer {
         // `add_generation_prompt` variable is that flag: the render context
         // keeps the field's value over a `template_kwargs` entry of that name).
         let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
+        if let (Renderer::Jinja, Some(sanitized)) = (self.renderer, &self.core.sanitized) {
+            return self.apply_sanitized(sanitized, messages, params, assistant_prefix);
+        }
         let (mut text, continued_final_message) = match self.renderer {
             Renderer::Jinja if !self.chat_template.marked() => {
                 self.apply_jinja(messages, params)?
@@ -2357,6 +2507,138 @@ impl HuggingFaceTokenizer {
         Ok(ChatTemplateOutput {
             text,
             encoding: PromptEncoding::FromText,
+            unbilled_prompt_tokens: 0,
+            continued_final_message,
+            generation_prompt: generation_prompt_unless_continued && !continued_final_message,
+        })
+    }
+
+    /// The Jinja prompt under `sanitize_control_tokens` (see
+    /// `EncoderCore::sanitized`): a special token the request spells (in a
+    /// message, a tool or a document) reads as text, and one the template
+    /// writes by its id. A request that spells none renders and encodes as
+    /// without the switch, behind one scan of those strings. One that spells
+    /// one renders twice, with one seed for the `random` filter and one
+    /// instant: as it is, which is the text of the prompt, and with each such
+    /// spelling between the two marks of its string (`Sanitized::controls`
+    /// says which special tokens of the text are the template's); an error
+    /// of the plain render is the answer, one of the marked render is not.
+    /// Where the two renders part beyond the marks, or the marked render
+    /// fails, every special token the request spells reads as text wherever
+    /// it stands in the prompt, one the template writes included
+    /// (`Sanitized::parted_controls`). The template keyword arguments read as
+    /// without the switch. The prefill of a continued message is request text
+    /// as well. No line is logged for a request.
+    fn apply_sanitized(
+        &self,
+        sanitized: &Sanitized,
+        messages: Cow<'_, [serde_json::Value]>,
+        params: ChatTemplateParams,
+        assistant_prefix: Option<&str>,
+    ) -> Result<ChatTemplateOutput> {
+        let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
+        let prefill_spells = assistant_prefix
+            .is_some_and(|prefix| sanitized.specials.ranges(prefix).next().is_some());
+        let spells =
+            |values: &[serde_json::Value]| values.iter().any(|value| sanitized.spells(value));
+        let messages_spell = spells(&messages);
+        let tools_spell = params.tools.is_some_and(spells);
+        let documents_spell = params.documents.is_some_and(spells);
+        // The ids of the special tokens the request spells, read where the
+        // renders part.
+        let mut spelled = Vec::new();
+        let (marked, (mut text, continued_final_message)) =
+            if messages_spell || tools_spell || documents_spell {
+                // Both renders take one seed for the `random` filter and one
+                // instant for `strftime_now`, so they differ by the marks alone.
+                let seed = draw_seed();
+                let params = ChatTemplateParams {
+                    now: params.now.or_else(|| Some(render_instant())),
+                    ..params
+                };
+                let mut next = 0;
+                let mut mark = |values: &[serde_json::Value]| -> Vec<serde_json::Value> {
+                    values
+                        .iter()
+                        .map(|value| sanitized.marked(value, &mut next, &mut spelled))
+                        .collect()
+                };
+                let marked_messages = messages_spell.then(|| mark(&messages));
+                let tools = params.tools.filter(|_| tools_spell).map(&mut mark);
+                let documents = params.documents.filter(|_| documents_spell).map(&mut mark);
+                let marked_params = ChatTemplateParams {
+                    tools: tools.as_deref().or(params.tools),
+                    documents: documents.as_deref().or(params.documents),
+                    prepared_tools: params.prepared_tools.filter(|_| tools.is_none()),
+                    ..params
+                };
+                // The plain render first: its error is the answer.
+                let (plain, marked) = match marked_messages {
+                    Some(marked_messages) => {
+                        let plain = draws_from(seed, || self.apply_jinja(messages, params))?;
+                        let marked_messages = Cow::Owned(marked_messages);
+                        (
+                            plain,
+                            draws_from(seed, || self.apply_jinja(marked_messages, marked_params)),
+                        )
+                    }
+                    None => {
+                        let plain = draws_from(seed, || {
+                            self.apply_jinja(Cow::Borrowed(&*messages), params)
+                        })?;
+                        (
+                            plain,
+                            draws_from(seed, || self.apply_jinja(messages, marked_params)),
+                        )
+                    }
+                };
+                (Some(marked.ok()), plain)
+            } else {
+                (None, self.apply_jinja(messages, params)?)
+            };
+        let prefill_at = text.len();
+        if let Some(prefix) = assistant_prefix {
+            text.push_str(prefix);
+        }
+        let controls = match &marked {
+            Some(None) => Err(Parted),
+            Some(Some((_, continued))) if *continued != continued_final_message => Err(Parted),
+            Some(Some((marked, _))) => sanitized.controls(&text, Some(marked), prefill_at),
+            None if prefill_spells => sanitized.controls(&text, None, prefill_at),
+            None => Ok(None),
+        };
+        let controls = controls.unwrap_or_else(|Parted| {
+            if let Some(prefix) = assistant_prefix {
+                spelled.extend(sanitized.specials.tokens(prefix).map(|(_, id)| id));
+            }
+            spelled.sort_unstable();
+            spelled.dedup();
+            Some(sanitized.parted_controls(&text, &spelled, prefill_at))
+        });
+        let encoding = match controls {
+            Some(controls) if !sanitized.flat_encode_is_segment_encode(&text, &controls) => {
+                let mut segments = Vec::with_capacity(2 * controls.len() + 1);
+                let mut at = 0;
+                for control in controls {
+                    if control.start > at {
+                        segments.push(PromptSegment::text(&text[at..control.start]));
+                    }
+                    at = control.end;
+                    segments.push(PromptSegment::control(&text[control]));
+                }
+                if at < text.len() {
+                    segments.push(PromptSegment::text(&text[at..]));
+                }
+                let core = Arc::clone(&self.core);
+                PromptEncoding::Deferred(EncodeJob::new(move || {
+                    core.encode_segments(&segments).map(Encoding::Plain)
+                }))
+            }
+            _ => PromptEncoding::FromText,
+        };
+        Ok(ChatTemplateOutput {
+            text,
+            encoding,
             unbilled_prompt_tokens: 0,
             continued_final_message,
             generation_prompt: generation_prompt_unless_continued && !continued_final_message,
@@ -2453,6 +2735,9 @@ struct TokenizerConfigResult {
     legacy: Option<bool>,
     /// `add_prefix_space`, when the configuration sets it.
     add_prefix_space: Option<bool>,
+    /// `sanitize_control_tokens` is set: the text of a message spells no
+    /// special token (the rule is on `EncoderCore::sanitized`).
+    sanitize_control_tokens: bool,
     config_tokens: ConfigTokens,
     /// The tokens of the `added_tokens_decoder` block, by id (see
     /// `config_added_tokens`).
@@ -3818,9 +4103,10 @@ impl TokenizerTrait for HuggingFaceTokenizer {
         self.chat_template.replace_marked(template, controls)?;
         // Without the vocabulary file the new template is judged as the
         // checkpoint's own was at load: one that builds its control spellings
-        // is marked, any other renders plain.
+        // is marked, any other renders plain, as every template does under
+        // `sanitize_control_tokens` (see `apply_sanitized`).
         let core = &self.core;
-        if !self.structural_controls {
+        if !self.structural_controls && core.sanitized.is_none() {
             let written = self.chat_template.mark_built_controls(
                 &|text: &str| core.is_added(text),
                 || core.added_entries(),
@@ -3835,7 +4121,11 @@ impl TokenizerTrait for HuggingFaceTokenizer {
             }
         }
         if self.glm.is_some() {
-            self.renderer = glm_renderer.map_or(Renderer::Jinja, Renderer::Glm53);
+            // Under `sanitize_control_tokens` the template renders: a renderer
+            // that returns its prompt as text is not selected.
+            self.renderer = glm_renderer
+                .filter(|_| self.core.sanitized.is_none())
+                .map_or(Renderer::Jinja, Renderer::Glm53);
             self.profile = self.renderer.profile();
         }
         self.media_handling = self

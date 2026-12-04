@@ -1,0 +1,465 @@
+//! What a checkpoint whose configuration sets `sanitize_control_tokens`
+//! reads in a prompt: its special tokens as one matcher, and the marks that
+//! tell a special token the request spells from one the template writes (see
+//! `HuggingFaceTokenizer::apply_sanitized`).
+
+use std::{
+    collections::hash_map::RandomState,
+    hash::{BuildHasher, Hasher},
+    ops::Range,
+    sync::OnceLock,
+};
+
+use serde_json::Value;
+
+use crate::native::AddedTokens;
+
+/// The letters a mark is written in.
+const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+/// The length of the drawn part of a mark.
+const DRAWN: usize = 16;
+/// The length of the number of its string that follows the drawn part.
+const NUMBER: usize = 4;
+
+/// What a checkpoint whose configuration sets `sanitize_control_tokens`
+/// reads in a prompt (see `EncoderCore::sanitized`).
+pub(super) struct Sanitized {
+    /// The special added tokens as one leftmost-longest matcher over the
+    /// raw text.
+    pub(super) specials: AddedTokens,
+    /// Where the flat encode matches in the raw text an added token that is
+    /// not special as well (one not `normalized`), all it matches there, the
+    /// special tokens included, as one leftmost-longest matcher; `None`
+    /// where it matches the special tokens alone there.
+    pub(super) raw_text: Option<AddedTokens>,
+    /// The vocabulary holds an added token it does not flag special: the
+    /// plain text of a prompt rendered by segments still reads it.
+    pub(super) keeps_other_added_tokens: bool,
+}
+
+impl Sanitized {
+    /// Whether the flat encode of `text` reads a special token at each of
+    /// `controls` (the renderer's control tokens, in order) and nowhere
+    /// else, which makes it the segment encode. Beside another added token
+    /// of the raw text it does where each control is a match of
+    /// [`Self::raw_text`] as well: no such token crosses a control then, and
+    /// inside the plain text between two controls the flat encode matches
+    /// what the segment encode matches there.
+    pub(super) fn flat_encode_is_segment_encode(
+        &self,
+        text: &str,
+        controls: &[Range<usize>],
+    ) -> bool {
+        if !self.specials.ranges(text).eq(controls.iter().cloned()) {
+            return false;
+        }
+        let Some(raw_text) = &self.raw_text else {
+            return true;
+        };
+        let mut controls = controls.iter().peekable();
+        for range in raw_text.ranges(text) {
+            let Some(&control) = controls.peek() else {
+                break;
+            };
+            if range == *control {
+                controls.next();
+            } else if range.end > control.start {
+                return false;
+            }
+        }
+        controls.peek().is_none()
+    }
+
+    /// Whether a string of `value` (a key of a map included) spells a
+    /// special token, or neighbouring pieces of an array spell one together
+    /// (see [`Self::glued`]): one scan of each string, no copy but of pieces
+    /// that neighbour.
+    pub(super) fn spells(&self, value: &Value) -> bool {
+        match value {
+            Value::String(text) => self.spells_in(text),
+            Value::Array(items) => {
+                items.iter().any(|item| self.spells(item)) || !self.glued(items).is_empty()
+            }
+            Value::Object(map) => map
+                .iter()
+                .any(|(key, item)| self.spells_in(key) || self.spells(item)),
+            _ => false,
+        }
+    }
+
+    fn spells_in(&self, text: &str) -> bool {
+        self.specials.ranges(text).next().is_some()
+    }
+
+    /// `value` with each special token a string (a key of a map included)
+    /// spells between the two marks of this process, each followed by the
+    /// number of that string (`next`, counted up for every string that
+    /// spells one), and each one neighbouring pieces spell together (see
+    /// [`Self::glued`]) from the open mark in its first piece to the close
+    /// mark in its last, with a number of its own; the id of each such token
+    /// goes to `spelled`.
+    pub(super) fn marked(&self, value: &Value, next: &mut usize, spelled: &mut Vec<u32>) -> Value {
+        match value {
+            Value::String(text) => Value::String(self.marked_text(text, next, spelled)),
+            Value::Array(items) => {
+                let mut seams = Vec::new();
+                for glued in self.glued(items) {
+                    let number = number(*next);
+                    *next += 1;
+                    spelled.push(glued.id);
+                    seams.push((glued.open.0, glued.open.1, true, number.clone()));
+                    seams.push((glued.close.0, glued.close.1, false, number));
+                }
+                Value::Array(
+                    items
+                        .iter()
+                        .enumerate()
+                        .map(|(index, item)| {
+                            let seams: Vec<(usize, bool, &str)> = seams
+                                .iter()
+                                .filter(|seam| seam.0 == index)
+                                .map(|seam| (seam.1, seam.2, seam.3.as_str()))
+                                .collect();
+                            if seams.is_empty() {
+                                self.marked(item, next, spelled)
+                            } else {
+                                self.marked_piece(item, &seams, next, spelled)
+                            }
+                        })
+                        .collect(),
+                )
+            }
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .map(|(key, item)| {
+                        (
+                            self.marked_text(key, next, spelled),
+                            self.marked(item, next, spelled),
+                        )
+                    })
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+
+    fn marked_text(&self, text: &str, next: &mut usize, spelled: &mut Vec<u32>) -> String {
+        let mut tokens = self.specials.tokens(text).peekable();
+        if tokens.peek().is_none() {
+            return text.to_owned();
+        }
+        let marks = Marks::of_process();
+        let number = number(*next);
+        *next += 1;
+        let mut out = String::with_capacity(text.len() + 4 * (DRAWN + NUMBER));
+        let mut at = 0;
+        for (range, id) in tokens {
+            spelled.push(id);
+            out.push_str(&text[at..range.start]);
+            out.push_str(&marks.open);
+            out.push_str(&number);
+            out.push_str(&text[range.clone()]);
+            out.push_str(&marks.close);
+            out.push_str(&number);
+            at = range.end;
+        }
+        out.push_str(&text[at..]);
+        out
+    }
+
+    /// `item`, a piece of an array (see [`piece`]), [`Self::marked`] with
+    /// the marks of `seams` (offset, whether it opens, number) in its text.
+    fn marked_piece(
+        &self,
+        item: &Value,
+        seams: &[(usize, bool, &str)],
+        next: &mut usize,
+        spelled: &mut Vec<u32>,
+    ) -> Value {
+        match item {
+            Value::String(text) => Value::String(self.marked_seams(text, seams, next, spelled)),
+            Value::Object(part) => Value::Object(
+                part.iter()
+                    .map(|(key, value)| {
+                        let value = match value {
+                            Value::String(text) if key == "text" => {
+                                Value::String(self.marked_seams(text, seams, next, spelled))
+                            }
+                            other => self.marked(other, next, spelled),
+                        };
+                        (self.marked_text(key, next, spelled), value)
+                    })
+                    .collect(),
+            ),
+            other => self.marked(other, next, spelled),
+        }
+    }
+
+    /// [`Self::marked_text`] with the marks of `seams` as well, a close mark
+    /// before an open one at one offset.
+    fn marked_seams(
+        &self,
+        text: &str,
+        seams: &[(usize, bool, &str)],
+        next: &mut usize,
+        spelled: &mut Vec<u32>,
+    ) -> String {
+        let own = self.marked_text(text, next, spelled);
+        let Some((text, found)) = Marks::of_process().unmark(&own) else {
+            return own;
+        };
+        let mut marks: Vec<(usize, bool, &str)> = found
+            .iter()
+            .map(|mark| (mark.at, mark.open, mark.number))
+            .chain(seams.iter().copied())
+            .collect();
+        marks.sort_by_key(|&(at, open, _)| (at, open));
+        let marks_of = Marks::of_process();
+        let mut out = String::with_capacity(text.len() + marks.len() * (DRAWN + NUMBER));
+        let mut at = 0;
+        for (offset, open, number) in marks {
+            out.push_str(&text[at..offset]);
+            out.push_str(if open {
+                &marks_of.open
+            } else {
+                &marks_of.close
+            });
+            out.push_str(number);
+            at = offset;
+        }
+        out.push_str(&text[at..]);
+        out
+    }
+
+    /// Each special token that neighbouring pieces of `items` (see
+    /// [`piece`]) spell together and no piece spells alone, which a template
+    /// that writes them side by side writes whole.
+    fn glued(&self, items: &[Value]) -> Vec<Glued> {
+        let mut glued = Vec::new();
+        let mut at = 0;
+        while at < items.len() {
+            let run = items[at..]
+                .iter()
+                .take_while(|item| piece(item).is_some())
+                .count();
+            if run >= 2 {
+                self.glued_in(&items[at..at + run], at, &mut glued);
+            }
+            at += run.max(1);
+        }
+        glued
+    }
+
+    fn glued_in(&self, run: &[Value], first: usize, glued: &mut Vec<Glued>) {
+        let mut joined = String::new();
+        let mut starts = Vec::with_capacity(run.len());
+        for text in run.iter().filter_map(piece) {
+            starts.push(joined.len());
+            joined.push_str(text);
+        }
+        for (range, id) in self.specials.tokens(&joined) {
+            let open = starts.partition_point(|&start| start <= range.start) - 1;
+            let close = starts.partition_point(|&start| start < range.end) - 1;
+            if open != close {
+                glued.push(Glued {
+                    open: (first + open, range.start - starts[open]),
+                    close: (first + close, range.end - starts[close]),
+                    id,
+                });
+            }
+        }
+    }
+
+    /// The control tokens of `text`, the plain render of a request with its
+    /// prefill from `prefill_at` on: every special token the matcher finds
+    /// there but a spelling of the request, which is one inside the prefill
+    /// or one that stands in `marked` (the render of the request with its
+    /// strings [`Self::marked`]) right between the two marks of one string,
+    /// whatever else of that string the template cut (a token the template
+    /// writes there reads as text as well). `None` where no spelling of the
+    /// request is left: the flat encode reads every special token as the
+    /// template's then. [`Parted`] where `marked` without its marks is not
+    /// that render (a mark cut, altered or lost): see
+    /// [`Self::parted_controls`].
+    pub(super) fn controls(
+        &self,
+        text: &str,
+        marked: Option<&str>,
+        prefill_at: usize,
+    ) -> Result<Option<Vec<Range<usize>>>, Parted> {
+        let found = match marked {
+            Some(marked) => {
+                let (unmarked, found) = Marks::of_process().unmark(marked).ok_or(Parted)?;
+                if unmarked != text[..prefill_at] {
+                    return Err(Parted);
+                }
+                found
+            }
+            None => Vec::new(),
+        };
+        // Whether the two marks of one string stand right at the token.
+        let mut next = 0;
+        let mut marked_at = |range: &Range<usize>| {
+            while found.get(next).is_some_and(|mark| mark.at < range.start) {
+                next += 1;
+            }
+            let mut open = None;
+            while let Some(mark) = found.get(next).filter(|mark| mark.at == range.start) {
+                open = Some(mark);
+                next += 1;
+            }
+            let close = found.get(next);
+            open.zip(close).is_some_and(|(open, close)| {
+                open.open && close.at == range.end && !close.open && close.number == open.number
+            })
+        };
+        let mut spelled_any = false;
+        let controls = self
+            .specials
+            .ranges(text)
+            .filter(|range| {
+                let request = range.start >= prefill_at || marked_at(range);
+                spelled_any |= request;
+                !request
+            })
+            .collect();
+        Ok(spelled_any.then_some(controls))
+    }
+
+    /// The control tokens of `text` where the two renders of a request part
+    /// beyond the marks: every special token the matcher finds there before
+    /// `prefill_at` but one whose id `spelled` holds (sorted: each special
+    /// token the request spells), wherever it stands, one the template
+    /// writes included.
+    pub(super) fn parted_controls(
+        &self,
+        text: &str,
+        spelled: &[u32],
+        prefill_at: usize,
+    ) -> Vec<Range<usize>> {
+        self.specials
+            .tokens(text)
+            .filter(|(range, id)| range.start < prefill_at && spelled.binary_search(id).is_err())
+            .map(|(range, _)| range)
+            .collect()
+    }
+}
+
+/// The two renders of a request part beyond the marks of its strings: no
+/// mark tells a special token the request spells from one the template
+/// writes.
+pub(super) struct Parted;
+
+/// A special token neighbouring pieces of an array spell together (see
+/// `Sanitized::glued`): the item and byte offset where it starts, the item
+/// and byte offset where it ends, and its id.
+struct Glued {
+    open: (usize, usize),
+    close: (usize, usize),
+    id: u32,
+}
+
+/// The text an item of an array gives a template that writes the pieces of
+/// a message side by side: a string, or the `text` of a part of type `text`.
+fn piece(item: &Value) -> Option<&str> {
+    match item {
+        Value::String(text) => Some(text),
+        Value::Object(part) if part.get("type").and_then(Value::as_str) == Some("text") => {
+            part.get("text").and_then(Value::as_str)
+        }
+        _ => None,
+    }
+}
+
+/// One mark in a marked render: where it stood in the render with the
+/// marks out, whether it opens, and the number of its string.
+struct Found<'a> {
+    at: usize,
+    open: bool,
+    number: &'a str,
+}
+
+/// The two marks of this process: letters and digits drawn once, so that
+/// no request can write them and no template filter but a change of case
+/// alters them.
+struct Marks {
+    open: String,
+    close: String,
+}
+
+impl Marks {
+    fn of_process() -> &'static Self {
+        static MARKS: OnceLock<Marks> = OnceLock::new();
+        MARKS.get_or_init(|| {
+            let open = draw();
+            let close = std::iter::repeat_with(draw)
+                .find(|close| *close != open)
+                .unwrap_or_default();
+            Self { open, close }
+        })
+    }
+
+    /// `marked` with every mark out, and the marks in order; `None` where a
+    /// mark is not followed by the number of a string.
+    fn unmark<'a>(&self, marked: &'a str) -> Option<(String, Vec<Found<'a>>)> {
+        let mut unmarked = String::with_capacity(marked.len());
+        let mut found = Vec::new();
+        let mut rest = marked;
+        let mut next_open = rest.find(self.open.as_str());
+        let mut next_close = rest.find(self.close.as_str());
+        let mut gone = 0;
+        loop {
+            let (at, open) = match (next_open, next_close) {
+                (Some(o), Some(c)) if o <= c => (o, true),
+                (_, Some(c)) => (c, false),
+                (Some(o), None) => (o, true),
+                (None, None) => break,
+            };
+            let at = at - gone;
+            unmarked.push_str(&rest[..at]);
+            let number = rest.get(at + DRAWN..at + DRAWN + NUMBER)?;
+            if !number.bytes().all(|byte| DIGITS.contains(&byte)) {
+                return None;
+            }
+            found.push(Found {
+                at: unmarked.len(),
+                open,
+                number,
+            });
+            let skipped = at + DRAWN + NUMBER;
+            rest = &rest[skipped..];
+            gone += skipped;
+            let ahead = |mark: &str, cached: Option<usize>| match cached {
+                Some(cached) if cached >= gone => Some(cached),
+                _ => rest.find(mark).map(|found| found + gone),
+            };
+            next_open = ahead(&self.open, next_open);
+            next_close = ahead(&self.close, next_close);
+        }
+        unmarked.push_str(rest);
+        Some((unmarked, found))
+    }
+}
+
+/// Sixteen letters and digits from the hasher seeds of this process.
+fn draw() -> String {
+    let mut mark = String::with_capacity(DRAWN);
+    while mark.len() < DRAWN {
+        let mut bits = RandomState::new().build_hasher().finish();
+        while bits > 0 && mark.len() < DRAWN {
+            mark.push(char::from(DIGITS[(bits % 36) as usize]));
+            bits /= 36;
+        }
+    }
+    mark
+}
+
+/// The number of the `index`th string that spells a special token, in four
+/// letters and digits (the count wraps past them: two strings that share a
+/// number read as without the switch where either does).
+fn number(index: usize) -> String {
+    (0..NUMBER as u32)
+        .rev()
+        .map(|place| char::from(DIGITS[(index / 36usize.pow(place)) % 36]))
+        .collect()
+}

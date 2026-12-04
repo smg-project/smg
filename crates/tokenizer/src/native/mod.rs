@@ -1698,6 +1698,18 @@ impl AddedTokens {
     }
 }
 
+/// Which added tokens an encode cuts out of its text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    /// Those matched on the raw text and those matched after normalization.
+    All,
+    /// Those matched after normalization alone: a spelling matched on the
+    /// raw text is text.
+    Normalized,
+    /// None: every spelling is text.
+    None,
+}
+
 #[derive(Clone, Copy)]
 enum Segment<'t> {
     Text(&'t str),
@@ -3165,7 +3177,28 @@ impl NativeEncoder {
             model,
             text,
             Self::worth_the_pool(text),
+            Cut::None,
             false,
+            at_start,
+        )
+    }
+
+    /// [`Self::encode_plain`] with the added tokens matched after
+    /// normalization still cut out: a spelling matched on the raw text
+    /// alone is text. `tokenizers` reads a text so with its special tokens
+    /// encoded as text, where the tokens matched on the raw text are the
+    /// special ones.
+    pub(crate) fn encode_plain_keeping_normalized(
+        &self,
+        model: Option<&ModelWrapper>,
+        text: &str,
+        at_start: bool,
+    ) -> Result<Vec<u32>, Fallback> {
+        self.encode_units(
+            model,
+            text,
+            Self::worth_the_pool(text),
+            Cut::Normalized,
             false,
             at_start,
         )
@@ -3181,11 +3214,11 @@ impl NativeEncoder {
         parallel: bool,
         add_special_tokens: bool,
     ) -> Result<Vec<u32>, Fallback> {
-        self.encode_units(model, text, parallel, true, add_special_tokens, true)
+        self.encode_units(model, text, parallel, Cut::All, add_special_tokens, true)
     }
 
     /// The encode behind [`Self::encode_with`] and [`Self::encode_plain`]:
-    /// `added` says whether the added tokens are cut out of the text first,
+    /// `cut` says which added tokens are cut out of the text first,
     /// `framed` whether the post-processor's frame goes around the ids,
     /// `at_start` whether the text starts the input (see
     /// [`Self::marker_before`]).
@@ -3194,7 +3227,7 @@ impl NativeEncoder {
         model: Option<&ModelWrapper>,
         text: &str,
         parallel: bool,
-        added: bool,
+        cut: Cut,
         framed: bool,
         at_start: bool,
     ) -> Result<Vec<u32>, Fallback> {
@@ -3207,10 +3240,15 @@ impl NativeEncoder {
         // every normalization read here) is normalized gap by gap first;
         // the units then borrow from those gaps.
         let gaps = (self.normalizer != Normalizer::None && !self.in_form(text))
-            .then(|| self.normalized_gaps(text, added));
+            .then(|| self.normalized_gaps(text, cut == Cut::All));
         let units = match &gaps {
-            Some(gaps) => self.units_of(gaps, parallel, added),
-            None => self.units(text, parallel, added),
+            Some(gaps) => self.units_of(gaps, parallel, cut != Cut::None),
+            None if cut == Cut::Normalized => {
+                let mut units = Units::new();
+                self.push_normalized(text, parallel, &mut units);
+                units
+            }
+            None => self.units(text, parallel, cut == Cut::All),
         };
         let units = units.as_slice();
         let (before, after): (&[u32], &[u32]) = if framed {
