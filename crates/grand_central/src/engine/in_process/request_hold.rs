@@ -10,7 +10,7 @@
 use std::{
     fmt,
     future::Future,
-    mem::ManuallyDrop,
+    mem::{self, ManuallyDrop},
     sync::OnceLock,
     time::{Duration, Instant},
 };
@@ -43,12 +43,15 @@ use crate::tracking::lease::ReleaseReason;
 ///
 /// Its two parts stand in one box, made where the first of them is
 /// written, for a request the step held alone. A request that never waits
-/// costs its host two words, and its hold is dropped by one test of them.
+/// costs its host two words, and its hold is dropped by one test of them
+/// in the host's own rows: only a hold that kept a ticket leaves them for
+/// its drop.
 #[derive(Default)]
 pub struct RequestHold {
     /// The hold's parts, boxed at the first write of either: nothing for a
-    /// request no admission held.
-    parts: OnceLock<Box<Parts>>,
+    /// request no admission held. The hold's own drop lets them go, so the
+    /// field drops nothing by itself.
+    parts: ManuallyDrop<OnceLock<Box<Parts>>>,
 }
 
 /// What a hold keeps for a request the admission step held.
@@ -78,6 +81,26 @@ impl Drop for Kept {
     fn drop(&mut self) {
         self.0.give_up(self.1, ReleaseReason::Abandoned);
     }
+}
+
+impl Drop for RequestHold {
+    /// One test for a hold that kept nothing, in its host's own rows. The
+    /// parts of a hold that kept a ticket are let go out of line.
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.parts.get().is_some() {
+            let_go(&mut self.parts);
+        }
+    }
+}
+
+/// Drops the parts of a hold that kept a ticket, which gives the ticket up
+/// ([`Kept`]). Few requests are held, so it stands outside every host's own
+/// rows.
+#[cold]
+#[inline(never)]
+fn let_go(parts: &mut ManuallyDrop<OnceLock<Box<Parts>>>) {
+    drop(ManuallyDrop::into_inner(mem::take(parts)));
 }
 
 impl RequestHold {
@@ -153,7 +176,11 @@ impl RequestHold {
     #[inline]
     #[must_use]
     pub fn turn(self) -> Option<impl Future<Output = Result<Self, Turn>> + Send> {
-        let Parts { turned, answer } = *self.parts.into_inner()?;
+        // The hold ends here: its parts are taken out of it, and nothing
+        // of it is left to drop.
+        let mut ended = ManuallyDrop::new(self);
+        let parts = ManuallyDrop::into_inner(mem::take(&mut ended.parts));
+        let Parts { turned, answer } = *parts.into_inner()?;
         // The engine's wait gives the ticket up from its call on: the
         // hold's own word for the ticket ends here.
         let kept = ManuallyDrop::new(answer.into_inner()?);
@@ -170,9 +197,9 @@ impl RequestHold {
                     let ends = first.map_or(ends, |first| first.min(ends));
                     let turned = Some((Kept(engine, ticket), ends));
                     let answer = OnceLock::new();
-                    let parts = Box::new(Parts { turned, answer });
+                    let parts = OnceLock::from(Box::new(Parts { turned, answer }));
                     Ok(Self {
-                        parts: OnceLock::from(parts),
+                        parts: ManuallyDrop::new(parts),
                     })
                 }
                 ended => Err(ended),
