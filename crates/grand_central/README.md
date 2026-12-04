@@ -230,7 +230,7 @@ It still calls the policy spec "the policy document".
 
 ## Not built yet
 
-- An SMG gateway that asks a standalone service for an encode request that names its worker or carries no item.
+- An SMG gateway that asks a standalone service for an encode request with an item that names its worker.
 
 - An SMG gateway that asks a standalone service for a gRPC pair or encode request at its retry, or held to one runtime and transport.
 
