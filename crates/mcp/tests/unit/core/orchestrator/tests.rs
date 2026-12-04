@@ -2490,3 +2490,63 @@ async fn a_refresh_whose_tool_listing_never_ends_gives_way_to_the_next() {
 
     assert!(refreshed.is_ok(), "the refresh behind never ran");
 }
+
+/// The messages of the warnings written on the thread it is the default of.
+#[derive(Clone, Default)]
+struct Warnings(Arc<parking_lot::Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Message<'a>(&'a mut String);
+
+        impl tracing::field::Visit for Message<'_> {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    *self.0 = format!("{value:?}");
+                }
+            }
+        }
+
+        if *event.metadata().level() == tracing::Level::WARN {
+            let mut message = String::new();
+            event.record(&mut Message(&mut message));
+            self.0.lock().push(message);
+        }
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn a_listing_that_does_not_end_in_time_gives_way_with_a_warning() {
+    let warnings = Warnings::default();
+    let _default = tracing::subscriber::set_default(warnings.clone());
+
+    let listed = listed_within(
+        Duration::from_millis(1),
+        std::future::pending::<Option<Vec<(String, Prompt)>>>(),
+        "slow",
+        "prompts",
+    )
+    .await;
+
+    assert!(listed.is_none());
+    assert_eq!(
+        *warnings.0.lock(),
+        ["Listing prompts from 'slow' did not end in time"]
+    );
+}

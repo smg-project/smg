@@ -162,6 +162,23 @@ async fn tools_within<S: rmcp::service::Service<RoleClient>>(
     }
 }
 
+/// The `kind` listing of a server under `bound`: `None`, after a warning,
+/// when it has not ended by then, as when it failed.
+async fn listed_within<T>(
+    bound: Duration,
+    listing: impl Future<Output = Option<T>>,
+    server_key: &str,
+    kind: &str,
+) -> Option<T> {
+    match tokio::time::timeout(bound, listing).await {
+        Ok(listed) => listed,
+        Err(_) => {
+            warn!("Listing {} from '{}' did not end in time", kind, server_key);
+            None
+        }
+    }
+}
+
 /// A server's tools as inventory entries under `category`: the listing and
 /// the entries; the failure's message, after one warning, when the server
 /// cannot be listed (the caller keeps it as the server's listing error: a
@@ -984,10 +1001,10 @@ impl StaticConnector {
             Ok(tools) => (tools, None),
             Err(message) => (Vec::new(), Some(message)),
         };
-        let prompts = tokio::time::timeout(bound, prompts_of(client.as_ref(), key)).await;
-        let prompts = prompts.ok().flatten();
-        let resources = tokio::time::timeout(bound, resources_of(client.as_ref(), key)).await;
-        let resources = resources.ok().flatten();
+        let prompts = prompts_of(client.as_ref(), key);
+        let prompts = listed_within(bound, prompts, key, "prompts").await;
+        let resources = resources_of(client.as_ref(), key);
+        let resources = listed_within(bound, resources, key, "resources").await;
 
         // The write-back: nothing awaits between the guard and the entry.
         let slot = self.static_servers.entry(config.name.clone());
@@ -1138,11 +1155,10 @@ impl McpOrchestrator {
                                 continue;
                             };
                             let prompts = prompts_of(client.as_ref(), key);
-                            let prompts = tokio::time::timeout(bound, prompts).await;
-                            let prompts = prompts.ok().flatten();
+                            let prompts = listed_within(bound, prompts, key, "prompts").await;
                             let resources = resources_of(client.as_ref(), key);
-                            let resources = tokio::time::timeout(bound, resources).await;
-                            let resources = resources.ok().flatten();
+                            let resources =
+                                listed_within(bound, resources, key, "resources").await;
                             // The write-back is this connection's: a recovery
                             // during the listings replaced the entry (or a
                             // removal dropped it), and its own load's tools
