@@ -156,10 +156,11 @@
 //! - *A send that a row's far bound let go* counts on across a report
 //!   that falls short of the newest such send, ended or not, until a
 //!   report reaches that send: the use reads high.
-//! - *A send decided ahead of its own worker's leave and sent behind
-//!   that worker's return* is counted on the row that stands again, and
-//!   its end takes nothing there: the use reads one part high, to the
-//!   worker's next report or its next membership change.
+//! - *A send decided ahead of a membership change that names its worker
+//!   and sent behind the change's removal of its rows*, as across a
+//!   leave and a return or a resize, is counted on the row that stands
+//!   again, and its end takes nothing there: the use reads one part
+//!   high, to the worker's next report or its next membership change.
 //! - *A push whose count reads its sends as ended*: one that turns the
 //!   first line on, and one that lays a count's rows as a copy, under
 //!   another time limit or another report delay. A line's count holds

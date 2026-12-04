@@ -1824,8 +1824,9 @@ impl Credits {
     /// the notes of [`DROPPED_KEPT`] workers.
     ///
     /// One send is left to the note's wrong side: one decided ahead of
-    /// its worker's leave and sent behind that worker's return counts on
-    /// the new row, and its end takes nothing there.
+    /// the change and sent behind its removal of the rows, as across a
+    /// leave and a return or a resize, counts on the new row, and its
+    /// end takes nothing there.
     ///
     /// `named` is the worker the change names, noted beside the change's
     /// instant where its host states one: a worker that held no row has
