@@ -91,11 +91,13 @@ thread_local! {
 /// the place of the binding found as the calling thread's word for the
 /// facts it decides over
 /// ([`Engine::lend_binding`](crate::engine::Engine::lend_binding)), and
-/// the decision looks nothing up. The word names those very facts: a
-/// stage's copy of them is lent nothing and finds its binding itself. The
-/// crate's own copies on the way to the decision, a retry's and the
-/// signals' road's, are lent the word on
-/// ([`Engine::lend_on`](crate::engine::Engine::lend_on)).
+/// a decision over those facts looks nothing up. The word names those
+/// very facts: a stage's copy of them is lent nothing and finds its
+/// binding itself. Two of the crate's own copies on the way to the
+/// decision, a retry's and the signals' road's, are lent the word on
+/// ([`Engine::lend_on`](crate::engine::Engine::lend_on)). Where a profile
+/// that reads who holds the prompt decides over a copy that names those
+/// rows, the copy is lent nothing and its decision runs its own lookup.
 ///
 /// Out of line, behind the signals' road's first test
 /// ([`signals::decide`]). A document none of whose bindings lists a label
