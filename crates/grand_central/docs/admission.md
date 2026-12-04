@@ -961,9 +961,9 @@ What each rename touches on main, by a count of every place when this section wa
 | The series, and their label | 2 series, and the label `line` | 2 series, and the label `limit` |
 | The crate's public names | 3 names and 1 field | 3 names |
 | The log events | 4 | 3 |
-| The names inside the crate | About 100 | About 20 |
+| The names inside the crate | About 225 places of 22 names | None must move: about 390 places of 29 names say `limit`, which the new word keeps |
 | The key in a spec's own text, in the cases and on the pages | 49 | 52 |
-| The pages | About 220 places of the word: 136 on this page, and 86 on ten others beside a word of the step | 27 places of the key: "a limit" stays |
+| The pages | About 220 places of the word: 137 on this page, and 86 on ten others beside a word of the step | 27 places of the key: "a limit" stays |
 
 - The piece is a marked break of main.
   A spec that writes an old key is refused by a text that names the new one.
