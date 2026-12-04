@@ -7,6 +7,7 @@ import io
 import json
 import re
 import resource
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -630,6 +631,11 @@ def test_preflight_explicit_ucx_net_devices_and_mc_force_hca_port_selection(tmp_
             },
             {"E2E_TEST_DIRS": "'e2e_test/router/test_pd_topologies.py::TestPDMixedTransport'"},
             {"E2E_TEST_DIRS": '"./e2e_test/router/test_pd_topologies.py"'},
+            {
+                "E2E_TEST_DIRS": "e2e_test/",
+                "E2E_GPU_TIER": "4",
+                "E2E_TEST_FILTER": "-k TestPDMixedTransport",
+            },
         ):
             out_case, err_case = io.StringIO(), io.StringIO()
             rc_case = preflight.run_preflight(
@@ -656,31 +662,38 @@ def test_preflight_explicit_ucx_net_devices_and_mc_force_hca_port_selection(tmp_
             assert rc_case == 1, extra_case
             assert "No ACTIVE RDMA HCA verified on port 1" in err_case.getvalue()
 
-        # '-k "not gpu"' excludes the gpu-marked mixed classes, so Mooncake passes.
-        out_not_gpu, err_not_gpu = io.StringIO(), io.StringIO()
-        rc_not_gpu = preflight.run_preflight(
-            {
-                "E2E_ENGINE": "vllm",
-                "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
-                "E2E_TEST_FILTER": '-k "not gpu"',
-                "E2E_KV_BACKEND": "mooncake",
-                "E2E_VLLM_KV_BACKEND": "mooncake",
-                "E2E_VLLM_EXTRA_KV_BACKENDS": "mooncake",
-                "E2E_PD_REQUIRE_RDMA": "1",
-            },
-            "nvidia",
-            sysfs_root=sysfs_p2_up,
-            memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
-            run_cmd=_ibv_runner(
-                active=set(),
-                available=available,
-                per_device_ports={"mlx5_0": {"1": "PORT_DOWN (1)", "2": "PORT_ACTIVE (4)"}},
-            ),
-            out=out_not_gpu,
-            err=err_not_gpu,
-        )
-        assert rc_not_gpu == 0
-        assert err_not_gpu.getvalue() == ""
+        # '-k "not gpu"', tier-2 explicit topology file (hooks.py deselects gpu(4)),
+        # and filtered Mooncake '-k 1p3d' with runner-level UCX_TLS=all all exclude
+        # the mixed NIXL classes, so Mooncake passes when port 2 is active.
+        for excluded_case in (
+            {"E2E_TEST_FILTER": '-k "not gpu"'},
+            {"E2E_GPU_TIER": "2"},
+            {"E2E_TEST_FILTER": "-k 1p3d", "UCX_TLS": "all"},
+        ):
+            out_excl, err_excl = io.StringIO(), io.StringIO()
+            rc_excl = preflight.run_preflight(
+                {
+                    "E2E_ENGINE": "vllm",
+                    "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
+                    "E2E_KV_BACKEND": "mooncake",
+                    "E2E_VLLM_KV_BACKEND": "mooncake",
+                    "E2E_VLLM_EXTRA_KV_BACKENDS": "mooncake",
+                    "E2E_PD_REQUIRE_RDMA": "1",
+                    **excluded_case,
+                },
+                "nvidia",
+                sysfs_root=sysfs_p2_up,
+                memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+                run_cmd=_ibv_runner(
+                    active=set(),
+                    available=available,
+                    per_device_ports={"mlx5_0": {"1": "PORT_DOWN (1)", "2": "PORT_ACTIVE (4)"}},
+                ),
+                out=out_excl,
+                err=err_excl,
+            )
+            assert rc_excl == 0, excluded_case
+            assert err_excl.getvalue() == ""
 
     # AMD NIXL enables UCX IB by default even without E2E_PD_REQUIRE_RDMA, so in a mixed
     # lane with active MC_FORCE_HCA=mlx5_0 and down UCX_NET_DEVICES=mlx5_1:1, preflight
@@ -960,14 +973,70 @@ def test_preflight_moriio_xgmi_does_not_require_rdma(tmp_path):
     assert err.getvalue() == ""
 
 
+def test_preflight_per_hca_sysfs_fallback_keeps_verified_down_distinct(tmp_path):
+    sysfs = _make_ib_sysfs(
+        tmp_path,
+        {"mlx5_0": "rdma0"},
+        port_states={"mlx5_0": {"1": "4: ACTIVE\n"}},
+    )
+
+    def timeout_on_dev(cmd, **_kwargs):
+        if cmd == ["ibv_devinfo", "-l"]:
+            return SimpleNamespace(returncode=0, stdout="1 HCA\n", stderr="")
+        if cmd == ["ibv_devinfo", "-d", "mlx5_0"]:
+            raise subprocess.TimeoutExpired(cmd, timeout=2)
+        return SimpleNamespace(returncode=0, stdout="GPU0\tNV12\n", stderr="")
+
+    out_fb, err_fb = io.StringIO(), io.StringIO()
+    rc_fb = preflight.run_preflight(
+        {
+            "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
+            "E2E_PD_REQUIRE_RDMA": "1",
+        },
+        "nvidia",
+        sysfs_root=sysfs,
+        memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+        run_cmd=timeout_on_dev,
+        out=out_fb,
+        err=err_fb,
+    )
+    assert rc_fb == 0
+    assert "sysfs_state=port 1: 4: ACTIVE" in out_fb.getvalue()
+    assert err_fb.getvalue() == ""
+
+    # Verified PORT_DOWN from ibv_devinfo must NOT fall back to sysfs ACTIVE.
+    out_down, err_down = io.StringIO(), io.StringIO()
+    rc_down = preflight.run_preflight(
+        {
+            "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
+            "E2E_PD_REQUIRE_RDMA": "1",
+        },
+        "nvidia",
+        sysfs_root=sysfs,
+        memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+        run_cmd=_ibv_runner(active=set()),
+        out=out_down,
+        err=err_down,
+    )
+    assert rc_down == 1
+    assert "No ACTIVE RDMA HCA verified on port 1" in err_down.getvalue()
+
+
 def test_main_swallows_unexpected_errors_only_on_non_rdma_lanes(monkeypatch):
     def boom(*_args, **_kwargs):
         raise RuntimeError("transient probe failure")
 
     monkeypatch.setattr(preflight, "run_preflight", boom)
-    monkeypatch.delenv("E2E_PD_REQUIRE_RDMA", raising=False)
-    monkeypatch.delenv("MC_FORCE_HCA", raising=False)
-    monkeypatch.delenv("UCX_TLS", raising=False)
+    for var in (
+        "E2E_PD_REQUIRE_RDMA",
+        "MC_FORCE_HCA",
+        "UCX_TLS",
+        "E2E_KV_BACKEND",
+        "E2E_VLLM_KV_BACKEND",
+        "E2E_VLLM_EXTRA_KV_BACKENDS",
+        "E2E_VLLM_MORIIO_BACKEND",
+    ):
+        monkeypatch.delenv(var, raising=False)
     assert preflight.main(["--gpu-vendor", "nvidia"]) == 0
 
     monkeypatch.setenv("E2E_PD_REQUIRE_RDMA", "1")
@@ -1034,6 +1103,19 @@ def test_workflows_configure_unlimited_memlock_and_preflight():
     ) == {
         "image": "rocm:1",
         "options": "--ulimit memlock=-1:-1 --ipc=host",
+    }
+    assert _eval_gha_expr(
+        container_expr,
+        {
+            "inputs": {
+                "container_image": "rocm:1",
+                "container_options": "--env CACHE_DIR=/cache/memlock",
+            },
+            "vars": {"SMG_CI_GPU_CONTAINER_IMAGE": ""},
+        },
+    ) == {
+        "image": "rocm:1",
+        "options": "--env CACHE_DIR=/cache/memlock --ulimit memlock=-1:-1",
     }
 
     pr_test = yaml.safe_load((REPO_ROOT / ".github/workflows/pr-test-rust.yml").read_text())

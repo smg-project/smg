@@ -164,7 +164,7 @@ jobs:
   run:
     if: ${{ inputs.enabled }}
     runs-on: ${{ inputs.runner }}
-    container: ${{ (inputs.container_image || vars.SMG_CI_GPU_CONTAINER_IMAGE) != '' && fromJSON(format('{{"image":{0},"options":{1}}}', toJSON(inputs.container_image || vars.SMG_CI_GPU_CONTAINER_IMAGE), toJSON(format('{0}{1}', inputs.container_options, !contains(inputs.container_options, 'memlock') && format('{0}--ulimit memlock=-1:-1', inputs.container_options != '' && ' ' || '') || '')))) || '' }}
+    container: ${{ (inputs.container_image || vars.SMG_CI_GPU_CONTAINER_IMAGE) != '' && fromJSON(format('{{"image":{0},"options":{1}}}', toJSON(inputs.container_image || vars.SMG_CI_GPU_CONTAINER_IMAGE), toJSON(format('{0}{1}', inputs.container_options, !contains(inputs.container_options, 'memlock=') && format('{0}--ulimit memlock=-1:-1', inputs.container_options != '' && ' ' || '') || '')))) || '' }}
     timeout-minutes: ${{ inputs.timeout }}
     permissions:
       contents: read

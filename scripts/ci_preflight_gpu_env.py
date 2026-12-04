@@ -315,8 +315,10 @@ def inspect_infiniband_devices(
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         ibv_available = False
 
-    if ibv_available:
-        for dev in devices:
+    for dev in devices:
+        port_states: dict[str, str] = {}
+        from_ibv = False
+        if ibv_available:
             try:
                 res = run_cmd(
                     ["ibv_devinfo", "-d", dev],
@@ -325,34 +327,33 @@ def inspect_infiniband_devices(
                     timeout=2,
                 )
             except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-                continue
-            port_states = _parse_ibv_port_states(res.stdout) if res.returncode == 0 else {}
+                res = None
+            if res is not None and res.returncode == 0:
+                port_states = _parse_ibv_port_states(res.stdout)
+                from_ibv = bool(port_states)
+
+        if from_ibv:
             dev_active = [port for port, state in port_states.items() if "PORT_ACTIVE" in state]
-            active_ports[dev] = dev_active
-            if WORKER_RDMA_PORT in dev_active:
-                active_any.append(dev)
-                if dev in fabric:
-                    active_fabric.append(dev)
-            state_summary = (
-                "; ".join(f"port {port}: {state}" for port, state in port_states.items())
-                if port_states
-                else "state: unknown"
+            state_summary = "; ".join(
+                f"port {port}: {state}" for port, state in port_states.items()
             )
             details.append(f"{dev}: {state_summary}")
-    else:
-        for dev in devices:
+        else:
             port_states = _read_sysfs_port_states(sysfs_root, dev)
             dev_active = [
                 port for port, state in port_states.items() if _SYSFS_ACTIVE_RE.search(state)
             ]
-            active_ports[dev] = dev_active
-            if WORKER_RDMA_PORT in dev_active:
-                active_any.append(dev)
-                if dev in fabric:
-                    active_fabric.append(dev)
             if port_states:
                 summary = "; ".join(f"port {port}: {state}" for port, state in port_states.items())
                 details.append(f"{dev}: sysfs_state={summary}")
+            elif ibv_available:
+                details.append(f"{dev}: state: unknown")
+
+        active_ports[dev] = dev_active
+        if WORKER_RDMA_PORT in dev_active:
+            active_any.append(dev)
+            if dev in fabric:
+                active_fabric.append(dev)
 
     return {
         "present": devices,
@@ -463,16 +464,24 @@ def _eval_pytest_k_expr(expr: str, keywords: tuple[str, ...]) -> bool:
 def _topology_selects_mixed_transport(
     test_targets: str,
     test_filter: str,
-    gpu_tier: int,
+    raw_gpu_tier: str,
 ) -> bool:
-    """Return True if any selected target runs the mixed NIXL+Mooncake topology classes."""
+    """Return True if any selected target runs the mixed NIXL+Mooncake topology classes.
+
+    Mirrors ``e2e_test/fixtures/hooks.py:_filter_env_items``: both mixed classes carry
+    ``@pytest.mark.gpu(4)``, so an explicit ``E2E_GPU_TIER`` other than ``"4"`` deselects
+    them regardless of whether the target is a file or directory.
+    """
+    tier = raw_gpu_tier.strip()
+    if tier and tier != "4":
+        return False
     k_expr = _extract_pytest_k_expr(test_filter)
     for raw_target in _split_shell_targets(test_targets):
         path_part, sep, node_part = raw_target.partition("::")
         normalized_path = _normalize_target_path(path_part)
         is_topology_file = normalized_path.endswith("test_pd_topologies.py")
-        is_router_dir = normalized_path == "e2e_test/router" and gpu_tier >= 4 and not sep
-        if not (is_topology_file or is_router_dir):
+        is_parent_dir = normalized_path in ("e2e_test/router", "e2e_test", ".") and not sep
+        if not (is_topology_file or is_parent_dir):
             continue
         node_parts = [part for part in node_part.split("::") if part] if sep else []
         for cls_name, func_name, param_id, keywords in _MIXED_TRANSPORT_TOPOLOGY_CASES:
@@ -534,7 +543,7 @@ def _active_kv_backends(env: Mapping[str, str], gpu_vendor: str) -> set[str]:
         engine in ("vllm", "")
         and gpu_vendor != "amd"
         and _topology_selects_mixed_transport(
-            test_targets, env.get("E2E_TEST_FILTER", ""), _parse_gpu_tier(env)
+            test_targets, env.get("E2E_TEST_FILTER", ""), env.get("E2E_GPU_TIER", "")
         )
     ):
         # test_pd_topologies.py (TestPDMixedTransport / TestPDMismatchedTransport)
@@ -625,7 +634,6 @@ def _validate_active_rdma_devices(
     ucx_net_devices = env.get("UCX_NET_DEVICES", "").strip()
     mc_force_hca = env.get("MC_FORCE_HCA", "").strip()
     moriio_backend = env.get("E2E_VLLM_MORIIO_BACKEND", "").strip().lower() or "rdma"
-    is_pd = _is_pd_scope(env)
     backends = _active_kv_backends(env, gpu_vendor)
 
     # Effective UCX IB enablement matches e2e_test/infra/worker.py:1184-1197:
@@ -634,9 +642,7 @@ def _validate_active_rdma_devices(
     ucx_uses_ib = (
         _ucx_tls_allows_ib(ucx_tls) if ucx_tls else (gpu_vendor != "nvidia" or pd_require_rdma)
     )
-    nixl_needs_rdma = ("nixl" in backends and ucx_uses_ib) or (
-        is_pd and gpu_vendor == "nvidia" and bool(ucx_tls) and _ucx_tls_allows_ib(ucx_tls)
-    )
+    nixl_needs_rdma = "nixl" in backends and ucx_uses_ib
     mooncake_needs_rdma = bool(mc_force_hca) or ("mooncake" in backends and pd_require_rdma)
     moriio_needs_rdma = "moriio" in backends and moriio_backend != "xgmi"
 

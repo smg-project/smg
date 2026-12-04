@@ -177,20 +177,24 @@ fork already has those.
 
 ### Container-mode GPU runners
 
-The GPU jobs declare their container image through a variable (passing
-`--ulimit memlock=-1:-1` when set, so RDMA / IB verbs and CUDA memory
-registration are not capped at Docker's 64 KiB default):
+The GPU jobs declare their container image through a variable (passing Docker
+`--ulimit memlock=-1:-1` by default when set, unless `container_options` already
+specifies a `memlock=` ulimit, so RDMA / IB verbs and CUDA memory registration
+are not capped at Docker's 64 KiB default):
 
 ```yaml
 container: ${{ vars.SMG_CI_GPU_CONTAINER_IMAGE != '' && fromJSON(format('{{"image":{0},"options":"--ulimit memlock=-1:-1"}}', toJSON(vars.SMG_CI_GPU_CONTAINER_IMAGE))) || '' }}
 ```
 
 Unset, the expression is the empty string and the job runs directly on the runner
-— what upstream does today. Forks whose GPU runners are container-only (an
-Actions Runner Controller scale set with `containerMode: kubernetes` refuses jobs
-without a `container:`) set it to a CUDA-capable image and the same jobs run in
-that image with unlimited `RLIMIT_MEMLOCK` (plus any `container_options` passed
-to `e2e-gpu-job.yml`).
+— what upstream does today. For Docker-based container runners, setting the
+variable runs jobs in that image with unlimited `RLIMIT_MEMLOCK` by default
+(an explicit `--ulimit memlock=...` in `e2e-gpu-job.yml`'s `container_options`
+overrides the default). For container-only ARC Kubernetes runners
+(`containerMode: kubernetes`), standard Kubernetes container hooks do not apply
+Docker `options` / `--ulimit` flags, so operators on RDMA lanes must raise
+`RLIMIT_MEMLOCK` in their runner / container runtime configuration (for example,
+containerd `LimitMEMLOCK=infinity`) and verify it inside the job pod.
 
 Only the GPU jobs carry it: they are the ones that need a CUDA toolchain, and
 keeping the seam narrow keeps the blast radius small. It can be extended to the
