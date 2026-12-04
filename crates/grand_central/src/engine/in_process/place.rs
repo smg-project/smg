@@ -152,7 +152,7 @@ use crate::{
         prompt_hashes::{
             prompt_bytes_of, prompt_chars_of, prompt_tokens_of, HashSeeds, PromptHashes,
         },
-        records::worker_id,
+        records::{worker_id, worker_rank},
         view::{
             Constraints, Header, Identity, MediaCounts, Phase, RequestFacts, WireModes, WorkerId,
         },
@@ -1871,6 +1871,55 @@ fn owing(
         issued_micros: engine.clock.micros(now),
     };
     Encoders::owing(engine.object, rank, stated, now)
+}
+
+/// An ask's answer where the place `pick` names is its request's whole
+/// answer ([`ask_seeded`]), under a document whose counts of sends take a
+/// lease's dispatch
+/// ([`InForce::owes_sends_unadmitted`](super::document::InForce)): the
+/// placement on the worker at the place, which owes its send ([`owing`]).
+/// The send names the worker as the lease of a noted pick names it
+/// ([`single::noted`](super::single::noted)): by the id the list's records
+/// hold for the place ([`named`]), at the rank its registration states
+/// ([`worker_rank`]). It is dated at `dated`, the instant the pass read,
+/// and at this call's own where the pass read none: a place dates nothing.
+/// `key` is the routing value the placement names.
+///
+/// A worker its route's rule refuses joins the ones the call missed, the
+/// rule is asked of the list, and the call's next ask answers, as that
+/// ask's own arm has it for a pick whose record stands: the rule is asked
+/// on of no list under a document that takes a word on a lease
+/// ([`asks_on`]).
+///
+/// Out of line: a place of a document that counts no send pays one test of
+/// that document's word, ahead of this call.
+///
+/// # Errors
+///
+/// [`Unplaced::NoWorkers`] where the list holds no worker at the place,
+/// and what the call's next ask answers behind a worker the rule refuses.
+#[inline(never)]
+fn placed_owing<'a, const RULE: bool>(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+    list: Option<LentList<'_>>,
+    call: &mut Call,
+    pick: AlonePick,
+    key: Option<&'a str>,
+    dated: Option<Instant>,
+) -> Result<Placement<'a>, Unplaced> {
+    let worker = worker_picked(engine, list, pick).ok_or(Unplaced::NoWorkers)?;
+    let id = named(engine, list, pick.place).ok_or(Unplaced::NoWorkers)?;
+    if RULE && !admitted(request, worker.as_ref()) {
+        call.missed.push(id);
+        hold_to_rule(request, list, None, &mut call.admitted)?;
+        return call.again(|call| ask::<RULE, false>(engine, request, list, call));
+    }
+    let now = dated.unwrap_or_else(Instant::now);
+    let mut placement = Placement::alone(Arc::clone(worker), engine.label_at(pick.profile));
+    placement.routing_key = key;
+    placement.encoders = owing(engine, request, now, (id, worker_rank(worker.as_ref())));
+    Ok(placement)
 }
 
 impl RequestMaker for Made<'_, '_> {
@@ -4312,6 +4361,16 @@ where
         // found it eligible: the worker is not read again here, and its
         // route's rule is asked of it.
         Some(pick) => {
+            // A place under a document whose counts of sends take a
+            // lease's dispatch owes them its send, as a decision issued no
+            // lease does: its whole answer stands out of line
+            // ([`placed_owing`]). One test of the document's word for a
+            // place of any other document: nothing of it takes that
+            // dispatch.
+            if engine.document.owes_sends_unadmitted {
+                let key = made.key();
+                return placed_owing::<RULE>(engine, request, list, call, pick, key, dated);
+            }
             let worker = worker_picked(engine, list, pick).ok_or(Unplaced::NoWorkers)?;
             if RULE && !admitted(request, worker.as_ref()) {
                 // Under the crate's own `passthrough` the rule is asked on

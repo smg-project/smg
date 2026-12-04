@@ -9329,10 +9329,26 @@ impl Engine {
     /// states no holding.
     #[cfg(feature = "in-process")]
     pub(crate) fn owes_sends_alone(&self) -> bool {
+        self.owes_sends_unadmitted() && self.seat_flags & ADMISSIONS == 0
+    }
+
+    /// [`Self::owes_sends_alone`] but for the lines of an admission:
+    /// whether a count of sends, with those lines where a binding turns an
+    /// admission on, is all that takes a word of a lease under the
+    /// document, which keeps no sample. The lines take two things of a
+    /// lease: its dispatch, by its worker and its size, and the end of what
+    /// a request they judged booked ([`Self::credit_admitted`]). A single
+    /// request whose binding names no admission books nothing. So the
+    /// place one pick decides for it holds no lease where the engine's own
+    /// call asked: its placement owes its send, and that send is counted
+    /// to each tally and then to the lines by its worker, as a dispatch is
+    /// ([`Self::sent`]). A decision that call makes keeps its lease beside
+    /// an admission, as a request whose binding names one does.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn owes_sends_unadmitted(&self) -> bool {
         !self.sent_credits.is_empty()
             && !self.hears.intersects(EventSet::LEASE)
             && self.explain_sample == 0
-            && self.seat_flags & ADMISSIONS == 0
     }
 
     /// Says how a dispatch tells the tallies of sends as they stand

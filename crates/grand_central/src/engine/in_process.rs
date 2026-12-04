@@ -2487,6 +2487,16 @@ impl Loaded<'_, '_> {
                 }
                 return Ok(Some(pick));
             }
+            // The counts of sends, with the lines of an admission where
+            // one is on, are all that take a word, and one pick decides no
+            // place of a binding that names an admission. The place is the
+            // whole answer of a request the engine's own call states, on
+            // the pick's one read of its worker as above: that call's
+            // placement owes its send. A host's own maker holds no
+            // placement, and its pick is noted.
+            if document.owes_sends_unadmitted && late.is_some() {
+                return Ok(Some(pick));
+            }
             picked = Some((pick, members, plain));
         }
         let now = clock();

@@ -1027,3 +1027,70 @@ fn a_send_that_no_lease_states_is_in_the_lines_of_the_document_in_force() {
     judged.sent(Side::Single);
     assert_eq!(lines_of(engine), [(2.0, 200.0, 2)], "a dispatch beside it");
 }
+
+/// `document` with a binding of the model `plain` ahead of its own: a copy
+/// of its first binding that names no admission. A request of `plain` is
+/// then placed beside the admission every other model's binding names.
+fn beside_a_plain_model(mut document: PolicySpec) -> PolicySpec {
+    let mut plain = document.bindings[0].clone();
+    plain.admission = None;
+    "plain".clone_into(&mut plain.matcher.model);
+    document.bindings.insert(0, plain);
+    document
+}
+
+/// The place one pick decides for a request whose own binding names no
+/// admission holds no lease for the admission of another binding: it
+/// takes no id of the engine's counter, and its placement owes its send.
+/// That send is still counted by its worker. The line of the other
+/// binding's admission, whose pool the worker stands in, holds it at
+/// once, as it holds a dispatch. A request of the binding that names the
+/// admission keeps its lease.
+///
+/// A thread takes its ids in runs, so the counter moves at a thread's
+/// first lease of an engine and at no lease behind it: the two requests
+/// are placed ahead of every lease, and sent behind the request whose
+/// list staffs the lines.
+#[test]
+fn a_place_beside_another_bindings_admission_holds_no_lease_and_its_send_is_in_the_line() {
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
+    let document = beside_a_plain_model(admitting(stock("round_robin"), 1, lines));
+    let engine = hosted(&document);
+    assert!(engine.loaded().document.owes_sends_unadmitted);
+    assert!(!engine.loaded().document.owes_sends_alone);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let lists = || WorkerLists::Single(members.lent());
+    let ids = || engine.leases.0.load(Ordering::Relaxed);
+    let before = ids();
+    // Two first attempts: one pick decides the place of each.
+    let plain = || {
+        let request = PlaceRequest {
+            priority: -100,
+            ..PlaceRequest::of("plain", lists())
+        };
+        let placement = engine.place(&request).expect("a placement");
+        assert!(placement.owes_events(), "a send is owed");
+        placement
+    };
+    let mut early = [plain(), plain()];
+    assert_eq!(ids(), before, "neither takes an id");
+    // A request of the held band is judged: its list staffs the lines.
+    let mut judged = engine
+        .place(&request(-100, 0, lists()))
+        .expect("a placement");
+    assert!(ids() > before, "the admission's own binding is leased");
+    assert_eq!(lines_of(engine), [(0.0, 200.0, 2)]);
+    let mut sent = 0.0;
+    for placement in &mut early {
+        placement.sent(Side::Single);
+        sent += 1.0;
+        assert_eq!(lines_of(engine), [(sent, 200.0, 2)], "its worker's line");
+    }
+    judged.sent(Side::Single);
+    assert_eq!(
+        lines_of(engine),
+        [(3.0, 200.0, 2)],
+        "a dispatch beside them"
+    );
+}

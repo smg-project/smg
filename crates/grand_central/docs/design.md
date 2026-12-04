@@ -2251,6 +2251,9 @@ Where a count of sends is all that takes one and the document keeps no sample, a
 `sent` counts that send in every count of sends in force, by the function a lease's dispatch counts it by, with the same worker, rank, instant and size.
 A count that credits a send's remainder (`spill.uncached_credit`) reads one thing more of a dispatch, what the decision says the worker holds.
 A send owed under no lease states that share too, so a request the call built holds no lease under such a count either, and a count of a later document that credits a remainder counts what is left of it.
+Under an admission whose lines take the sends, the counts and those lines may be all that take a lease event, in a document that keeps no sample.
+There the place one pick decides for a single request the one call places has none either: no binding that names an admission has such a place, and its placement owes its send, which the lines take by its worker.
+A request the call built keeps its lease there, as a request whose binding names an admission does.
 Every other pick of a document whose counts alone take a lease event has a lease: a pair's, a request decided beside a shadow profile, and the pick of a host that takes its own decisions.
 Where the session table alone takes one, a pick the table is told nothing of has none, a request with no session key among them.
 The short path's pick is one of them (section 5.6).

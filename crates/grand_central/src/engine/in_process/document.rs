@@ -144,6 +144,17 @@ pub(in crate::engine) struct InForce {
     /// lease's dispatch
     /// ([`Placement::sent`](crate::tracking::Placement::sent)).
     pub(super) owes_sends_alone: bool,
+    /// [`Self::owes_sends_alone`] but for the lines of an admission
+    /// ([`Engine::owes_sends_unadmitted`](crate::engine::Engine::owes_sends_unadmitted)),
+    /// read once, here: a count of sends, with those lines where a binding
+    /// turns an admission on, is all that takes a word of a lease, and the
+    /// document keeps no sample. The place one pick decides, which is no
+    /// place of a binding that names an admission, then holds no lease
+    /// where the engine's own call asked, and its placement owes its send
+    /// ([`Loaded::placed_or`]). The send is counted to the lines by its
+    /// worker, as a lease's dispatch is. A decision that call makes keeps
+    /// its lease beside an admission.
+    pub(super) owes_sends_unadmitted: bool,
     /// What the one call for a request asks first for a single request over
     /// a list ([`SingleFirst`]), read once, here: that call tests this word
     /// and no other of the document ahead of its first ask.
@@ -557,6 +568,7 @@ impl InForce {
             && !hears.contains(EventKind::Issued);
         let leases_or_samples = hears.intersects(EventSet::LEASE) || samples;
         let owes_sends_alone = engine.owes_sends_alone();
+        let owes_sends_unadmitted = engine.owes_sends_unadmitted();
         let draws = owes_sends_alone && !spec.names_key_source();
         // Under a match by the request each single place is drawn for the
         // requests its binding takes. What finds a binding is stated with
@@ -610,6 +622,7 @@ impl InForce {
             hears_beside_table,
             leases_or_samples,
             owes_sends_alone,
+            owes_sends_unadmitted,
             single_first,
             drawn_by_request,
             picked_by_request,
