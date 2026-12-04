@@ -1068,8 +1068,10 @@ impl OwnPlacer {
     /// a pair: the gateway's controller where the gateway runs an engine
     /// and is under a controller it has not left, else this placer. The
     /// HTTP pair route asks this of the pair, and again of a decode it asks
-    /// behind the prefill's answer. The gRPC pair stage asks it of a pair
-    /// pinned to no wire.
+    /// behind the prefill's answer. The gRPC pair stage asks it of a pair,
+    /// pinned to a wire or to none, and the gRPC encode stage of an encode
+    /// request. Both gRPC stages ask it again of a decode they ask behind
+    /// the prefill's answer (`WorkerSelectionStage::decode_decider`).
     ///
     /// A route makes the placer of the registry's engine, read once as
     /// [`select_single`] reads it, and asks this under an engine alone. With

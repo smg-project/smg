@@ -518,7 +518,7 @@ The `client` feature turns on `follower` and `controller` together.
   It asks ahead of the route's prefill admission, and the answer is read as the pair arrives there.
   Each side's dispatch and end are reported on the session.
 
-- Its gRPC pair stage asks alike, for a first attempt held to no runtime or transport.
+- Its gRPC pair stage asks alike, for a first attempt and for a retry, held to one runtime and transport or to none.
 
 - A pair the service refused, by a shed or a queue, is answered there and takes no place in that queue.
   A pick is placed where a target holds and its prefill has a slot.
@@ -573,9 +573,9 @@ The `client` feature turns on `follower` and `controller` together.
   The first answer's encoders stand.
   A decode the gateway's own engine placed asks the service nothing.
 
-- An encode request that names a LoRA adapter, or asks for selected-token scores, is held to the one runtime that serves it and is not asked.
-  Nor is one that carries an item and names its worker.
-  A retry selects its pair alone, and the gateway's own engine decides it.
+- An encode request that names a LoRA adapter, or asks for selected-token scores, is held to the one runtime that serves it, and is asked under that hold.
+  One with an item that names its worker is not asked.
+  A retry selects its pair alone and is asked too.
 
 - With no session, no answer in time or no target it can send to, the gateway's own engine decides over the followed list, under the policy spec the service pushes.
   Until the first push it runs the spec its own flags mean.
@@ -619,21 +619,18 @@ The `client` feature turns on `follower` and `controller` together.
   A `Decide` frame names no worker list, and the service would read the model's `single` workers for it.
   The gateway's own engine places it, and the service holds no lease of it.
 
-- On the gRPC routes a single request held to one runtime and transport is asked: every retry, and a first attempt that names an adapter or asks for token scoring.
+- On the gRPC routes a request held to one runtime and transport is asked: every retry, and a first attempt that names an adapter or asks for token scoring.
   The service numbers each row by its runtime over its transport and tells the number beside the row (`WorkerRow.wire_number`).
 
 - The gateway's client asks under the number the service reads the held workers' rows by: the told number, or a registered one.
   The gateway's own engine decides where those rows bear no one number, where another listed worker bears the same registered number, or where no listed worker is held.
 
-- A pair or an encode request held to one runtime and transport is not asked, and nor is the retry of either.
-  The gateway's own engine decides them.
+- A pair or an encode request so held is asked too, and so is the retry of either.
+  Its frame demands the one number the service reads the held workers by in every list it reads.
+  The gateway's own engine decides where two lists are read by two numbers.
 
-- A decode asked again, a pair's or an encode request's, is the one exception.
-  Its call states no hold, and the gateway holds the answer to the pair's runtime itself.
-
-- The client's call takes a held pair or encode request too, for a host that states one.
-  Its frame demands the one number the service reads the held workers by in every list it reads for the request.
-  It asks nobody where two lists are read by two numbers.
+- A decode asked again, a pair's or an encode request's, states no hold.
+  The gateway holds the answer to the pair's runtime itself.
 
 - A routing key keeps the worker the gateway's own hash ring gives it.
   Under `consistent_hashing` the gateway's frame states where the key stands on that ring, and the service walks its own lay of the ring from there.

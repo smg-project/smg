@@ -232,8 +232,6 @@ It still calls the policy spec "the policy document".
 
 - An SMG gateway that asks a standalone service for an encode request with an item that names its worker.
 
-- An SMG gateway that asks a standalone service for a gRPC pair or encode request at its retry, or held to one runtime and transport.
-
 - An SMG gateway under a standalone service that presents its client certificate to a followed worker.
 
 - HTTP/2 on a clear-text URL to a followed worker that discovery did not find by an `http://` address.
