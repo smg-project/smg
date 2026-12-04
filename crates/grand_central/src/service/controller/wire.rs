@@ -611,7 +611,7 @@ impl Checked {
             // ([`FrameRequest::naming_decode`]): this reader states none.
             target_worker: None,
             // The places a number counts are the pair's door's to state.
-            counted: None,
+            counted: false,
         }
     }
 }
