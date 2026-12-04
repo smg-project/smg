@@ -119,7 +119,7 @@ const DECODE: (Side, u64) = (Side::Decode, 10);
 fn held_pairs(link: &Link, count: u64) {
     let mut state = link.shared.state.lock();
     for lease in 1..=count {
-        let request = Arc::<[u8]>::from(lease.to_be_bytes().as_slice());
+        let request = Id::of(&lease.to_be_bytes());
         let (lease, own, decode) =
             Held::of(&pair(lease, &[70], &[80], true), &request).expect("a pair's sides");
         state.enter(lease, own, decode);

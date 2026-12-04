@@ -813,6 +813,8 @@ The call takes no principal.
 
 - It lists its sessions' pins behind them: where each keyed request, or keyed side of a pair, was last sent.
 
+- No page says where an encode request's items went: its lease is listed as its pair's two sides.
+
 **`Decide`.**
 
 - It accepts single decisions, a pair at its prefill, and a decode call that names the pair's lease.
