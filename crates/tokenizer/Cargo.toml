@@ -30,7 +30,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
 tempfile = "3.27"
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync", "rt-multi-thread", "macros", "process", "io-util", "time"] }
+tokio = { workspace = true, features = ["sync", "rt-multi-thread", "macros"] }
 tracing.workspace = true
 uuid = { workspace = true, features = ["v4", "serde"] }
 # Only used by tokenizer
@@ -71,6 +71,11 @@ tokenizers-v1 = { package = "tokenizers", version = "=1.0.0-rc.3", optional = tr
 # The NFC tables of the native encode path: the crate `tokenizers` normalizes with, so the two paths compose
 # the same text (a newer crate's tables know marks and compositions the library's do not).
 unicode-normalization-alignments = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+# The Python chat renderer ends the process group of its child: a process the child started must not hold the
+# pipe of the reader open behind its end.
+rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
 criterion = "0.8"

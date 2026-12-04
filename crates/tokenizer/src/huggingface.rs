@@ -55,7 +55,6 @@ use crate::{
     eos::{load_eos_token_ids, with_tokenizer_eos},
     factory::{discover_chat_template_in_dir, processor_chat_template},
     native::{Added, AddedTokens, NativeEncoder},
-    python_chat::PythonChatRenderer,
     token_text::TokenTextTable,
     traits::{
         append_step_text, AppendedStep, ChatTemplateOutput, DecodeStep, Decoder, EncodeJob,
@@ -2335,6 +2334,9 @@ impl HuggingFaceTokenizer {
         params: ChatTemplateParams,
         assistant_prefix: Option<&str>,
     ) -> Result<ChatTemplateOutput> {
+        if let Some(renderer) = self.chat_template.python_chat_renderer() {
+            return renderer.render(&messages, params, assistant_prefix);
+        }
         // The Jinja and GLM renderers say whether they continued the final
         // message or appended its text after the generation prompt; their
         // header is the flag they rendered under (the template's
@@ -3681,6 +3683,11 @@ impl TokenizerTrait for HuggingFaceTokenizer {
         messages: &[serde_json::Value],
         params: ChatTemplateParams,
     ) -> Result<String> {
+        if let Some(renderer) = self.chat_template.python_chat_renderer() {
+            return renderer
+                .render(messages, params, None)
+                .map(|output| output.text);
+        }
         match self.renderer {
             Renderer::Jinja if !self.chat_template.marked() => self
                 .apply_jinja(Cow::Borrowed(messages), params)
@@ -3696,14 +3703,6 @@ impl TokenizerTrait for HuggingFaceTokenizer {
                 .render_marked(messages, params)
                 .map(|(marked, _)| marks::strip(&marked).into_owned()),
         }
-    }
-
-    fn python_chat_renderer(&self) -> Option<&PythonChatRenderer> {
-        self.chat_template.python_chat_renderer()
-    }
-
-    fn python_chat_startup_failed(&self) -> bool {
-        self.chat_template.python_chat_startup_failed()
     }
 
     fn apply_chat_template_with_encoding(

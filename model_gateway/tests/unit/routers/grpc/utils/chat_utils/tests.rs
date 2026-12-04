@@ -1473,6 +1473,39 @@ fn a_control_the_template_never_reads_is_not_handed_to_it() {
     assert!(!unread.contains_key(RESPONSE_FORMAT_KEY));
 }
 
+/// A renderer that does not read `reasoning_effort` (here a template that never
+/// names it) is handed the request's explicit entry as written, and never the
+/// request-level effort.
+#[test]
+fn a_renderer_that_does_not_read_the_effort_is_handed_the_explicit_entry_alone() {
+    let mut tokenizer =
+        llm_tokenizer::TiktokenTokenizer::new(llm_tokenizer::TiktokenModel::Cl100kBase).unwrap();
+    tokenizer
+        .set_chat_template("{% for m in messages %}{{ m.content }}{% endfor %}".to_string())
+        .unwrap();
+    assert!(!tokenizer.template_reads(REASONING_EFFORT_KEY));
+    let prepared = |request: &ChatCompletionRequest| {
+        prepare_chat_template(
+            request,
+            &tokenizer,
+            None,
+            MediaPartOrder::MediaFirst,
+            ProviderProfile::for_model(&request.model),
+            &CallTurns::default,
+            &|| false,
+        )
+        .unwrap()
+        .kwargs
+    };
+    let mut request = effort_request(Some("high"));
+    assert!(!prepared(&request).contains_key(REASONING_EFFORT_KEY));
+    request.chat_template_kwargs = Some(HashMap::from([(
+        REASONING_EFFORT_KEY.to_string(),
+        json!("low"),
+    )]));
+    assert_eq!(prepared(&request)[REASONING_EFFORT_KEY], json!("low"));
+}
+
 fn thinking_request(thinking: Value, reasoning_effort: Option<&str>) -> ChatCompletionRequest {
     let mut request = effort_request(reasoning_effort);
     request.thinking = Some(serde_json::from_value(thinking).expect("thinking param"));

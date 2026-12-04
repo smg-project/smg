@@ -14,16 +14,19 @@
 //!
 //! A table is compiled once per model and tokenizer: a tokenizer registered anew under the model
 //! compiles again. What stops a compile is kept with the model and logged once, and is the reason
-//! a request naming `hf` for the model is refused.
+//! a request naming `hf` for the model is refused. A table whose probe a renderer could not render
+//! for a reason that passes ([`TemplateFailure::is_transient`]) serves its request and is not
+//! kept: the next request compiles again.
 
 use std::{
+    cell::Cell,
     collections::HashMap,
     sync::{Arc, Weak},
 };
 
 use chrono::{DateTime, Utc};
 use llm_tokenizer::{
-    chat_template::{ChatTemplateContentFormat, ChatTemplateParams},
+    chat_template::{ChatTemplateContentFormat, ChatTemplateParams, TemplateFailure},
     registry::TokenizerRegistry,
     traits::Tokenizer,
 };
@@ -119,7 +122,9 @@ impl Templates {
                 return entry.table.clone();
             }
         }
-        let table = compile(model, tokenizer.as_ref()).map(Arc::new);
+        let compiled = compile(model, tokenizer.as_ref());
+        let kept = !matches!(compiled, Ok((_, true)));
+        let table = compiled.map(|(format, _)| Arc::new(format));
         match &table {
             Ok(format) => info!(
                 model,
@@ -129,20 +134,23 @@ impl Templates {
             ),
             Err(why) => info!(model, why, "the response_template compiles into no table"),
         }
-        self.compiled.write().insert(
-            model.to_string(),
-            Entry {
-                tokenizer: current,
-                table: table.clone(),
-            },
-        );
+        if kept {
+            self.compiled.write().insert(
+                model.to_string(),
+                Entry {
+                    tokenizer: current,
+                    table: table.clone(),
+                },
+            );
+        }
         table
     }
 }
 
 /// The table `tokenizer`'s response template compiles into, with the layout its chat template
-/// gives and the vocabulary's marker tokens.
-fn compile(model: &str, tokenizer: &dyn Tokenizer) -> Result<Format, String> {
+/// gives and the vocabulary's marker tokens; and whether a rendering of the probe failed for a
+/// reason that passes, so that the table is not to be kept.
+fn compile(model: &str, tokenizer: &dyn Tokenizer) -> Result<(Format, bool), String> {
     let raw = tokenizer
         .response_template()
         .ok_or_else(|| "the tokenizer config has no response_template".to_string())?;
@@ -157,7 +165,11 @@ fn compile(model: &str, tokenizer: &dyn Tokenizer) -> Result<Format, String> {
     let stops = stop_texts(tokenizer);
     let stops: Vec<&str> = stops.iter().map(String::as_str).collect();
     let compiled = to_symphony::compile(&template, &stops).map_err(|e| e.to_string())?;
-    let format = match layout::learn(&compiled.format, &stops, |case| render(tokenizer, case)) {
+    let transient = Cell::new(false);
+    let learned = layout::learn(&compiled.format, &stops, |case| {
+        render(tokenizer, case, &transient)
+    });
+    let format = match learned {
         Ok(learned) => learned.apply(compiled.format),
         Err(why) => {
             info!(
@@ -169,14 +181,18 @@ fn compile(model: &str, tokenizer: &dyn Tokenizer) -> Result<Format, String> {
             compiled.format
         }
     };
-    Ok(format.marker_tokens(token_texts(tokenizer)))
+    Ok((
+        format.marker_tokens(token_texts(tokenizer)),
+        transient.get(),
+    ))
 }
 
 /// The probe's conversation `case` as the tokenizer's chat template renders it, with the probe's
-/// tools; `None` where the template raises. The messages' text takes the content format the
-/// template reads, as a request's does; the clock is pinned, so a template that writes the date
-/// writes the same one in every rendering.
-fn render(tokenizer: &dyn Tokenizer, case: Case) -> Option<String> {
+/// tools; `None` where the template raises, or where the renderer fails for a reason that passes,
+/// which `transient` notes. The messages' text takes the content format the template reads, as a
+/// request's does; the clock is pinned, so a template that writes the date writes the same one in
+/// every rendering.
+fn render(tokenizer: &dyn Tokenizer, case: Case, transient: &Cell<bool>) -> Option<String> {
     let mut messages = case.messages();
     if tokenizer.chat_template_content_format_for_request(true) == ChatTemplateContentFormat::OpenAI
     {
@@ -195,9 +211,15 @@ fn render(tokenizer: &dyn Tokenizer, case: Case) -> Option<String> {
         now: Some(DateTime::<Utc>::UNIX_EPOCH.fixed_offset()),
         ..ChatTemplateParams::default()
     };
-    tokenizer
-        .apply_chat_template(messages.as_array()?, params)
-        .ok()
+    match tokenizer.apply_chat_template(messages.as_array()?, params) {
+        Ok(text) => Some(text),
+        Err(error) => {
+            if TemplateFailure::is_transient(&error) {
+                transient.set(true);
+            }
+            None
+        }
+    }
 }
 
 /// Whether a JSON value holds a float anywhere: serde_json and Python can read one differently,

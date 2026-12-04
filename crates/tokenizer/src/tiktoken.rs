@@ -41,7 +41,6 @@ use crate::{
     factory::{discover_chat_template_in_dir, processor_chat_template, Readings},
     kimi_k2_tokenizer,
     native::{Added, AddedTokens, NativeEncoder},
-    python_chat::PythonChatRenderer,
     tekken,
     traits::{
         past_emitted, ChatTemplateOutput, DecodeStep, Decoder, EncodeJob, Encoder, Encoding,
@@ -1900,16 +1899,13 @@ impl TokenizerTrait for TiktokenTokenizer {
         messages: &[serde_json::Value],
         params: ChatTemplateParams,
     ) -> Result<String> {
+        if let Some(renderer) = self.chat_template.python_chat_renderer() {
+            return renderer
+                .render(messages, params, None)
+                .map(|output| output.text);
+        }
         self.apply_with_continuation(messages, params)
             .map(|(text, _)| text)
-    }
-
-    fn python_chat_renderer(&self) -> Option<&PythonChatRenderer> {
-        self.chat_template.python_chat_renderer()
-    }
-
-    fn python_chat_startup_failed(&self) -> bool {
-        self.chat_template.python_chat_startup_failed()
     }
 
     fn apply_chat_template_with_encoding(
@@ -1918,6 +1914,9 @@ impl TokenizerTrait for TiktokenTokenizer {
         params: ChatTemplateParams,
         assistant_prefix: Option<&str>,
     ) -> Result<ChatTemplateOutput> {
+        if let Some(renderer) = self.chat_template.python_chat_renderer() {
+            return renderer.render(messages, params, assistant_prefix);
+        }
         let Renderer::KimiXtml(model) = self.renderer else {
             // A marked template (see `controls`): the prompt is encoded by
             // segments, so that a control spelling typed in a message stays

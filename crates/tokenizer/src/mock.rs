@@ -1,13 +1,19 @@
 //! Mock tokenizer implementation for testing
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+};
 
 use anyhow::Result;
 
 use crate::{
     chat_template::{
-        ChatTemplateContentFormat, ChatTemplateParams, ChatTemplateProcessor, ThinkingKeyName,
-        ThinkingToggle,
+        ChatTemplateContentFormat, ChatTemplateParams, ChatTemplateProcessor, TemplateFailure,
+        ThinkingKeyName, ThinkingToggle,
     },
     traits::{
         ChatTemplateOutput, Decoder, EncodeJob, Encoder, Encoding, PromptEncoding,
@@ -52,6 +58,8 @@ pub struct MockTokenizer {
     response_template: Option<serde_json::Value>,
     /// When set, `apply_chat_template` renders with this template, as a checkpoint's would.
     chat_template: Option<ChatTemplateProcessor>,
+    /// The template calls left that fail as a renderer with no free process does.
+    transient_template_failures: AtomicUsize,
 }
 
 impl Default for MockTokenizer {
@@ -118,7 +126,15 @@ impl MockTokenizer {
             json_chat_template: false,
             response_template: None,
             chat_template: None,
+            transient_template_failures: AtomicUsize::new(0),
         }
+    }
+
+    /// Make the first `n` template calls fail as a renderer with no free process does (a
+    /// transient [`TemplateFailure`]); every later one renders.
+    pub fn with_transient_template_failures(self, n: usize) -> Self {
+        self.transient_template_failures.store(n, Ordering::Relaxed);
+        self
     }
 
     /// Make `apply_chat_template_with_encoding` return `ids` as a deferred
@@ -352,6 +368,15 @@ impl TokenizerTrait for MockTokenizer {
         messages: &[serde_json::Value],
         params: ChatTemplateParams,
     ) -> Result<String> {
+        if self
+            .transient_template_failures
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Err(TemplateFailure::transient("the renderer has no free process").into());
+        }
         if let Some(processor) = &self.chat_template {
             return processor.apply_chat_template(messages, params);
         }
