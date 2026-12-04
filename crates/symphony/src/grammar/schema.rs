@@ -127,6 +127,12 @@ pub(super) fn joined_nodes(pairs: &[(usize, bool)]) -> usize {
     starts + or + optional
 }
 
+/// How many nodes the pairs of one object may take once [`joined`] has copied each into the
+/// starts before it, the objects below them included: an object of objects would multiply the
+/// copies at every level. A builder counts them first ([`joined_nodes`]) and past the bound
+/// writes the open form it writes for a schema without properties.
+pub(super) const NODES: usize = 4_096;
+
 /// The schema's own keyword, or its `$ref` target's: a `$ref` lends its target's keywords, and
 /// the property's own win, as in JSON Schema 2020-12.
 pub(super) fn keyword<'a>(

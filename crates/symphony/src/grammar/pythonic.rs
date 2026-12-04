@@ -23,7 +23,7 @@ use openai_protocol::common::Tool;
 use serde_json::{json, Value};
 
 use super::{
-    schema::{joined, keyword, shape, Definitions},
+    schema::{joined, joined_nodes, keyword, shape, Definitions, NODES},
     words, CallMarkers, Count, Grammar, Tag,
 };
 use crate::{
@@ -198,7 +198,8 @@ fn arguments(parameters: &Value, values: Values) -> Grammar {
 
 /// The pairs the tool's schema asks for, joined by `, `: every pair the schema requires, and
 /// each other pair optional, the comma between two present pairs only ([`joined`]). None where
-/// the schema has no properties.
+/// the schema has no properties, and where the joined pairs would take more nodes than
+/// [`NODES`] ([`joined_nodes`] counts them first): the call then takes the open form.
 fn pairs(parameters: &Value, values: Values, keys: Keys) -> Option<Grammar> {
     let properties = parameters
         .get("properties")
@@ -219,7 +220,11 @@ fn pairs(parameters: &Value, values: Values, keys: Keys) -> Option<Grammar> {
             )
         })
         .collect();
-    Some(joined(&pairs, ", "))
+    let weights: Vec<(usize, bool)> = pairs
+        .iter()
+        .map(|(pair, required)| (pair.nodes(), *required))
+        .collect();
+    (joined_nodes(&weights) <= NODES).then(|| joined(&pairs, ", "))
 }
 
 /// One pair: the key as the syntax writes it, and the value the property's schema pins. Where
@@ -394,6 +399,45 @@ mod tests {
         formats,
         testing::{tool, weather_tools},
     };
+
+    #[test]
+    fn pairs_past_the_node_bound_take_the_open_form() {
+        // `count` optional strings and no required one: the joined pairs fit the bound up to a
+        // count and take the open form from the next one on, in a call and in a dict alike.
+        let schema = |count: usize| {
+            let properties: serde_json::Map<String, Value> = (0..count)
+                .map(|at| (format!("p{at}"), value!({"type": "string"})))
+                .collect();
+            value!({"type": "object", "properties": properties})
+        };
+        let exact = |schema: &Value| {
+            let definitions = Definitions::of(schema);
+            let pairs: Vec<(Grammar, bool)> = schema["properties"]
+                .as_object()
+                .expect("properties")
+                .iter()
+                .map(|(key, property)| {
+                    let pair = argument(key, property, definitions, Values::Python, Keys::Keyword);
+                    (pair, false)
+                })
+                .collect();
+            joined(&pairs, ", ")
+        };
+        let past = (1..)
+            .find(|&count| exact(&schema(count)).nodes() > NODES)
+            .expect("a count past the bound");
+        assert_eq!(past, 37);
+        let under = schema(past - 1);
+        assert_eq!(
+            arguments(&under, Values::Python).to_json(),
+            exact(&under).to_json()
+        );
+        assert!(pairs(&under, Values::Python, Keys::Dict).is_some());
+        let grammar = arguments(&schema(past), Values::Python);
+        assert!(grammar.nodes() <= NODES, "{} nodes", grammar.nodes());
+        assert_eq!(grammar.to_json(), any_arguments().to_json());
+        assert!(pairs(&schema(past), Values::Python, Keys::Dict).is_none());
+    }
 
     fn python_string_json() -> Value {
         value!({"type": "regex", "pattern": r#""([^"\\]|\\.)*"|'([^'\\]|\\.)*'"#})

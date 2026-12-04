@@ -343,7 +343,8 @@ impl<'l> Parameters<'l> {
     /// the separator between two. `None` when the tag does not read back a key the schema
     /// requires, or, for a tag the stop ends (`limited`), a value with no text after it, which an
     /// engine could not end. A schema without properties takes any parameters, at most one in a
-    /// tag the stop ends.
+    /// tag the stop ends, and so does one whose pairs, joined, would take more nodes than
+    /// [`schema::NODES`].
     fn of_tool(
         &self,
         shape: &CallShape,
@@ -358,12 +359,7 @@ impl<'l> Parameters<'l> {
             .and_then(Value::as_object)
             .filter(|properties| !properties.is_empty());
         let Some(properties) = properties else {
-            let any = sequence(vec![any_parameter(layout, values)?, text(self.terminator)]);
-            if limited {
-                return Some(Grammar::Optional(Box::new(any)));
-            }
-            let more = Grammar::Star(Box::new(sequence(vec![text(self.separator), any.clone()])));
-            return Some(Grammar::Optional(Box::new(sequence(vec![any, more]))));
+            return self.any(layout, values, limited);
         };
         let required: Vec<&str> = parameters
             .get("required")
@@ -387,7 +383,26 @@ impl<'l> Parameters<'l> {
             let value = values.of(property, definitions);
             pairs.push((sequence(vec![text(&before), value, text(&after)]), required));
         }
+        if !self.separator.is_empty() {
+            let weights: Vec<(usize, bool)> = pairs
+                .iter()
+                .map(|(pair, required)| (pair.nodes(), *required))
+                .collect();
+            if schema::joined_nodes(&weights) > schema::NODES {
+                return self.any(layout, values, limited);
+            }
+        }
         Some(self.joined(pairs))
+    }
+
+    /// Any parameters, as the layout writes them: at most one in a tag the stop ends (`limited`).
+    fn any(&self, layout: &Layout, values: &Values, limited: bool) -> Option<Grammar> {
+        let any = sequence(vec![any_parameter(layout, values)?, text(self.terminator)]);
+        if limited {
+            return Some(Grammar::Optional(Box::new(any)));
+        }
+        let more = Grammar::Star(Box::new(sequence(vec![text(self.separator), any.clone()])));
+        Some(Grammar::Optional(Box::new(sequence(vec![any, more]))))
     }
 
     /// `pairs` one after another, the separator between two present ones.
@@ -1198,6 +1213,56 @@ mod tests {
             ]})
         );
         assert_eq!(payload(&format, &[f()], options(false, false)), None);
+    }
+
+    #[test]
+    fn parameters_past_the_node_bound_take_the_open_form() {
+        // `count` optional strings and no required one, in a layout that writes a separator
+        // between two parameters: the joined parameters fit the bound up to a count, and from the
+        // next one on the tag is the one a schema without properties has.
+        let format = stopped().with_layout(stopped_layout());
+        let strings = |count: usize| {
+            let properties: serde_json::Map<String, Value> = (0..count)
+                .map(|at| (format!("p{at}"), value!({"type": "string"})))
+                .collect();
+            value!({"type": "object", "properties": properties})
+        };
+        // Each parameter as the layout writes it, a space between two present ones.
+        let string = Grammar::AnyText {
+            excludes: ["</k>", "<k ", "[e]", "[s]"].map(String::from).into(),
+        };
+        let exact = |parameters: &Value| {
+            let pairs: Vec<(Grammar, bool)> = parameters["properties"]
+                .as_object()
+                .expect("properties")
+                .keys()
+                .map(|key| {
+                    let pair = sequence(vec![
+                        text(&format!("<k {key}>")),
+                        string.clone(),
+                        text("</k>"),
+                    ]);
+                    (pair, false)
+                })
+                .collect();
+            schema::joined(&pairs, " ")
+        };
+        let past = (1..)
+            .find(|&count| exact(&strings(count)).nodes() > schema::NODES)
+            .expect("a count past the bound");
+        assert_eq!(past, 34);
+        let one_call = options(true, true);
+        let under = payload(&format, &[tool("f", strings(past - 1))], one_call).expect("a tag");
+        assert_eq!(
+            under["format"]["tags"][0]["content"],
+            exact(&strings(past - 1)).to_json()
+        );
+        let open = payload(&format, &[tool("f", value!({"type": "object"}))], one_call);
+        assert!(open.is_some());
+        assert_eq!(
+            payload(&format, &[tool("f", strings(past))], one_call),
+            open
+        );
     }
 
     #[test]
