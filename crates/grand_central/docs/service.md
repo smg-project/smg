@@ -1631,6 +1631,11 @@ With the `follower` feature, a host can keep a copy of the controller's worker r
 - `Watcher::new(store, objects)` takes the store and the host's `Objects`, and the watcher writes each row through them.
   So a change's worker object stands when the event that told it returns, and a snapshot's rows stand when its last page does.
 
+- A snapshot that names a worker's address under another id hands the address over at that row's write: the old object leaves as the new one is put.
+  So a model of two workers or more keeps one in the host's registry through the snapshot of a controller started anew.
+
+- A model of one worker stands with none between that worker's two writes of the registry.
+
 - Use `Watcher::open_on(&link)` to take the snapshot and the changes that follow it over the link's channel.
 
 - A watch tells every row, also one that names another gateway as the one that dials it.

@@ -464,9 +464,11 @@ fn a_holder_reads_a_rows_reach_by_its_record_and_by_its_object() {
 }
 
 /// A cut laid whole reads every row once: one write of each kind went
-/// around the holder ahead of it. The objects of
-/// the rows that went leave first, then each row that does not stand as
-/// its object was built is laid again.
+/// around the holder ahead of it. The object of a row that went and left
+/// its address to no row leaves first, then each row that does not stand
+/// as its object was built is laid again. A row that went whose address
+/// a row of the cut takes leaves at that row's lay: its removal is told
+/// right ahead of that row's registration.
 /// A row only a status write touched keeps the very object, and takes
 /// the cut's status. A
 /// registration refreshed with equal facts moved its revision and is
@@ -535,10 +537,15 @@ fn a_cut_laid_whole_drops_the_rows_that_went_and_lays_the_moved_rows_again() {
     // The cut's one status that moved, E's, is told behind the lays.
     let mut told = replica.told();
     assert_eq!(told.pop(), Some(("status", e)));
-    let left: HashSet<_> = told.iter().take(2).cloned().collect();
-    assert_eq!(left, HashSet::from([("removed", a), ("removed", c)]));
-    let laid: HashSet<_> = told.iter().skip(2).cloned().collect();
+    // A left its address to no row: its object leaves first. C's old life
+    // leaves at its next life's put, right ahead of that registration.
+    assert_eq!(told.first(), Some(&("removed", a)));
+    let handed = told.iter().position(|word| *word == ("removed", c.clone()));
+    let handed = handed.expect("C's old life leaves");
+    assert_eq!(told.get(handed + 1), Some(&("registered", c_next.clone())));
+    let laid: HashSet<_> = told.iter().skip(1).cloned().collect();
     let each = [
+        ("removed", c),
         ("replaced", b),
         ("registered", c_next),
         ("registered", d),
