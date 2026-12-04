@@ -103,8 +103,8 @@ impl Engine {
     /// runs ahead of this call, and finds the binding itself where a
     /// document's bindings differ in that word
     /// ([`Self::rows_stand_under`], [`Self::pair_rows_stand`]). A pair's
-    /// side shadows asked of the request find it by the table too
-    /// ([`Self::pair_shadow_of`]). `lending` is the pass's room for the
+    /// side shadows look nothing up: they read the place the decision
+    /// kept ([`Self::shadow_found`]). `lending` is the pass's room for the
     /// word's span, empty as it comes: the word stands until the pass lets
     /// what is written there end. A request whose binding lists no label
     /// is lent its binding all the same, and takes no road: this lookup is

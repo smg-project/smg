@@ -5034,6 +5034,11 @@ impl InProcess {
     /// again: where a session stands on the host's link, and behind the
     /// pause of an ask that had no answer (`Asked::place`, under the
     /// feature `follower`).
+    ///
+    /// A ticket the host took for a request its controller gave no
+    /// answer (`Asked::place`) waits here as well. No controller tells
+    /// its turn: its wait ends for an ask to make again, at the
+    /// admission's longest wait, or at the close.
     pub fn turn(&'static self, ticket: Ticket) -> impl Future<Output = Turn> {
         self.turn_of(ticket.id)
     }
@@ -5080,7 +5085,8 @@ impl InProcess {
     /// refuses. It is written under a document that turns an admission
     /// on, and wherever the close ended a ticket. A close that ended none
     /// under a document with no admission is silent. The line counts a
-    /// controller's tickets with the engine's own.
+    /// controller's tickets with the engine's own, and the tickets of
+    /// requests whose ask got no answer.
     pub fn close_admission(&self) {
         self.close_tickets();
     }

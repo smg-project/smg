@@ -362,8 +362,7 @@ A pair's sides ask the shadows of the binding its request takes, and each word i
 An encode request's pair asks the same way, right behind its pass.
 A decode decided after its prefill asks the decode side's shadow of the binding its own call's request takes, as the call finds its decode profile.
 Where none of them takes that request, it asks the shadow of the first, which the call runs under.
-One lookup finds that binding, by the request, under a document one of whose pair bindings names a shadow beside such a field.
-Under any other document one test says so, and the lookup of the model alone answers as before.
+Each of those decisions hands its sides' shadows the place of the binding it ran under: no lookup stands beside the decision's own, under any document.
 A side's shadow that reads who holds a prompt is refused there, and so is one that reads the hash ring, each at the side's own path under the binding's `shadow` and in words that name the binding's plan.
 
 Every host refuses these things beside such a field, on a binding of either plan.
@@ -4199,11 +4198,16 @@ Where an encode request carries an item, its encoders meet its runtime and its m
 With no item its pair is held as a pair's own.
 The controller's count passes over a worker a demand leaves out, as a gateway's own process does.
 
+The placing call's frame states the size of its request's body in tokens **[built]** (`DecideRequest.body_tokens`), over a session of any protocol.
+A limit of tokens charges that size where the controller counts the request, and nothing else reads it: a decision places by the prompt's count, as before the field.
+A request that states none is charged one request and no token.
+So is one that a handle asks by itself: such an ask states no size.
+
 A frame that demands vision is held to the workers that take images.
 A registration states that bit (`WorkerSpec.vision`) **[built]**, the log's row tells it, and the handle sends that part as it sends any other.
-A shed keeps its demand's stage through the handle, and five names of the engine's own: `binding`, `target-worker`, `decode-later`, `profile-override` and `admission`.
+A shed keeps its demand's stage through the handle, and six names of the engine's own: `binding`, `target-worker`, `decode-later`, `profile-override`, `admission` and `admission-limit`.
 An encode request's later decode is declined under the third, and a request that names a profile its binding cannot take under the fourth.
-An admission sheds a request at its cap under the fifth.
+An admission sheds a request at its cap under the fifth, and a limit of its admission refuses one under the sixth.
 Any other stage reads `controller` there.
 So do the encode pass's own stages, which name the shed of an encode request whose demand no encoder meets.
 `wires` and `vision` also name the controller's own shed of a gateway's reach and of an encode request's media, as they do in process.
@@ -4686,12 +4690,13 @@ gateway                                           controller (leader)
 - When no answer comes in time (no credit on the stream, a change of leader, the controller gone), the gateway decides by itself with the same engine, under the document the controller pushed, over the worker list it follows (decision 6).
   That list stops changing while the controller is gone.
   A request that holds a ticket of its controller's admission keeps the ticket there, and asks again.
+  A first ask of a band that the document in force holds under `enforce` waits on a ticket of the gateway's own, and asks again too.
 
 - A controller that starts again holds no record of its run before.
   Its discovery registers its workers again, each ready at its registration's end (section 10.3).
   A gateway that followed the run before takes that list in place of the one it held once the list is proven (section 10.3), and not before.
   Until then the new leader holds the gateway's watch at its start, open and silent.
-  From the first watch it holds so, it answers each ask `Busy` with no reason, and the gateway decides by itself over the list it kept, as where no answer comes in time.
+  From the first watch it holds so, it answers each ask `Busy` with no reason, and the gateway decides by itself over the list it kept, or holds the request, as where no answer comes in time.
   A watch that asks for a snapshot is not held.
   Nor is a watch of this run that fell behind the leader's log: it starts again at once, and the leader goes on deciding.
   A worker that a control call registered is gone until it is registered again.
@@ -4699,7 +4704,7 @@ gateway                                           controller (leader)
 
 - A controller that holds no document decides nothing: it has no source, its spec store is empty, or its start's document waits for its first lead.
   It answers each ask `Busy` with no reason, and the gateway decides the request by itself, under its own start's document.
-  A request that holds a ticket asks again instead, as above.
+  A request that holds a ticket asks again instead, and so does a first ask of a band that document holds, as above.
   A shed is a document's word, and such a controller sheds nothing.
 
 - Open: where a gateway under a controller gets a worker's API key.
@@ -4715,7 +4720,8 @@ The gateway waits 5 ms for the answer: one constant, and no option.
 An ask that states its controller's ticket waits as long as that ticket has left.
 It takes the first of the answer's targets it can send to, and the request's dispatch and its end then go to the controller on `Session`, as the reports of the answer's lease.
 Where no session stands, where no answer comes in time, or where none of the targets holds, the gateway's own engine decides the request over the followed list, under the document in force on that engine (the last one its controller pushed, else its start's).
-A request that states its controller's ticket is the one exception: with no answer it keeps the ticket, waits on it and asks again.
+A request that states its controller's ticket is an exception: with no answer it keeps the ticket, waits on it and asks again.
+A first ask of a band that this document holds under `enforce` is another: it waits on a ticket of the gateway's own, and asks again.
 Decided so under a session that stands, the request tells the controller its end as above, and no dispatch.
 With no session it tells nothing.
 Every answer is placed by the route's own selection, handed the answer (`placement::OwnPlacer::select_single_of`), over the model's list as it stands behind the wait.

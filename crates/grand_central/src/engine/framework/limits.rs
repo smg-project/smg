@@ -792,6 +792,11 @@ pub(crate) fn judge(
         now,
     };
     let mut longest = Wait::None;
+    debug_assert_eq!(
+        enforces,
+        limits.iter().any(Limit::enforces),
+        "the list's word"
+    );
     let passed = !enforces || enforced(limits, ask, &mut longest);
     for limit in limits.iter().filter(|limit| !limit.enforces) {
         if passed {

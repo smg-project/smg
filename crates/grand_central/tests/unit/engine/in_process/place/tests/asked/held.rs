@@ -6,7 +6,9 @@
 //! cover the pause of an ask that named no time, and a turn told between
 //! two waits. They cover the wait of an ask that states a ticket, and the
 //! ticket of a queue that nobody places. They cover the hold a host lends
-//! its asks, which keeps a ticket that an ask's answer bears again.
+//! its asks, which keeps a ticket that an ask's answer bears again. They
+//! cover the host's own ticket too, which a request of a held band waits
+//! on where its first ask gets no answer.
 
 use serde_json::json;
 
@@ -29,6 +31,8 @@ const TICKET: u64 = (3 << 32) | 1;
 const LEFT: Duration = Duration::from_secs(30);
 /// The one second the host's own admission draws a refusal's hint from.
 const HINT: u16 = 7;
+/// The highest band the host's own admission holds.
+const TOP: i32 = 9;
 
 /// An engine whose host said that it holds requests, which decides by
 /// turns where it decides itself. With `own` its document names an
@@ -39,6 +43,7 @@ fn holding(own: bool) -> InProcess {
         let written = json!({
             "enabled": true,
             "mode": "enforce",
+            "priority": { "max": TOP },
             "lines": [{ "used": { "sent.requests": 1 }, "capacity": 64 }],
             "queue_timeout_ms": 1000,
             "queue_size": 8,
@@ -383,7 +388,8 @@ async fn a_shed_answered_to_a_stated_ticket_gives_it_up_by_name() {
 /// given up so is given up by name, since no request of the host waits on
 /// its ticket. The ticket the ask stated leaves the file with it. The one
 /// word names the queue's ticket, whether that is the stated one again or
-/// another number in its place.
+/// another number in its place. A queue under a number of the host's own
+/// kind names no controller's ticket, and no word is said of it.
 #[tokio::test(start_paused = true)]
 async fn a_queue_the_hosts_engine_declines_is_given_up_with_the_stated_ticket() {
     let mut peer = Peer::speaking(8, 3);
@@ -430,6 +436,13 @@ async fn a_queue_the_hosts_engine_declines_is_given_up_with_the_stated_ticket() 
         assert!(silent(&mut peer), "one word: the queue's");
         assert!(host.engine.asked_waiter(first).is_none(), "on file no more");
     }
+    // A number that bears the bit of a host's own ids and the bit of a
+    // ticket this file mints.
+    let own_kind = queued(LeaseId::OWN | (1 << 62) | 7);
+    let fits = stating(open, None);
+    let (_, asked) = host.asked_beside(&mut peer, &fits, own_kind, None).await;
+    assert_eq!(asked.place(&stating(turned, None)).err(), own);
+    assert!(silent(&mut peer), "no controller minted that number");
 }
 
 /// A turn can cross the word that gives its ticket up. The link remembers
@@ -1300,4 +1313,232 @@ async fn the_upkeep_drops_a_ticket_nobody_waited_on() {
         .asked_swept(waited + DISPATCH_TTL + Duration::from_secs(1));
     assert_eq!(host.engine.turn(ticket).await, Turn::Now, "on file no more");
     assert!(silent(&mut peer), "no word is said of it");
+}
+
+/// What the host reads of `request` where its ask gets no answer: its
+/// controller says that it is busy. The frame states no ticket of the
+/// host's own.
+async fn unanswered<'a>(
+    host: &Host,
+    peer: &mut Peer,
+    request: &PlaceRequest<'a>,
+) -> Result<Placement<'a>, Unplaced> {
+    let busy = Answer::Busy(proto::Busy::default());
+    let (sent, asked) = host.asked_beside(peer, request, busy, None).await;
+    assert_eq!(
+        sent.ticket, None,
+        "a ticket of the host's own crosses no wire"
+    );
+    asked.place(request)
+}
+
+/// The host's own ticket for `request`, whose ask gets no answer.
+async fn own_ticket(host: &Host, peer: &mut Peer, request: &PlaceRequest<'_>) -> Ticket {
+    let answered = unanswered(host, peer, request).await.map(|_| ());
+    let Err(Unplaced::Held(ticket)) = answered else {
+        panic!("the host's own document holds the band: {answered:?}");
+    };
+    assert_ne!(ticket.id & LeaseId::OWN, 0, "a number of the host's own");
+    ticket
+}
+
+/// A request of a band the host's own document holds is not placed by the
+/// host where its first ask gets no answer: only its controller places
+/// it. It waits on a ticket of the host's own, whatever the admission's
+/// lines read. No controller tells that ticket's turn. Behind a refusal
+/// that names no time it would ask again a second on, which is the
+/// admission's longest wait here: it ends there, with the admission's
+/// retry hint, and no word of it crosses the wire.
+#[tokio::test(start_paused = true)]
+async fn a_first_ask_with_no_answer_waits_on_the_hosts_own_ticket() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(true), 2, &peer);
+    let request = host.request();
+    let ticket = own_ticket(&host, &mut peer, &request).await;
+    assert!(ticket.max_wait_micros <= 1_000_000, "the admission's wait");
+    let began = tokio::time::Instant::now();
+    let waited = Turn::Waited {
+        retry_after_secs: HINT,
+    };
+    assert_eq!(host.engine.turn(ticket).await, waited);
+    assert!(began.elapsed() < LEFT, "the admission's longest wait");
+    assert!(silent(&mut peer), "no word of the host's own ticket");
+    assert_eq!(host.engine.turn(ticket).await, Turn::Now, "on file no more");
+}
+
+/// The admission's cap bounds the host's own tickets, and the host's
+/// close ends them. A request over the cap is shed under the admission's
+/// name, until a ticket given up frees its place. One behind the close
+/// is shed under the close's name. The close's line counts the tickets
+/// it ended, and the controller is told of none.
+#[tokio::test(start_paused = true)]
+async fn the_hosts_own_tickets_keep_the_admissions_cap_and_end_at_its_close() {
+    // A window for each ask of the case: an ask with no credit sends none.
+    let mut peer = Peer::speaking(16, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(true), 2, &peer);
+    let request = host.request();
+    let mut waits = Vec::new();
+    for _ in 0..8 {
+        waits.push(own_ticket(&host, &mut peer, &request).await);
+    }
+    let shed = |reason, emptied_by| Unplaced::Shed {
+        reason,
+        emptied_by,
+        retry_after_secs: HINT,
+        side: None,
+    };
+    let full = shed(ShedReason::FlowLimit, ADMISSION);
+    let refused = unanswered(&host, &mut peer, &request).await;
+    assert_eq!(refused.err(), Some(full));
+    // A ticket given up frees its place under the cap.
+    host.engine.give_up(waits[7], ReleaseReason::ClientGone);
+    waits[7] = own_ticket(&host, &mut peer, &request).await;
+
+    let line = logged(|| host.engine.close_admission());
+    assert!(line.contains("refused=8"), "the host's own tickets: {line}");
+    assert!(silent(&mut peer), "no word of the host's own tickets");
+    let closed = Turn::Closed {
+        retry_after_secs: HINT,
+    };
+    assert_eq!(host.engine.turn(waits[0]).await, closed);
+    let declined = shed(ShedReason::PolicyDeclined, ADMISSION_CLOSED);
+    let refused = unanswered(&host, &mut peer, &request).await;
+    assert_eq!(refused.err(), Some(declined));
+}
+
+/// The host decides by itself a request its own document does not hold:
+/// one of a band outside the admission's, one asked again behind a send
+/// that failed, and one its host states as asked again at one attempt.
+#[tokio::test(start_paused = true)]
+async fn a_request_the_hosts_document_does_not_hold_is_decided_by_the_host() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(true), 2, &peer);
+    let outside = PlaceRequest {
+        priority: TOP + 1,
+        ..host.request()
+    };
+    let again = PlaceRequest {
+        attempt: 1,
+        ..host.request()
+    };
+    let stated = PlaceRequest {
+        asked_again: true,
+        ..host.request()
+    };
+    for request in [outside, again, stated] {
+        let placed = unanswered(&host, &mut peer, &request).await;
+        let placement = placed.expect("the host's engine decides");
+        assert!(host.decided_itself(&placement));
+    }
+}
+
+/// A controller's answer to an ask that states the host's own ticket
+/// takes that ticket's place. Its queue waits no longer than the host's
+/// own ticket had left, and its pick is placed. The host's own ticket is
+/// on file no more in both. A host that gives its own ticket up says no
+/// word to its controller.
+#[tokio::test(start_paused = true)]
+async fn a_controllers_answer_takes_the_place_of_the_hosts_own_ticket() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(true), 2, &peer);
+    let request = host.request();
+    let own = own_ticket(&host, &mut peer, &request).await;
+    let again = PlaceRequest {
+        ticket: Some(own),
+        ..host.request()
+    };
+    let told = queued(TICKET);
+    let (sent, asked) = host.asked_beside(&mut peer, &again, told, None).await;
+    assert_eq!(sent.ticket, None, "the host's own ticket crosses no wire");
+    let answered = asked.place(&again).map(|_| ());
+    let Err(Unplaced::Held(second)) = answered else {
+        panic!("the controller's ticket: {answered:?}");
+    };
+    assert_eq!(second.id, TICKET);
+    assert_eq!(host.engine.turn(own).await, Turn::Now, "on file no more");
+    let began = tokio::time::Instant::now();
+    let ended = host.engine.turn(second).await;
+    assert!(matches!(ended, Turn::Waited { .. }), "{ended:?}");
+    assert!(began.elapsed() < LEFT, "the wait of the host's own ticket");
+    assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Abandoned));
+
+    let own = own_ticket(&host, &mut peer, &request).await;
+    host.engine.give_up(own, ReleaseReason::ClientGone);
+    assert!(silent(&mut peer), "no word of the host's own ticket");
+    assert_eq!(host.engine.turn(own).await, Turn::Now, "on file no more");
+
+    let own = own_ticket(&host, &mut peer, &request).await;
+    let again = PlaceRequest {
+        ticket: Some(own),
+        ..host.request()
+    };
+    let told = pick_of(&[host.rows[1]]);
+    let (_, asked) = host.asked(&mut peer, &again, told).await;
+    let placement = asked.place(&again).expect("the pick is placed");
+    assert_eq!(placement.profile, "controller");
+    assert!(silent(&mut peer), "no word of the host's own ticket");
+    assert_eq!(host.engine.turn(own).await, Turn::Now, "on file no more");
+}
+
+/// The host's own ticket asks again as a ticket its request kept. Behind
+/// a refusal that names a retry time its wait ends at that time, as a
+/// turn does. The ask that follows states no ticket, and waits for its
+/// answer as long as the ticket has left, whatever shorter wait its host
+/// states. So a pick that comes behind the host's own wait is taken and
+/// placed, and the ticket is on file no more.
+#[tokio::test(start_paused = true)]
+async fn the_hosts_own_ticket_asks_again_and_takes_a_late_answer() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(true), 2, &peer);
+    let request = host.request();
+    let busy = Answer::Busy(proto::Busy {
+        retry_after_micros: 500_000,
+        ..proto::Busy::default()
+    });
+    let (sent, asked) = host.asked_beside(&mut peer, &request, busy, None).await;
+    assert_eq!(sent.ticket, None);
+    let own = kept_by(asked.place(&request));
+    assert_ne!(own.id & LeaseId::OWN, 0, "a number of the host's own");
+    let began = tokio::time::Instant::now();
+    assert_eq!(host.engine.turn(own).await, Turn::Now, "it asks again");
+    let (waited, longest) = (began.elapsed(), Duration::from_secs(1));
+    assert!(
+        (WAIT..longest).contains(&waited),
+        "the retry time: {waited:?}"
+    );
+
+    let again = PlaceRequest {
+        ticket: Some(own),
+        ..host.request()
+    };
+    let budget = |sent: &proto::DecideRequest| {
+        let facts = sent.facts.as_ref().expect("the request's facts");
+        Duration::from_micros(facts.budget_micros.into())
+    };
+    let mut ask = pin!(host.ask(&again));
+    assert!(poll(ask.as_mut()).is_pending(), "the ask waits");
+    let sent = peer.requests.next().await.expect("the ask went out");
+    assert_eq!(sent.ticket, None, "the host's own ticket crosses no wire");
+    let stated = budget(&sent);
+    assert!(
+        stated > WAIT && stated <= longest,
+        "the ticket's: {stated:?}"
+    );
+    tokio::time::advance(2 * WAIT).await;
+    assert!(poll(ask.as_mut()).is_pending(), "behind its host's wait");
+    let told = pick_of(&[host.rows[1]]);
+    peer.answer(1, host.link.term_floor(), told);
+    let asked = timeout(PATIENCE, ask).await.expect("the answer is taken");
+    let placement = asked.place(&again).expect("the pick is placed");
+    assert_eq!(placement.profile, "controller");
+    assert!(
+        host.engine.asked_waiter(own.id).is_none(),
+        "on file no more"
+    );
+    assert!(silent(&mut peer), "no word of the host's own ticket");
 }

@@ -161,6 +161,10 @@ pub(crate) struct Checked {
     /// The request's hard demands (`DecideRequest.demands`); the default
     /// for a frame that states none.
     demands: Demands,
+    /// The size of the request's body in tokens
+    /// (`DecideRequest.body_tokens`), as it came; `0` for a frame that
+    /// states none.
+    body_tokens: u32,
     /// The lease whose decode side the frame asks; `0` for a frame that
     /// asks none.
     decode_of: u64,
@@ -264,6 +268,9 @@ impl Checked {
             // whose binding names a target source, and no other does.
             named: request.named_worker,
             demands,
+            // Kept as the frame states it, whatever the frame's phase: the
+            // charge of a limit of tokens reads it, and no decision does.
+            body_tokens: request.body_tokens,
             decode_of,
             ticket,
             items,
@@ -388,6 +395,15 @@ impl Checked {
     /// decision holds them as every frame's does.
     pub(crate) const fn demands(&self) -> Demands {
         self.demands
+    }
+
+    /// The size of the request's body in tokens, as its host stated it
+    /// (`DecideRequest.body_tokens`); zero for a frame that states none. A
+    /// limit of tokens charges the request by it. No decision reads it:
+    /// the size a request is placed by is its facts' own
+    /// ([`Self::facts`]).
+    pub(crate) const fn body_tokens(&self) -> u32 {
+        self.body_tokens
     }
 
     /// The keys of an encode request's items as the engine takes them, in
@@ -987,7 +1003,7 @@ pub(super) fn lease(lease: &Lease, left: Duration) -> proto::Lease {
 
 /// The answer of a request this controller does not decide, for `reason`:
 /// the gateway decides it locally at once, or asks again for a request
-/// that states a ticket. No pacing hint rides it yet: when the gateway
+/// it holds on a ticket. No pacing hint rides it yet: when the gateway
 /// asks again is its own pause's to say.
 pub(crate) fn busy(id: Vec<u8>, term: u64, reason: Reason) -> proto::DecideAnswer {
     proto::DecideAnswer {

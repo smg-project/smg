@@ -4,10 +4,12 @@
 //! kept. The spec in force gives one tenant a prefill profile of its own,
 //! and the bands over `default` another.
 //!
-//! The last two cases hold two shapes a `pd-pair` binding takes: labels of
-//! its own beside a match on the prompt's size, and a shadow for each side
-//! under a sessions rule. Each spec is checked by the gateway's own check
-//! over its own table, and pairs are placed under it.
+//! The last four cases hold four shapes a `pd-pair` binding takes: labels
+//! of its own beside a match on the prompt's size, a shadow for each side
+//! under a sessions rule, a canary's decode profile chosen by the prompt's
+//! size, and a ring on its decode side beside such a match. Each spec is
+//! checked by the gateway's own check over its own table, and pairs are
+//! placed under it.
 
 use openai_protocol::model_card::ModelCard;
 use smg_grand_central::{
@@ -249,6 +251,53 @@ async fn a_pairs_canary_by_tenants_takes_its_tenants_pairs_and_no_others() {
     }
 }
 
+/// Beside a pair's canary two `pd-pair` bindings that match on a fact of
+/// the request name a decode profile each, and the stage places a pair
+/// under such a spec. A prompt of eight token ids or more takes the first
+/// binding: its decode profile is `high`, and its canary lists one tenant
+/// and names the decode profile `own`. Every other pair takes the second
+/// binding, whose decode profile is `rest`. Both prefill sides say
+/// nothing. The table is this gateway's own (`RouterConfig::stage_table`).
+///
+/// A long prompt of the listed tenant is the canary's on its decode side.
+/// A long prompt of another tenant is decided by its own binding's decode
+/// profile, and a short prompt by the other binding's, whoever sends it.
+/// Each retry states its plan's prompt and its caller again, and reads
+/// the same.
+#[tokio::test]
+async fn a_canarys_pair_beside_two_decode_profiles_is_decided_by_its_own_binding() {
+    let bindings = format!(
+        r#"{{"match":{{"model":"*","prompt_tokens":{{"min":8}}}},
+            "plan":"pd-pair","profiles":{{"prefill":"decode","decode":"high"}},
+            "canary":{{"profiles":{{"decode":"own"}},"tenants":["{OWN_TENANT}"]}}}},
+           {{"match":{{"model":"*"}},
+            "plan":"pd-pair","profiles":{{"prefill":"decode","decode":"rest"}}}}"#
+    );
+    let own = |stages: StageRegistry| RouterConfig::default().stage_table(Some(stages));
+    let (stage, registry, said) = pair_stage_under(own, &bindings);
+    let rows = [
+        (8, Some(OWN_TENANT), "own"),
+        (8, Some("auth:other"), "high"),
+        (7, Some(OWN_TENANT), "rest"),
+        (7, None, "rest"),
+    ];
+    for (tokens, tenant, profile) in rows {
+        let mut first = pair_ctx(&registry, tenant, None, false);
+        first.state.preparation = Some(PreparationOutput::Generate {
+            original_text: None,
+            token_ids: vec![7; tokens],
+        });
+        stage.execute(&mut first).await.expect("a pair");
+        let row = format!("{tokens} token ids, {tenant:?}");
+        assert_eq!(said_since(&said), [profile], "{row}");
+
+        let plan = retained_plan(&vec![7; tokens]);
+        let mut retry = Box::new(first).into_dispatch().expect("the build");
+        stage.reselect(&mut retry, &plan).await.expect("a retry");
+        assert_eq!(said_since(&said), [profile], "{row}, the retry");
+    }
+}
+
 /// The addresses of the two prefills and of the two decodes that the cases
 /// below place a pair over.
 const PREFILLS: [&str; 2] = ["grpc://127.0.0.1:8000", "grpc://127.0.0.1:8001"];
@@ -256,15 +305,10 @@ const DECODES: [&str; 2] = ["grpc://127.0.0.1:8100", "grpc://127.0.0.1:8101"];
 
 /// Puts the spec of `text` in force on `stage`. The spec is checked as a
 /// gateway checks the one it hosts (`RouterConfig::hosted_policy`), over
-/// the gateway's own table of stages.
+/// the gateway's own table of stages ([`host_saying`] with no scorer
+/// more).
 fn host(stage: &WorkerSelectionStage, text: &str) {
-    let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
-    let config = RouterConfig::default();
-    let table = config.stage_table(None);
-    let spec = config
-        .hosted_policy(&document, &table)
-        .unwrap_or_else(|refused| panic!("the gateway's own check takes the spec: {refused}"));
-    engine_on(&stage.policy_registry, spec);
+    host_saying(stage, text, &[]);
 }
 
 /// The prefill and the decode that one pair of `tokens` token ids is
@@ -441,4 +485,148 @@ async fn a_pairs_shadows_are_counted_beside_the_sides_its_sessions_rule_places()
     for [agreed, other, rest] in unkeyed {
         assert_eq!((agreed + other, rest), (3, 0), "no key: {unkeyed:?}");
     }
+}
+
+/// Puts the spec of `text` in force on `stage`, checked as a gateway checks
+/// the one it hosts. The table is the gateway's own with one scorer more
+/// for each word of `says`: a scorer that says its word for each request it
+/// is shown ([`SaysProfile`]). What they said is handed back.
+fn host_saying(stage: &WorkerSelectionStage, text: &str, says: &[&'static str]) -> Said {
+    let said = Said::default();
+    let mut stages = StageRegistry::builtin();
+    for &word in says {
+        let heard = Arc::clone(&said);
+        let scorer = move || -> Box<dyn Scorer> { Box::new(SaysProfile(Arc::clone(&heard), word)) };
+        stages.scorer(word, scorer).expect("a free name");
+    }
+    let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
+    let config = RouterConfig::default();
+    let table = config.stage_table(Some(stages));
+    let spec = config
+        .hosted_policy(&document, &table)
+        .unwrap_or_else(|refused| panic!("the gateway's own check takes the spec: {refused}"));
+    engine_on(&stage.policy_registry, spec);
+    said
+}
+
+/// A pair stage over two prefills and two decodes of [`MODEL`], under a
+/// spec whose two `pd-pair` bindings are told apart by the prompt's size
+/// and name a canary each. Every pair is its binding's canary's. The
+/// canary of a prompt of eight token ids or more names the decode profile
+/// `long`, and the other binding's canary names `short`. Both bindings'
+/// own decode profile is `own`. Each of the three says its name.
+fn canaried_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
+    let registry = Arc::new(WorkerRegistry::new());
+    register_pd_workers(&registry, MODEL, 2);
+    let stage = round_robin_pd_stage(Arc::clone(&registry));
+    let sides = |canary: &str| {
+        format!(
+            r#""plan":"pd-pair","profiles":{{"prefill":"first","decode":"own"}},
+               "canary":{{"profiles":{{"decode":"{canary}"}},"percent":100}}"#
+        )
+    };
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{{"first":{{"pick":"round-robin"}},
+                         "own":{{"score":["own"],"pick":"best"}},
+                         "long":{{"score":["long"],"pick":"best"}},
+                         "short":{{"score":["short"],"pick":"best"}}}},
+            "bindings":[
+                {{"match":{{"model":"*","prompt_tokens":{{"min":8}}}},{long}}},
+                {{"match":{{"model":"*"}},{short}}}]}}"#,
+        long = sides("long"),
+        short = sides("short"),
+    );
+    let said = host_saying(&stage, &text, &["own", "long", "short"]);
+    (stage, registry, said)
+}
+
+/// A fact of the request chooses a canary's decode profile, through the
+/// stage. Two `pd-pair` bindings told apart by the prompt's size name a
+/// canary each, and each canary names a decode profile of its own. A pair
+/// of eight token ids is decoded by the profile of its own binding's
+/// canary, and a shorter pair by the other canary's. The bindings' own
+/// decode profile decides no pair: every pair is a canary's.
+#[tokio::test]
+async fn a_canarys_pair_is_decoded_by_the_profile_of_its_own_bindings_canary() {
+    let (stage, registry, said) = canaried_stage();
+    for (tokens, profile) in [(8, "long"), (7, "short"), (8, "long"), (7, "short")] {
+        placed_pair(&stage, &registry, tokens, None).await;
+        assert_eq!(said_since(&said), [profile], "{tokens} token ids");
+    }
+}
+
+/// A pair stage over two prefills and two decodes of [`MODEL`], under a
+/// spec whose two `pd-pair` bindings are told apart by the prompt's size.
+/// A prompt of eight token ids or more is decoded by the hash ring, from
+/// where its key stands. A pair's binding states no routing key beside
+/// such a match, so the key is a sessions rule's: both bindings state the
+/// one rule, which reads the header `x-talk` and holds no cap. Every other
+/// profile takes its workers in turn.
+fn ringed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
+    let registry = Arc::new(WorkerRegistry::new());
+    register_pd_workers(&registry, MODEL, 2);
+    let stage = round_robin_pd_stage(Arc::clone(&registry));
+    let rule = r#""sessions":{"sticky_header":"x-talk","inflight_cap":65535}"#;
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{{"headers":["x-talk"]}},
+            "profiles":{{"first":{{"pick":"round-robin"}},
+                         "second":{{"pick":"round-robin"}},
+                         "ring":{{"score":["consistent-hash"],"pick":"best"}}}},
+            "bindings":[
+                {{"match":{{"model":"*","prompt_tokens":{{"min":8}}}},"plan":"pd-pair",
+                  "profiles":{{"prefill":"first","decode":"ring"}},{rule}}},
+                {{"match":{{"model":"*"}},"plan":"pd-pair",
+                  "profiles":{{"prefill":"first","decode":"second"}},{rule}}}]}}"#
+    );
+    host(&stage, &text);
+    (stage, registry)
+}
+
+/// How many workers the pairs of `placed` took on one side: their decodes,
+/// or their prefills.
+fn workers_of(placed: &[(String, String)], decodes: bool) -> usize {
+    let side = |(prefill, decode): &(String, String)| {
+        let worker = if decodes { decode } else { prefill };
+        worker.clone()
+    };
+    let mut took: Vec<String> = placed.iter().map(side).collect();
+    took.sort_unstable();
+    took.dedup();
+    took.len()
+}
+
+/// A ring on a pair's decode side stands beside a match on the request,
+/// through the stage. Every pair here is its key's first, so both of its
+/// sides are their profiles' own. A prompt of eight token ids is decoded
+/// where its key stands on the gateway's own ring of the model: each of
+/// sixteen keys goes to the decode a lookup of that ring finds for it, and
+/// the keys take both decodes. Their prefills take both workers in turn. A
+/// shorter prompt is the other binding's, whose decode profile takes the
+/// decodes in turn whatever the key.
+#[tokio::test]
+async fn a_long_prompts_pair_is_decoded_where_its_key_stands_on_the_ring() {
+    let (stage, registry) = ringed_stage();
+    let ring = stage.policy_registry.hash_ring(&registry, MODEL);
+    let ring = ring.expect("the model's ring");
+    let mut long = Vec::new();
+    for n in 0..16 {
+        let key = format!("talk-{n}");
+        let owner = ring.find_healthy_url(&key, |url| DECODES.contains(&url));
+        let pair = placed_pair(&stage, &registry, 8, Some(key.as_str())).await;
+        assert_eq!(Some(pair.1.as_str()), owner, "the ring's decode of {key}");
+        long.push(pair);
+    }
+    assert_eq!(workers_of(&long, true), 2, "the keys' decodes: {long:?}");
+    assert_eq!(workers_of(&long, false), 2, "their prefills: {long:?}");
+
+    let mut short = Vec::new();
+    for n in 0..4 {
+        let key = format!("short-{n}");
+        let (_, decode) = placed_pair(&stage, &registry, 7, Some(key.as_str())).await;
+        short.push(decode);
+    }
+    assert_ne!(short[0], short[1], "a short prompt's decodes: {short:?}");
+    assert_eq!(short[..2], short[2..], "taken in turn: {short:?}");
 }

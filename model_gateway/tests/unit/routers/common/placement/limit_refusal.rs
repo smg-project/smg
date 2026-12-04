@@ -10,11 +10,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::http::StatusCode;
 use smg_grand_central::{
-    document::{Admission, AppliedSpec, BindingAdmission, PolicySpec},
+    document::{AppliedSpec, PolicySpec},
     engine::ADMISSION_LIMIT,
 };
 
 use super::{
+    hold::limited_spec,
     tests::{engine_on, one_pair, pairs_of, pd_registry, MODEL},
     *,
 };
@@ -164,14 +165,10 @@ fn counted(policies: &PolicyRegistry) -> [u64; 2] {
     counted_as(policies, "would-refuse")
 }
 
-/// `document` with its first binding under the admission `batch`, whose
-/// limits are `limits` as a spec writes them.
-fn limited_by(mut document: PolicySpec, limits: serde_json::Value) -> AppliedSpec {
-    let limits = serde_json::json!({ "enabled": true, "limits": limits });
-    let limits: Admission = serde_json::from_value(limits).expect("an admission");
-    document.admissions.insert("batch".to_owned(), limits);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
-    AppliedSpec::validate(&document).expect("a valid document")
+/// `document` under `limits` ([`limited_spec`]), checked as the engine
+/// takes one.
+fn limited_by(document: PolicySpec, limits: serde_json::Value) -> AppliedSpec {
+    AppliedSpec::validate(&limited_spec(document, limits)).expect("a valid document")
 }
 
 /// A gateway of one pair whose engine runs the stock pair document under

@@ -84,8 +84,9 @@ pub(super) fn decide_shadowed(
 /// ([`Trace::made_under`](crate::engine::decision::Trace::made_under)).
 /// The binding is the one the pair's decision ran under: the one that
 /// takes its model whole, and its request's own where a fact of the
-/// request chooses among the model's pair bindings
-/// ([`Engine::pair_shadow_of`]).
+/// request chooses among the model's pair bindings. That decision kept
+/// the binding's place in the scratch, and the word is read there: no
+/// binding is found again ([`Engine::shadow_found`]).
 ///
 /// A side that is due is decided once more by its shadow profile
 /// ([`Engine::shadow_side`]): over the records the live decision read and
@@ -152,7 +153,7 @@ fn side_shadows<'c>(
 ) -> SidesSaid {
     let engine = own.document.spec.engine();
     let made = live.trace().made_under();
-    let word = made.and_then(|_| engine.pair_shadow_of(facts, false));
+    let word = made.and_then(|_| engine.shadow_found(scratch));
     let Some((at, ShadowRows::Sides)) = word else {
         return [None; 2];
     };
@@ -337,7 +338,8 @@ pub(super) fn decide_decode_shadowed(
 /// call refused ahead of it has no shadow. The binding is the one the
 /// call ran under: where a fact of the request chooses among the model's
 /// pair bindings, the one the call's own request takes, and the first of
-/// them where none takes it ([`Engine::pair_shadow_of`]).
+/// them where none takes it. The call kept that binding's place in the
+/// scratch, and the word is read there ([`Engine::shadow_found`]).
 ///
 /// A shadow that is due is asked once ([`Engine::shadow_decode_later`]):
 /// over the partners of the held prefill the live call read, under the
@@ -366,7 +368,7 @@ fn later_shadow(
 ) -> Option<Shadowed> {
     let engine = own.document.spec.engine();
     let made = live.trace().made_under();
-    let word = made.and_then(|_| engine.pair_shadow_of(facts, true));
+    let word = made.and_then(|_| engine.shadow_found(scratch));
     let Some((at, ShadowRows::Sides)) = word else {
         return None;
     };

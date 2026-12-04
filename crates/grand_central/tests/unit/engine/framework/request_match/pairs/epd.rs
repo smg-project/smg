@@ -453,17 +453,15 @@ fn an_epd_bindings_routing_key_beside_a_match_is_refused_and_its_shadows_stand_b
 }
 
 /// An encode request's pair asks its sides' shadows of the binding its
-/// request takes, as a pair's own request does. An `epd` binding that
-/// names a side's shadow beside a request field says the document's one
-/// word of it, and a request is answered its own binding's word,
-/// whichever of the model's `epd` bindings names the shadows. A decode
-/// call behind its prefill that no binding takes is answered by the first
-/// of them, and a first decision no binding takes has no word.
+/// request takes, as a pair's own request does: the pair's decision
+/// under an `epd` binding keeps that binding's place, and the word is
+/// read there. A request is answered its own binding's word, whichever
+/// of the model's `epd` bindings names the shadows. A decode call behind
+/// its prefill that no binding takes is answered by the first of them,
+/// and a first decision no binding takes keeps no place.
 #[cfg(feature = "in-process")]
 #[test]
 fn an_encode_requests_shadow_word_is_its_requests_bindings() {
-    use crate::engine::framework::{ShadowRows, PAIR_SHADOWS_ASKED};
-
     const SHADOW: &str = r#","shadow":{"prefill":"third","decode":"third"}"#;
     // Short prompts are decided under a binding of their own, and a
     // prompt of a size between the two is no binding's.
@@ -471,17 +469,13 @@ fn an_encode_requests_shadow_word_is_its_requests_bindings() {
     let profiles = r#"{"encode":"first","prefill":"second","decode":"second"}"#;
     let epd =
         |asks: &str, more: &str| format!(r#"{{{asks},"plan":"epd","profiles":{profiles}{more}}}"#);
-    let word = |engine: &Engine, tokens: u32, again: bool| {
-        let word = engine.pair_shadow_of(&sized("m", tokens), again);
-        word.map(|(at, rows)| (at, rows == ShadowRows::Sides))
-    };
+    let word = kept_word;
     for (named, at, [own, other]) in [
         ([SHADOW, ""], 0_u32, [4_096, 9]),
         (["", SHADOW], 1, [9, 4_096]),
     ] {
         let bindings = format!("{},{}", epd(SIZED, named[0]), epd(SHORT, named[1]));
         let engine = engine_of(&bindings);
-        assert_ne!(engine.seat_flags() & PAIR_SHADOWS_ASKED, 0, "{bindings}");
         for again in [false, true] {
             assert_eq!(word(&engine, own, again), Some((at, true)), "{at}");
             assert_eq!(word(&engine, other, again), None, "{at}");

@@ -978,7 +978,7 @@ const SESSIONS_KEY_BY_REQUEST: &str = "a sessions key chosen by a fact of the re
 ///
 /// A shadow is taken on a binding of either plan, by side. Beside each of
 /// a pair's decisions a side asks the shadow of the binding that decision
-/// ran under, its request's own ([`Engine::pair_shadow_of`]): an encode
+/// ran under, its request's own ([`Engine::decide_pair`]): an encode
 /// request's pair asks as a pair's own request does. Two stay refused
 /// there, each by the side's own path under the shadow and in words that
 /// name the binding's plan. One is a side's shadow whose profile reads who
@@ -2405,7 +2405,6 @@ impl PolicySpec {
             states_bands: stated.priorities,
             holds_requests: catalog.holds_requests(),
             states_tenants: stated.tenants,
-            counts_limits: catalog.counts_limits(),
         };
         check_admissions(self, &signal_columns, host, &mut deferred)?;
         // A binding addresses its profile by position in the built vector,
