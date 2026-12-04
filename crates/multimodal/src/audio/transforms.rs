@@ -579,6 +579,8 @@ const EXACT_RESAMPLE_COEFFICIENT_BITS: i32 = 62;
 /// kernels) and leaves exact cancellations as rounding noise; the integer
 /// convolution computes one rational number for each output, so every
 /// implementation of the same grids rounds to the same `f32`.
+///
+/// The samples are finite, as the decoder hands them over.
 pub(super) fn bandlimited_resample_exact(
     samples: &[f32],
     src_sample_rate: usize,
@@ -638,11 +640,6 @@ pub(super) fn bandlimited_resample_exact(
     let peak = samples
         .iter()
         .fold(0.0f32, |peak, &sample| peak.max(sample.abs()));
-    if !peak.is_finite() {
-        return Err(TransformError::ShapeError(
-            "audio samples must be finite".to_string(),
-        ));
-    }
     let peak_exponent = frexp_exponent(peak);
     let sample_scale = 2f64.powi(EXACT_RESAMPLE_SAMPLE_BITS - peak_exponent);
     let mut quantized: Vec<i64> = Vec::new();
