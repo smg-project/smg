@@ -20,7 +20,8 @@ Now an admission may state limits alone, and [The spec](#the-spec) names each ro
 ## What a limit does
 
 1. An admission lists up to four limits.
-   Each states budgets for a minute: requests, tokens, and tokens of each kind.
+   Each is a budget for a minute: a count of requests, a count of tokens, or both.
+   Proposed: a count of tokens of each kind too, which are uncached input, cached input and output.
 
 2. A limit counts for each tenant, or for the admission as a whole.
 
@@ -32,7 +33,7 @@ Now an admission may state limits alone, and [The spec](#the-spec) names each ro
 
 6. Under `log-only` the engine counts what it would refuse, and refuses nothing.
 
-7. At a request's end the engine corrects each budget of tokens by the counts of the worker's answer.
+7. Proposed: at a request's end the engine corrects each kind's budget by the counts of the worker's answer.
 
 ## What is new
 
@@ -179,6 +180,7 @@ bindings:
 ```
 
 Here each tenant may send 600 requests and two million tokens a minute.
+All tenants together may send thirty million tokens a minute: that limit is only counted, since `log-only` is its default.
 
 No build reads the limit below.
 It gives each tenant three budgets of tokens in place of one:
@@ -194,7 +196,6 @@ It gives each tenant three budgets of tokens in place of one:
 
 A tenant's prompts may then hold three million uncached tokens a minute and thirty million cached ones.
 Its answers may hold 400,000 tokens.
-All tenants together may send thirty million tokens a minute: that limit is only counted, since `log-only` is its default.
 
 ## The counter
 
@@ -254,7 +255,7 @@ All tenants together may send thirty million tokens a minute: that limit is only
   It tests one thing: that the output budget is above zero.
 
 - **A request that another amount refuses takes no estimate.**
-  The amounts that need none are tested first, so a flood that the count of requests refuses pays for no walk.
+  The amounts that need none are tested first, so a flood that the count of requests refuses pays for no estimate.
 
 - **Tokens that the routes report.**
   On main the gRPC routes report a lease's tokens, and under a limit of tokens so do the HTTP routes that piece 4 names.
@@ -336,9 +337,12 @@ The gateway's own retries leave the answer alone: they try a worker's 429 again,
 Every other shed is answered as before.
 
 **Proposed: the refusal names the amount that had no room.**
-It is requests, tokens, uncached tokens, cached tokens or output tokens, and the first in that order where several had none.
+It is requests, tokens, output tokens, uncached tokens or cached tokens, and the first in that order where several had none.
 The gateway's message carries the word, under the same code.
 A budget in debt has room again once the refill has paid it, and the hint counts to then.
+
+That order is the order of the test: the last two amounts need the estimate, and a request that an earlier one refuses takes none.
+So the hint counts the amounts that were tested, and a retry behind it may still meet one of the last two.
 
 ## Beside the gateway's own limiter
 
@@ -470,10 +474,11 @@ The request still charges every other limit that has room, so a limit under tria
   A `no-tenant` or `past-bound` request passed that limit, as a `passed` one did.
 
 - **Proposed: a label `amount` on that series**, and a series of tokens by kind.
-  `amount` names the first amount with no room under `refused` and `would-refuse`, and is empty under every other result.
+  `amount` names the first amount with no room, in the refusal's order, under `refused` and `would-refuse`, and is empty under every other result.
 
-- `smg_policy_admission_limit_tokens_total{admission,limit,kind}` counts a charged request's tokens at its end.
+- Proposed: `smg_policy_admission_limit_tokens_total{admission,limit,kind}` counts a charged request's tokens at its end.
   `kind` is `uncached`, `cached` or `output`, and an end that states no count adds nothing.
+  A controller would show it on its own metrics page, beside the two series of today.
 
 - No log line comes at a request.
   One WARN comes for each of the two causes, where a limit first passes a request uncounted by it, and `would-refuse` shows what `enforce` would do.
@@ -496,6 +501,7 @@ The request still charges every other limit that has room, so a limit under tria
 | A cached prefix runs deeper than the engine reads. | The estimate reads `view.max_block_hashes` blocks deep. What lies deeper is charged as uncached until the end corrects it. |
 | No estimate is to be had. | The whole body is charged as uncached, so that budget carries the cached part of each request in flight. The end gives it back. |
 | An answer runs long on a spent output budget. | The end takes that budget under zero. The refill pays the debt first, and the caller's next requests are refused until it has. |
+| Many answers end on one output budget at once. | Output is charged at the end alone, so the debt is bounded by the requests in flight, not by the budget. Decision 31 counts an example. |
 | A stream ends with no usage frame. | Under a limit that counts tokens the gateway asks the worker for that frame. A worker that sends none leaves the decision's charge standing. |
 | A limit of tokens ends the unread road. | A gateway then reads, parses and holds each body that main passes unread, up to the payload limit. One it cannot parse gets the gateway's 400. |
 | A new leader starts every counter full. | A tenant can spend two budgets in the minute of a change. Not answered: no counter is replicated. |
@@ -535,11 +541,14 @@ The request still charges every other limit that has room, so a limit under tria
   Under a profile that names holders a request pays about nothing more for it.
   Under any other profile no estimate is taken, and nothing is paid.
 
+- **A request that an uncached or a cached budget refuses** has paid the estimate, and takes no pick.
+  A flood that the count of requests refuses pays none: that amount is tested first.
+
 - **Inside a tree that the host lends**, the estimate is one read-only descent more.
   No run has counted it.
 
 - **The usage frame** costs a gateway one write into a body that it already reads under such a limit.
-  It costs one frame taken out of what a client that did not ask reads.
+  For a client that did not ask, the gateway also takes that frame out of the stream.
 
 - **What a limit makes a gateway state.**
   By tenant, each request's tenant: one fingerprint of a key that the gateway already holds.
@@ -607,6 +616,8 @@ The others:
 22. Two admissions that only limit over one model.
     Recommended: allowed.
 
+The decisions of [Three kinds of tokens](#three-kinds-of-tokens):
+
 30. What a request is charged at its first decision, under a kind's budget.
     Recommended: the engine's estimate where the request's profile names holders, the cached part to the cached budget and the rest to the uncached one.
     Elsewhere the whole body is uncached.
@@ -617,6 +628,10 @@ The others:
 31. Output at the decision.
     Recommended: none is charged, and a budget in debt refuses.
     The other road reserves the output that a request allows itself, and holds back budget that most answers never use.
+
+    The cost of the recommendation: a debt is bounded by the requests in flight, not by the budget.
+    Take a burst of 600 requests, each with an answer of 8,000 tokens, under 400,000 output tokens a minute.
+    It ends 4.4 million tokens in debt, and that caller is refused for about eleven minutes.
 
 32. The charge at a request's end.
     Recommended: each budget is corrected to the counts of the worker's answer, and the refill pays a debt.
