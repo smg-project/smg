@@ -1,12 +1,14 @@
 //! The cases of a hash ring in a document one of whose bindings matches by
 //! a fact of the request. What makes a request states its heads' places on
-//! the ring its caller lends by the model's one profile that reads a ring,
-//! for every request of the model: the binding whose profile reads the
-//! ring walks it, and a request another binding takes reads none of the
-//! places. A shadow that reads the ring is lent it inside its own run. The
-//! ring's profile stands beside one that reads who holds a prompt.
+//! the ring its caller lends by the model's first profile that reads a
+//! ring, for every request of the model: a binding whose profile reads the
+//! ring walks it, and a request that a profile with no ring decides reads
+//! none of the places. A shadow that reads the ring is lent it inside its
+//! own run. A ring's profile stands beside one that reads who holds a
+//! prompt. The cases of two profiles that read a ring stand in
+//! `second_ring.rs`.
 //!
-//! The one profile may place by the routing key's own text. Its key is
+//! A ring's profile may place by the routing key's own text. Its key is
 //! the request's own binding's, in a host that keys a request by that
 //! binding, and what makes a request states that key's place on a lent
 //! ring.
@@ -18,12 +20,12 @@ use super::{
 };
 
 /// A lent ring whose one owner is `owner`, with a count of its walks.
-fn owned_by(owner: &Arc<dyn Worker>) -> Walked {
+pub(super) fn owned_by(owner: &Arc<dyn Worker>) -> Walked {
     Walked(Lent(vec![owner.url().to_owned()]), AtomicU32::new(0))
 }
 
 /// How often `ring` was walked.
-fn walks(ring: &Walked) -> u32 {
+pub(super) fn walks(ring: &Walked) -> u32 {
     ring.1.load(atomic::Ordering::Relaxed)
 }
 

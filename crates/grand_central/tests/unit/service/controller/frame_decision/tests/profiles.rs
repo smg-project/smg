@@ -551,3 +551,88 @@ fn a_ring_on_a_pairs_decode_side_decides_a_matched_pairs_decode_by_its_key() {
     }
     assert_eq!(turned.len(), 3, "a short pair's key places nothing");
 }
+
+/// A stock controller takes a spec that matches by a prompt's size and
+/// holds two profiles whose hash rings place by the routing key, for one
+/// model's requests: one rule, the key's own text. A long frame is the
+/// first profile's and a short frame the second's. Every frame of one key
+/// goes to one worker whichever binding takes it, the worker that key
+/// takes under the first profile alone, and the keys have more than one
+/// owner.
+#[test]
+fn two_rings_by_the_routing_key_decide_a_matched_models_frames_alike() {
+    let spec = |bindings: &str| {
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{{
+                  "ring":{{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}},
+                  "zone":{{"score":["consistent-hash"],"pick":"best"}}}},
+                "bindings":[{bindings}]}}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
+        staged(
+            &document,
+            &Controller::served_catalog(StageRegistry::builtin()),
+        )
+    };
+    let fleet_under = |bindings: &str| {
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        fleet(&store, &objects);
+        store
+            .apply(spec(bindings))
+            .expect("above the unbound start");
+        (store, objects)
+    };
+    let matched = fleet_under(
+        r#"{"match":{"prompt_tokens":{"min":1024}},"profile":"ring"},{"profile":"zone"}"#,
+    );
+    let alone = fleet_under(r#"{"profile":"ring"}"#);
+    let now = Instant::now();
+    type Fleet = (Arc<MemoryStore>, Arc<Objects<Members>>);
+    // Where the `id`th frame of `key` and `tokens` is sent, with `place`
+    // stated as where its key stands on its gateway's ring.
+    let placed = |(store, objects): &Fleet, id: u8, key: u64, tokens: u32, place: Option<u64>| {
+        let mut frame = keyed(frame_for(MODEL, id, u64::from(id)), key);
+        let facts = frame.facts.as_mut().expect("the case's frame has facts");
+        facts.prompt_tokens = tokens;
+        facts.ring_positions = place.into_iter().collect();
+        first(&served(store, objects, frame, GATEWAY, (now, now), None))
+    };
+    let decided =
+        |fleet: &Fleet, id: u8, key: u64, tokens: u32| placed(fleet, id, key, tokens, None);
+    let mut owners = BTreeSet::new();
+    for key in 1..=8_u64 {
+        let id = u8::try_from(key).expect("a small key");
+        let owner = decided(&alone, id, key, 4_096);
+        assert!(owner.is_some(), "key {key}");
+        // A long frame is `ring`'s and a short one `zone`'s: one owner.
+        assert_eq!(decided(&matched, id, key, 4_096), owner, "key {key}: long");
+        assert_eq!(
+            decided(&matched, id + 16, key, 8),
+            owner,
+            "key {key}: short"
+        );
+        owners.insert(owner);
+    }
+    assert!(owners.len() > 1, "the keys have more than one owner");
+    // A frame that states where its key stands on its gateway's ring is
+    // sent by that place and not by its key, under either profile as
+    // under the first alone: two places the wire contract records, under
+    // one key, go to two workers.
+    let places = [
+        (40_u8, 0xf73b_ad05_1bc2_1359_u64),
+        (50, 0xdda2_2bac_6f8c_d08f),
+    ];
+    let stated = places.map(|(n, place)| {
+        let place = Some(place);
+        let owner = placed(&alone, n, 17, 4_096, place);
+        assert_eq!(placed(&matched, n + 1, 17, 4_096, place), owner, "long");
+        assert_eq!(placed(&matched, n + 2, 17, 8, place), owner, "short");
+        owner
+    });
+    assert!(
+        stated[0].is_some() && stated[0] != stated[1],
+        "two places, two workers"
+    );
+}

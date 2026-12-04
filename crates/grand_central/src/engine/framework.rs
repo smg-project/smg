@@ -105,7 +105,8 @@ pub use keyed::PoolRows;
 pub(crate) use pair::FollowsBy;
 pub use pair_pools::{FirstPartners, FirstPartnersError, PairPools, PairTable, PairTableError};
 pub(crate) use request_match::{
-    BesideAPair, HeaderAsked, HoldersNamed, OfOneModel, RequestMatch, Tenant,
+    BesideAPair, CountedRings, HeaderAsked, HoldersNamed, OfOneModel, RequestMatch, RingRead,
+    Tenant,
 };
 use vetoed::{AllVetoed, Count, Half};
 
@@ -9447,10 +9448,12 @@ impl Engine {
     /// before it takes the place with the request's keys
     /// ([`KeySources::derive_keys`](crate::document::KeySources::derive_keys)).
     /// For a model whose first binding asks a fact of the request the
-    /// answer is the model's: that of the one profile that reads a ring
-    /// among the bindings its requests can take. Where that profile places
-    /// by the routing value's text, every request of the model is stated
-    /// its own key's place, and a request another profile decides reads
+    /// answer is the model's: that of the first profile that reads a ring
+    /// among the bindings its requests can take. The validator holds the
+    /// profiles those requests can be decided or asked by to read the ring
+    /// alike, so the answer is each one's. Where they place by the routing
+    /// value's text, every request of the model is stated its own key's
+    /// place, and a request that a profile with no ring decides reads
     /// none.
     #[must_use]
     pub fn states_key_place(&self, model: &str, phase: Phase) -> bool {
@@ -9468,12 +9471,13 @@ impl Engine {
     /// Where the model's first binding asks a fact of the request, no one
     /// binding answers, and the answer is the model's: the first profile
     /// that reads a ring among the bindings its requests can take, on a
-    /// side of a pair too ([`Self::asked_ring`]). The validator leaves
-    /// such a document one profile that reads a ring, by a request's
-    /// heads or by its routing value's text. So a request of the model
-    /// that another profile decides is stated its places by the same
-    /// word, and reads none: the profile named here is not said to decide
-    /// the request.
+    /// side of a pair too ([`Self::asked_ring`]). The validator holds the
+    /// profiles one model's requests can be decided or asked by to read a
+    /// ring alike: by a request's heads cut under one rule, or by its
+    /// routing value's text. So a request of the model that another
+    /// profile decides is stated its places by the same word. It reads
+    /// them where its profile reads a ring, and none where it does not:
+    /// the profile named here is not said to decide the request.
     pub(crate) fn ring_profiles(&self, model: &str, phase: Phase) -> RingProfiles {
         let Some((entry, own, _)) = self.resolve(model, phase) else {
             return self.asked_ring(model, phase);
@@ -9655,10 +9659,12 @@ impl Engine {
     /// lookup of its binding, which names a pair's decode profile too.
     ///
     /// For a model whose first binding asks a fact of the request the rule
-    /// is the model's: that of the one profile that reads a ring among
-    /// the bindings its requests can take. Every request of the model is
-    /// stated its heads' places by that rule, and a request another profile
-    /// decides reads none of them.
+    /// is the model's: that of the first profile that reads a ring among
+    /// the bindings its requests can take. The validator holds every other
+    /// profile those requests can be decided or asked by to the same rule.
+    /// Every request of the model is stated its heads' places by that
+    /// rule, and a request that a profile with no ring decides reads none
+    /// of them.
     #[must_use]
     pub fn states_head_places(&self, model: &str, phase: Phase) -> Option<HeadRule<'_>> {
         self.head_rule_of(self.ring_profiles(model, phase))
