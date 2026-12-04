@@ -329,19 +329,92 @@ impl Engine {
             }
         }
         if let Some(admitted) = &self.admitted {
-            let (worker, rank) = match (side, target.pair) {
-                (Side::Decode, Some(pair)) => (pair.decode_id, pair.decode_dp_rank),
-                _ => (target.id, target.dp_rank),
-            };
-            let part = super::admission::Part {
-                requests: 1,
-                tokens: lease.prompt_size(),
-            };
-            admitted.sent(worker, rank, part);
-            if let Some(key) = stated.booked() {
-                admitted.unbook(key, pool_of(side));
-            }
+            Self::lines_take(admitted, lease, target, side, stated);
         }
+    }
+
+    /// The lines' part of a send, behind its count: the lines' sums take
+    /// it, by its worker as a count of sends names it and by the size
+    /// one counts, and a part its request booked ends on the pool of the
+    /// side that went. A send its stages hear of
+    /// ([`Self::credit_admitted`]) and one its sessions rule keeps from
+    /// the profile ([`Self::credit_untold`]) reach the lines by this one
+    /// road, in line at both.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn lines_take(
+        admitted: &super::admission::Admitted,
+        lease: &Lease,
+        target: &Target,
+        side: Side,
+        stated: &impl Stated,
+    ) {
+        let (worker, rank) = match (side, target.pair) {
+            (Side::Decode, Some(pair)) => (pair.decode_id, pair.decode_dp_rank),
+            _ => (target.id, target.dp_rank),
+        };
+        let part = super::admission::Part {
+            requests: 1,
+            tokens: lease.prompt_size(),
+        };
+        admitted.sent(worker, rank, part);
+        if let Some(key) = stated.booked() {
+            admitted.unbook(key, pool_of(side));
+        }
+    }
+
+    /// The dispatch of a side that its sessions rule keeps from the
+    /// profile
+    /// ([`stages_hear`](crate::engine::lease_events::stages_hear)): no
+    /// count of sends takes it, and no stage hears it. Under a document
+    /// that turns an admission on, the admissions' own count takes the
+    /// send and the lines count it behind that count
+    /// ([`Self::credit_untold`]). `stated` says the key its request booked
+    /// a part under on those lines, where its pick bears that word
+    /// ([`Stated::booked`]): it is asked behind the test, as the lines
+    /// alone read it. Under any other document this is one test, on a
+    /// road that such a pick alone takes. The test stands in line at its
+    /// two callers: as a call it handed the dispatch's words over for a
+    /// document that reads none of them.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn dispatched_untold(
+        &self,
+        lease: &Lease,
+        target: &Target,
+        side: Side,
+        since_decision_micros: u32,
+        present: impl Fn() -> bool,
+        stated: impl Stated,
+    ) {
+        if let Some(admitted) = &self.admitted {
+            let since = since_decision_micros;
+            Self::credit_untold(admitted, lease, target, side, since, &present, &stated);
+        }
+    }
+
+    /// Out of line, as [`Self::credit_dispatch`] is, and by the same
+    /// order: the count first, the lines' sums second, and the end of a
+    /// part the send's request booked last, on the pool of the side that
+    /// went. The count is the admissions' own
+    /// ([`Admitted::dispatched_untold`]): it takes the send whole, by its
+    /// worker as a count of sends names it.
+    ///
+    /// [`Admitted::dispatched_untold`]: super::admission::Admitted::dispatched_untold
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    fn credit_untold(
+        admitted: &super::admission::Admitted,
+        lease: &Lease,
+        target: &Target,
+        side: Side,
+        since_decision_micros: u32,
+        present: &impl Fn() -> bool,
+        stated: &impl Stated,
+    ) {
+        admitted.dispatched_untold(lease, target, side, since_decision_micros, present);
+        Self::lines_take(admitted, lease, target, side, stated);
     }
 
     /// Records a send that no lease states in each profile tally that
@@ -604,6 +677,17 @@ pub(crate) trait Issuing: Copy {
         let _ = (held, pools);
     }
 
+    /// Ends the decodes' part of that booking at its prefill's end, and at
+    /// the release of a prefill that never went: a decode that never went
+    /// leaves with its prefill. A part that books on to its decode's send
+    /// stays: that side was issued and its sessions rule keeps it from
+    /// the profile, so it goes at its own instant and is counted there.
+    /// Told as [`Self::unbooked`] is.
+    #[inline(always)]
+    fn left(self, held: &HeldDecision<'_>) {
+        let _ = held;
+    }
+
     /// The session table's part of a dispatch
     /// ([`Engine::dispatched_table`]).
     fn dispatched_table(self, lease: &Lease, target: &Target, side: Side);
@@ -684,6 +768,12 @@ impl Issuing for Holding<'_> {
     fn unbooked(self, held: &HeldDecision<'_>, pools: u8) {
         if let Some(admitted) = self.0.admitted() {
             admitted.ended(held, pools);
+        }
+    }
+
+    fn left(self, held: &HeldDecision<'_>) {
+        if let Some(admitted) = self.0.admitted() {
+            admitted.left(held);
         }
     }
 
@@ -796,6 +886,11 @@ impl Engine {
     pub(crate) fn membership_stages(&self, change: &Membership<'_>) {
         for credit in &self.sent_credits {
             credit.membership(change);
+        }
+        // The admissions' own counts of sends hear it as those do.
+        #[cfg(feature = "in-process")]
+        if let Some(admitted) = &self.admitted {
+            admitted.membership(change);
         }
         for profile in &self.profiles {
             for w in &profile.scorers {

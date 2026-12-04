@@ -2414,7 +2414,8 @@ Each stood before the folds, the last at 57,344 threads:
 A sessions rule places some requests alone, behind the profile's filters and with no scorer or picker of the profile asked: it follows a pin of the request's key, or its own assignment places the key.
 The rule says whether such a request is the profile's own (`rule_placed`).
 Under `told`, the default, it is: the stages that name them hear its issue and its dispatch, every count of sends takes it, and its prompt is recorded as behind any pick.
-Under `untold` it is kept from the profile: no stage hears its issue or its dispatch, no count of sends takes it, and nothing takes its prompt: not the engine's record of sent prefixes, not a lent tree, not a lent placement map.
+Under `untold` it is kept from the profile: no stage hears its issue or its dispatch, no profile's count of sends takes it, and nothing takes its prompt: not the engine's record of sent prefixes, not a lent tree, not a lent placement map.
+Where an admission with a line is on, the admissions count its send in a count of their own, which their lines alone read.
 The session's pin still follows its dispatch, and its completion and its release are told as any request's, so a stage matches an end by the lease's id.
 
 The routing settings write `untold` for the sticky override's rule alone: a gateway's sticky map keeps a request it places from the gateway's policy.
@@ -2422,7 +2423,7 @@ The routing settings write `untold` for the sticky override's rule alone: a gate
 The engine keeps the word on the pick, and one function reads it (`lease_events::stages_hear`) wherever it is asked, among them a single's lease words, the record's two writes, a pair's two writes behind its pick, the tree's store, and the hand-over of a pin followed by its own row.
 Such a pin that is the profile's own goes through the lookup that names a request's holders with its answer made, so its prompt is recorded as a pin's the whole decision follows, unless the record of sent prefixes was told to forget a worker, or told the workers that stand, meanwhile: the pin's worker may be gone, and the prompt is stored for no worker.
 A controller asks the same function where it files a single request's lease, and keeps the answer on the lease's record (`LeaseRecord::untold`).
-Where the answer is no, no stage hears that issue, and the dispatch the controller tells off the file moves the session's pin and reaches no stage and no count of sends.
+Where the answer is no, no stage hears that issue, and the dispatch the controller tells off the file moves the session's pin and reaches no stage and no profile's count of sends.
 Its decision is the engine's own, so its record of sent prefixes follows the word too.
 
 Each side of a pair is placed by a decision of its own, under its own session, so the rule may place one side alone beside a side its stages placed.

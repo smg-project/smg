@@ -210,7 +210,6 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   No load report reaches such a gateway, and no gateway reads a controller's turn yet.
   The standalone service refuses one that is on by its path.
   Every build refuses the plan `epd` beside one.
-  Beside a line it refuses a `rule_placed: untold` sessions rule.
   An SMG gateway and a host that links the library run a limit of one that is on, each request once at its first decision: a limit in `enforce` refuses a request over its budget, and one in `log-only` counts it.
   The standalone service refuses a limit that is on.
   No limit counts a response's tokens yet.

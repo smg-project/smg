@@ -33,10 +33,13 @@
 //! decodes' part of a pair ends behind that decision
 //! ([`Booking::keep_pair`]) or that call ([`decode_taken`]), and only a
 //! decode that stands chosen books on to its send. A request the decision
-//! places nowhere ends its booking at once, and so does a side no count of
-//! sends takes the dispatch of. A sessions rule that keeps its picks from
-//! the profile would make such a side: the validator refuses that rule
-//! beside an admission that is on, so no request of this build meets one.
+//! places nowhere ends its booking at once. A side its sessions rule keeps
+//! from the profile is in no profile's count of sends: the admissions' own
+//! count takes its send at its dispatch, a decode's too, and its part
+//! books on to that dispatch ([`Booking::keep`]). Such a decode that was
+//! issued, with its prefill or by its decode call ([`decode_kept`]), goes
+//! at its own instant: its prefill's end leaves its part, and so does the
+//! release of a prefill that never went. Its send or its release ends it.
 //!
 //! **Who is asked.** A document one of whose admissions keeps a booking
 //! sends a made single request here behind the judge every admission's
@@ -179,17 +182,28 @@ impl Drop for Booking<'_> {
 impl Booking<'_> {
     /// Keeps the booking behind `decision`, under `key`, or ends it:
     /// `later` are the pools whose send a count takes behind this
-    /// decision. It is kept on the pools of `later` whose side's dispatch
-    /// a count of sends takes ([`lease_events::stages_hear`]): the pick
+    /// decision. It is kept on the pools of `later`, and on the pool of a
+    /// side its sessions rule keeps from the profile
+    /// ([`lease_events::stages_hear`]), whose send the admissions' own
+    /// count takes at its dispatch: the pick
     /// then bears the word ([`Targets::book`]), and the words of its lease
-    /// end the booking. Every other pool ends here, and so does the whole
-    /// booking of a decision that picks no worker, of a pick that takes no
-    /// word, and of a key that keeps a booking already.
+    /// end the booking. A kept decode issued with its prefill goes at its
+    /// own instant: its part stays past its prefill's end
+    /// ([`Admitted::books_to_send`]). Every other pool ends here, and so
+    /// does the whole booking of a decision that picks no worker, of a
+    /// pick that takes no word, and of a key that keeps a booking already.
     ///
     /// [`Targets::book`]: crate::engine::decision::Targets::book
+    /// [`Admitted::books_to_send`]: crate::engine::framework::admission::Admitted::books_to_send
     fn keep(mut self, own: Loaded<'_, '_>, later: u8, key: Key, decision: &mut Decision) {
+        // A side its sessions rule keeps from the profile is counted at
+        // its dispatch, by the admissions' own count: a decode's too,
+        // which no issue counted. Its pool books on to that dispatch,
+        // whatever `later` says of it.
+        let pools = self.pools;
         let hears = |side, pool| {
-            if later & pool != 0 && lease_events::stages_hear(decision, side) {
+            let kept = pools & pool != 0 && !lease_events::stages_hear(decision, side);
+            if later & pool != 0 || kept {
                 pool
             } else {
                 0
@@ -201,6 +215,10 @@ impl Booking<'_> {
             Side::Prefill
         };
         let heard = hears(side, FIRST) | hears(Side::Decode, DECODES);
+        // A decode issued with its prefill books on as a kept side alone
+        // does: to its own send, past its prefill's end. One that stands
+        // chosen (`later`) leaves with its prefill.
+        let to_send = heard & DECODES & !later != 0;
         let admitted = own.document.spec.engine().admitted();
         if let (Decision::Pick(pick), Some(admitted)) = (decision, admitted) {
             if heard != 0 && admitted.record(key, self.lines, self.part, heard) {
@@ -210,6 +228,8 @@ impl Booking<'_> {
                     // A pick that takes no word tells no end: its record
                     // goes, and the pools it kept end with it.
                     admitted.unbook(key, heard);
+                } else if to_send {
+                    admitted.books_to_send(key);
                 }
             }
         }
@@ -224,6 +244,8 @@ impl Booking<'_> {
     /// the decode was issued with its prefill: a count of sends took it at
     /// that issue. It books on where the request sends its decode `later`:
     /// that decode stands chosen.
+    /// A decode its sessions rule keeps from the profile books on too: no
+    /// issue counted it ([`Self::keep`]).
     pub(super) fn keep_pair(self, own: Loaded<'_, '_>, later: bool, of: &mut DecideOutcome) {
         let on = if later { FIRST | DECODES } else { FIRST };
         if let Some(key) = of
@@ -522,17 +544,34 @@ pub(super) fn pair<'m>(
     }
 }
 
-/// Behind a decode call that issued the side of a pair: the pair's
-/// booking ends on the decodes' lines. `first` is the decision the pair
-/// holds and `lease` the lease it was issued, as the call's host lends
-/// them. A count of sends took the decode at that issue, and its
-/// dispatch counts no more.
+/// Behind a decode call that issued the side of a pair, where the side's
+/// stages hear of it: the pair's booking ends on the decodes' lines.
+/// `first` is the decision the pair holds and `lease` the lease it was
+/// issued, as the call's host lends them. A count of sends took the
+/// decode at that issue, and its dispatch counts no more.
 pub(super) fn decode_taken(own: Loaded<'_, '_>, first: &Decision, lease: &Lease) {
     let Some(key) = lease_events::booked(first, lease) else {
         return;
     };
     if let Some(admitted) = own.document.spec.engine().admitted() {
         admitted.unbook(key, DECODES);
+    }
+}
+
+/// Behind a decode call that issued the side of a pair, where the side's
+/// sessions rule keeps it from the profile: no count of sends took the
+/// decode at that issue, so the pair's booking stands on the decodes'
+/// lines until the decode's send, which the admissions' own count takes
+/// ([`Booking::keep`]). Its prefill ends ahead of that send, and leaves
+/// the part ([`Admitted::books_to_send`]).
+///
+/// [`Admitted::books_to_send`]: crate::engine::framework::admission::Admitted::books_to_send
+pub(super) fn decode_kept(own: Loaded<'_, '_>, first: &Decision, lease: &Lease) {
+    let Some(key) = lease_events::booked(first, lease) else {
+        return;
+    };
+    if let Some(admitted) = own.document.spec.engine().admitted() {
+        admitted.books_to_send(key);
     }
 }
 

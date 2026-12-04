@@ -14,9 +14,8 @@
 //! What this build does not run is noted by its path, behind the checks
 //! of the admissions' shape and of what they ask of a host
 //! ([`check_admissions`](super::admission::check_admissions)): an
-//! admission under the plan `epd`, one whose bindings keep two counts of
-//! sends on one side, and one beside a sessions rule that keeps its picks
-//! from the profile.
+//! admission under the plan `epd`, and one whose bindings keep two counts
+//! of sends on one side.
 //!
 //! An admission's limits are built here too, each with its budget by the
 //! admission's `share` and in its own mode. The words of a line are asked
@@ -32,7 +31,7 @@ use super::{
 use crate::{
     document::spec::{
         AdmissionLimit, AdmissionMode, BindingAdmission, BindingSpec, PlanName, PolicySpec,
-        RulePlaced, SpecError,
+        SpecError,
     },
     engine::framework::{
         admission::{Admitted, Hold, LineRule},
@@ -51,12 +50,6 @@ const ON_UNDER_EPD: &str = "an admission that is on, under the plan `epd`";
 /// counts of sends on one side: an admission's line reads one count.
 const SECOND_TALLY: &str = "an admission that is on, whose bindings' profiles of one side state \
                             another `sent_ttl_ms` or `sent_report_delay_ms`";
-
-/// What this build lacks beside a sessions rule that keeps its picks from
-/// the profile: no count of sends takes such a pick's send, and an
-/// admission's lines count sends. They would read none of them.
-const ON_BESIDE_UNTOLD: &str =
-    "an admission that is on, beside a `sessions.rule_placed` of `untold`";
 
 /// Whether `binding` names the admission `name`.
 fn names(binding: &BindingSpec, name: &str) -> bool {
@@ -114,17 +107,6 @@ pub(super) fn admitted_of(
                 deferred.note(path(), SECOND_TALLY);
             }
         }
-        // No count takes the send of a pick that a sessions rule keeps from
-        // its profile, whichever binding states the rule: its workers may be
-        // a line's, and an admission's lines count sends. A limit counts
-        // no send: an admission with no line stands beside such a rule.
-        for (place, binding) in spec.bindings.iter().enumerate() {
-            let rule = binding.sessions.as_ref();
-            if lined && rule.is_some_and(|rule| rule.rule_placed == RulePlaced::Untold) {
-                let path = format!("bindings[{place}].sessions.rule_placed");
-                deferred.note(path, ON_BESIDE_UNTOLD);
-            }
-        }
         let mut rules = Vec::with_capacity(admission.lines.len());
         for (index, line) in admission.lines.iter().enumerate() {
             let at = At::new(format!("{}.lines[{index}]", at.0));
@@ -150,13 +132,23 @@ pub(super) fn admitted_of(
                 uncached_floor: None,
             });
             let counts = terms.iter().any(|(term, _)| term.reads_sent());
+            let pool = usize::from(side == "decode");
+            let tally = settings.filter(|_| counts).map(&mut sent);
+            // The admissions' own count beside the side's, under the same
+            // two settings: it takes the send of a pick that a sessions
+            // rule keeps from the profile, which the side's count does not.
+            // It stands whatever the bindings say of such a rule. So a spec
+            // that drops the rule keeps the sends counted under it, and a
+            // pick kept under an earlier spec is counted at its send.
+            let beside = tally.as_ref();
             rules.push(LineRule {
-                pool: usize::from(side == "decode"),
+                pool,
                 loads: terms.iter().any(|(term, _)| term.reads_load()),
                 terms: Coefficients::of(&terms),
                 bound: (1.0 - line.headroom) * capacity,
                 reopen: line.reopen,
-                sent: settings.filter(|_| counts).map(&mut sent),
+                untold: beside.map(|count| admitted.untold_count(pool, count)),
+                sent: tally,
                 signals: signal_terms.into(),
                 capacity: by_signal,
             });

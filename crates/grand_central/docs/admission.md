@@ -146,7 +146,7 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
 
 - **The engine's own sends.**
   A `sent.` term reads that side's tally of sends: what this host sent a worker that no report states yet.
-  The tally takes every send of the host, whichever profile decided it.
+  The tally takes every send a profile hears of, whichever profile decided it.
   So a line counts a request from its send on.
 
 - **A send counts until a report.**
@@ -158,8 +158,9 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
   An SMG gateway reads them every ten seconds by default (`--load-monitor-interval`).
 
 - **A pick kept from its profile.**
-  A sessions rule that says `rule_placed: untold` keeps its picks from every tally.
-  So this build refuses such a rule beside an admission that is on.
+  A sessions rule that says `rule_placed: untold` keeps its picks from every profile's tally.
+  Where an admission with a line is on, the admissions count such a pick's send in a tally of their own.
+  A line reads the two as one sum.
 
 - **A request's part.**
   A request adds to a line what its send adds to the line's `sent.` terms: one request, and its prompt's tokens.
@@ -972,6 +973,20 @@ A pair cell is counted by the placing call.
 Each row was counted with Callgrind, the `in_process` cells at 8 and 64 workers, for the change that landed the lines.
 That count is older than one test on the send of a placement that holds no lease.
 `cache_aware_held_credited` runs that test, so its row reads low by it.
+
+The piece that counts a kept pick's send moved cells too, with no admission on.
+It was counted against its parent, and its rows add to the table's:
+
+| Cell | Instructions more a decision | The cause |
+|---|---|---|
+| `round_robin_sessions`, `cache_aware_sessions` | 5.0 by either entry: 0.12 to 0.22 percent. | A pick kept from its profile tests at its dispatch whether an admission is on. |
+| `pair_bucket`, `pair_cache_aware`, `pair_least_load`, `pair_power_of_two` | 4.2 to 7.5 where a pair's words are heard, and 4.0 more where `pair_cache_aware` decides its sides: 0.08 percent at most by the placing call. | The word that says who placed a pick has a new layout, and the compiler lays its readers anew. |
+| `cache_aware_sessions_told`, `signal_cost`, `bucket` | 1.0: 0.07 percent at most. | That layout. |
+| `pair_sessions_later` | 5.0 by `decide_at`: 0.03 percent at most. | That layout: 3.0 where its dispatch is heard, 2.0 in its decode call. |
+| `pair_power_of_two_sessions` | 6.1 to 10.1 by the placing call: 0.06 to 0.11 percent. | That test and that layout, where its dispatch is heard. |
+
+Under a `log-only` admission `pair_least_load` reads 7.0 more, 0.06 percent at most.
+The single cells `least_load` and `round_robin` read 5.0 less there.
 
 The cells to count, head against parent:
 

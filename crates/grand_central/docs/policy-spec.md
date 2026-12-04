@@ -520,9 +520,6 @@ An admission that is on is refused as not in this build in these cases:
 
 - Two bindings that name it whose profiles of one side state another `sent_ttl_ms` or `sent_report_delay_ms`, where it has a line.
 
-- A spec where a binding's `sessions.rule_placed` is `untold`, where the admission has a line.
-  No count takes the send of a pick that such a rule keeps from its profile, and an admission's lines count sends.
-
 - A limit by `tenant`, under a host that states no tenant.
 
 ```yaml
@@ -1201,7 +1198,7 @@ Among what sends it elsewhere: the rule's cap, a filter that refuses the worker 
 - A picker that places by session assignment runs on the pair's two sides of `epd`, and is refused on its encode side.
 
 - `rule_placed: untold` runs in every host: on a single request, and on each side of a pair by that side's own word.
-  The one case apart is a spec with an admission that is on: [Admissions](#admissions) lists that refusal.
+  Where an admission with a line is on, the admissions count such a request's send in a count of their own, which their lines alone read.
 
 | `sessions` field | Default | Meaning |
 |---|---|---|
@@ -1257,7 +1254,7 @@ A key keeps two pins at most.
 
 **A request the rule placed alone.**
 Under `told` the request is the profile's own: its issue, its dispatch, its completion and its release are told as any request's are.
-Under `untold` no stage hears its issue or its dispatch, and no count of sends takes it.
+Under `untold` no stage hears its issue or its dispatch, and no profile's count of sends takes it.
 A completion and a release are told the same way under either word.
 
 **How the stock controller counts a key.**

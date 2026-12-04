@@ -334,6 +334,30 @@ fn the_word_of_who_placed_a_pick_costs_the_pick_no_byte() {
     assert_ne!(told, kept);
 }
 
+/// A booked word reads as its plain word to every reader but the lines:
+/// who placed the pick, and whether its rule keeps it from the profile,
+/// stand as they did ahead of the booking. A pick kept from the profile
+/// takes the word as any other does, and a pick that bears it takes none
+/// again.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_booked_word_reads_as_its_plain_word() {
+    for kept in [None, Some(RulePlaced::Told), Some(RulePlaced::Untold)] {
+        let mut pick = Pick::default();
+        if let Some(kept) = kept {
+            pick.targets.by_rule(kept);
+        }
+        let plain = (pick.placed_by(), pick.untold());
+        assert_eq!(plain.1, kept == Some(RulePlaced::Untold));
+        assert!(!pick.targets.booked());
+        assert!(pick.targets.book(), "{kept:?}");
+        assert!(pick.targets.booked());
+        assert_eq!((pick.placed_by(), pick.untold()), plain, "{kept:?}");
+        assert!(!pick.targets.book(), "the word is written once");
+        assert!(pick.targets.booked());
+    }
+}
+
 /// Each side of a pair states its own word of who placed it, and the
 /// word costs the pair no byte: the decode side's sits in the last
 /// byte the pair had spare, beside that side's verdict, and the
@@ -392,7 +416,7 @@ fn each_side_of_a_pair_states_its_own_word_of_who_placed_it() {
                 Placing::Rule => pick.targets.by_rule(RulePlaced::Told),
                 Placing::RuleUntold => pick.targets.by_rule(RulePlaced::Untold),
                 #[cfg(feature = "in-process")]
-                Placing::StagesBooked | Placing::RuleBooked => {
+                Placing::StagesBooked | Placing::RuleBooked | Placing::RuleUntoldBooked => {
                     panic!("no decision's list bears a booked word")
                 }
             }
@@ -492,7 +516,7 @@ fn a_pairs_decode_byte_says_its_canary_beside_each_word() {
             Placing::Rule => pick.targets.by_rule(RulePlaced::Told),
             Placing::RuleUntold => pick.targets.by_rule(RulePlaced::Untold),
             #[cfg(feature = "in-process")]
-            Placing::StagesBooked | Placing::RuleBooked => {
+            Placing::StagesBooked | Placing::RuleBooked | Placing::RuleUntoldBooked => {
                 panic!("no decision's list bears a booked word")
             }
         }
