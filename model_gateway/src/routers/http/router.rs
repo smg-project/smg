@@ -2294,13 +2294,13 @@ impl Router {
             let end = placement::RequestEnd::of(&load_guard);
             // One scan of the stream for whoever reads its usage: the
             // tenant's metrics, and the request's end under a spec that
-            // limits tokens.
-            let usage = status
-                .is_success()
-                .then(|| {
-                    let callers = self.policy_registry.callers();
-                    StreamUsageObserver::for_readers(usage, source.route(), &end, callers)
-                })
+            // limits tokens. The route makes the two readers' tests first,
+            // on the handle it just made: a stream nobody reads builds no
+            // observer.
+            let callers = self.policy_registry.callers();
+            let read = status.is_success() && (usage.is_some() || usage::end_takes(&end, callers));
+            let usage = read
+                .then(|| StreamUsageObserver::for_readers(usage, source.route(), &end, callers))
                 .flatten();
             let mut response = relay_streaming_body(
                 res.bytes_stream(),
@@ -2337,15 +2337,15 @@ impl Router {
                         // One reading for the tenant's metrics and for the
                         // request's end. Under a spec that limits tokens
                         // the end takes the answer's tokens, ahead of the
-                        // report its route makes.
-                        usage::read_whole(
-                            source.route(),
-                            &body,
-                            usage.as_ref(),
-                            &placement::RequestEnd::of(&load_guard),
-                            self.policy_registry.callers(),
-                            samples,
-                        );
+                        // report its route makes. The guard is asked for
+                        // its handle behind the two readers' tests: an
+                        // answer nobody reads asks it nothing.
+                        let callers = self.policy_registry.callers();
+                        if usage.is_some() || callers.limits_tokens() {
+                            let end = placement::RequestEnd::of(&load_guard);
+                            let route = source.route();
+                            usage::read_whole(route, &body, usage.as_ref(), &end, callers, samples);
+                        }
                     }
                     let mut response = Response::new(Body::from(body));
                     *response.status_mut() = status;
