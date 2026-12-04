@@ -720,52 +720,30 @@ impl WorkerMediaPipeline {
             None => loaded,
         };
         let model_registry = Arc::new(ModelRegistry::default());
-        let native_minimax = runtime == RuntimeType::Sglang
-            && model_registry
-                .lookup(&ModelMetadata {
-                    model_id: &settings.model_id,
-                    tokenizer: &RegistryTokenizer(tokenizer.as_ref()),
-                    config: &loaded.config,
-                })
-                .is_some_and(|spec| spec.resizes_source_images());
-        let loaded = if native_minimax {
-            let mut image = loaded.preprocessor_config.clone();
-            image.extra.insert(
-                llm_multimodal::minimax_resize::SGLANG_RESIZE_KEY.into(),
-                serde_json::json!(true),
-            );
-            image.extra.insert(
-                llm_multimodal::minimax_resize::RESIZED_KEY.into(),
-                serde_json::json!(true),
-            );
-            let mut video = loaded
-                .video_preprocessor_config
-                .clone()
-                .unwrap_or_else(|| loaded.preprocessor_config.clone());
-            // The day-0 builtin processor reads its frame cap from checkpoint size.
-            let size = loaded.preprocessor_config.size.as_ref();
-            let side = size
-                .and_then(|size| size.get("height").zip(size.get("width")))
-                .map_or(672, |(height, width)| (*height).max(*width));
-            video.max_pixels = Some((side as usize).saturating_mul(side as usize));
-            // MiniMaxVLProcessor defaults videos_kwargs.do_resize to false: the
-            // SGLang loader already aligned the byte frames before this stage.
-            if !settings.processor_kwargs.contains_key("do_resize") {
-                video.do_resize = Some(false);
+        // A family whose processor in this engine reads other than its
+        // configs say takes that reading through its preprocessor configs,
+        // laid over here as the router lays them per request, with what the
+        // engine's loader did to the images ahead of this pipeline.
+        let overlay = model_registry
+            .lookup(&ModelMetadata {
+                model_id: &settings.model_id,
+                tokenizer: &RegistryTokenizer(tokenizer.as_ref()),
+                config: &loaded.config,
+            })
+            .and_then(|spec| {
+                loaded.runtime_overlay(
+                    spec,
+                    runtime,
+                    Some(settings.processor_kwargs.contains_key("do_resize")),
+                )
+            });
+        let loaded = match overlay {
+            Some(overridden) => {
+                let overridden = Arc::new(overridden);
+                config_registry.insert(CONFIG_KEY.to_string(), overridden.clone());
+                overridden
             }
-            video.extra.insert(
-                llm_multimodal::minimax_resize::SGLANG_RESIZE_KEY.into(),
-                serde_json::json!(true),
-            );
-            let overridden = Arc::new(MultimodalModelConfig::new(
-                loaded.config.clone(),
-                image,
-                Some(video),
-            ));
-            config_registry.insert(CONFIG_KEY.to_string(), overridden.clone());
-            overridden
-        } else {
-            loaded
+            None => loaded,
         };
         let (spec_name, spec_limits, video_sampling, vision_processors) = {
             let adapter = RegistryTokenizer(tokenizer.as_ref());
@@ -1229,6 +1207,8 @@ impl WorkerMediaPipeline {
             // own; the framing of the hop that carries them answers.
             None,
             super::transparency::runtime_transparency_policy(runtime),
+            // Its configs carry the overlay of its runtime from its build.
+            None,
             self.encoder_budget,
             pixels,
         )
@@ -2394,36 +2374,42 @@ mod tests {
                 "{width}x{height}: the worker applies the item's cap"
             );
             // The router also accepts a non-grid request cap, before handing
-            // the aligned dimensions to the same cached image processor.
-            let plan = MediaPlan::new(vec![MediaContentPart::ImageUrl {
-                url: item.url.into(),
-                detail: None,
-                uuid: None,
-                max_long_side_pixel: Some(1000),
-            }]);
-            let routed = super::super::process::process_multimodal_plan(
-                plan,
-                &pipeline.model_id,
-                pipeline.tokenizer.as_ref(),
-                vec![1, 32000, 2],
-                &pipeline.components,
-                CONFIG_KEY,
-                &pipeline.model_dir,
-                pipeline.assembly.image_wire_dtype(),
-                None,
-                llm_multimodal::TransparencyPolicy::CompositeOverWhite,
-                None,
-            )
-            .await
-            .unwrap();
-            assert_eq!(
-                routed
-                    .expanded_token_ids
-                    .iter()
-                    .filter(|&&id| id == 32000)
-                    .count(),
-                router_tokens
-            );
+            // the aligned dimensions to the same cached image processor, and
+            // reads the same in front of SGLang pools: no loader stands ahead
+            // of its pipeline.
+            for runtime in [None, Some(RuntimeType::Sglang)] {
+                let plan = MediaPlan::new(vec![MediaContentPart::ImageUrl {
+                    url: item.url.clone().into(),
+                    detail: None,
+                    uuid: None,
+                    max_long_side_pixel: Some(1000),
+                }]);
+                let routed = super::super::process::process_multimodal_plan(
+                    plan,
+                    &pipeline.model_id,
+                    pipeline.tokenizer.as_ref(),
+                    vec![1, 32000, 2],
+                    &pipeline.components,
+                    CONFIG_KEY,
+                    &pipeline.model_dir,
+                    pipeline.assembly.image_wire_dtype(),
+                    None,
+                    llm_multimodal::TransparencyPolicy::CompositeOverWhite,
+                    runtime,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    routed
+                        .expanded_token_ids
+                        .iter()
+                        .filter(|&&id| id == 32000)
+                        .count(),
+                    router_tokens,
+                    "{runtime:?}"
+                );
+            }
         }
     }
 
@@ -2884,6 +2870,149 @@ mod tests {
             assert_eq!(ids[1], 32001);
             assert_eq!(ids[ids.len() - 2], 32002);
         }
+    }
+
+    /// A Step3-VL checkpoint on an SGLang worker takes SGLang's crop window
+    /// boundary, on a vLLM worker vLLM's: a 728 x 728 image expands to the
+    /// view alone (169 image tokens, 171 in its layout) on the one, and to the
+    /// view and four crops (493, 504) on the other.
+    #[tokio::test]
+    async fn step3_vl_takes_the_crop_window_boundary_of_the_workers_engine() {
+        let (dir, tokenizer, url) = step3_checkpoint("step3_vl");
+        let settings = pipeline_settings(dir.path().to_str().unwrap());
+        let item = WorkerMediaItem::new(Modality::Image, url);
+        let vllm = WorkerMediaPipeline::new(settings.clone(), tokenizer.clone())
+            .await
+            .unwrap()
+            .process(vec![1, 128001, 2], vec![item.clone()], false)
+            .await
+            .unwrap();
+        assert_eq!(image_reading(&vllm.prompt_token_ids), (493, 504 + 2));
+        let (sglang, _, _) = WorkerMediaPipeline::new_sglang(settings, tokenizer)
+            .await
+            .unwrap()
+            .process_sglang(vec![1, 128001, 2], vec![item])
+            .await
+            .unwrap();
+        assert_eq!(image_reading(&sglang), (169, 171 + 2));
+    }
+
+    /// A Step5-VL checkpoint, served by the same processor, keeps the crop
+    /// window of the configs as they stand: a 728 x 728 image expands to the
+    /// view and four crops (493 image tokens, 504 in its layout) on an SGLang
+    /// worker and for SGLang pools alike.
+    #[tokio::test]
+    async fn step5_vl_keeps_the_crop_window_of_its_configs_on_sglang() {
+        let (dir, tokenizer, url) = step3_checkpoint("step5_vl");
+        let settings = pipeline_settings(dir.path().to_str().unwrap());
+        let item = WorkerMediaItem::new(Modality::Image, url.clone());
+        let (worker, _, _) = WorkerMediaPipeline::new_sglang(settings.clone(), tokenizer.clone())
+            .await
+            .unwrap()
+            .process_sglang(vec![1, 128001, 2], vec![item])
+            .await
+            .unwrap();
+        assert_eq!(image_reading(&worker), (493, 504 + 2));
+        let pipeline = WorkerMediaPipeline::new(settings, tokenizer).await.unwrap();
+        assert_eq!(
+            routed_reading(&pipeline, &url, Some(RuntimeType::Sglang)).await,
+            (493, 504 + 2)
+        );
+    }
+
+    /// The router's own pipeline reads the crop window boundary of the one
+    /// runtime the request's pools run: a 728 x 728 Step3-VL image expands to
+    /// the view alone (169 image tokens, 171 in its layout) for SGLang pools,
+    /// to the view and four crops (493, 504) for vLLM pools, and as the
+    /// configs stand (493, 504) where the pools mix runtimes.
+    #[tokio::test]
+    async fn the_routers_pipeline_takes_the_crop_window_boundary_of_the_pools_runtime() {
+        let (dir, tokenizer, url) = step3_checkpoint("step3_vl");
+        let pipeline =
+            WorkerMediaPipeline::new(pipeline_settings(dir.path().to_str().unwrap()), tokenizer)
+                .await
+                .unwrap();
+        for (runtime, reading) in [
+            (Some(RuntimeType::Sglang), (169, 171 + 2)),
+            (Some(RuntimeType::Vllm), (493, 504 + 2)),
+            (None, (493, 504 + 2)),
+        ] {
+            assert_eq!(
+                routed_reading(&pipeline, &url, runtime).await,
+                reading,
+                "{runtime:?}"
+            );
+        }
+    }
+
+    /// A checkpoint of the Step3-VL processor under `model_type` in a
+    /// temporary directory, the tokenizer of its image tokens, and a 728 x
+    /// 728 image as a data URL.
+    fn step3_checkpoint(model_type: &str) -> (tempfile::TempDir, Arc<MockTokenizer>, String) {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            format!(r#"{{"model_type":"{model_type}","image_token_id":128001}}"#),
+        )
+        .unwrap();
+        for name in ["tokenizer.json", "tokenizer_config.json"] {
+            std::fs::write(dir.path().join(name), "{}").unwrap();
+        }
+        let tokenizer = Arc::new(MockTokenizer::new().with_tokens(&[
+            ("<im_start>", 128000),
+            ("<im_patch>", 128001),
+            ("<im_end>", 128002),
+            ("<patch_start>", 128003),
+            ("<patch_newline>", 128004),
+            ("<patch_end>", 128005),
+        ]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(728, 728)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        let url = format!(
+            "data:image/png;base64,{}",
+            STANDARD.encode(bytes.into_inner())
+        );
+        (dir, tokenizer, url)
+    }
+
+    /// The image tokens of a prompt and its length.
+    fn image_reading(ids: &[u32]) -> (usize, usize) {
+        (ids.iter().filter(|&&id| id == 128001).count(), ids.len())
+    }
+
+    /// [`image_reading`] of the prompt the router's pipeline expands for one
+    /// image at `url`, for pools that run `runtime`.
+    async fn routed_reading(
+        pipeline: &WorkerMediaPipeline,
+        url: &str,
+        runtime: Option<RuntimeType>,
+    ) -> (usize, usize) {
+        let plan = MediaPlan::new(vec![MediaContentPart::ImageUrl {
+            url: url.to_owned().into(),
+            detail: None,
+            uuid: None,
+            max_long_side_pixel: None,
+        }]);
+        let routed = super::super::process::process_multimodal_plan(
+            plan,
+            &pipeline.model_id,
+            pipeline.tokenizer.as_ref(),
+            vec![1, 128001, 2],
+            &pipeline.components,
+            CONFIG_KEY,
+            &pipeline.model_dir,
+            pipeline.assembly.image_wire_dtype(),
+            None,
+            llm_multimodal::TransparencyPolicy::CompositeOverWhite,
+            runtime,
+            None,
+        )
+        .await
+        .unwrap();
+        image_reading(&routed.expanded_token_ids)
     }
 }
 

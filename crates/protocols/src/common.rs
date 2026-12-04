@@ -461,7 +461,35 @@ pub fn validate_logit_bias(bias: &HashMap<String, f32>) -> Result<(), validator:
     Ok(())
 }
 
-/// Validates stop sequences (max 4, non-empty strings)
+/// The longest stop sequence, in bytes, any form of the API takes. Every
+/// stop sequence of a request is compiled into its stop matcher, and the
+/// output that may still begin one is matched against it, so the bound
+/// settles the memory and the work one stop sequence can ask of that
+/// matcher, and with the count bound of a form what one request can ask.
+pub(crate) const MAX_STOP_SEQUENCE_BYTES: usize = 1024;
+
+/// Refuses a stop sequence longer than [`MAX_STOP_SEQUENCE_BYTES`]; `field`
+/// is the request field the message names. Every form checks its stop
+/// sequences here.
+pub(crate) fn validate_stop_sequence_len(
+    field: &str,
+    stop: &str,
+) -> Result<(), validator::ValidationError> {
+    if stop.len() > MAX_STOP_SEQUENCE_BYTES {
+        return Err(invalid(
+            "stop_sequence_too_long",
+            format!(
+                "Invalid '{field}': each stop sequence must be at most \
+                 {MAX_STOP_SEQUENCE_BYTES} bytes, but one is {} bytes.",
+                stop.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates stop sequences (max 4, non-empty strings, each at most
+/// `MAX_STOP_SEQUENCE_BYTES` bytes)
 /// Used by both ChatCompletionRequest and ResponsesRequest
 pub fn validate_stop(stop: &StringOrArray) -> Result<(), validator::ValidationError> {
     match stop {
@@ -471,6 +499,7 @@ pub fn validate_stop(stop: &StringOrArray) -> Result<(), validator::ValidationEr
                     "stop sequences cannot be empty",
                 ));
             }
+            validate_stop_sequence_len("stop", s)?;
         }
         StringOrArray::Array(arr) => {
             if arr.len() > 4 {
@@ -488,6 +517,7 @@ pub fn validate_stop(stop: &StringOrArray) -> Result<(), validator::ValidationEr
                         "stop sequences cannot be empty",
                     ));
                 }
+                validate_stop_sequence_len("stop", s)?;
             }
         }
     }

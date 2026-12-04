@@ -13,7 +13,11 @@
 //! 3. the crop window: a long side under 728 px takes crops of the short side
 //!    when the aspect ratio is over 1.5 and none otherwise; from 728 px the
 //!    window is 504, or the short side when that is under 504 and the aspect
-//!    ratio over 4;
+//!    ratio over 4. The serving engines' modules part at 728 px itself: one
+//!    takes the 504 window there, another keeps the rule of the smaller
+//!    images through it, so a 728 x 728 image takes 4 crops or none; a
+//!    preprocessor config that carries [`INCLUSIVE_WINDOW_KEY`] selects the
+//!    second reading;
 //! 4. with a window, each side at least one window long is rounded to a
 //!    multiple of the window (up when the fraction is over 0.2), the view is
 //!    resized to that size (Pillow BILINEAR) and cut into windows row by row,
@@ -74,6 +78,7 @@ use crate::vision::{
     processor::{ModelSpecificValue, PreprocessedEncoderInputs, VisionPreProcessor},
     scratch,
     transforms::{self, TransformError},
+    PreProcessorConfig,
 };
 
 /// The global view's side after the tensor resize.
@@ -90,6 +95,10 @@ pub const PATCH_FEATURE_TOKENS: usize = 81;
 /// prompt layout of a 3024 x 3024 image (36 crops, five newlines, the view),
 /// structural tokens included. A plan past it is refused; see the module doc.
 pub(crate) const MAX_IMAGE_TOKENS: usize = 3164;
+/// Internal selector of the inclusive crop window boundary: a long side up to
+/// and with 728 px keeps the rule of the smaller images. The gateway sets it
+/// on the preprocessor config of a worker whose engine reads the rule so.
+pub const INCLUSIVE_WINDOW_KEY: &str = "step3_vl_inclusive_window";
 
 /// The crops, flat across the batch: `[P, 3, 504, 504]`.
 pub const PATCH_PIXEL_VALUES: &str = "patch_pixel_values";
@@ -175,10 +184,11 @@ fn capped_size(width: u32, height: u32) -> (u32, u32) {
     )
 }
 
-/// The crop window of a view, `0` for none.
-fn window_size(long: u32, short: u32) -> u32 {
+/// The crop window of a view, `0` for none. A long side of exactly 728 px
+/// keeps the rule of the smaller images under `inclusive_window`.
+fn window_size(long: u32, short: u32, inclusive_window: bool) -> u32 {
     let ratio = f64::from(long) / f64::from(short);
-    if long < IMAGE_SIZE {
+    if long < IMAGE_SIZE || (inclusive_window && long == IMAGE_SIZE) {
         if ratio > 1.5 {
             short
         } else {
@@ -227,6 +237,9 @@ pub struct Step3VLProcessor {
     /// Whether the image takes crops beside its global view
     /// (`vision_config.enable_patch`, true when the config says nothing).
     enable_patch: bool,
+    /// Whether a 728 px long side keeps the rule of the smaller images
+    /// ([`INCLUSIVE_WINDOW_KEY`]); it takes the 504 px window otherwise.
+    inclusive_window: bool,
     /// Every byte through `ToTensor` then `Normalize` with CLIP's mean and std,
     /// per channel.
     table: [[f32; 256]; 3],
@@ -248,6 +261,7 @@ impl Step3VLProcessor {
     pub(crate) fn with_crops(enable_patch: bool) -> Self {
         Self {
             enable_patch,
+            inclusive_window: false,
             table: transforms::to_tensor_then_normalize_table(&CLIP_MEAN, &CLIP_STD),
         }
     }
@@ -255,14 +269,20 @@ impl Step3VLProcessor {
     /// The processor as the reference builds it for a checkpoint: its
     /// constants, and `vision_config.enable_patch` from the model config
     /// (crops on when the config says nothing). The family ships no
-    /// preprocessor config, and the reference reads none.
-    pub(crate) fn from_model_config(config: &Value) -> Self {
+    /// preprocessor config, and the reference reads none: the one key read
+    /// from it is [`INCLUSIVE_WINDOW_KEY`], which the gateway sets.
+    pub(crate) fn from_configs(config: &Value, preprocessor_config: &PreProcessorConfig) -> Self {
         let enable_patch = config
             .get("vision_config")
             .and_then(|vision| vision.get("enable_patch"))
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        Self::with_crops(enable_patch)
+        Self {
+            inclusive_window: preprocessor_config
+                .get_extra::<bool>(INCLUSIVE_WINDOW_KEY)
+                .unwrap_or(false),
+            ..Self::with_crops(enable_patch)
+        }
     }
 
     /// The plan of a `width` x `height` image: the pad, the view and the crop
@@ -273,7 +293,7 @@ impl Step3VLProcessor {
         let view = capped_size(padded_w, padded_h);
         let (long, short) = (view.0.max(view.1), view.0.min(view.1));
         let window = if self.enable_patch {
-            window_size(long, short)
+            window_size(long, short, self.inclusive_window)
         } else {
             0
         };
@@ -734,14 +754,17 @@ mod tests {
     /// A model config switches the crops off; the view stays.
     #[test]
     fn the_model_config_switches_the_crops_off() {
-        let processor =
-            Step3VLProcessor::from_model_config(&json!({"vision_config": {"enable_patch": false}}));
+        let none = PreProcessorConfig::default();
+        let processor = Step3VLProcessor::from_configs(
+            &json!({"vision_config": {"enable_patch": false}}),
+            &none,
+        );
         assert!(!processor.enable_patch);
         let plan = processor.plan(1920, 1080);
         assert_eq!(plan.crops, None);
         assert_eq!(plan.num_tokens(), 171);
         assert_eq!(plan.num_features(), IMAGE_FEATURE_TOKENS);
-        assert!(Step3VLProcessor::from_model_config(&json!({"vision_config": {}})).enable_patch);
+        assert!(Step3VLProcessor::from_configs(&json!({"vision_config": {}}), &none).enable_patch);
     }
 
     /// The tensors of a 1000x300 image: one view, two crops of which the
