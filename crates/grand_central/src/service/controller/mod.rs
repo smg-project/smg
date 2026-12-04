@@ -485,9 +485,10 @@ impl Controller {
     /// that carry them. One whose sessions rule stands beside a match on a
     /// fact of the request is served too: a decision pins by the key its
     /// client's frame states, and the controller derives none.
-    /// One whose `pd-pair` binding names a shadow for a side is served as
-    /// well: the pair's first decision asks each such side's shadow, and
-    /// what the two said is counted once the pair's leases are filed. The
+    /// One whose `pd-pair` or `epd` binding names a shadow for a side is
+    /// served as well: the pair's first decision asks each such side's
+    /// shadow, an encode request's as a pair's own, and what the two said
+    /// is counted once the pair's leases are filed. The
     /// pair's decode call asks the decode side's shadow beside the decode
     /// decided again, and its word is counted once that side is issued.
     pub async fn bind_with(config: Config, catalog: StageRegistry) -> Result<Self, Error> {

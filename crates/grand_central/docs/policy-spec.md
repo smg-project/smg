@@ -1674,7 +1674,7 @@ An apply in audit mode names such shadows itself: [An audit](guarantees.md#an-au
 
 - A pair's sides are shadowed where a host's own process decides the pair over its two lists.
 
-- A served controller shadows a pair's sides at the pair's first decision.
+- A served controller shadows a pair's sides at the pair's first decision, and at an encode request's.
   It counts each side's word once the pair's leases are filed, and for a pair its profiles shed too.
 
 - At a decode call a served controller shadows the decode side beside the decode decided again.
@@ -1688,8 +1688,15 @@ An apply in audit mode names such shadows itself: [An audit](guarantees.md#an-au
 - A decode call is answered ahead of its decision in the same cases, by its decodes' list alone.
   Such a call counts none.
 
+- A served encode request is answered ahead of its pair's decision where a served pair is.
+  So is one with a key where its gateway dials none of the encoders, or its wire modes or subset hint leave it none.
+  Such a request counts no side.
+
+- A served request declined for the profile it names is answered ahead of the engine's decision too.
+  Such a pair, encode request or decode call counts no side.
+
 - A host's own process counts each side as `skipped` beside a list that holds no worker.
-  A served pair or decode call whose workers its gateway vetoes is decided by its profiles.
+  A served pair, encode request or decode call whose workers its gateway vetoes is decided by its profiles.
   Where they shed it, its shadows are counted as `skipped`.
 
 - A request placed with an encode side shadows its pair's sides at its first decision, as a pair does.
@@ -1700,7 +1707,7 @@ An apply in audit mode names such shadows itself: [An audit](guarantees.md#an-au
 - A side's shadow is counted once for each decision its pair's profiles made.
   Where an item then finds no encoder, the request is turned away and each side is counted as `skipped`.
 
-- `EncodeLists::decide` and `Engine::decide_encode_pair` ask no side's shadow, and a served controller asks none at an encode request's first decision.
+- `EncodeLists::decide` and `Engine::decide_encode_pair` ask no side's shadow.
 
 - One limit stands over a pair's list that holds no worker.
   There an encode request can be answered as its pair alone, ahead of its pair's decision, and count no side.

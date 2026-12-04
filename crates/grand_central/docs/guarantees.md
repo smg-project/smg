@@ -764,8 +764,8 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   `DRY_RUN` checks a spec as an enforce's.
 
 - A pair's audit counts each side beside the pair's first decision through a served controller.
+  It counts each side beside an encode request's first decision too.
   A decode call counts the decode side beside its decode decided again.
-  An encode request's first decision asks no shadow there yet, and its zeros are no agreement.
 
 - A pair that a controller answers ahead of the pair's decision counts no side.
   That is a pair with a list that holds no worker, or none that its gateway dials.
@@ -774,7 +774,14 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - A decode call is answered ahead of its decision in the same cases, by its decodes' list alone.
   Such a call counts none.
 
-- A served pair or decode call whose workers its gateway vetoes is decided by its profiles.
+- An encode request is answered ahead of its pair's decision where a pair is.
+  So is one with a key where its gateway dials none of the encoders, or its wire modes or subset hint leave it none.
+  Such a request counts no side.
+
+- A request declined for the profile it names is answered ahead of the engine's decision too.
+  Such a pair, encode request or decode call counts no side.
+
+- A served pair, encode request or decode call whose workers its gateway vetoes is decided by its profiles.
   Where they shed it, its shadows are counted as `skipped`.
 
 ### An audit under a file
