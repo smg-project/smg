@@ -1117,6 +1117,16 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// its host's own list. They cross with no request, with a demand or
     /// without one (`Constraints::places`).
     ///
+    /// Where the request stands on the ring its host lent does cross
+    /// ([`RequestFacts::ring_positions`](crate::engine::RequestFacts::ring_positions)),
+    /// its first 64 places. The frame's list is a routing value's own
+    /// place by the wire contract's recipe, and the controller walks its
+    /// own lay of that ring from the first. A host that makes its request
+    /// itself states there no place of another recipe, a head's or its own
+    /// ring's: it asks its document first
+    /// ([`Engine::states_key_place`](crate::engine::Engine::states_key_place)),
+    /// as the one call does. The ring itself crosses in no frame.
+    ///
     /// Where the link's session changes under an ask, the link refuses the
     /// frame itself, by the frame's field `demands`.
     pub async fn asked(
@@ -1203,9 +1213,11 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// encoder names its worker and its rank
     /// ([`EncodePlaced::encoders`]).
     ///
-    /// A ring lent for the items ([`EncodeItems::ring`]) does not cross:
-    /// a frame states none, as it states none of the request's own, and
-    /// the controller places each key by the ring its own stage keeps.
+    /// A ring lent for the items ([`EncodeItems::ring`]) does not cross.
+    /// The controller places a key that carries its text on its own lay
+    /// of that ring, by the wire contract's recipe, where its encode
+    /// profile places a value by its own text. It places every other key
+    /// by the ring its own stage keeps.
     ///
     /// A request that states a later decode states it as [`Self::asked`]
     /// does. Its controller declines it under `decode-later` where its

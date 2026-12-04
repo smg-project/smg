@@ -110,6 +110,7 @@ use crate::{
         view::{fingerprint, Identity, Phase, RequestFacts, Role, Session, WorkerId},
         EncodeLists, PairLists,
     },
+    policies::consistent_hashing::LentRing,
     stages::lifecycle::Lifecycle,
     store::{
         memory::HeldPair,
@@ -408,6 +409,7 @@ fn decide_at(
                     let list = WorkerLists::Single(lent);
                     let maker = FrameRequest::new(frame, &read, left, list);
                     let maker = maker.held_to(held.places, held.stalled, held.held);
+                    let maker = maker.lending(lent_ring(frame, objects, generation, spec, phase));
                     let maker = if hands_reports(spec) {
                         maker.reading(loads)
                     } else {
@@ -455,6 +457,52 @@ fn decide_at(
         None => front.decide_without_lease(&over_none(), now)?,
     };
     Ok(booked(decision, said, frame, &read, true))
+}
+
+/// The hash ring the replica lends a decision of a request of `model` at
+/// `phase`: its own lay of its gateways' ring over the workers of
+/// `generation` ([`Objects::ring`]), so a value keeps under a controller
+/// the worker its gateway's own ring gives it. It is lent where the
+/// deciding document's word for such a request is a value's own place
+/// ([`Engine::states_key_place`](crate::engine::Engine::states_key_place)):
+/// the wire contract spells that text's recipe alone. `None` under any
+/// other word, where the stage's own ring places as it did, and no ring
+/// is laid for it.
+///
+/// Out of line: a frame that states no place calls it nowhere, and an
+/// encode request with no key neither.
+#[inline(never)]
+fn ring_under<'a>(
+    objects: &Objects<Members>,
+    generation: &'a Members,
+    spec: &AppliedSpec,
+    (model, phase): (&str, Phase),
+) -> Option<&'a dyn LentRing> {
+    if !spec.engine().states_key_place(model, phase) {
+        return None;
+    }
+    let ring: &dyn LentRing = objects.ring(generation);
+    Some(ring)
+}
+
+/// The ring the replica lends the request of `frame`: its own, where the
+/// frame states a place on its gateway's ring ([`Checked::ring_places`])
+/// and the document reads it ([`ring_under`]). In line: a frame that
+/// states no place pays one test of its list's length, and its maker is
+/// handed `None` ([`FrameRequest::lending`]). Such a decision pays 10 to
+/// 13 instructions in its caller, counted with Callgrind.
+#[inline(always)]
+fn lent_ring<'a>(
+    frame: &Checked,
+    objects: &Objects<Members>,
+    generation: &'a Members,
+    spec: &AppliedSpec,
+    phase: Phase,
+) -> Option<&'a dyn LentRing> {
+    if frame.ring_places().is_empty() {
+        return None;
+    }
+    ring_under(objects, generation, spec, (frame.model(), phase))
 }
 
 /// The generation of the workers a frame's `model` names, read as the
@@ -1018,6 +1066,10 @@ fn decide_sides(
                             None => WorkerLists::Pair(pair),
                         };
                         let maker = FrameRequest::new(frame, &read, left, lists);
+                        // One place is both sides': the document's word
+                        // is asked for the pair at its prefill.
+                        let ring = lent_ring(frame, objects, generation, spec, Phase::Prefill);
+                        let maker = maker.lending(ring);
                         let maker = if hands_reports(spec) {
                             maker.reading(loads)
                         } else {
@@ -1025,6 +1077,15 @@ fn decide_sides(
                         };
                         match items {
                             Some(items) => {
+                                // A key's text is placed on the replica's
+                                // ring where the encode profile's word is a
+                                // value's own place: its frame carries the
+                                // text, and the engine asks the ring for it.
+                                let encode = (model, Phase::Encode);
+                                let ring = keyed
+                                    .then(|| ring_under(objects, generation, spec, encode))
+                                    .flatten();
+                                let items = EncodeItems { ring, ..items };
                                 let room = Some(&mut said);
                                 front
                                     .decide_encode_without_lease(&maker, items, placed, now, room)
@@ -1883,6 +1944,10 @@ pub(crate) fn decide_decode(
                         decode_held: decodes.held,
                     };
                     let maker = FrameRequest::new(frame, &read, left, WorkerLists::Pair(pair));
+                    // The call states its pair's one place again, and the
+                    // word asked is the pair's, at its prefill.
+                    let ring = lent_ring(frame, objects, generation, spec, Phase::Prefill);
+                    let maker = maker.lending(ring);
                     let maker = if hands_reports(spec) {
                         maker.reading(loads)
                     } else {

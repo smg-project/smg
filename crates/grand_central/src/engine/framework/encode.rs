@@ -169,10 +169,12 @@ pub struct EncodeItems<'a> {
     ///
     /// A key with no text states no place, and neither does one whose
     /// lender places no head: the stage's own ring places it by its
-    /// fingerprint, as with `None`. A controller is lent none. The one
-    /// call for a request writes here the ring that request states,
-    /// whatever its caller put: through that call a value stated here is
-    /// not read. In-process only.
+    /// fingerprint, as with `None`. A controller lends its own lay of its
+    /// gateways' ring, by the wire contract's recipe, under a profile that
+    /// places a key by its own text: a frame carries the keys' text, and
+    /// no ring. The one call for a request writes here the ring that
+    /// request states, whatever its caller put: through that call a value
+    /// stated here is not read.
     pub ring: Option<&'a dyn LentRing>,
 }
 

@@ -553,6 +553,19 @@ fn frame<G: Generation>(
     };
     let mut stated = made.make(spec);
     stated.facts.tried = &rows;
+    // A frame states the place of the value a plain ring places the
+    // request by: the contract spells that text's recipe, and no head's.
+    // So the places cross where this document's word for the request is
+    // that value's place. A request's heads and a pair's two lists cross
+    // in no frame: a controller places such a request by its own ring.
+    let places = &mut stated.facts.ring_positions;
+    if !places.is_empty()
+        && !spec
+            .engine()
+            .states_key_place(request.model, request.phase())
+    {
+        *places = &[];
+    }
     let id = if stated.id.is_empty() {
         made.explain_id()
     } else {

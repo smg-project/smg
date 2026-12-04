@@ -674,8 +674,10 @@ impl StageRegistry {
     /// The price of a word not kept: a request that comes with no ring is
     /// placed on the stage's own, which counts in blocks. Under a depth
     /// that holds no whole block it has no key, and the profile's next
-    /// stage places it. A controller keeps its own ring, and its catalog
-    /// does not say the word.
+    /// stage places it. A controller lends its lay of its gateways' ring
+    /// to a routing value's place alone, and to no head's: under the
+    /// prefix form it keeps its own ring, and its catalog does not say
+    /// the word.
     ///
     /// [`RequestFacts::ring`]: crate::engine::RequestFacts::ring
     /// [`RoutingSettings::policy_document_in`]: crate::document::RoutingSettings::policy_document_in

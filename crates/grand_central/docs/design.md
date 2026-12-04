@@ -488,7 +488,7 @@ A prefix ring names no block size, and the view's default is 16 tokens.
 A ring of fewer tokens has no key in that size, so the controller's check refuses its stage, while the gateway's own policy keys a prompt by that many tokens.
 Where no policy of the document names a size, the settings name one for such a ring: the largest size that every ring's depth and every cache boundary ends on a whole block of.
 One flag gives every ring its depth, so `--prefix-token-count 8` says `view.block_size: 8`, and a request carries one block.
-A controller keeps its own ring and reads a key in the request's blocks, hashed by the size its model's workers state.
+A controller keeps its own prefix ring and reads a key in the request's blocks, hashed by the size its model's workers state.
 A size above the ring's depth leaves no key, and the next stage places it.
 The settings name the size only where each of those depths holds no more blocks of it than a request carries (`view.max_block_hashes`, 256 at every size).
 Past that they write the document they wrote, and the check refuses it as it did.
@@ -504,7 +504,7 @@ So they write a prefix ring beside any block size, and both families are bound.
 A gateway says the word at the one place that makes its catalog.
 Every document it checks is checked over that catalog: its start's, a worker label's and the launcher's print.
 It lends the ring on every road to the engine: a single request, a pair, three sides, a later attempt and a decode asked again.
-A library host that says no word is answered as it was, and so is a controller, which keeps its own ring.
+A library host that says no word is answered as it was, and so is a controller, which keeps its own prefix ring.
 
 The print is therefore a gateway's own document.
 A controller's check refuses a ring of it whose depth holds no whole block of the size: 256 tokens under `--block-size 512`.
@@ -2721,6 +2721,21 @@ It writes the prompt's sizes into the request's facts and looks up no model's bl
 A pair is lent the one ring for its two lists, and where its two sides read it by one word, one list of places is both sides'.
 Where they read it by two forms, or cut a prompt at two depths, each side is stated what a single request of its own profile is stated: the request's facts carry the decode side's list beside the prefill side's (`RequestFacts::decode_ring_positions`), and each side's stage walks the lent ring from its own places, as each classic policy walks the model's ring from its own.
 A side whose own profile reads the ring by two words is stated nothing, as a single request of that profile is, and its stage places by its own ring.
+
+**One ring under a controller.**
+A controller has no ring of a host's to be lent, so it lays that ring itself.
+The wire contract spells the recipe, with answers a build can check itself against (`RequestFacts.ring_positions` in `policy_plugin.proto`).
+A worker takes 150 points, each at the BLAKE3 position of the worker's registration key, a `#` and the point's number.
+A gateway's frame states where its request's routing value stands on its own ring.
+The controller walks its lay of that ring from there, over the workers of the request's model.
+So a routing key keeps one worker in a gateway's own process and under its controller.
+The frame states the place under a plain ring's profile alone, and the controller reads it under such a profile of its own document alone.
+A pair's frame states the one place for its two sides, and a decode asked again states it again.
+A prompt's heads cross in no frame: under `prefix_hash` a controller keeps its own ring.
+The items of an encode request follow the same ring.
+A key that carries its text is placed by that text on the controller's lay of the ring, where the encode profile is the plain ring.
+A key stated as a hash states no place, and the encode stage's own ring places it.
+The ring is a generation's: its first decision that reads the ring lays it, 150 hashes a worker.
 
 ### 8.2 The contract as designed **[partly]**
 
@@ -5366,7 +5381,10 @@ Option (a) in full:
   On main classic's key recipe and its ring lookup are functions that classic and the lender both call.
 
 - **A controller.**
-  A controller has no classic ring to be lent: until (b) it keeps its own ring and places a routing key on another worker than a gateway would.
+  A controller has no classic ring to be lent.
+  For a routing key it lays that ring itself, by the recipe the wire contract spells, and walks it from the place a gateway's frame states (section 8.1, "One ring under a controller").
+  So a routing key keeps its worker under a controller, and no code of classic's ring moved for it.
+  Under `prefix_hash` a controller still keeps its own ring, and places a prompt on another worker than a gateway would.
 
 - **The word.**
   A host that lends its ring to every request a ring places says so in its stage catalog (`StageRegistry::lending_rings`).
@@ -5377,6 +5395,7 @@ Option (a) in full:
 **Recommendation: (a) now, (b) with the controller's switch.**
 Not (c).
 Work on (a) is on main in the crate and in the gateway: the gateway lends the ring it keeps, for a key's own text and for a request's heads.
+A controller places a routing key on that ring by the wire contract's recipe, with classic's ring where it stood.
 
 ### Decision 4: where a placement stays during a request
 

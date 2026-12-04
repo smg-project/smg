@@ -635,6 +635,14 @@ The `client` feature turns on `follower` and `controller` together.
   Its frame demands the one number the service reads the held workers by in every list it reads for the request.
   It asks nobody where two lists are read by two numbers.
 
+- A routing key keeps the worker the gateway's own hash ring gives it.
+  Under `consistent_hashing` the gateway's frame states where the key stands on that ring, and the service walks its own lay of the ring from there.
+
+- That holds a single request, a pair's two sides and a decode asked again.
+  An encode item whose key carries its text is placed by that text on the same ring.
+
+- Under `prefix_hash` the service places a prompt by its own ring, on another worker than the gateway's ring would.
+
 - A realtime session's set-up is asked as a `single` request of its model, with the same wait.
   Its lease is dispatched at the set-up and ends with the session, with no outcome.
   A shed or a queue is the set-up's answer.

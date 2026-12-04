@@ -344,6 +344,41 @@ message RequestFacts {
   // than the field places by its key, as it did. Host to controller alone: a
   // plugin's frame carries false under every exposure.
   bool session_key_from_rid = 21;
+  // The request's places on its host's hash ring, the first the one a ring
+  // stage reads. This version states one place: where the text of the value
+  // a plain ring places the request by stands, its routing key's, else its
+  // client's value's. A host states it where its own document places the
+  // request by a ring that reads that text, and its own ring then gives the
+  // request the worker a controller's does. A controller reads the list
+  // under such a profile of its own document, and under no other: it
+  // places the request on the ring below, laid over the workers of the
+  // request's model. An absent or empty list states no place: the
+  // controller's own ring places the request by its key, as it places the
+  // frame of a host older than the field.
+  //
+  // The ring: 150 points a worker. Point n of a worker, n from 0 to 149,
+  // stands at the position of the text made of the worker's
+  // `registration_key`, a `#` and n in decimal. A text's position is the
+  // BLAKE3 hash of the text's bytes, its first 8 bytes read as a
+  // little-endian number. A value's place is the position of its text. The
+  // owner is the worker of the first point at or past the place, the ring
+  // wrapping to its lowest point. A walk goes on from there and asks each
+  // worker once, at its first point met. Two points at one place stand in
+  // no stated order.
+  //
+  // `http://w0:8000#0` stands at 0x001a50422e0eb1fb and `http://w1:8000#149`
+  // at 0x9301ee719453d575. Over the three workers `http://w0:8000`,
+  // `http://w1:8000` and `http://w2:8000`, the value "session-a" stands at
+  // 0xf73bad051bc21359 and its walk asks the third, the second and the
+  // first of them. The value "conversation-7" stands at 0xdda22bac6f8cd08f
+  // and its walk asks them in their order. A value of no bytes has a place
+  // as any other: 0xa6a1f9f5b94913af, and its walk asks the first, the third
+  // and the second.
+  //
+  // The list holds 64 places at most: a frame that states more is out of the
+  // field's range. A sender whose list is longer states its first 64. Host
+  // to controller alone: a plugin's frame carries none under every exposure.
+  repeated fixed64 ring_positions = 22 [packed = true];
 }
 
 // What only the deciding gateway knows now. Its standing vetoes are not here:
