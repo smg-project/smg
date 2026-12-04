@@ -25,7 +25,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use kv_index::TenantId;
 use rand::seq::IndexedRandom;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -460,6 +460,10 @@ pub struct TreeSyncAdapter {
     /// retry count, and completion. Cleared on terminal page
     /// or after `TREE_REPAIR_MAX_RETRIES` failed retries.
     outstanding_repairs: DashMap<(String, TreeKind), RepairProgress>,
+    /// Repair walks this node serves, keyed by (requester, model_id,
+    /// kind). An ask for a key already being walked is dropped; the
+    /// key leaves when its walk ends (`ServingRepair`).
+    serving_repairs: DashSet<(String, String, TreeKind)>,
     node_name: String,
     /// Keeps the drain registration alive; dropping it unregisters
     /// from the mesh. `OnceLock` guards against a second `start`.
@@ -473,6 +477,7 @@ impl std::fmt::Debug for TreeSyncAdapter {
             .field("node_name", &self.node_name)
             .field("pending_models", &self.pending_deltas.len())
             .field("outstanding_repairs", &self.outstanding_repairs.len())
+            .field("serving_repairs", &self.serving_repairs.len())
             .finish()
     }
 }
@@ -552,6 +557,7 @@ impl TreeSyncAdapter {
             tree,
             peers,
             outstanding_repairs: DashMap::new(),
+            serving_repairs: DashSet::new(),
             node_name,
             drain_handle: OnceLock::new(),
         })
@@ -799,9 +805,11 @@ impl TreeSyncAdapter {
     }
 
     /// Decode an incoming `tree:req:` payload and dispatch a
-    /// per-session paging task. Mismatched `target_peer_id` is
-    /// dropped silently — targeted routing should already filter,
-    /// but defense-in-depth against future routing changes.
+    /// per-session paging task, one walk per requester and tree at
+    /// a time: an ask that lands while its walk runs is dropped.
+    /// Mismatched `target_peer_id` is dropped silently — targeted
+    /// routing should already filter, but defense-in-depth against
+    /// future routing changes.
     fn handle_incoming_repair_request(self: &Arc<Self>, fragments: &[Bytes]) {
         let Some(request) = decode::<TreeRepairRequest>(fragments, |err| {
             warn!(%err, "failed to decode TreeRepairRequest");
@@ -823,9 +831,28 @@ impl TreeSyncAdapter {
         // doesn't starve tokio worker threads. Bounded by stream
         // length; loss on shutdown is fine (the requester retries
         // or times out via d-2c session cleanup).
-        let this = Arc::clone(self);
+        // The requester asks again on its own retry timer.
+        let key = (
+            request.requester_peer_id.clone(),
+            request.model_id.clone(),
+            request.tree_kind,
+        );
+        if !self.serving_repairs.insert(key.clone()) {
+            debug!(
+                session_id = %request.session_id,
+                requester = %request.requester_peer_id,
+                model_id = %request.model_id,
+                kind = ?request.tree_kind,
+                "dropping repair request: a walk for this requester and tree is running",
+            );
+            return;
+        }
+        let serving = ServingRepair {
+            adapter: Arc::clone(self),
+            key,
+        };
         tokio::task::spawn_blocking(move || {
-            this.respond_to_repair_request(request);
+            serving.adapter.respond_to_repair_request(request);
         });
     }
 
@@ -1199,6 +1226,20 @@ impl TreeSyncAdapter {
                 );
             }
         }
+    }
+}
+
+/// One key of the `serving_repairs` set of the adapter, held by the walk
+/// it admits; the key leaves the set when the walk ends, fails or never
+/// runs.
+struct ServingRepair {
+    adapter: Arc<TreeSyncAdapter>,
+    key: (String, String, TreeKind),
+}
+
+impl Drop for ServingRepair {
+    fn drop(&mut self) {
+        self.adapter.serving_repairs.remove(&self.key);
     }
 }
 

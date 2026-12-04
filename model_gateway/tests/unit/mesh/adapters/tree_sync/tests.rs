@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use smg_mesh::{MeshKV, StreamConfig, StreamRouting};
 
 use super::*;
@@ -1664,4 +1666,120 @@ async fn variant_mismatch_is_skipped_not_panic() {
     // token entry no.
     let calls = applied_pages(&tree);
     assert_eq!(calls.len(), 1);
+}
+
+/// The walks a [`HeldWalkTree`] opened, and the gate that holds each one
+/// open until the case lets go.
+#[derive(Debug, Default)]
+struct WalkGate {
+    started: AtomicUsize,
+    open: parking_lot::Mutex<bool>,
+    wake: parking_lot::Condvar,
+}
+
+impl WalkGate {
+    fn started(&self) -> usize {
+        self.started.load(Ordering::SeqCst)
+    }
+
+    fn let_go(&self) {
+        *self.open.lock() = true;
+        self.wake.notify_all();
+    }
+}
+
+/// Opens its gate when dropped, so a case that fails still lets every held
+/// walk end.
+struct LetGoOnDrop(Arc<WalkGate>);
+
+impl Drop for LetGoOnDrop {
+    fn drop(&mut self) {
+        self.0.let_go();
+    }
+}
+
+/// Test-only [`TreeHandle`] whose every repair walk yields nothing and
+/// ends only once its gate opens.
+#[derive(Debug, Default)]
+struct HeldWalkTree(Arc<WalkGate>);
+
+impl TreeHandle for HeldWalkTree {
+    fn apply_known_remote_insert(&self, _: &str, _: TreeKind, _: u64, _: &str) -> bool {
+        false
+    }
+
+    fn open_repair_stream(
+        &self,
+        _model_id: &str,
+        _tree_kind: TreeKind,
+    ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>> {
+        self.0.started.fetch_add(1, Ordering::SeqCst);
+        let gate = Arc::clone(&self.0);
+        Some(Box::new(std::iter::from_fn(move || {
+            let mut open = gate.open.lock();
+            while !*open {
+                gate.wake.wait(&mut open);
+            }
+            None
+        })))
+    }
+
+    fn apply_repair_page(&self, _: &TreeRepairPage) -> usize {
+        0
+    }
+}
+
+/// Waits up to `bound` for `gate` to report at least `walks` started walks
+/// and returns the count it read last.
+async fn walks_started_within(gate: &WalkGate, walks: usize, bound: Duration) -> usize {
+    let deadline = Instant::now() + bound;
+    while gate.started() < walks && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    gate.started()
+}
+
+#[tokio::test]
+async fn repair_requests_walk_once_per_requester_and_tree_at_a_time() {
+    let mesh = MeshKV::new("node-a".into());
+    let tree = Arc::new(HeldWalkTree::default());
+    let gate = Arc::clone(&tree.0);
+    let _let_go = LetGoOnDrop(Arc::clone(&gate));
+    let adapter = adapter_over(&mesh, tree, empty_peers());
+    let ask = |requester: &str| {
+        let request = make_request(
+            Uuid::now_v7(),
+            "node-a",
+            requester,
+            "model-1",
+            TreeKind::String,
+            None,
+        );
+        [Bytes::from(bincode::serialize(&request).unwrap())]
+    };
+
+    // While the walk for node-b runs, 63 more asks of node-b start no
+    // walk of their own; node-c is served alongside.
+    for _ in 0..64 {
+        adapter.handle_incoming_repair_request(&ask("node-b"));
+    }
+    adapter.handle_incoming_repair_request(&ask("node-c"));
+    assert!(walks_started_within(&gate, 2, Duration::from_secs(10)).await >= 2);
+    let started = walks_started_within(&gate, 65, Duration::from_secs(1)).await;
+    assert_eq!(
+        started, 2,
+        "walks started for 64 asks of node-b and one of node-c"
+    );
+
+    // Once its walk ends, node-b is walked again.
+    gate.let_go();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while gate.started() < 3 && Instant::now() < deadline {
+        adapter.handle_incoming_repair_request(&ask("node-b"));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        gate.started() >= 3,
+        "node-b is walked again once its walk ends"
+    );
 }
