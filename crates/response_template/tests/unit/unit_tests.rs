@@ -578,7 +578,10 @@ fn parse_errors_do_not_quote_the_output() {
 /// gets: the names of a pattern cost a number of characters bound by its
 /// length, in a plain pattern and in a verbose one, however many refused
 /// references it holds, and a later name is refused as the read to its mark
-/// would refuse it.
+/// would refuse it. Each kind, plain and verbose, has its own first read and
+/// its own table, so a pattern that holds both reads each later name by its
+/// own kind: a comment hides a character in a verbose group and not in the
+/// plain text beside it.
 #[test]
 fn a_refused_group_name_is_read_no_further_than_its_first_other_character() {
     for (flag, reference) in [("", "\\g<-"), ("(?x)", "\\g<- ")] {
@@ -600,6 +603,8 @@ fn a_refused_group_name_is_read_no_further_than_its_first_other_character() {
         ("\\g<->\\g<-e>", false),
         ("(?x)\\g<->\\g<- \u{e9}>", true),
         ("(?x)\\g<->\\g<- #\u{e9}\n>", false),
+        ("(?x:\\g<->\\g<->)\\g<->\\g<- #\u{e9}\n>", true),
+        ("\\g<->\\g<->(?x:\\g<->\\g<- #\u{e9}\n>)", false),
     ] {
         let not_read = matches!(Regex::parse(source), Err(ReadError::NotRead(_)));
         assert_eq!(not_read, outside, "{source:?}");
