@@ -30,16 +30,15 @@
 //!   one plan, and under a plan of several sides to one overload block
 //!   ([`BesideAPair`]). So the first of them answers what a pair is asked
 //!   ahead of its request's facts, where they state it alike: whether a
-//!   phase is a side of a pair, and the labels an encode request is held
-//!   to. Under the `epd` plan they state one set of labels too. Their
-//!   decode profiles may differ under either plan, and so may their encode
-//!   profiles: what a host asks of a model's decode side or of its
-//!   encoders is answered for each of them
-//!   ([`Engine::asked_pair_side`]). Under the `pd-pair` plan their labels
-//!   may differ too: each of a pair's decisions holds its sides to the
-//!   labels of its request's own binding. Each of a pair's decisions is
-//!   found by its request, as a single request's is: the first one, and a
-//!   decode decided again. So is the pass of an encode request.
+//!   phase is a side of a pair. Their decode profiles may differ under
+//!   either plan, and so may their encode profiles: what a host asks of a
+//!   model's decode side or of its encoders is answered for each of them
+//!   ([`Engine::asked_pair_side`]). Their labels may differ under either
+//!   plan too: each of a pair's decisions holds its sides to the labels of
+//!   its request's own binding, and an encode request's holds its three
+//!   lists to them. Each of a pair's decisions is found by its request, as
+//!   a single request's is: the first one, and a decode decided again. So
+//!   is the pass of an encode request.
 
 use std::cell::Cell;
 
@@ -1087,10 +1086,11 @@ impl Engine {
         }
     }
 
-    /// The binding the request of `facts` resolves to at its own phase
+    /// The binding the request of `facts` resolves to at `phase`
     /// ([`Self::entry_of`]), and its place where the engine holds a table
     /// of its bindings ([`ByModel`]), as it does under every document that
-    /// states a request field.
+    /// states a request field. `phase` is the request's own for a single
+    /// request, and the prefill's for a pair and an encode request.
     ///
     /// The labels' road states that place for the decision it makes next
     /// ([`Self::lend_binding`]): the decision is spared the table's
@@ -1099,8 +1099,11 @@ impl Engine {
     /// is the whole lookup, and nothing reads a word there.
     #[cfg(feature = "in-process")]
     #[inline(always)]
-    pub(super) fn lend_of(&self, facts: &RequestFacts<'_>) -> (Option<&Entry>, Option<usize>) {
-        let phase = facts.phase;
+    pub(super) fn lend_of(
+        &self,
+        facts: &RequestFacts<'_>,
+        phase: Phase,
+    ) -> (Option<&Entry>, Option<usize>) {
         // The lookup's own branch says whether there is a place to state:
         // no test stands behind it.
         match &self.by_model {
@@ -1172,17 +1175,76 @@ impl Engine {
         Some((entry, index, profile))
     }
 
+    /// The binding the request of `facts` takes at its prefill
+    /// ([`Self::entry_of`] at that phase), as a pair's decision and an
+    /// encode request's pass find theirs, for a decision its pass may have
+    /// lent its binding (`Engine::lend_binding`). The pass of a pair or of
+    /// an encode request whose model a labelled binding can take finds the
+    /// request's binding ahead of the labels' road
+    /// (`Engine::pair_labels_lent`): the decisions behind it take the
+    /// binding by the place the calling thread's word states, and no
+    /// lookup runs. The word spares the lookups of the calls that come
+    /// here, and of no other. A call ahead of that road finds no word and
+    /// looks the binding up: the pass's test of whether its rows rest is
+    /// one, where a document's bindings differ in that word
+    /// (`Engine::rows_stand_under`). A pair's side shadows asked of the
+    /// request read no word: they find the binding by the table
+    /// (`Engine::pair_shadow_of`).
+    ///
+    /// The word is read under the engine's table of its bindings, as a
+    /// single request's is ([`Self::resolve_lent`]), and under a document
+    /// that holds a binding to labels alone: no pass states one under any
+    /// other, whose requests pay the one test of the document's flag. The
+    /// word read is one of the prefill's lookup (`Engine::lent_prefill`),
+    /// whatever phase the facts state: a decode decided again runs over a
+    /// copy of its request's facts at the decode phase, which its pass
+    /// lends the word on. A debug build holds the place the word states to
+    /// the one the lookup finds.
+    #[inline(always)]
+    pub(super) fn prefill_entry_of(&self, facts: &RequestFacts<'_>) -> Option<&Entry> {
+        let phase = Phase::Prefill;
+        match &self.by_model {
+            Some(by_model) => {
+                #[cfg(feature = "in-process")]
+                let lent = if self.holds_labels() {
+                    let lent = self.lent_prefill(facts);
+                    #[cfg(test)]
+                    super::binding_labels::resolved(lent.is_some());
+                    lent
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "in-process"))]
+                let lent = None::<usize>;
+                match lent {
+                    Some(at) => {
+                        debug_assert_eq!(
+                            by_model.find_of(&self.bindings, facts, phase),
+                            Some(at),
+                            "a pair is lent the binding its own lookup finds"
+                        );
+                        self.bindings.get(at)
+                    }
+                    None => by_model.entry_of(&self.bindings, facts, phase),
+                }
+            }
+            None => {
+                let mut bindings = self.bindings.iter();
+                bindings.find(|entry| entry.binding.matches_as(&entry.glob, facts.model, phase))
+            }
+        }
+    }
+
     /// The first binding a request of `model` can take at `phase`: the
     /// model's own binding where one takes its every request
     /// ([`Self::entry`]), and else the first that names the model and the
     /// phase, which asks a fact of the request. It answers a question of a
     /// model alone where every binding the model's requests can take
     /// answers it alike. A document's check holds a model's pair bindings
-    /// to that: one plan and one word for a pool the overload veto empties,
-    /// and under the `epd` plan one set of labels. Their prefill profiles
-    /// differ, their decode and encode profiles and a pair's labels may,
-    /// and their sessions rules may: no question of any of them is answered
-    /// here ahead of a request.
+    /// to that: one plan and one word for a pool the overload veto empties.
+    /// Their prefill profiles differ, their decode and encode profiles and
+    /// their labels may, and their sessions rules may: no question of any
+    /// of them is answered here ahead of a request.
     ///
     /// Under a document that states no request field it is the lookup of
     /// a model alone, instruction for instruction, as [`Self::entry_of`]
@@ -1405,8 +1467,9 @@ impl Engine {
     /// ([`Self::pair_side_of`]). The marks are their union too, as a
     /// phase's own are ([`Self::asked_reads`]). A request's facts choose
     /// among those bindings, and each may name a decode profile of its
-    /// own. Nothing under a document that states no request field, and
-    /// for a model no binding names.
+    /// own, and under `epd` an encode profile of its own. Nothing under a
+    /// document that states no request field, and for a model no binding
+    /// names.
     #[cold]
     #[inline(never)]
     pub(super) fn asked_pair_side<const SHADOWED: bool>(

@@ -252,8 +252,6 @@ It still calls the policy spec "the policy document".
 
 - An `overload` block chosen by the request, and a decode profile chosen by it beside a canary.
 
-- Labels chosen by the request under `epd`.
-
 - In the standalone service, two profiles with `prefix-affinity` or `warmup-slice` for one model beside such a match, where both read rows of their own.
 
 - A routing key on a `pd-pair` or an `epd` binding beside such a match.

@@ -161,7 +161,6 @@ use super::{
     signals, single, InProcess, Loaded, PoolMembers,
 };
 use crate::{
-    document::spec::AppliedSpec,
     engine::{
         affinity_feed::Feed,
         decision::{
@@ -522,15 +521,16 @@ impl<'a> Beside<'a> {
     }
 }
 
-/// The labels' road of a pair's decision: the two sides of the pair of
-/// the request of `facts` as the labels of its own binding hold them
-/// ([`held_to_labels`]), with the request's demand judged among the
-/// workers the labels left ([`Beside::meeting`]), each side by what its
-/// role is held to. The binding is the one the request takes, at a pair's
-/// first decision and at its decode asked again, and the model's first
-/// pair binding where none takes it ([`Engine::pair_labels_of`]). `None`
-/// where that binding lists none: the sides then stand as they are, and
-/// their demand is the door's to judge.
+/// The labels' road of a pair's decision: the two sides of a pair as the
+/// labels of its request's own binding hold them ([`held_to_labels`]),
+/// with the request's demand judged among the workers the labels left
+/// ([`Beside::meeting`]), each side by what its role is held to. `mask` is
+/// that binding's: the one the request takes, at a pair's first decision
+/// and at its decode asked again, and the model's first pair binding where
+/// none takes it. The pass finds it ahead of this road
+/// ([`Engine::pair_labels_lent`]), and a request whose binding lists no
+/// label does not come here: its sides stand as they are, and their demand
+/// is the door's to judge.
 ///
 /// `rooms` are the lists the calling thread keeps for each side's places:
 /// what the labels left, the prefills' first and the decodes' behind it,
@@ -556,24 +556,20 @@ impl<'a> Beside<'a> {
 /// binding's labels left nobody and whose prefills its demand would leave
 /// nobody is shed under the labels' name, for the decodes.
 ///
-/// Cold and out of line: asked for a pair whose model a labelled binding
-/// can take, by its list's own word. A pair under a document that lists no
-/// label runs none of it, whatever its request states.
+/// Cold and out of line: asked for a pair whose own binding lists a
+/// label. A pair of a binding that lists none runs none of it, and neither
+/// does a pair under a document that lists no label, whatever its request
+/// states.
 #[cold]
 #[inline(never)]
 fn by_labels<'a>(
-    spec: &AppliedSpec,
-    facts: &RequestFacts<'_>,
+    mask: u64,
     sides: [Beside<'a>; 2],
     records: (&'a PoolRecords, &'a PoolRecords),
     (carrying, meeting, scratch): (&'a mut [Vec<u32>; 3], &'a mut [Vec<u32>; 2], &mut Scratch),
     demands: Demands,
     asks: (bool, bool),
-) -> Option<([Beside<'a>; 2], bool)> {
-    let mask = spec.engine().pair_labels_of(facts);
-    if mask == 0 {
-        return None;
-    }
+) -> ([Beside<'a>; 2], bool) {
     let [prefill_kept, decode_kept, counted_kept] = carrying;
     let kept = [prefill_kept, decode_kept];
     let ([prefills, decodes], counted) = held_to_labels(sides, mask, records, kept, asks);
@@ -589,7 +585,7 @@ fn by_labels<'a>(
     if let Some(places) = counted {
         scratch.count_among(places);
     }
-    Some(([prefills, decodes], counted.is_some()))
+    ([prefills, decodes], counted.is_some())
 }
 
 /// The places a decode's number counts ([`held_to_labels`]) held to those
@@ -1227,37 +1223,58 @@ impl<'a> PairLists<'a> {
             // ([`InForce::asks_ahead`](super::document::InForce::asks_ahead)).
             // Under a document a binding of which lists labels, a pair
             // whose model such a binding can take, by its list's own word
-            // ([`PoolMembers::asks_ahead`]), takes the labels' road
-            // ([`by_labels`]): each side is held there to the workers that
-            // carry its binding's labels, and its demand is judged among
-            // them. Under a document a stage of which reads a named signal,
-            // each side that reads one is lent its list's cells for this
-            // call. A document that asks neither and names no admission
-            // that is on leaves by the one test with nothing made, and what
-            // follows is then a pair's path as it stood under any document.
+            // ([`PoolMembers::asks_ahead`]), has its own binding found
+            // here, and takes the labels' road ([`by_labels`]) where that
+            // binding lists a label: each side is held there to the workers
+            // that carry the labels, and its demand is judged among them.
+            // The binding found is lent to the decision behind, which so
+            // runs no lookup of its own. Under a document a stage of which
+            // reads a named signal, each side that reads one is lent its
+            // list's cells for this call. A document that asks neither and
+            // names no admission that is on leaves by the one test with
+            // nothing made, and what follows is then a pair's path as it
+            // stood under any document.
             let cut;
+            let lending;
             let lent = if loaded.document.asks_ahead {
                 // A document that asks a word ahead and lists no label
                 // reads a named signal, or names an admission that is on.
                 // Neither is asked a second word: a side that reads no
                 // signal is lent nothing.
                 let labelled = loaded.document.holds_labels;
-                cut = if labelled && prefill.asks_ahead(spec, facts.model, Phase::Prefill) {
-                    let records = (prefill_records, decode_records);
-                    let rooms = (&mut buffers.carrying, &mut buffers.meeting, &mut *scratch);
-                    let asks = (held.is_none(), cx.target_worker.is_some());
-                    by_labels(spec, facts, sides, records, rooms, cx.demands, asks)
+                if labelled && prefill.asks_ahead(spec, facts.model, Phase::Prefill) {
+                    // The request's own binding is found here, once, and
+                    // stated for the decision behind
+                    // ([`Engine::pair_labels_lent`]): its labels hold the
+                    // sides, and the decision takes it by the thread's
+                    // word in the place of a lookup of its own. A pair
+                    // whose binding lists no label takes no road.
+                    let mut stated = None;
+                    let mask = engine.pair_labels_lent(facts, &mut stated);
+                    lending = stated;
+                    cut = if mask == 0 {
+                        None
+                    } else {
+                        let records = (prefill_records, decode_records);
+                        let rooms = (&mut buffers.carrying, &mut buffers.meeting, &mut *scratch);
+                        let asks = (held.is_none(), cx.target_worker.is_some());
+                        Some(by_labels(mask, sides, records, rooms, cx.demands, asks))
+                    };
                 } else {
-                    None
-                };
+                    cut = None;
+                    lending = None;
+                }
                 (!labelled || spec.needs().signal_cells).then(|| {
                     let first = held.is_none();
                     signals::sides([prefill, decode], spec, clock, &live, facts.model, first)
                 })
             } else {
                 cut = None;
+                lending = None;
                 None
             };
+            // The word stands until the pair's decision has ended.
+            let _lending = lending;
             let [prefill_signal_cells, decode_signal_cells] = match &lent {
                 Some(lent) => lent
                     .each_ref()
@@ -1957,7 +1974,62 @@ fn tell_first(
 /// binding left nobody of shed the call under the labels' name, and
 /// decodes the request's demand left nobody of under that demand's stage
 /// ([`Unmet`]).
+///
+/// The entry is asked over a copy of the request's facts at the decode
+/// phase. Where the pass found the request's binding ahead of the labels'
+/// road and stated it for the request's own facts
+/// ([`PairLists::decide_sides`], [`Engine::pair_lent`]), the word is
+/// stated for the copy too, out of line ([`decode_lent`]), and the entry
+/// looks nothing up. Under a document that lists no label the call pays
+/// one test of the document's flag for it.
 fn decide_decode_records(
+    engine: &Engine,
+    facts: &RequestFacts<'_>,
+    side: (&Constraints<'_>, Beside<'_>),
+    pool: &PoolFacts<'_>,
+    pools: PairPools<'_>,
+    held: Held<'_>,
+    scratch: &mut Scratch,
+) -> Decision {
+    let at_decode = RequestFacts {
+        phase: Phase::Decode,
+        ..*facts
+    };
+    if engine.pair_lent(facts) {
+        let both = (facts, &at_decode);
+        return decode_lent(engine, both, side, pool, pools, held, scratch);
+    }
+    decode_records(engine, &at_decode, side, pool, pools, held, scratch)
+}
+
+/// [`decode_records`] with the binding the pass found for `own`, the
+/// request's own facts, stated for `facts` too, their copy at the decode
+/// phase ([`Engine::lend_prefill_on`]): the copy stands elsewhere and
+/// would read no word. The word stands until the entry has answered.
+///
+/// Cold and out of line: the span of a word keeps its caller's frame until
+/// the entry returns, and a decode asked again that no word names holds
+/// none of it.
+#[cold]
+#[inline(never)]
+fn decode_lent(
+    engine: &Engine,
+    (own, facts): (&RequestFacts<'_>, &RequestFacts<'_>),
+    side: (&Constraints<'_>, Beside<'_>),
+    pool: &PoolFacts<'_>,
+    pools: PairPools<'_>,
+    held: Held<'_>,
+    scratch: &mut Scratch,
+) -> Decision {
+    let _lending = engine.lend_prefill_on(own, facts);
+    decode_records(engine, facts, side, pool, pools, held, scratch)
+}
+
+/// What [`decide_decode_records`] decides, over `facts`, the request's at
+/// the decode phase. In line in its two callers: the one that states no
+/// word runs it as its own body.
+#[inline(always)]
+fn decode_records(
     engine: &Engine,
     facts: &RequestFacts<'_>,
     (cx, side): (&Constraints<'_>, Beside<'_>),
@@ -1970,17 +2042,13 @@ fn decide_decode_records(
     // The decode follows its pair: what the pair's first decision wrote on
     // the target it holds, and no test of this call's request.
     let follows = FollowsBy::Pair(under_canary(held));
-    let facts = RequestFacts {
-        phase: Phase::Decode,
-        ..*facts
-    };
     if pools.prefills.is_empty() {
         let none = PoolFacts {
             generation: pool.generation,
             ..PoolFacts::default()
         };
         let (no_lists, held) = (PairPools::default(), (prefill, None, follows));
-        return engine.decode_again(&facts, &none, no_lists, held, cx, scratch);
+        return engine.decode_again(facts, &none, no_lists, held, cx, scratch);
     }
     let listed = || pools.prefills.iter().any(|row| row.id == prefill);
     if let Some((reason, stage)) = not_decided(cx).filter(|_| listed()) {
@@ -1992,10 +2060,10 @@ fn decide_decode_records(
     }
     let held = (prefill, first_decode(held), follows);
     if side.states_nothing() {
-        return engine.decode_again(&facts, pool, pools, held, cx, scratch);
+        return engine.decode_again(facts, pool, pools, held, cx, scratch);
     }
     let decode_cx = side.of(cx);
-    engine.decode_again(&facts, pool, pools, held, &decode_cx, scratch)
+    engine.decode_again(facts, pool, pools, held, &decode_cx, scratch)
 }
 
 /// What a decode decided again holds of its pair: the target the pair

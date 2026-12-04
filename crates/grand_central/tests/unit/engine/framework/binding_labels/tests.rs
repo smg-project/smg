@@ -244,6 +244,10 @@ fn a_label_the_view_does_not_list_is_refused_and_every_plan_takes_the_field() {
     );
     assert!(checked(&listed).is_ok());
 
+    let request = RequestFacts {
+        model: "m",
+        ..RequestFacts::default()
+    };
     let sides = [(r#""pd-pair""#, ""), (r#""epd""#, r#""encode":"turns","#)];
     for (plan, encode) in sides {
         let several = document(&format!(
@@ -253,13 +257,13 @@ fn a_label_the_view_does_not_list_is_refused_and_every_plan_takes_the_field() {
         let unheld = (field.clone(), "the label matcher");
         assert_eq!(not_in_build(several.validate()), unheld, "{plan}");
         let engine = checked(&several).expect("the plan takes the field");
-        let held = (engine.labels_at(0), engine.pair_labels("m"));
-        assert_eq!(held, (0b010, 0b010), "{plan}");
+        let pair = engine.pair_labels_lent(&request, &mut None);
+        assert_eq!((engine.labels_at(0), pair), (0b010, 0b010), "{plan}");
         assert!(engine.holds_labels_for("m", Phase::Prefill), "{plan}");
     }
     // A model no pair binding takes is held to no mask as a pair.
     let single = engine_of(r#"{"match":{"model":"*","labels":["zone"]},"profile":"turns"}"#);
-    assert_eq!(single.pair_labels("m"), 0);
+    assert_eq!(single.pair_labels_lent(&request, &mut None), 0);
 }
 
 /// One pick is made over every worker its caller hands, and a labelled

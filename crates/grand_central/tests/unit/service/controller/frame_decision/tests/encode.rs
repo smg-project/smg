@@ -45,6 +45,7 @@ use crate::{
 };
 
 mod canary;
+mod labelled;
 mod sessions;
 
 /// [`member_of`] for [`ENCODED`].
