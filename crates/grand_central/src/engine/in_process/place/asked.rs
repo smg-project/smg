@@ -224,7 +224,7 @@ impl InProcess {
     /// under the one number the controller reads the held workers' rows
     /// by, in every list it reads for the request: a single request's
     /// list, a pair's two, an encode request's encoders too where its
-    /// frame states an item, and the decode list at a pair's decode call.
+    /// items state a key, and the decode list at a pair's decode call.
     /// Where those lists state facts and no one number names the held
     /// workers of them all, the request is not asked. An answer is placed
     /// only on workers the host states the request's runtime of, on every
@@ -518,17 +518,19 @@ fn frame<G: Generation>(
     // A request held to one runtime is asked by the number its controller
     // reads the held workers' rows by: one number for every list the
     // controller reads for the call. Those are a single request's list, a
-    // pair's two, an encode request's three where its frame states an
-    // item, and the decode list alone at a decode call. Where it reads
-    // them by no one number the call asks nobody: a controller would hold
-    // the request to some of those workers, or to none.
+    // pair's two, an encode request's three where its items state a key,
+    // and the decode list alone at a decode call. Where it reads them by
+    // no one number the call asks nobody: a controller would hold the
+    // request to some of those workers, or to none.
     let read_by = match request.demands.runtime {
         0 => HeldRows::AsStated,
         held => {
-            let read = match (decode_of, items) {
+            // A controller reads no encoder for items that state no key.
+            let keyed = items.is_some_and(|items| !items.keys.is_empty());
+            let read = match (decode_of, keyed) {
                 (Some(_), _) => [None, lists[1], None],
-                (None, Some(_)) => lists,
-                (None, None) => [lists[0], lists[1], None],
+                (None, true) => lists,
+                (None, false) => [lists[0], lists[1], None],
             };
             read_by_all(objects, read.into_iter().flatten(), held)
         }

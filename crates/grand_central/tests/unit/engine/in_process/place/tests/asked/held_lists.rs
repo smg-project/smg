@@ -128,9 +128,10 @@ async fn a_held_pair_is_asked_by_the_one_number_its_controller_reads_every_list_
 /// for every list. No frame leaves, the call states no cause, and the
 /// host's own engine places the pair on its held workers.
 ///
-/// An encode request that states an item is not asked where its encoders
-/// are read by another number than its pair. The same lists with no item
-/// are their pair, and are asked.
+/// An encode request whose items state a key is not asked where its
+/// encoders are read by another number than its pair. The same lists with
+/// no item, or with items that state no key, are their pair: a controller
+/// reads no encoder for them, and they are asked.
 #[tokio::test(start_paused = true)]
 async fn a_held_pair_its_controller_reads_by_no_one_number_is_not_asked() {
     let mut peer = Peer::speaking(4, 3);
@@ -191,6 +192,10 @@ async fn a_held_pair_its_controller_reads_by_no_one_number_is_not_asked() {
     drop(asked);
     let no_item = encode_held(ID, three, None, 5);
     assert_eq!(demanded(pair.host.frame(&mut peer, &no_item)), TOLD);
+    let no_key = encode_held("n", three, Some(EncodeItems::default()), 5);
+    let sent = pair.host.frame(&mut peer, &no_key);
+    assert!(sent.encode.is_some(), "items that state no key");
+    assert_eq!(demanded(sent), TOLD);
 }
 
 /// A target of an answer to a pair held to one runtime holds only where
@@ -284,7 +289,8 @@ async fn an_encode_requests_encoder_off_its_hold_holds_for_nothing() {
 /// A held pair's decode call states the number its controller reads the
 /// held workers of the decode list by, and takes the first decode of its
 /// answer the host states the request's runtime of: one off the hold is
-/// passed over, and the decode's send names the target taken.
+/// passed over, and the decode's send names the target taken. The call
+/// reads the decode list alone: its prefill list may state nothing.
 #[tokio::test(start_paused = true)]
 async fn a_held_pairs_decode_call_states_its_number_and_holds_its_answer_to_it() {
     let mut peer = Peer::speaking(2, 3);
@@ -299,16 +305,24 @@ async fn a_held_pairs_decode_call_states_its_number_and_holds_its_answer_to_it()
         decode_again: true,
         ..pair_held(ID, pair.lists(&Open), 5)
     };
+    // The request as its decode call states it again: over a prefill list
+    // that states nothing of its workers, and the decode list as before.
+    let prefills = unstated(&pair.prefills);
+    let lists = PairLists::of(prefills.lent(), pair.decodes.lent(), &pair.classes, &Open);
+    let again = PlaceRequest {
+        decode_again: true,
+        ..pair_held(ID, lists, 5)
+    };
     let mut placement = chosen(&pair, &mut peer, &request).await;
 
-    let ask = placement.decode_asked(&host.objects, &request, WAIT);
+    let ask = placement.decode_asked(&host.objects, &again, WAIT);
     let prefill = pair.rows(0).0;
     let picked = [(prefill, pair.rows(1).1), (prefill, pair.rows(2).1)];
     let told = pairs_under(&picked, &[proto::Side::Decode]);
     let (sent, asked) = host.answered(&mut peer, ask, told, None).await;
     assert_eq!(sent.decode_of, Some(LEASE));
     assert_eq!(demanded(sent), TOLD);
-    placement.decode_placed(asked, &request).expect("a decode");
+    placement.decode_placed(asked, &again).expect("a decode");
     let placed = placement.decode.as_ref().expect("a pair's decode");
     assert!(Arc::ptr_eq(placed, pair.workers(2).1), "the held decode");
     placement.sent(Side::Decode);
