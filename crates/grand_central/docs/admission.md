@@ -910,6 +910,7 @@ Log lines come at an edge, and none at a request:
 - **That price**, by `decide_stream`: 161 instructions more for a single and 100 for a pair, summed over the crate's functions and the copies.
 
 - **Under a binding whose admission is on**, every request takes the engine's whole decision, as under a canary.
+  An admission of limits and no line may leave a plain request its one pick ([Cost](rate-limit.md#cost)).
   A host that asks for one pick of a picker gets none for that model.
 
 - **A request outside the held bands** then pays one compare of its band.

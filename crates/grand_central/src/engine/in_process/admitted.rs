@@ -33,7 +33,10 @@
 //! counts every band, and an admission with no line judges nothing
 //! more. A request that a limit in `enforce` has no room for is refused
 //! there: it charges no limit, neither its judge nor its hold is asked,
-//! and its decision is a shed under the limits' name. One byte of the
+//! and its decision is a shed under the limits' name. Where one pick
+//! decides a place but for such an admission, the placing call charges a
+//! plain request by the same step and picks its place with no request
+//! made ([`place`](super::place)). One byte of the
 //! document says whether an admission states a limit
 //! ([`InForce::charges`](super::document::InForce::charges)): a request
 //! under an admission of a document that states none tests that byte,

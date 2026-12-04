@@ -146,7 +146,7 @@ use crate::{
             TokenKey,
         },
         demands::Demands,
-        framework::EncodeItems,
+        framework::{admission::FIRST, EncodeItems},
         in_process::lists::LentList,
         prompt_hashes::{
             prompt_bytes_of, prompt_chars_of, prompt_tokens_of, HashSeeds, PromptHashes,
@@ -3513,7 +3513,9 @@ fn worker_picked<'l>(
 /// states a rule: where its rule is asked is its call's asks' to say. One
 /// whose pick keeps nobody is asked its first decision behind the pick
 /// ([`behind_pick`]), which asks no pick again: a rotation hands a request
-/// one turn of its list.
+/// one turn of its list. The pick names no place of a model whose place
+/// is a charged one: such a request is charged and picked behind it
+/// ([`charged_ahead`]).
 ///
 /// A request that states a budget has the budget's instant read ahead of
 /// the pick, where its first ask reads it under any document
@@ -3557,6 +3559,14 @@ fn place_ahead<'a>(
 /// `began`, the instant that pick's ask read. The decision is given all of
 /// the budget and asks no pick for the request's place again ([`ask`]).
 /// Out of line: a pick that keeps nobody is no request's first path.
+///
+/// Under a document that names a charged place
+/// ([`InForce::picks_charged`](super::document::InForce::picks_charged))
+/// the pick ahead named no place of such a model, and its charge and its
+/// pick stand here ([`charged_ahead`]): one test of the document's word,
+/// which a request of any other document pays on this road alone. A
+/// request that was charged there and whose pick kept nobody is asked its
+/// decision as no first ask ([`first_ask`]): it is charged once.
 #[cold]
 #[inline(never)]
 fn behind_pick<'a>(
@@ -3569,7 +3579,79 @@ fn behind_pick<'a>(
         began,
         ..Call::default()
     };
+    if engine.document.picks_charged {
+        match charged_ahead(engine, request, list)? {
+            Charged::Picked(pick) => {
+                let worker = worker_picked(engine, Some(list), pick).ok_or(Unplaced::NoWorkers)?;
+                let label = engine.label_at(pick.profile);
+                return Ok(Placement::alone(Arc::clone(worker), label));
+            }
+            Charged::Nobody => call.spent |= ASKED_AGAIN,
+            Charged::No => {}
+        }
+    }
     ask::<false, true>(engine, request, Some(list), &mut call)
+}
+
+/// What [`charged_ahead`] answers of a call's plain request.
+enum Charged {
+    /// The request's place is a charged one: it passed the charge, and
+    /// this is its pick.
+    Picked(AlonePick),
+    /// The request's place is a charged one and the pick kept nobody: the
+    /// charge stands, and the whole decision behind it is the call's
+    /// later ask.
+    Nobody,
+    /// Nothing was charged and nothing picked: the place is no charged
+    /// one, or the request carries a ticket.
+    No,
+}
+
+/// The charge and the pick of a call's plain request at a charged place,
+/// behind the pick ahead that named none ([`behind_pick`]). The request
+/// is charged first, by the step that charges a whole decision
+/// ([`admitted::charge`](super::admitted::charge)), over the facts that
+/// find its binding ([`matched_of`]) and the size it states of its body.
+/// A request that its host says it asks again
+/// is charged nothing ([`PlaceRequest::asked_again`]). One that a limit in
+/// `enforce` refuses is answered that limit's shed here, and takes no
+/// turn of its list. One pick of the place's profile then names the
+/// worker ([`single::charged`](super::single::charged)), and is the
+/// request's whole answer, as [`place_ahead`]'s is: no request is made
+/// and no decision.
+///
+/// Nothing is charged and nothing picked where the place of the
+/// request's model is no charged place, and for a request that carries a
+/// ticket: the call's first decision answers, and charges by its own
+/// rules.
+///
+/// The pick runs under the engine's catch, as [`place_ahead`]'s does.
+#[inline(never)]
+fn charged_ahead(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'_>,
+    list: LentList<'_>,
+) -> Result<Charged, Unplaced> {
+    if request.ticket.is_some() {
+        return Ok(Charged::No);
+    }
+    let members = engine.members_of(list);
+    let word = members.charged(&engine.document.spec, request.model);
+    let Some(profile) = word else {
+        return Ok(Charged::No);
+    };
+    if !request.asked_again {
+        let (facts, size) = (matched_of(request), request.body_tokens);
+        let now = Instant::now();
+        if let Some(refused) = super::admitted::charge(engine, &facts, size, FIRST, None, now) {
+            // The limit's shed, as a whole decision answers it.
+            picked(&refused)?;
+        }
+    }
+    let pick = engine.caught(|| Ok(super::single::charged(engine, profile, members)));
+    Ok(pick
+        .map_err(Unplaced::Refused)?
+        .map_or(Charged::Nobody, Charged::Picked))
 }
 
 /// The first ask of a call for a single request over `list`, under a

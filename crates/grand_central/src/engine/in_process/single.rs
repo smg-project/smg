@@ -421,6 +421,38 @@ fn labelled_alone(
     })
 }
 
+/// The pick of a plain single request of a place whose binding asks
+/// nothing but the charge of its admission, which states a limit and no
+/// pressure line ([`PoolMembers::charged`]): the place in `members` of the
+/// worker that the picker of `profile` picks, as the short path picks a
+/// place nothing stands in the way of ([`alone_by`]). No request is made:
+/// the pick reads no fact of one. Its caller charged the request ahead of
+/// it, as a whole decision is charged ahead.
+///
+/// `None` where the pick keeps nobody: the request is made, and its whole
+/// decision names its shed. The turn a rotation took of the list is then
+/// handed back, as the short path hands it back ([`Loaded::pick_ahead`]).
+///
+/// A pick leaves no record, so under a document that keeps a sample or
+/// takes a word on a lease the request is made, as before: the document's
+/// word is no, and this is not asked.
+pub(super) fn charged(
+    own: Loaded<'_, '_>,
+    profile: super::AloneProfile,
+    members: &PoolMembers,
+) -> Option<AlonePick> {
+    debug_assert!(
+        own.document.picks_charged && !own.document.leases_or_samples,
+        "asked under a document one pick decides a charged place of"
+    );
+    let position = own.pick_ahead(profile, members, |state| state.eligible())?;
+    Some(AlonePick {
+        place: u32::try_from(position).ok()?,
+        profile: profile.0,
+        generation: own.document.spec.generation(),
+    })
+}
+
 /// The short path of a call's request that was held, ahead of its first
 /// ask, to the workers its route's rule takes, and is plain but for their
 /// places ([`Made::held`]): the place in `members` of the worker picked
