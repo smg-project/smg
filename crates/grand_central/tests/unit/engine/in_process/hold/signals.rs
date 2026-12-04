@@ -1,4 +1,4 @@
-//! The cases of an admission that holds requests under a line that names
+//! The cases of an admission that keeps a booking under a line that names
 //! a signal, fed by the engine's own task.
 
 use std::collections::HashMap;
@@ -135,5 +135,49 @@ async fn a_line_of_signals_alone_is_fed_by_the_reports_its_admission_asks() {
     assert_eq!(held(engine), (vec![1.0, 80.0], 1));
     drop(placed);
     assert_eq!(held(engine), (vec![0.0, 80.0], 0));
+    task.abort();
+}
+
+/// Under `log-only` at a `share` under 1, this host's share is a part of
+/// the room that the workers' values leave on a line that names a signal.
+/// What the workers state is the reports' part of the line, and each pass
+/// books beside it. A value that lands moves that room: the next requests
+/// are judged against it, and none waits on a ticket.
+#[tokio::test(start_paused = true)]
+async fn a_share_under_one_is_a_part_of_the_room_a_signals_values_leave() {
+    // Two workers of 100 each: the line's limit is 200, and a request adds
+    // 10. The workers state 120, so 80 is left: this host's half is 40.
+    let lines = json!([{ "used": { "sent.requests": 10, "signal.held": 1 }, "capacity": 100 }]);
+    let document = declaring(logging(stock("round_robin"), 1, lines, 0.5));
+    let engine = log_hosted(&document);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let (feed, channel) = monitor(&stating(&[80.0, 40.0]));
+    engine.set_loads(channel);
+    let task = spawned(engine.run()).await;
+    let place = || {
+        let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        engine.place(&request).expect("a placement")
+    };
+    let passed = [place(), place(), place(), place()];
+    let over = place();
+    assert_eq!(counted(engine, AdmissionResult::Passed), 4, "its half");
+    assert_eq!(counted(engine, AdmissionResult::WouldHold), 1);
+    assert_eq!(
+        held(engine),
+        (vec![160.0], 4),
+        "the values, and each pass ahead of its send"
+    );
+
+    // The workers state 40 less: 120 is left, and this host's half is 60.
+    feed.publish(&stating(&[40.0, 40.0]));
+    settle().await;
+    let fits = [place(), place()];
+    let over_again = place();
+    assert_eq!(counted(engine, AdmissionResult::Passed), 6);
+    assert_eq!(counted(engine, AdmissionResult::WouldHold), 2);
+    assert_eq!(held(engine), (vec![140.0], 6));
+    drop((passed, over, fits, over_again));
+    assert_eq!(held(engine), (vec![80.0], 0), "the values alone");
     task.abort();
 }

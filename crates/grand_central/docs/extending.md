@@ -123,6 +123,7 @@ This holds there in this build:
 
 - `InProcess::decide_at` and `PairLists::decide` judge and charge at each decision.
   A host that asks one again for the same request states a later attempt, or the request is judged and charged again.
+  Under `log-only` at a `share` under 1 the pair is counted and keeps no booking: `PairLists::decide` issues no lease.
 
 - A host that places a request again at one attempt, with no ticket, states `PlaceRequest::asked_again`.
   That ask is charged, judged, counted and held nowhere, and without the word the request is judged and charged again.

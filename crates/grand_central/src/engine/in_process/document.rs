@@ -73,8 +73,8 @@ pub(super) enum PairBeside {
     /// counted.
     Shadows,
     /// The document turns an admission on, and none of its admissions
-    /// holds requests (`mode: log-only`): a pair's first decision is
-    /// judged ahead of it, out of line
+    /// keeps a booking (`mode: log-only` at the whole `share`): a pair's
+    /// first decision is judged ahead of it, out of line
     /// ([`admitted::pair`](super::admitted::pair)), and the pair is then
     /// decided as any pair is. The sides' shadows are asked where a
     /// binding names one.
@@ -84,6 +84,13 @@ pub(super) enum PairBeside {
     /// does the decode call of a pair that booked its part. Every pair's
     /// first decision is judged as under [`Self::Judges`]. The sides'
     /// shadows are asked where a binding names one.
+    ///
+    /// An admission under `log-only` at a `share` under 1 keeps a booking
+    /// as one that holds requests does
+    /// ([`Hold::keeps`](crate::engine::framework::admission::Hold::keeps)),
+    /// and its document takes this word too. What this module says of a
+    /// document that holds requests, on the road of a pair and on the
+    /// road of a lease's words, it says of such a document as well.
     Holds,
 }
 
@@ -230,7 +237,7 @@ pub(in crate::engine) struct InForce {
     /// read once, here: a pair's decision pays one test of this word for
     /// a shadow and for an admission.
     pub(super) pair_beside: PairBeside,
-    /// The bands that the document's admissions which hold requests hold,
+    /// The bands that the document's admissions which keep a booking hold,
     /// as one range, both ends inclusive
     /// ([`Admitted::held_bands`](crate::engine::framework::admission::Admitted::held_bands)):
     /// an empty range where none does. Read behind [`Self::pair_beside`]
@@ -792,11 +799,11 @@ impl InForce {
             || (keyed && self.hears.intersects(EventSet::LEASE))
     }
 
-    /// Whether an admission of the document that holds requests may hold
+    /// Whether an admission of the document that keeps a booking may hold
     /// a request of the band `priority`: the band lies in the one range
     /// over those admissions' bands. A request of a band outside it is
     /// held by none of them, and is decided as under a document that
-    /// holds nothing.
+    /// keeps none.
     #[inline]
     pub(super) const fn holds_band(&self, priority: i32) -> bool {
         self.held_bands.0 <= priority && priority <= self.held_bands.1

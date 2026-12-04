@@ -406,9 +406,13 @@ A limit in `enforce` refuses a request it has no room for: the engine sheds it u
 The engine counts each request by each limit's answer: `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`.
 The standalone service refuses a limit that is on.
 
-Under `log-only` a judged request books no part of a line: its part reaches the line at its send.
+Under `log-only` at a `share` of 1 a judged request keeps no part of a line booked: its part reaches the line at its send.
 So requests that arrive together are judged against the same room, and `would-hold` reads low under a burst.
 [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) lists what holds in a host that links the library.
+
+At a `share` under 1 a request that passes keeps its part booked until its send, as under `enforce`.
+Requests that arrive together are then judged with each other's parts.
+Such a spec pays what one that holds requests pays for each word of a lease and for a pair: [Cost](admission.md#cost) has the counts.
 
 Under `enforce` the engine holds a request of a held band that finds no room.
 A line is crossed, its part does not fit, or a ticket of its model waits ahead.
@@ -436,7 +440,7 @@ It also refuses the admission at which the `queue_size` of the admissions under 
 | `queue_timeout_ms` | The longest a ticket waits, from 1 to 3599999. | Required with a line |
 | `queue_size` | The most requests the admission holds in one host, from 1 to 65535. | Required with a line |
 | `retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`, each 1 to 65535 seconds. | Required with a line |
-| `share` | The part of a line's room and of a limit's budget one host may use: above 0, at most 1. Under 1 it is refused beside a line under `log-only`. | `1` |
+| `share` | The part of a line's room and of a limit's budget one host may use: above 0, at most 1. Under 1, a `log-only` pass stays booked until its send. | `1` |
 | `limits` | The rate limits, at most 4. An empty list reads as left out. | None |
 
 A line reads one pool as the filter `has-room` reads one worker:
@@ -511,9 +515,6 @@ An admission that is on is refused as not in this build in these cases:
 - `mode: enforce`, under a host that does not hold requests.
 
 - A limit's `mode: enforce`, where an amount times the `share` is under 1.
-
-- A `share` under 1, under `mode: log-only` where the admission has a line.
-  A limit's budget is its amount times the share.
 
 - A binding of the `epd` plan that names it.
 
@@ -2342,7 +2343,6 @@ The validator checks each reserved field for shape and refuses its active use.
 | A binding's `admission.enabled` | `true`. Name an admission of `admissions` instead. | The block v1 reserved: `{ enabled: false }` names no admission. |
 | `admissions.NAME.enabled` | `true`, with a line under a host that states no band, or under the standalone service. | See [Admissions](#admissions). |
 | `admissions.NAME.mode` | `enforce`, under a host that does not hold requests. | `log-only`. |
-| `admissions.NAME.share` | A value under 1, on an admission that is on under `log-only` and has a line. | Above 0, at most 1. |
 | `admissions.NAME.limits` | A limit of an admission that is on, under the standalone service or in a build without the `in-process` feature. | See [Admissions](#admissions). |
 | `admissions.NAME.limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant. | `tenant` or `admission`. |
 | `admissions.NAME.limits[N].mode` | `enforce`, in an admission that is on, where an amount times `share` is under 1. The limit would refuse every request. | A larger amount, or `log-only`. |

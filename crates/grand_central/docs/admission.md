@@ -71,7 +71,7 @@ flowchart TD
 | The wire | A decision can carry a queue ticket. A gateway can give a ticket up with `Released`. The controller files no ticket. | The controller's word that a turn has come, and the ticket on the ask that follows. |
 | The spec's block | The `admissions` section lists each admission with its pressure lines, and a binding names one. A host that links the library runs one, under `enforce` where it holds requests. | An admission that is on in the standalone service, which refuses it. |
 | The class | A request states a priority band, and `match.priority` reads it. The standalone service states bands. The SMG gateway states one, with its priority scheduler on or off. | Nothing more. |
-| Pressure | A worker's load report, named signals, a report's longest age and a latched overload verdict. `has-room` judges one worker. A controller's regime frame sums a model's workers. | A line that reads a signal. The reports' feed under a controller, and in a host that does not spawn the engine's task. |
+| Pressure | A worker's load report, named signals, a report's longest age and a latched overload verdict. `has-room` judges one worker. A controller's regime frame sums a model's workers. | The reports' feed under a controller, and in a host that does not spawn the engine's task. |
 | The count of sends | A profile's tally of sends: what the host sent a worker since that worker's last report. A line's `sent.` term reads it. | Nothing more. |
 | Log-only | A `shadow` profile decides beside the live one and is only counted. Under an admission's `log-only` a request is judged and counted, and none is held. | That mode in the standalone service. |
 | The gateway's own holds | The priority scheduler, the prefill admission and the request queue. Each gateway runs its own. [The SMG gateway](#the-smg-gateway) keeps the rule for which one holds under the engine. | Nothing more. |
@@ -148,6 +148,14 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
   A `sent.` term reads that side's tally of sends: what this host sent a worker that no report states yet.
   The tally takes every send of the host, whichever profile decided it.
   So a line counts a request from its send on.
+
+- **A send counts until a report.**
+  It leaves the tally at a report of its worker, or at `sent_ttl_ms`, and not when its request ends.
+  So between two reports the held bands pass one limit at most, and the sends of every band count against it.
+
+- **Where requests end sooner than reports come**, a line reads many times the pool's load: about a report's interval over a request's time.
+  A host that reads loads more often narrows it.
+  An SMG gateway reads them every ten seconds by default (`--load-monitor-interval`).
 
 - **A pick kept from its profile.**
   A sessions rule that says `rule_placed: untold` keeps its picks from every tally.
@@ -240,7 +248,7 @@ An admission's fields:
 | `queue_timeout_ms` | The longest a ticket waits, from its issue. | 1 to 3599999. | Required with a line |
 | `queue_size` | The most tickets the admission holds in one host. | 1 to 65535. | Required with a line |
 | `retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`. | 1 to 65535 seconds, `min` at or under `max`. | Required with a line |
-| `share` | The part of a line's room one host may use, where several hosts decide alone. Under `log-only` no line reads it: main refuses a value below 1 beside a line. | Above 0, at most 1. | 1 |
+| `share` | The part of a line's room one host may use, where several hosts decide alone. Under `log-only` a value below 1 keeps a pass booked until its send. | Above 0, at most 1. | 1 |
 | `limits` | The limits, each a budget for a minute. [The rate limit](rate-limit.md#the-spec) lists a limit's four words. | At most 4. | None |
 
 **An admission states `lines`, `limits` or both.**
@@ -785,16 +793,25 @@ The engine judges each request of a held band as under `enforce`, counts what it
 - No ticket is issued and no request waits.
   So it runs in any host that states bands, one that cannot hold a request among them.
 
-- Under `log-only` no request books its part: a part reaches a line at the request's send.
+- At the whole `share` no request books its part: a part reaches a line at the request's send.
   Requests that arrive together are each judged against the same room, so `would-hold` reads low under a burst.
-  Under `enforce` a request that passes books its part at once.
+
+- At a `share` under 1 a request that passes keeps its part booked until its send, as under `enforce`.
+  The count then reads what `enforce` would hold, under a burst and at that share.
+
+- A pair that `PairLists::decide` decides is counted at a `share` under 1, and keeps no booking.
+  That call issues no lease, and only a lease's words end a pair's booking.
+  So `would-hold` reads low under a burst of such pairs.
+
+- No ticket waits under `log-only`, so a request that fits counts `passed`.
+  Under `enforce` it would take a ticket behind one that waits for its model.
 
 - The series of the next section read the same lines.
   An operator sets the lines on live traffic, then writes `mode: enforce`.
 
 - The count overstates a hold.
   Work that `enforce` would have held stays in the pool here, and keeps the lines crossed for longer.
-  At a pool with no worker it says `would-hold`, where `enforce` holds nothing: every request there is shed with no endpoint.
+  At a pool with no worker it says `passed`, as `enforce` does: every request there is shed with no endpoint.
 
 ## Where a rate limit fits
 
@@ -856,6 +873,7 @@ Log lines come at an edge, and none at a request:
 | Several gateways release at once. | Under a controller there is one room. Without one, `share` bounds each gateway. A skew of one round of reports remains. |
 | A gateway shuts down while it holds requests. | It closes the step first and refuses each request at once. The client retries elsewhere. |
 | The load feed stops. | No fresh report closes the gate, for the held bands alone. The step adds no feed of its own. `line_workers` at zero is the alarm. |
+| Reports come slower than requests end. | Not answered in this build. A line counts each send until its worker's next report, and holds a pool that stands idle. Read loads more often. |
 | Workers are replaced under held requests. | Tickets belong to the admission and the model. An empty pool sheds them at once. One engine writes the series, by admission. |
 | A higher band keeps arriving, and the lowest never gets its turn. | Not answered by the order. `queue_timeout_ms` bounds the wait, and the counts by band show it. [A scheduler by band](#a-scheduler-by-band) proposes ageing for it. |
 | A reserve is set too high, and a pool idles while low bands wait. | Log-only comes first. `line_use_ratio` then stands under one less the reserves, while `would-hold` counts the low bands. |
@@ -888,17 +906,24 @@ Log lines come at an edge, and none at a request:
 
 - **A request outside the held bands** then pays one compare of its band.
   Its send adds its part to each pool its worker stands in: four adds a pool, behind one lookup of the worker.
-  Under `enforce` it pays the next point too.
+  Under a spec that keeps a booking it pays the next point too.
 
-- **Under a spec that holds requests**, each word that a host tells of a lease takes a slower road, since a booking may end there.
-  A single request outside the held bands pays 100.8 to 102.3 instructions more than under `log-only`, and a pair 253.6 to 269.6.
+- **Under a spec that keeps a booking**, each word that a host tells of a lease takes a slower road, since a booking may end there.
+  Such a spec turns on an admission under `enforce`, or one under `log-only` at a `share` under 1.
+
+- **That road's price.**
+  A single request outside the held bands pays 57.7 to 67.0 instructions more than under `log-only` at the whole `share`, and a pair 207.9 to 233.6.
 
 - **A model with no admission** in such a spec pays that too: the test is the spec's.
   A later change takes it back for a lease whose request booked nothing.
 
 - **A request of a held band** reads its model's latched flag.
   With the gate open it also reads each line's room and books its part.
-  Under `log-only` it books nothing: [Log-only](#log-only) says what follows from that.
+  Under `log-only` at the whole `share` it books nothing: [Log-only](#log-only) says what follows from that.
+
+- **What a held band's request pays**, counted.
+  Under `log-only` at the whole `share`: 101.4 to 111.8 instructions more than a request outside the held bands, and a pair 158.5 to 177.8.
+  With its booking kept: 549.7 to 563.4 more than that, and a pair 1096.9 to 1153.9.
 
 - **The latch** lives beside the engine's value for the pool's worker lists.
   A load report restates one worker's part, on the task that follows the load channel.

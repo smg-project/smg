@@ -209,9 +209,9 @@ fn a_worker_registered_again_without_the_label_leaves_the_line_at_the_next_pass(
 
 /// A list none of whose workers carries the labels is a pool with no
 /// worker, as a list that stands empty is, and not a pool whose workers
-/// are not counted. Its line has no room: a request of a held band is
-/// counted as one the admission would hold, ahead of the shed that its
-/// binding's labels make.
+/// are not counted. Its line has no room, and a request of a held band
+/// passes with nothing booked, as at any pool with no worker: it is
+/// counted as passed, ahead of the shed that its binding's labels make.
 #[test]
 fn a_cut_that_keeps_no_worker_is_a_pool_with_no_worker() {
     let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
@@ -226,7 +226,7 @@ fn a_cut_that_keeps_no_worker_is_a_pool_with_no_worker() {
     };
     assert_eq!(engine.place(&request).err(), Some(shed));
     assert_eq!(lines_of(engine), [(0.0, 0.0, 0)]);
-    assert_eq!(counted(engine, Some(-100)), (0, 1), "no worker, no room");
+    assert_eq!(counted(engine, Some(-100)), (1, 0), "no worker: it passes");
     let spec = engine.spec();
     let admitted = spec.engine().admitted().expect("an admission is on");
     let lines = admitted.lines(0, MODEL).expect("the admission's lines");
