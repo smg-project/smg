@@ -347,8 +347,8 @@ impl<'l> Parameters<'l> {
     /// engine could not end. A schema without properties takes any parameters, at most one in a
     /// tag the stop ends. Where an end closes the tag, one whose pairs, joined, would take more
     /// nodes than [`schema::NODES`] takes the same pairs as alternatives, any number of them
-    /// ([`schema::alternatives`]); a tag the stop ends holds no repetition, so its pairs stay
-    /// joined.
+    /// ([`schema::alternatives`]), where those take fewer ([`schema::takes_alternatives`]); a
+    /// tag the stop ends holds no repetition, so its pairs stay joined.
     fn of_tool(
         &self,
         shape: &CallShape,
@@ -392,7 +392,7 @@ impl<'l> Parameters<'l> {
                 .iter()
                 .map(|(pair, required)| (pair.nodes(), *required))
                 .collect();
-            if schema::joined_nodes(&weights) > schema::NODES {
+            if schema::takes_alternatives(&weights) {
                 return Some(schema::alternatives(&pairs, self.separator));
             }
         }
@@ -1287,6 +1287,38 @@ mod tests {
         assert_eq!(
             closed_tag["content"],
             schema::alternatives(&own(&strings(past)), " ").to_json()
+        );
+    }
+
+    #[test]
+    fn one_heavy_required_parameter_past_the_node_bound_stays_joined() {
+        // One required string of 4,200 words: joined, the parameter passes the bound alone, and
+        // as alternatives it would stand twice, so where an end closes the tag it stays joined,
+        // as in a tag the stop ends, and a call still writes it, once.
+        let words: Vec<String> = (0..4_200).map(|at| format!("w{at}")).collect();
+        let tools = [tool(
+            "f",
+            value!({
+                "type": "object",
+                "properties": {"code": {"type": "string", "enum": words}},
+                "required": ["code"],
+            }),
+        )];
+        let one_call = options(true, true);
+        let stopped_tag = stopped()
+            .with_layout(stopped_layout())
+            .grammar_for(&tools, one_call)
+            .expect("a tag");
+        let closed = stopped().with_layout(Layout {
+            after_calls: "[z]".into(),
+            ..stopped_layout()
+        });
+        let closed_tag = closed.grammar_for(&tools, one_call).expect("a tag");
+        closed_tag.check().expect("a tag the engines take");
+        assert!(closed_tag.nodes() > schema::NODES, "past the bound");
+        assert_eq!(
+            closed_tag.payload()["format"]["tags"][0]["content"],
+            stopped_tag.payload()["format"]["tags"][0]["content"]
         );
     }
 

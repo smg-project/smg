@@ -25,7 +25,7 @@ use openai_protocol::common::Tool;
 use serde_json::{json, Value};
 
 use super::{
-    schema::{alternatives, joined, joined_nodes, keyword, shape, Definitions, NODES},
+    schema::{alternatives, joined, keyword, shape, takes_alternatives, Definitions},
     words, CallMarkers, Count, Grammar, Tag,
 };
 use crate::{
@@ -200,9 +200,9 @@ fn arguments(parameters: &Value, values: Values) -> Grammar {
 
 /// The pairs the tool's schema asks for, joined by `, `: every pair the schema requires, and
 /// each other pair optional, the comma between two present pairs only ([`joined`]). Where the
-/// joined pairs would take more nodes than [`NODES`] ([`joined_nodes`] counts them first), the
-/// same pairs as alternatives, any number of them ([`alternatives`]). None where the schema has
-/// no properties: the call then takes the open form.
+/// joined pairs would pass the node bound and the same pairs as alternatives, any number of
+/// them ([`alternatives`]), take fewer ([`takes_alternatives`] counts both first), the
+/// alternatives. None where the schema has no properties: the call then takes the open form.
 fn pairs(parameters: &Value, values: Values, keys: Keys) -> Option<Grammar> {
     let properties = parameters
         .get("properties")
@@ -227,10 +227,10 @@ fn pairs(parameters: &Value, values: Values, keys: Keys) -> Option<Grammar> {
         .iter()
         .map(|(pair, required)| (pair.nodes(), *required))
         .collect();
-    Some(if joined_nodes(&weights) <= NODES {
-        joined(&pairs, ", ")
-    } else {
+    Some(if takes_alternatives(&weights) {
         alternatives(&pairs, ", ")
+    } else {
+        joined(&pairs, ", ")
     })
 }
 
@@ -404,6 +404,7 @@ mod tests {
     use super::*;
     use crate::{
         formats,
+        grammar::schema::NODES,
         testing::{tool, weather_tools},
     };
 
@@ -453,6 +454,41 @@ mod tests {
         assert_eq!(
             pairs(&schema(past), Values::Python, Keys::Dict).map(|pairs| pairs.to_json()),
             Some(alternatives(&own(&schema(past), Keys::Dict), ", ").to_json())
+        );
+    }
+
+    #[test]
+    fn one_heavy_required_pair_past_the_node_bound_stays_joined() {
+        // One required string of 2,100 words: joined, the pair passes the bound alone, and as
+        // alternatives it would stand twice, so it stays joined, in a call and in a dict alike,
+        // and a call still writes it, once.
+        let words: Vec<String> = (0..2_100).map(|at| format!("w{at}")).collect();
+        let schema = value!({
+            "type": "object",
+            "properties": {"code": {"type": "string", "enum": words}},
+            "required": ["code"],
+        });
+        let own = |keys: Keys| {
+            let definitions = Definitions::of(&schema);
+            let pair = argument(
+                "code",
+                &schema["properties"]["code"],
+                definitions,
+                Values::Python,
+                keys,
+            );
+            vec![(pair, true)]
+        };
+        let keyword = own(Keys::Keyword);
+        assert_eq!(joined(&keyword, ", ").nodes(), 4_204, "past the bound");
+        assert_eq!(alternatives(&keyword, ", ").nodes(), 8_413);
+        assert_eq!(
+            arguments(&schema, Values::Python).to_json(),
+            joined(&keyword, ", ").to_json()
+        );
+        assert_eq!(
+            pairs(&schema, Values::Python, Keys::Dict).map(|pairs| pairs.to_json()),
+            Some(joined(&own(Keys::Dict), ", ").to_json())
         );
     }
 

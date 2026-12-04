@@ -105,10 +105,10 @@ fn starts_of(required: impl Iterator<Item = bool>) -> (Option<usize>, usize) {
     (first_required, first_required.map_or(count, |at| at + 1))
 }
 
-/// `pairs` as alternatives, any number of them, `separator` between two: what a tool whose
-/// [`joined`] pairs would pass [`NODES`] takes instead. It grows by the pairs, not by their
-/// square, and holds neither a required pair nor the rule that a pair stands once; every pair
-/// keeps its own value.
+/// `pairs` as alternatives, any number of them, `separator` between two: what a tool takes
+/// instead of its [`joined`] pairs where [`takes_alternatives`] says so. It grows by the pairs,
+/// not by their square, and holds neither a required pair nor the rule that a pair stands once;
+/// every pair keeps its own value.
 pub(super) fn alternatives(pairs: &[(Grammar, bool)], separator: &str) -> Grammar {
     let one = Grammar::Or(pairs.iter().map(|(pair, _)| pair.clone()).collect());
     let more = Grammar::Star(Box::new(Grammar::Sequence(vec![
@@ -144,8 +144,20 @@ pub(super) fn joined_nodes(pairs: &[(usize, bool)]) -> usize {
 /// starts before it, the objects below them included: an object of objects would multiply the
 /// copies at every level. A builder counts them first ([`joined_nodes`]): past the bound, Gemma's
 /// writes the open form it writes for a schema without properties, and the others take the
-/// pairs as [`alternatives`] where an end closes the tag; a tag the stop ends takes no bound.
+/// pairs as [`alternatives`] where those are fewer nodes ([`takes_alternatives`]) and an end
+/// closes the tag; a tag the stop ends takes no bound.
 pub(super) const NODES: usize = 4_096;
+
+/// Whether pairs of the given weights take the form of [`alternatives`] rather than
+/// [`joined`]: where joined they would pass [`NODES`] and as alternatives, which hold every pair
+/// twice, they take fewer nodes. Pairs whose joined form is already about their sum, as one
+/// heavy required pair, stay joined, with their required pairs and the rule that a pair stands
+/// once.
+pub(super) fn takes_alternatives(pairs: &[(usize, bool)]) -> bool {
+    let joined = joined_nodes(pairs);
+    let alternatives = 2 * pairs.iter().map(|(weight, _)| weight).sum::<usize>() + 7;
+    joined > NODES && alternatives < joined
+}
 
 /// The schema's own keyword, or its `$ref` target's: a `$ref` lends its target's keywords, and
 /// the property's own win, as in JSON Schema 2020-12.
