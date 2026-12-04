@@ -5423,7 +5423,10 @@ It runs a pair's shadows by side at the pair's first decision and at an encode r
 It counts them by side, a decode decided again apart.
 An encode request's sides are asked behind its decision, over the workers its pair's decision read.
 Where an item then finds no encoder, the request is turned away and each side is counted as skipped.
-A side its binding's sessions rule or its picker's assignment places has no shadow decision yet: it is counted as skipped.
+A side its binding's sessions rule or its picker's assignment places is shadowed under the same rule or assignment.
+Under the rule its shadow starts from the session pins the live side read, and writes none.
+A shadow with a picker of its own runs its own profile beside a side the assignment alone placed.
+A shadow that reads a ring where neither live side does is stated its own place on the lent ring ahead of that run, as a single request's shadow is.
 A host reads the shadow counts in one call of the engine (`InProcess::shadow_counts`).
 A gateway shows them at each scrape of its metrics endpoint, as the series `smg_policy_shadow_decisions_total`.
 A served controller shows its own under that name at each scrape of its endpoint.
@@ -5436,7 +5439,7 @@ A pair is answered ahead of the pair's decision there where a list holds no work
 So is a pair whose wire modes or subset hint leave it none of those workers.
 Such a pair counts no side.
 A decode call is answered ahead of its decision in the same cases, by its decodes' list alone, and counts none.
-An encode request is answered so where a pair is, and where its gateway dials none of its encoders or its wire modes or subset hint leave it none.
+An encode request is answered so where a pair is, and one whose items carry keys where its gateway dials none of its encoders or its wire modes or subset hint leave it none.
 A pass of the engine that ends ahead of its pair asks no side either.
 A request declined for the profile it names is answered ahead of the engine too, and counts no side.
 A pair, an encode request or a decode call whose workers its gateway vetoes is decided by its profiles.

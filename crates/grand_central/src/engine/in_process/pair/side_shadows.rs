@@ -98,8 +98,10 @@ pub(super) fn decide_shadowed(
 /// [`SHADOW_FLOOR`] of the request's stated budget, and where the engine's
 /// run says none. That run says none where the side's shadow profile would
 /// be handed another column than the side's pool carries
-/// ([`Engine::side_apart`]), and beside a side its binding's sessions rule
-/// or its picker's assignment placed.
+/// ([`Engine::side_apart`]). Beside a side its binding's sessions rule or
+/// its picker's assignment placed, the shadow's word is counted too: the
+/// engine puts it to the same, or runs its profile
+/// ([`Engine::shadow_side`]).
 ///
 /// A prefill's shadow that would ask the pair's default says none too,
 /// under a live decode profile with a hard filter that holds a scope or
@@ -198,8 +200,7 @@ fn side_shadows<'c>(
                 let (kind, first) = beside(side, pick, &shadow);
                 said(kind, first)
             }
-            // The engine's run says none for a profile of another column,
-            // beside a side its rule or its picker's assignment placed,
+            // The engine's run says none for a profile of another column
             // and for a prefill's shadow that may not ask the default.
             Ok(None) => said(ShadowKind::Skipped, None),
             // The shadow panicked: counted where it was caught.
