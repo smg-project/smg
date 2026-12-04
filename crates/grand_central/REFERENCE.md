@@ -198,9 +198,11 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The stock controller says both: its clients' frames state the two facts.
   An SMG gateway says both, with its priority scheduler on or off.
 
-- A pair's shadows beside a side its sessions rule or its picker's assignment places, and through a served controller.
+- A pair's shadows beside a side its sessions rule or its picker's assignment places.
+  Through a served controller, a pair's shadows at an encode request's first decision and at a decode call's decode decided again.
+  A served controller asks each side's shadow at a pair's first decision, and counts it behind the filing of the pair's leases.
 
-- An admission that is on in the standalone service, an admission's hold in an SMG gateway under a controller, and an admission's rate limit.
+- An admission that is on in the standalone service, an admission's hold in an SMG gateway under a controller, and a refusal by an admission's rate limit.
   A document lists its admissions under `admissions`, and a binding names one: `admission: NAME`.
   An admission states pressure lines, rate limits or both.
   An SMG gateway and a host that links the library run one that is on.
@@ -211,17 +213,14 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   Under a controller it refuses `enforce` by the mode's path, at its start and in a pushed spec.
   No load report reaches such a gateway, and no gateway reads a controller's turn yet.
   The standalone service refuses one that is on by its path.
-  Every build refuses a `share` under 1 beside `log-only`, a line that reads a signal, the plan `epd` and a binding's labels beside one.
-  It refuses one beside a `rule_placed: untold` sessions rule too.
-  No build counts a limit yet, so every build refuses an admission that is on and states one.
+  Every build refuses the plan `epd` beside one.
+  Beside a line it refuses a `share` under 1 with `log-only` and a `rule_placed: untold` sessions rule.
+  An SMG gateway and a host that links the library count a limit of one that is on, each request once at its first decision, and refuse no request by it.
+  Every build refuses a limit's `enforce`, and the standalone service refuses a limit that is on.
   A document lists an admission's limits under `limits`, and each is checked for its shape.
   The block v1 reserved on a binding is still read: `admission: { enabled: false }` names no admission, and `{ enabled: true }` stays refused.
   The policy spec has [the section's fields](docs/policy-spec.md#admissions).
   [The admission step](docs/admission.md) and [the rate limit](docs/rate-limit.md) are the designs.
-
-- A request that names its profile (`override: allowed`) through an SMG gateway or the stock controller.
-  Neither hands the engine a name yet, and each refuses a document that writes the word.
-  A host that links the library hands one with `InProcess::place_overriding`.
 
 - A session id the engine issues (`issue_session_id`) through an SMG gateway or the stock controller.
   Neither hands an issued id on yet, and each refuses a document that writes the word.

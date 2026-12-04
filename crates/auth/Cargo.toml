@@ -29,7 +29,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tracing.workspace = true
 # Only used by auth
 # jsonwebtoken decouples crypto behind a provider trait; `rust_crypto` selects the
@@ -41,7 +41,7 @@ url = "2.5"
 [dev-dependencies]
 base64 = "0.22"
 rsa = "0.10"
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "sync"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "test-util"] }
 tower = { version = "0.5", features = ["util"] }
 
 [lints]

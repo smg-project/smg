@@ -208,12 +208,14 @@ pub struct InProcess {
     /// last ([`Self::in_force`]). Written behind the document where a new
     /// one is put in force ([`Self::apply`]).
     applied: AtomicU64,
-    /// Three words of the document in force, in one byte
+    /// Four words of the document in force, in one byte
     /// ([`InForce::words`]): its pairing ([`Self::pairing`]), whether it
-    /// keeps a sample ([`Self::keeps_sample`]) and whether a binding of it
-    /// issues a session id ([`Self::issues_session_ids`]). Written behind
-    /// the number where a document is put in force ([`Self::apply`]), and
-    /// nowhere else: a host reads each word by one load.
+    /// keeps a sample ([`Self::keeps_sample`]), whether a binding of it
+    /// issues a session id ([`Self::issues_session_ids`]) and whether one
+    /// lets a request name its profile ([`Self::takes_profile_names`]).
+    /// Written behind the number where a document is put in force
+    /// ([`Self::apply`]), and nowhere else: a host reads each word by one
+    /// load.
     words: AtomicU8,
     /// Held while a change of membership is told and while a new document
     /// is put in force ([`Self::apply`]), so no word is told to a document
@@ -995,6 +997,17 @@ impl InProcess {
         document::issues_of(self.words.load(Ordering::Acquire))
     }
 
+    /// Whether a binding of the document in force lets a request name the
+    /// profile that decides it: it says `override: allowed`. A host reads
+    /// the name its client states for a request under such a document, and
+    /// under no other: where no binding says the word,
+    /// [`Self::place_overriding`] ignores every name. One load, and the
+    /// word turns where [`Self::pairing`] turns.
+    #[must_use]
+    pub fn takes_profile_names(&self) -> bool {
+        document::names_of(self.words.load(Ordering::Acquire))
+    }
+
     /// Whether some decision of one of `phases` places by a ring under the
     /// document in force
     /// ([`needs_for_phase`](crate::engine::Engine::needs_for_phase)): for a
@@ -1579,9 +1592,10 @@ impl Loaded<'_, '_> {
     /// counted nowhere here: the caller counts it once its own filing of
     /// the lease stands, and a shed's, which files none, all the same
     /// ([`Self::count_shadow`]). So a decision whose issue fails counts
-    /// none under either entry. A pair's prefill answers no word: the
-    /// pair's decision alone asks no side's shadow ([`pair::decide`]), so
-    /// none runs here yet.
+    /// none under either entry. A pair's prefill answers no word, and no
+    /// side's shadow runs here: a pair's sides are asked where the caller
+    /// lends room for what they say
+    /// ([`Self::decide_without_lease_beside`]).
     ///
     /// # Errors
     ///
@@ -1598,6 +1612,34 @@ impl Loaded<'_, '_> {
         self,
         maker: &impl LendsLists,
         now: Instant,
+    ) -> Result<(super::decision::Decision, Option<Shadowed>), DecisionRefused> {
+        self.decide_without_lease_beside(maker, now, None)
+    }
+
+    /// [`Self::decide_without_lease`], lent `sides` for what a pair's
+    /// sides' shadows say beside its first decision, the prefill's word
+    /// then the decode's: under a document that names a shadow, each side
+    /// whose binding names one is decided once more by it, behind the live
+    /// pair ([`pair::decide`]), and its word is left there. It is counted
+    /// nowhere here, as a single's is not: the caller counts each once its
+    /// own filing of the pick's leases stands, and a shed's all the same
+    /// ([`Self::count_sides`]). A request that is no pair at its prefill
+    /// leaves the room as it found it, and so does every request under a
+    /// document that names no shadow, which pays one test of that word.
+    /// An entry lent no room is the entry above.
+    ///
+    /// In line in its callers: the entry lent no room keeps the code it
+    /// had.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::decide_without_lease`].
+    #[inline(always)]
+    pub(crate) fn decide_without_lease_beside(
+        self,
+        maker: &impl LendsLists,
+        now: Instant,
+        sides: Option<&mut [Option<Shadowed>; 2]>,
     ) -> Result<(super::decision::Decision, Option<Shadowed>), DecisionRefused> {
         let own = self;
         self.caught(|| {
@@ -1625,6 +1667,15 @@ impl Loaded<'_, '_> {
                     let loads = read.snapshot();
                     let sends_to = |target: &_| maker.sends_to(target);
                     let counted = || maker.session_counted_under();
+                    // The room for the sides' shadows is the caller's,
+                    // lent on under a document that names a shadow, with
+                    // what the request lends a side's shadow profile.
+                    let spec = &own.document.spec;
+                    let lends: super::records::with_shadow::Lends<'_> =
+                        &|shadow| maker.shadow_ring(spec, shadow);
+                    let room = sides
+                        .filter(|_| own.document.any_shadow)
+                        .map(|said| (said, lends));
                     Ok(pair::decide(
                         own,
                         &lists,
@@ -1635,6 +1686,7 @@ impl Loaded<'_, '_> {
                         |page| maker.token_key(page),
                         sends_to,
                         counted,
+                        room,
                     ))
                 }
                 (Phase::Single | Phase::Prefill, _) => Ok(single::over_none(own, &request)),
@@ -1693,6 +1745,7 @@ impl Loaded<'_, '_> {
                     // The decode asked again is asked which decode it is sent to.
                     let sends_to = |target: &_| maker.sends_to(target);
                     let counted = || maker.session_counted_under();
+                    // No room is lent for the decode side's shadow yet.
                     pair::decide(
                         own,
                         &lists,
@@ -1703,6 +1756,7 @@ impl Loaded<'_, '_> {
                         |page| maker.token_key(page),
                         sends_to,
                         counted,
+                        None,
                     )
                 }
                 _ => single::over_none(own, &request),

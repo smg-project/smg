@@ -263,6 +263,12 @@ So a request that names one side's profile is decided by it on both, and none na
 A pair is decided more than once, so its placement keeps the name, by the name's number in the process.
 A decode decided again is decided under the document that the one in force at that call holds for the name.
 Behind a document whose binding cannot take the name, that call is declined under `profile-override`.
+A host that asks a controller hands the name with `InProcess::place_asked_overriding`.
+The frame states it (`DecideRequest.named_profile`) over a session of protocol 3.
+A pair's decode call states it again, by the number its placement kept.
+The controller decides a named frame under the document its engine holds for the name.
+An SMG gateway reads the name from the request header `x-smg-policy-profile`.
+It reads the header under a document that says the word, and under no other (`InProcess::takes_profile_names`).
 A named request reads what its profile reads.
 So for such a binding the engine's `needs_for`, `needs_for_phase` and `needs_rows` hold every profile's needs.
 Under a document a binding of which states a fact of the request, the binding a name stands in is the one that takes the request.
@@ -3810,7 +3816,9 @@ request ──> route (HTTP or gRPC, any family)
   Where an embedding's inputs fail in different ways, its status is that sample and its class the first failure's.
   A batch of prompts is one placement, told as one status: the first failure one of its streams meets, or the worker's 200 once every stream ended well.
   Nobody tells a client that left, a reading the gateway gave up, or a failure the breaker takes no sample of: the request's media, a constraint the engine could not continue under, a constraint the worker refused.
-  This wire states no time to first token and no tokens yet.
+  This wire states no time to first token yet.
+  The end of a generation states its tokens in and out, one that its reader's own stop ended too, and a pair states them on its decode's end alone.
+  An embedding and a classify state their prompts' tokens and no output.
 
   A pair on the gRPC wire tells each side its own end, however its two sides are sent.
   The decode is told as a single request is: by its stream, or by the stage where its dispatch opened none.
@@ -4105,7 +4113,8 @@ The controller's count passes over a worker a demand leaves out, as a gateway's 
 
 A frame that demands vision is held to the workers that take images.
 A registration states that bit (`WorkerSpec.vision`) **[built]**, the log's row tells it, and the handle sends that part as it sends any other.
-A shed keeps its demand's stage through the handle, and three names of the engine's own: `binding`, `target-worker` and `decode-later`, under which an encode request's later decode is declined.
+A shed keeps its demand's stage through the handle, and four names of the engine's own: `binding`, `target-worker`, `decode-later` and `profile-override`.
+An encode request's later decode is declined under the third, and a request that names a profile its binding cannot take under the fourth.
 Any other stage reads `controller` there.
 So do the encode pass's own stages, which name the shed of an encode request whose demand no encoder meets.
 `wires` and `vision` also name the controller's own shed of a gateway's reach and of an encode request's media, as they do in process.
@@ -4542,8 +4551,9 @@ gateway                                           controller (leader)
   It runs no discovery, no health checker and no load monitor.
 
 - A rate limiter is no part of this design: the gateway keeps its own.
-  Its later home stands in the schema: the list `limits` of an admission, which a document may write and no build counts yet (section 14).
-  A limit written there would be decided with the placement.
+  Its later home stands in the schema: the list `limits` of an admission, which a document may write (section 14).
+  The engine counts such a limit at a request's first decision and refuses no request by one yet.
+  A limit that refuses would be decided with the placement.
   Three things stand to build on.
   A decision can already refuse a request, with a reason and a time to retry.
   A lease's events say when a request starts and ends.
@@ -4841,8 +4851,9 @@ Why an answer that picked was given up is said beside the second half's answer, 
 A decode call's second half says the same two words for a pick it gave up (`Placement::decode_placed_saying`, and the same on a pair's decode side), and none for a call it refuses by name.
 One call of the engine takes a request with the answer its host holds, or with none (`InProcess::place_by`): it places by the answer as the second half does, and by the engine itself where there is none.
 Every build of the engine in process declares it, so a host writes its placing path once.
-The gateway's single placement is that one call, and so is its pair's.
+The gateway's single placement by an answer is that one call, and so is its pair's.
 Each drops the word: no line and no series tell it.
+A request that holds no answer is placed by the engine's own call, under the profile it names (`InProcess::place_overriding`).
 A request the gateway's own engine decides behind the call tells the controller each side's end, as above.
 That is a completion and no dispatch.
 It waits for nothing, and a controller records it as above.
@@ -5122,11 +5133,12 @@ It is bounded by the tree's size bound and the time between two eviction passes.
 
 - A request that names its profile (`override: allowed`): built under every plan, and under the `single` and `pd-pair` plans in a document that matches on a fact of the request, on a `pd-pair` binding there where no `pd-pair` binding names a canary, for a host that links the library: it says that it hands names (`StageRegistry::naming_profiles`) and hands the engine one (`InProcess::place_overriding`);
   one name decides both sides of a pair, the encode side of `epd` stays the binding's, and a decode decided again goes by the name its placement kept;
-  an SMG gateway and the stock controller hand none yet, and each refuses the document as before
+  an SMG gateway hands the name its client states in the header `x-smg-policy-profile`, in its own process and where it asks its controller (`InProcess::place_asked_overriding`), and the stock controller decides a frame by the name it states (`DecideRequest.named_profile`, protocol 3);
+  not built: the word on an `epd` binding in a document that matches on a fact of the request, and on a `pd-pair` binding of one whose `pd-pair` bindings name a canary
 
 - `shadow`, `explain.sample`: the engine runs a single request's shadow, but not one that reads affinity rows of its own;
-  it runs a pair's shadows by side at the pair's first decision and at an encode request's, and the decode side's at a decode decided again, in a host's own process;
-  a gateway takes a document that names them, and no served controller asks them, and `explain.sample` is kept by the served controller and, for a single request and a pair's first decision, by the engine in a gateway's process, where the gateway answers a record at `GET /policy/explain/{request_id}` (decision 7)
+  it runs a pair's shadows by side at the pair's first decision, in a host's own process and through a served controller, and at an encode request's first decision and the decode side's at a decode decided again, in a host's own process alone;
+  a gateway takes a document that names them, and `explain.sample` is kept by the served controller and, for a single request and a pair's first decision, by the engine in a gateway's process, where the gateway answers a record at `GET /policy/explain/{request_id}` (decision 7)
 
 - A worker's `policy` label names its model's policy: section 3.3: built: the builder of the settings' document takes a label and binds its model, the gateway hands it its labels and the engine's table of the labels puts the document in force, a document put in force keeps the stages of a profile that did not change, the trees the engine is lent are made where a label's document first reads sent prefixes, and each labelled model runs a profile of its own;
   open: the differences from classic that section 3.3 names
@@ -5377,7 +5389,14 @@ A side its binding's sessions rule or its picker's assignment places has no shad
 A host reads the shadow counts in one call of the engine (`InProcess::shadow_counts`).
 A gateway shows them at each scrape of its metrics endpoint, as the series `smg_policy_shadow_decisions_total`.
 A served controller shows its own under that name at each scrape of its endpoint.
-A gateway takes a document that names a pair's shadows, and a served controller asks no side's shadow.
+A gateway takes a document that names a pair's shadows.
+A served controller asks each side's shadow at a pair's first decision, and counts it behind the filing of the pair's leases.
+At a decode call's decode decided again, and at an encode request's first decision, it asks none yet.
+A pair is answered ahead of the pair's decision there where a list holds no worker, or none that its gateway dials.
+So is a pair whose wire modes or subset hint leave it none of those workers.
+Such a pair counts no side.
+A pair whose workers its gateway vetoes is decided by its profiles.
+Where they shed it, each side is counted as skipped.
 The explain sample is kept by the served controller, and by the engine in a gateway's process for a single request and a pair's first decision.
 There an encode request decided with its items, a decode decided again and a pair's shadows are in no record.
 The gateway answers a kept record at `GET /policy/explain/{request_id}`, in the JSON the crate writes one in.

@@ -331,6 +331,11 @@ impl Targets {
         placed: Placing,
         canary: bool,
     ) {
+        // A decode side's list comes fresh from its run, and a booking's
+        // word is written on a request's own pick behind its issue: none
+        // reaches a pair's byte.
+        #[cfg(feature = "in-process")]
+        debug_assert!(!self.booked(), "a booked list is paired");
         // Taken by the first pair: the pairs behind it read none.
         let mut verdict = DecodeVerdict::of(decode);
         let bit = if canary { DecodePlacing::CANARY } else { 0 };
@@ -878,10 +883,12 @@ pub(crate) enum Placing {
     /// [`Self::Stages`] of a pick whose request's part stands booked on
     /// its admission's pressure lines ([`Targets::book`]): the word reads
     /// as the stages' to every reader but the lines. The engine over
-    /// worker lists alone books.
+    /// worker lists alone books. The word is a list's own, written behind
+    /// its request's issue: it reaches no pair's byte
+    /// ([`Targets::pair_under`]).
     #[cfg(feature = "in-process")]
     StagesBooked,
-    /// [`Self::Rule`] of such a pick.
+    /// [`Self::Rule`] of such a pick. It reaches no pair's byte either.
     #[cfg(feature = "in-process")]
     RuleBooked,
 }
@@ -912,8 +919,9 @@ impl DecodePlacing {
     /// The rule placed the side alone and keeps it from the profile
     /// ([`RulePlaced::Untold`]).
     pub const RULE_UNTOLD: Self = Self(Placing::RuleUntold as u8);
-    /// The bit of a pair the binding's canary decided, beside the word.
-    const CANARY: u8 = 4;
+    /// The bit of a pair the binding's canary decided, beside the word:
+    /// the byte's top one, which no word's number holds.
+    const CANARY: u8 = 0x80;
 
     /// Who placed the side ([`PlacedBy`]).
     #[must_use]
@@ -1306,15 +1314,17 @@ pub const ADMISSION: &str = "admission";
 pub const ADMISSION_CLOSED: &str = "admission-closed";
 
 /// The name kept for a request that a limit of its admission refuses: an
-/// admission states its limits in the list `limits`. No build counts a
-/// limit yet, and none sheds under the name.
+/// admission states its limits in the list `limits`. A limit is counted
+/// and refuses no request yet, so no build sheds under the name.
 pub const ADMISSION_LIMIT: &str = "admission-limit";
 
 /// The name a request that names its profile is declined under
 /// ([`ShedReason::PolicyDeclined`]): its binding says `override: allowed`,
-/// and the name is of no profile that binding could name. The call that
-/// takes a name says it (`InProcess::place_overriding`). A caller that
-/// reads the name may answer that no retry changes it.
+/// and the name is of no profile that binding could name. Each call that
+/// takes a name says it (`InProcess::place_overriding`,
+/// `InProcess::place_asked_overriding`), and so does a controller of a
+/// frame that states one. A caller that reads the name may answer that no
+/// retry changes it.
 pub const PROFILE_OVERRIDE: &str = "profile-override";
 
 /// Whether `name` is one of the engine's own refusal words: a name the

@@ -1436,6 +1436,22 @@ def test_the_decode_role_renders_its_policy_and_workers():
 
 
 @needs_helm
+def test_role_dp_awareness_preserves_an_explicit_false():
+    _, documents = render(
+        "router.disaggregation.mode=epd",
+        "router.disaggregation.prefillDpAware=false",
+        "router.disaggregation.decodeDpAware=true",
+        "router.disaggregation.encodeDpAware=false",
+    )
+    parsed = launcher_args(router_container(documents)["args"])
+    assert (parsed.prefill_dp_aware, parsed.decode_dp_aware, parsed.encode_dp_aware) == (
+        False,
+        True,
+        False,
+    )
+
+
+@needs_helm
 def test_the_encode_role_renders_under_epd():
     _, documents = render(
         "router.disaggregation.mode=epd",
@@ -1447,6 +1463,24 @@ def test_the_encode_role_renders_under_epd():
     assert parsed.epd_disaggregation is True and parsed.pd_disaggregation is False
     assert parsed.encode_policy == "consistent_hashing"
     assert parsed.encode_urls == [("http://encode-0:8000", 8998)]
+
+
+@needs_helm
+def test_engine_count_overrides_reach_the_launcher():
+    _, documents = render(
+        "router.disaggregation.mode=epd",
+        "router.engineCount=2",
+        "router.disaggregation.prefillEngineCount=4",
+        "router.disaggregation.decodeEngineCount=16",
+        "router.disaggregation.encodeEngineCount=1",
+    )
+    parsed = launcher_args(router_container(documents)["args"])
+    assert parsed.engine_count == 2
+    assert (
+        parsed.prefill_engine_count,
+        parsed.decode_engine_count,
+        parsed.encode_engine_count,
+    ) == (4, 16, 1)
 
 
 @needs_helm

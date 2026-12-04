@@ -20,6 +20,18 @@
 //! for the judge. A pair's entry that issues no lease reads it for the
 //! judge alone: one test.
 //!
+//! **The charge.** Under a document whose admissions state a limit a
+//! request is charged ahead of its judge and of its hold ([`charge`]):
+//! once, at its first decision, in each limit of its own binding's
+//! admission. A single request is charged on the road of a request
+//! asked a word ahead, and a pair in its judge's one call, which every
+//! entry of a pair makes ahead of its decision ([`pair`]). A limit
+//! counts every band, and an admission with no line judges nothing
+//! more. One byte of the document says whether an admission states a
+//! limit ([`InForce::charges`](super::document::InForce::charges)): a
+//! request under an admission of a document that states none tests that
+//! byte, and runs no other instruction of a limit.
+//!
 //! **A list's word.** The lines of an admission and a model are one value
 //! of the document's engine, which outlives every list. A list keeps a
 //! pointer to it, found once a list for the model of its first ask
@@ -188,11 +200,18 @@ pub(super) fn held_by<'m>(
 /// call's request hands none, and its pair is judged at each first
 /// decision ([`PairLists::decide`]).
 ///
+/// Under a document whose admissions state a limit the pair is charged
+/// here first ([`charge`]). Every entry of a pair makes this call ahead
+/// of its decision, and the entry that holds pairs ahead of its hold
+/// too: so a pair is charged once by whichever call decides it, the
+/// lists' own call and the call that takes no lease among them,
+/// whatever band the document holds.
+///
 /// `wires` are the wires the request states, where the entry's decision
 /// declines a request for them: one whose lists are dialed on a wire it
 /// does not state is declined ahead of every test of that decision, and
-/// is not judged here. An entry whose decision declines nobody so hands
-/// no wire.
+/// is neither charged nor judged here. An entry whose decision declines
+/// nobody so hands no wire.
 ///
 /// Out of line and cold: a pair of a document that turns no admission on
 /// runs none of it.
@@ -213,7 +232,74 @@ pub(super) fn pair(
         if !wires.is_empty() && !wires.contains(dialed) {
             return;
         }
+        // The limits come first: this call stands ahead of the pair's
+        // decision and of its hold.
+        if own.document.charges {
+            charge(own, facts, super::place::body_tokens(late), late, now);
+        }
         let _judged = judge(own, facts, &sides, loads, now);
+    }
+}
+
+/// The limits' step: charges the request `facts` state once in each limit
+/// of the admission its own binding names, by one request and
+/// `body_tokens` tokens, at `now` on the engine's clock. Each limit
+/// judges alone, and one with no room takes nothing. A limit counts a
+/// request of every band, whatever its lines answer.
+///
+/// `body_tokens` is the size that the request's host states of its body,
+/// and a limit of tokens charges that word alone: here the placing call's
+/// own ([`body_tokens`](super::place::body_tokens)). Zero states none:
+/// the request is charged one request and no token, whatever its prompt
+/// holds.
+///
+/// It stands ahead of the judge and of the hold, at a request's first
+/// ask: a single request's ([`super::signals::decide`]), and a pair's in
+/// the one call every entry of a pair makes ahead of its decision
+/// ([`pair`]). `late` is the request as the engine's own call made it.
+///
+/// What it skips is said here, once, and no caller tests it. A retry: its
+/// first attempt was charged. A decision that a placing call makes again
+/// ([`first_ask`]): the request was charged at the call's first. A
+/// ticket's turn ([`Made::ticket`]): the request was charged when it took
+/// its ticket. A ticket of another model or admission passes here as
+/// well, though the hold takes its request for a new arrival: this build
+/// charges that request nothing.
+///
+/// A pair's decode reaches no call of it: the decode asked again is
+/// decided behind the first decision its guard lends, and is judged
+/// nowhere. A request whose binding names no admission that states a
+/// limit pays its match and no counter.
+///
+/// Out of line and cold, as the judge is: a document that states no limit
+/// calls it nowhere.
+#[cold]
+#[inline(never)]
+pub(super) fn charge(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    body_tokens: u32,
+    late: Option<&Made<'_, '_>>,
+    now: Instant,
+) {
+    let carried = late.is_some_and(|made| made.ticket().is_some());
+    if facts.attempt != 0 || !first_ask(late) || carried {
+        return;
+    }
+    let engine = own.document.spec.engine();
+    let Some(admitted) = engine.admitted() else {
+        return;
+    };
+    let Some(at) = engine.binding_position_of(facts, facts.phase) else {
+        return;
+    };
+    let limits = admitted.limits_of(at);
+    if limits.is_empty() {
+        return;
+    }
+    let (tenant, now_micros) = (facts.tenant.hash, own.clock.micros(now));
+    for limit in limits {
+        limit.charge(tenant, body_tokens, now_micros);
     }
 }
 
@@ -275,6 +361,8 @@ impl InProcess {
     /// The lines' part of the upkeep at `now`: every worker's part is
     /// restated, so a report that grew stale and a worker that turned not
     /// ready leave the sums, and so does a worker no standing list names.
+    /// The limits' part follows it: each limit drops the counters that
+    /// have filled again, and says once why it passed a request uncounted.
     pub(super) fn admitted_swept(&self, now: Instant) {
         if let Some(admitted) = self.in_force().spec.engine().admitted() {
             admitted.swept(&self.clock, now);

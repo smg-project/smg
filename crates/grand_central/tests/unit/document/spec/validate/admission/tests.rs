@@ -581,13 +581,17 @@ fn a_word_of_the_hold_is_refused_in_an_admission_with_no_line() {
     );
 }
 
-/// No build counts a limit yet: an admission that is on and states one is
-/// refused as not in this build, behind every check of its shape. A limit
-/// by tenant under a host that states no tenant is told so first, at its
-/// `by`. The band is the hold's word, so an admission with no line asks no
-/// host for one.
+/// The engine over worker lists counts a limit of an admission that is
+/// on, under `log-only`. A build without that engine counts none, and a
+/// host that counts none keeps the refusal, as the standalone controller
+/// does: each is told so at `limits`, as not in this build, behind every
+/// check of the limit's shape. A limit in `enforce` is told so at its own
+/// `mode`: no engine refuses a request by a limit yet. A limit by tenant
+/// under a host that states no tenant is told so first, at its `by`. The
+/// band is the hold's word, so an admission with no line asks no host for
+/// one.
 #[test]
-fn an_admission_that_is_on_and_states_a_limit_is_refused_by_name() {
+fn a_limit_of_an_admission_that_is_on_is_counted_or_told_what_lacks() {
     let on = |limits: Value| holding(json!({ "enabled": true, "limits": limits }));
     let refused = |document: &PolicySpec, catalog: &StageRegistry| {
         let checked = document.validate_in(catalog, &[]);
@@ -604,12 +608,32 @@ fn an_admission_that_is_on_and_states_a_limit_is_refused_by_name() {
     ]));
     // The stock catalog states no band and no tenant.
     let stock = StageRegistry::builtin();
-    let counted = || lacks("admissions.held.limits", LIMIT_ON);
-    assert_eq!(refused(&by_admission, &stock), counted());
+    let uncounted = || lacks("admissions.held.limits", LIMIT_ON);
+    #[cfg(feature = "in-process")]
+    assert!(by_admission.validate_in(&stock, &[]).is_ok());
+    #[cfg(not(feature = "in-process"))]
+    assert_eq!(refused(&by_admission, &stock), uncounted());
     let unstated = lacks("admissions.held.limits[1].by", BY_TENANT_WITH_NO_TENANT);
     assert_eq!(refused(&by_tenant, &stock), unstated);
-    let tenants = StageRegistry::builtin().stating_tenants();
-    assert_eq!(refused(&by_tenant, &tenants), counted());
+    let tenants = || StageRegistry::builtin().stating_tenants();
+    #[cfg(feature = "in-process")]
+    assert!(by_tenant.validate_in(&tenants(), &[]).is_ok());
+    #[cfg(not(feature = "in-process"))]
+    assert_eq!(refused(&by_tenant, &tenants()), uncounted());
+    // A host that counts no limit keeps the refusal under either build.
+    let uncounting = tenants().without_counted_limits();
+    assert_eq!(refused(&by_admission, &uncounting), uncounted());
+    assert_eq!(refused(&by_tenant, &uncounting), uncounted());
+    // A limit in `enforce` is told so at its own `mode`, under either
+    // host: the first of them, where two are.
+    let enforced = on(json!([
+        { "by": "admission", "requests_per_minute": 600 },
+        { "by": "admission", "tokens_per_minute": 9, "mode": "enforce" },
+        { "by": "admission", "tokens_per_minute": 8, "mode": "enforce" }
+    ]));
+    let told = lacks("admissions.held.limits[1].mode", LIMIT_IN_ENFORCE);
+    assert_eq!(refused(&enforced, &stock), told);
+    assert_eq!(refused(&enforced, &uncounting), told);
     // An admission that is off states a limit by tenant under either host.
     let off = holding(json!({ "limits": [{ "tokens_per_minute": 2_000_000 }] }));
     assert!(off.validate().is_ok());
@@ -621,8 +645,16 @@ fn an_admission_that_is_on_and_states_a_limit_is_refused_by_name() {
     };
     let banded = lacks("admissions.held.enabled", ON_WITH_NO_BANDS);
     assert_eq!(held(&stock), banded);
-    let bands = StageRegistry::builtin().stating_priorities();
-    assert_eq!(held(&bands), counted());
+    let bands = || StageRegistry::builtin().stating_priorities();
+    #[cfg(not(feature = "in-process"))]
+    assert_eq!(held(&bands()), uncounted());
+    assert_eq!(held(&bands().without_counted_limits()), uncounted());
+    #[cfg(feature = "in-process")]
+    {
+        let limits = json!([{ "by": "admission", "requests_per_minute": 1 }]);
+        let both = admission(json!({ "enabled": true, "limits": limits }));
+        assert!(holding(both).validate_in(&bands(), &[]).is_ok());
+    }
     // A fault of shape outranks what the build lacks.
     let misshapen = on(json!([{ "by": "admission" }]));
     let told = bad("admissions.held.limits[0]", "no amount");

@@ -25,6 +25,49 @@ from smg.smg_rs import (
 class TestRouterArgs:
     """Test RouterArgs dataclass and its methods."""
 
+    @pytest.mark.parametrize("use_prefix", [False, True])
+    def test_role_engine_counts_and_hidden_legacy_flags(self, use_prefix):
+        prefix = "--router-" if use_prefix else "--"
+        parser = argparse.ArgumentParser()
+        RouterArgs.add_cli_args(parser, use_router_prefix=use_prefix)
+        args = RouterArgs.from_cli_args(
+            parser.parse_args(
+                [
+                    f"{prefix}engine-count",
+                    "2",
+                    f"{prefix}prefill-engine-count",
+                    "4",
+                    f"{prefix}decode-engine-count",
+                    "16",
+                    f"{prefix}encode-engine-count",
+                    "1",
+                ]
+            ),
+            use_router_prefix=use_prefix,
+        )
+        assert (
+            args.engine_count,
+            args.prefill_engine_count,
+            args.decode_engine_count,
+            args.encode_engine_count,
+        ) == (
+            2,
+            4,
+            16,
+            1,
+        )
+        legacy = RouterArgs.from_cli_args(
+            parser.parse_args(
+                [f"{prefix}zmq-engine-count", "4", f"{prefix}decode-zmq-engine-count", "16"]
+            ),
+            use_router_prefix=use_prefix,
+        )
+        assert (legacy.zmq_engine_count, legacy.decode_zmq_engine_count) == (4, 16)
+        assert legacy.engine_count is None and legacy.decode_engine_count is None
+        assert "zmq-engine-count" not in parser.format_help()
+        with pytest.raises(SystemExit):
+            parser.parse_args([f"{prefix}encode-engine-count", "0"])
+
     @pytest.mark.parametrize("role", ["prefill", "decode"])
     def test_pd_readiness_capacity_flags(self, role):
         """Both roles expose fixed-denominator percentage and absolute gates."""

@@ -41,6 +41,8 @@ use super::{
     lists::{LentList, ListCell},
     next_applied, InProcess, PoolMembers,
 };
+#[cfg(feature = "controller")]
+use crate::engine::{decision_engine::RequestMaker, view::Phase};
 use crate::{
     document::spec::{AppliedSpec, Pairing},
     engine::{
@@ -49,7 +51,7 @@ use crate::{
             shadow::{ShadowCount, ShadowCounts, ShadowSide, Shadowed, ShadowsRead, SHADOW_ROWS},
             DecisionRecord, Samples,
         },
-        framework::{ShadowRows, Stood, ADMISSIONS, CANARIES, SHADOWS},
+        framework::{ShadowRows, Stood, CANARIES, SHADOWS},
         sticky_sessions::SessionVerdict,
         view::{fingerprint, FixedFacts, WorkerId},
     },
@@ -252,11 +254,20 @@ pub(in crate::engine) struct InForce {
     /// by the request
     /// ([`Engine::list_word_at`](crate::engine::Engine::list_word_at)).
     pub(super) any_second: bool,
-    /// Whether a binding of the document names an admission that is on
-    /// ([`ADMISSIONS`]), read once, here. It is read behind a test a
-    /// decision makes already: a single request's of [`Self::asks_ahead`],
-    /// which such a document sets.
+    /// Whether a binding of the document names an admission that is on,
+    /// one that states a line or one that states a limit
+    /// ([`Engine::admitted`](crate::engine::Engine::admitted)), read
+    /// once, here. It is read behind a test a decision makes already: a
+    /// single request's of [`Self::asks_ahead`], which such a document
+    /// sets.
     pub(super) admits: bool,
+    /// Whether an admission of the document that is on states a limit,
+    /// read once, here: a request is then charged ahead of its judge
+    /// and of its hold ([`super::admitted::charge`]). A decision reads it
+    /// behind its test of [`Self::admits`]: a document that turns no
+    /// admission on runs no instruction of a limit, and one whose
+    /// admissions state none runs this test alone.
+    pub(super) charges: bool,
     /// Whether the first ask of the engine's own call may be answered the
     /// rows a rank left in front, however few ([`super::single::decide`]):
     /// a profile of the document decides by rank and may put rows in
@@ -397,6 +408,10 @@ pub(super) const fn pairing_of(words: u8) -> Pairing {
     }
 }
 
+/// The bit of [`InForce::words`] that is set where a binding of the
+/// document lets a request name the profile that decides it.
+const NAMES: u8 = 0b1_0000;
+
 /// Whether the byte `words` says that its document keeps a sample
 /// ([`InForce::words`]).
 pub(super) const fn samples_of(words: u8) -> bool {
@@ -407,6 +422,12 @@ pub(super) const fn samples_of(words: u8) -> bool {
 /// session id ([`InForce::words`]).
 pub(super) const fn issues_of(words: u8) -> bool {
     words & ISSUES != 0
+}
+
+/// Whether the byte `words` says that a binding of its document lets a
+/// request name its profile ([`InForce::words`]).
+pub(super) const fn names_of(words: u8) -> bool {
+    words & NAMES != 0
 }
 
 impl InForce {
@@ -433,11 +454,13 @@ impl InForce {
         let needs = spec.needs();
         let seat_flags = spec.engine().seat_flags();
         let any_shadow = seat_flags & SHADOWS != 0;
-        let admits = seat_flags & ADMISSIONS != 0;
         let any_second = seat_flags & (SHADOWS | CANARIES) != 0
             || (spec.engine().matches_requests() && needs.affinity);
         let engine = spec.engine();
         let held_bands = engine.admitted().and_then(|admitted| admitted.held_bands());
+        let on = engine.admitted();
+        let admits = on.is_some();
+        let charges = on.is_some_and(|on| on.has_limits());
         let holds_labels = engine.holds_labels();
         let fronts_first_asks = engine.fronts_by_rank()
             && !any_shadow
@@ -481,6 +504,7 @@ impl InForce {
             unborne: None,
             any_second,
             admits,
+            charges,
             fronts_first_asks,
             samples,
             kept: Mutex::default(),
@@ -540,12 +564,14 @@ impl InForce {
         self.tells_in_line
     }
 
-    /// The three words of the document that an engine's host reads by one
+    /// The four words of the document that an engine's host reads by one
     /// load, in one byte ([`InProcess::pairing`],
-    /// [`InProcess::keeps_sample`], [`InProcess::issues_session_ids`]):
-    /// the pairing in the bits of [`PAIRING`], [`SAMPLES`] where the
-    /// document keeps a sample ([`Self::samples`]), and [`ISSUES`] where a
-    /// binding of it issues a session id.
+    /// [`InProcess::keeps_sample`], [`InProcess::issues_session_ids`],
+    /// [`InProcess::takes_profile_names`]): the pairing in the bits of
+    /// [`PAIRING`], [`SAMPLES`] where the document keeps a sample
+    /// ([`Self::samples`]), [`ISSUES`] where a binding of it issues a
+    /// session id, and [`NAMES`] where a binding of it says
+    /// `override: allowed`.
     pub(super) fn words(&self) -> u8 {
         let pairing = match self.spec.pairing() {
             Pairing::Off => OFF,
@@ -558,7 +584,12 @@ impl InForce {
         } else {
             0
         };
-        pairing | samples | issues
+        let names = if self.spec.engine().names_any() {
+            NAMES
+        } else {
+            0
+        };
+        pairing | samples | issues | names
     }
 
     /// What decides a request of the binding at `binding` that names the
@@ -584,6 +615,22 @@ impl InForce {
         Ok(found.and_then(|named| Some((named.document.as_ref()?, named.number))))
     }
 
+    /// The number of `name` among the profiles a request of the binding at
+    /// `binding` may name, the binding's own profile's too, which
+    /// [`Self::named`] answers with no number. A pair its controller
+    /// placed keeps its name by it
+    /// ([`InProcess::place_asked_overriding`]): the pair's decode call
+    /// states the name again, and the controller's document may write
+    /// another profile on that binding. `None` under a binding that does
+    /// not say `override: allowed`, for a name that binding cannot take,
+    /// and where the process has no number left.
+    #[cfg(feature = "follower")]
+    pub(super) fn number_of(&self, binding: u32, name: &[u8]) -> Option<NonZeroU16> {
+        let by_name = |named: &Named| named.name.as_bytes().cmp(name);
+        let found = self.nameable(binding, |allowed| allowed.binary_search_by(by_name).ok());
+        found.ok().flatten()?.number
+    }
+
     /// [`Self::named`] for the name a pair's placement kept by `number`:
     /// what decides a later decision of that pair under this document
     /// ([`InProcess::decode_placed`]).
@@ -600,6 +647,21 @@ impl InForce {
         let by_number = |named: &Named| named.number == Some(number);
         let found = self.nameable(binding, |allowed| allowed.iter().position(by_number))?;
         Ok(found.and_then(|named| named.document.as_ref()))
+    }
+
+    /// The name a pair's placement kept by `number`, as this document
+    /// writes it: what the frame of that pair's decode call states again
+    /// to a controller ([`Placement::decode_asked`]). A name has one
+    /// number in the process, under whichever binding it stands. `None`
+    /// where no binding of this document lets a request name a profile of
+    /// that number: the frame then names none.
+    ///
+    /// [`Placement::decode_asked`]: crate::tracking::Placement::decode_asked
+    #[cfg(feature = "follower")]
+    pub(super) fn name_of(&self, number: NonZeroU16) -> Option<&str> {
+        let mut kept = self.named.iter();
+        let kept = kept.find(|named| named.number == Some(number))?;
+        Some(&kept.name)
     }
 
     /// The one `find` finds among the profiles a request of the binding at
@@ -1024,6 +1086,56 @@ impl<'d> Loaded<'_, 'd> {
     pub(crate) fn still_in_force(self) -> bool {
         self.object.applied.load(Ordering::Acquire) == self.document.applied
     }
+
+    /// The document this decision runs under, as it was applied: what a
+    /// host that decides frames reads beside the front it asks, where that
+    /// front may be one held for a profile a frame names ([`Self::naming`]).
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) fn deciding_spec(self) -> &'d AppliedSpec {
+        &self.document.spec
+    }
+
+    /// The front that decides a request which names the profile `name`:
+    /// this engine under the document this one holds for that name, or
+    /// this front itself where its own document decides
+    /// ([`InForce::named`]). `maker` makes the request, and `phase` is the
+    /// phase its binding is found at. No one binding answers for a model
+    /// whose first binding asks a fact of the request: the request's own
+    /// is then found by the request `maker` makes, under a document a
+    /// binding of which says the word. Under any other document the name
+    /// is ignored.
+    ///
+    /// What a controller's decider asks for a frame that names a profile,
+    /// as the placing call asks it in a host's own process
+    /// ([`InProcess::place_overriding`]). `None` where the request's
+    /// binding says `override: allowed` and cannot take the name: the
+    /// request is declined.
+    #[cfg(feature = "controller")]
+    #[cold]
+    pub(crate) fn naming(
+        self,
+        maker: &impl RequestMaker,
+        phase: Phase,
+        name: &[u8],
+    ) -> Option<Self> {
+        let document = self.document;
+        let engine = document.spec.engine();
+        let binding = match engine.binding_position(maker.model(), phase) {
+            None if engine.names_any() && engine.matches_requests() => {
+                engine.binding_position_of(&maker.make(&document.spec).facts, phase)
+            }
+            found => found,
+        };
+        let Some(binding) = binding else {
+            return Some(self);
+        };
+        let named = document.named(binding, name).ok()?;
+        Some(named.map_or(self, |(named, _)| Self {
+            document: named,
+            ..self
+        }))
+    }
 }
 
 impl Loaded<'_, '_> {
@@ -1299,6 +1411,15 @@ impl InProcess {
         next.spec.engine().succeed(standing.spec.engine());
         if let Some(ids) = &ids {
             self.told(&new, &Membership::Snapshot(ids));
+        }
+        // The standing document's limits settle their counters, the last
+        // step ahead of the swap: its amounts pay the time a counter
+        // idled under it, and the next document's amounts pay the time
+        // behind this instant alone.
+        if standing.charges {
+            if let Some(admitted) = standing.spec.engine().admitted() {
+                admitted.settle(&self.clock, Instant::now());
+            }
         }
         let (number, words) = (next.applied, next.words());
         // A standing document that holds requests tells no lease in line

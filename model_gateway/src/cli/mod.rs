@@ -315,6 +315,18 @@ struct RoutingArgs {
     #[arg(long, num_args = 0.., help_heading = "Worker Configuration")]
     worker_urls: Vec<String>,
 
+    /// Register one worker per routable prefill rank. Set false to route to the whole group.
+    #[arg(long, action = ArgAction::Set, default_value_t = true, help_heading = "Worker Configuration")]
+    prefill_dp_aware: bool,
+
+    /// Register one worker per routable decode rank. Set false to route to the whole group.
+    #[arg(long, action = ArgAction::Set, default_value_t = true, help_heading = "Worker Configuration")]
+    decode_dp_aware: bool,
+
+    /// Register one worker per routable encode rank. Set false to route to the whole group.
+    #[arg(long, action = ArgAction::Set, default_value_t = true, help_heading = "Worker Configuration")]
+    encode_dp_aware: bool,
+
     /// Max pending control-plane jobs (worker add/remove, tokenizer, MCP,
     /// WASM). Size to fleet scale so a service-discovery reconcile pass can
     /// enqueue every worker without blocking.
@@ -325,16 +337,30 @@ struct RoutingArgs {
     #[arg(long, default_value_t = 200, value_parser = parse_job_queue_concurrency, help_heading = "Worker Configuration")]
     job_queue_concurrency: usize,
 
-    /// DP engines per startup ZMQ worker: each ipc:// or tcp:// worker given a
-    /// count above one registers as one worker per engine, which share one
-    /// socket set whose handshake awaits this many engines (default: one
-    /// worker, whose handshake awaits as many engines as the first to dial
-    /// declares, one for an engine that declares none).
+    /// DP engines per registered endpoint unless its worker spec sets dp_size.
+    /// HTTP and gRPC use the count when the engine reports no width and supports
+    /// per-rank routing. ZMQ awaits this many engines, or the group's declared
+    /// count when omitted. Each role's DP awareness controls whether its ranks
+    /// register as individual workers.
     #[arg(long, value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
-    zmq_engine_count: Option<usize>,
+    engine_count: Option<usize>,
 
-    /// DP engines per startup ZMQ decode endpoint. Overrides --zmq-engine-count for decode.
+    /// DP engines per registered prefill endpoint. Overrides --engine-count for prefill.
     #[arg(long, value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
+    prefill_engine_count: Option<usize>,
+
+    /// DP engines per registered decode endpoint. Overrides --engine-count for decode.
+    #[arg(long, value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
+    decode_engine_count: Option<usize>,
+
+    /// DP engines per registered encode endpoint. Overrides --engine-count for encode.
+    #[arg(long, value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
+    encode_engine_count: Option<usize>,
+
+    // Hidden startup options retain the transport scope of existing launch commands.
+    #[arg(long, hide = true, conflicts_with = "engine_count", value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
+    zmq_engine_count: Option<usize>,
+    #[arg(long, hide = true, conflicts_with = "decode_engine_count", value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
     decode_zmq_engine_count: Option<usize>,
 
     /// Seconds any one stage of a ZMQ engine's startup handshake (its HELLO,
@@ -628,8 +654,7 @@ struct RoutingArgs {
     #[arg(long, default_value = "expected_wait", value_parser = parse_power_of_two_load_metric, help_heading = "Routing Policy")]
     power_of_two_load_metric: PowerOfTwoLoadMetric,
 
-    /// Deprecated, accepted and ignored: every registration reads an engine's
-    /// data-parallel size and registers one worker per rank (warned at start-up)
+    /// Deprecated global DP-awareness switch, accepted and ignored (warned at start-up)
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     dp_aware: bool,
 
@@ -671,14 +696,10 @@ struct RoutingArgs {
     #[arg(long, num_args = 0.., default_value = "x-smg-routing-key", value_parser = parse_routing_key_header, help_heading = "Routing Policy")]
     routing_key_headers: Vec<String>,
 
-    /// Whether, and how, a request that carries a routing key is pinned to
-    /// one engine of a grouped data-parallel worker (a ZMQ worker given no
-    /// engine count, whose socket set as many engines dial as they declare),
-    /// so a conversation keeps one engine's prefix cache. A worker given
-    /// --zmq-engine-count registers as one worker per engine, where the
-    /// routing policy picks the engine and this option does nothing. The key
-    /// is the sticky-session key: the first valid --routing-key-headers
-    /// header, or the body rid under --routing-key-override
+    /// Pin requests with a routing key to an engine of a grouped ZMQ worker,
+    /// so a conversation can reuse its prefix cache. Rank workers are already
+    /// pinned by the policy's choice. The key is the first valid
+    /// --routing-key-headers header, or the body rid under --routing-key-override.
     #[arg(
         long,
         value_enum,
@@ -691,11 +712,9 @@ struct RoutingArgs {
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     enable_igw: bool,
 
-    /// Choose a data-parallel rank per request from the ranks' reported token
-    /// loads: the HTTP prefill-decode router, for an engine registered as one
-    /// worker. An engine that reports its data-parallel size registers as one
-    /// worker per rank and the policy's pick among them is the rank choice, so
-    /// this flag chooses nothing there (warned at start-up)
+    /// Choose a data-parallel rank from its reported token load when the HTTP
+    /// prefill-decode router selects a grouped worker. Selecting a rank worker
+    /// already pins the request to that rank.
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     dp_minimum_tokens_scheduler: bool,
 
@@ -3507,26 +3526,41 @@ mod tests {
         ));
     }
 
-    /// A grouped ZMQ handshake needs at least one engine, so `0` (and any
-    /// non-positive value) must be rejected at parse time rather than silently
-    /// degrading to an ungrouped worker.
     #[test]
-    fn zmq_engine_count_rejects_non_positive() {
+    fn engine_counts_reach_the_config_and_reject_zero() {
+        let flags = [
+            "--engine-count",
+            "--prefill-engine-count",
+            "--decode-engine-count",
+            "--encode-engine-count",
+        ];
+        let args = cli_args_from(&[flags[0], "2", flags[1], "3", flags[2], "4", flags[3], "5"]);
+        let config = args.to_router_config(vec![], vec![]).unwrap();
         assert_eq!(
-            cli_args_from(&["--zmq-engine-count", "2"])
-                .routing
-                .zmq_engine_count,
-            Some(2)
+            [
+                config.engine_count,
+                config.prefill_engine_count,
+                config.decode_engine_count,
+                config.encode_engine_count
+            ],
+            [Some(2), Some(3), Some(4), Some(5)]
         );
-        assert_eq!(cli_args_from(&[]).routing.zmq_engine_count, None);
-
-        for bad in ["0", "-1"] {
-            let argv = ["smg", "--zmq-engine-count", bad];
-            assert!(
-                Cli::try_parse_from(argv).is_err(),
-                "--zmq-engine-count {bad} should be rejected"
-            );
+        for flag in flags {
+            for bad in ["0", "-1"] {
+                assert!(
+                    Cli::try_parse_from(["smg", flag, bad]).is_err(),
+                    "{flag} {bad}"
+                );
+            }
         }
+        let aliases = cli_args_from(&["--zmq-engine-count", "2", "--decode-zmq-engine-count", "4"]);
+        assert_eq!(
+            (
+                aliases.routing.zmq_engine_count,
+                aliases.routing.decode_zmq_engine_count
+            ),
+            (Some(2), Some(4))
+        );
     }
 
     /// The deprecated `--kv-index`, `--kv-indexer-ttl-secs` and
@@ -3640,6 +3674,34 @@ mod tests {
 
         let defaults = cli_args_from(&[]).to_router_config(vec![], vec![]).unwrap();
         assert_eq!(defaults.stream_body_stall_timeout_secs, 300);
+    }
+
+    #[test]
+    fn role_dp_awareness_flows_into_worker_registration() {
+        use smg_worker::worker::WorkerType;
+
+        for (flag, grouped) in [
+            ("--prefill-dp-aware", WorkerType::Prefill),
+            ("--decode-dp-aware", WorkerType::Decode),
+            ("--encode-dp-aware", WorkerType::Encode),
+        ] {
+            let router = cli_args_from(&[flag, "false"])
+                .to_router_config(vec![], vec![])
+                .unwrap();
+            let settings = router.registration_settings();
+            for role in [
+                WorkerType::Regular,
+                WorkerType::Prefill,
+                WorkerType::Decode,
+                WorkerType::Encode,
+            ] {
+                assert_eq!(
+                    settings.dp_aware_for(role),
+                    role != grouped,
+                    "{flag}, {role}"
+                );
+            }
+        }
     }
 
     /// The connection-level timeouts of the HTTP edge are router settings

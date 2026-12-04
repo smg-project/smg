@@ -6,7 +6,7 @@ use tokio::sync::mpsc;
 use super::{
     basic::{
         running_window, BasicWorker, ConnectionMode, RuntimeType, WorkerMetadata, WorkerRuntime,
-        WorkerType,
+        WorkerType, ZmqRankDiscovery,
     },
     endpoint::Endpoint,
     metadata::DecodingLabels,
@@ -66,6 +66,7 @@ pub struct BasicWorkerBuilder<D = NoConnector> {
     /// An engine connection that is already made (if not set, the worker
     /// connects on first use).
     engine_connection: Option<Arc<dyn EngineConnection>>,
+    zmq_rank_discovery: ZmqRankDiscovery,
     /// The connection slot of the rank workers of one ZMQ engine group (if
     /// not set, the worker has a slot of its own).
     shared_engine_connection: Option<Arc<EngineConnectionCache>>,
@@ -115,6 +116,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             zmq_request_timeout: None,
             circuit_breaker_config: CircuitBreakerConfig::default(),
             engine_connection: None,
+            zmq_rank_discovery: ZmqRankDiscovery::Disabled,
             shared_engine_connection: None,
             engine_connector: None,
             default_connector: PhantomData,
@@ -152,12 +154,9 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             .status(worker.status());
         // `from_spec` starts on the built-in breaker config; with the live one
         // the registry's replacement adopts the live breaker and its state.
-        if let Some(config) = worker
-            .as_any()
-            .downcast_ref::<BasicWorker>()
-            .map(BasicWorker::circuit_breaker_config)
-        {
-            builder = builder.circuit_breaker_config(config);
+        if let Some(previous) = worker.as_any().downcast_ref::<BasicWorker>() {
+            builder = builder.circuit_breaker_config(previous.circuit_breaker_config());
+            builder.zmq_rank_discovery = previous.zmq_rank_discovery.clone();
         }
         // The rebuild connects the way the live worker does.
         if let Some(connector) = worker.engine_connector() {
@@ -288,6 +287,13 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
     /// ZMQ), so its first use needs no connect.
     pub fn engine_connection(mut self, connection: impl EngineConnection) -> Self {
         self.engine_connection = Some(Arc::new(connection));
+        self
+    }
+
+    /// Registration's decision to expose a connected group as rank workers.
+    #[cfg(feature = "workflow")]
+    pub(crate) fn zmq_rank_discovery(mut self, discovery: ZmqRankDiscovery) -> Self {
+        self.zmq_rank_discovery = discovery;
         self
     }
 
@@ -498,6 +504,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         let metric_handles = Arc::new(WorkerHandles::new(metadata.spec.url.as_str()));
 
         BasicWorker {
+            zmq_rank_discovery: self.zmq_rank_discovery,
             kv_engine_id: Arc::new(ArcSwapOption::new(
                 metadata.spec.kv_engine_id.clone().map(Arc::new),
             )),

@@ -639,6 +639,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
             |_| None,
             |_| true,
             SessionCountedUnder::default,
+            None,
         );
         let outcome = super::super::decided(
             leasing.engine.loaded(),
@@ -673,6 +674,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         |_| None,
         |_| true,
         SessionCountedUnder::default,
+        None,
     );
     let outcome = super::super::decided(
         leasing.engine.loaded(),
@@ -717,6 +719,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         |_| None,
         |_| true,
         SessionCountedUnder::default,
+        None,
     );
     let issued = decided_again(
         leasing.engine.loaded(),
@@ -748,6 +751,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         |_| None,
         |_| true,
         SessionCountedUnder::default,
+        None,
     ) {
         Decision::Shed(shed) => assert_eq!(
             (shed.reason, shed.emptied_by),

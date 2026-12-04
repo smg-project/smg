@@ -7852,7 +7852,7 @@ pub(crate) mod tests {
     }
 
     /// A prefill worker given no count (no `dp_size`: a gateway whose decode
-    /// engines are TP, where no one `--zmq-engine-count` fits both pools) is
+    /// engines are TP, where no one `--engine-count` fits both pools) is
     /// pinned by the engines its connection connected. That count, the
     /// modulus the engine places by, also wins over a `dp_size`, which sizes
     /// the ranks only where the connection does not say; with neither, the

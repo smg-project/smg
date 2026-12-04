@@ -1491,15 +1491,7 @@ impl ZmqEngineClient {
         let ZmqBackend::TokenSpeed(client) = &self.backend else {
             return Err(wrong_wire(&self.backend, "TokenSpeed", "encode"));
         };
-        let encoders: Vec<&ConnectedEngine> = client
-            .engines()
-            .iter()
-            .filter(|engine| {
-                engine
-                    .ready_response
-                    .lists_request_kind(REQUEST_KIND_ENCODE)
-            })
-            .collect();
+        let encoders = &self.meta.tokenspeed.encoders;
         if encoders.is_empty() {
             return Err(tonic::Status::failed_precondition(
                 "Encode is not served by this engine: its handshake lists no encode request on \
@@ -1514,7 +1506,7 @@ impl ZmqEngineClient {
         let residue = request.bootstrap_room.rem_euclid(encoders.len() as i64) as usize;
         client
             .send_typed(
-                &encoders[residue].engine_id,
+                &encoders[residue],
                 TokenSpeedRequestType::Encode.to_frame(),
                 payload,
                 aux_frames,

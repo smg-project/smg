@@ -665,9 +665,8 @@ fn a_shed_keeps_its_reason_and_pacing_and_a_queue_keeps_its_ticket() {
 /// A shed keeps the stage a demand sheds its pool under, each by its name:
 /// a host answers by it, as it does in process. A stage of the
 /// controller's own document reads `controller`. So does a text that only
-/// looks like a kept name, a demand's stage or one of the engine's two own
-/// (the cases behind this one hold those two by name), and so does the
-/// engine's third public name, which no frame brings a controller to say.
+/// looks like a kept name, a demand's stage or one of the engine's three
+/// own (the cases behind this one hold those three by name).
 #[test]
 fn a_shed_keeps_a_demands_stage_and_reads_a_documents_stage_as_the_controllers() {
     use crate::engine::demands::UnmetDemand;
@@ -709,7 +708,8 @@ fn a_shed_keeps_a_demands_stage_and_reads_a_documents_stage_as_the_controllers()
         "binding ",
         "Target-Worker",
         "target-worker ",
-        decision::PROFILE_OVERRIDE,
+        "Profile-Override",
+        "profile-override ",
     ] {
         assert_eq!(read(other), "controller", "{other:?}");
     }
@@ -768,6 +768,32 @@ fn a_shed_keeps_the_name_a_named_worker_is_shed_under() {
             (reason, decision::TARGET_WORKER)
         );
     }
+}
+
+/// A shed keeps the name the engine declines a request under where its
+/// binding cannot take the profile it names
+/// ([`decision::PROFILE_OVERRIDE`]): a controller says it of a frame that
+/// names such a profile. A host answers the request as its own engine's
+/// call declines it in process, and no stage of a document bears the name.
+#[test]
+fn a_shed_keeps_the_name_a_named_profile_is_declined_under() {
+    let named = Shed {
+        reason: ShedReason::PolicyDeclined,
+        emptied_by: decision::PROFILE_OVERRIDE,
+        retry_after_secs: 0,
+        wait_allowed: false,
+        side: None,
+        trace: trace(Survivors::counted(0)),
+    };
+    let wire = told(Decision::Shed(named), None);
+    let read = match decided(&wire, Instant::now()).expect("a shed").decision {
+        Decision::Shed(shed) => shed,
+        other => panic!("a shed, got {other:?}"),
+    };
+    assert_eq!(
+        (read.reason, read.emptied_by, read.side),
+        (ShedReason::PolicyDeclined, decision::PROFILE_OVERRIDE, None)
+    );
 }
 
 /// A shed made ahead of every profile goes out with the mark over a

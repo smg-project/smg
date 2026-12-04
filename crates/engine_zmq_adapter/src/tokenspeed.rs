@@ -7,7 +7,7 @@ use engine_zmq_client::{
     codec::tensor::{checked_numel, WireTensor},
     connector::TokenSpeedStream,
     protocol::{
-        handshake::EngineCoreReadyResponse,
+        handshake::{EngineCoreReadyResponse, REQUEST_KIND_ENCODE},
         sglang::output::SglangOutput,
         tokenspeed::{
             multimodal::{
@@ -20,7 +20,7 @@ use engine_zmq_client::{
             TokenSpeedProtocol,
         },
     },
-    ConnectedEngine,
+    ConnectedEngine, EngineId,
 };
 use futures::Stream;
 use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerType};
@@ -722,6 +722,8 @@ pub(crate) struct TokenSpeedHandshakes {
     pub(crate) takes_generate: bool,
     /// How the ranks are reached ([`RankIndices`]).
     pub(crate) ranks: RankIndices,
+    /// Encode destinations in the order a bootstrap room selects them.
+    pub(crate) encoders: Vec<EngineId>,
     /// The logprob columns every rank reports ([`LogprobColumns`]).
     pub(crate) logprobs: LogprobColumns,
     /// What a multimodal item's grid tensors are by the facts the first rank
@@ -733,6 +735,30 @@ pub(crate) struct TokenSpeedHandshakes {
 impl TokenSpeedHandshakes {
     /// Read off the handshakes of `engines`.
     pub(crate) fn declared(engines: &[ConnectedEngine]) -> Self {
+        let ranks = RankIndices::of(engines);
+        let takes_encode = |engine: &ConnectedEngine| {
+            engine
+                .ready_response
+                .lists_request_kind(REQUEST_KIND_ENCODE)
+        };
+        // A registered encoder group consists entirely of encoders. A room
+        // minted for a rank must follow its declared rank even if the ZMQ
+        // identities are numbered in a different order. A mixed connection
+        // still distributes unpinned rooms over its encode-capable engines.
+        let encoders = if ranks.len() == engines.len() && engines.iter().all(takes_encode) {
+            ranks
+                .indices
+                .iter()
+                .copied()
+                .map(EngineId::from_engine_index)
+                .collect()
+        } else {
+            engines
+                .iter()
+                .filter(|engine| takes_encode(engine))
+                .map(|engine| engine.engine_id.clone())
+                .collect()
+        };
         Self {
             can_tag_sessions: !engines.is_empty()
                 && engines.iter().all(|engine| {
@@ -741,7 +767,8 @@ impl TokenSpeedHandshakes {
             takes_generate: engines
                 .iter()
                 .any(|engine| engine.ready_response.takes_generate()),
-            ranks: RankIndices::of(engines),
+            ranks,
+            encoders,
             logprobs: LogprobColumns::of(engines),
             grid_tensors: engines.first().map_or(GridTensors::Positions, |engine| {
                 GridTensors::declared(&engine.ready_response)
@@ -2297,7 +2324,19 @@ mod tests {
                 ..default_ready_response()
             },
         };
-        let swapped = RankIndices::of(&[engine(0, 1), engine(1, 0)]);
+        let mut encoders = [engine(0, 1), engine(1, 0)];
+        for encoder in &mut encoders {
+            encoder.ready_response.request_types = vec![REQUEST_KIND_ENCODE.to_string()];
+        }
+        let handshakes = TokenSpeedHandshakes::declared(&encoders);
+        assert_eq!(
+            handshakes.encoders,
+            [
+                EngineId::from_engine_index(1),
+                EngineId::from_engine_index(0)
+            ]
+        );
+        let swapped = handshakes.ranks;
         assert_eq!(swapped, RankIndices::new(vec![1, 0]));
         assert_eq!(
             (swapped.len(), swapped.index_of(1), swapped.index_of(2)),
