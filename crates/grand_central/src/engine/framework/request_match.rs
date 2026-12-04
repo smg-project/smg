@@ -424,19 +424,53 @@ impl<'a> BesideAPair<'a> {
     /// engine is told behind its build ([`Engine::decode_by_request`]).
     #[cfg(feature = "in-process")]
     pub(crate) fn decodes_apart(&self) -> bool {
-        let decode = |at: usize| {
+        let own = |binding: &Binding, _| binding.decode_profile.unwrap_or(binding.profile);
+        self.pairs_apart(own, |one, other| one != other)
+    }
+
+    /// [`Self::decodes_apart`] of the decode profile a pair a canary took
+    /// runs: whether two such bindings name one each, where one of the two
+    /// names a canary. Two that name no canary hold no canary's pair: the
+    /// decode profiles of their own are the other word's. `canarys` says
+    /// of the binding at a place what a built binding does not hold:
+    /// whether it names a canary, and the decode profile a canary's pair
+    /// runs under it, which is its own where it names no canary. Under a
+    /// document where none do, the first binding a model's requests can
+    /// take names that profile for each of them
+    /// ([`Engine::canary_decode`]). The engine is told behind its build
+    /// ([`Engine::canary_decode_by_request`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn canary_decodes_apart<K: PartialEq>(
+        &self,
+        canarys: impl Fn(usize) -> (bool, K),
+    ) -> bool {
+        let apart = |one: &(bool, K), other: &(bool, K)| (one.0 || other.0) && one.1 != other.1;
+        self.pairs_apart(|_, at| canarys(at), apart)
+    }
+
+    /// Whether two bindings of a plan of several sides that one request
+    /// can be taken by ([`Self::share`]) are `apart` in what `named` reads
+    /// of a binding and its place.
+    #[cfg(feature = "in-process")]
+    fn pairs_apart<K>(
+        &self,
+        named: impl Fn(&Binding, usize) -> K,
+        apart: impl Fn(&K, &K) -> bool,
+    ) -> bool {
+        let stated = |at: usize| {
             let binding = &self.bindings[at];
             let pairs = matches!(binding.plan, Plan::PdPair | Plan::Epd { .. });
-            pairs.then(|| binding.decode_profile.unwrap_or(binding.profile))
+            pairs.then(|| named(binding, at))
         };
         (0..self.bindings.len()).any(|first| {
-            let Some(own) = decode(first).filter(|_| self.asks(first)) else {
+            let Some(own) = stated(first).filter(|_| self.asks(first)) else {
                 return false;
             };
             // No binding behind `last` shares a request with this one.
             let last = self.reach(first).min(self.bindings.len() - 1);
             (first + 1..=last).any(|second| {
-                decode(second).is_some_and(|other| other != own) && self.share(first, second)
+                let unlike = stated(second).is_some_and(|other| apart(&own, &other));
+                unlike && self.share(first, second)
             })
         })
     }
@@ -777,6 +811,21 @@ impl Engine {
         debug_assert!(self.matches_requests(), "told what its bindings ask");
         if let Some(by_model) = self.by_model.as_deref_mut() {
             by_model.decode_by_first = false;
+        }
+    }
+
+    /// Says that two such bindings name a decode profile each for a pair
+    /// a canary took ([`BesideAPair::canary_decodes_apart`]). The
+    /// validator calls it behind [`Self::match_requests`], as it calls
+    /// [`Self::decode_by_request`]. A binding that asks a fact of a
+    /// request then answers no such profile for its model
+    /// ([`Self::canary_decode`]): it is asked of the pair's request
+    /// ([`Self::canary_decode_by`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn canary_decode_by_request(&mut self) {
+        debug_assert!(self.matches_requests(), "told what its bindings ask");
+        if let Some(by_model) = self.by_model.as_deref_mut() {
+            by_model.canary_decode_by_request = true;
         }
     }
 

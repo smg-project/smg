@@ -7446,6 +7446,13 @@ struct ByModel {
     /// ([`Self::first_named`]).
     #[cfg(feature = "in-process")]
     decode_by_first: bool,
+    /// Whether the engine was told that two pair bindings name a decode
+    /// profile each for one request's pair that a canary took
+    /// ([`Engine::canary_decode_by_request`]): the question of that
+    /// profile is then answered for a model as a question of the model
+    /// alone is ([`Engine::canary_decode`]).
+    #[cfg(feature = "in-process")]
+    canary_decode_by_request: bool,
 }
 
 impl ByModel {
@@ -7484,6 +7491,8 @@ impl ByModel {
             decode_rings: false,
             #[cfg(feature = "in-process")]
             decode_by_first: false,
+            #[cfg(feature = "in-process")]
+            canary_decode_by_request: false,
         }
     }
 

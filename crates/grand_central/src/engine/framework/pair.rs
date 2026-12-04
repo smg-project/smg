@@ -2006,9 +2006,9 @@ impl Engine {
         // decision found it: the call reads that binding's sessions rule
         // and its byte of a placed side. The decode profile and the word
         // for a pool the overload veto empties a model's pair bindings
-        // state alike, and their canaries name one decode profile. A
-        // request none of them takes, as a call may state one behind a new
-        // spec, runs under the first of them: its prefill has run.
+        // state alike, and their canaries may name a decode profile each.
+        // A request none of them takes, as a call may state one behind a
+        // new spec, runs under the first of them: its prefill has run.
         let entry = self.pair_entry_of(facts);
         let Some(entry) = entry.or_else(|| self.pair_first_taker(facts.model)) else {
             return shed(ShedReason::PolicyDeclined, BINDING, bare);
@@ -2019,11 +2019,12 @@ impl Engine {
         // holds the pair hands what the pair says, and the canary is asked
         // nothing here: the pair is a canary's whole, whatever this call's
         // request states. That request may find another binding than the
-        // pair's first decision did. A document's check holds a model's
-        // pair bindings to one decode profile for such a pair, and one
-        // that names no canary to its own: the canary of the binding this
-        // call's request finds names that profile, and the binding's own
-        // is it where the binding names no canary. The spec in force names
+        // pair's first decision did, and a model's pair bindings may name
+        // a decode profile each for such a pair. The canary of the binding
+        // this call's request finds names the profile, and the binding's
+        // own is it where the binding names no canary. So a call that
+        // states the facts its pair's first decision read runs the decode
+        // profile of the canary that took the pair. The spec in force names
         // the profile: a pair a canary took under a spec that names none
         // now is decided by the binding's own. The engine's two entries
         // hold no pair, and ask again the canary of the binding this

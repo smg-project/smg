@@ -655,16 +655,44 @@ impl Engine {
     /// The profile, by position, that runs the decode side of a pair a
     /// canary of the pair bindings of `model` decides: the canary's decode
     /// profile of the first binding the model's requests can take
-    /// ([`Self::pair_first_taker`]), and `None` where that binding names no
-    /// canary. A label names a model and no request, so it finds no binding
-    /// of its own. A document's check holds those bindings to one decode
-    /// profile for such a pair, and a binding that names no canary to its
-    /// own: the first of them answers for a pair any of them took. A host
-    /// labels the decode side of such a pair by it
+    /// ([`Self::pair_first_taker`]), and that binding's own where it names
+    /// no canary, as a decode decided again runs. A label names a model
+    /// and no request, so it finds no binding of its own. A host labels
+    /// the decode side of such a pair by it
     /// ([`DecodePlacing::under_canary`](crate::engine::DecodePlacing::under_canary)).
+    ///
+    /// Where a request's facts choose among the model's pair bindings, the
+    /// first of them answers where those name one decode profile for such
+    /// a pair. Under a document two of whose bindings name one each for
+    /// one request ([`Self::canary_decode_by_request`]), a model is
+    /// answered as a question of a model alone is ([`Self::pair_entry`]):
+    /// `None` where its first binding asks a fact of a request, and the
+    /// pair's request says which canary took it
+    /// ([`Self::canary_decode_by`]). `None` where no pair binding names
+    /// the model.
     #[cfg(feature = "in-process")]
     pub(crate) fn canary_decode(&self, model: &str) -> Option<u16> {
-        Some(self.pair_first_taker(model)?.canary.as_ref()?.sides()[1])
+        let by_model = self.by_model.as_deref();
+        let entry = if by_model.is_some_and(|by_model| by_model.canary_decode_by_request) {
+            self.pair_entry(model)
+        } else {
+            self.pair_first_taker(model)
+        };
+        let entry = entry?;
+        let canary = entry.canary.as_ref();
+        Some(canary.map_or_else(|| live_sides(&entry.binding), Canary::sides)[1])
+    }
+
+    /// [`Self::canary_decode`] by a pair's request, where no one binding
+    /// answers for its model: the canary's decode profile of the binding
+    /// the request of `facts` takes at its prefill, whose canary took the
+    /// pair ([`Self::asked_decode_binding`]), and that binding's own where
+    /// it names no canary. `None` where no binding names the model.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn canary_decode_by(&self, facts: &RequestFacts<'_>) -> Option<u16> {
+        let entry = self.asked_decode_binding(facts)?;
+        let canary = entry.canary.as_ref();
+        Some(canary.map_or_else(|| live_sides(&entry.binding), Canary::sides)[1])
     }
 
     /// `needs` with the needs of the profile of `canary`, a binding's: a
