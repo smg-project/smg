@@ -68,6 +68,10 @@ mod file;
 pub mod fs_watch;
 mod host;
 #[cfg(feature = "kubernetes")]
+pub mod inference_pool;
+#[cfg(feature = "kubernetes")]
+pub mod inference_pool_endpoints;
+#[cfg(feature = "kubernetes")]
 mod kubernetes;
 #[cfg(feature = "kubernetes")]
 pub mod label_selector;
@@ -99,6 +103,17 @@ pub use endpoint_slice::{
 #[cfg(feature = "file")]
 pub use file::{export_manifest, FileProviderConfig, Manifest};
 pub use host::DiscoveryHost;
+#[cfg(feature = "kubernetes")]
+pub use inference_pool::{
+    project_inference_pool_endpoints, shadowed_inference_pool_endpoints, InferencePoolEndpoint,
+    InferencePoolTarget, InferencePoolTargetError, ShadowedInferencePoolEndpoint, H2C_APP_PROTOCOL,
+    HTTP_APP_PROTOCOL,
+};
+#[cfg(feature = "kubernetes")]
+pub use inference_pool_endpoints::{
+    project_endpoints_from_slices, project_endpoints_from_snapshot, EndpointSliceSource,
+    InferencePoolSliceEndpoint, InferencePoolSliceError, InferencePoolSliceTarget, RoleSelectors,
+};
 #[cfg(all(feature = "kubernetes", feature = "test-util"))]
 pub use kubernetes::start_service_discovery_on;
 #[cfg(feature = "kubernetes")]
