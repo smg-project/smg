@@ -397,8 +397,27 @@ The engine writes them as text at each scrape (`InProcess::render_series`), and 
 - `smg_policy_admission_line_workers{admission,model,line}` is the workers the line counts.
   Zero says its reports are stale.
 
-- `smg_policy_admission_tickets_total{admission,band,end}`, `smg_policy_admission_held{admission}` and the histogram `smg_policy_admission_wait_seconds{admission}` read zero under `log-only`, where no ticket is issued.
-  An admission that holds requests has no row of the three yet: the engine counts no ticket's end.
+- `smg_policy_admission_tickets_total{admission,band,end}` counts the tickets that ended, each once.
+  `end` is `turn`, `waited`, `closed`, `client` or `abandoned`.
+
+- `turn` is a turn that the request's next ask took up, and `abandoned` one that no ask took up within the turn's bound.
+  `waited` is a ticket past its longest wait, `closed` one that was on file at the host's shutdown, and `client` one its host gave up.
+
+- A turn that no ask took up before the shutdown counts as `closed` there, by the wait to its turn.
+  The ask that takes it up counts none.
+
+- A ticket that a later spec holds no more gets its turn at once, and counts as `turn` there, under its admission's name.
+
+- `smg_policy_admission_held{admission}` is the tickets that wait now: the count that `queue_size` bounds.
+  A ticket whose turn came is not in it, taken up or not.
+
+- The histogram `smg_policy_admission_wait_seconds{admission}` holds one wait a ticket, from its issue to the instant its waiting ended.
+  Its count equals the sum of the admission's ticket rows.
+
+- Its buckets end at 0.01, 0.05, 0.1, 0.5, 1, 5, 10, 30, 60, 300, 900 and 3600 seconds, and at `+Inf`.
+
+- Under `log-only` no ticket is issued, so the three families count nothing more there.
+  They read zero where the admission never held a request.
 
 - `smg_policy_admission_limit_requests_total{admission,limit,result}` counts the requests at their first decision by a limit's answer.
   `result` is `passed`, `would-refuse`, `no-tenant` or `past-bound`.
@@ -412,6 +431,9 @@ The engine writes them as text at each scrape (`InProcess::render_series`), and 
   `band` is `200`, `100`, `0`, `-100` or `other`.
   `line` is the line's place in the admission's list, from 0, and `limit` is the limit's place in its list.
   No label names a tenant.
+
+- A band has its rows while the admission's range holds it.
+  Its ticket rows stay behind that where one of its tickets ended.
 
 - Each admission that is on has its series from the first scrape.
   A line has its two from the first request of its model, and a limit has its two from the first scrape.
@@ -432,4 +454,5 @@ A request that finds a line at its limit leaves the telling to the next restate,
 A crossing that is gone at that restate leaves no line.
 A new spec's engine starts each line anew: it says again a line it finds crossed, and says no clearing of one the spec before left crossed.
 
-Under a spec that turns an admission on, the engine writes the step's close to the log once, with the requests the close refuses.
+A host's `InProcess::close_admission` writes the step's close to the log once, with the requests the close refuses.
+It writes the line under a spec that turns an admission on, and wherever the close ended a ticket.

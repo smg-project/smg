@@ -4160,9 +4160,10 @@ impl InProcess {
     /// ticket up, as a host does whose client left. The wait stands from
     /// this call: one dropped before its first poll gives the ticket up
     /// too. A ticket whose turn is never asked ends five seconds behind
-    /// its turn or, with no turn, behind its longest wait. It counts
-    /// among its admission's tickets until then: [`Self::give_up`] is the
-    /// host's word for it.
+    /// its turn or, with no turn, behind its longest wait. Until then a
+    /// waiting ticket counts toward `queue_size`, and a turned one keeps
+    /// the part its turn booked: [`Self::give_up`] is the host's word for
+    /// it.
     ///
     /// The wait arms one timer, for the ticket's longest wait: a host
     /// polls it on a runtime that has one, and arms none of its own. A
@@ -4175,10 +4176,12 @@ impl InProcess {
     /// Gives `ticket` up, by `reason`: its client left
     /// ([`ReleaseReason::ClientGone`]), or its host's wait was dropped
     /// ([`ReleaseReason::Abandoned`]). The ticket ends, a turn it held
-    /// frees what it booked, and the tickets behind it move up. A ticket
-    /// holds no lease, so every other reason ends it as abandoned. A
-    /// ticket that is on file no more gives nothing up: a second call is
-    /// safe. No count reads `reason` yet.
+    /// frees what it booked, and the tickets behind it move up. Its end
+    /// is counted as `client`, whatever `reason` says
+    /// ([`Self::render_series`]): a ticket holds no lease, and no count
+    /// reads the reason. A ticket that is on file no more gives nothing
+    /// up: a second call is safe. So is a call behind the close, which
+    /// counted the ticket as `closed`.
     pub fn give_up(&self, ticket: Ticket, reason: ReleaseReason) {
         let _ = reason;
         self.given_up(ticket.id);
@@ -4188,13 +4191,15 @@ impl InProcess {
     /// shutdown. Behind it [`Self::place`] sheds a request that would take
     /// a ticket, under [`ADMISSION_CLOSED`].
     /// A ticket whose turn came stands: its host places its request, or
-    /// gives it up. A second close ends nothing, and any thread may call
-    /// it. The tickets are this engine's own: one a controller issued is
-    /// its controller's to end. The close that closes the step writes one
-    /// line of information to the log, with the tickets it ended: the
-    /// requests their host refuses. It is written under a document that
-    /// turns an admission on, and wherever the close ended a ticket: a
-    /// host under a document with no admission closes in silence.
+    /// gives it up. It is counted as `closed` all the same, as every
+    /// ticket on file is ([`Self::render_series`]). A second close ends
+    /// nothing, and any thread may call it. The tickets are this engine's
+    /// own: one a controller issued is its controller's to end.
+    /// The close that closes the step writes one line of information to
+    /// the log, with the tickets it ended: the requests their host
+    /// refuses. It is written under a document that turns an admission
+    /// on, and wherever the close ended a ticket. A close that ended none
+    /// under a document with no admission is silent.
     pub fn close_admission(&self) {
         self.close_tickets();
     }

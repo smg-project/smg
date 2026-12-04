@@ -20,6 +20,19 @@
 //! stage takes the switch. An encode request's cell and a cell of three
 //! sides do not: this build runs no admission under the plan `epd`.
 //!
+//! `--admission enforced-issue` and `enforced-turn` time a ticket. The
+//! admission holds band 0 under `enforce` by one line that a single
+//! request fills: its limit is a request and a half, so the line is never
+//! at its limit and each request reads its room. One caller asks the one
+//! call. Under `enforced-issue` a request that the run places once and
+//! never sends keeps the line full, and each turn is one request that
+//! takes a ticket and gives it up ([`issue`]). Under `enforced-turn` each
+//! turn fills the line, has two requests take tickets behind it, frees the
+//! line and gives the second ticket up, which wakes the order: the first
+//! ticket's turn comes, and its request is placed again with it
+//! ([`turn`]). Such a turn is a pass, two issues, a give-up and a turn
+//! taken up.
+//!
 //! `--limit admission|tenant|no-tenant`: the cell's admission states one
 //! limit, of requests and of tokens, in amounts no run reaches. Each
 //! request takes its whole decision and is charged at it: in the
@@ -33,10 +46,44 @@
 
 use smg_grand_central::{
     document::{AppliedSpec, BindingAdmission, PolicySpec},
+    engine::{PlaceRequest, Ticket, Unplaced, WorkerLists},
     stages::StageRegistry,
+    tracking::{Placement, ReleaseReason},
 };
 
-use super::Run;
+use super::{place, Host, Run, MODEL};
+
+/// What a run under `--admission` times of a ticket: nothing, its issue
+/// (`enforced-issue`) or its turn (`enforced-turn`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Ticketed {
+    No,
+    Issue,
+    Turn,
+}
+
+/// What the word `value` of `--admission` times of a ticket.
+pub(super) fn ticketed(value: &str) -> Ticketed {
+    match value {
+        "enforced-issue" => Ticketed::Issue,
+        "enforced-turn" => Ticketed::Turn,
+        _ => Ticketed::No,
+    }
+}
+
+/// Stops a run that times a ticket anywhere but in a single request's
+/// cell, by one caller at the one call: the line holds one request, so a
+/// second caller's turn would find it full.
+pub(super) fn fits(run: &Run) {
+    let by_its_file = ["pair_", "encode_"]
+        .iter()
+        .any(|kind| run.cell.name.starts_with(kind));
+    let fits = !by_its_file && run.callers == 1 && run.entry == "place";
+    assert!(
+        run.ticketed == Ticketed::No || fits,
+        "--admission enforced-issue and enforced-turn: a single request's cell, one caller, --entry place"
+    );
+}
 
 /// The limit a run's admission states: whose budget it is, and whether
 /// the run's requests state a tenant.
@@ -91,8 +138,16 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         } else {
             &[r#""pool":"prefill","#, r#""pool":"decode","#]
         };
-        let line =
-            |pool: &&str| format!(r#"{{{pool}"used":{{"sent.requests":1}},"capacity":1e9}}"#);
+        // A run that times a ticket keeps a line that one request fills:
+        // its limit, over the list's workers, is a request and a half.
+        // Any other run's line no run reaches.
+        let capacity = match run.ticketed {
+            Ticketed::No => "1e9".to_owned(),
+            Ticketed::Issue | Ticketed::Turn => (1.5 / run.workers as f64).to_string(),
+        };
+        let line = |pool: &&str| {
+            format!(r#"{{{pool}"used":{{"sent.requests":1}},"capacity":{capacity}}}"#)
+        };
         let lines: Vec<_> = pools.iter().map(line).collect();
         if run.enforced {
             written.push(r#""mode":"enforce""#.to_owned());
@@ -141,9 +196,70 @@ pub(super) fn applied(
     applied.expect("stock stages over one pool or a pair's two: no other cell takes an admission")
 }
 
+/// One request of the run by the one call, with the ticket it waited on.
+fn asked<'h>(host: &'h Host, ticket: Option<Ticket>) -> Result<Placement<'h>, Unplaced> {
+    let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
+    request.prompt.tokens = Some(&place::PROMPT);
+    request.prompt.entry = Some(&place::Whole);
+    request.ticket = ticket;
+    host.engine.place(&request)
+}
+
+/// The ticket a request takes where the line is full.
+fn held(host: &Host) -> Ticket {
+    match asked(host, None) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("the line is full, so a request takes a ticket: {other:?}"),
+    }
+}
+
+/// One turn of `enforced-issue`: a request finds the line full and takes
+/// a ticket, and its host gives the ticket up.
+///
+/// The line is filled by the run's own turns. A held request looks no
+/// report up, and a run's first requests are made until the list's
+/// reports are converted: until then a turn's request is placed and
+/// given up ahead of its send, which frees the line. The first request
+/// placed behind that is never sent: its part stays booked to the run's
+/// end, so the line stays full, and every turn from there is a ticket's.
+fn issue(host: &Host) {
+    match asked(host, None) {
+        Err(Unplaced::Held(ticket)) => host.engine.give_up(ticket, ReleaseReason::ClientGone),
+        Ok(placed) if host.conversions() == 0 => drop(placed),
+        Ok(kept) => std::mem::forget(kept),
+        Err(other) => panic!("a request is placed or takes a ticket: {other:?}"),
+    }
+}
+
+/// One turn of `enforced-turn`. A request fills the line, and two more
+/// take tickets behind it. The first is given up ahead of its send, which
+/// frees the line, and the last ticket is given up, which wakes the
+/// order: the first ticket's turn comes, and its request is placed again
+/// with it. That placement is given up ahead of its send too, so the next
+/// turn finds the line free.
+fn turn(host: &Host) {
+    let filled = asked(host, None).expect("the line is free where a turn starts");
+    let (waits, wakes) = (held(host), held(host));
+    drop(filled);
+    host.engine.give_up(wakes, ReleaseReason::ClientGone);
+    let placed = asked(host, Some(waits)).expect("the first ticket's turn came");
+    drop(placed);
+}
+
+/// The turn of a run that times a ticket: `None` for every other run.
+pub(super) fn turn_of(run: &Run) -> Option<fn(&Host)> {
+    match run.ticketed {
+        Ticketed::No => None,
+        Ticketed::Issue => Some(issue),
+        Ticketed::Turn => Some(turn),
+    }
+}
+
 /// The words a run that names an admission adds to its result line.
 pub(super) fn word(run: &Run) -> String {
     let admission = match run.admission {
+        Some(_) if run.ticketed == Ticketed::Issue => " admission=enforced-issue",
+        Some(_) if run.ticketed == Ticketed::Turn => " admission=enforced-turn",
         Some(true) if run.enforced => " admission=enforced",
         Some(true) => " admission=held",
         Some(false) if run.enforced => " admission=enforced-unheld",

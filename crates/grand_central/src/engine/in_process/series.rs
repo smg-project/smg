@@ -26,12 +26,28 @@ impl InProcess {
     ///   line's place in its admission's list, from zero. A line that
     ///   counts no worker reads a ratio of 1: its pool has no room.
     /// - `smg_policy_admission_tickets_total{admission,band,end}`, a
-    ///   counter, `smg_policy_admission_held{admission}`, a gauge, and
-    ///   `smg_policy_admission_wait_seconds{admission}`, a histogram. No
-    ///   ticket is issued under `log-only`, so each admission that is on
-    ///   there reads zero in the three, and the histogram has the one
-    ///   bucket `+Inf`. An admission that holds requests has no row of
-    ///   the three yet: the engine counts no ticket's end.
+    ///   counter: the tickets that ended, one end a ticket. `end` is
+    ///   `turn` where the ask that followed the ticket's turn took it up,
+    ///   `waited` where its longest wait passed, `closed` where it was on
+    ///   file at [`Self::close_admission`], a turn not yet taken up too,
+    ///   `client` where its host gave it up ([`Self::give_up`]), and
+    ///   `abandoned` where no ask took its turn up within the turn's
+    ///   bound. A band keeps its rows behind a
+    ///   spec whose range leaves it out, where a ticket of it ended.
+    /// - `smg_policy_admission_held{admission}`, a gauge: the tickets
+    ///   that wait now, the count the admission's `queue_size` bounds. A
+    ///   ticket whose turn came is not in it, taken up or not.
+    /// - `smg_policy_admission_wait_seconds{admission}`, a histogram: one
+    ///   wait a ticket, told at its end, from its issue to the instant
+    ///   its waiting ended. Its bounds are 0.01, 0.05, 0.1, 0.5, 1, 5,
+    ///   10, 30, 60, 300, 900 and 3600 seconds, with `+Inf` behind them,
+    ///   and its count is the sum of the tickets' rows.
+    ///
+    ///   No ticket is issued under `log-only`, so the three count nothing
+    ///   more there. They read zero where the admission's name never held
+    ///   a request. A spec that turns an admission from `enforce` to
+    ///   `log-only` keeps what the name counted, and each ticket it frees
+    ///   counts as a `turn`.
     ///
     /// A limit's two, under a document whose admission that is on states
     /// a limit:
@@ -59,7 +75,12 @@ impl InProcess {
     /// that holds a lock copies its rows out under it and writes their
     /// text behind it, so no decision waits on a page's text.
     pub fn render_series(&self, out: &mut String) {
-        self.in_force().spec.engine().render_series(out);
+        let document = self.in_force();
+        let engine = document.spec.engine();
+        if engine.admitted().is_none() {
+            return;
+        }
+        engine.render_series(&self.tickets.waiting(), out);
     }
 }
 
