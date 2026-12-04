@@ -10,7 +10,9 @@
 //!
 //! A lock-free thread-local pool serves same-thread take/give (preprocess
 //! internals run on blocking-pool threads). The pool is capped to bound
-//! residency; buffers beyond the cap are dropped. A thread keeps buffers only
+//! residency, in buffers and in the bytes of each: buffers beyond the cap are
+//! dropped, and one above [`THREAD_BUFFER_BOUND`] goes to the shelf below.
+//! A thread keeps buffers only
 //! once it has taken from the pool: a tensor's consuming write may run on a
 //! thread that never preprocesses (a runtime worker), and a pool there would
 //! hold the storage for the life of the thread without ever handing it out.
@@ -38,6 +40,12 @@ use crate::buffer_pool;
 /// vision path holds at most a couple of live tensors per request, so a small
 /// cap captures same-thread reuse.
 const MAX_THREAD_POOLED: usize = 2;
+
+/// The largest buffer a thread keeps for itself, in bytes of capacity: a
+/// larger one goes to the shelf, which keeps it within [`SHELF_BOUND`] and
+/// frees it when no take needs it for a period. With [`MAX_THREAD_POOLED`]
+/// it bounds what a thread keeps for its life.
+const THREAD_BUFFER_BOUND: usize = 64 << 20;
 
 /// The shortest buffer the shelf keeps or hands out, in bytes: below it a
 /// take and a give stay on their thread and take no lock.
@@ -235,8 +243,10 @@ macro_rules! pool_impl {
         /// any other thread nothing would ever take it there, so the buffer
         /// goes to the process's shelf for the takes of the threads that
         /// do, or is dropped where the shelf keeps no buffer of its size or
-        /// has no room. A full pool gives up its smallest buffer for a
-        /// larger one. A give that runs while the thread's locals are being
+        /// has no room. A buffer of more than [`THREAD_BUFFER_BOUND`] bytes
+        /// takes the same road on a producer. A full pool gives up its
+        /// smallest buffer for a larger one. A give that runs while the
+        /// thread's locals are being
         /// destroyed, behind the pool's own slot (a buffer dropped by another
         /// local's destructor), drops the buffer.
         pub fn $give(v: Vec<$ty>) {
@@ -247,7 +257,8 @@ macro_rules! pool_impl {
             // the closure is dropped unrun, and the buffer with it.
             let _ = $local.try_with(|p| {
                 let mut p = p.borrow_mut();
-                let Some(kept) = p.as_mut() else {
+                let fits = Shelf::<$ty>::bytes(v.capacity()) <= THREAD_BUFFER_BOUND;
+                let Some(kept) = p.as_mut().filter(|_| fits) else {
                     $shelf.give(v);
                     return;
                 };
@@ -331,6 +342,23 @@ mod tests {
             give_f32(vec![0.0; 16]);
             give_f32(vec![0.0; 16]);
             assert_eq!(held_f32(), MAX_THREAD_POOLED, "the cap holds");
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn a_thread_keeps_no_buffer_above_its_bound() {
+        std::thread::spawn(|| {
+            drop(take_f32(16));
+            let floats = THREAD_BUFFER_BOUND / size_of::<f32>();
+            give_f32(Vec::with_capacity(floats));
+            assert_eq!(held_f32(), 1, "a buffer of the bound is kept");
+            give_f32(Vec::with_capacity(floats + 1));
+            assert_eq!(held_f32(), 1, "a buffer above the bound is not");
+            // The shelf took it: take it back, so the shelf is left as this
+            // test found it.
+            drop(take_f32_cap(floats + 1));
         })
         .join()
         .unwrap();
