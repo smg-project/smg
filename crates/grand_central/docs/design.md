@@ -5654,7 +5654,8 @@ What that leaves of a binding's block:
   A document that names one is refused when it is applied, by the number's path, and the refusal says where a number is stated: a worker's registration, or its program's default.
   The two that a gateway's routing settings state are the defaults its worker objects are built with where the switch below is on, and the crate's translation of those settings writes neither onto a binding.
   A gateway states them on its command line, beside a supplied document too.
-  A standalone controller states them on its own command line with the gateway's two flag names. Its workers take 0.8 KV usage by default and a queue limit when configured.
+  A standalone controller states them on its own command line with the gateway's two flag names.
+  Its workers take 0.8 KV usage by default and a queue limit when configured.
 
 - **Its shed word [built].**
   A binding keeps whether a request is shed when every worker is vetoed.
