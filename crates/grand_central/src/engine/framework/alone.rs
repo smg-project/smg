@@ -697,8 +697,13 @@ impl Engine {
     /// The profile whose draw decides the place of the request of `facts`,
     /// under a document every single place of which is drawn but for its
     /// match ([`Self::singles_drawn_by_request`]): the profile of the
-    /// binding the facts find, by the one lookup a decision of those facts
-    /// runs (`Engine::resolve_of`). `None` for a request no binding takes.
+    /// binding the facts find. The lookup is the engine's own at a
+    /// request's phase (`Engine::lend_of`), which finds the binding a
+    /// decision of those facts runs under (`Engine::resolve_of`). It is
+    /// read in this frame: the table's answer stands in none of its own.
+    /// No profile for a request no binding takes. Beside it stands the
+    /// place that lookup lends, as it answered it: the decision a call
+    /// asks behind this ask is stated it, and runs no lookup.
     /// Under a document every single place of which one pick decides but
     /// for its match ([`Self::singles_alone_by_request`]) it is the
     /// profile whose pick decides the place.
@@ -710,9 +715,13 @@ impl Engine {
     pub(crate) fn drawn_profile_of(
         &self,
         facts: &super::super::view::RequestFacts<'_>,
-    ) -> Option<AloneProfile> {
-        let (_, index, _) = self.resolve_of(facts, facts.phase)?;
-        Some(AloneProfile(index))
+    ) -> (Option<AloneProfile>, Option<usize>) {
+        let (entry, lent) = self.lend_of(facts, facts.phase);
+        let index = entry.and_then(|entry| profile_index(&entry.binding, facts.phase));
+        // The handle names a profile of this document, as a decision's
+        // lookup answers one.
+        let held = |index: &u16| self.profiles.get(usize::from(*index)).is_some();
+        (index.filter(held).map(AloneProfile), lent)
     }
 
     /// Whether one pick decides every single place a binding of the
