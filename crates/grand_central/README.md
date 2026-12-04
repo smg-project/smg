@@ -254,7 +254,7 @@ It still calls the policy spec "the policy document".
 
 - A routing key on a `pd-pair` or an `epd` binding beside such a match.
 
-- A shadow on an `epd` binding beside such a match, and a `pd-pair` side's shadow with `consistent-hash` there.
+- A `pd-pair` or an `epd` side's shadow with `consistent-hash` beside such a match.
 
 - The `consistent-hash` profile on a side of a `pd-pair` binding that names a canary, beside such a match.
 

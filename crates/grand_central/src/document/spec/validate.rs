@@ -833,10 +833,6 @@ const SECOND_RING_BESIDE_A_REQUEST_MATCH: &str =
     "a second profile that reads a hash ring in a document that matches by a fact of the request";
 const SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
     "a second profile that reads who holds a prompt by rows of its own for one model's requests in a document that matches by a fact of the request";
-const SIDE_SHADOW_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
-    "a pair's side whose shadow reads who holds a prompt in a document that matches by a fact of the request";
-const SIDE_SHADOW_RING_BESIDE_A_REQUEST_MATCH: &str =
-    "a pair's side whose shadow reads a hash ring in a document that matches by a fact of the request";
 
 /// What this build lacks on a binding of a plan of several sides in a
 /// document that matches by a fact of the request, as a refusal prints it
@@ -845,14 +841,16 @@ const SIDE_SHADOW_RING_BESIDE_A_REQUEST_MATCH: &str =
 /// Each names the plan the binding states. A canary has a word under the
 /// `epd` plan alone: a binding of the `pd-pair` plan takes one. So have
 /// labels that differ: two bindings of the `pd-pair` plan list their own.
-/// So has a shadow: a binding of the `pd-pair` plan names one by side.
+/// A shadow has none: a binding of either plan names one by side, and a
+/// side's shadow has the two words of what its profile may not read.
 /// A profile a request names has a word under the `pd-pair` plan alone,
 /// said beside a pair's canary: a binding of the `epd` plan takes a name.
 struct UnderAPlan {
     routing_key: &'static str,
-    shadow: Option<&'static str>,
     holders: &'static str,
     ring: &'static str,
+    shadow_holders: &'static str,
+    shadow_ring: &'static str,
     named_profile: Option<&'static str>,
     canary: Option<&'static str>,
     overload: &'static str,
@@ -862,9 +860,10 @@ struct UnderAPlan {
 impl UnderAPlan {
     const PD_PAIR: Self = Self {
         routing_key: "a routing key on a binding of the pd-pair plan in a document that matches by a fact of the request",
-        shadow: None,
         holders: "a pair's side whose profile reads who holds a prompt in a document that matches by a fact of the request",
         ring: "a pair's side whose profile reads a hash ring on a binding that names a canary in a document that matches by a fact of the request",
+        shadow_holders: "a pair's side whose shadow reads who holds a prompt in a document that matches by a fact of the request",
+        shadow_ring: "a pair's side whose shadow reads a hash ring in a document that matches by a fact of the request",
         named_profile: Some("a profile a request names on a binding of the pd-pair plan in a document that matches by a fact of the request"),
         canary: None,
         overload: "an overload block chosen by a fact of the request under the pd-pair plan",
@@ -872,9 +871,10 @@ impl UnderAPlan {
     };
     const EPD: Self = Self {
         routing_key: "a routing key on a binding of the epd plan in a document that matches by a fact of the request",
-        shadow: Some("a shadow on a binding of the epd plan in a document that matches by a fact of the request"),
         holders: "a side of the epd plan whose profile reads who holds a prompt in a document that matches by a fact of the request",
         ring: "a side of the epd plan whose profile reads a hash ring on a binding that names a canary in a document that matches by a fact of the request",
+        shadow_holders: "a side of the epd plan whose shadow reads who holds a prompt in a document that matches by a fact of the request",
+        shadow_ring: "a side of the epd plan whose shadow reads a hash ring in a document that matches by a fact of the request",
         named_profile: None,
         canary: Some("a canary on a binding of the epd plan in a document that matches by a fact of the request"),
         overload: "an overload block chosen by a fact of the request under the epd plan",
@@ -983,17 +983,15 @@ const SESSIONS_KEY_BY_REQUEST: &str = "a sessions key chosen by a fact of the re
 /// a binding of the `epd` plan, whose pair an encode request's pass
 /// decides by the pair's own decision.
 ///
-/// A shadow is taken on a binding of the `pd-pair` plan, by side. Beside
-/// each of a pair's decisions a side asks the shadow of the binding that
-/// decision ran under, its request's own ([`Engine::pair_shadow_of`]).
-/// Two stay refused there, each by the side's own path under the shadow.
-/// One is a side's shadow whose profile reads who holds a prompt: a host
-/// asks a pair's holders of its model alone. The other is a side's shadow
-/// whose profile reads a hash ring: what answers for the model's place on
-/// a lent ring names no side's shadow. A binding of the `epd` plan stays
-/// refused its shadow, by the shadow's path and in words that name its
-/// plan: no case of this build holds an encode request's pair to the
-/// shadow of its own binding.
+/// A shadow is taken on a binding of either plan, by side. Beside each of
+/// a pair's decisions a side asks the shadow of the binding that decision
+/// ran under, its request's own ([`Engine::pair_shadow_of`]): an encode
+/// request's pair asks as a pair's own request does. Two stay refused
+/// there, each by the side's own path under the shadow and in words that
+/// name the binding's plan. One is a side's shadow whose profile reads who
+/// holds a prompt: a host asks a pair's holders of its model alone. The
+/// other is a side's shadow whose profile reads a hash ring: what answers
+/// for the model's place on a lent ring names no side's shadow.
 ///
 /// A binding of a plan of several sides matches by a tenant or a priority
 /// band as a binding of one profile does, under a host that states that
@@ -1036,7 +1034,9 @@ fn note_beside_request_match(
         named.is_some_and(Option::is_some)
     };
     let shadow = b.shadow.as_ref().and_then(|shadow| match (under, shadow) {
-        (Some(under), _) => under.shadow,
+        // A binding of a plan of several sides names its shadows by
+        // side: each is judged by the side's own path, below.
+        (Some(_), _) => None,
         (None, ShadowSpec::Profile(name)) => {
             holds(name).then_some(SHADOW_HOLDERS_BESIDE_A_REQUEST_MATCH)
         }
@@ -1078,18 +1078,18 @@ fn note_beside_request_match(
             deferred.note(at.sub("profiles").field(side), what);
         }
     }
-    // A side's shadow, on a binding of the plan that takes one: a shadow
-    // whose profile reads who holds a prompt or the ring is refused by the
-    // side's own path under the shadow.
+    // A side's shadow: one whose profile reads who holds a prompt or the
+    // ring is refused by the side's own path under the shadow, in the
+    // plan's words.
     let shadows = match &b.shadow {
-        Some(ShadowSpec::Sides(sides)) if under.shadow.is_none() => Some(sides),
+        Some(ShadowSpec::Sides(sides)) => Some(sides),
         _ => None,
     };
     for (side, profile) in shadows.into_iter().flatten() {
         let lacks = if holds(profile) {
-            Some(SIDE_SHADOW_HOLDERS_BESIDE_A_REQUEST_MATCH)
+            Some(under.shadow_holders)
         } else {
-            rings(profile).then_some(SIDE_SHADOW_RING_BESIDE_A_REQUEST_MATCH)
+            rings(profile).then_some(under.shadow_ring)
         };
         if let Some(what) = lacks {
             deferred.note(at.sub("shadow").field(side), what);

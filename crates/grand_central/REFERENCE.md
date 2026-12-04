@@ -163,17 +163,17 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The engine takes the key, on a binding of one profile, from a host whose stage catalog says it keys a request by the request's own binding: `StageRegistry::keying_by_binding`.
   Over any other catalog the validator refuses it by its path (`bindings[N].routing_key`).
 
-- A routing key on a `pd-pair` or an `epd` binding of such a document, and a shadow on an `epd` binding of it, in any host.
-  The validator refuses each by its path.
-  No case of this build holds a pair's two decisions to one key read by its own binding's sources, or an encode request's shadows to its request's own binding.
-  The key's reason holds for an `epd` binding, whose pair is decided as a pair's is.
-  The shadow's refusal names the binding's plan, and the key's does under a host that keys a request by its own binding.
+- A routing key on a `pd-pair` or an `epd` binding of such a document, in any host.
+  The validator refuses it by its path.
+  No case of this build holds a pair's two decisions to one key read by its own binding's sources.
+  The reason holds for an `epd` binding, whose pair is decided as a pair's is.
+  The refusal names the binding's plan under a host that keys a request by its own binding.
 
-- A `pd-pair` side's shadow that reads who holds a prompt or a hash ring, in such a document, in any host.
-  The validator refuses each at the side's own path, `bindings[N].shadow.prefill` or `bindings[N].shadow.decode`, in words that name the side's shadow and what it reads.
+- A `pd-pair` or an `epd` side's shadow that reads who holds a prompt or a hash ring, in such a document, in any host.
+  The validator refuses each at the side's own path, `bindings[N].shadow.prefill` or `bindings[N].shadow.decode`, in words that name the binding's plan, the side's shadow and what it reads.
   A single's shadow that reads who holds a prompt is refused beside such a match too.
   A side's own profile may read the ring there on a binding that names no canary: what answers for a model's place on a lent ring names no side's shadow.
-  Any other shadow of a side stands there: each of a pair's decisions asks the shadows of its request's own binding.
+  Any other shadow of a side stands there: each of a pair's decisions, an encode request's too, asks the shadows of its request's own binding.
 
 - A target source in a routing key of such a document, in any host.
   A request's number is read by the model alone, ahead of the request's facts, so the validator refuses the source by its path (`bindings[N].routing_key.sources[M].target`).
