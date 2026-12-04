@@ -405,8 +405,9 @@ impl Checked {
     /// asks nothing. The items' one key is the frame's where it states one
     /// (`EncodeItems.one`), with a form or with none: one with no form
     /// still says that the items are taken as one. The items are lent no
-    /// ring, as no frame carries one: the encode stage's own ring places
-    /// them.
+    /// ring here: their decider lends the replica's own where the encode
+    /// profile places a key by its text, and the encode stage's own ring
+    /// places them under any other.
     pub(crate) fn items<'a>(&'a self, keys: &'a [Identity<'a>]) -> EncodeItems<'a> {
         let Some(items) = self.items.as_deref() else {
             return EncodeItems::default();
@@ -623,8 +624,10 @@ impl Checked {
             // candidates of the program that decides.
             signal_cells: None,
             client_key: facts.client_key,
-            // No frame carries a ring, nor a side's places on one: the
-            // ring stage places by its own, as it learns it from the rows.
+            // No frame carries a ring. The places a frame states are read
+            // beside the ring its deciding program lends
+            // ([`Self::ring_places`]): at rest the ring stage places by
+            // its own, as it learns it from the rows.
             ring: None,
             ring_positions: &[],
             decode_ring_positions: None,
@@ -633,6 +636,16 @@ impl Checked {
             // ring places it by its key, as before the field.
             session_key_from_rid: facts.session_key_from_rid,
         }
+    }
+
+    /// The places the frame states of its request on its host's hash ring
+    /// (`RequestFacts.ring_positions`), the first the one a ring stage
+    /// reads, and none from a host that states none. The frame's check
+    /// held their count to the field's range. A deciding program that
+    /// keeps that ring over its own rows lends it with them
+    /// ([`FrameRequest::lending`](super::frame_request::FrameRequest::lending)).
+    pub(crate) fn ring_places(&self) -> &[u64] {
+        &self.facts.ring_positions
     }
 
     /// The frame's constraints in the engine's form: the workers its

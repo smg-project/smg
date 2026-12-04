@@ -853,13 +853,24 @@ message EncodeItems {
   // most 256: a longer list is out of range, and its frame is refused whole.
   // A key with no form reads as no key: its item keeps its place, and its
   // encoder is picked with no affinity.
+  //
+  // A key that carries its text is placed by that text under an encode
+  // profile whose ring places a value by its own text. The controller
+  // hashes the text onto the ring that `RequestFacts.ring_positions` spells
+  // (policy_plugin.proto), and the key takes the first encoder offered to
+  // it that the walk from there reaches. So one content has one encoder in
+  // a host's own process and under a controller. A key stated as a hash
+  // states no place: the encode stage's own ring places it by the hash. A
+  // host that keeps its items on that ring states the hash form, and every
+  // host states a key of no bytes so: a controller hashes no empty text.
   repeated Identity keys = 1;
   // The items taken as one: the caller's digest over them. A class of
   // encoders that takes them as one places it in the items' stead, so
   // callers that share a fleet agree on it. Absent where each item is
   // encoded on its own. A digest with no form is present all the same: it
   // still says that the items are taken as one, and such a class places
-  // them once, with no affinity.
+  // them once, with no affinity. A digest that carries its text is placed
+  // by that text, as a key that carries its text is.
   Identity one = 2;
   // The items are references an encoder processes itself.
   bool references = 3;

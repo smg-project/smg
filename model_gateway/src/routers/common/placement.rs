@@ -1509,14 +1509,40 @@ pub(crate) struct AskedSingle<'k>(Box<Asked<'k, ModelWorkerSnapshot>>);
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) struct AskedSingle<'k>(std::convert::Infallible, std::marker::PhantomData<&'k ()>);
 
+/// What a single request's ask of a controller lends the engine
+/// ([`LentRing`]): where a text stands on a ring of this gateway
+/// ([`HashRing::hash_position`]). A text's place is its own, whatever
+/// workers a ring holds, so no ring is read for it. It places no head and
+/// its walk names no worker: the frame states a routing value's place
+/// alone, and the controller's answer places the request.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug)]
+struct TextPlace;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl LentRing for TextPlace {
+    fn position(&self, key: &str) -> u64 {
+        HashRing::hash_position(key)
+    }
+
+    fn walk(&self, _: u64, _: &mut dyn FnMut(&str) -> bool) {}
+}
+
 /// Asks the controller this gateway is under for a single request's worker:
 /// the request is made over the pool's list of `snapshot` and its frame
 /// written, and the wait that is answered holds nothing of the request
 /// ([`InProcess::place_asked_overriding`]). The frame states the profile
-/// the request names, where it names one ([`named_profile`]). The ring
-/// crosses in no frame: it is read where the answer is placed.
+/// the request names, where it names one ([`named_profile`]).
 /// `REALTIME` is the request's one demand more ([`with_single_request`]):
 /// the frame of a realtime session's set-up states it.
+///
+/// Under a document that places a single request by a ring, the request
+/// lends where its routing value's text stands on this gateway's rings
+/// ([`TextPlace`]). Under a profile that places by that text the frame
+/// states the place, and the controller gives the value the worker this
+/// gateway's ring does. The document's word is one word, read with no
+/// counted reference of it ([`InProcess::needs_ring`]). No ring crosses in
+/// a frame, and the model's own is read where the answer is placed.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[expect(
     clippy::too_many_arguments,
@@ -1534,10 +1560,12 @@ fn single_ask<'k, const REALTIME: bool>(
 ) -> Ask<'k> {
     let lent = snapshot.lent(pool);
     let named = named_profile(engine, inputs.headers);
+    let keyed = engine.needs_ring(&[Phase::Single]);
+    let ring: Option<&dyn LentRing> = if keyed { Some(&TextPlace) } else { None };
     let asks = |request: &PlaceRequest<'_>| {
         engine.place_asked_overriding(&under.link, &under.objects, request, named, CONTROLLER_WAIT)
     };
-    let ask = with_single_request::<REALTIME, _>(model_id, lent, None, wire, inputs, stated, asks);
+    let ask = with_single_request::<REALTIME, _>(model_id, lent, ring, wire, inputs, stated, asks);
     Box::pin(async move { AskedSingle(Box::new(ask.await)) })
 }
 
@@ -11745,7 +11773,7 @@ pub(crate) mod tests {
     /// default settings, as its start makes it of that configuration
     /// (`PolicyRegistry::of_config`); `pair` makes the configuration a pair
     /// gateway's.
-    fn supplied_with(document: &PolicySpec, pair: bool) -> PolicyRegistry {
+    pub(super) fn supplied_with(document: &PolicySpec, pair: bool) -> PolicyRegistry {
         use crate::config::{RouterConfig, RoutingMode};
 
         let mut config = RouterConfig {
@@ -13606,6 +13634,10 @@ pub(crate) mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/common/placement/decode_profile.rs"]
+mod decode_profile;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/common/placement/holders_by_profile.rs"]

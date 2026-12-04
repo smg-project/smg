@@ -1846,6 +1846,87 @@ async fn the_frame_states_the_number_a_request_names_its_worker_by() {
     assert_eq!(host.frame(&mut peer, &unnamed).named_worker, None);
 }
 
+/// A ring that says a text stands at its length, and a head a thousand or
+/// two past its own: a gateway's two recipes, told apart. Nothing walks it
+/// here: a controller's answer places the request.
+#[derive(Debug)]
+struct ByLength;
+
+impl LentRing for ByLength {
+    fn position(&self, key: &str) -> u64 {
+        key.len() as u64
+    }
+
+    fn head_position(&self, head: Head<'_>) -> Option<u64> {
+        Some(match head {
+            Head::Tokens(ids) => 1_000 + ids.len() as u64,
+            Head::Text(text) => 2_000 + text.len() as u64,
+        })
+    }
+
+    fn walk(&self, position: u64, _: &mut dyn FnMut(&str) -> bool) {
+        panic!("the ring was walked from {position}");
+    }
+}
+
+/// The frame of a request that lends its host's ring states where the
+/// request's routing value stands on that ring, under a document whose
+/// ring places the value by its own text: one place, the lender's answer
+/// for the text. The wire contract spells that recipe, and a controller
+/// lays the ring by it. A head's place is of another recipe: under the
+/// prefix form the host's own request states the places its lender
+/// answers, and the frame states none. A request that lends no ring
+/// states none, and neither does one with no routing value, nor one under
+/// a document with no ring.
+#[tokio::test(start_paused = true)]
+async fn the_frame_states_its_routing_values_place_on_a_lent_ring_and_no_heads() {
+    // A window of six: no ask of the case is answered.
+    let mut peer = Peer::new(6);
+    peer.read_hello().await;
+    let keyed = [("x-smg-routing-key", "conv-1")];
+    let tokens: Vec<u32> = (0..64).collect();
+    let mut asks = 0_u8;
+    // The places the host's own request states, then its frame's.
+    let mut places = |name: &str, headers: &dyn HeaderRead, lent: bool| {
+        let host = Host::of(preset(name), 3, &peer);
+        // Each ask under an id of its own: an earlier one's stays taken.
+        asks += 1;
+        let id = char::from(asks).to_string();
+        let ring: &dyn LentRing = &ByLength;
+        let request = PlaceRequest {
+            request_id: Some(&id),
+            prompt: Prompt {
+                tokens: Some(&tokens),
+                ..Prompt::NONE
+            },
+            headers,
+            ring: lent.then_some(ring),
+            ..host.request()
+        };
+        let made = Made::new(host.engine, &request, &[]);
+        let own = made.make(host.engine.standing_spec()).facts;
+        let own = own.ring_positions.to_vec();
+        let sent = host.frame(&mut peer, &request);
+        let sent = sent.facts.expect("the request's facts").ring_positions;
+        (own, sent)
+    };
+    let text = "conv-1".len() as u64;
+    let ring = "consistent_hashing";
+    assert_eq!(places(ring, &keyed, true), (vec![text], vec![text]));
+    assert_eq!(places(ring, &keyed, false), (Vec::new(), Vec::new()));
+    assert_eq!(places(ring, &(), true), (Vec::new(), Vec::new()));
+    // The prefix form: the key's place as a head, and a prompt's heads.
+    let head = (vec![2_000 + text], Vec::new());
+    assert_eq!(places("prefix_hash", &keyed, true), head);
+    let (heads, sent) = places("prefix_hash", &(), true);
+    assert!(!heads.is_empty(), "the host's own request reads its heads");
+    assert!(sent.is_empty(), "no head's place crosses");
+    assert_eq!(
+        places("round_robin", &keyed, true),
+        (Vec::new(), Vec::new())
+    );
+}
+
 /// Nothing of a request that is not asked is made in the first half: no
 /// header is read for it, whatever its name, and the host's engine makes
 /// it once, in its own call. So it is while no session stands on the link,

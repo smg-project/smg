@@ -108,7 +108,7 @@ pub(super) fn served_encode(
 }
 
 /// The encoders an answer names, by id, in the keys' order.
-fn encoders_of(placed: Option<&proto::EncodePlaced>) -> Vec<WorkerId> {
+pub(super) fn encoders_of(placed: Option<&proto::EncodePlaced>) -> Vec<WorkerId> {
     let encoders = placed.into_iter().flat_map(|placed| &placed.encoders);
     encoders.map(|encoder| WorkerId(encoder.id)).collect()
 }

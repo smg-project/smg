@@ -29,6 +29,7 @@ use crate::{
             identity::Form,
             released::{Reason, What},
         },
+        protocol::frame_ranges::MAX_RING_POSITIONS,
     },
     tracking::lease::{self, Lease, LeaseId, LeaseKind, Said, Side},
 };
@@ -40,6 +41,10 @@ use crate::{
 /// frame to its size from the list's tail, so a longer copy would wait in
 /// the link's queue for nothing. The link counts the hashes left out with
 /// its own cut.
+///
+/// The request's places on the ring its host lent cross as it states them
+/// (`RequestFacts.ring_positions`), the first 64 of a longer list: the
+/// field's range. The ring itself crosses in no frame.
 ///
 /// `named` is what the target source of the request's binding answered for
 /// it ([`KeySources::target`](crate::document::KeySources::target)): the
@@ -104,6 +109,13 @@ pub(crate) fn request(
             block_size: facts.block_size,
             client_key: facts.client_key,
             session_key_from_rid: facts.session_key_from_rid,
+            // The places the request states, as many as a frame carries.
+            // What makes the request states them where the frame is to
+            // carry them: a value's own place, one entry.
+            ring_positions: {
+                let places = facts.ring_positions;
+                places[..places.len().min(MAX_RING_POSITIONS)].to_vec()
+            },
         }),
         constraints: Some(proto::Constraints {
             excluded: constraints.excluded.iter().map(|id| id.0).collect(),

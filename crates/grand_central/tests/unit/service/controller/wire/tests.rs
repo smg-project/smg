@@ -412,6 +412,7 @@ pub(crate) fn full() -> proto::DecideRequest {
             block_size: 25,
             client_key: 29,
             session_key_from_rid: true,
+            ring_positions: vec![30, 31],
         }),
         constraints: Some(proto::Constraints {
             excluded: vec![26, 27, 28],
@@ -522,6 +523,40 @@ fn a_frame_keeps_its_decode_later_bit_and_its_decode_of_id() {
     assert_eq!(said(true, Some(lease)), call);
     let last = Some(u64::MAX);
     assert_eq!(said(false, last), (true, false, last, Phase::Decode));
+}
+
+/// The places a frame states on its gateway's ring are kept as they came,
+/// in their order, and none for a frame that states none. The longest
+/// list is 64 places, and a longer one is refused by the field's name.
+/// The frame's own facts state no place and no ring: the maker's caller
+/// lends the ring, and the maker states the places beside it.
+#[test]
+fn a_frame_keeps_the_places_it_states_on_a_ring_inside_their_range() {
+    use crate::service::protocol::frame_ranges::MAX_RING_POSITIONS;
+    let stating = |places: Vec<u64>| Checked::new(with(|facts| facts.ring_positions = places));
+    let kept = |places: Vec<u64>| {
+        let frame = stating(places).expect("a list inside its range");
+        frame.ring_places().to_vec()
+    };
+    assert_eq!(kept(Vec::new()), [0_u64; 0]);
+    assert_eq!(kept(vec![0xf73b_ad05_1bc2_1359]), [0xf73b_ad05_1bc2_1359]);
+    assert_eq!(kept(vec![u64::MAX, 0, 7]), [u64::MAX, 0, 7]);
+    let longest: Vec<u64> = (0..MAX_RING_POSITIONS as u64).collect();
+    assert_eq!(kept(longest.clone()), longest);
+    let longer = [longest, vec![64]].concat();
+    let refused = stating(longer).err();
+    assert_eq!(refused, Some(Refusal::OutOfRange("facts.ring_positions")));
+
+    let frame = Checked::new(full()).expect("a frame the record holds");
+    assert_eq!(frame.ring_places(), [30, 31]);
+    let mut lists = Lists::default();
+    let stated = made(
+        &frame,
+        &mut lists,
+        std::time::Duration::from_millis(2),
+        |facts, _| (facts.ring.is_some(), facts.ring_positions.to_vec()),
+    );
+    assert_eq!(stated, (false, Vec::new()), "a maker lent no ring");
 }
 
 /// The number a frame's request names its worker by is kept as it came:
