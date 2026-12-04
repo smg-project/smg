@@ -253,13 +253,21 @@ impl GossipService {
 
     /// Takes a peer's table into this node's: a member it does not hold
     /// joins, a member it holds is replaced by a later version. The entry
-    /// under this node's own name is left as it stands: this node alone
-    /// writes it.
+    /// under this node's own name keeps the status and address this node
+    /// wrote: where a peer holds a later version of it, this node raises its
+    /// own version one past that one, so its entry and its next write (the
+    /// leave) win over the peer's.
     fn merge_state(&self, incoming_nodes: Vec<NodeState>) -> bool {
         let mut state = self.state.write();
         let mut updated = false;
         for node in incoming_nodes {
             if node.name == self.self_name {
+                if let Some(own) = state.get_mut(&node.name) {
+                    if node.version > own.version {
+                        own.version = node.version.saturating_add(1);
+                        updated = true;
+                    }
+                }
                 continue;
             }
             match state.get_mut(&node.name) {

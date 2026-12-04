@@ -429,8 +429,7 @@ impl GossipController {
     /// name the answer may supply. The peer's own answer goes into the table
     /// as a direct answer's does, so a member held `Suspected` after an
     /// earlier break is `Alive` again on the first relay that reaches it, as
-    /// long as it still holds itself `Alive` (a verdict that reached it
-    /// through a peer is what it answers with). No sync stream is started
+    /// long as it still holds itself `Alive`. No sync stream is started
     /// here: the direct probe has just failed on this node's link to the
     /// peer, and the stream would dial that same link.
     pub(crate) fn record_relayed_answer(
