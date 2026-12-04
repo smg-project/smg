@@ -6908,10 +6908,13 @@ fn read_image_header(
         // The coefficients a JPEG decode holds for its whole frame stand
         // beside the pixels until it ends. Where the walk read no frame of a
         // JPEG, the most that any frame of its stored size holds stands for
-        // them: the frame is decoded before it is turned.
-        let coefficient_bytes = coefficient_bytes.unwrap_or_else(|| {
-            larger(&|(width, height)| JpegFrame::most_coefficient_bytes(width, height))
-        });
+        // them: the frame is decoded before it is turned. The walk does not
+        // count a frame the JPEG decode reads in its place: the most that
+        // frame holds stands where it is larger.
+        let most = |(width, height): (u32, u32)| JpegFrame::most_coefficient_bytes(width, height);
+        let coefficient_bytes = coefficient_bytes
+            .unwrap_or_else(|| most((stored_width, stored_height)))
+            .max(decode_frame.map_or(0, most));
         reserve_input_bytes(
             reserve,
             source_bytes.saturating_add(resize_bytes.max(transform_bytes).max(coefficient_bytes)),
@@ -6973,6 +6976,20 @@ fn header_of(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
     } else {
         Some(0)
     };
+    // The JPEG decode reads the frame that libjpeg-turbo finds by the
+    // segment lengths, which need not be the frame the walk or this decoder
+    // reads: libjpeg-turbo takes a restart marker for one with no length.
+    let decode_frame = |size: (u32, u32)| {
+        jpeg.then(|| crate::jpeg_turbo::frame_header(bytes))
+            .flatten()
+            .and_then(|frame| {
+                Some((
+                    u32::try_from(frame.width).ok()?,
+                    u32::try_from(frame.height).ok()?,
+                ))
+            })
+            .filter(|&frame| frame != size)
+    };
     if let Some(WalkedJpegHeader {
         size: Some(size),
         orientation,
@@ -6985,7 +7002,7 @@ fn header_of(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
             orientation,
             color,
             coefficient_bytes,
-            decode_frame: None,
+            decode_frame: decode_frame(size),
         });
     }
     let mut decoder = reader.into_decoder()?;
@@ -6996,24 +7013,12 @@ fn header_of(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
         .or_else(|| decoder.orientation().ok())
         .unwrap_or(image::metadata::Orientation::NoTransforms);
     let size = decoder.dimensions();
-    // The JPEG decode reads the frame that libjpeg-turbo finds by the
-    // segment lengths, which need not be the frame this decoder reports.
-    let decode_frame = jpeg
-        .then(|| crate::jpeg_turbo::frame_header(bytes))
-        .flatten()
-        .and_then(|frame| {
-            Some((
-                u32::try_from(frame.width).ok()?,
-                u32::try_from(frame.height).ok()?,
-            ))
-        })
-        .filter(|&frame| frame != size);
     Ok(ImageHeader {
         size,
         orientation,
         color: decoder.color_type(),
         coefficient_bytes,
-        decode_frame,
+        decode_frame: decode_frame(size),
     })
 }
 

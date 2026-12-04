@@ -139,6 +139,30 @@ fn a_jpeg_charges_each_term_the_larger_of_its_two_frames() {
     }
 }
 
+/// The walk reads a length behind a restart marker, where libjpeg-turbo takes
+/// the marker alone and decodes the frame inside that length: here the
+/// progressive frame of [`header`], then an 8 by 8 frame the walk reads. The
+/// charge holds the pixels of the frame the decode reads and the most a frame
+/// of its size holds.
+#[test]
+fn a_jpeg_charges_the_frame_its_decode_reads_where_the_walk_reads_another() {
+    let mut walked = header(0xC0, 3);
+    walked[8] = 0x08;
+    walked[10] = 0x08;
+    let mut inner = header(0xC2, 3);
+    inner.drain(..2);
+    let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xD0, 0x00, 2 + inner.len() as u8];
+    bytes.extend_from_slice(&inner);
+    bytes.extend_from_slice(&walked[2..]);
+    assert_eq!(
+        walked_jpeg_header(&bytes).and_then(|header| header.size),
+        Some((8, 8))
+    );
+    // Four components at the largest factors: 8 by 9 blocks each, the rows
+    // padded to whole groups of three.
+    assert_eq!(charged(&bytes), PIXELS + 4 * 8 * 9 * 128);
+}
+
 /// Where the walk reads no frame of a narrow image, the charge still covers
 /// every block a frame of that size is padded to: here the progressive frame
 /// of [`header`] one pixel wide and 32768 high.
