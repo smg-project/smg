@@ -423,3 +423,73 @@ fn a_named_encode_requests_binding_is_found_by_the_fact_its_match_reads() {
     assert_eq!(shed_of(&pair(9, 1023, b"nobody")), None, "a short request");
     assert_eq!(shed_of(&call(9, 1023, b"nobody")), None, "a short call");
 }
+
+/// A stock controller takes a spec that matches by a prompt's size and
+/// holds one profile whose hash ring places by the routing key. A long
+/// frame is the ring's: every frame of one key goes to one worker, the
+/// worker that key takes under the ring's profile alone, and the keys have
+/// more than one owner. A short frame is the other binding's: its key
+/// places nothing, and its requests take the fleet's turns.
+#[test]
+fn a_ring_by_the_routing_key_decides_a_matched_frame_by_its_key() {
+    let spec = |bindings: &str| {
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{{
+                  "ring":{{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}},
+                  "turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
+                "bindings":[{bindings}]}}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
+        staged(
+            &document,
+            &Controller::served_catalog(StageRegistry::builtin()),
+        )
+    };
+    let fleet_under = |bindings: &str| {
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        fleet(&store, &objects);
+        store
+            .apply(spec(bindings))
+            .expect("above the unbound start");
+        (store, objects)
+    };
+    let matched = fleet_under(
+        r#"{"match":{"prompt_tokens":{"min":1024}},"profile":"ring"},{"profile":"turns"}"#,
+    );
+    let alone = fleet_under(r#"{"profile":"ring"}"#);
+    let now = Instant::now();
+    type Fleet = (Arc<MemoryStore>, Arc<Objects<Members>>);
+    let decided = |(store, objects): &Fleet, id: u8, key: u64, tokens: u32| {
+        let mut frame = keyed(frame_for(MODEL, id, u64::from(id)), key);
+        let facts = frame.facts.as_mut().expect("the case's frame has facts");
+        facts.prompt_tokens = tokens;
+        first(&served(store, objects, frame, GATEWAY, (now, now), None))
+    };
+    let mut owners = BTreeSet::new();
+    for key in 1..=8_u64 {
+        let id = u8::try_from(key).expect("a small key");
+        let owner = decided(&matched, id, key, 4_096);
+        assert!(owner.is_some(), "key {key}");
+        for turn in 1..=3 {
+            assert_eq!(
+                decided(&matched, id + 16 * turn, key, 4_096),
+                owner,
+                "key {key}"
+            );
+        }
+        assert_eq!(
+            decided(&alone, id, key, 4_096),
+            owner,
+            "key {key}: as alone"
+        );
+        owners.insert(owner);
+    }
+    assert!(owners.len() > 1, "the keys have more than one owner");
+    let mut turned = BTreeSet::new();
+    for id in 100..=107 {
+        turned.extend(decided(&matched, id, 1, 8));
+    }
+    assert_eq!(turned.len(), 3, "a short frame's key places nothing");
+}

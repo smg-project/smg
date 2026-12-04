@@ -240,7 +240,7 @@ It still calls the policy spec "the policy document".
 
 - An SMG gateway that presents a certificate of its own to a standalone service.
 
-- A match on a prompt size, a header, a tenant or a priority beside a target source in a routing key, a second `consistent-hash` profile, or one without `prefix_tokens`.
+- A match on a prompt size, a header, a tenant or a priority beside a target source in a routing key or a second `consistent-hash` profile.
 
 - Such a match beside a shadow profile with `prefix-affinity` or `warmup-slice`.
 

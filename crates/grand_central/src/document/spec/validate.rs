@@ -831,8 +831,6 @@ const SHADOW_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
     "a shadow that reads who holds a prompt in a document that matches by a fact of the request";
 const SECOND_RING_BESIDE_A_REQUEST_MATCH: &str =
     "a second profile that reads a hash ring in a document that matches by a fact of the request";
-const RING_BY_KEY_BESIDE_A_REQUEST_MATCH: &str =
-    "a hash ring that places by the routing key in a document that matches by a fact of the request";
 const SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
     "a second profile that reads who holds a prompt by rows of its own for one model's requests in a document that matches by a fact of the request";
 
@@ -2243,25 +2241,20 @@ impl PolicySpec {
             // binding asks a fact, the answer is the first of its bindings
             // whose profile reads a ring ([`Engine::ring_profiles`]). So
             // beside a binding that matches by a fact of the request the
-            // document holds one profile that reads a ring, by a request's
-            // heads: a second in the names' order is refused, bound or
-            // not. One that places by the routing key's own text is
-            // refused too: a key's sources are the request's own
-            // binding's, and that answer is the model's. A profile that
-            // reads who holds a prompt is kept there with the words the
-            // engine names its rows by, the two it is told behind its
+            // document holds one profile that reads a ring: a second in
+            // the names' order is refused, bound or not. The one places
+            // by a request's heads, or by the routing key's own text. A
+            // key is read off the binding that takes the request, or is
+            // the one key the bindings of a request name alike: the place
+            // stated is that key's, whichever profile decides. A profile
+            // that reads who holds a prompt is kept there with the words
+            // the engine names its rows by, the two it is told behind its
             // build among them: a pair's side names none, and the bindings
             // one request can be taken by name one, or several that are
             // named alike.
             let reads = built.needs();
             if matches_requests && reads.ring {
-                let mut stages = built.scorers.iter();
-                let lacks = if stages.any(|stage| stage.scorer.places_by_key_text()) {
-                    Some(RING_BY_KEY_BESIDE_A_REQUEST_MATCH)
-                } else {
-                    ring.and(Some(SECOND_RING_BESIDE_A_REQUEST_MATCH))
-                };
-                match lacks {
+                match ring.and(Some(SECOND_RING_BESIDE_A_REQUEST_MATCH)) {
                     Some(what) => deferred.note(format!("profiles.{name}"), what),
                     None => ring = u16::try_from(build.len()).ok(),
                 }
