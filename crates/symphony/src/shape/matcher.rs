@@ -105,19 +105,35 @@ pub struct Matcher<'p> {
     restarts: VecDeque<usize>,
     /// The last place of `restarts`, in `held`.
     restarted: usize,
+    /// The spans the places of `restarts` keep, from the first place that keeps one on.
+    kept: Option<Box<Kept>>,
     /// The threads of a new matcher started behind an opener fed again and read beside this one:
     /// empty once the two stand alike or no longer can.
     fresh: Vec<Thread>,
     /// The place the matcher of `fresh` started at, in `held`.
     fresh_from: usize,
-    /// How many more characters the matcher of `fresh` reads.
-    fresh_left: usize,
 }
 
-/// How many characters a new matcher started behind an opener fed again is read beside the one
-/// that reads on, for a place where the two stand alike. A header that begins with a captured run
-/// stands as a new one a character behind its opener, not at it.
-const BESIDE: usize = 16;
+/// The spans the places [`Matcher::restart`] can move to keep. A place keeps none where no slot
+/// is kept, as for an opener written again inside a run that reads on over it.
+#[derive(Clone, Debug, Default)]
+struct Kept {
+    /// How many places [`Matcher::restart`] has moved to since this was made.
+    taken: usize,
+    /// In order, each a span a place keeps.
+    spans: VecDeque<KeptSpan>,
+}
+
+/// For a slot every thread at a place noted before it, the span every thread of the new matcher
+/// started there holds, counted from it: the new matcher's own.
+#[derive(Clone, Copy, Debug)]
+struct KeptSpan {
+    /// How many places were put in `restarts` before its place, counted as [`Kept::taken`] is.
+    nth: usize,
+    /// The slot it is kept for.
+    slot: usize,
+    span: Option<(usize, usize)>,
+}
 
 /// How many slots a match captures.
 const SLOTS: usize = 3;
@@ -180,9 +196,10 @@ impl Thread {
     }
 
     /// Whether this thread, [`moved`](Self::moved) to a text that starts at `from`, is `new`, a
-    /// thread of a matcher started there: it reads the same instruction next, and every place it
-    /// has noted, one before `from` taken as `from`, is the place `new` has noted. Where a thread
-    /// started is left out: for a matcher that is the start of its text, and no matcher reads it.
+    /// thread of a matcher started there, but for its spans: it reads the same instruction next,
+    /// and where it ends and where each slot's run started, one before `from` taken as `from`, are
+    /// the places `new` has noted. Where a thread started is left out: for a matcher that is the
+    /// start of its text, and no matcher reads it.
     fn stands_as(&self, new: &Self, from: usize) -> bool {
         let moved = |place: usize| place.max(from);
         self.pc == new.pc
@@ -192,11 +209,13 @@ impl Thread {
                 .iter()
                 .zip(&new.open)
                 .all(|(open, new)| moved(*open) == *new)
-            && self
-                .spans
-                .iter()
-                .zip(&new.spans)
-                .all(|(span, new)| span.map(|(start, end)| (moved(start), moved(end))) == *new)
+    }
+
+    /// Whether this thread's span of `slot`, moved as [`stands_as`](Self::stands_as) moves a
+    /// place, is the one `new` holds.
+    fn spans_as(&self, new: &Self, from: usize, slot: usize) -> bool {
+        let moved = |place: usize| place.max(from);
+        self.spans[slot].map(|(start, end)| (moved(start), moved(end))) == new.spans[slot]
     }
 
     /// The same thread over a text that starts `by` bytes later: a place it noted before that
@@ -348,9 +367,9 @@ impl<'p> Matcher<'p> {
             opener: None,
             restarts: VecDeque::new(),
             restarted: 0,
+            kept: None,
             fresh: Vec::new(),
             fresh_from: 0,
-            fresh_left: 0,
         }
     }
 
@@ -372,7 +391,7 @@ impl<'p> Matcher<'p> {
 
     /// Append `opener`, the text this matcher started right after, written again, and say what
     /// the text fed so far decides. A new matcher of the same pattern would start behind it; where
-    /// this one comes to stand as that one does, there or a few characters on,
+    /// this one comes to stand as that one does, there or further on,
     /// [`restart`](Self::restart) can move it there.
     pub(crate) fn feed_opener(&mut self, opener: &str) -> Verdict {
         let verdict = self.feed(opener);
@@ -397,8 +416,9 @@ impl<'p> Matcher<'p> {
     /// and nothing moves, where there is a match, no answer yet, or no such place.
     ///
     /// From such a place on the two matchers read alike: the same threads in the same order with
-    /// the same captures, and no match found before it. So a caller that would give every byte
-    /// back and read them again from each opener in turn steps each byte once.
+    /// the same captures, but for the spans this one noted before it, which become the new
+    /// matcher's, and no match found before it. So a caller that would give every byte back and
+    /// read them again from each opener in turn steps each byte at most twice.
     pub(crate) fn restart(&mut self) -> Option<String> {
         if !matches!(self.answer, Some(None)) {
             return None;
@@ -408,8 +428,24 @@ impl<'p> Matcher<'p> {
         self.at -= place;
         self.restarted -= place;
         self.opener = self.opener.map(|opener| opener - place);
-        // A matcher still read beside this one started behind a later opener.
+        // A matcher still read beside this one started behind a later opener: its spans are its
+        // own.
         self.fresh_from = self.fresh_from.saturating_sub(place);
+        if let Some(kept) = &mut self.kept {
+            while let Some(&KeptSpan { nth, slot, span }) = kept.spans.front() {
+                if nth != kept.taken {
+                    break;
+                }
+                kept.spans.pop_front();
+                for thread in &mut self.threads {
+                    take_span(&mut thread.spans[slot], span, place);
+                }
+                if let Some(found) = &mut self.found {
+                    take_span(&mut found.spans[slot], span, place);
+                }
+            }
+            kept.taken += 1;
+        }
         for thread in self.threads.iter_mut().chain(&mut self.fresh) {
             thread.moved(place);
         }
@@ -465,7 +501,6 @@ impl<'p> Matcher<'p> {
             self.fresh.clear();
             self.fresh.push(Thread::at_start(self.at));
             self.fresh_from = self.at;
-            self.fresh_left = BESIDE;
         }
         let beside = !self.fresh.is_empty();
         if beside {
@@ -509,19 +544,43 @@ impl<'p> Matcher<'p> {
     /// this matcher's leaves just followed are those, as many, in the same order, each as its
     /// counterpart ([`Thread::stands_as`]), and no match is found yet, the two read alike from
     /// here on, so the place the new one started at is one [`restart`](Self::restart) can move
-    /// to. Otherwise the new one reads `next` as well, until it has read [`BESIDE`] characters or
-    /// a match of either parts the two for good.
+    /// to. The span of a slot stands as its counterpart's too, or every thread here noted it
+    /// before that place and every new thread holds the same one, which the place keeps for
+    /// [`restart`](Self::restart) to put in: no instruction reads a span. Otherwise the new one
+    /// reads `next` as well, until a match of either parts the two for good or an opener fed
+    /// later starts another, so no character is read more than twice.
     fn read_beside(&mut self, next: char) {
         let machine = &self.machine;
         let from = self.fresh_from;
+        let mut spans = [None; SLOTS];
         let alike = self.found.is_none()
             && machine.leaves.len() == self.fresh.len()
             && machine
                 .leaves
                 .iter()
                 .zip(&self.fresh)
-                .all(|(thread, new)| thread.stands_as(new, from));
+                .all(|(thread, new)| thread.stands_as(new, from))
+            && (0..SLOTS).all(|slot| {
+                let pairs = || machine.leaves.iter().zip(&self.fresh);
+                if pairs().all(|(thread, new)| thread.spans_as(new, from, slot)) {
+                    return true;
+                }
+                let span = self.fresh[0].spans[slot];
+                spans[slot] = Some(span.map(|(start, end)| (start - from, end - from)));
+                pairs().all(|(thread, new)| {
+                    new.spans[slot] == span && thread.spans[slot].is_none_or(|(_, end)| end <= from)
+                })
+            });
         if alike {
+            if spans.iter().any(Option::is_some) {
+                let kept = self.kept.get_or_insert_with(Box::default);
+                let nth = kept.taken + self.restarts.len();
+                for (slot, span) in spans.into_iter().enumerate() {
+                    if let Some(span) = span {
+                        kept.spans.push_back(KeptSpan { nth, slot, span });
+                    }
+                }
+            }
             self.restarts.push_back(from - self.restarted);
             self.restarted = from;
         }
@@ -530,11 +589,10 @@ impl<'p> Matcher<'p> {
                 .fresh
                 .iter()
                 .any(|thread| matches!(machine.program[thread.pc], Op::Done(_)));
-        if alike || parted || self.fresh_left == 0 {
+        if alike || parted {
             self.fresh.clear();
             return;
         }
-        self.fresh_left -= 1;
         self.fresh.retain_mut(|thread| {
             let reads = machine.reads(thread, next);
             thread.pc += 1;
@@ -578,6 +636,14 @@ fn matched(thread: &Thread, ending: Option<usize>) -> Match {
         end: thread.end,
         ending,
         spans: thread.spans,
+    }
+}
+
+/// Puts `taken`, the span a place keeps for a slot counted from `place`, in place of `span` where
+/// that was noted before `place` or not at all: the span a restart there gives a thread.
+fn take_span(span: &mut Option<(usize, usize)>, taken: Option<(usize, usize)>, place: usize) {
+    if span.is_none_or(|(_, end)| end <= place) {
+        *span = taken.map(|(start, end)| (start + place, end + place));
     }
 }
 
@@ -1555,7 +1621,7 @@ mod tests {
             run(&none_of(""), 0, None, false),
             lit(">"),
         ]);
-        // A run counts 16,298.
+        // A run counts 16,330.
         let count = started_again_in_rows(&name_led, [OPENER, "n", " ", ">", "<", "call"]);
         assert!(count > 1_000, "the cases start again: {count} times");
     }
