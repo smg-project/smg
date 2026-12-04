@@ -1339,3 +1339,24 @@ fn the_steps_of_a_turn_grow_with_its_items() {
     let (one, two, four) = (steps(250), steps(500), steps(1000));
     assert!(two < 3 * one && four < 3 * two, "{one} {two} {four}");
 }
+
+/// The steps stay in step with the items when a turn opens many at once,
+/// closes all but one and then streams short-lived ones: a compaction of
+/// the few left open walks no map sized for the peak.
+#[test]
+fn the_steps_after_a_peak_grow_with_its_items() {
+    let steps = |calls: usize| {
+        let mut handler = handler_with_a_client_function();
+        let peak = (0..=calls).map(|index| ("output_item.added", index));
+        let closes = (1..=calls).rev().map(|index| ("output_item.done", index));
+        let short = (calls + 1..=2 * calls)
+            .flat_map(|index| [("output_item.added", index), ("output_item.done", index)]);
+        for (kind, index) in peak.chain(closes).chain(short) {
+            let (event, data) = client_call_event(kind, index);
+            handler.process_event(Some(&event), &data);
+        }
+        handler.open_items.steps
+    };
+    let (one, two, four) = (steps(250), steps(500), steps(1000));
+    assert!(two < 3 * one && four < 3 * two, "{one} {two} {four}");
+}

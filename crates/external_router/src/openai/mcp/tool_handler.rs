@@ -280,7 +280,8 @@ struct OpenItems {
     slots_of: FxHashMap<usize, Vec<usize>>,
     /// The number of slots that hold an item.
     live: usize,
-    /// The slots read, emptied or moved so far (see [`Self::count_steps`]).
+    /// The slots read, emptied or moved so far, and the capacity of each map
+    /// a compaction drops (see [`Self::count_steps`]).
     #[cfg(test)]
     steps: usize,
 }
@@ -318,9 +319,12 @@ impl OpenItems {
         if self.live == 0 {
             self.slots.clear();
         } else if self.slots.len() > 2 * self.live + 16 {
-            self.count_steps(self.slots.len());
+            // Built anew at the size of the open indices: a map cleared in place
+            // keeps the capacity of its peak and would walk all of it each pass.
+            self.count_steps(self.slots.len() + self.slots_of.capacity());
             self.slots.retain(Option::is_some);
-            self.slots_of.clear();
+            self.slots_of =
+                FxHashMap::with_capacity_and_hasher(self.slots_of.len(), Default::default());
             for (slot, (index, _)) in self.slots.iter().flatten().enumerate() {
                 self.slots_of.entry(*index).or_default().push(slot);
             }
