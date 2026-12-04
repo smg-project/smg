@@ -27,18 +27,13 @@ use super::{
 };
 use crate::{
     document::spec::{
-        AdmissionMode, BindingAdmission, BindingSpec, Capacity, PlanName, PolicySpec, RulePlaced,
-        SpecError,
+        AdmissionMode, BindingAdmission, BindingSpec, PlanName, PolicySpec, RulePlaced, SpecError,
     },
     engine::framework::admission::{Admitted, Hold, LineRule},
     load::signals::SignalColumn,
     stages::cost_terms::Coefficients,
     tracking::dispatch_credit::{DispatchCredit, SentSettings},
 };
-
-/// What this build lacks under a line that reads a signal, in its sum or
-/// as its capacity.
-const SIGNAL_IN_A_LINE: &str = "an admission that is on, whose line reads a signal";
 
 /// What this build lacks under the plan `epd`: no line reads its pools
 /// yet.
@@ -72,12 +67,15 @@ fn names(binding: &BindingSpec, name: &str) -> bool {
 /// no binding names does nothing. `signals` are the document's, resolved.
 /// `sent` hands out the count of sends under a profile's two settings: a
 /// line with a `sent.` term makes the profiles of its side keep that
-/// count, as a `least-cost` with such a term does.
+/// count, as a `least-cost` with such a term does. A line that names a
+/// signal, in its sum or as its capacity, has the engine keep the
+/// document's signals ([`Admitted::name_signals`]).
 ///
 /// # Errors
 ///
 /// A name of a line's sum that reads neither a field of this build nor a
-/// signal the document declares.
+/// signal the document declares, and a capacity that is neither a finite
+/// number above zero nor such a signal.
 pub(super) fn admitted_of(
     spec: &PolicySpec,
     signals: &[SignalColumn],
@@ -87,7 +85,7 @@ pub(super) fn admitted_of(
     let max_age = spec.view.max_report_age_ms;
     let max_age_micros = max_age.map_or(u64::MAX, |ms| ms.saturating_mul(1000));
     let mut admitted = Admitted::new(spec.bindings.len(), max_age_micros);
-    let mut any = false;
+    let (mut any, mut reads) = (false, false);
     for (name, admission) in &spec.admissions {
         let bindings = spec.bindings.iter().enumerate();
         let named: Vec<_> = bindings
@@ -125,16 +123,17 @@ pub(super) fn admitted_of(
         for (index, line) in admission.lines.iter().enumerate() {
             let at = At::new(format!("{}.lines[{index}]", at.0));
             let mut terms = Vec::with_capacity(line.used.len());
+            let mut signal_terms = Vec::new();
             for (written, &coefficient) in &line.used {
                 match named_term(signals, &at, "used", written)? {
                     Named::Field(term) => terms.push((term, coefficient)),
-                    Named::Signal(_) => deferred.note(at.field("used"), SIGNAL_IN_A_LINE),
+                    Named::Signal(signal) => signal_terms.push((signal, coefficient)),
                 }
             }
-            let Capacity::Fixed(capacity) = line.capacity else {
-                deferred.note(at.field("capacity"), SIGNAL_IN_A_LINE);
-                continue;
-            };
+            // Under a signal the capacity is one: each worker's value scales
+            // the line's bound.
+            let (capacity, by_signal) = super::profile::capacity_of(&line.capacity, signals, &at)?;
+            reads |= !signal_terms.is_empty() || by_signal.is_some();
             let side = line.pool.as_deref().unwrap_or("single");
             // The side's count of sends, under the two settings of the
             // profile the first binding names for the side: whole sends.
@@ -152,6 +151,8 @@ pub(super) fn admitted_of(
                 bound: (1.0 - line.headroom) * capacity,
                 reopen: line.reopen,
                 sent: settings.filter(|_| counts).map(&mut sent),
+                signals: signal_terms.into(),
+                capacity: by_signal,
             });
         }
         let bands = &admission.priority;
@@ -171,6 +172,11 @@ pub(super) fn admitted_of(
         let places = named.iter().map(|(place, _)| *place);
         admitted.admit(name, bands, rules, hold, places);
         any = true;
+    }
+    // A line that names a signal reads each worker's named values, which
+    // are made under the document's whole list of signals.
+    if reads {
+        admitted.name_signals(signals);
     }
     Ok(any.then_some(admitted))
 }

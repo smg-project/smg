@@ -3,7 +3,7 @@
 
 use serde_json::{json, Value};
 
-use super::{ON_BESIDE_UNTOLD, ON_UNDER_EPD, SECOND_TALLY, SHARE_UNDER_ONE, SIGNAL_IN_A_LINE};
+use super::{ON_BESIDE_UNTOLD, ON_UNDER_EPD, SECOND_TALLY, SHARE_UNDER_ONE};
 use crate::{
     document::spec::{
         AcrossRanks, Admission, AdmissionMode, AppliedSpec, BindingAdmission, PolicySpec,
@@ -122,14 +122,18 @@ fn an_admission_in_enforce_is_built_under_a_host_that_holds_requests() {
     assert!(admitted.is_some_and(|admitted| admitted.holds()));
 }
 
-/// What this build does not run of an admission that is on is refused by
-/// its path, as a thing that is not in this build: a line that reads a
-/// signal in its sum or as its capacity, the plan `epd`, a binding that
-/// lists labels, a sessions rule that keeps its picks from the profile,
-/// and two bindings whose profiles keep two counts of sends on one side.
+/// A line that names a signal, in its sum or as its capacity, is built
+/// under a host whose load reports restate the lines, as an SMG gateway's
+/// do. No stage of the document reads a signal, so it asks its host no
+/// cells beside a decision's rows: a line's values come with the load
+/// reports, which the document asks already. So does a document whose
+/// line names signals alone: the shape check holds every admission with
+/// lines to one line that counts the engine's own sends, and that line
+/// asks the reports. A host whose reports restate no line, as the
+/// standalone service's, answers such a document as it answers one whose
+/// lines name none.
 #[test]
-fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
-    let on = admitting(single(), sends());
+fn a_line_that_names_a_signal_is_built_where_the_reports_restate_the_lines() {
     let declare = |mut document: PolicySpec| {
         let held = SignalSpec {
             unit: "tokens".into(),
@@ -139,18 +143,39 @@ fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
         document.signals.insert("held".into(), held);
         document
     };
+    // What the standalone service is answered: its reports restate no line.
+    let unfed = |document: &PolicySpec| {
+        let catalog = StageRegistry::builtin()
+            .stating_priorities()
+            .without_restated_lines();
+        AppliedSpec::validate_in(document, &catalog, &[]).err()
+    };
+    let plain = unfed(&admitting(single(), sends()));
+    assert!(plain.is_some(), "that host runs no admission");
     let summed = json!([{ "used": { "sent.requests": 1, "signal.held": 1 }, "capacity": 4 }]);
-    let at = "admissions.batch.lines[0].used".to_owned();
-    assert_eq!(
-        lacks(&declare(admitting(single(), summed))),
-        (at, SIGNAL_IN_A_LINE)
-    );
     let bounded = json!([{ "used": { "sent.requests": 1 }, "capacity": "signal.held" }]);
-    let at = "admissions.batch.lines[0].capacity".to_owned();
-    assert_eq!(
-        lacks(&declare(admitting(single(), bounded))),
-        (at, SIGNAL_IN_A_LINE)
-    );
+    let alone = json!([
+        { "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "used": { "signal.held": 1 }, "capacity": "signal.held" },
+    ]);
+    for lines in [summed, bounded, alone] {
+        let document = declare(admitting(single(), lines));
+        let built = validated(&document).expect("in this build");
+        assert!(built.engine().admitted().is_some());
+        let needs = built.needs();
+        assert!(needs.loads && !needs.signal_cells);
+        assert_eq!(unfed(&document), plain);
+    }
+}
+
+/// What this build does not run of an admission that is on is refused by
+/// its path, as a thing that is not in this build: the plan `epd`, a
+/// binding that lists labels, a sessions rule that keeps its picks from
+/// the profile, and two bindings whose profiles keep two counts of sends
+/// on one side.
+#[test]
+fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
+    let on = admitting(single(), sends());
 
     let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
     let sides = json!([

@@ -37,6 +37,8 @@ use crate::{
     tracking::lease::{Dispatch, EventSet, Lease, Outcome, ReleaseReason, Said, Side},
 };
 
+mod signals;
+
 /// `document` under the generation `number`, whose first binding names
 /// the admission `batch`: on, under `enforce`, holding every band under
 /// zero, with `lines` and at most `queue_size` tickets.

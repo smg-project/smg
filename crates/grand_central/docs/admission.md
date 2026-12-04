@@ -128,6 +128,12 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
   A line's *use* is `used` summed over the pool's workers.
   Its *limit* is `(1 - headroom) * capacity`, summed the same way.
 
+- **A signal in a line.**
+  A `signal.<name>` term reads each worker's value, which lands with its report.
+  It is fresh by its signal's own `max_age_ms`, not by the view's.
+  As a `capacity`, a worker's own value takes the number's place.
+  At zero or less, that worker is left out.
+
 - **Which workers.**
   A line counts the workers a decision takes before its overload veto: ready, with no open breaker and no liveness veto.
   Of these it counts the ones with a fresh value of every name it reads.
