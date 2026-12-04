@@ -1094,10 +1094,10 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 
 **The tally of sends.**
 
-- A tally of sends stands where a profile that reads it is kept.
-  A profile built new beside it reads the same tally, and a send is counted once.
+- A tally of sends stands where the standing spec holds one under the same settings, whether a profile that reads it is kept or not.
+  A profile built new reads that tally, and a send is counted once, whichever of the two specs it is told under.
 
-- A tally none of whose readers is kept is built new, and carries over as [Sends across specs](#sends-across-specs) says.
+- A tally under settings that no standing tally has is built new, and takes a copy as [Sends across specs](#sends-across-specs) says.
 
 - Profiles under the same `sent_ttl_ms` and `sent_report_delay_ms` read one tally.
   A spec that states neither puts them all under one.
@@ -1107,7 +1107,7 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 - The keep stands between two specs validated over the stock stage table.
   It also stands over one `StageRegistry` of the host's own as it stood at both validations.
 
-- A host that builds its table anew for each spec keeps nothing.
+- A host that builds its table anew for each spec keeps no stage: its tallies of sends go on.
 
 - A host's judge on a table (`StageRegistry::judged_by`) builds no stage.
   The keep stands over a judged table as over the same table with no judge.
