@@ -222,9 +222,11 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
 /// word names ([`ended_by`]). The dispatch of a side its sessions rule
 /// keeps from the profile is counted inside the word, by the admissions'
 /// own count: the side's part ends behind that count, at this drop.
-/// Ahead of that word such a decode that was issued ends its part at a
-/// release alone: its own, or one that names no side. A stage's call
-/// that unwinds the telling ends the booking all the same.
+/// Ahead of that word such a decode that was issued ends its part at its
+/// own end or release, or at a release that names no side. Its decider's
+/// take-back of the issue ends it too, past this value
+/// (`decision_slots::take_back`). A stage's call that unwinds the telling
+/// ends the booking all the same.
 ///
 /// The engine in force is asked. A lease of an earlier document keeps no
 /// booking there: that document's lines went with it, and a later
@@ -258,9 +260,9 @@ impl Drop for Unbooks<'_> {
 /// that issue. One part stays behind a word of the prefill's side: the
 /// decodes' part of a side that was issued, that its sessions rule keeps
 /// from the profile, and that still waits for its dispatch. No count took
-/// that side at its issue, so its part books on to its own dispatch or
-/// its own release. `decode` is that side as the file found it ahead of
-/// the word: its state, and the word it was filed under
+/// that side at its issue, so its part books on to its own dispatch, or
+/// to its own end or release. `decode` is that side as the file found it
+/// ahead of the word: its state, and the word it was filed under
 /// ([`DecodeSide::untold`]). A word of a side that a pair does not hold
 /// ends none.
 fn ended_by(said: Said, decode: Option<&DecodeSide>) -> u8 {

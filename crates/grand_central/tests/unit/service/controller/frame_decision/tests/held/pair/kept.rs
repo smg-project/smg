@@ -1,7 +1,7 @@
 //! The cases of a held pair whose decode side its sessions rule keeps
 //! from the profile. No count of sends takes such a side at its issue:
 //! the admissions' own count takes its send at its dispatch. So its part
-//! books on from its issue to that dispatch, or to its own release.
+//! books on from its issue to that dispatch, or to its own end or release.
 
 use super::*;
 use crate::{
@@ -264,4 +264,62 @@ fn a_kept_decodes_issue_the_file_takes_back_ends_its_part() {
         (vec![2.0, 1.0], 0),
         "the side's release ends its part"
     );
+}
+
+/// A kept decode issued with its prefill that is never sent leaves at its
+/// own deadline. Its prefill's end leaves its part booked. The store's
+/// first pass behind that end gives the side one deadline of its own, and
+/// the pass behind that one ends it: the file tells the side's release,
+/// and the part ends behind that word. No part stays for good.
+#[test]
+fn a_kept_decode_that_is_never_sent_leaves_at_its_own_deadline() {
+    let bed = kept_pairs(4);
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    pinned(&bed, &hand);
+
+    let (pair, _) = filed_keyed(&bed, (2, false));
+    assert_eq!(decode_of(store, &pair), (true, LeaseState::ISSUED));
+    goes(store, &hand, &pair, proto::Side::Prefill);
+    completed(store, &hand, &prefill_ended(&pair)).expect("the frame reads");
+    let waits = |why: &str| {
+        let (lines, parts) = booked_on(store);
+        assert_eq!((lines[1], parts), (2.0, 1), "{why}");
+    };
+    waits("the decode waits for its dispatch: its part stays");
+
+    let first = Instant::now() + DISPATCH_TTL;
+    assert!(
+        store.expire(first).is_empty(),
+        "the side takes one deadline of its own"
+    );
+    waits("inside its own deadline");
+    let ended = store.expire(first + DISPATCH_TTL);
+    assert_eq!(ended.len(), 1, "the deadline ends the side that waited");
+    let (lines, parts) = booked_on(store);
+    assert_eq!((lines[1], parts), (1.0, 0), "its release ends its part");
+}
+
+/// A kept decode whose end is said ahead of its dispatch ends its part
+/// there: an end is a word of its own side, as its release is.
+#[test]
+fn a_kept_decode_that_ends_ahead_of_its_dispatch_ends_its_part() {
+    let bed = kept_pairs(4);
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    pinned(&bed, &hand);
+
+    let (pair, decode) = filed_keyed(&bed, (2, false));
+    let decode = decode.expect("the decode is issued with its prefill");
+    goes(store, &hand, &pair, proto::Side::Prefill);
+    let (lines, parts) = booked_on(store);
+    assert_eq!((lines[1], parts), (2.0, 1), "the decode waits");
+
+    let ended = proto::Completed {
+        side: proto::Side::Decode.into(),
+        ..a_completed(pair.id.0, decode.booked)
+    };
+    completed(store, &hand, &ended).expect("the frame reads");
+    let (lines, parts) = booked_on(store);
+    assert_eq!((lines[1], parts), (1.0, 0), "its own end");
 }
