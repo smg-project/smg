@@ -995,7 +995,9 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 
 - A dispatch told while an apply is under way can miss a tally that apply builds new.
 
-- No tally counts the dispatch of a pick that a sessions rule keeps from the profile (`rule_placed: untold`).
+- No profile's tally counts the dispatch of a pick that a sessions rule keeps from the profile (`rule_placed: untold`).
+
+- Where an admission with a line is on, the admissions count that dispatch in a tally of their own, which their lines alone read.
 
 - The session table can still hear that dispatch.
 

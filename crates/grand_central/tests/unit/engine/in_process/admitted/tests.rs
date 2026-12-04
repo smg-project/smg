@@ -596,6 +596,141 @@ async fn the_lines_follow_the_snapshots_and_the_upkeep_of_the_engines_task() {
     task.abort();
 }
 
+/// A request that its binding's sessions rule places alone and keeps from
+/// the profile is told to no count of sends: the admissions' own count
+/// takes its send. So its line counts it from its dispatch on, and behind
+/// the restates of the engine's upkeep, until a report sampled behind the
+/// send states it.
+#[tokio::test(start_paused = true)]
+async fn a_send_its_sessions_rule_keeps_from_the_profile_is_in_its_admissions_line() {
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 10 }]);
+    let mut document = admitting(stock("round_robin"), 1, lines);
+    document.view.headers = vec!["x-talk".to_owned()];
+    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    let engine = hosted(&document);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let (feed, channel) = monitor(&queued(&[0, 0]));
+    engine.set_loads(channel);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and ends the task"
+    )]
+    let task = tokio::spawn(engine.run());
+    settle().await;
+    let talks = [("x-talk", "talk-1")];
+    let sent = || {
+        let request = PlaceRequest {
+            headers: &talks,
+            ..request(-100, 0, WorkerLists::Single(members.lent()))
+        };
+        let mut placement = engine.place(&request).expect("a placement");
+        placement.sent(Side::Single);
+        placement
+    };
+    let own_count_holds = || {
+        let document = engine.in_force();
+        let admitted = document.spec.engine().admitted();
+        admitted.expect("an admission is on").untold_holds()
+    };
+    // The key's first request is its profile's: a count of sends takes it.
+    let first = sent();
+    assert_eq!(lines_of(engine), [(1.0, 20.0, 2)]);
+    assert!(!own_count_holds(), "a send its stages hear of");
+    // Its next follows the pin: the rule places it alone.
+    let next = sent();
+    assert!(Arc::ptr_eq(&next.worker, &first.worker), "the pin");
+    assert!(own_count_holds(), "the admissions' own count took the send");
+    assert_eq!(lines_of(engine), [(2.0, 20.0, 2)], "at its dispatch");
+    // The upkeep restates the lines: each count states its send.
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(lines_of(engine), [(2.0, 20.0, 2)], "behind a restate");
+    // A report of each worker sampled behind the sends ends both.
+    feed.publish(&queued(&[0, 0]));
+    settle().await;
+    assert_eq!(lines_of(engine), [(0.0, 20.0, 2)], "ended by the reports");
+    drop((first, next));
+    task.abort();
+}
+
+/// A spec that drops the sessions rule keeps the sends that rule kept from
+/// the profile. The admissions' own count stands for a line that counts
+/// sends, whatever the bindings say, and the later engine goes on from the
+/// standing one's. So a kept send that no report states yet stays in its
+/// line behind the apply, and a pick the earlier spec kept is counted at
+/// its send behind the apply too.
+#[tokio::test(start_paused = true)]
+async fn a_spec_that_drops_the_rule_keeps_the_sends_the_rule_kept() {
+    let lines = || json!([{ "used": { "sent.requests": 1 }, "capacity": 10 }]);
+    let mut document = admitting(stock("round_robin"), 1, lines());
+    document.view.headers = vec!["x-talk".to_owned()];
+    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    let engine = hosted(&document);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let (feed, channel) = monitor(&queued(&[0, 0]));
+    engine.set_loads(channel);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and ends the task"
+    )]
+    let task = tokio::spawn(engine.run());
+    settle().await;
+    let talks = [("x-talk", "talk-1")];
+    let placed = || {
+        let request = PlaceRequest {
+            headers: &talks,
+            ..request(-100, 0, WorkerLists::Single(members.lent()))
+        };
+        engine.place(&request).expect("a placement")
+    };
+    let own_count_holds = || {
+        let document = engine.in_force();
+        let admitted = document.spec.engine().admitted();
+        admitted.expect("an admission is on").untold_holds()
+    };
+    // The key's first request is its profile's. The next two follow the
+    // pin: the rule keeps both from the profile. One goes ahead of the
+    // apply, and one waits for its send.
+    let mut first = placed();
+    first.sent(Side::Single);
+    let mut before = placed();
+    before.sent(Side::Single);
+    let mut behind = placed();
+    assert!(Arc::ptr_eq(&behind.worker, &first.worker), "the pin");
+    assert_eq!(lines_of(engine), [(2.0, 20.0, 2)]);
+
+    // The later spec states no sessions rule.
+    let later = applied(&admitting(stock("round_robin"), 2, lines()));
+    engine
+        .apply(later)
+        .expect("a number above the standing one");
+    assert!(own_count_holds(), "the later engine went on from the count");
+    // A request of the later spec makes its lines: its stages place it,
+    // and under `log-only` it adds nothing ahead of its send.
+    let fresh = placed();
+    assert_eq!(
+        lines_of(engine),
+        [(2.0, 20.0, 2)],
+        "the kept send stands behind the apply"
+    );
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(lines_of(engine), [(2.0, 20.0, 2)], "and behind a restate");
+    // The pick the earlier spec kept goes: the count takes its send.
+    behind.sent(Side::Single);
+    assert_eq!(lines_of(engine), [(3.0, 20.0, 2)], "at its dispatch");
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(lines_of(engine), [(3.0, 20.0, 2)], "behind a restate");
+    // A report of each worker sampled behind the sends ends the three.
+    feed.publish(&queued(&[0, 0]));
+    settle().await;
+    assert_eq!(lines_of(engine), [(0.0, 20.0, 2)], "ended by the reports");
+    drop((first, before, behind, fresh));
+    task.abort();
+}
+
 /// A count is its admission's, by name: a later document that keeps the
 /// name goes on from the count, whatever else it changes. A document that
 /// names no admission tells no count. A name that comes back in a later

@@ -281,13 +281,15 @@ fn of_pools(sums: &[Sums; 2], pools: u8) -> impl Iterator<Item = &Sums> {
 /// its key.
 const SHARDS: usize = 16;
 
-/// One part that stands booked: the lines it is booked on, and the pools
-/// that still book it.
+/// One part that stands booked: the lines it is booked on, the pools
+/// that still book it, and whether its decodes' part books on to the
+/// decode's send ([`Admitted::books_to_send`]).
 #[derive(Debug)]
 struct Booking {
     lines: Arc<Lines>,
     part: Part,
     pools: u8,
+    to_send: bool,
 }
 
 /// The key a booking is kept under: its request's seed, or the number of
@@ -351,9 +353,22 @@ impl Admitted {
                     lines: Arc::clone(lines),
                     part,
                     pools,
+                    to_send: false,
                 });
                 true
             }
+        }
+    }
+
+    /// The decodes' part of the booking under `key` books on to its
+    /// decode's send: the side was issued, with its prefill or by a
+    /// decode call, and no count of sends took it there, since its
+    /// sessions rule keeps it from the profile. The admissions' own count
+    /// takes it at its send, which ends the part ([`Self::unbook`]), as
+    /// its release does. Its prefill's end leaves it ([`Self::left`]).
+    pub(crate) fn books_to_send(&self, key: Key) {
+        if let Some(booking) = self.bookings.of(key).lock().get_mut(&key) {
+            booking.to_send = true;
         }
     }
 
@@ -408,6 +423,29 @@ impl Admitted {
     pub(crate) fn ended(&self, held: &HeldDecision<'_>, pools: u8) {
         if let Some(key) = lease_events::booked(held.decision, held.lease) {
             self.unbook(key, pools);
+        }
+    }
+
+    /// Ends the decodes' part of the booking of the request `held` lends
+    /// at its prefill's end, or at the release of a prefill that never
+    /// went: a decode that never went leaves with its prefill. A part
+    /// that books on to its decode's send stays
+    /// ([`Self::books_to_send`]): that decode goes at its own later
+    /// instant, and the lines read it until then. Out of line and cold,
+    /// as [`Self::ended`] is.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn left(&self, held: &HeldDecision<'_>) {
+        let Some(key) = lease_events::booked(held.decision, held.lease) else {
+            return;
+        };
+        // One request's words come one at a time: no decode call marks the
+        // booking between this read and the end below.
+        let kept = self.bookings.of(key).lock();
+        let stays = kept.get(&key).is_some_and(|booking| booking.to_send);
+        drop(kept);
+        if !stays {
+            self.unbook(key, DECODES);
         }
     }
 
