@@ -862,7 +862,16 @@ impl<'a> PairLists<'a> {
         // request for its wires. A pair that a limit of its admission
         // refuses is answered here, shed, and is decided no further.
         let (facts, first) = (&request.facts, held.is_none());
-        let refused = judge_first(engine, self, facts, WireModes::NONE, first, loads, now);
+        let refused = judge_first(
+            engine,
+            self,
+            facts,
+            WireModes::NONE,
+            first,
+            None,
+            loads,
+            now,
+        );
         if let Some(refused) = refused {
             return refused;
         }
@@ -2232,14 +2241,21 @@ pub(super) fn decide<'p>(
 ///
 /// The answer is the shed of a pair that a limit of its admission
 /// refuses ([`admitted::pair_unleased`]): the entry answers it in the
-/// place of its decision. `None` for every other pair.
+/// place of its decision. `None` for every other pair. `asker` is what a
+/// controller says of the ask ([`Asker`](super::Asker)), which the limits'
+/// step reads ([`admitted::charge`]): the lists' own decision hands none.
 #[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a pair's judge at an entry with no call's request, and a controller's word of the ask"
+)]
 pub(super) fn judge_first(
     own: Loaded<'_, '_>,
     lists: &PairLists<'_>,
     facts: &RequestFacts<'_>,
     wires: WireModes,
     first: bool,
+    asker: Option<&super::Asker>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
 ) -> Option<Decision> {
@@ -2248,7 +2264,7 @@ pub(super) fn judge_first(
         PairBeside::Judges | PairBeside::Holds
     );
     if admits && first {
-        return admitted::pair_unleased(own, facts, lists, wires, loads, now);
+        return admitted::pair_unleased(own, facts, lists, wires, asker, loads, now);
     }
     None
 }

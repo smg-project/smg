@@ -380,3 +380,96 @@ async fn a_ticket_that_waits_through_an_apply_that_renames_the_admission_is_char
     assert_eq!(judged(engine), (1, 0), "its turn is charged nowhere again");
     drop((fitted, unheld, placed));
 }
+
+/// A pair that a controller asks for is charged once, where it takes its
+/// ticket. Its gateway asks again with that ticket, while the ticket still
+/// waits and at its turn. Neither ask charges a limit, and a budget that is
+/// spent refuses neither: the limits' step reads the ticket that the
+/// controller's word of the ask states, as the hold does.
+#[test]
+fn a_held_pair_a_controller_asks_for_again_with_its_ticket_is_charged_once() {
+    // Two prefills of one send each: the prefills' line holds two pairs.
+    // The budget is three requests a minute.
+    let lines = json!([
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 1 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+    ]);
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let engine = hosted(&enforcing(presets, lines, 4, 3));
+    let sides = Sides::two();
+    let fitted: Vec<_> = (0..2)
+        .map(|_| engine.place(&sides.request(false)))
+        .collect();
+    assert!(fitted.iter().all(Result::is_ok), "room on both pools");
+    let waits = asked_by_a_controller(engine, &sides, 1);
+    let Decision::Queue(queue) = waits else {
+        panic!("a ticket: {waits:?}");
+    };
+    assert_eq!(judged(engine), (3, 0), "the budget of three is spent");
+
+    let ticket = Some(queue.ticket);
+    let again = asked_again_by_a_controller(engine, &sides, 1, ticket);
+    assert!(
+        matches!(again, Decision::Queue(_)),
+        "its ticket again: {again:?}"
+    );
+    assert_eq!(
+        judged(engine),
+        (3, 0),
+        "a ticket that waits charges nothing"
+    );
+
+    drop(fitted);
+    engine.sweep(Instant::now());
+    let turned = asked_again_by_a_controller(engine, &sides, 1, ticket);
+    assert!(
+        turned.pick().is_some(),
+        "its turn came, and no limit refuses it: {turned:?}"
+    );
+    assert_eq!(judged(engine), (3, 0), "its turn charges nothing");
+}
+
+/// A single request that a controller asks for is charged once too, where
+/// it takes its ticket: the ask its gateway makes again with that ticket
+/// charges no limit, while the ticket waits and at its turn, and a spent
+/// budget refuses neither.
+#[test]
+fn a_held_request_a_controller_asks_for_again_with_its_ticket_is_charged_once() {
+    // Two workers of one send each: the line's limit is two. The budget is
+    // three requests a minute.
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let engine = hosted(&enforcing(stock("round_robin"), lines, 4, 3));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = || {
+        let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    let fitted: Vec<_> = (0..2).map(|_| place().expect("room")).collect();
+    let ask = |ticket: Option<u64>| single_asked_by_a_controller(engine, &members, 1, ticket);
+    let waits = ask(None);
+    let Decision::Queue(queue) = waits else {
+        panic!("a ticket: {waits:?}");
+    };
+    assert_eq!(judged(engine), (3, 0), "the budget of three is spent");
+
+    let again = ask(Some(queue.ticket));
+    assert!(
+        matches!(again, Decision::Queue(_)),
+        "its ticket again: {again:?}"
+    );
+    assert_eq!(
+        judged(engine),
+        (3, 0),
+        "a ticket that waits charges nothing"
+    );
+
+    drop(fitted);
+    engine.sweep(Instant::now());
+    let turned = ask(Some(queue.ticket));
+    assert!(
+        turned.pick().is_some(),
+        "its turn came, and no limit refuses it: {turned:?}"
+    );
+    assert_eq!(judged(engine), (3, 0), "its turn charges nothing");
+}

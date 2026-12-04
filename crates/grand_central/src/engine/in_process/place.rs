@@ -3795,7 +3795,9 @@ fn charged_ahead(
     if !request.asked_again {
         let (facts, size) = (matched_of(request), request.body_tokens);
         let now = Instant::now();
-        if let Some(refused) = super::admitted::charge(engine, &facts, size, FIRST, None, now) {
+        // A host's own request: no call's request and no asker's word.
+        let refused = super::admitted::charge(engine, &facts, size, FIRST, None, None, now);
+        if let Some(refused) = refused {
             // The limit's shed, as a whole decision answers it.
             picked(&refused)?;
         }
