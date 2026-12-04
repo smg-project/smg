@@ -268,7 +268,7 @@ It also refuses these:
 **One name is one hold, and its bindings agree.**
 An admission keeps one cap in a host, and one order and its lines' sums for each model.
 A line's pool is checked for each binding that names the admission.
-Main holds the bindings that can take one pair's request to one plan, and under `pd-pair` to one decode profile and one `overload` block.
+Main holds the bindings that can take one pair's request to one plan, and under `pd-pair` to one `overload` block.
 An admission adds three words of that kind, over the bindings that can take one model's requests:
 
 - Those of one plan name one admission among them: each names it, or names none.
