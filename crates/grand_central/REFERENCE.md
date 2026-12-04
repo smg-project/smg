@@ -231,10 +231,6 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The policy spec has [the section's fields](docs/policy-spec.md#admissions).
   [The admission step](docs/admission.md) and [the rate limit](docs/rate-limit.md) are the designs.
 
-- A session id the engine issues (`issue_session_id`) through an SMG gateway or the stock controller.
-  Neither hands an issued id on yet, and each refuses a document that writes the word.
-  A host that links the library issues ids through `engine::IssuedSession`.
-
 - A picker that places by the `sessions` rule on the encode side of an `epd` canary (`canary.profiles.encode`): the validator refuses it by its path.
   A `canary` under `pd-pair` or `epd` in a host whose stage catalog does not say that a later decode is handed its pair's first decision: `StageRegistry::following_first_decisions`.
   An SMG gateway says the word, in the sum of the placing calls: `StageRegistry::asking_by_placing_calls`.

@@ -291,6 +291,8 @@ A request that is lent no value holds none under the name.
 The id is no draw: one own id is one session id at every call.
 The validator takes the word in the build of a host that says it issues ids (`StageRegistry::issuing_session_ids`), and refuses it in any other.
 There it refuses the word beside a rule with no expiry (`ttl_s: 4294967295`): the pin of an id that never comes back would not leave the table.
+An SMG gateway says that it issues ids.
+The stock controller says so by its clients' word: it issues none, and a frame states the issued id as its request's key.
 The engine walks the bindings of a document where `WALKED_ID_BINDINGS` of them or fewer name an id.
 Of any other it keeps a table of the ids its bindings name: a request's id finds its own bindings there.
 The engine then reads those bindings and the patterns' alone, in document order, up to the first that matches.
@@ -3814,19 +3816,20 @@ request ──> route (HTTP or gRPC, any family)
   Where the document asks a pair's decode again, the two pair routes make one more call between the prefill's answer and the decode's dispatch (section 8.2).
 
   The gateway's own id of a request reaches the engine too (`PlaceRequest::explain_id_header`) **[built]**: the id its response's `x-request-id` header shows.
-  Under a policy spec that keeps a sample the gateway states its own request id under `x-smg-request-id`, and a client's value there is replaced.
-  Under a spec that keeps none the gateway neither writes nor reads that header, and a client's value stays as it came.
+  Under a policy spec that keeps a sample or issues session ids the gateway states its own request id under `x-smg-request-id`, and a client's value there is replaced.
+  Under a spec that does neither the gateway neither writes nor reads that header, and a client's value stays as it came.
   A configuration that names that header for a use of its own is served as for any header it names so.
   Named as a request id header, it is read and rewritten by the request-id layer where it is the first configured header that is present.
   No worker is sent the header in either case.
   The gateway writes the header in a layer of its own, inside its edge layers and behind the layer that chooses the id.
-  It installs that layer under a document that keeps a sample, and under no other.
+  It installs that layer under a document that keeps a sample or issues session ids, and under no other.
   The choice is made once, at the gateway's start: a document put in force later on the running engine does not move it.
-  Where a later document keeps a sample and the start's kept none, the engine reads what stands under that name, as its bytes.
+  Where a later document does either and the start's did neither, the engine reads what stands under that name, as its bytes.
   The explain route asks by UTF-8 text, so a decision kept under bytes that are no UTF-8 text is not found through it.
   No path of the gateway puts such a later document in force today, and the piece that adds one makes the write follow the document.
   The function that fills the engine's request states the header's name.
-  The engine reads the id off the headers a route already hands its placement, under a document that keeps a sample and under no other.
+  The engine reads the id off the headers a route already hands its placement, under a document that keeps a sample or issues session ids, and under no other.
+  Under one that issues ids it derives the request's session id of it, through the value the placement lends the request.
   No route states the id by a word of its own, and a gateway that places with its classic policies writes and reads no such header.
   Inside the gateway it is a request header like any other: a request plugin sees it, and a document that names it as a header reads what stands there.
   A kept decision is found by the id where the route states no id of the request's own, and an id of the request's own wins (decision 7).
@@ -4795,6 +4798,7 @@ A session whose gateway the controller let go, or whose leader changed, runs on 
 The link holds the session's lease as it holds every single lease.
 So that hello's pages list it as dispatched on its worker, and a controller that offers protocol 3 holds it again from its welcome on.
 The set-up writes no row of the gateway's selection metric, whoever decides it.
+It is issued no session id under any spec: its ask states none as its key, and the controller pins none for it.
 
 On the gRPC routes a request held to one runtime and transport is asked too: every retry there, and a first attempt that names an adapter or asks for token scoring.
 Such a request states its hold as a number the gateway gives each worker of its own lists (`Demands::runtime`).
@@ -5173,7 +5177,7 @@ It is bounded by the tree's size bound and the time between two eviction passes.
 | A binding's overload switch (`overload.enabled`) under worker objects | **[built]** | |
 | Bindings by a fact of the request: its prompt size, tenant, priority or a header (`match.prompt_tokens`, `match.tenant`, `match.priority`, `match.header`) | **[partly]** | [below](#what-is-missing-part-by-part) |
 | A binding that holds its workers to labels (`match.labels`) | **[partly]** | [below](#what-is-missing-part-by-part) |
-| A session id issued by the engine (`issue_session_id`) | **[partly]** | [below](#what-is-missing-part-by-part) |
+| A session id issued by the engine (`issue_session_id`) | **[built]** | [below](#what-is-missing-part-by-part) |
 | `canary` | **[partly]** | [below](#what-is-missing-part-by-part) |
 | An `admission` switched on | **[partly]** | [below](#what-is-missing-part-by-part) |
 | A request that names its profile (`override: allowed`) | **[partly]** | [below](#what-is-missing-part-by-part) |
@@ -5222,8 +5226,9 @@ It is bounded by the tree's size bound and the time between two eviction passes.
   an SMG gateway says it too, and its own engine holds a request it decides as its controller holds one it is asked for;
   a request that names its worker by a number counts the workers the labels leave out
 
-- A session id issued by the engine (`issue_session_id`): built for a host that links the library: it says that it issues ids (`StageRegistry::issuing_session_ids`), lends each request an `engine::IssuedSession` and hands the id on;
-  an SMG gateway and the stock controller issue none yet, and each refuses the document as before
+- A session id issued by the engine (`issue_session_id`): a host that links the library says that it issues ids (`StageRegistry::issuing_session_ids`), lends each request an `engine::IssuedSession` and hands the id on;
+  an SMG gateway does so over its own id of the request, in its own process and where it asks its controller, and writes the id on its response under the binding's header;
+  the stock controller says the word by its clients' word, issues none itself, and pins the id a frame states as its request's key
 
 - `canary`: built: a share (`percent`) of the requests of a binding of one profile, decided by the canary's profile in a host's own process or through a served controller, and drawn by the session key, or by the seed of a request that carries none (decision 7);
   also the requests of the tenants listed (`tenants`) under a catalog that says its host states each request's tenant, and the requests that carry a header (`header`), with no draw;
@@ -5527,8 +5532,8 @@ The explain sample is kept by the served controller, and by the engine in a gate
 There an encode request decided with its items, a decode decided again and a pair's shadows are in no record.
 The gateway answers a kept record at `GET /policy/explain/{request_id}`, in the JSON the crate writes one in.
 A request whose route states no id of its own is found by the gateway's own id of it, the one its response's `x-request-id` header shows (section 9.2).
-Under a policy spec that keeps a sample the gateway states its own request id under `x-smg-request-id`, and a client's value there is replaced.
-Under a spec that keeps none the gateway neither writes nor reads that header, and a client's value stays as it came.
+Under a policy spec that keeps a sample or issues session ids the gateway states its own request id under `x-smg-request-id`, and a client's value there is replaced.
+Under a spec that does neither the gateway neither writes nor reads that header, and a client's value stays as it came.
 A configuration that names that header for a use of its own is served as for any header it names so.
 Named as a request id header, it is read and rewritten by the request-id layer where it is the first configured header that is present.
 No worker is sent the header in either case.

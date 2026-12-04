@@ -33,6 +33,7 @@ use serde::{
 // The crate's own paths through this module still name the type here.
 pub(crate) use crate::document::applied::AppliedSpec;
 use crate::{
+    document::routing_key::KeySources,
     engine::view::{Phase, MAX_LOAD_REPORT_AGE_MS},
     stages::{registry::StageRegistry, scorers::LeastCost},
 };
@@ -2545,6 +2546,27 @@ impl PolicySpec {
             return Err(SpecError::NotInBuild { path, what });
         }
         Ok(())
+    }
+
+    /// Each binding of this document whose sessions rule issues a session
+    /// id, by its place in the document, with the header its id comes back
+    /// under ([`KeySources::issues`]). The document is read as it is
+    /// written, checked or not, so a host's judge asks it
+    /// ([`StageRegistry::judged_by`]): it answers for every document that
+    /// parses. A host that writes a header of its own on every response
+    /// refuses a rule there: an id handed out under that header would not
+    /// reach its client.
+    pub fn issued_session_headers(&self) -> impl Iterator<Item = (usize, String)> + '_ {
+        let bindings = self.bindings.iter().enumerate();
+        bindings.filter_map(|(at, binding)| {
+            // The sources of a rule that says the word alone are built: no
+            // other binding's names are kept of a document not checked yet.
+            if !binding.sessions.as_ref()?.issue_session_id {
+                return None;
+            }
+            let sources = KeySources::of_binding(binding, &self.view)?;
+            Some((at, sources.issues()?.to_owned()))
+        })
     }
 
     /// Whether the document binds a plan for a family of requests, named

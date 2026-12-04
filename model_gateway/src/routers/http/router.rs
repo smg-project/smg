@@ -1458,6 +1458,8 @@ impl Router {
         let model_id = attempt.model_id;
         let ledger = attempt.ledger;
         let status = response.status();
+        // The session id the request was issued, where the spec issues one.
+        placement::insert_issued_session(response.headers_mut(), placed);
         if !head_success_recorded || !status.is_success() {
             ledger.record_outcome(worker.as_ref(), status.as_u16());
             placed.ended(status.as_u16(), || worker_answered(&response));
@@ -1879,6 +1881,7 @@ impl Router {
         {
             mark_non_retryable(&mut response);
         }
+        placement::insert_issued_session(response.headers_mut(), &placed);
         response
     }
 
@@ -3559,6 +3562,7 @@ impl Router {
             )
             .await;
         InterruptedUsage::record_final(&mut response);
+        placement::insert_issued_session(response.headers_mut(), &placed);
 
         events::RequestReceivedEvent {}.emit();
         let status = response.status();

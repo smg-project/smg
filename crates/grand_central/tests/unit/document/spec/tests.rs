@@ -2416,6 +2416,42 @@ fn issue_session_id_is_refused_beside_a_rule_that_never_expires() {
     assert!(ruled(&silent).validate_in(&stock, &[]).is_ok());
 }
 
+/// A document says each binding whose sessions rule issues a session id,
+/// by its place, with the header its id comes back under: the first of the
+/// rule's headers that takes an id. A binding whose rule issues none is
+/// not said, and neither is one with no rule.
+///
+/// The document is read as it is written: a host's judge asks it ahead of
+/// every check. So a document the validator refuses elsewhere answers too:
+/// one whose issuing binding names a profile the document does not hold,
+/// under a view that lists no header.
+#[test]
+fn a_document_says_each_issuing_binding_and_its_ids_header() {
+    let document = doc(
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id","x-talk"]},"profiles":{"p":{"pick":"best"}},"bindings":[
+            {"match":{"model":"code/*"},"profile":"p","sessions":{"sticky_header":"x-session-id"}},
+            {"match":{"model":"chat/*"},"profile":"p","sessions":{"sticky_header":"x-talk","headers":["x-talk","x-session-id"],"issue_session_id":true}},
+            {"profile":"p"}]}"#,
+    );
+    let issued: Vec<_> = document.issued_session_headers().collect();
+    assert_eq!(issued, [(1, "x-talk".to_owned())]);
+    let silent = spec_with_binding(r#"{"profile":"p"}"#);
+    assert_eq!(silent.issued_session_headers().count(), 0);
+
+    let faulty = doc(
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"best"}},"bindings":[
+            {"profile":"nobody","sessions":{"sticky_header":"x-talk","issue_session_id":true}}]}"#,
+    );
+    #[cfg(feature = "in-process")]
+    {
+        let issuing = StageRegistry::builtin().issuing_session_ids();
+        let refused = faulty.validate_in(&issuing, &[]);
+        assert!(refused.is_err(), "refused, and not for the word");
+    }
+    let issued: Vec<_> = faulty.issued_session_headers().collect();
+    assert_eq!(issued, [(0, "x-talk".to_owned())]);
+}
+
 /// A binding that says `override: allowed` validates under every plan in
 /// the build of a host that hands the engine the profile a request names,
 /// as its catalog says (`StageRegistry::naming_profiles`): one name speaks

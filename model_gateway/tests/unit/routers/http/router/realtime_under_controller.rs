@@ -12,7 +12,7 @@
 //! among the workers that advertise it. A controller's shed is the
 //! set-up's answer. No set-up writes a row of the selection metric,
 //! whoever decides it. A set-up states its caller, at the ask and where
-//! its answer is placed.
+//! its answer is placed. It is issued no session id at either.
 //! A set-up that an admission holds waits in its route under a
 //! controller's address too.
 //!
@@ -43,6 +43,7 @@ use crate::{
         MODEL, PUSHED,
     },
     config::types::RouterConfig,
+    middleware::request_id::OWN_REQUEST_ID,
     observability::cache_trace,
     routers::{common::placement::hold::holding_spec_by, grpc::backend_client::BasicWorkerBuilder},
     tenant::TenantKey,
@@ -54,6 +55,8 @@ const WITHIN: Duration = Duration::from_secs(20);
 
 /// A worker the controller is told, which advertises the `realtime` label.
 const LABELLED: &str = "http://told-realtime:8000";
+/// A second worker the controller is told, which advertises the label too.
+const LABELLED_TOO: &str = "http://told-realtime-too:8000";
 /// A worker the controller is told, which advertises no such label.
 const PLAIN: &str = "http://told-plain:8000";
 /// A worker that advertises the label and stands in the gateway's registry
@@ -73,6 +76,10 @@ struct Served {
 /// The spec of a controller whose one profile takes turns over the workers
 /// it is told.
 const TURNS: &str = PUSHED[1];
+
+/// [`TURNS`] under a sessions rule that issues ids: a request that brings
+/// no key under `x-talk` is issued one, and pinned by it.
+const TURNS_ISSUING: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk]\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\nbindings:\n- match: {model: \"*\"}\n  profile: default\n  sessions: {sticky_header: x-talk, issue_session_id: true}\n";
 
 /// Serves a controller for the time of `cases`, leading, over the policy
 /// spec `spec`. It takes a gateway's name as told.
@@ -202,16 +209,17 @@ async fn set_up(
     recorder: &PrometheusRecorder,
     caller: Option<&TenantRequestMeta>,
 ) -> (SetUp, bool) {
-    let (answer, by_controller, _) = set_up_counted(router, recorder, caller).await;
+    let (answer, by_controller, _) = set_up_counted(router, recorder, None, caller).await;
     (answer, by_controller)
 }
 
-/// [`set_up`], and the times the route looked its caller's record up. A
-/// statement of the caller looks it up once, under a spec that reads a
-/// caller, and never under another.
+/// [`set_up`] under `headers`, and the times the route looked its caller's
+/// record up. A statement of the caller looks it up once, under a spec that
+/// reads a caller, and never under another.
 async fn set_up_counted(
     router: &Router,
     recorder: &PrometheusRecorder,
+    headers: Option<&HeaderMap>,
     caller: Option<&TenantRequestMeta>,
 ) -> (SetUp, bool, usize) {
     let lookups = AtomicUsize::new(0);
@@ -219,7 +227,7 @@ async fn set_up_counted(
         lookups.fetch_add(1, Ordering::Relaxed);
         caller
     };
-    let selection = router.select_realtime_worker(MODEL, None, looked_up);
+    let selection = router.select_realtime_worker(MODEL, headers, looked_up);
     let (answer, by_controller) = traced(recorder, selection).await;
     let lookups = lookups.load(Ordering::Relaxed);
     (answer, by_controller, lookups)
@@ -557,7 +565,7 @@ async fn an_asked_set_up_is_taken_by_the_binding_its_caller_names() {
 
         let theirs = async {
             loop {
-                let asked = set_up_counted(&router, &recorder, Some(&acme)).await;
+                let asked = set_up_counted(&router, &recorder, None, Some(&acme)).await;
                 let (answer, by_controller, lookups) = asked;
                 let handle = answer.expect("the tenant's set-up");
                 assert_eq!(handle.url(), LABELLED);
@@ -607,4 +615,58 @@ async fn a_set_up_no_controller_answers_waits_its_whole_wait() {
     let hint = late.headers().get(RETRY_AFTER);
     assert_eq!(hint.and_then(|sent| sent.to_str().ok()), Some("3"));
     assert!(waited >= Duration::from_millis(300), "{waited:?}");
+}
+
+/// A set-up is issued no session id where its controller is asked either:
+/// its ask lends its request no value, so its frame states no issued id
+/// and the controller pins none for it. Here the controller's spec issues
+/// ids and takes turns over two workers that both advertise the label, and
+/// every set-up bears one own id. A set-up that was issued an id would
+/// state it as its key, and each one behind the first would follow that
+/// id's pin to one worker. The case asks until the controller's answers
+/// placed four set-ups in a row: its turns reach both workers.
+#[tokio::test]
+async fn a_set_up_asked_of_a_controller_is_issued_no_session_id() {
+    let case = |served: Served| async move {
+        let rows = [
+            tell(&served, LABELLED, true),
+            tell(&served, LABELLED_TOO, true),
+        ];
+        let (app, router) = gateway(served.address, 2).await;
+        let engine = app.policy_registry.engine().expect("the engine runs");
+        until("the pushed spec that issues ids", || {
+            engine.issues_session_ids()
+        })
+        .await;
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let mut headers = HeaderMap::new();
+        headers.insert(&OWN_REQUEST_ID, "set-up-1".parse().expect("an id"));
+
+        let asked = async {
+            let mut in_a_row = Vec::new();
+            while in_a_row.len() < 4 {
+                let asked = set_up_counted(&router, &recorder, Some(&headers), None).await;
+                let (answer, by_controller, _) = asked;
+                let handle = answer.expect("a realtime worker");
+                if by_controller {
+                    in_a_row.push(handle.url().to_owned());
+                } else {
+                    in_a_row.clear();
+                }
+                // As above: a set-up that asked nobody awaited nothing.
+                tokio::task::yield_now().await;
+            }
+            in_a_row
+        };
+        let placed = tokio::time::timeout(WITHIN, asked).await;
+        let placed = placed
+            .unwrap_or_else(|_| panic!("timed out waiting for the controller's four in a row"));
+        assert!(
+            placed.iter().any(|url| *url != placed[0]),
+            "{placed:?}: no pin holds the set-ups of one own id to one worker"
+        );
+        let left = || rows.iter().all(|row| booked(&served, *row) == 0);
+        until("every lease to leave the controller's file", left).await;
+    };
+    under_a_controller(TURNS_ISSUING, case).await;
 }

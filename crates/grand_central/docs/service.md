@@ -705,7 +705,9 @@ The `client` feature turns on `follower` and `controller` together.
 
 - A pushed spec can set `explain.sample`, and clear it.
   The gateway restates a request's id while the spec in force keeps a sample, so a kept decision stands under the id the response shows.
-  While the spec keeps none, a client's own `x-smg-request-id` stays as it came.
+
+- The gateway restates the id while the spec in force issues session ids too.
+  While the spec does neither, a client's own `x-smg-request-id` stays as it came.
 
 - Its dial is plain by default.
   Start the service without `--tls-cert` for it, and name the gateway listener in `--identity-as-told`.
@@ -928,6 +930,21 @@ The call takes no principal.
 
 - The controller pushes such a spec too.
   A host whose catalog does not say `naming_profiles` refuses the push by `bindings[N].override`, and its own engine keeps the spec it ran before.
+
+- A session id is the client's to issue, under a rule that says [`issue_session_id`](policy-spec.md#a-session-id-the-engine-issues).
+  The controller issues none: a frame states the issued id as its request's key, and the controller pins it as any key.
+
+- So a client owes two things.
+  It lends a request an `engine::IssuedSession` where it asks, and `InProcess::place_asked` then states the id.
+  And it hands the id to its own client: its owned answer takes it from that value (`Placed::issuing`).
+
+- A client that states no id has its keyless requests placed by the profile, and no response of its bears the header.
+
+- The controller pushes such a spec too.
+  A host whose catalog does not say `issuing_session_ids` refuses the push by `bindings[N].sessions.issue_session_id`, and its own engine keeps the spec it ran before.
+
+- The controller's one session table takes the ids of all its clients.
+  A client that never sends its id back leaves one pin a request, and a full table records no new key.
 
 **A request's end.**
 A `Completed` frame on `Session` ends the side of the lease it names.
