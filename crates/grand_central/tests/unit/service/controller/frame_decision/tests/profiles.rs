@@ -2,8 +2,14 @@
 //! (`DecideRequest.named_profile`), under a spec a stock controller takes:
 //! the catalog a controller serves says that it hands the engine the name.
 
-use super::*;
-use crate::{engine::decision::PROFILE_OVERRIDE, service::controller::Controller};
+use super::{encode::served_encode, *};
+use crate::{
+    engine::decision::PROFILE_OVERRIDE,
+    service::controller::{
+        decision_slots::tests::encode::{frame_of, member_of, ENCODED, PUSHING},
+        Controller,
+    },
+};
 
 /// A spec of two profiles under the generation `number`, its one binding
 /// written as `binding` says, as a controller's store applies it. `first`
@@ -311,5 +317,109 @@ fn a_named_pairs_binding_is_found_by_the_fact_its_match_reads() {
     assert_eq!(shed_of(&pair(9, 1024, b"nobody")), declined, "a long pair");
     assert_eq!(shed_of(&call(9, 1024, b"nobody")), declined, "a long call");
     assert_eq!(shed_of(&pair(9, 1023, b"nobody")), None, "a short pair");
+    assert_eq!(shed_of(&call(9, 1023, b"nobody")), None, "a short call");
+}
+
+/// The spec of [`served_spec`]'s two profiles under two `epd` bindings told
+/// apart by a prompt's size, with a decode profile each. The first takes a
+/// prompt of 1,024 tokens and more, runs `turns` on its pair's two sides
+/// and lets a request name its profile. The second takes the rest, runs
+/// `first` on both sides and is locked. Each item's encoder goes by
+/// `first` under both.
+fn served_matching_encode_spec() -> AppliedSpec {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{
+          "first":{"filter":["healthy"],"pick":"passthrough"},
+          "turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"prompt_tokens":{"min":1024}},"plan":"epd",
+           "profiles":{"encode":"first","prefill":"turns","decode":"turns"},
+           "override":"allowed"},
+          {"plan":"epd",
+           "profiles":{"encode":"first","prefill":"first","decode":"first"}}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    staged(
+        &document,
+        &Controller::served_catalog(StageRegistry::builtin()),
+    )
+}
+
+/// An encode request's binding beside a match on the request is found by
+/// the facts its frames state: the frame that carries its items, and the
+/// decode call that states the size and the name again. Each frame runs
+/// the decode profile of the binding it finds. A long prompt is the first
+/// binding's: a frame that names none is decided by the binding's own
+/// `turns`, over the three decodes, and one that names `first` by it, one
+/// decode each time. A name that binding cannot take declines either
+/// frame. A short prompt is the locked binding's: its decode goes by that
+/// binding's `first` on both frames, and a name is ignored.
+#[test]
+fn a_named_encode_requests_binding_is_found_by_the_fact_its_match_reads() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(served_matching_encode_spec())
+        .expect("above the unbound start");
+    let member = |name: &str, role| member_of(&store, &objects, ENCODED, name, role, PUSHING);
+    let prefill = member("p0", Role::Prefill);
+    member("e0", Role::Encode);
+    for n in 0..3 {
+        member(&format!("d{n}"), Role::Decode);
+    }
+    let now = Instant::now();
+    let unread = Arc::new(LoadSnapshot::default());
+    // A frame that states its prompt's size and the name of a profile.
+    let stating = |mut frame: proto::DecideRequest, tokens: u32, name: &[u8]| {
+        let facts = frame.facts.as_mut().expect("the case's frame has facts");
+        facts.prompt_tokens = tokens;
+        frame.named_profile = name.to_vec();
+        frame
+    };
+    // The decode an encode request's frame is given, beside its item's
+    // encoder.
+    let pair = |n: u8, tokens: u32, name: &[u8]| {
+        let frame = frame_of(ENCODED, n, 1, WireModes::NONE, None);
+        served_encode(&store, &objects, stating(frame, tokens, name), GATEWAY, now).0
+    };
+    // The decode of the call behind the pair's prefill, which was sent. The
+    // call's frame is the request's own, less its item.
+    let call = |n: u8, tokens: u32, name: &[u8]| {
+        let mut frame = frame_of(ENCODED, n, 1, WireModes::NONE, None);
+        frame.encode = None;
+        frame.decode_of = Some(1);
+        let (asked, given) = ((GATEWAY, now), (&unread, None));
+        let frame = stating(frame, tokens, name);
+        served_call(&store, &objects, frame, asked, (prefill, None), given)
+    };
+    let decode = |decision: &Decision| pairs_of(decision).first().map(|&(_, decode)| decode);
+    let (mut named, mut own, mut locked) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let (mut called, mut called_own, mut called_locked) =
+        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    for n in 1..=8 {
+        named.extend(decode(&pair(n, 1024, b"first")));
+        own.extend(decode(&pair(n, 1024, b"")));
+        locked.extend(decode(&pair(n, 1023, b"turns")));
+        called.extend(decode(&call(n, 1024, b"first")));
+        called_own.extend(decode(&call(n, 1024, b"")));
+        called_locked.extend(decode(&call(n, 1023, b"turns")));
+    }
+    assert_eq!(named.len(), 1, "a long request under the named profile");
+    assert_eq!(own.len(), 3, "a long request under its binding's own");
+    assert_eq!(locked.len(), 1, "a short request under its binding's own");
+    assert_eq!(called.len(), 1, "a long call under the named profile");
+    assert_eq!(called_own.len(), 3, "a long call under its binding's own");
+    assert_eq!(
+        called_locked.len(),
+        1,
+        "a short call under its binding's own"
+    );
+    let declined = Some((ShedReason::PolicyDeclined, PROFILE_OVERRIDE));
+    assert_eq!(
+        shed_of(&pair(9, 1024, b"nobody")),
+        declined,
+        "a long request"
+    );
+    assert_eq!(shed_of(&call(9, 1024, b"nobody")), declined, "a long call");
+    assert_eq!(shed_of(&pair(9, 1023, b"nobody")), None, "a short request");
     assert_eq!(shed_of(&call(9, 1023, b"nobody")), None, "a short call");
 }

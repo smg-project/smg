@@ -244,11 +244,11 @@ It still calls the policy spec "the policy document".
 
 - Such a match beside a shadow profile with `prefix-affinity` or `warmup-slice`.
 
-- `override: allowed` on an `epd` binding beside such a match, or on a `pd-pair` binding there beside a pair's canary.
+- `override: allowed` on a `pd-pair` binding beside such a match, where a `pd-pair` binding of the spec names a canary.
 
 - A pair plan beside such a match on the road of an SMG gateway under a standalone service: no case checks that road yet.
 
-- An encode profile, an `overload` block or labels chosen by the request, and a decode profile chosen by it under `epd` or beside a canary.
+- An encode profile, an `overload` block or labels chosen by the request, and a decode profile chosen by it beside a canary.
 
 - A canary's decode profile chosen by the request.
 
