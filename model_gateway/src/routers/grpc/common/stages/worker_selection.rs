@@ -4063,13 +4063,7 @@ impl WorkerSelectionStage {
         // References go to E only; P consumes EC and D consumes KV. Diagnose
         // permanent constraints against membership, not transient health.
         let compatible = |encoder: &Arc<dyn Worker>, worker: &dyn Worker| {
-            let runtime = worker.metadata().spec.runtime_type;
-            encoder.metadata().spec.runtime_type == runtime
-                && (PdProtocol::encode_handoff(runtime) != Some(EncodeHandoff::PreparedInput)
-                    || prepared_input::compatible(encoder.as_ref(), worker))
-                && (PdProtocol::encode_handoff(runtime) != Some(EncodeHandoff::Push)
-                    || worker.worker_type() != &WorkerType::Prefill
-                    || ec_pair(encoder.as_ref(), worker))
+            encoder_feeds(encoder.as_ref(), worker)
         };
         let registered_ec = |worker: &dyn Worker| {
             !needs_encode
@@ -4414,11 +4408,23 @@ fn ec_role(worker: &dyn Worker, role: &str) -> bool {
 }
 
 /// EC producers and consumers must speak the same transfer protocol.
-pub(crate) fn ec_pair(encoder: &dyn Worker, prefill: &dyn Worker) -> bool {
+fn ec_pair(encoder: &dyn Worker, prefill: &dyn Worker) -> bool {
     ec_role(encoder, "ec_producer")
         && ec_role(prefill, "ec_consumer")
         && encoder.metadata().spec.labels.get("ec_connector")
             == prefill.metadata().spec.labels.get("ec_connector")
+}
+
+/// Whether `encoder` can hand off to `worker` under EPD selection's runtime,
+/// prepared-input, and EC-connector rules.
+pub(crate) fn encoder_feeds(encoder: &dyn Worker, worker: &dyn Worker) -> bool {
+    let runtime = worker.metadata().spec.runtime_type;
+    encoder.metadata().spec.runtime_type == runtime
+        && (PdProtocol::encode_handoff(runtime) != Some(EncodeHandoff::PreparedInput)
+            || prepared_input::compatible(encoder, worker))
+        && (PdProtocol::encode_handoff(runtime) != Some(EncodeHandoff::Push)
+            || *worker.worker_type() != WorkerType::Prefill
+            || ec_pair(encoder, worker))
 }
 
 fn encode_item_hashes(

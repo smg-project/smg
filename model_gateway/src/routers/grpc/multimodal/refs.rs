@@ -18,11 +18,12 @@ use smg_grpc_client::{common_proto as common, vllm_proto as vllm, MediaItemHints
 use smg_worker::{
     identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
     labels::SUPPORTS_VISION_LABEL,
-    pd::prepared_input,
 };
 
 use super::{
-    capability::{runtime_supports_modality, worker_takes_stripped_refs_side},
+    capability::{
+        runtime_supports_modality, worker_language_model_only, worker_takes_stripped_refs_side,
+    },
     config::MultimodalComponents,
     plan::{MediaPlan, PlaceholderTokens},
 };
@@ -37,7 +38,7 @@ use crate::{
         error,
         grpc::{
             common::stages::{
-                ec_pair,
+                encoder_feeds,
                 pd_protocol::{EncodeHandoff, PdProtocol},
             },
             context::WorkerSelection,
@@ -444,23 +445,12 @@ fn encoder_takes_ref_handoff(worker: &dyn Worker) -> bool {
     }
 }
 
-/// Whether `encoder` can hand off to `worker` under EPD selection's runtime,
-/// prepared-input, and EC-connector rules.
-fn encoder_compatible_with(encoder: &dyn Worker, worker: &dyn Worker) -> bool {
-    let runtime = worker.metadata().spec.runtime_type;
-    encoder.metadata().spec.runtime_type == runtime
-        && (PdProtocol::encode_handoff(runtime) != Some(EncodeHandoff::PreparedInput)
-            || prepared_input::compatible(encoder, worker))
-        && (PdProtocol::encode_handoff(runtime) != Some(EncodeHandoff::Push)
-            || *worker.worker_type() != WorkerType::Prefill
-            || ec_pair(encoder, worker))
-}
-
 /// Whether at least one routable candidate in the serving router's selection
 /// pool (`components.pixels_go_to`) — a regular worker, a compatible
 /// prefill/decode pair in the gRPC [`PdPairIndex`](crate::routers::common::pair_index::PdPairIndex),
 /// or an encode worker with a forwardable handoff feeding a compatible PD pair
-/// — can apply `MediaRef.detail` under `pin`.
+/// — can apply image `MediaRef.detail` under `pin` (and is not
+/// language-model-only, since `detail` only applies to image inputs).
 ///
 /// Used when neither the router (`!router_serves`) nor every worker in the
 /// fleet can apply `detail`: if a capable worker or compatible pair exists in
@@ -475,7 +465,10 @@ fn fleet_has_any_detail_worker(
 ) -> bool {
     let workers = registry.get_by_model(model_id);
     let capable = |w: &dyn Worker| {
-        worker_accepts_media_refs(w) && pipeline_admits(pin, w) && worker_takes_item_detail(w)
+        worker_accepts_media_refs(w)
+            && pipeline_admits(pin, w)
+            && worker_takes_item_detail(w)
+            && !worker_language_model_only(w)
     };
     match components.pixels_go_to {
         WorkerType::Encode => {
@@ -500,11 +493,11 @@ fn fleet_has_any_detail_worker(
                 .any(|(prefill, decodes)| {
                     capable_encoders
                         .iter()
-                        .any(|e| encoder_compatible_with(*e, prefill.as_ref()))
+                        .any(|e| encoder_feeds(*e, prefill.as_ref()))
                         && decodes.iter().any(|decode| {
                             capable_encoders
                                 .iter()
-                                .any(|e| encoder_compatible_with(*e, decode.as_ref()))
+                                .any(|e| encoder_feeds(*e, decode.as_ref()))
                         })
                 })
         }
@@ -819,6 +812,7 @@ pub(crate) fn resolve_mm_processing_for(
                 let epd = pool_has_encode_worker(workers.iter());
                 let is_uniform = |require_detail: bool| {
                     let push_encode = epd
+                        && (!require_detail || components.pixels_go_to == WorkerType::Encode)
                         && workers
                             .iter()
                             .filter(|worker| *worker.worker_type() == WorkerType::Encode)
@@ -826,7 +820,8 @@ pub(crate) fn resolve_mm_processing_for(
                                 encoder_takes_ref_handoff(worker.as_ref())
                                     && worker_accepts_media_refs(worker.as_ref())
                                     && (!require_detail
-                                        || worker_takes_item_detail(worker.as_ref()))
+                                        || (worker_takes_item_detail(worker.as_ref())
+                                            && !worker_language_model_only(worker.as_ref())))
                             });
                     push_encode
                         || (!workers.is_empty()

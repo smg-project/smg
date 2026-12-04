@@ -2035,6 +2035,150 @@ fn mixed_worker_only_epd_fleet_checks_ec_compatibility_for_detail() {
             "mode={mode:?}: {rendered}"
         );
     }
+
+    // A detail-capable Push encoder with `supports_vision="false"` cannot serve
+    // images; when another vision-capable encoder on the same EC connector
+    // lacks `mm_item_detail`, both `Auto` and `Worker` fall back to
+    // `detail_dropped` so the vision-capable encoder serves the request.
+    let no_vision_detail_encoder: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9989")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Encode)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .label("kv_connector", NIXL_CONNECTOR)
+            .label("supports_ec_transfer", "true")
+            .label("ec_connector", "ECConnectorB")
+            .label("ec_role", "ec_producer")
+            .label(MM_PROCESSOR_LABEL, GATEWAY_PIPELINE_PROCESSOR)
+            .label(MM_MEDIA_REF_SCHEMES_LABEL, "http,https,data")
+            .label(MM_ITEM_HINTS_LABEL, "true")
+            .label(MM_ITEM_DETAIL_LABEL, "true")
+            .label(SUPPORTS_VISION_LABEL, "false")
+            .build(),
+    );
+    let vision_split_epd = registry_with(vec![
+        no_vision_detail_encoder,
+        epd_worker(
+            "grpc://127.0.0.1:9990",
+            WorkerType::Encode,
+            "ECConnectorB",
+            false,
+        ),
+        epd_worker(
+            "grpc://127.0.0.1:9991",
+            WorkerType::Prefill,
+            "ECConnectorB",
+            false,
+        ),
+        epd_worker("grpc://127.0.0.1:9992", WorkerType::Decode, "", false),
+    ]);
+    for mode in [MmProcessingMode::Auto, MmProcessingMode::Worker] {
+        let mut p = detail_image_plan();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let resolved = metrics::with_local_recorder(&recorder, || {
+            resolve_mm_processing_for(
+                &epd_components(mode),
+                &vision_split_epd,
+                MODEL,
+                &mut p,
+                &worker_only,
+                false,
+            )
+        })
+        .expect("language-model-only detail encoder falls back to detail_dropped");
+        assert_eq!(resolved, MmProcessing::Worker, "mode={mode:?}");
+        assert!(
+            !plan_has_detail(&p),
+            "mode={mode:?}: language-model-only detail encoder must not preserve detail"
+        );
+        let rendered = handle.render();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.starts_with("smg_mm_processing_total{")
+                    && line.contains(r#"mode="worker""#)
+                    && line.contains(r#"reason="detail_dropped""#)),
+            "mode={mode:?}: {rendered}"
+        );
+    }
+
+    // On a Regular router (`pixels_go_to = WorkerType::Regular`), a registered
+    // Push+detail Encode worker must not trick `Auto`'s uniform check into
+    // keeping `detail` when the Regular worker is `inprocess`: it falls back
+    // to `detail_dropped`, whereas a detail-capable Regular worker keeps
+    // `detail` (`detail_steered`).
+    let regular_with_stray_push_encoder = registry_with(vec![
+        epd_worker(
+            "grpc://127.0.0.1:9993",
+            WorkerType::Encode,
+            "ECConnectorB",
+            true,
+        ),
+        capable("grpc://127.0.0.1:9994"),
+    ]);
+    let mut p = detail_image_plan();
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let resolved = metrics::with_local_recorder(&recorder, || {
+        resolve_mm_processing_for(
+            &components(MmProcessingMode::Auto),
+            &regular_with_stray_push_encoder,
+            MODEL,
+            &mut p,
+            &worker_only,
+            false,
+        )
+    })
+    .expect("Regular router ignores Push encoder and drops detail for inprocess Regular worker");
+    assert_eq!(resolved, MmProcessing::Worker);
+    assert!(!plan_has_detail(&p));
+    let rendered = handle.render();
+    assert!(
+        rendered
+            .lines()
+            .any(|line| line.starts_with("smg_mm_processing_total{")
+                && line.contains(r#"mode="worker""#)
+                && line.contains(r#"reason="detail_dropped""#)),
+        "{rendered}"
+    );
+
+    let regular_capable_with_stray_push_encoder = registry_with(vec![
+        epd_worker(
+            "grpc://127.0.0.1:9995",
+            WorkerType::Encode,
+            "ECConnectorB",
+            true,
+        ),
+        applies_hints_and_detail("grpc://127.0.0.1:9996"),
+    ]);
+    let mut p = detail_image_plan();
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let resolved = metrics::with_local_recorder(&recorder, || {
+        resolve_mm_processing_for(
+            &components(MmProcessingMode::Auto),
+            &regular_capable_with_stray_push_encoder,
+            MODEL,
+            &mut p,
+            &worker_only,
+            false,
+        )
+    })
+    .expect("Regular router preserves detail when Regular worker supports mm_item_detail");
+    assert_eq!(resolved, MmProcessing::Worker);
+    assert!(plan_has_detail(&p));
+    let rendered = handle.render();
+    assert!(
+        rendered
+            .lines()
+            .any(|line| line.starts_with("smg_mm_processing_total{")
+                && line.contains(r#"mode="worker""#)
+                && line.contains(r#"reason="detail_steered""#)),
+        "{rendered}"
+    );
 }
 
 /// A hinted image of a family the engine's processor does not expand is
