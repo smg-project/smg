@@ -1,4 +1,5 @@
 use super::*;
+use crate::policies::consistent_hashing::tests::InOrder;
 
 /// A pair's dispatch moves its key's pin to the worker of the side it
 /// names: the pair's decode worker on the decode side, the target
@@ -1704,6 +1705,11 @@ fn a_shadow_that_reads_a_ring_is_asked_its_place_under_its_sides_rule() {
     }
 }
 
+/// A lender that lends `ring` and its first place to every profile.
+fn lending<'l>(ring: &'l InOrder) -> impl Fn(u16) -> Option<(&'l dyn LentRing, &'l [u64])> {
+    move |_| Some((ring as &dyn LentRing, &[0][..]))
+}
+
 /// Stated that place, a shadow that scores by the ring places a new key
 /// on the ring its request lends, where its side's rule hands a new key
 /// to the profile: on the worker of its side that the ring reaches
@@ -1711,13 +1717,6 @@ fn a_shadow_that_reads_a_ring_is_asked_its_place_under_its_sides_rule() {
 /// by a ring of its own, and name one worker under both orders.
 #[test]
 fn a_placed_sides_shadow_places_a_new_key_on_the_ring_its_request_lends() {
-    use crate::policies::consistent_hashing::tests::InOrder;
-
-    // A lender that lends `ring` and its first place to every profile.
-    fn lending<'l>(ring: &'l InOrder) -> impl Fn(u16) -> Option<(&'l dyn LentRing, &'l [u64])> {
-        move |_| Some((ring as &dyn LentRing, &[0][..]))
-    }
-
     let engine = shadowed_sessions_engine(ring_profile);
     let [mut prefills, mut decodes] = two_sides(&[0, 5, 9], &[0, 5, 9]);
     for (side, rows) in [("p", &mut prefills), ("d", &mut decodes)] {
@@ -1749,6 +1748,59 @@ fn a_placed_sides_shadow_places_a_new_key_on_the_ring_its_request_lends() {
         });
         let reached = |rows: &[Candidate]| Some((rows[first].id.0, SessionVerdict::None));
         assert_eq!(shadows, [reached(&prefills), reached(&decodes)], "{key}");
+    }
+}
+
+/// A decode decided again states its shadow that place too. With the
+/// pin's worker down the call places the key again, and a shadow whose
+/// filters drop that worker places it by its own stages: one that scores
+/// by the ring names the decode the lent ring reaches first, whichever
+/// order the ring holds, where the call names one decode under both.
+/// Stated no place it would score by a ring of its own.
+#[test]
+fn a_later_decodes_shadow_places_its_key_again_on_the_ring_its_request_lends() {
+    let engine = shadowed_sessions_engine(ring_profile);
+    let mut scratch = Scratch::new();
+    let [prefills, mut decodes] = two_sides(&[0], &[0, 5, 9]);
+    for (at, row) in decodes.iter_mut().enumerate() {
+        row.id = WorkerId::from_address(&format!("d{at}"));
+    }
+    // Each key's pair claims the first decode, and its dispatch pins it.
+    for key in [7, 8] {
+        let pools = PairPools {
+            prefills: &prefills,
+            decodes: &decodes,
+            ..PairPools::default()
+        };
+        let facts = pair_request(Some(key));
+        let (places, _) = pair_placed_in(&engine, &facts, pools, &mut scratch);
+        assert_eq!(places, (0, 0), "{key}");
+    }
+    // The pin's worker is down: the call claims the second decode, of the
+    // fewest requests left, and the shadow's filters drop the pin's too.
+    decodes[0].health.healthy = false;
+    let pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        ..PairPools::default()
+    };
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    let held = prefills[0].id;
+    // Each key under an order of its own: the ring reaches the decode at
+    // `first` ahead of the others.
+    for (key, first) in [(7, 2usize), (8, 1)] {
+        let ring = InOrder([first, 0, 3 - first].map(|at| format!("d{at}")).to_vec());
+        let lends = lending(&ring);
+        let facts = pair_request(Some(key));
+        let live = engine.decide_decode(&facts, &pool, pools, held, None, &cx, &mut scratch);
+        let pair = live.pick().and_then(|pick| pick.targets.first()?.pair);
+        let named = pair.map(|pair| (pair.decode_position, pair.decode_verdict));
+        assert_eq!(named, Some((1, DecodeVerdict::CLAIMED)), "{key}");
+        let scratch = &mut scratch;
+        let shadow =
+            engine.shadow_decode_later(0, &facts, &pool, pools, held, None, &cx, scratch, &lends);
+        let reached = Some((decodes[first].id.0, SessionVerdict::None));
+        assert_eq!(first_said(shadow), reached, "{key}");
     }
 }
 

@@ -355,9 +355,18 @@ Such a pair's decode side is labelled by the decode profile of the canary of the
 Beside a canary two such bindings still name one decode profile of their own.
 The engine's own two decode entries hold no pair: they find their binding by the later call's request and ask its canary again.
 
+A `pd-pair` binding's shadow stands beside such a field, by side.
+A pair's sides ask the shadows of the binding its request takes, and each word is counted under that binding's place.
+A decode decided after its prefill asks the decode side's shadow of the binding its own call's request takes, as the call finds its decode profile.
+Where none of them takes that request, it asks the shadow of the first, which the call runs under.
+One lookup finds that binding, by the request, under a document one of whose pair bindings names a shadow beside such a field.
+Under any other document one test says so, and the lookup of the model alone answers as before.
+A side's shadow that reads who holds a prompt is refused there, and so is one that reads the hash ring, each at the side's own path under the binding's `shadow`.
+
 Every host refuses these things beside such a field, on a binding of either plan.
-They are a side that reads who holds a prompt, a routing key and a shadow.
-A routing key is refused since no case of this build holds a pair's two decisions to one key read by its own binding's sources, and a shadow since a pair's sides ask their shadows of the model alone.
+They are a side that reads who holds a prompt and a routing key.
+A routing key is refused since no case of this build holds a pair's two decisions to one key read by its own binding's sources.
+An `epd` binding's shadow is refused there too: no case of this build holds an encode request's shadows to its request's own binding.
 An `epd` binding's `canary` is refused there too: no encode request's pair is decided under one beside such a field yet.
 A side whose profile reads the hash ring is refused there on a binding that names a canary, the binding's own side and its canary's: no case of this build holds a canary's pair to the ring.
 On a binding that names no canary such a side is taken: what answers the ring's question for such a model names the document's one such profile on a side too, a pair's decode side among them.
@@ -5190,7 +5199,8 @@ It is bounded by the tree's size bound and the time between two eviction passes.
   two bindings of either plan that name no canary may name a decode profile each, two `epd` bindings may name an encode profile each, an `epd` binding may say `override: allowed`, and a `pd-pair` binding may say it in a document whose `pd-pair` bindings name no canary;
   two `pd-pair` bindings may list labels of their own, and each of a pair's decisions holds its sides to the labels of its request's own binding;
   a `pd-pair` binding's `canary` stands there, where those bindings name one decode profile of their own, and their canaries may name a decode profile each: a later decode of a canary's pair runs the canary's of the binding its own call's request finds;
-  not built: a routing key or a shadow on a binding of such a plan there, a `canary` on an `epd` binding there, `override: allowed` on a `pd-pair` binding beside a pair's canary, and a decode profile chosen by the request beside a canary;
+  a `pd-pair` binding's shadow stands there by side, in a host's own process and through a served controller, where no side's shadow reads who holds a prompt or a hash ring: each of a pair's decisions asks the shadows of its request's own binding;
+  not built: a routing key on a binding of such a plan there, a shadow or a `canary` on an `epd` binding there, `override: allowed` on a `pd-pair` binding beside a pair's canary, and a decode profile chosen by the request beside a canary;
   a document that states such a field beside one of those is refused as not in this build, by the path of what stands beside it;
   a sessions rule stands beside such a field on a binding of one profile, on one of the `pd-pair` plan and on one of the `epd` plan;
   over a catalog that says its host keys a request by the request's own binding (`StageRegistry::keying_by_binding`) the bindings one request can be taken by may name two keys, and a binding of one profile may state a routing key, where the key is read off the binding that takes the request, and a decode decided after its prefill and an encode request's pass find that binding too;
@@ -5483,6 +5493,7 @@ The engine can tell for two profiles that list the same built-in filters, and fo
 It cannot for a profile whose filters it asks by a call each, as under a room rule of an operator's own.
 It runs a pair's shadows by side at the pair's first decision and at an encode request's, and the decode side's at a decode decided again, where a host decides in its own process.
 It counts them by side, a decode decided again apart.
+Where a fact of the request chooses among a model's `pd-pair` bindings, each of a pair's decisions asks the shadows of its request's own binding, and counts under it.
 An encode request's sides are asked behind its decision, over the workers its pair's decision read.
 Where an item then finds no encoder, the request is turned away and each side is counted as skipped.
 A side its binding's sessions rule or its picker's assignment places is shadowed under the same rule or assignment.

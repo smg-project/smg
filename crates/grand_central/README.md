@@ -254,7 +254,9 @@ It still calls the policy spec "the policy document".
 
 - In the standalone service, two profiles with `prefix-affinity` or `warmup-slice` for one model beside such a match, where both read rows of their own.
 
-- A routing key or a shadow on a `pd-pair` or an `epd` binding beside such a match.
+- A routing key on a `pd-pair` or an `epd` binding beside such a match.
+
+- A shadow on an `epd` binding beside such a match, and a `pd-pair` side's shadow with `consistent-hash` there.
 
 - The `consistent-hash` profile on a side of a `pd-pair` binding that names a canary, beside such a match.
 

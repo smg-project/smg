@@ -6825,6 +6825,14 @@ pub(crate) const PAIR_CANARIES: u8 = 32;
 /// A binding of the generation names an admission that is on and states a
 /// line ([`Engine::admit`]).
 pub(crate) const ADMISSIONS: u8 = 64;
+/// A pair binding of the generation names a side's shadow, under a
+/// document one of whose bindings asks a fact of the request
+/// ([`Engine::match_requests`]). A pair of the document then asks its
+/// sides' shadows of its request's own binding
+/// ([`Engine::pair_shadow_of`]). Under any other document a pair that is
+/// lent room for its shadows tests this word, and asks them of its model
+/// alone as before.
+pub(crate) const PAIR_SHADOWS_ASKED: u8 = 128;
 
 /// How a send told out of line reaches the tallies of sends
 /// (`Engine::tells`): one byte of two bits, the first for a tally that

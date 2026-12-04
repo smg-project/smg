@@ -1378,19 +1378,25 @@ fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding()
     }
 }
 
-/// A routing key and a shadow on a pair's binding stay refused beside a
-/// match on the request, each by its path. No case of this build holds a
-/// pair's two decisions to one key read by its own binding's sources, and
-/// a pair's sides ask their shadows of the model alone. The key is refused
-/// in the pair's words under a host that keys a request by the request's
-/// own binding, and in the words of every plan over the stock catalog. The
-/// shadow is refused in the pair's words over both. A pair's binding
-/// states each under no match, as before.
+/// A routing key on a pair's binding stays refused beside a match on the
+/// request, by its path: no case of this build holds a pair's two
+/// decisions to one key read by its own binding's sources. The key is
+/// refused in the pair's words under a host that keys a request by the
+/// request's own binding, and in the words of every plan over the stock
+/// catalog.
+///
+/// A shadow on a pair's binding stands there by side, over both catalogs:
+/// on the pair's binding that asks, and on one that asks nothing. Two
+/// stay refused, each by the side's own path under the shadow: a side's
+/// shadow whose profile reads who holds a prompt, and one whose profile
+/// reads a hash ring. A pair's binding states a key and a shadow under no
+/// match, as before.
 #[test]
-fn a_pairs_routing_key_and_its_shadows_beside_a_match_are_refused_by_their_paths() {
+fn a_pairs_routing_key_beside_a_match_is_refused_and_its_shadows_stand_by_side() {
     const KEYED: &str = "a routing key on a binding of the pd-pair plan in a document that matches by a fact of the request";
     const EVERY_PLAN: &str = "a routing key in a document that matches by a fact of the request";
-    const SHADOWED: &str = "a shadow on a binding of the pd-pair plan in a document that matches by a fact of the request";
+    const HELD: &str = "a pair's side whose shadow reads who holds a prompt in a document that matches by a fact of the request";
+    const RINGED: &str = "a pair's side whose shadow reads a hash ring in a document that matches by a fact of the request";
     const KEY: &str = r#""routing_key":{"sources":[{"rid":true}]}"#;
     const SHADOW: &str = r#""shadow":{"prefill":"first"}"#;
     let lacks = |refused: SpecError| match refused {
@@ -1419,14 +1425,27 @@ fn a_pairs_routing_key_and_its_shadows_beside_a_match_are_refused_by_their_paths
             "{bindings}"
         );
     }
-    for (at, bindings) in on_each(SHADOW).iter().enumerate() {
-        let path = format!("bindings[{at}].shadow");
+    // A side's shadow stands on either binding, over both catalogs.
+    for bindings in on_each(SHADOW) {
         for catalog in [&stock, &by_binding] {
-            assert_eq!(
-                lacks(refusal(bindings, catalog)),
-                (path.clone(), SHADOWED),
-                "{bindings}"
-            );
+            let validated = document(&bindings).validate_in(catalog, &[]);
+            assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
+        }
+    }
+    // One whose profile reads who holds a prompt, or the ring, is refused
+    // by the side's own path under the shadow.
+    let reads = [("cache_aware", HELD), ("consistent_hashing", RINGED)];
+    for side in ["prefill", "decode"] {
+        for (preset, what) in reads {
+            let shadow = format!(r#""shadow":{{"{side}":"reads"}}"#);
+            for (at, bindings) in on_each(&shadow).iter().enumerate() {
+                let document = with_presets(bindings, &[("reads", preset)]);
+                let path = format!("bindings[{at}].shadow.{side}");
+                for catalog in [&stock, &by_binding] {
+                    let lacks = lacks_in(&document, catalog);
+                    assert_eq!(lacks, Some((path.clone(), what)), "{bindings}");
+                }
+            }
         }
     }
     // Under no match a pair's binding states each, as before.
@@ -1436,6 +1455,70 @@ fn a_pairs_routing_key_and_its_shadows_beside_a_match_are_refused_by_their_paths
             let validated = document(&plain).validate_in(catalog, &[]);
             assert!(validated.is_ok(), "{plain}: {:?}", validated.err());
         }
+    }
+}
+
+/// A pair's sides ask their shadows of the binding their request takes:
+/// the word is that binding's, whichever of a model's pair bindings names
+/// the shadows, and none for a request of a binding that names none. A
+/// decode call behind its prefill is answered by its own request's
+/// binding too, and by the first of the model's pair bindings where none
+/// takes its request. A first decision no binding takes has no word. A
+/// model one binding takes whole is answered by that binding, whatever
+/// its request states. A document none of whose pair bindings names a
+/// shadow says so by one word.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_pairs_shadow_word_is_its_requests_bindings() {
+    use crate::engine::framework::{ShadowRows, PAIR_SHADOWS_ASKED};
+
+    const SHADOW: &str = r#""shadow":{"prefill":"first","decode":"first"}"#;
+    // Short prompts pair under a binding of their own, and a prompt of a
+    // size between the two is no binding's.
+    const SHORT: &str = r#""match":{"model":"m","prompt_tokens":{"max":99}}"#;
+    let word = |engine: &Engine, tokens: u32, again: bool| {
+        let word = engine.pair_shadow_of(&sized("m", tokens), again);
+        word.map(|(at, rows)| (at, rows == ShadowRows::Sides))
+    };
+    let asked = |engine: &Engine| engine.seat_flags() & PAIR_SHADOWS_ASKED != 0;
+
+    // The long prompts' binding names the shadows.
+    let long = engine_of(&format!("{{{SIZED},{PAIR},{SHADOW}}},{{{SHORT},{PAIR}}}"));
+    assert!(asked(&long));
+    for again in [false, true] {
+        assert_eq!(word(&long, 4_096, again), Some((0, true)), "{again}");
+        assert_eq!(word(&long, 9, again), None, "{again}");
+    }
+    assert_eq!(word(&long, 1_000, false), None);
+    assert_eq!(
+        word(&long, 1_000, true),
+        Some((0, true)),
+        "the first binding's"
+    );
+
+    // The short prompts' binding names them.
+    let short = engine_of(&format!("{{{SIZED},{PAIR}}},{{{SHORT},{PAIR},{SHADOW}}}"));
+    assert!(asked(&short));
+    for again in [false, true] {
+        assert_eq!(word(&short, 9, again), Some((1, true)), "{again}");
+        assert_eq!(word(&short, 4_096, again), None, "{again}");
+        assert_eq!(word(&short, 1_000, again), None, "{again}");
+    }
+
+    // One binding takes the model whole, beside another model's match.
+    let other = r#"{"match":{"model":"other","prompt_tokens":{"min":1}},"profile":"third"}"#;
+    let whole = format!(r#"{other},{{"match":{{"model":"m"}},{PAIR},{SHADOW}}}"#);
+    let whole = engine_of(&whole);
+    assert!(asked(&whole));
+    for (tokens, again) in [(0, false), (4_096, false), (1_000, true)] {
+        assert_eq!(word(&whole, tokens, again), Some((1, true)), "{tokens}");
+    }
+
+    // No pair binding names a shadow: one word says so.
+    let none = engine_of(&format!("{{{SIZED},{PAIR}}},{{{SHORT},{PAIR}}}"));
+    assert!(!asked(&none));
+    for (tokens, again) in [(4_096, false), (9, false), (1_000, true)] {
+        assert_eq!(word(&none, tokens, again), None, "{tokens}");
     }
 }
 
