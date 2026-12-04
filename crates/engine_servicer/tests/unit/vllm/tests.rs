@@ -4772,7 +4772,7 @@ async fn hinted_refs_reach_a_processor_that_applies_hints() {
     let video_hints = MediaItemHints {
         max_long_side_pixel: Some(1008),
         fps: Some(2.0),
-        detail: None,
+        detail: Some("HIGH".to_string()),
     };
     let high_detail_hints = MediaItemHints {
         max_long_side_pixel: None,
@@ -4804,7 +4804,7 @@ async fn hinted_refs_reach_a_processor_that_applies_hints() {
             reference(
                 common::Modality::Video,
                 "https://example.com/x.mp4",
-                video_hints.clone(),
+                video_hints,
             ),
             reference(
                 common::Modality::Image,
@@ -4838,7 +4838,11 @@ async fn hinted_refs_reach_a_processor_that_applies_hints() {
             MediaRefItem {
                 modality: "video".to_string(),
                 url: "https://example.com/x.mp4".to_string(),
-                hints: video_hints,
+                hints: MediaItemHints {
+                    max_long_side_pixel: Some(1008),
+                    fps: Some(2.0),
+                    detail: Some("high".to_string()),
+                },
             },
             MediaRefItem {
                 modality: "image".to_string(),
@@ -4944,29 +4948,6 @@ async fn detail_refs_require_capability_valid_values_and_visual_modality() {
             status.message()
         );
     }
-    // Video references also refuse `detail` until video preprocessing consumes it.
-    let mut req = generate_request("mr33v", false, Vec::new());
-    req.media_refs = Some(vllm::MediaRefs {
-        items: vec![vllm::MediaRef {
-            modality: common::Modality::Video as i32,
-            url: "https://example.com/x.mp4".to_string(),
-            detail: Some("high".to_string()),
-            ..Default::default()
-        }],
-    });
-    let status = h
-        .client
-        .generate(req)
-        .await
-        .expect_err("video detail refused");
-    assert_eq!(status.code(), Code::InvalidArgument);
-    assert!(
-        status
-            .message()
-            .contains("detail is supported for image references only, not video"),
-        "{}",
-        status.message()
-    );
     assert!(capable.requests().is_empty());
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 
@@ -4990,7 +4971,7 @@ async fn detail_refs_require_capability_valid_values_and_visual_modality() {
     assert!(
         status
             .message()
-            .contains("detail is supported for image references only, not audio"),
+            .contains("detail is supported for image and video references only, not audio"),
         "{}",
         status.message()
     );

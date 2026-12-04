@@ -582,11 +582,12 @@ fn a_word_of_the_hold_is_refused_in_an_admission_with_no_line() {
 }
 
 /// The engine over worker lists counts a limit of an admission that is
-/// on, under `log-only`. A build without that engine counts none, and a
+/// on, in either mode. A build without that engine counts none, and a
 /// host that counts none keeps the refusal, as the standalone controller
 /// does: each is told so at `limits`, as not in this build, behind every
-/// check of the limit's shape. A limit in `enforce` is told so at its own
-/// `mode`: no engine refuses a request by a limit yet. A limit by tenant
+/// check of the limit's shape. A limit in `enforce` is taken, but for one
+/// with an amount that the admission's `share` brings under 1: it would
+/// refuse every request, and is told so at its own `mode`. A limit by tenant
 /// under a host that states no tenant is told so first, at its `by`. The
 /// band is the hold's word, so an admission with no line asks no host for
 /// one.
@@ -624,16 +625,40 @@ fn a_limit_of_an_admission_that_is_on_is_counted_or_told_what_lacks() {
     let uncounting = tenants().without_counted_limits();
     assert_eq!(refused(&by_admission, &uncounting), uncounted());
     assert_eq!(refused(&by_tenant, &uncounting), uncounted());
-    // A limit in `enforce` is told so at its own `mode`, under either
-    // host: the first of them, where two are.
-    let enforced = on(json!([
-        { "by": "admission", "requests_per_minute": 600 },
-        { "by": "admission", "tokens_per_minute": 9, "mode": "enforce" },
-        { "by": "admission", "tokens_per_minute": 8, "mode": "enforce" }
-    ]));
-    let told = lacks("admissions.held.limits[1].mode", LIMIT_IN_ENFORCE);
-    assert_eq!(refused(&enforced, &stock), told);
-    assert_eq!(refused(&enforced, &uncounting), told);
+    // A limit in `enforce` is taken as one in `log-only` is, by a host
+    // that counts limits, and a host that counts none keeps its refusal.
+    let enforced = |share: f64| {
+        let limits = json!([
+            { "by": "admission", "requests_per_minute": 600 },
+            { "by": "admission", "tokens_per_minute": 9, "mode": "enforce" },
+            { "by": "admission", "requests_per_minute": 2, "mode": "enforce" }
+        ]);
+        holding(json!({ "enabled": true, "share": share, "limits": limits }))
+    };
+    #[cfg(feature = "in-process")]
+    assert!(enforced(1.0).validate_in(&stock, &[]).is_ok());
+    #[cfg(not(feature = "in-process"))]
+    assert_eq!(refused(&enforced(1.0), &stock), uncounted());
+    assert_eq!(refused(&enforced(1.0), &uncounting), uncounted());
+    // At a share of a half, two requests are one and nine tokens are four
+    // and a half: taken. At a share of a tenth nine tokens are under one:
+    // that limit would refuse every request, and is told so at its own
+    // `mode` under either host, the first of them where two are. A limit
+    // in `log-only` of such an amount is counted.
+    #[cfg(feature = "in-process")]
+    assert!(enforced(0.5).validate_in(&stock, &[]).is_ok());
+    let told = lacks("admissions.held.limits[1].mode", ENFORCED_UNDER_ONE);
+    assert_eq!(refused(&enforced(0.1), &stock), told);
+    assert_eq!(refused(&enforced(0.1), &uncounting), told);
+    let in_log_only = holding(json!({
+        "enabled": true,
+        "share": 0.1,
+        "limits": [{ "by": "admission", "requests_per_minute": 2 }],
+    }));
+    #[cfg(feature = "in-process")]
+    assert!(in_log_only.validate_in(&stock, &[]).is_ok());
+    #[cfg(not(feature = "in-process"))]
+    assert_eq!(refused(&in_log_only, &stock), uncounted());
     // An admission that is off states a limit by tenant under either host.
     let off = holding(json!({ "limits": [{ "tokens_per_minute": 2_000_000 }] }));
     assert!(off.validate().is_ok());
@@ -954,6 +979,52 @@ fn the_profiles_of_one_admission_keep_one_tally_a_side() {
             what: OTHER_TALLY,
             other: 0,
         }
+    );
+}
+
+/// Two bindings of the `pd-pair` plan that take requests of one model may
+/// list other labels: each of a pair's decisions holds its sides to the
+/// labels of its request's own binding. Beside an admission that is on
+/// they may not: the bindings of one admission read the same workers,
+/// under that plan as under one profile, and the later one is refused at
+/// its `admission`.
+#[cfg(feature = "in-process")]
+#[test]
+fn the_pair_bindings_of_one_admission_state_the_same_labels() {
+    let catalog = StageRegistry::builtin().holding_labels();
+    let under = |admission: Option<&str>, later: &str| -> PolicySpec {
+        let pair = |matcher: Value| {
+            let mut binding = json!({
+                "match": matcher,
+                "plan": "pd-pair",
+                "profiles": { "prefill": "p", "decode": "d" }
+            });
+            if let Some(name) = admission {
+                binding["admission"] = json!(name);
+            }
+            binding
+        };
+        let sized = json!({ "model": "m", "prompt_tokens": { "max": 100 }, "labels": ["tier"] });
+        let rest = json!({ "model": "m", "labels": [later] });
+        // A pair's admission reads a side of its plan: the prefills here.
+        let admissions = match admission {
+            Some(name) => json!({ name: line(json!({ "pool": "prefill" })) }),
+            None => json!({}),
+        };
+        let mut written = document(admissions, json!([pair(sized), pair(rest)]));
+        written.view.labels = vec!["tier".to_owned(), "zone".to_owned()];
+        written
+    };
+    let refused = |document: PolicySpec| document.validate_in(&catalog, &[]).err();
+    assert_eq!(refused(under(None, "zone")), None);
+    assert_eq!(refused(under(Some("held"), "tier")), None);
+    assert_eq!(
+        refused(under(Some("held"), "zone")),
+        Some(SpecError::NotAlikeInBuild {
+            path: "bindings[1].admission".to_owned(),
+            what: OTHER_LABELS,
+            other: 0,
+        })
     );
 }
 

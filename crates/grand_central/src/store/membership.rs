@@ -258,7 +258,7 @@ pub struct FactPastBound {
 
 impl WorkerFacts {
     /// What a row's numbers are charged in [`Self::weight`].
-    pub const NUMBERS: usize = 160;
+    pub const NUMBERS: usize = 166;
     /// What a row is charged beside its numbers where its worker states a
     /// fact for a request's hard demands: the wire's block at its widest.
     pub const DEMAND_FACTS: usize = 22;

@@ -245,14 +245,13 @@ fn outcome_of(error: &MediaError) -> MediaOutcome {
 /// Validate and canonicalize one `MediaRef.detail` value.
 ///
 /// Accepts `"auto"`, `"default"`, `"low"`, and `"high"` (case-insensitive) on
-/// `"image"` references, normalizing `"default"` to `"auto"` and lower-casing
-/// the result. Rejects non-image modalities (such as `"video"` or `"audio"`,
-/// where smg's worker pipeline does not consume `detail`) and unrecognized or
-/// empty detail strings with `INVALID_ARGUMENT`.
+/// `"image"` and `"video"` references, normalizing `"default"` to `"auto"` and
+/// lower-casing the result. Rejects unsupported modalities (such as `"audio"`)
+/// and unrecognized or empty detail strings with `INVALID_ARGUMENT`.
 fn normalize_media_ref_detail(index: usize, modality: &str, raw: &str) -> Result<String, Status> {
-    if modality != "image" {
+    if modality != "image" && modality != "video" {
         return Err(Status::invalid_argument(format!(
-            "media_refs[{index}]: detail is supported for image references only, not {modality}"
+            "media_refs[{index}]: detail is supported for image and video references only, not {modality}"
         )));
     }
     if raw.eq_ignore_ascii_case("auto") || raw.eq_ignore_ascii_case("default") {

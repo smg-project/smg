@@ -45,6 +45,7 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 libloading = "0.8"
 ndarray = "0.17"
 once_cell = "1.21.4"
+rand.workspace = true
 rayon = "1.12"
 rustfft = "6.4"
 symphonia = { version = "0.6", default-features = false, features = ["all-formats", "all-meta", "adpcm", "alac", "flac", "mp1", "mp2", "mp3", "pcm", "vorbis"] }

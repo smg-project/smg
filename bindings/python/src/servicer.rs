@@ -34,7 +34,13 @@ use engine_servicer::{
     DEFAULT_ENGINE_PREFILL_TOKENS_PER_SEC, DEFAULT_ENGINE_SILENCE_TIMEOUT,
     DEFAULT_ENGINE_STARTUP_CEILING, DEFAULT_ENGINE_STARTUP_TIMEOUT, PIXEL_MODALITIES,
 };
-use llm_multimodal::{jpeg_turbo::TurboJpegPolicy, MediaErrorCode, Modality};
+use llm_multimodal::{
+    jpeg_turbo::TurboJpegPolicy,
+    media::{
+        DEFAULT_FETCH_INITIAL_BACKOFF_MS, DEFAULT_FETCH_MAX_BACKOFF_MS, DEFAULT_FETCH_MAX_RETRIES,
+    },
+    MediaErrorCode, MediaFetchRetryConfig, Modality,
+};
 use prost::Message;
 use pyo3::{
     exceptions::{PyMemoryError, PyRuntimeError, PyTimeoutError, PyValueError},
@@ -579,20 +585,6 @@ impl MediaProcessor for SmgMediaProcessor {
     }
 }
 
-/// Parse a canonical detail word (`auto`, `default`, `low`, `high`) into
-/// [`llm_multimodal::ImageDetail`], returning `None` for any other token.
-fn parse_detail_word(detail: &str) -> Option<llm_multimodal::ImageDetail> {
-    if detail.eq_ignore_ascii_case("auto") || detail.eq_ignore_ascii_case("default") {
-        Some(llm_multimodal::ImageDetail::Auto)
-    } else if detail.eq_ignore_ascii_case("low") {
-        Some(llm_multimodal::ImageDetail::Low)
-    } else if detail.eq_ignore_ascii_case("high") {
-        Some(llm_multimodal::ImageDetail::High)
-    } else {
-        None
-    }
-}
-
 /// A request's references as smg's pipeline takes them: image and video
 /// items, each with the per-item hints and validated `detail` it carried.
 fn smg_worker_media_items(items: Vec<MediaRefItem>) -> Result<Vec<WorkerMediaItem>, MediaError> {
@@ -611,13 +603,7 @@ fn smg_worker_media_items(items: Vec<MediaRefItem>) -> Result<Vec<WorkerMediaIte
             };
             let detail = match item.hints.detail.as_deref() {
                 None => None,
-                Some(_) if modality != Modality::Image => {
-                    return Err(MediaError::Invalid(format!(
-                        "media_refs[{index}]: detail is supported for image references only, not {}",
-                        item.modality
-                    )));
-                }
-                Some(raw) => Some(parse_detail_word(raw).ok_or_else(|| {
+                Some(raw) => Some(llm_multimodal::ImageDetail::parse(raw).ok_or_else(|| {
                     MediaError::Invalid(format!(
                         "media_refs[{index}]: unsupported detail option {raw:?}"
                     ))
@@ -654,17 +640,19 @@ fn worker_media_error_to_status(error: WorkerMediaError) -> tonic::Status {
     }
 }
 
-/// Parse an optional OpenAI/MiniMax image detail string (`auto`, `default`,
-/// `low`, `high`) into [`llm_multimodal::ImageDetail`].
+/// Parse an optional OpenAI or MiniMax detail string (`auto`, `default`, `low`, `high`)
+/// into [`llm_multimodal::ImageDetail`], mapping `"default"` to [`llm_multimodal::ImageDetail::Auto`].
 fn parse_image_detail(
     raw: Option<&str>,
 ) -> Result<Option<llm_multimodal::ImageDetail>, tonic::Status> {
     let Some(detail) = raw.filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
-    parse_detail_word(detail).map(Some).ok_or_else(|| {
-        tonic::Status::invalid_argument(format!("unsupported image detail option: {detail:?}"))
-    })
+    llm_multimodal::ImageDetail::parse(detail)
+        .map(Some)
+        .ok_or_else(|| {
+            tonic::Status::invalid_argument(format!("unsupported image detail option: {detail:?}"))
+        })
 }
 
 struct SmgSglangMediaProcessor {
@@ -789,6 +777,35 @@ fn native_media_options(
         .map(|v| v.extract())
         .transpose()?
         .unwrap_or(30_000);
+    let fetch_max_retries: u32 = item("fetch_max_retries")?
+        .map(|v| v.extract())
+        .transpose()?
+        .unwrap_or(DEFAULT_FETCH_MAX_RETRIES);
+    let fetch_initial_backoff_ms: u64 = item("fetch_initial_backoff_ms")?
+        .map(|v| v.extract())
+        .transpose()?
+        .unwrap_or(DEFAULT_FETCH_INITIAL_BACKOFF_MS);
+    let fetch_max_backoff_ms: u64 = item("fetch_max_backoff_ms")?
+        .map(|v| v.extract())
+        .transpose()?
+        .unwrap_or(DEFAULT_FETCH_MAX_BACKOFF_MS);
+    if fetch_initial_backoff_ms == 0 {
+        return Err(PyValueError::new_err(
+            "fetch_initial_backoff_ms must be positive",
+        ));
+    }
+    if fetch_max_backoff_ms < fetch_initial_backoff_ms {
+        return Err(PyValueError::new_err(format!(
+            "fetch_max_backoff_ms ({fetch_max_backoff_ms}) must be >= \
+             fetch_initial_backoff_ms ({fetch_initial_backoff_ms})"
+        )));
+    }
+    let fetch_retry = MediaFetchRetryConfig {
+        max_retries: fetch_max_retries,
+        initial_backoff_ms: fetch_initial_backoff_ms,
+        max_backoff_ms: fetch_max_backoff_ms,
+        ..MediaFetchRetryConfig::default()
+    };
     // The engine's per-prompt limits by modality name; one the pipeline does
     // not fetch is of no consequence here.
     let engine_item_limits = item("engine_item_limits")?
@@ -834,6 +851,7 @@ fn native_media_options(
             allowed_domains,
             fetch_timeout: Duration::from_millis(fetch_timeout_ms),
             video_fetch_timeout: Duration::from_millis(video_fetch_timeout_ms),
+            fetch_retry,
             video_frame_budget,
             video_loader_rule: string("video_loader_rule")?,
             encoder_budget,
@@ -2341,10 +2359,10 @@ mod media_processor_tests {
         };
         let items = smg_worker_media_items(vec![
             item("image", Some(504), None, Some("low")),
-            item("video", Some(1008), Some(2.0), None),
+            item("video", Some(1008), Some(2.0), Some("high")),
             item("image", None, None, Some("HIGH")),
             item("image", None, None, Some("default")),
-            item("image", None, None, None),
+            item("video", None, None, None),
         ])
         .unwrap();
         let summary: Vec<_> = items
@@ -2367,7 +2385,12 @@ mod media_processor_tests {
                     None,
                     Some(llm_multimodal::ImageDetail::Low),
                 ),
-                (Modality::Video, Some(1008), Some(2.0), None),
+                (
+                    Modality::Video,
+                    Some(1008),
+                    Some(2.0),
+                    Some(llm_multimodal::ImageDetail::High),
+                ),
                 (
                     Modality::Image,
                     None,
@@ -2380,16 +2403,16 @@ mod media_processor_tests {
                     None,
                     Some(llm_multimodal::ImageDetail::Auto),
                 ),
-                (Modality::Image, None, None, None),
+                (Modality::Video, None, None, None),
             ]
         );
         assert!(matches!(
-            smg_worker_media_items(vec![item("video", None, None, Some("high"))]),
-            Err(MediaError::Invalid(message)) if message.contains("image references only, not video")
-        ));
-        assert!(matches!(
             smg_worker_media_items(vec![item("audio", None, None, None)]),
             Err(MediaError::Invalid(message)) if message.contains("unsupported modality audio")
+        ));
+        assert!(matches!(
+            smg_worker_media_items(vec![item("video", None, None, Some("ultra"))]),
+            Err(MediaError::Invalid(message)) if message.contains("unsupported detail option")
         ));
         assert!(matches!(
             smg_worker_media_items(vec![item("image", None, None, Some("ultra"))]),
@@ -2406,6 +2429,8 @@ mod media_processor_tests {
 mod managed_encoder_tests {
     use super::*;
 
+    /// Managed encoder conversion forwards `low`/`high`/`auto`/`default` detail
+    /// for both images and videos and rejects unknown detail strings.
     #[test]
     fn encoder_items_to_worker_items_forwards_image_detail_and_rejects_invalid() {
         let items = encoder_items_to_worker_items(
@@ -2424,17 +2449,37 @@ mod managed_encoder_tests {
                     detail: Some("auto".into()),
                 },
                 EncoderMediaItem {
+                    url: "https://example.test/c2.png".into(),
+                    detail: Some("default".into()),
+                },
+                EncoderMediaItem {
                     url: "https://example.test/d.png".into(),
                     detail: None,
                 },
             ],
         )
         .unwrap();
-        assert_eq!(items.len(), 4);
+        assert_eq!(items.len(), 5);
         assert_eq!(items[0].detail, Some(llm_multimodal::ImageDetail::Low));
         assert_eq!(items[1].detail, Some(llm_multimodal::ImageDetail::High));
         assert_eq!(items[2].detail, Some(llm_multimodal::ImageDetail::Auto));
-        assert_eq!(items[3].detail, None);
+        assert_eq!(items[3].detail, Some(llm_multimodal::ImageDetail::Auto));
+        assert_eq!(items[4].detail, None);
+
+        let video_items = encoder_items_to_worker_items(
+            EncoderModality::Video,
+            vec![EncoderMediaItem {
+                url: "https://example.test/clip.mp4".into(),
+                detail: Some("high".into()),
+            }],
+        )
+        .unwrap();
+        assert_eq!(video_items.len(), 1);
+        assert_eq!(video_items[0].modality, Modality::Video);
+        assert_eq!(
+            video_items[0].detail,
+            Some(llm_multimodal::ImageDetail::High)
+        );
 
         let err = encoder_items_to_worker_items(
             EncoderModality::Image,

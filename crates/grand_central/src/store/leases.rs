@@ -60,9 +60,11 @@ impl LeaseState {
 /// pick's other targets and every target's rank, so a `Dispatched` that
 /// names a target by its index finds the worker. It keeps too what the
 /// pick stated of its first target, where its issuer hands that
-/// (`Self::stating`): the dispatch a file tells later is lent it. Kept
-/// inline: a record is filed inside a decision's clock. The default is a
-/// pick of one target at rank 0 that states nothing.
+/// (`Self::stating`): the dispatch a file tells later is lent it. A
+/// controller's record keeps the pick's word that its request's part
+/// stands booked on an admission's lines. Kept inline: a record is filed
+/// inside a decision's clock. The default is a pick of one target at rank
+/// 0 that states nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PickRecord {
     /// The pick's targets behind its first, in the pick's order;
@@ -73,6 +75,11 @@ pub struct PickRecord {
     /// What the pick stated of its first target
     /// ([`Pick::overlap`]), and nothing where its issuer handed none.
     stated: Overlap,
+    /// Whether the pick bore the word that its request's part stands
+    /// booked on an admission's lines. A controller ends that booking
+    /// behind the words its file tells of the lease.
+    #[cfg(feature = "controller")]
+    booked: bool,
 }
 
 impl PickRecord {
@@ -85,7 +92,18 @@ impl PickRecord {
         for (target, id) in targets.iter().skip(1).zip(picked.rest.iter_mut()) {
             *id = target.id;
         }
+        #[cfg(feature = "controller")]
+        {
+            picked.booked = targets.booked();
+        }
         picked
+    }
+
+    /// Whether the record's pick bore the word of a booked part: the
+    /// words of its lease end a booking on an admission's lines.
+    #[cfg(feature = "controller")]
+    pub(crate) const fn booked(&self) -> bool {
+        self.booked
     }
 
     /// What a pair's decode side keeps of the pick `targets`: the decode

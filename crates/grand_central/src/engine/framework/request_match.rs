@@ -27,17 +27,19 @@
 //! - **Of a pair's model alone** ([`Engine::first_taker`]): the first
 //!   binding that names the model and the phase, whether it asks or not. A
 //!   document's check holds the bindings one model's requests can take to
-//!   one plan, and under a plan of several sides to one encode profile,
-//!   one overload block and one set of labels ([`BesideAPair`]). So the
-//!   first of them answers what a pair is asked ahead of its request's
-//!   facts, where they state it alike: whether a phase is a side of a
-//!   pair, the labels a pair is held to, and what a host feeds the
-//!   encoders. Under the `epd` plan they state one decode profile too.
-//!   Under the `pd-pair` plan their decode profiles may differ: what a
-//!   host asks of a model's decode side is answered for each of them
-//!   ([`Engine::asked_pair_side`]). Each of a pair's decisions is found by
-//!   its request, as a single request's is: the first one, and a decode
-//!   decided again. So is the pass of an encode request.
+//!   one plan, and under a plan of several sides to one overload block
+//!   ([`BesideAPair`]). So the first of them answers what a pair is asked
+//!   ahead of its request's facts, where they state it alike: whether a
+//!   phase is a side of a pair, and the labels an encode request is held
+//!   to. Under the `epd` plan they state one set of labels too. Their
+//!   decode profiles may differ under either plan, and so may their encode
+//!   profiles: what a host asks of a model's decode side or of its
+//!   encoders is answered for each of them
+//!   ([`Engine::asked_pair_side`]). Under the `pd-pair` plan their labels
+//!   may differ too: each of a pair's decisions holds its sides to the
+//!   labels of its request's own binding. Each of a pair's decisions is
+//!   found by its request, as a single request's is: the first one, and a
+//!   decode decided again. So is the pass of an encode request.
 
 use std::cell::Cell;
 
@@ -297,12 +299,12 @@ impl ByModel {
     /// ([`Engine::decode_profile_of`]): the place of the first binding
     /// that names `model` at a pair's prefill, whatever it asks of a
     /// request, as [`Self::first_named`] answers. Where the engine was
-    /// told that two `pd-pair` bindings name a decode profile each for one
+    /// told that two pair bindings name a decode profile each for one
     /// request, that binding answers only where it asks nothing of a
-    /// request or its plan is `epd`: the bindings its requests can take
-    /// then name one decode profile. `None` for any other, and under a
-    /// document that states no request field: its table held every
-    /// binding.
+    /// request, as a question of a model alone is answered
+    /// ([`Self::unasked`]): every request of the model is then its own.
+    /// `None` for any other, and under a document that states no request
+    /// field: its table held every binding.
     ///
     /// Cold and out of line, as [`Self::unasked`] is. It tests one word
     /// ahead of the walk, as [`Self::first_named`] tests the list.
@@ -313,10 +315,7 @@ impl ByModel {
         if self.decode_by_first {
             return first(bindings, model, Phase::Prefill);
         }
-        let at = self.first_named(bindings, model, Phase::Prefill)?;
-        let alike =
-            self.asks(at).is_none() || matches!(bindings[at].binding.plan, Plan::Epd { .. });
-        alike.then_some(at)
+        self.unasked(bindings, model, Phase::Prefill)
     }
 
     /// The first binding a request of `model` can take at a pair's
@@ -417,9 +416,9 @@ impl<'a> BesideAPair<'a> {
                 .any(|phase| self.share_at(first, second, phase))
     }
 
-    /// Whether two bindings of the `pd-pair` plan that one request can be
-    /// taken by ([`Self::share`]) name a decode profile each. Under a
-    /// document where none do, the first binding a model's requests can
+    /// Whether two bindings of a plan of several sides that one request
+    /// can be taken by ([`Self::share`]) name a decode profile each. Under
+    /// a document where none do, the first binding a model's requests can
     /// take names the decode profile of each of them, and the engine
     /// answers for a model by it ([`Engine::decode_profile_of`]). The
     /// engine is told behind its build ([`Engine::decode_by_request`]).
@@ -427,7 +426,7 @@ impl<'a> BesideAPair<'a> {
     pub(crate) fn decodes_apart(&self) -> bool {
         let decode = |at: usize| {
             let binding = &self.bindings[at];
-            let pairs = matches!(binding.plan, Plan::PdPair);
+            let pairs = matches!(binding.plan, Plan::PdPair | Plan::Epd { .. });
             pairs.then(|| binding.decode_profile.unwrap_or(binding.profile))
         };
         (0..self.bindings.len()).any(|first| {
@@ -754,12 +753,12 @@ impl Engine {
         self.by_model = Some(Box::new(ByModel::asking(asked.into())));
     }
 
-    /// Says that two bindings of the `pd-pair` plan that one request can
-    /// be taken by name a decode profile each
+    /// Says that two bindings of a plan of several sides that one request
+    /// can be taken by name a decode profile each
     /// ([`BesideAPair::decodes_apart`]). The validator calls it behind
     /// [`Self::match_requests`], which made the table this word is kept
-    /// in. A binding of another plan than `epd` that asks a fact of a
-    /// request then answers no decode profile for its model
+    /// in. A binding that asks a fact of a request then answers no decode
+    /// profile for its model
     /// ([`ByModel::first_decoding`]): the profile that picked a pair's
     /// decode side is asked of the pair's request
     /// ([`Self::decode_profile_by`]). An engine it is not called on
@@ -895,11 +894,11 @@ impl Engine {
     /// phase, which asks a fact of the request. It answers a question of a
     /// model alone where every binding the model's requests can take
     /// answers it alike. A document's check holds a model's pair bindings
-    /// to that: one plan, one encode profile, one set of labels and one
-    /// word for a pool the overload veto empties, and under the `epd` plan
-    /// one decode profile. Their prefill profiles differ, a pair's decode
-    /// profiles may, and their sessions rules may: no question of any of
-    /// the three is answered here ahead of a request.
+    /// to that: one plan and one word for a pool the overload veto empties,
+    /// and under the `epd` plan one set of labels. Their prefill profiles
+    /// differ, their decode and encode profiles and a pair's labels may,
+    /// and their sessions rules may: no question of any of them is answered
+    /// here ahead of a request.
     ///
     /// Under a document that states no request field it is the lookup of
     /// a model alone, instruction for instruction, as [`Self::entry_of`]
@@ -918,7 +917,7 @@ impl Engine {
     /// model's decode profile alone ([`Self::decode_profile_of`]). It
     /// answers as that lookup does under every document but one the engine
     /// was told of ([`Self::decode_by_request`]): there a table's miss
-    /// answers for no `pd-pair` binding that asks a fact of a request
+    /// answers for no binding that asks a fact of a request
     /// ([`ByModel::first_decoding`]). A lookup that finds its binding runs
     /// what [`Self::first_taker`] runs, and so does a miss under any other
     /// document.

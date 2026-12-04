@@ -13,16 +13,15 @@
 //!
 //! What this build does not run is noted by its path, behind the checks
 //! of the admissions' shape and of what they ask of a host
-//! ([`check_admissions`](super::admission::check_admissions)): a `share`
-//! under 1 beside `log-only`, a line that reads a signal, an admission
-//! under the plan `epd`, one on a binding that lists labels, one whose
-//! bindings keep two counts of sends on one side, and one beside a
-//! sessions rule that keeps its picks from the profile.
+//! ([`check_admissions`](super::admission::check_admissions)): an
+//! admission under the plan `epd`, one whose bindings keep two counts of
+//! sends on one side, and one beside a sessions rule that keeps its picks
+//! from the profile.
 //!
 //! An admission's limits are built here too, each with its budget by the
-//! admission's `share`. The words of a line are asked of an admission that
-//! states one: an admission with no line holds no request, reads no pool,
-//! and keeps no count of sends.
+//! admission's `share` and in its own mode. The words of a line are asked
+//! of an admission that states one: an admission with no line holds no
+//! request, reads no pool, and keeps no count of sends.
 
 use std::sync::Arc;
 
@@ -59,13 +58,6 @@ const SECOND_TALLY: &str = "an admission that is on, whose bindings' profiles of
 const ON_BESIDE_UNTOLD: &str =
     "an admission that is on, beside a `sessions.rule_placed` of `untold`";
 
-/// What this build lacks under a `share` below 1 beside `log-only`: the
-/// judge of that mode reads no share. The step that holds requests reads
-/// it (`mode: enforce`): it keeps what this host added to a line apart
-/// from what the reports state, and a share is a part of the room
-/// between the two.
-const SHARE_UNDER_ONE: &str = "an admission that is on under `log-only`, whose `share` is under 1";
-
 /// Whether `binding` names the admission `name`.
 fn names(binding: &BindingSpec, name: &str) -> bool {
     matches!(&binding.admission, Some(BindingAdmission::Named(named)) if named == name)
@@ -81,6 +73,9 @@ fn names(binding: &BindingSpec, name: &str) -> bool {
 /// count, as a `least-cost` with such a term does. A line that names a
 /// signal, in its sum or as its capacity, has the engine keep the
 /// document's signals ([`Admitted::name_signals`]).
+/// `reads_share` is the host's word of an admission's `share`: for a
+/// host that reads none each hold is built at the whole share, whatever
+/// the document states.
 ///
 /// # Errors
 ///
@@ -91,6 +86,7 @@ pub(super) fn admitted_of(
     spec: &PolicySpec,
     signals: &[SignalColumn],
     mut sent: impl FnMut(SentSettings) -> Arc<DispatchCredit>,
+    reads_share: bool,
     deferred: &mut Deferred,
 ) -> Result<Option<Admitted>, SpecError> {
     let max_age = spec.view.max_report_age_ms;
@@ -108,10 +104,6 @@ pub(super) fn admitted_of(
         let at = At::new(format!("admissions.{name}"));
         let lined = !admission.lines.is_empty();
         let enforce = admission.mode == AdmissionMode::Enforce;
-        // A limit's budget is its amount by the share: the lack is a line's.
-        if lined && !enforce && admission.share < 1.0 {
-            deferred.note(at.field("share"), SHARE_UNDER_ONE);
-        }
         for (place, binding) in &named {
             let path = || format!("bindings[{place}].admission");
             if binding.plan == Some(PlanName::Epd) {
@@ -173,7 +165,8 @@ pub(super) fn admitted_of(
         if !admission.limits.is_empty() {
             let built = |limit: &AdmissionLimit| {
                 let (requests, tokens) = (limit.requests_per_minute, limit.tokens_per_minute);
-                Limit::new(limit.by, requests, tokens, admission.share)
+                let enforces = limit.mode == AdmissionMode::Enforce;
+                Limit::new(limit.by, requests, tokens, admission.share).enforcing(enforces)
             };
             admitted.limit(name, admission.limits.iter().map(built).collect(), places());
         }
@@ -189,7 +182,7 @@ pub(super) fn admitted_of(
             let most = retry.and_then(|retry| retry.max).unwrap_or(least);
             let hold = Hold {
                 enforce,
-                share: admission.share,
+                share: if reads_share { admission.share } else { 1.0 },
                 queue_timeout_ms: admission.queue_timeout_ms.unwrap_or(0),
                 queue_size: admission.queue_size.unwrap_or(0),
                 retry_after_s: (least, most.max(least)),

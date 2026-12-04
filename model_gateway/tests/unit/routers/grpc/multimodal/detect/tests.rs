@@ -36,6 +36,7 @@ fn media_plan_detects_video() {
         content: MessageContent::Parts(vec![ContentPart::VideoUrl {
             video_url: VideoUrl {
                 url: "https://example.com/clip.mp4".to_string().into(),
+                detail: None,
                 fps: None,
                 max_long_side_pixel: None,
             },
@@ -129,6 +130,7 @@ fn extracts_image_media_part() {
     }
 }
 
+/// Extracting a `video_url` content part preserves its URL and parsed `detail` tier.
 #[test]
 fn extracts_video_media_part() {
     let messages = vec![ChatMessage::User {
@@ -136,6 +138,7 @@ fn extracts_video_media_part() {
         content: MessageContent::Parts(vec![ContentPart::VideoUrl {
             video_url: VideoUrl {
                 url: "https://example.com/video.mp4".to_string().into(),
+                detail: Some("high".to_string()),
                 fps: None,
                 max_long_side_pixel: None,
             },
@@ -146,8 +149,9 @@ fn extracts_video_media_part() {
     let parts = extract_media_parts(&messages);
     assert_eq!(parts.len(), 1);
     match &parts[0] {
-        MediaContentPart::VideoUrl { url, .. } => {
+        MediaContentPart::VideoUrl { url, detail, .. } => {
             assert_eq!(url.as_str(), "https://example.com/video.mp4");
+            assert_eq!(*detail, Some(ImageDetail::High));
         }
         _ => panic!("Expected VideoUrl part"),
     }
@@ -294,6 +298,7 @@ fn the_plan_shares_a_messages_base64_image_text() {
     }
 }
 
+/// `parse_detail` accepts `auto`, `default`, `low`, and `high` case-insensitively.
 #[test]
 fn test_parse_detail() {
     assert_eq!(parse_detail("auto"), Some(ImageDetail::Auto));
@@ -616,8 +621,10 @@ fn a_requests_size_words_are_carried_beside_the_parts() {
 }
 
 /// Where the family sizes a part by a long-side cap, an image or video part
-/// that names none takes the cap the request states for its modality; a
-/// part's own cap wins, and under another family the parts stay as written.
+/// that names neither `max_long_side_pixel` nor `detail` takes the cap the
+/// request states for its modality; a part's own `max_long_side_pixel` or
+/// `detail` wins over request-level `mm_processor_kwargs`, and under another
+/// family the parts stay as written.
 #[test]
 fn a_part_without_a_cap_takes_the_requests() {
     let caps = |sized_by_cap: bool| {
@@ -628,9 +635,21 @@ fn a_part_without_a_cap_takes_the_requests() {
                 "messages": [{"role": "user", "content": [
                     {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
                     {"type": "image_url", "image_url": {
+                        "url": "https://example.com/a-auto.png", "detail": "auto"
+                    }},
+                    {"type": "image_url", "image_url": {
                         "url": "https://example.com/b.png", "max_long_side_pixel": 1008
                     }},
-                    {"type": "video_url", "video_url": {"url": "https://example.com/a.mp4"}}
+                    {"type": "image_url", "image_url": {
+                        "url": "https://example.com/c.png", "detail": "high"
+                    }},
+                    {"type": "video_url", "video_url": {"url": "https://example.com/a.mp4"}},
+                    {"type": "video_url", "video_url": {
+                        "url": "https://example.com/a-default.mp4", "detail": "default"
+                    }},
+                    {"type": "video_url", "video_url": {
+                        "url": "https://example.com/b.mp4", "detail": "high"
+                    }}
                 ]}]
             }))
             .unwrap();
@@ -639,19 +658,43 @@ fn a_part_without_a_cap_takes_the_requests() {
             .into_iter()
             .map(|part| match part {
                 MediaContentPart::ImageUrl {
+                    detail,
                     max_long_side_pixel,
                     ..
                 }
                 | MediaContentPart::VideoUrl {
+                    detail,
                     max_long_side_pixel,
                     ..
-                } => max_long_side_pixel,
-                _ => None,
+                } => (detail, max_long_side_pixel),
+                _ => (None, None),
             })
             .collect::<Vec<_>>()
     };
-    assert_eq!(caps(true), [Some(672), Some(1008), Some(504)]);
-    assert_eq!(caps(false), [None, Some(1008), None]);
+    assert_eq!(
+        caps(true),
+        [
+            (None, Some(672)),
+            (Some(ImageDetail::Auto), Some(672)),
+            (None, Some(1008)),
+            (Some(ImageDetail::High), None),
+            (None, Some(504)),
+            (Some(ImageDetail::Auto), Some(504)),
+            (Some(ImageDetail::High), None),
+        ]
+    );
+    assert_eq!(
+        caps(false),
+        [
+            (None, None),
+            (Some(ImageDetail::Auto), None),
+            (None, Some(1008)),
+            (Some(ImageDetail::High), None),
+            (None, None),
+            (Some(ImageDetail::Auto), None),
+            (Some(ImageDetail::High), None),
+        ]
+    );
 }
 
 /// A template that takes each message as one string and one that takes a

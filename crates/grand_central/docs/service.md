@@ -438,6 +438,13 @@ The stock image holds neither command, so the provider cannot start there: run i
 
 - A registration whose label moves that word writes the row in place, as one that moves the window does.
 
+- A found worker's row states whether the worker processes media by reference, and whether by the gateway's own pipeline.
+  The controller reads both of the worker's runtime, its wire and its `mm_processor` label, as a gateway's own selection reads them.
+
+- A worker under no such label processes none, and neither does one that is not dialed over gRPC.
+
+- A registration whose label moves either word writes the row in place too.
+
 ### What a pass does not register
 
 - A worker that requires mTLS is not registered by a controller that was started with no [client identity](#the-client-identity): every probe of it fails.
@@ -539,13 +546,20 @@ The `client` feature turns on `follower` and `controller` together.
   So a spec that reads `rid: true` keys a pair as it keys a single request.
 
 - A pair's ask states the caller as a single request's does, in the same two fields.
-  The service takes no pair plan in a spec that matches on the request, so no binding there reads them for a pair.
+  Under a spec that matches on the request the service finds a pair's binding by them, as it finds a single request's.
 
 - Its gRPC encode stage asks the service for an encode request that carries an item: its pair and each item's encoder in one ask, with the same wait.
   It asks ahead of the stage's prefill admission, as the pair router does.
 
+- An encode request with no item is its pair alone.
+  The stage asks the service for it as the gRPC pair route asks for a pair, and the answer names no encoder.
+  A pair the stage's own rules refuse is passed over.
+
+- Such a pair states its later decode as a gRPC pair does, and the stage asks for that decode again behind the prefill's answer.
+  A request with no item that names its worker is asked so too.
+
 - An encode request's ask states the caller as a pair's does, by the same call.
-  The service takes no `epd` plan in a spec that matches on the request either, so no binding there reads it.
+  Under a spec that matches on the request the service finds an encode request's binding by it, as it finds a pair's.
 
 - A shed or a queue of the service is that request's answer.
   Where the gateway's own engine decides the request and places nobody, the stage may ask that engine once more.
@@ -560,7 +574,7 @@ The `client` feature turns on `follower` and `controller` together.
   A decode the gateway's own engine placed asks the service nothing.
 
 - An encode request that names a LoRA adapter, or asks for selected-token scores, is held to the one runtime that serves it and is not asked.
-  Nor is one that names its worker.
+  Nor is one that carries an item and names its worker.
   A retry selects its pair alone, and the gateway's own engine decides it.
 
 - With no session, no answer in time or no target it can send to, the gateway's own engine decides over the followed list, under the policy spec the service pushes.
@@ -598,16 +612,21 @@ The `client` feature turns on `follower` and `controller` together.
   Until its end the service sheds a request that the refused worker alone can take: one whose binding holds it to labels that worker alone carries.
   The gateway's own engine would place it.
 
-- An encode request with no item is not asked: it is its pair alone, and the gateway's own engine decides it.
-  So it does the pair of the pair router's deep health probe.
+- The pair of the pair router's deep health probe is not asked: the gateway's own engine decides it.
 
 - The pair router's token count is not asked.
   It is a single request over the prefill workers.
   A `Decide` frame names no worker list, and the service would read the model's `single` workers for it.
   The gateway's own engine places it, and the service holds no lease of it.
 
-- On the gRPC routes a request held to one runtime and transport is not asked: every retry, and a first attempt that names an adapter or asks for token scoring.
-  The gateway's own engine decides it, since the service knows a worker's runtime only from its registration.
+- On the gRPC routes a single request held to one runtime and transport is asked: every retry, and a first attempt that names an adapter or asks for token scoring.
+  The service numbers each row by its runtime over its transport and tells the number beside the row (`WorkerRow.wire_number`).
+
+- The gateway's client asks under the number the service reads the held workers' rows by: the told number, or a registered one.
+  The gateway's own engine decides where those rows bear no one number, where another listed worker bears the same registered number, or where no listed worker is held.
+
+- A pair or an encode request held to one runtime and transport is not asked, and nor is the retry of either.
+  The gateway's own engine decides them.
 
 - A decode asked again, a pair's or an encode request's, is the one exception.
   Its call states no hold, and the gateway holds the answer to the pair's runtime itself.
@@ -616,12 +635,16 @@ The `client` feature turns on `follower` and `controller` together.
   Its lease is dispatched at the set-up and ends with the session, with no outcome.
   A shed or a queue is the set-up's answer.
 
-- The ask states no `realtime` label, so the service picks among every `single` worker of the model.
-  The gateway takes the first of the answer's targets that advertises the label: the pick or an alternate.
-  With none, the answer is given up and the gateway's own engine decides.
+- The ask states the set-up's one hard demand: a worker that takes a realtime session (`Demands::realtime`).
+  The service picks among the `single` workers of the model that advertise the `realtime` label.
+  It sheds a model that has none under `realtime`.
 
-- So the service's own pick stands only where it advertises the label.
-  An answer that is given up costs the service one decision and one release.
+- A service built before the demand reads none of it, and picks among every `single` worker of the model.
+  So the gateway still takes the first of the answer's targets that advertises the label: the pick or an alternate.
+
+- With none, the answer is given up and the gateway's own engine decides.
+  That costs such a service one decision and one release.
+  The gateway's own engine is handed no demand: its route's rule holds a set-up it decides.
 
 - A session whose gateway the service let go, or whose leader changed, runs on uncounted until the gateway's next `Hello`.
   That hello's pages list the session's lease as dispatched on its worker, and a service that offers protocol 3 holds it again.
@@ -793,11 +816,14 @@ The call takes no principal.
   The controller restores the single leases and the pairs' sides they list, and `Welcome.leases_restored` counts them.
 
 - It restores the session pins they list behind the leases, and `Welcome.pins_restored` counts them.
-  No pair's pin is restored.
   [When a gateway meets a new leader](guarantees.md#when-a-gateway-meets-a-new-leader) has the rules.
 
-- A gateway that follows a controller through this crate lists its single leases on those pages, to a replica whose `Leader` answer offers protocol 3, and no pair's yet.
-  It lists its sessions' pins behind them: where each keyed single request was last sent.
+- A gateway that follows a controller through this crate lists its leases on those pages, to a replica whose `Leader` answer offers protocol 3.
+  A pair's lease is listed as its two sides, and a decode that no call issued as chosen.
+
+- It lists its sessions' pins behind them: where each keyed request, or keyed side of a pair, was last sent.
+
+- No page says where an encode request's items went: its lease is listed as its pair's two sides.
 
 **`Decide`.**
 
@@ -877,6 +903,9 @@ The call takes no principal.
 - A locked binding ignores the name.
   A name the binding cannot take is shed as declined, under `profile-override`.
   A frame's name is 256 bytes at most.
+
+- The controller declines a name under which one model's requests would read who holds a prompt by rows of two kinds.
+  Its catalog does not say the sum of the placing calls, which a gateway's own engine does.
 
 - A client of an older protocol states no name, and its requests go to their bindings' own profiles.
 
@@ -1345,6 +1374,11 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 
 - A registration states whether its worker takes images (`WorkerSpec.vision`), so a demand for vision crosses too.
 
+- A demand for a realtime session crosses as one boolean (`Demands.realtime`), and no field of a registration's block answers it.
+  The stock controller asks the worker's object, which reads the registration's label `realtime` at the value `true`.
+
+- A controller built before the demand reads none of it, so a host that asks one checks the worker it is answered.
+
 **A pair's later decode.**
 
 - A request that states a later decode (`Constraints::decode_later`) states it on its frame, over a session of protocol 2 or 3: the two this build's hello offers.
@@ -1392,7 +1426,7 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 
 - Candidate positions stay with the controller.
 
-- A shed keeps its stage where that is one a demand sheds under: `wires`, `vision`, `references`, `pipeline`, `context-window` or `decoding`.
+- A shed keeps its stage where that is one a demand sheds under: `wires`, `vision`, `references`, `pipeline`, `context-window`, `decoding` or `realtime`.
   Any other stage reads `controller`, but for four names of the engine's own.
 
 - A shed keeps those four names too.

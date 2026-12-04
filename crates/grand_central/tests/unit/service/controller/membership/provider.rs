@@ -75,6 +75,7 @@ fn a_fact_the_log_does_not_carry_is_refused_by_its_name_and_nothing_is_written()
         host_pipeline: true,
         window: 32_768,
         decoding: 3,
+        realtime: false,
     };
     let offered = EncodeOffer {
         handoff: EncodeHandoff::Push,
@@ -176,6 +177,11 @@ fn a_found_workers_context_window_holds_at_the_hosted_door() {
 #[test]
 fn a_found_workers_image_bit_holds_at_the_hosted_door() {
     check_vision(hosted_door).expect("a moved word, an add again, the bound");
+}
+
+#[test]
+fn a_found_workers_words_on_references_hold_at_the_hosted_door() {
+    check_references(hosted_door).expect("moved words, an add again, the bound");
 }
 
 #[test]

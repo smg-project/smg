@@ -1311,8 +1311,7 @@ impl PoolRecords {
         among: Option<&[u32]>,
         kept: &'a mut Vec<u32>,
     ) -> &'a [u32] {
-        let cut = self.carrying.iter().find(|cut| cut.mask == mask);
-        let cut: &[u32] = cut.map_or(&[], |cut| &cut.places);
+        let cut = self.carrying(mask);
         let Some(among) = among else {
             return cut;
         };
@@ -1320,6 +1319,15 @@ impl PoolRecords {
         let of_the_cut = |place: &u32| cut.binary_search(place).is_ok();
         kept.extend(among.iter().copied().filter(of_the_cut));
         kept
+    }
+
+    /// The list's own cut for `mask`, ascending
+    /// ([`Self::carrying_among`]): what a request held to no place yet is
+    /// held to. It is lent for as long as the records are, so a request of
+    /// the list's own time takes it where it stands: nothing is written.
+    pub(crate) fn carrying(&self, mask: u64) -> &[u32] {
+        let cut = self.carrying.iter().find(|cut| cut.mask == mask);
+        cut.map_or(&[], |cut| &cut.places)
     }
 
     /// The list's own cut at `at`, ascending: the places whose worker

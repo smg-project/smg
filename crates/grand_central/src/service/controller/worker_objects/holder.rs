@@ -108,7 +108,8 @@ impl WorkerObjects {
             .with_host_local_unchecked()
             .with_overload_thresholds(overload)
             .with_kv_tables(Arc::clone(&tables))
-            .with_sent_trees(Arc::clone(&trees));
+            .with_sent_trees(Arc::clone(&trees))
+            .numbering_wires();
         let objects = match found.credential {
             Some(key) => objects.with_found_credential(key),
             None => objects,

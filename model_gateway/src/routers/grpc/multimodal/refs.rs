@@ -732,21 +732,30 @@ pub(crate) fn resolve_mm_processing_for(
     pins_sglang: bool,
 ) -> Result<MmProcessing, MmRefsError> {
     let mut drop_detail = false;
+    // Only families whose spec resizes source media by `detail` (e.g.
+    // MiniMax-M3) and worker-only models (where no router spec exists) need
+    // `detail` preserved on the wire; known-spec non-resizing families ignore
+    // `detail` on both the router and worker pipelines.
+    let detail_relevant = placeholders.resizes_source_images() || placeholders.is_worker_only();
     let (resolved, reason) = match components.processing {
         MmProcessingMode::Router => (MmProcessing::Router, "config"),
         MmProcessingMode::Worker => {
-            let hints = plan_carries_hints(plan)?;
+            let mut hints = plan_carries_hints(plan)?;
+            hints.detail &= detail_relevant;
             let hinted = hints.any();
             // Per-item hints (`max_long_side_pixel`, `fps`) and non-`auto`
-            // `detail` ride the references to a fleet whose media-processing
-            // workers all advertise the required capability (`mm_item_hints` /
-            // `mm_item_detail`). Otherwise they stay on the router's own
-            // pipeline (`hint_fallback`), so older or engine-processor workers
-            // never silently drop `detail` or serve media unsized. When the
-            // router cannot serve the plan either (`!router_serves`), sizing
-            // hints are refused, while a detail-only request keeps `detail`
-            // whenever a mixed fleet has a capable worker/pair for selection
-            // to steer to, and otherwise forwards without `detail`
+            // `detail` (for detail-resizing families and worker-only models)
+            // ride the references to a fleet whose media-processing workers
+            // all advertise the required capability (`mm_item_hints` /
+            // `mm_item_detail`, or `PreparedInput` for unhinted `detail`).
+            // Otherwise they stay on the router's own pipeline (`hint_fallback`
+            // when sizing hints triggered fallback, `detail_fallback` when
+            // `detail` alone did), so older or engine-processor workers never
+            // silently drop `detail` or serve media unsized. When the router
+            // cannot serve the plan either (`!router_serves`), sizing hints
+            // are refused, while a detail-only request keeps `detail` whenever
+            // a mixed fleet has a capable worker/pair for selection to steer
+            // to (`detail_steered`), and otherwise forwards without `detail`
             // (`detail_dropped`) so worker-only models stay servable on
             // `inprocess`/`redis` fleets. Requests pinned to SGLang also stay
             // on the router when the router can serve them.
@@ -762,7 +771,17 @@ pub(crate) fn resolve_mm_processing_for(
                     ))
             {
                 if router_serves(plan, placeholders) {
-                    (MmProcessing::Router, "hint_fallback")
+                    let sizing_fallback = hints.sizing
+                        && (pins_sglang
+                            || !fleet_applies_media_hints(registry, model_id, pin, true, false));
+                    (
+                        MmProcessing::Router,
+                        if sizing_fallback {
+                            "hint_fallback"
+                        } else {
+                            "detail_fallback"
+                        },
+                    )
                 } else if hints.sizing {
                     return Err(MmRefsError::HintUnsupported);
                 } else {
@@ -802,7 +821,7 @@ pub(crate) fn resolve_mm_processing_for(
         }
         MmProcessingMode::Auto => {
             if plan.is_forwardable() {
-                let needs_detail = plan_has_detail(plan);
+                let needs_detail = detail_relevant && plan_has_detail(plan);
                 // Every registered worker, healthy or not: a health flap must
                 // not flip a model between modes request to request.
                 let workers = registry.get_by_model(model_id);
@@ -832,12 +851,17 @@ pub(crate) fn resolve_mm_processing_for(
                                     && (!require_detail || worker_applies_detail(worker.as_ref()))
                             }))
                 };
-                let uniform_with_detail = is_uniform(needs_detail);
+                let fleet_uniform = is_uniform(false);
+                let uniform_with_detail = if needs_detail {
+                    is_uniform(true)
+                } else {
+                    fleet_uniform
+                };
                 let mut mixed_detail_forward = false;
                 if !uniform_with_detail
                     && needs_detail
                     && !router_serves(plan, placeholders)
-                    && is_uniform(false)
+                    && fleet_uniform
                 {
                     let pin = media_refs_pipeline_pin(plan, placeholders);
                     if !pins_sglang
@@ -876,6 +900,8 @@ pub(crate) fn resolve_mm_processing_for(
                             "auto_uniform"
                         },
                     )
+                } else if needs_detail && fleet_uniform {
+                    (MmProcessing::Router, "detail_fallback")
                 } else if epd {
                     (MmProcessing::Router, "auto_epd")
                 } else {
@@ -900,8 +926,14 @@ pub(crate) fn resolve_mm_processing_for(
     if drop_detail {
         tracing::debug!(
             model = model_id,
-            "Dropping per-item image detail because neither the router nor the worker fleet can apply it"
+            "Dropping per-item media detail because neither the router nor the worker fleet can apply it"
         );
+        plan.clear_detail();
+    } else if resolved == MmProcessing::Worker && !detail_relevant && plan_has_detail(plan) {
+        // Known-spec families with `!resizes_source_images()` ignore `detail`
+        // on both router and worker pipelines. Omit it from `MediaRef` so
+        // `inprocess`/`redis`/older workers never refuse the reference and
+        // selection does not demand `mm_item_detail`.
         plan.clear_detail();
     }
 
@@ -1147,10 +1179,10 @@ fn wire_detail(detail: Option<ImageDetail>) -> Option<String> {
 
 /// The per-item hints `part` carries, as the request sent them: the long-side
 /// cap of an image or of each video frame, a video's sampling rate, and an
-/// image's non-`auto` detail override; none for a kind that takes none. Their
-/// bounds are the media pipeline's, applied where it runs (here under router
-/// placement, on a worker that applies hints otherwise), so a hint out of
-/// range meets one refusal either way.
+/// image or video's non-`auto` detail override; none for a kind that takes
+/// none. Their bounds are the media pipeline's, applied where it runs (here
+/// under router placement, on a worker that applies hints otherwise), so a
+/// hint out of range meets one refusal either way.
 fn part_hints(part: &MediaContentPart) -> MediaItemHints {
     match part {
         MediaContentPart::ImageUrl {
@@ -1168,13 +1200,14 @@ fn part_hints(part: &MediaContentPart) -> MediaItemHints {
             detail: wire_detail(*detail),
         },
         MediaContentPart::VideoUrl {
+            detail,
             fps,
             max_long_side_pixel,
             ..
         } => MediaItemHints {
             max_long_side_pixel: *max_long_side_pixel,
             fps: *fps,
-            detail: None,
+            detail: wire_detail(*detail),
         },
         MediaContentPart::Text { .. }
         | MediaContentPart::ImageData { .. }
@@ -1233,14 +1266,21 @@ fn part_has_sizing_hints(part: &MediaContentPart) -> bool {
     }
 }
 
-/// Whether `part` sets a non-default (`low` or `high`) `detail` override
-/// without allocating.
+/// Whether `part` sets a non-default (`low` or `high`) `detail` override on an
+/// image or video part without allocating.
 fn part_has_detail(part: &MediaContentPart) -> bool {
     matches!(
         part,
-        MediaContentPart::ImageUrl { detail: Some(detail), .. }
-            | MediaContentPart::ImageBase64 { detail: Some(detail), .. }
-            if *detail != ImageDetail::Auto
+        MediaContentPart::ImageUrl {
+            detail: Some(ImageDetail::Low | ImageDetail::High),
+            ..
+        } | MediaContentPart::ImageBase64 {
+            detail: Some(ImageDetail::Low | ImageDetail::High),
+            ..
+        } | MediaContentPart::VideoUrl {
+            detail: Some(ImageDetail::Low | ImageDetail::High),
+            ..
+        }
     )
 }
 

@@ -325,7 +325,8 @@ impl<const UNKEYED: bool, const NAMES_DECODE: bool> LendsLists
 /// tree pays for a buffer kept between decisions. Its first page is the
 /// frame's cache partition, stated as the key's marker: a frame's hashes
 /// leave a partition's extra key out, and the page parts two partitions
-/// that carry the same hashes.
+/// that carry the same hashes. Each page behind it is one block, and the
+/// key states the block's size as the tokens a page stands for.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct EntryRequest<'a> {
     request: FrameRequest<'a>,
@@ -357,10 +358,13 @@ impl RequestMaker for EntryRequest<'_> {
 
     // The tree's page is the replica's own, two ids: an entry is whole
     // hashes whatever the page asked. Its first page is the partition's,
-    // which the engine takes off a match's length.
+    // which the engine takes off a match's length. Each page behind it is
+    // one block, whose size the key states as its unit.
     fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {
-        let ids = self.request.frame.entry_ids(self.depth, self.block)?;
-        Some(TokenKey::of(Cow::Owned(ids), super::wire::ENTRY_MARKER_IDS))
+        let (ids, block) = self.request.frame.entry_ids(self.depth, self.block)?;
+        let mut key = TokenKey::of(Cow::Owned(ids), super::wire::ENTRY_MARKER_IDS);
+        key.page_tokens = block;
+        Some(key)
     }
 }
 

@@ -236,8 +236,14 @@ async fn a_rest_set_up_states_the_caller_its_handler_lent() {
     }
 }
 
-/// A WebRTC offer the SDP check takes: a session's four lines and no media.
-const OFFER: &str = "v=0\r\no=- 1 0 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n";
+/// A WebRTC offer the SDP check takes: a session's four lines and its
+/// `sha-256` fingerprint, no media.
+const OFFER: &str = concat!(
+    "v=0\r\no=- 1 0 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n",
+    "a=fingerprint:sha-256 ",
+    "00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:",
+    "10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F\r\n",
+);
 
 /// A set-up's request as the tenant's layer leaves it: `tenant`'s meta on it
 /// where there is one, and `body` as an SDP offer.

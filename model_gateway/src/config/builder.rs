@@ -464,6 +464,24 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Maximum retries for transient media URL fetch failures (`0` disables retries).
+    pub fn mm_fetch_max_retries(mut self, max_retries: Option<u32>) -> Self {
+        self.config.mm_fetch_max_retries = max_retries;
+        self
+    }
+
+    /// Initial backoff delay before the first media URL fetch retry, in milliseconds.
+    pub fn mm_fetch_initial_backoff_ms(mut self, backoff_ms: Option<u64>) -> Self {
+        self.config.mm_fetch_initial_backoff_ms = backoff_ms;
+        self
+    }
+
+    /// Maximum backoff delay between media URL fetch retries, in milliseconds.
+    pub fn mm_fetch_max_backoff_ms(mut self, backoff_ms: Option<u64>) -> Self {
+        self.config.mm_fetch_max_backoff_ms = backoff_ms;
+        self
+    }
+
     /// Serve cached pixels over RDMA (legacy switch for the RDMA lane).
     pub fn mm_pixel_rdma(mut self, enabled: bool) -> Self {
         self.config.mm_pixel_rdma = enabled;

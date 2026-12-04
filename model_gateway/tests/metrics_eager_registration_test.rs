@@ -16,6 +16,7 @@ use smg::{
         metrics_server::start_metrics_server,
     },
     routers::{common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder},
+    server::connection_timeouts::ConnectionTimeouts,
 };
 use smg_test_harness::test_app::scrape;
 
@@ -40,9 +41,15 @@ async fn protection_retry_and_breaker_families_start_at_zero() {
         host: "127.0.0.1".to_string(),
         duration_buckets: None,
     });
-    let (addr, _server) = start_metrics_server(handle, "127.0.0.1".to_string(), 0, None)
-        .await
-        .expect("metrics server binds an ephemeral port");
+    let (addr, _server) = start_metrics_server(
+        handle,
+        "127.0.0.1".to_string(),
+        0,
+        None,
+        ConnectionTimeouts::disabled(),
+    )
+    .await
+    .expect("metrics server binds an ephemeral port");
     init_startup_series();
 
     let body = scrape(addr).await;

@@ -68,6 +68,10 @@
 //! a request that takes a ticket and gives it up, and a ticket's turn
 //! taken up. One caller asks the one call (`--entry place`) of a single
 //! request's cell.
+//! `--admission shared` names one under `log-only` at a `share` under 1
+//! that holds their band: each request books its part as under `enforced`.
+//! `--admission shared-unheld` names that one where it holds no band of
+//! theirs.
 //! `--limit admission` has the cell's binding name an admission that is on
 //! and states one limit by admission, of amounts no run reaches: each
 //! request is charged in its one counter and placed. `--limit tenant`
@@ -75,7 +79,13 @@
 //! states one of 1,024 tenants by its turn's seed (`--entry place` alone).
 //! `--limit no-tenant` states the same limit over requests that state no
 //! tenant: each passes it uncounted. With no `--admission` the admission
-//! states the limit and no line.
+//! states the limit and no line. `--limit both` states two limits, one by
+//! admission and one by tenant, over requests that each state a tenant.
+//! `--limit-mode enforce` writes each limit in `enforce`: a request is
+//! looked at in each, under their locks held together, and charged.
+//! `--limit-mode refused` writes each in `enforce` with one request a
+//! minute: every request behind a budget's first is shed under the limits'
+//! name, and a turn answered so counts (`--entry place` alone).
 //! `--labels N` has the cell's binding list one label, which the first
 //! worker of each `N` of the list carries: each request is then held to
 //! those workers. Under the cells `round_robin`, `random` and
@@ -1637,6 +1647,9 @@ struct Run {
     /// What the run times of a ticket under such an admission: nothing,
     /// its issue or its turn.
     ticketed: admitted::Ticketed,
+    /// Whether the cell's admission states a `share` under 1, under
+    /// `log-only`.
+    shared: bool,
     callers: usize,
     /// How many in a hundred of the cell's requests a copy of the cell's
     /// profile decides, as its binding's canary; `0` names none.
@@ -1667,6 +1680,10 @@ struct Run {
     /// the cell's requests state a tenant: the bench's `admitted` file
     /// reads it.
     limit: Option<admitted::Limit>,
+    /// The mode the cell's admission writes each limit in, and whether a
+    /// limit refuses the run's requests: the bench's `admitted` file reads
+    /// it.
+    limit_mode: admitted::Mode,
     /// How many lists of the cell's workers a caller asks by turns: one, or
     /// two.
     lists: u64,
@@ -1703,6 +1720,7 @@ fn run() -> Run {
         admission: None,
         enforced: false,
         ticketed: admitted::Ticketed::No,
+        shared: false,
         callers: 1,
         canary: 0,
         cell: Cell::named("round_robin"),
@@ -1715,6 +1733,7 @@ fn run() -> Run {
         labels: 0,
         labels_at: None,
         limit: None,
+        limit_mode: admitted::Mode::Counted,
         lists: 1,
         live_gates: false,
         no_room: 0,
@@ -1739,9 +1758,12 @@ fn run() -> Run {
             "--admission" => {
                 run.enforced = value.starts_with("enforced");
                 run.ticketed = admitted::ticketed(&value);
+                run.shared = value.starts_with("shared");
                 run.admission = match value.as_str() {
-                    "held" | "enforced" | "enforced-issue" | "enforced-turn" => Some(true),
-                    "unheld" | "enforced-unheld" => Some(false),
+                    "held" | "enforced" | "enforced-issue" | "enforced-turn" | "shared" => {
+                        Some(true)
+                    }
+                    "unheld" | "enforced-unheld" | "shared-unheld" => Some(false),
                     other => panic!("no admission {other}"),
                 };
             }
@@ -1763,6 +1785,7 @@ fn run() -> Run {
             "--labels" => run.labels = number() as usize,
             "--labels-at" => run.labels_at = Some(number() as usize),
             "--limit" => run.limit = Some(admitted::Limit::named(&value)),
+            "--limit-mode" => run.limit_mode = admitted::Mode::named(&value),
             "--lists" => run.lists = number(),
             "--live-gates" => run.live_gates = number() != 0,
             "--no-room" => run.no_room = number() as usize,
@@ -2199,6 +2222,18 @@ fn main() {
             });
             return;
         }
+        if admitted::refuses(&run) {
+            assert!(
+                run.entry == "place",
+                "--limit-mode refused at the entry `place`"
+            );
+            let tenants = admitted::states_tenants(&run);
+            measure(&run, &host, upkeep, publish, converted, |seed| {
+                ask(beside);
+                place::limited(&host, seed, tenants)
+            });
+            return;
+        }
         if admitted::states_tenants(&run) {
             assert!(run.entry == "place", "--limit tenant at the entry `place`");
             measure(&run, &host, upkeep, publish, converted, |seed| {
@@ -2216,6 +2251,10 @@ fn main() {
     assert!(
         !admitted::states_tenants(&run),
         "--limit tenant takes the entry `place`: the engine's own entry states no tenant here"
+    );
+    assert!(
+        !admitted::refuses(&run),
+        "--limit-mode refused takes the entry `place`: a turn that a limit sheds counts there"
     );
     // The cell's workers published a second time: a list of its own, asked
     // ahead of each turn's own decision (`--lists 2`).

@@ -165,8 +165,8 @@ This is the family an embedded gateway publishes, with its labels and their valu
 
 - Each binding that names a shadow has its series from the first scrape under its spec, at zero: the four kinds, for each side it names one at.
 
-- A controller asks the shadow of a single request, and each side's at a pair's first decision.
-  It asks none at a decode call or of an encode request: the `decode-again` series stay at zero there.
+- A controller asks the shadow of a single request, and each side's at a pair's first decision and at an encode request's.
+  At a decode call it asks the decode side's, beside the decode decided again.
 
 - Each scrape reads the engine's counts and adds what each grew by.
   No request reads or writes a series.
@@ -420,8 +420,8 @@ The engine writes them as text at each scrape (`InProcess::render_series`), and 
   They read zero where the admission never held a request.
 
 - `smg_policy_admission_limit_requests_total{admission,limit,result}` counts the requests at their first decision by a limit's answer.
-  `result` is `passed`, `would-refuse`, `no-tenant` or `past-bound`.
-  `refused` reads zero: no limit refuses a request yet.
+  `result` is `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`.
+  A limit in `enforce` counts `refused` for a request that it keeps out, and a limit in `log-only` counts `would-refuse`.
 
 - `smg_policy_admission_limit_counters{admission,limit}` is the counters the limit holds now.
   A limit by admission holds one.

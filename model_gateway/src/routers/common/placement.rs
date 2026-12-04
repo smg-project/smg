@@ -29,7 +29,8 @@ use smg_grand_central::{
     engine::{
         Asked, EncodeItems, EncodeLists, InProcess, LentList, MediaCounts, OverlapSource,
         PairAdmission, PairLists, PairSide, Phase, PlaceRequest, References,
-        Refusal as EngineRefusal, ShedReason, Turn, Unplaced, WorkerLists, BINDING, TARGET_WORKER,
+        Refusal as EngineRefusal, ShedReason, Turn, Unplaced, WorkerLists, BINDING,
+        PROFILE_OVERRIDE, TARGET_WORKER,
     },
     policies::consistent_hashing::LentRing,
     tracking::{Placement, PlacementSide},
@@ -65,7 +66,7 @@ use crate::{
             header_utils, overload,
             pair_index::PdPairIndex,
             pd_admission,
-            place_request::{named_profile, place_request, tried_ids, TriedIds},
+            place_request::{named_profile, place_request, tried_ids, TriedIds, PROFILE_HEADER},
             prefill_admission::{PrefillCandidateError, PrefillSelectionContext},
             retry::mark_non_retryable,
             snapshot::{
@@ -199,10 +200,30 @@ pub(crate) struct PlacementInputs<'a> {
     /// The route's hold for the request ([`RequestHold`]): where Grand
     /// Central's admission step leaves a ticket for the route, and the
     /// turn the request holds on a later ask. A route that waits lends one
-    /// where its gateway's own engine decides. `None` for every other
+    /// under an engine, whoever decides. `None` for every other
     /// request: a ticket issued to one is given up where the answer is
     /// read.
     pub hold: Option<&'a RequestHold>,
+    /// Whether the route asks Grand Central this request again at one
+    /// attempt: a selection that the prefill admission runs again
+    /// ([`Self::at_run`]), and the encode route's asks behind its first in
+    /// one run. A pair's request then states it, and no ticket
+    /// (`with_pair_request`). A single request is asked once.
+    pub asked_again: bool,
+}
+
+impl PlacementInputs<'_> {
+    /// These inputs at one run of a selection that the prefill admission
+    /// runs as its request arrives and again behind a wait for a slot.
+    /// `ran` is the selection's own word that it ran, which this call
+    /// sets: the first run states the request as it stands, and each
+    /// later one as asked again.
+    pub(crate) fn at_run(self, ran: &mut bool) -> Self {
+        Self {
+            asked_again: std::mem::replace(ran, true) || self.asked_again,
+            ..self
+        }
+    }
 }
 
 /// The pool a placement draws from, before the availability filter.
@@ -372,7 +393,8 @@ pub(crate) enum PlacementFailure {
     /// Grand Central refused the request by a typed word of its own
     /// ([`EngineRefusal`]): a limit of the policy spec in force, a full
     /// hold of it or its closed step. The spec's verdict, judged from no
-    /// pool. Carries the answer ([`refusal_answer`]).
+    /// pool. Carries the answer ([`refusal_answer`]). So is a request that
+    /// names a profile its binding cannot take ([`unknown_profile`]).
     Refused(Response),
     /// Candidates exist and are not shed whole for overload, and Grand
     /// Central shed the request under this name, the one its answer
@@ -568,6 +590,9 @@ enum Declined {
     /// The policy spec in force binds no plan of the request's kind for the
     /// model: the engine's decline under `binding`.
     Unbound,
+    /// The request names a profile that its binding cannot take: the
+    /// engine's decline under `profile-override`.
+    Profile,
     /// The stage, the picker or the rule of this name picked nobody: the
     /// engine's word where a classic pass names its policy.
     By(&'static str),
@@ -575,7 +600,7 @@ enum Declined {
 
 /// Whether Grand Central declined by name the request it did not place
 /// ([`ShedReason::PolicyDeclined`]), and under which name. The gateway reads
-/// the engine's names here and nowhere else, by the crate's two constants
+/// the engine's names here and nowhere else, by the crate's constants
 /// ([`BINDING`], [`TARGET_WORKER`]). The engine declines an unbound request
 /// under `binding` ahead of either side, so that decline names no side. No
 /// policy spec that names a stage of that name validates. A stage that
@@ -585,6 +610,10 @@ enum Declined {
 /// whatever its reason: a classic pass answers a target that its hash
 /// policy finds nowhere as that policy's decline
 /// ([`PlacementFailure::PolicyDeclined`]).
+///
+/// A request that names a profile its binding cannot take is declined
+/// under a third constant ([`PROFILE_OVERRIDE`]), by the gateway's own
+/// engine and by a controller's answer alike.
 fn declined(unplaced: &Unplaced) -> Option<Declined> {
     match *unplaced {
         Unplaced::Shed {
@@ -593,6 +622,11 @@ fn declined(unplaced: &Unplaced) -> Option<Declined> {
             side: None,
             ..
         } => Some(Declined::Unbound),
+        Unplaced::Shed {
+            reason: ShedReason::PolicyDeclined,
+            emptied_by: PROFILE_OVERRIDE,
+            ..
+        } => Some(Declined::Profile),
         Unplaced::Shed {
             reason: ShedReason::PolicyDeclined,
             emptied_by,
@@ -632,6 +666,9 @@ pub(crate) enum Unnamed {
     /// The policy spec in force binds no single-request plan for the model
     /// ([`Declined::Unbound`]).
     Unbound,
+    /// The request names a profile that its binding cannot take
+    /// ([`Declined::Profile`]).
+    Profile,
     /// Grand Central refused the decision ([`Unplaced::Refused`]).
     Refused,
     /// Grand Central refused the request by a typed word of its own
@@ -658,6 +695,7 @@ impl SingleMiss {
             Unplaced::Refused(_) => Self::Unnamed(Unnamed::Refused),
             Unplaced::Shed { emptied_by, .. } => match declined(unplaced) {
                 Some(Declined::Unbound) => Self::Unnamed(Unnamed::Unbound),
+                Some(Declined::Profile) => Self::Unnamed(Unnamed::Profile),
                 Some(Declined::By(_)) | None => Self::Shed(emptied_by),
             },
             _ => Self::UNSAID,
@@ -820,7 +858,7 @@ fn placed_by_engine<'k, const COUNTED: bool>(
     stated: Stated,
     answer: impl Into<Option<AskedSingle<'k>>>,
 ) -> Result<Placed, SingleMiss> {
-    with_single_request(model_id, lent, ring, wire, &inputs, stated, |request| {
+    with_single_request::<false, _>(model_id, lent, ring, wire, &inputs, stated, |request| {
         let seen = cache_trace::observe(lent.workers);
         let held: Option<AskedSingle<'k>> = answer.into();
         // The carrier's one pointer is the crate's answer. On a target that
@@ -870,8 +908,13 @@ fn place_named<'a>(
 ///
 /// A list of no workers is lent on with a cell of this call's own, as
 /// [`placed_by_engine`] says.
+///
+/// `REALTIME` states one hard demand more, a worker that takes a realtime
+/// session: the ask of a session's set-up alone ([`Asking::ask_realtime`]).
+/// The gateway's own engine holds a set-up by its route's rule, and the
+/// gateway's rows state no such fact.
 #[inline(always)]
-fn with_single_request<R>(
+fn with_single_request<const REALTIME: bool, R>(
     model_id: &str,
     lent: LentList<'_>,
     ring: Option<&dyn LentRing>,
@@ -901,6 +944,9 @@ fn with_single_request<R>(
         wire,
         stated,
     );
+    if REALTIME {
+        request.demands.realtime = true;
+    }
     request.ring = ring;
     // The turn the request holds, where its route waited for one.
     request.ticket = inputs.hold.and_then(RequestHold::stated);
@@ -1262,7 +1308,8 @@ pub(crate) enum Decider {
     /// and places the request by it. A single request goes by
     /// [`Asking::ask`] and the route's own selection, which is handed the
     /// answer ([`OwnPlacer::select_single_of`], or for a realtime
-    /// session's set-up [`OwnPlacer::select_single_uncounted`]), a pair by
+    /// session's set-up [`Asking::ask_realtime`] and
+    /// [`OwnPlacer::select_single_uncounted`]), a pair by
     /// [`Asking::ask_pair`] and the pair placement, which is handed the
     /// answer, and a pair's decode again by [`Asking::ask_decode`] and
     /// [`Asking::decode_placed`].
@@ -1304,6 +1351,9 @@ impl Asking {
     /// request again where the answer is placed: its own selection, over
     /// the snapshot it reads behind the wait
     /// ([`OwnPlacer::select_single_of`]).
+    /// A request pinned to a wire is asked too: the engine's call states
+    /// it under the number the controller reads the pinned workers' rows
+    /// by, and asks nobody where those rows bear no one number.
     pub(crate) fn ask(
         &self,
         registry: &WorkerRegistry,
@@ -1315,6 +1365,26 @@ impl Asking {
     ) -> Ask<'_> {
         let snapshot = registry.get_routing_snapshot(model_id);
         self.ask_of(model_id, &snapshot, pool, wire, inputs, stated)
+    }
+
+    /// [`Self::ask`] for a realtime session's set-up, which pins no wire:
+    /// its frame states the set-up's one hard demand, a worker that takes
+    /// a realtime session. A controller built before the demand reads none
+    /// of it, so the route's rule still holds the answer where it is
+    /// placed ([`OwnPlacer::select_single_uncounted`]).
+    pub(crate) fn ask_realtime(
+        &self,
+        registry: &WorkerRegistry,
+        model_id: &str,
+        pool: RoutingPool,
+        inputs: &PlacementInputs<'_>,
+        stated: Stated,
+    ) -> Ask<'_> {
+        let snapshot = registry.get_routing_snapshot(model_id);
+        let (engine, under) = (self.engine, &*self.under);
+        single_ask::<true>(
+            engine, under, model_id, &snapshot, pool, None, inputs, stated,
+        )
     }
 
     /// [`Self::ask`] over `pool` of a snapshot the caller read something
@@ -1331,7 +1401,7 @@ impl Asking {
         stated: Stated,
     ) -> Ask<'_> {
         let (engine, under) = (self.engine, &*self.under);
-        single_ask(
+        single_ask::<false>(
             engine, under, model_id, snapshot, pool, wire, inputs, stated,
         )
     }
@@ -1341,10 +1411,12 @@ impl Asking {
     /// routes place their controller's answer by it
     /// ([`OwnPlacer::select_single_of`], and for a realtime session's
     /// set-up [`OwnPlacer::select_single_uncounted`]), so the engine that
-    /// places is the one that asked, and the selection built there holds
+    /// places is the one that asked, and the selection built there reaches
     /// no classic arm.
+    ///
     /// The gRPC stage reads its placer and its asking in one function, and
     /// hands that placer to its one selection.
+    #[inline(always)]
     pub(crate) fn placer(&self) -> OwnPlacer {
         OwnPlacer(Some(self.engine))
     }
@@ -1359,6 +1431,18 @@ impl Asking {
         _: &str,
         _: RoutingPool,
         _: Option<WireConstraint>,
+        _: &PlacementInputs<'_>,
+        _: Stated,
+    ) -> Ask<'_> {
+        match self.0 {}
+    }
+
+    /// Never called: no controller is asked.
+    pub(crate) fn ask_realtime(
+        &self,
+        _: &WorkerRegistry,
+        _: &str,
+        _: RoutingPool,
         _: &PlacementInputs<'_>,
         _: Stated,
     ) -> Ask<'_> {
@@ -1435,12 +1519,14 @@ pub(crate) struct AskedSingle<'k>(std::convert::Infallible, std::marker::Phantom
 /// ([`InProcess::place_asked_overriding`]). The frame states the profile
 /// the request names, where it names one ([`named_profile`]). The ring
 /// crosses in no frame: it is read where the answer is placed.
+/// `REALTIME` is the request's one demand more ([`with_single_request`]):
+/// the frame of a realtime session's set-up states it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[expect(
     clippy::too_many_arguments,
     reason = "the placement's own arguments, the engine and the controller's side it asks through"
 )]
-fn single_ask<'k>(
+fn single_ask<'k, const REALTIME: bool>(
     engine: &'static InProcess,
     under: &'k UnderController,
     model_id: &str,
@@ -1452,9 +1538,10 @@ fn single_ask<'k>(
 ) -> Ask<'k> {
     let lent = snapshot.lent(pool);
     let named = named_profile(engine, inputs.headers);
-    let ask = with_single_request(model_id, lent, None, wire, inputs, stated, |request| {
+    let asks = |request: &PlaceRequest<'_>| {
         engine.place_asked_overriding(&under.link, &under.objects, request, named, CONTROLLER_WAIT)
-    });
+    };
+    let ask = with_single_request::<REALTIME, _>(model_id, lent, None, wire, inputs, stated, asks);
     Box::pin(async move { AskedSingle(Box::new(ask.await)) })
 }
 
@@ -1746,7 +1833,8 @@ pub(crate) fn single_failure(
 /// token count asks it only of a miss that says something. A pool nobody
 /// is in keeps its answer, whatever the engine says: a classic pass answers
 /// a model nobody serves the same. Then Grand Central's own verdict, judged
-/// from no pool: no plan bound ([`no_plan_bound`]), a decision it refused
+/// from no pool: no plan bound ([`no_plan_bound`]), a named profile the
+/// binding cannot take ([`unknown_profile`]), a decision it refused
 /// ([`decision_failed`]), or a refusal of the policy spec by the engine's
 /// typed word ([`refusal_answer`]). Then the pool's state ([`failure_from`]),
 /// and where that is neither empty nor a shed, the word the engine shed
@@ -1766,6 +1854,9 @@ pub(crate) fn miss_failure(
         SingleMiss::Unnamed(Unnamed::Unbound) => {
             let refusal = no_plan_bound(model_id, "single-request");
             return PlacementFailure::NoPlanBound(refusal);
+        }
+        SingleMiss::Unnamed(Unnamed::Profile) => {
+            return PlacementFailure::Refused(unknown_profile());
         }
         SingleMiss::Unnamed(Unnamed::Refused) => {
             return PlacementFailure::DecisionFailed(decision_failed(model_id));
@@ -1889,6 +1980,27 @@ pub(crate) fn no_plan_bound(model_id: &str, plan: &'static str) -> Response {
     response
 }
 
+/// The client-visible code of [`unknown_profile`].
+pub(crate) const UNKNOWN_PROFILE_CODE: &str = "unknown_policy_profile";
+
+/// The 400 for a request that names a profile its binding cannot take: the
+/// engine's decline under `profile-override`, for a name the request's
+/// header states ([`PROFILE_HEADER`]) under a binding that says
+/// `override: allowed`. The request's own fault and no state of the fleet.
+/// It carries no `Retry-After`, and it is marked terminal for the retry
+/// layer: the same name is declined again. No refusal line is written for
+/// it: the access log has it.
+pub(crate) fn unknown_profile() -> Response {
+    let header = PROFILE_HEADER.as_str();
+    let unknown = format!(
+        "The binding of the policy spec in force cannot take the profile this request names in \
+         {header}"
+    );
+    let mut response = error::bad_request(UNKNOWN_PROFILE_CODE, unknown);
+    mark_non_retryable(&mut response);
+    response
+}
+
 /// The client-visible code of [`rate_limited`]: a limit of the policy spec
 /// in force refused the request. The gateway's own tenant limiter answers
 /// under a code of its own, so a client can tell the two apart.
@@ -1996,7 +2108,7 @@ pub(crate) type Turning = Pin<Box<dyn Future<Output = Result<RequestHold, Respon
 /// for an admission of the policy spec ([`RequestHold`]): the one way a
 /// gateway route holds a request on an admission's ticket. A route that
 /// can wait makes an empty hold, lends it with the request's inputs
-/// ([`PlacementInputs::hold`]) where the gateway's own engine decides, and
+/// ([`PlacementInputs::hold`]) under an engine, whoever decides, and
 /// asks here behind each ask whether the request waits.
 ///
 /// `None` where the admission step held nothing: the route goes on with
@@ -3174,8 +3286,13 @@ fn with_pair_request<'e, R>(
     request.ring = ring.lent();
     request.attempt = u8::try_from(inputs.tried.len().div_ceil(2)).unwrap_or(u8::MAX);
     request.decode_again = true;
-    // The turn the pair holds, where its route waited for one.
-    request.ticket = inputs.hold.and_then(RequestHold::stated);
+    // An ask made again at this attempt says so: the engine then judges
+    // and charges the request at its first ask alone.
+    let again = inputs.asked_again;
+    request.asked_again = again;
+    // The turn the pair holds, where its route waited for one. An ask
+    // made again states none: the first ask handed the turn back.
+    request.ticket = inputs.hold.filter(|_| !again).and_then(RequestHold::stated);
     ask(&mut request)
 }
 
@@ -3427,11 +3544,19 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                 return Err(fail(WorkerRole::Single, PlacementFailure::Refused(answer)));
             }
             // The spec's own verdict, judged from no pool: the pair's
-            // whole, as an unbound pair's is.
-            if declined(&refused) == Some(Declined::Unbound) {
-                let refusal = no_plan_bound(model_id, "encode");
-                let verdict = PlacementFailure::NoPlanBound(refusal);
-                return Err(fail(WorkerRole::Single, verdict));
+            // whole, as an unbound pair's is, and as a pair's is that
+            // names a profile its binding cannot take.
+            match declined(&refused) {
+                Some(Declined::Unbound) => {
+                    let refusal = no_plan_bound(model_id, "encode");
+                    let verdict = PlacementFailure::NoPlanBound(refusal);
+                    return Err(fail(WorkerRole::Single, verdict));
+                }
+                Some(Declined::Profile) => {
+                    let verdict = PlacementFailure::Refused(unknown_profile());
+                    return Err(fail(WorkerRole::Single, verdict));
+                }
+                Some(Declined::By(_)) | None => {}
             }
             return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
         }
@@ -3547,6 +3672,12 @@ fn pair_unplaced(
         Some(Declined::Unbound) => {
             let refusal = no_plan_bound(model_id, "pair");
             let verdict = PlacementFailure::NoPlanBound(refusal);
+            return fail(WorkerRole::Single, verdict);
+        }
+        // A name its binding cannot take is the request's own fault: no
+        // side's, and no pool is judged for it.
+        Some(Declined::Profile) => {
+            let verdict = PlacementFailure::Refused(unknown_profile());
             return fail(WorkerRole::Single, verdict);
         }
         Some(Declined::By(name)) => {
@@ -8896,7 +9027,8 @@ pub(crate) mod tests {
     }
 
     /// A miss holds what a route answers by, of the engine's answer. A
-    /// decline under `binding` is a spec that binds no plan. A decision the
+    /// decline under `binding` is a spec that binds no plan, and one under
+    /// `profile-override` a name the binding cannot take. A decision the
     /// engine refused is that. Every other shed keeps its name for the
     /// refusal's line, a decline under another name among them. Any other
     /// answer says nothing, as the gateway's own selection says nothing of
@@ -8913,6 +9045,8 @@ pub(crate) mod tests {
         };
         let unbound = SingleMiss::Unnamed(Unnamed::Unbound);
         assert_eq!(shed(ShedReason::PolicyDeclined, BINDING), unbound);
+        let profile = SingleMiss::Unnamed(Unnamed::Profile);
+        assert_eq!(shed(ShedReason::PolicyDeclined, PROFILE_OVERRIDE), profile);
         let named = SingleMiss::Shed("a-picker");
         assert_eq!(shed(ShedReason::PolicyDeclined, "a-picker"), named);
         let target = SingleMiss::Shed(TARGET_WORKER);
@@ -11740,7 +11874,8 @@ pub(crate) mod tests {
     /// (`RouterConfig::stage_table`). A request that states no such header
     /// goes to the binding's own profile's one worker, and one that names
     /// `turns` takes that profile's turns over the list. A name the binding
-    /// cannot take is the request's miss under the engine's name for it.
+    /// cannot take is the request's miss of that kind, which a route
+    /// answers 400 under a code of its own ([`unknown_profile`]).
     /// The name is the header's bytes, whole: one of other letters, one
     /// that goes on behind a profile's name and one too long to be a name
     /// are each no profile's.
@@ -11799,9 +11934,15 @@ pub(crate) mod tests {
         let turned = turns(&allowed, &naming("turns"));
         assert_eq!(turned.len(), 3, "{turned:?}: the named profile's turns");
         let long = "n".repeat(257);
+        let pool = candidates(&registry, MODEL, RoutingPool::HttpRegular, None);
         for name in ["nobody", "Turns", "turns .", long.as_str()] {
-            let miss = placed(&allowed, &naming(name));
-            assert_eq!(miss, Err(SingleMiss::Shed("profile-override")), "{name}");
+            let miss = placed(&allowed, &naming(name)).expect_err(name);
+            assert_eq!(miss, SingleMiss::Unnamed(Unnamed::Profile), "{name}");
+            let answer = match miss_failure(miss, pool.as_slice(), MODEL, false) {
+                PlacementFailure::Refused(answer) => answer,
+                other => panic!("{name}: {other:?}"),
+            };
+            assert_eq!(answer.status(), StatusCode::BAD_REQUEST, "{name}");
         }
 
         let locked = under(&spec(r#""profile":"first""#));
@@ -11820,7 +11961,7 @@ pub(crate) mod tests {
     /// `override: allowed`, a request that states no such header takes the
     /// binding's own profile's one pair, and one that names `turns` takes
     /// that profile's turns over both lists. A name the binding cannot take
-    /// is the pair's miss.
+    /// is the pair's miss, answered 400 for no side.
     #[test]
     fn a_pair_names_its_profile_by_its_header() {
         use std::collections::BTreeSet;
@@ -11870,7 +12011,22 @@ pub(crate) mod tests {
         assert_eq!(own.len(), 1, "{own:?}: the binding's own profile");
         let turned = turns(&naming("turns"));
         assert!(turned.len() > 1, "{turned:?}: the named profile's turns");
-        assert!(placed(&naming("nobody")).is_none(), "no profile's name");
+        let nobody = naming("nobody");
+        let inputs = PlacementInputs {
+            headers: Some(&nobody),
+            ..Default::default()
+        };
+        let stated = Stated::nothing;
+        let failed = select_pair(
+            &registry, &policies, MODEL, &index, None, None, inputs, stated, None,
+        );
+        let PairFailure { role, verdict } = *failed.err().expect("no profile's name");
+        assert_eq!(role, WorkerRole::Single);
+        let answer = match verdict {
+            PlacementFailure::Refused(answer) => answer,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
     }
 
     /// A traced single request Grand Central placed records one row, as
@@ -13470,3 +13626,7 @@ mod holders_by_profile;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/common/placement/limit_refusal.rs"]
 mod limit_refusal;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/common/placement/unknown_profile.rs"]
+mod unknown_profile;

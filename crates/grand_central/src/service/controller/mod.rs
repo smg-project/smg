@@ -370,12 +370,17 @@ impl Controller {
 
     /// The catalog a controller validates a policy document over: the
     /// stages `catalog` holds, with what the controller says of itself as
-    /// their host. Every controller says the same eight words, over the
-    /// stock build's stages and over a host's own.
+    /// their host. Every controller says the same words, over the stock
+    /// build's stages and over a host's own.
     ///
-    /// It finds a pair's binding by its model alone, so the validator
-    /// refuses through it a pair's plan beside a match on a fact of the
-    /// request.
+    /// It finds a pair's binding by the request it decides, as a host
+    /// that links the library does, and says no word for it. A pair's
+    /// first decision is made of its frame's own facts, and so is the
+    /// pass of an encode request that carries its items: the frame is
+    /// handed to the calls a linking host asks. A decode decided again
+    /// is made of its call's frame. Each runs under the binding its
+    /// request takes. So a plan of several sides stands through it
+    /// beside a match on a fact of the request, as under every host.
     ///
     /// It states each request's tenant and its priority band: a decision's
     /// facts take both off the frame of the client that asks. The
@@ -427,6 +432,11 @@ impl Controller {
     /// validator refuses through it a limit of an admission that is on,
     /// by the limits' path.
     ///
+    /// It reads no admission's `share`: it keeps one room for every
+    /// gateway, and a share is the part of a room that a gateway may use
+    /// where it decides alone. So the validator builds each hold through
+    /// it at the whole share, whatever the document states.
+    ///
     /// It hands a decode decided again its pair's first decision, by its
     /// file of leases: a decode call names a lease, and the file keeps
     /// beside the pair's decode side whether the binding's canary decided
@@ -440,7 +450,6 @@ impl Controller {
     /// it a rule that says `issue_session_id`.
     fn served_catalog(catalog: StageRegistry) -> StageRegistry {
         catalog
-            .without_pairs_by_request()
             .stating_tenants()
             .stating_priorities()
             .holding_labels()
@@ -450,6 +459,7 @@ impl Controller {
             .issuing_no_session_id()
             .without_restated_lines()
             .without_counted_limits()
+            .reading_no_share()
     }
 
     /// Validates the configuration, installs the process crypto provider,
@@ -481,9 +491,12 @@ impl Controller {
     /// that carry them. One whose sessions rule stands beside a match on a
     /// fact of the request is served too: a decision pins by the key its
     /// client's frame states, and the controller derives none.
-    /// One whose `pd-pair` binding names a shadow for a side is served as
-    /// well: the pair's first decision asks each such side's shadow, and
-    /// what the two said is counted once the pair's leases are filed.
+    /// One whose `pd-pair` or `epd` binding names a shadow for a side is
+    /// served as well: the pair's first decision asks each such side's
+    /// shadow, an encode request's as a pair's own, and what the two said
+    /// is counted once the pair's leases are filed. The
+    /// pair's decode call asks the decode side's shadow beside the decode
+    /// decided again, and its word is counted once that side is issued.
     pub async fn bind_with(config: Config, catalog: StageRegistry) -> Result<Self, Error> {
         config.validate()?;
         tls::install_crypto_provider();

@@ -337,19 +337,22 @@ pub mod bench_support {
         /// A streamed answer: its route asks the guard a handle on the
         /// request's end, and the stream's reader reports through it while
         /// the guard stands. The route first asks the handle whether the
-        /// stream is scanned for its usage, and the reader states what the
-        /// scan reported. An empty handle asks for no scan, and so does a
-        /// spec that limits no tokens. On a pair route that reader is the
+        /// stream is scanned for its usage, on the handle as it made it and
+        /// ahead of the handle's move to the reader. The reader states what
+        /// the scan reported. An empty handle asks for no scan, and so does
+        /// a spec that limits no tokens. On a pair route that reader is the
         /// decode's, and the prefill is told through its guard.
         Streamed,
         /// The route keeps its answer past the guard and nobody reports:
         /// what [`Self::Answer`] is counted against.
         Kept,
         /// An answer read whole: the route keeps its answer and reports
-        /// through it. Behind its guard it asks the guard's handle whether
-        /// the answer's usage is read for the request's end: an empty handle
-        /// reads nothing, and neither does a spec that limits no tokens. A
-        /// pair route tells each side through its guard.
+        /// through it. Behind its guard it asks whether the answer's usage
+        /// is read for the request's end: the callers' word first, and the
+        /// guard's handle under a spec that limits tokens alone. A spec
+        /// that limits none reads nothing and asks the guard nothing. A
+        /// pair route tells each side through its guard, and asks the
+        /// handle its decode's report goes through.
         Answer,
         /// The gRPC execution stage's steps behind a placement, and what the
         /// stage's plan does behind a dispatch that answered: it asks the
@@ -430,24 +433,33 @@ pub mod bench_support {
     const USAGE_ROUTE: &str = "/v1/chat/completions";
     const WHOLE_ANSWER: &[u8] = br#"{"usage":{"prompt_tokens":7,"completion_tokens":9}}"#;
 
-    /// A stream's good end as an HTTP route and its relay tell it through
-    /// `reader`, on a stream no tenant's observer reads. The route asks the
-    /// handle whether the stream is scanned for its usage, and under a full
-    /// handle whether the spec in force limits tokens. The relay states
-    /// what the scan reported, and reports. The bench passes no frame, so a
-    /// scan states nothing here: the forms count the asking.
-    #[inline(always)]
-    fn streamed_end(reader: &RequestEnd, policies: &PolicyRegistry) {
-        let scan = StreamUsageObserver::for_readers(
-            black_box(None),
-            black_box(USAGE_ROUTE),
-            reader,
-            policies.callers(),
-        );
+    /// A stream's scan for its request's end, on a stream no tenant's
+    /// observer reads, behind the route's test of the handle as it made it
+    /// ([`usage::end_takes`]): whether the handle is full, and under a full
+    /// handle whether the spec in force limits tokens. Out of line: the
+    /// route builds the scan's arguments here, and the scan states what it
+    /// reported, so a request that owes no report of use runs no row of a
+    /// scan, not the room for one. The bench passes no frame, so a scan
+    /// states nothing here: the form counts the asking. The form's report
+    /// follows where it stood before a stream was scanned.
+    #[inline(never)]
+    fn scanned(end: &RequestEnd, policies: &PolicyRegistry) {
+        let callers = policies.callers();
+        let scan = StreamUsageObserver::for_readers(None, black_box(USAGE_ROUTE), end, callers);
         if let Some(scan) = &scan {
-            scan.state(reader);
+            scan.state(end);
         }
-        reader.report(200, || true);
+    }
+
+    /// A whole answer read for its request's end, behind the route's tests
+    /// and out of line: the reading's arguments are built here, the route
+    /// and the body shown to an opaque reader, so a request that owes no
+    /// report of use builds none.
+    #[inline(never)]
+    fn read_answer(end: &RequestEnd, policies: &PolicyRegistry) {
+        let callers = policies.callers();
+        let (route, body) = (black_box(USAGE_ROUTE), black_box(WHOLE_ANSWER));
+        usage::read_whole(route, body, None, end, callers, Some(1));
     }
 
     /// Bytes the calling thread has allocated since it started, by the
@@ -777,8 +789,16 @@ pub mod bench_support {
             }
             Ended::Streamed => {
                 let guard = worker.into_guard(key);
-                let reader = black_box(RequestEnd::of(black_box(&guard)));
-                streamed_end(&reader, policies);
+                // The route makes the reader's test on the handle as it
+                // made it. The handle then moves to the relay, shown to an
+                // opaque reader as a route hands it to another task, and
+                // the relay reports.
+                let asked = RequestEnd::of(black_box(&guard));
+                if usage::end_takes(&asked, policies.callers()) {
+                    scanned(&asked, policies);
+                }
+                let reader = black_box(asked);
+                reader.report(200, || true);
                 drop(reader);
                 drop(guard);
             }
@@ -789,15 +809,14 @@ pub mod bench_support {
                 // form reads its whole answer behind the guard, then
                 // reports through the answer it keeps.
                 if end == Ended::Answer {
-                    let asked = RequestEnd::of(&guard);
-                    usage::read_whole(
-                        black_box(USAGE_ROUTE),
-                        black_box(WHOLE_ANSWER),
-                        None,
-                        &asked,
-                        policies.callers(),
-                    );
-                    drop((asked, guard));
+                    // The route's two tests ahead of the reading: no
+                    // tenant's metrics read this answer, and the callers'
+                    // word. Under a spec that limits no tokens the guard is
+                    // asked nothing and no argument is built.
+                    if policies.callers().limits_tokens() {
+                        read_answer(&RequestEnd::of(&guard), policies);
+                    }
+                    drop(guard);
                     black_box(&worker).ended(200, || true);
                 } else {
                     drop(guard);
@@ -902,21 +921,26 @@ pub mod bench_support {
             Ended::Answer => {
                 prefill.end().report(200, || true);
                 // The decode's whole answer is read for its usage through
-                // the handle its report goes through.
+                // the handle its report goes through. The route makes the
+                // reader's test first, on that handle, and builds the
+                // reading's arguments behind it.
                 let reader = RequestEnd::of(&decode_guard);
-                usage::read_whole(
-                    black_box(USAGE_ROUTE),
-                    black_box(WHOLE_ANSWER),
-                    None,
-                    &reader,
-                    policies.callers(),
-                );
+                if usage::end_takes(&reader, policies.callers()) {
+                    read_answer(&reader, policies);
+                }
                 reader.report(200, || false);
             }
             Ended::Streamed => {
                 prefill.end().report(200, || true);
-                let reader = black_box(RequestEnd::of(&decode_guard));
-                streamed_end(&reader, policies);
+                // The decode's reader: the route's test on the handle as it
+                // made it, then the handle's move to the relay, which
+                // reports.
+                let asked = RequestEnd::of(&decode_guard);
+                if usage::end_takes(&asked, policies.callers()) {
+                    scanned(&asked, policies);
+                }
+                let reader = black_box(asked);
+                reader.report(200, || true);
             }
             // A pair route keeps no answer, and every other form is a
             // single request's: each ends as `Passed` does.

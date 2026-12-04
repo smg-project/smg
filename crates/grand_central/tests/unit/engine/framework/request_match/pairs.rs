@@ -682,21 +682,22 @@ fn a_models_pair_bindings_differ_in_match_profiles_and_sessions_rule_alone() {
     );
 }
 
-/// A model's pair bindings list their labels alike: the labels a pair is
-/// held to are asked of its model, ahead of its request's facts. Two that
-/// list the same labels in another order are alike. A later binding that
-/// lists others, or none, is refused by the field's path, with the place
-/// of the earlier one.
+/// A model's pair bindings list labels of their own: each of a pair's
+/// decisions holds its sides to the labels of its request's own binding,
+/// so the labels are asked of no model ahead of a request's facts. A later
+/// binding of the `pd-pair` plan lists the same labels in another order,
+/// others, or none, and the mask a pair is held to is that of the binding
+/// its request takes. A pair of a model no binding names is held to none.
 #[cfg(feature = "in-process")]
 #[test]
-fn a_models_pair_bindings_list_their_labels_alike() {
+fn a_models_pair_bindings_list_labels_of_their_own() {
     let holding = StageRegistry::builtin().holding_labels();
-    let refused = |bindings: &str| {
+    let checked = |bindings: &str| {
         let mut document = document(bindings);
         document.view.labels = vec!["tier=gold".to_owned(), "zone=a".to_owned()];
-        document.validate_in(&holding, &[]).err()
+        document.validate_in(&holding, &[])
     };
-    let sized = concat!(
+    let long = concat!(
         r#""match":{"model":"m","prompt_tokens":{"min":4096},"#,
         r#""labels":["tier=gold","zone=a"]}"#
     );
@@ -704,13 +705,16 @@ fn a_models_pair_bindings_list_their_labels_alike() {
         let profiles = r#""plan":"pd-pair","profiles":{"prefill":"first","decode":"third"}"#;
         format!(r#"{{"match":{{"model":"m"{labels}}},{profiles}}}"#)
     };
-    let alike = rest(r#","labels":["zone=a","tier=gold"]"#);
-    assert_eq!(refused(&format!("{{{sized},{PAIR}}},{alike}")), None);
-    let what = "labels chosen by a fact of the request under the pd-pair plan";
-    for later in [rest(""), rest(r#","labels":["tier=gold"]"#)] {
-        let bindings = format!("{{{sized},{PAIR}}},{later}");
-        let differs = differs("bindings[1].match.labels", what, 0);
-        assert_eq!(refused(&bindings), Some(differs), "{later}");
+    for (later, mask) in [
+        (rest(r#","labels":["zone=a","tier=gold"]"#), 0b11),
+        (rest(r#","labels":["tier=gold"]"#), 0b01),
+        (rest(""), 0),
+    ] {
+        let engine = checked(&format!("{{{long},{PAIR}}},{later}"));
+        let engine = engine.unwrap_or_else(|refused| panic!("{later}: {refused}"));
+        let held = |model, tokens| engine.pair_labels_of(&sized(model, tokens));
+        assert_eq!([held("m", 4096), held("m", 4095)], [0b11, mask], "{later}");
+        assert_eq!(held("other", 4096), 0, "{later}");
     }
 }
 
@@ -901,12 +905,11 @@ fn many_bindings_that_ask_are_held_to_the_rule_in_little_time() {
 /// What this build lacks beside a pair's plan in a document that matches
 /// by a fact of the request, refused by its path: a pair's side whose
 /// profile reads who holds a prompt. A pair's binding that lets a request
-/// name its profile is taken there. A host that finds a pair's binding by
-/// its model alone refuses the pair's plan itself, in the words it always
-/// did. A pair's binding matches by a tenant or a priority band as a
-/// binding of one profile does: taken under a host that states the fact,
-/// and refused by the field's own name under one that does not. The `epd`
-/// plan stands beside a pair's where the pair's does.
+/// name its profile is taken there. A pair's binding matches by a tenant
+/// or a priority band as a binding of one profile does: taken under a
+/// host that states the fact, and refused by the field's own name under
+/// one that does not. The `epd` plan stands beside a pair's, under every
+/// host.
 #[test]
 fn what_is_not_built_beside_a_pairs_plan_is_refused_by_its_path() {
     let lacks = |refused: SpecError| match refused {
@@ -923,19 +926,6 @@ fn what_is_not_built_beside_a_pairs_plan_is_refused_by_its_path() {
     );
     let beside = document(&format!("{sized},{epd}")).validate_in(&stock, &[]);
     assert!(beside.is_ok(), "{:?}", beside.err());
-
-    // A host that finds a pair's binding by its model alone.
-    let served = StageRegistry::builtin().without_pairs_by_request();
-    let plan = "a plan of several sides in a document that matches by a fact of the request";
-    for bindings in [sized.clone(), format!("{sized},{epd}")] {
-        assert_eq!(
-            lacks(refusal(&bindings, &served)),
-            ("bindings[0].plan".to_owned(), plan),
-            "{bindings}"
-        );
-    }
-    let plain = format!(r#"{{"match":{{"model":"m"}},{PAIR}}}"#);
-    assert!(document(&plain).validate_in(&served, &[]).is_ok());
 
     // A tenant and a band are the request's own on a pair's binding too,
     // under a host that states them, as on a binding of one profile. A
@@ -1067,14 +1057,10 @@ fn what_is_not_built_beside_a_pairs_plan_is_refused_by_its_path() {
 /// key: it refuses a rule one of them states alone, by its path, and
 /// takes the rule both state. A binding of one profile beside the pair
 /// states the rule under each host where it names another model, and a
-/// pair's binding states it under no match, as before. A host that keys
-/// by the binding and finds a pair's binding by its model alone, as a
-/// controller, refuses the pair's plan ahead of the rule.
+/// pair's binding states it under no match, as before.
 #[test]
 fn a_pairs_sessions_rule_beside_a_match_stands_under_a_host_that_keys_by_binding() {
     const ONE_KEY: &str = "a sessions key chosen by a fact of the request";
-    const THE_PLAN: &str =
-        "a plan of several sides in a document that matches by a fact of the request";
     const SESSIONS: &str = r#""sessions":{"sticky_header":"x-tier"}"#;
     let lacks = |refused: SpecError| match refused {
         SpecError::NotInBuild { path, what } => (path, what),
@@ -1115,18 +1101,6 @@ fn a_pairs_sessions_rule_beside_a_match_stands_under_a_host_that_keys_by_binding
             assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
         }
     }
-    // A host that keys by the binding and finds a pair's binding by its
-    // model alone, as a controller: the pair's plan is refused ahead of the
-    // rule.
-    let by_model = StageRegistry::builtin()
-        .keying_by_binding()
-        .without_pairs_by_request();
-    let bindings = format!("{{{SIZED},{PAIR},{SESSIONS}}},{rest}");
-    assert_eq!(
-        lacks(refusal(&bindings, &by_model)),
-        ("bindings[0].plan".to_owned(), THE_PLAN),
-        "{bindings}"
-    );
     // Where both of the model's pair bindings state the rule they name one
     // key, and the stock catalog takes the document too.
     let both =
@@ -1352,19 +1326,18 @@ fn a_pairs_routing_key_and_its_shadows_beside_a_match_are_refused_by_their_paths
 /// The stock presets a pair's side takes beside a match on the request, by
 /// name: seven of the ten, on either side and in any two. The pair is
 /// [`PolicySpec::pair_presets`]'s, its binding stated twice: ahead for the
-/// long prompts, then for every other request. The preset whose ring
-/// places by the routing key is refused by its profile, as beside any
-/// match. The preset whose ring places by a prompt's heads is the one
-/// profile such a document holds, and a second is refused by its own
-/// path. Its pair's binding names a routing key, which this catalog
-/// refuses first, by the key's path: the side that names the profile is
-/// refused behind it, and the case of a pair's side that reads a ring
-/// holds that refusal. The preset that reads who holds a prompt is refused
-/// by the side that names it. The `manual` preset's profile stands, and
-/// so does its sessions rule: the binding stated twice names one key.
+/// long prompts, then for every other request. A preset whose ring
+/// places by the routing key or by a prompt's heads is the one profile
+/// that reads a ring such a document holds, and a second is refused by
+/// its own path, whichever way each places. Its pair's binding names a
+/// routing key, which this catalog refuses first, by the key's path: the
+/// side that names the profile is refused behind it, and the case of a
+/// pair's side that reads a ring holds that refusal. The preset that
+/// reads who holds a prompt is refused by the side that names it. The
+/// `manual` preset's profile stands, and so does its sessions rule: the
+/// binding stated twice names one key.
 #[test]
 fn seven_stock_presets_stand_on_a_pairs_side_beside_a_match() {
-    const BY_KEY: &str = "a hash ring that places by the routing key in a document that matches by a fact of the request";
     const SECOND: &str = "a second profile that reads a hash ring in a document that matches by a fact of the request";
     const KEY: &str = "a routing key in a document that matches by a fact of the request";
     const HELD: &str = "a pair's side whose profile reads who holds a prompt in a document that matches by a fact of the request";
@@ -1395,18 +1368,16 @@ fn seven_stock_presets_stand_on_a_pairs_side_beside_a_match() {
             let document = serde_json::to_value(&spec).expect("the spec serializes");
             // The check walks the profiles by their names, the decode
             // side's first, and then the bindings, each by its sides in
-            // the same order. So a ring by the routing key and a second
-            // ring by heads are refused first, by their profiles. A
-            // binding's routing key is noted ahead of its sides, and the
-            // pair of the ring by heads names one. Then the sides: two
-            // that read who holds a prompt are refused by the decode side.
-            let expected = if by_key(decode) {
-                Some(("profiles.decode", BY_KEY))
-            } else if by_key(prefill) {
-                Some(("profiles.prefill", BY_KEY))
-            } else if by_heads(decode) && by_heads(prefill) {
+            // the same order. So a second profile that reads a ring is
+            // refused first, by its profile: the prefill side's, behind
+            // the decode side's. A binding's routing key is noted ahead of
+            // its sides, and the pair of either ring names one. Then the
+            // sides: two that read who holds a prompt are refused by the
+            // decode side.
+            let ring = |preset: &str| by_key(preset) || by_heads(preset);
+            let expected = if ring(decode) && ring(prefill) {
                 Some(("profiles.prefill", SECOND))
-            } else if by_heads(decode) || by_heads(prefill) {
+            } else if ring(decode) || ring(prefill) {
                 Some(("bindings[0].routing_key", KEY))
             } else if holds(decode) {
                 Some(("bindings[0].profiles.decode", HELD))

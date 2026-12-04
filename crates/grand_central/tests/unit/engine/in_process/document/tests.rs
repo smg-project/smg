@@ -87,7 +87,8 @@ impl InProcess {
     }
 
     /// [`Loaded::decide_encode_without_lease`] under the document in
-    /// force, for a case of an engine by itself.
+    /// force, for a case of an engine by itself: lent no room for its
+    /// pair's sides' shadows.
     pub(crate) fn decide_encode_without_lease(
         &self,
         maker: &impl LendsLists,
@@ -95,9 +96,22 @@ impl InProcess {
         placed: &mut EncodePlaced,
         now: Instant,
     ) -> Result<Decision, DecisionRefused> {
+        self.decide_encode_without_lease_beside(maker, items, placed, now, None)
+    }
+
+    /// [`Loaded::decide_encode_without_lease`] under the document in
+    /// force, lent `sides` as its caller lends them.
+    pub(crate) fn decide_encode_without_lease_beside(
+        &self,
+        maker: &impl LendsLists,
+        items: EncodeItems<'_>,
+        placed: &mut EncodePlaced,
+        now: Instant,
+        sides: Option<&mut [Option<Shadowed>; 2]>,
+    ) -> Result<Decision, DecisionRefused> {
         let document = self.in_force();
         self.under(&document)
-            .decide_encode_without_lease(maker, items, placed, now)
+            .decide_encode_without_lease(maker, items, placed, now, sides)
     }
 
     /// [`Loaded::count_shadow`] under the document in force, for a case of
@@ -117,14 +131,35 @@ impl InProcess {
     ) -> Result<(Decision, Option<Shadowed>), DecisionRefused> {
         let document = self.in_force();
         self.under(&document)
-            .decide_without_lease_beside(maker, now, sides)
+            .decide_without_lease_beside(maker, None, now, sides)
     }
 
     /// [`Loaded::count_sides`] under the document in force, for a case of
     /// an engine by itself.
-    pub(crate) fn count_sides(&self, said: [Option<Shadowed>; 2]) {
+    pub(crate) fn count_sides(&self, said: [Option<Shadowed>; 2], again: bool) {
         let document = self.in_force();
-        self.under(&document).count_sides(said);
+        self.under(&document).count_sides(said, again);
+    }
+
+    /// [`Loaded::decide_decode_without_lease_beside`] under the document in
+    /// force, for a case of an engine by itself. The case states no date of
+    /// the pair's lease.
+    pub(crate) fn decide_decode_without_lease_beside(
+        &self,
+        maker: &impl LendsLists,
+        held: &Target,
+        now: Instant,
+        sides: Option<&mut [Option<Shadowed>; 2]>,
+    ) -> Result<Decision, DecisionRefused> {
+        let document = self.in_force();
+        self.under(&document).decide_decode_without_lease_beside(
+            maker,
+            held,
+            Default::default(),
+            0,
+            now,
+            sides,
+        )
     }
 }
 
@@ -572,6 +607,62 @@ fn the_word_on_profile_names_turns_where_a_document_is_put_in_force() {
     assert!(engine.takes_profile_names(), "what stood");
     let made = InProcess::new(worded(1, true));
     assert!(made.takes_profile_names(), "made under the word");
+}
+
+/// The profile a request names is read by one call of the engine, by the
+/// header its host names ([`InProcess::named_profile`]). Under a document
+/// that lets a request name its profile the answer is the header's bytes,
+/// whole: a value that is no text too. A value of the longest name a
+/// frame carries is handed as it is, and a longer one as the one byte no
+/// profile's name holds. A request that states no such header names
+/// nothing, and neither does one that carries no header. Under a document
+/// no binding of which says the word no header is read.
+#[test]
+fn a_requests_profile_is_read_by_the_header_its_host_names() {
+    use crate::{
+        document::spec::Override,
+        engine::{in_process::MAX_NAMED_PROFILE, HeaderRead},
+        stages::registry::StageRegistry,
+    };
+
+    /// A request whose headers must not be read.
+    struct Unread;
+    impl HeaderRead for Unread {
+        fn header(&self, name: &str) -> Option<&[u8]> {
+            panic!("the header {name} was read")
+        }
+    }
+
+    let catalog = StageRegistry::builtin().naming_profiles();
+    let engine = |allowed: bool| {
+        let mut document = PolicySpec::preset("random").expect("a built-in preset");
+        if allowed {
+            document.bindings[0].profile_override = Override::Allowed;
+        }
+        let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+        InProcess::new(spec.expect("the document validates"))
+    };
+    let (naming, locked) = (engine(true), engine(false));
+    let header = http::HeaderName::from_static("x-profile");
+    let stating = |value: &[u8]| {
+        let mut headers = http::HeaderMap::new();
+        let value = http::HeaderValue::from_bytes(value).expect("a header's value");
+        headers.insert(&header, value);
+        headers
+    };
+    let read = |headers: &http::HeaderMap| naming.named_profile(headers, &header).to_vec();
+    assert_eq!(read(&stating(b"turns")), b"turns");
+    assert_eq!(read(&stating(b"Turns \xfe.")), b"Turns \xfe.");
+    let longest = vec![b'n'; MAX_NAMED_PROFILE];
+    assert_eq!(read(&stating(&longest)), longest);
+    let longer = vec![b'n'; MAX_NAMED_PROFILE + 1];
+    assert_eq!(read(&stating(&longer)), [0xff]);
+    assert!(read(&http::HeaderMap::new()).is_empty());
+    assert!(naming.named_profile(&(), &header).is_empty());
+    assert!(
+        locked.named_profile(&Unread, &header).is_empty(),
+        "not read"
+    );
 }
 
 /// Whether some decision of one of a request's phases places by a ring

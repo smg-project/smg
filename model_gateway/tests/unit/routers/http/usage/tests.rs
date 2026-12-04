@@ -595,8 +595,8 @@ fn a_completions_answer_is_read_as_chats_and_the_metrics_routes_stay_three() {
 /// Under a spec that limits tokens, a whole answer states its tokens on its
 /// request's end where a stage hears that end, on the four routes the
 /// reader reads. The cached tokens of a Messages answer are part of its
-/// prompt's. An answer to another route and one that carries no usage state
-/// none: zero stays the word for a count nobody stated.
+/// prompt's. An answer to a route nobody reads and one that carries no
+/// usage state none: zero stays the word for a count nobody stated.
 #[test]
 fn a_whole_answer_states_its_tokens_on_a_heard_end() {
     let limited = limiting_tokens();
@@ -614,7 +614,7 @@ fn a_whole_answer_states_its_tokens_on_a_heard_end() {
             br#"{"usage":{"input_tokens":4,"cache_read_input_tokens":2,"cache_creation_input_tokens":1,"output_tokens":6}}"#,
             "completed Ok 200 in 7 out 6",
         ),
-        ("/generate", chat, "completed Ok 200"),
+        ("/v1/embeddings", chat, "completed Ok 200"),
         (
             CHAT_COMPLETIONS_ROUTE,
             br#"{"id":"no-usage"}"#,
@@ -623,11 +623,48 @@ fn a_whole_answer_states_its_tokens_on_a_heard_end() {
     ];
     for (route, body, word) in cases {
         let (heard, guard, end) = heard_request();
-        read_whole(route, body, None, &end, limited.callers());
+        read_whole(route, body, None, &end, limited.callers(), Some(1));
         end.report(200, || true);
         drop((end, guard));
         assert_eq!(last_heard(&heard), word, "{route}");
     }
+}
+
+/// Under a spec that limits tokens a whole `/generate` answer states its
+/// tokens on its request's end, read by the tenant rate limiter's reader,
+/// which a reservation settles by: one answer's counts, a batch's sums, and
+/// a prompt of several samples counted once. An answer that is short of its
+/// samples states none, and so does one in another shape. The answer of a
+/// request that went unread states none: nobody knows its samples.
+#[test]
+fn a_whole_generate_answer_states_its_tokens_by_the_limiters_reader() {
+    let limited = limiting_tokens();
+    let one: &[u8] = br#"{"text":"a","meta_info":{"prompt_tokens":7,"completion_tokens":9}}"#;
+    let two: &[u8] = br#"[{"meta_info":{"prompt_tokens":7,"completion_tokens":9}},{"meta_info":{"prompt_tokens":7,"completion_tokens":4}}]"#;
+    let chat: &[u8] = br#"{"usage":{"prompt_tokens":7,"completion_tokens":9}}"#;
+    let cases: [(&[u8], Option<u32>, &str); 6] = [
+        (one, Some(1), "completed Ok 200 in 7 out 9"),
+        // Two prompts of one sample each: both prompts count.
+        (two, Some(1), "completed Ok 200 in 14 out 13"),
+        // One prompt of two samples: its entries repeat its count.
+        (two, Some(2), "completed Ok 200 in 7 out 13"),
+        // Two entries do not come three to a prompt.
+        (two, Some(3), "completed Ok 200"),
+        (chat, Some(1), "completed Ok 200"),
+        (one, None, "completed Ok 200"),
+    ];
+    for (body, samples, word) in cases {
+        let (heard, guard, end) = heard_request();
+        read_whole(GENERATE_ROUTE, body, None, &end, limited.callers(), samples);
+        end.report(200, || true);
+        drop((end, guard));
+        assert_eq!(last_heard(&heard), word, "{samples:?}");
+    }
+
+    // The limiter settles a reservation by the same two counts.
+    let settled = usage_from_body(GENERATE_ROUTE, 2, two).expect("the limiter's reading");
+    let counts = (settled.actual_input_tokens, settled.completion_tokens);
+    assert_eq!(counts, (7, 13));
 }
 
 /// A request's end takes an answer's tokens under a spec that limits tokens
@@ -644,7 +681,8 @@ fn a_heard_end_under_no_limit_of_tokens_states_none() {
     let (heard, guard, end) = heard_request();
     assert!(!end.is_empty());
     assert!(!end_reads(CHAT_COMPLETIONS_ROUTE, &end, callers));
-    read_whole(CHAT_COMPLETIONS_ROUTE, answer, None, &end, callers);
+    assert!(!end_reads_whole(GENERATE_ROUTE, &end, callers));
+    read_whole(CHAT_COMPLETIONS_ROUTE, answer, None, &end, callers, Some(1));
     assert!(
         StreamUsageObserver::for_readers(None, CHAT_COMPLETIONS_ROUTE, &end, callers).is_none()
     );
@@ -677,10 +715,37 @@ fn a_count_past_the_room_of_a_requests_end_saturates() {
         None,
         &end,
         limited.callers(),
+        Some(1),
     );
     end.report(200, || true);
     drop((end, guard));
     assert_eq!(last_heard(&heard), "completed Ok 200 in 4294967295 out 1");
+}
+
+/// The test a route makes ahead of a reader ([`end_takes`]): an end takes
+/// an answer's tokens where a stage hears it and the spec in force limits
+/// tokens, whatever the route. An empty handle takes none under such a
+/// spec, and a heard end takes none under a spec that limits no tokens: a
+/// route builds no reader's arguments for either. The readers' own tests
+/// stand on it, each with its route's.
+#[test]
+fn a_route_asks_its_end_before_it_builds_a_reading() {
+    let limited = limiting_tokens();
+    let unlimited = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let (_heard, guard, end) = heard_request();
+    let empty = RequestEnd::default();
+
+    assert!(end_takes(&end, limited.callers()));
+    assert!(!end_takes(&end, unlimited.callers()));
+    assert!(!end_takes(&empty, limited.callers()));
+    assert!(!end_takes(&empty, unlimited.callers()));
+
+    assert!(end_reads(CHAT_COMPLETIONS_ROUTE, &end, limited.callers()));
+    assert!(!end_reads("/v1/embeddings", &end, limited.callers()));
+    assert!(!end_reads(GENERATE_ROUTE, &end, limited.callers()));
+    assert!(end_reads_whole(GENERATE_ROUTE, &end, limited.callers()));
+    assert!(!end_reads_whole("/v1/embeddings", &end, limited.callers()));
+    drop((end, guard));
 }
 
 /// The option off: an empty handle asks for no reading of its own, under a
@@ -695,7 +760,15 @@ fn a_whole_answer_under_an_empty_handle_is_read_for_its_tenant_alone() {
         let empty = RequestEnd::default();
         let answer = br#"{"usage":{"prompt_tokens":10,"completion_tokens":5}}"#;
         assert!(!end_reads(CHAT_COMPLETIONS_ROUTE, &empty, callers));
-        read_whole(CHAT_COMPLETIONS_ROUTE, answer, None, &empty, callers);
+        assert!(!end_reads_whole(GENERATE_ROUTE, &empty, callers));
+        read_whole(
+            CHAT_COMPLETIONS_ROUTE,
+            answer,
+            None,
+            &empty,
+            callers,
+            Some(1),
+        );
 
         let reported =
             TenantUsageTarget::new(Arc::from("team-a"), "m", CHAT_COMPLETIONS_ROUTE, "chat");
@@ -705,6 +778,7 @@ fn a_whole_answer_under_an_empty_handle_is_read_for_its_tenant_alone() {
             Some(&reported),
             &empty,
             callers,
+            Some(1),
         );
 
         let unreported =
@@ -716,6 +790,7 @@ fn a_whole_answer_under_an_empty_handle_is_read_for_its_tenant_alone() {
             Some(&unreported),
             &empty,
             callers,
+            Some(1),
         );
     });
 
@@ -754,6 +829,7 @@ fn one_reading_of_a_whole_answer_feeds_its_tenant_and_its_end() {
             Some(&target),
             &end,
             limited.callers(),
+            Some(1),
         );
         end.report(200, || true);
         drop((end, guard));

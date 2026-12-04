@@ -450,10 +450,13 @@ impl Engine {
         // placed reads no fold here: an assignment's pass reads its own
         // ([`Self::assign`]).
         let prefill_fold = || self.row_tests[usize::from(prefill_index)];
+        // A side its rule places keeps what it reads of the key for the
+        // side's shadow, where the binding names one.
+        let keeps = binding.shadow.is_some();
         let mut prefill =
             if self.places_side(entry, prefill_index, PairSide::Prefill, &prefill_facts) {
-                self.placed_prefill(
-                    firsts,
+                self.placed_prefill::<false>(
+                    (firsts, keeps),
                     binding,
                     (prefill_index, prefill_profile),
                     &prefill_facts,
@@ -507,8 +510,8 @@ impl Engine {
                 let places =
                     self.places_side(entry, prefill_index, PairSide::Prefill, &prefill_facts);
                 prefill = if places {
-                    self.placed_prefill(
-                        false,
+                    self.placed_prefill::<false>(
+                        (false, keeps),
                         binding,
                         (prefill_index, prefill_profile),
                         &prefill_facts,
@@ -782,7 +785,7 @@ impl Engine {
             let partners = Set::side(decodes, Some(partners), None).ruled(vetoed);
             let mut decision =
                 if self.places_side(entry, decode_index, PairSide::Decode, &decode_facts) {
-                    self.placed_side::<true>(
+                    self.placed_side::<true, false>(
                         binding,
                         decode_index,
                         decode_profile,
@@ -790,6 +793,7 @@ impl Engine {
                         pool,
                         partners,
                         decode_cx,
+                        binding.decode_shadow.is_some(),
                         scratch,
                     )
                 } else {
@@ -1378,11 +1382,20 @@ impl Engine {
     /// ([`side_shadows`]), and where it would be handed another column
     /// than the live side's pool carries ([`Self::side_apart`]).
     ///
-    /// `None` as well beside a side its binding's sessions rule or its
-    /// picker's assignment placed ([`Self::places_side`]): a shadow's run
-    /// is put to neither, and its bare profile set beside a key's pin
-    /// would say nothing true of the profile. A request with no key under
-    /// a rule is its profiles', and its sides' shadows run.
+    /// Beside a side its binding's sessions rule or its picker's
+    /// assignment placed ([`Self::places_side`]) the shadow is put to the
+    /// same, as the single plan's shadow is: its bare profile beside a
+    /// key's pin would say nothing true of the profile. Under the rule it
+    /// decides a request with a session key from what the live side read
+    /// of the key, and writes none ([`Self::placed_side`]). One whose own
+    /// picker leaves the placement to the assignment is placed by it. A
+    /// shadow with a picker of its own, beside a side the assignment
+    /// alone placed, runs as beside any other side. A shadow that is put
+    /// to the rule or the assignment is stated its own place on a lent
+    /// ring ahead of that run, where it is stated one
+    /// ([`Self::side_ring_profile`]), as a single binding's shadow is. A
+    /// request with no key under a rule is its profiles', and its sides'
+    /// shadows run.
     ///
     /// `None` too for a prefill's shadow whose default may not be asked,
     /// as said above, and only where the default would be asked. Its own
@@ -1430,10 +1443,10 @@ impl Engine {
         let entry = self.bindings.get(at as usize)?;
         let lives = live_sides(&entry.binding);
         // A side its binding's sessions rule or its picker's assignment
-        // placed: a shadow's run is put to neither.
-        if self.places_side(entry, lives[side.index()], side, facts) {
-            return None;
-        }
+        // placed: its shadow is put to the rule or to the assignment too
+        // ([`Self::places_shadow`]).
+        let placed = self.places_side(entry, lives[side.index()], side, facts)
+            && self.places_shadow(&entry.binding, index, facts);
         // The place stated on a lent ring is the two live sides' where
         // one list is both sides', and the side's own live profile's
         // where each side is stated its own.
@@ -1443,8 +1456,10 @@ impl Engine {
         let (prefills, mut prefill_facts) = pools.side(PairSide::Prefill, facts)?;
         let (decodes, mut decode_facts) = pools.side(PairSide::Decode, facts)?;
         // The shadow's own place, asked behind the filter half, or ahead
-        // of it where a filter of the profile declares the ring need. It
-        // is asked once: a run of the side that follows reads the answer.
+        // of it where a filter of the profile declares the ring need. A
+        // run put to the rule or to the assignment is stated it ahead
+        // too, as a single binding's shadow is. It is asked once: a run
+        // of the side that follows reads the answer.
         let asked = OnceCell::new();
         let lent = || *asked.get_or_init(|| self.side_ring_profile(at, side).and_then(lends));
         let ahead = self.marks[usize::from(index)].ring_filter();
@@ -1500,7 +1515,28 @@ impl Engine {
                         &lent,
                     )
                 };
-                let mut run = own(&scratch.classes, &mut scratch.single);
+                // Beside a prefill its rule or its assignment placed, the
+                // run is put to the same, over the classes of the same
+                // place in the scratch ([`Self::placed_prefill`]). Both
+                // of its halves read the place its lender answers.
+                let ruled = |firsts: bool, scratch: &mut Scratch| {
+                    let stated = with_lent(&prefill_facts, lent());
+                    self.placed_prefill::<true>(
+                        (firsts, false),
+                        &entry.binding,
+                        (index, profile),
+                        stated.as_ref().unwrap_or(&prefill_facts),
+                        pool,
+                        prefills,
+                        run_cx,
+                        scratch,
+                    )
+                };
+                let mut run = if placed {
+                    ruled(false, scratch)
+                } else {
+                    own(&scratch.classes, &mut scratch.single)
+                };
                 // A run that sheds goes the live decision's way. Among
                 // first partners, one of the prefills shown that stands
                 // but for its admission limit keeps the request under the
@@ -1523,7 +1559,11 @@ impl Engine {
                     let limit = HasCapacity.name();
                     run = shed(reason_of(limit), limit, *run.trace()).of_side(PairSide::Prefill);
                 } else if firsts_shed {
-                    run = own(&scratch.firsts, &mut scratch.single);
+                    run = if placed {
+                        ruled(true, scratch)
+                    } else {
+                        own(&scratch.firsts, &mut scratch.single)
+                    };
                 }
                 // A run that still sheds goes to the pair's default for
                 // its prefill, the live decode profile on the other side.
@@ -1588,18 +1628,37 @@ impl Engine {
                     // ([`Scratch::among_first`]).
                     let firsts = scratch.among_first;
                     let partners = Set::side(decodes, Some(pools.partners(&class, firsts)), None);
-                    run_side_lent(
-                        profile,
-                        index,
-                        &decode_facts,
-                        pool,
-                        partners.ruled(entry.vetoed),
-                        decode_cx,
-                        &mut scratch.decode,
-                        None,
-                        ahead,
-                        &lent,
-                    )
+                    if placed {
+                        // Beside a decode its rule or its assignment
+                        // placed, the run is put to the same, from what
+                        // the live decode kept of its key. Both of its
+                        // halves read the place its lender answers.
+                        let stated = with_lent(&decode_facts, lent());
+                        self.placed_side::<true, true>(
+                            &entry.binding,
+                            index,
+                            profile,
+                            stated.as_ref().unwrap_or(&decode_facts),
+                            pool,
+                            partners.ruled(entry.vetoed),
+                            decode_cx,
+                            false,
+                            scratch,
+                        )
+                    } else {
+                        run_side_lent(
+                            profile,
+                            index,
+                            &decode_facts,
+                            pool,
+                            partners.ruled(entry.vetoed),
+                            decode_cx,
+                            &mut scratch.decode,
+                            None,
+                            ahead,
+                            &lent,
+                        )
+                    }
                 } else {
                     // The pair's default made the live pair: its decode is
                     // the live prefill's usable partner of the fewest
@@ -1682,7 +1741,7 @@ impl Engine {
     /// pair with the held `prefill`, on the call's own draw sequence. They
     /// are put to the binding's all-vetoed rule as that call's are, its
     /// liveness tier included ([`Set::ruled`]).
-    /// `at` is the pair binding's position ([`Self::pair_position`]). The
+    /// `at` is the pair binding's position ([`Self::pair_position_of`]). The
     /// run writes the scratch and the shadow profile's stages, and
     /// nothing a commit reads. The shadow is lent the ring its request
     /// lends by the rule of a side's at the pair's decision
@@ -1703,12 +1762,14 @@ impl Engine {
     /// `None` where the binding names no shadow for the decode side that
     /// is free to run ([`side_shadows`]), where that shadow would be handed
     /// another column ([`Self::side_apart`]), and where the held prefill
-    /// left the rows. The same beside a decode its sessions rule or its
-    /// picker's assignment placed ([`Self::places_side`]). And the same
-    /// for a shadow that shows its rows to a plugin, over a mask beside
-    /// the decodes and for a request that has not its plugins' frames
-    /// left: it runs under a scope of its own, as at the pair's first
-    /// decision ([`Self::open_side_shadow`]).
+    /// left the rows. Beside a decode its sessions rule or its picker's
+    /// assignment placed ([`Self::places_side`]) the shadow is put to the
+    /// same, as at the pair's first decision, from what the live call
+    /// read of the key, and is stated its own place ahead of that run.
+    /// `None` as well for a shadow that shows its rows to a plugin, over
+    /// a mask beside the decodes and for a request that has not its
+    /// plugins' frames left: it runs under a scope of its own, as at the
+    /// pair's first decision ([`Self::open_side_shadow`]).
     ///
     /// The run follows that call over the same `scratch`: the call left
     /// there whether it read the held prefill's first partners
@@ -1741,12 +1802,11 @@ impl Engine {
             return None;
         }
         // A decode its binding's sessions rule or its picker's assignment
-        // placed, as at the pair's decision.
+        // placed, as at the pair's decision: its shadow is put to the same.
         let entry = self.bindings.get(at as usize)?;
         let lives = live_sides(&entry.binding);
-        if self.places_side(entry, lives[side.index()], side, facts) {
-            return None;
-        }
+        let placed = self.places_side(entry, lives[side.index()], side, facts)
+            && self.places_shadow(&entry.binding, index, facts);
         let profile = self.profiles.get(usize::from(index))?;
         // The place stated on a lent ring, by the rule of a side's at the
         // pair's first decision.
@@ -1765,6 +1825,26 @@ impl Engine {
         let class = prefill.pair_class;
         let firsts = scratch.among_first;
         let partners = Set::side(decodes, Some(pools.partners(&class, firsts)), None);
+        // The shadow's own place on a lent ring, as its run asks for it.
+        let lent = || self.side_ring_profile(at, side).and_then(lends);
+        if placed {
+            // The rule's run reads no `first_decode`, as the live call's
+            // reads none: the key's pin answers it, by what that call
+            // kept of the key. Both of its halves read the place its
+            // lender answers.
+            let stated = with_lent(&decode_facts, lent());
+            return Some(self.placed_side::<true, true>(
+                &entry.binding,
+                index,
+                profile,
+                stated.as_ref().unwrap_or(&decode_facts),
+                pool,
+                partners.ruled(entry.vetoed),
+                decode_cx,
+                false,
+                scratch,
+            ));
+        }
         Some(run_side_lent(
             profile,
             index,
@@ -1775,7 +1855,7 @@ impl Engine {
             &mut scratch.decode,
             first_decode.filter(|_| keeps_its_first(profile)),
             self.marks[usize::from(index)].ring_filter(),
-            &|| self.side_ring_profile(at, side).and_then(lends),
+            &lent,
         ))
     }
 
@@ -2024,7 +2104,9 @@ impl Engine {
             // The rule's run reads no `first_decode`: a session's first
             // decision claimed its decode in the session table, and the
             // key's pin answers this call.
-            self.placed_side::<true>(
+            // What the run reads of the key is kept for the side's shadow,
+            // where the binding names one.
+            self.placed_side::<true, false>(
                 binding,
                 index,
                 profile,
@@ -2032,6 +2114,7 @@ impl Engine {
                 pool,
                 partners,
                 decode_cx,
+                binding.decode_shadow.is_some(),
                 scratch,
             )
         } else {

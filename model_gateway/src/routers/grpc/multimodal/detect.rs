@@ -74,8 +74,10 @@ fn extract_media_parts<'a>(
                         });
                     }
                     ContentPart::VideoUrl { video_url } => {
+                        let detail = video_url.detail.as_deref().and_then(parse_detail);
                         parts.push(MediaContentPart::VideoUrl {
                             url: Arc::clone(&video_url.url),
+                            detail,
                             uuid: None,
                             fps: video_url.fps,
                             max_long_side_pixel: video_url.max_long_side_pixel,
@@ -261,14 +263,9 @@ fn media_parts_as_rendered(
 }
 
 /// Parse an OpenAI or MiniMax detail string (`auto`, `default`, `low`, `high`)
-/// to multimodal [`ImageDetail`].
+/// to multimodal [`ImageDetail`], mapping `"default"` to [`ImageDetail::Auto`].
 fn parse_detail(detail: &str) -> Option<ImageDetail> {
-    match detail.to_ascii_lowercase().as_str() {
-        "auto" | "default" => Some(ImageDetail::Auto),
-        "low" => Some(ImageDetail::Low),
-        "high" => Some(ImageDetail::High),
-        _ => None,
-    }
+    ImageDetail::parse(detail)
 }
 
 // ---------------------------------------------------------------------------

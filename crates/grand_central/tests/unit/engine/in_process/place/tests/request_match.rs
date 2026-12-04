@@ -1,6 +1,9 @@
 //! The cases of a request placed under a document one of whose bindings
 //! matches by a fact of the request: the call makes the request, and the
 //! binding the request resolves to decides it and names its kept record.
+//! A plain request of a document whose every single place is drawn but for
+//! its match is not made: its cases stand with the draw's
+//! (`drawn::by_request`).
 
 use super::*;
 use crate::engine::{framework::InTheWay, view::fingerprint};

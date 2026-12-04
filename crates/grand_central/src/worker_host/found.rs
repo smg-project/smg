@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use smg_worker::{
     identity::basic::Worker,
-    labels::SUPPORTS_VISION_LABEL,
+    labels::{accepts_media_refs, runs_gateway_pipeline, SUPPORTS_VISION_LABEL},
     pd::pairing::PAIRING_PROTOCOL_LABEL,
     worker::{ConnectionMode, ConstrainedDecoding, HealthCheckConfig, WorkerSpec},
 };
@@ -80,8 +80,18 @@ fn takes_images(spec: &WorkerSpec) -> bool {
 /// is the wire on which a gateway's own selection holds a worker to its
 /// window. On another wire, with no card, and where a card states none or
 /// zero, this reading keeps the standing row's window, and a door that
-/// writes a replacement by id states none past it. The block's other parts
-/// are the standing row's: the object states none of them.
+/// writes a replacement by id states none past it.
+///
+/// Whether the worker processes media by reference, and whether by its
+/// registering host's own pipeline, are the worker's own word, and no
+/// standing row's. This reading takes both of the worker crate's rule for a
+/// worker ([`accepts_media_refs`], [`runs_gateway_pipeline`]): a gateway's
+/// own selection reads a worker by the same rule, which its own file
+/// states. So a registration that moves either writes it in place, whatever
+/// the standing row states, and a word laid on a standing row by another
+/// hand does not outlast this reading. The block's two other parts, the
+/// number of the worker's runtime and the way it decides a constraint, are
+/// the standing row's: the object states neither.
 ///
 /// Whether the worker takes images is the worker's own word, and no
 /// standing row's. This reading takes it of the worker's `supports_vision`
@@ -163,9 +173,12 @@ fn reading(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> (WorkerFacts,
         drain_settle_secs: window(checks, standing.drain_settle_secs),
         demand_facts: DemandFacts {
             window: context_window.unwrap_or(standing.demand_facts.window),
+            references: accepts_media_refs(worker),
+            host_pipeline: runs_gateway_pipeline(worker),
             ..standing.demand_facts
         },
         http_version: standing.http_version,
+        wire_number: standing.wire_number,
     };
     (facts, context_window)
 }
@@ -378,4 +391,4 @@ fn milliseconds(seconds: u64) -> u32 {
 
 #[cfg(test)]
 #[path = "../../tests/unit/worker_host/found/tests.rs"]
-mod tests;
+pub(super) mod tests;

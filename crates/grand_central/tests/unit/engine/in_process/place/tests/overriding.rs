@@ -211,6 +211,10 @@ fn a_request_that_names_no_other_profile_is_placed_as_place_places_it() {
         assert_eq!(turns.map(|(_, label)| label), ["turns"; 4], "{binding}");
         let places = turns.map(|(at, _)| at);
         assert!(rotates(&places), "{binding}: {places:?} are one rotation's");
+        // A single request keeps no name of its binding's own profile: no
+        // later decision of it reads one.
+        let own = engine.place_overriding(&request, b"turns");
+        assert!(own.is_ok_and(|own| own.named.is_none()), "{binding}");
         // A locked binding ignores a name: another profile's, and no
         // profile's. Its own profile decides.
         let other = engine.place_overriding(&request, b"first");
@@ -253,7 +257,8 @@ fn a_named_request_is_asked_first_what_its_profiles_spec_asks() {
             let in_force = engine.in_force();
             let named = in_force.named(0, name);
             let named = named.expect("a profile the binding can name");
-            named.map_or(in_force.single_first, |(named, _)| named.single_first)
+            let named = named.and_then(|(named, _)| named);
+            named.map_or(in_force.single_first, |named| named.single_first)
         };
         assert_eq!(first(b"turns"), SingleFirst::Place, "{own}");
         assert_eq!(first(b"whole"), SingleFirst::Decision, "{own}");
@@ -325,7 +330,8 @@ fn a_named_profile_keeps_the_specs_stages_and_its_session_pins() {
         .engine()
         .binding_position(MODEL, Phase::Single);
     let named = in_force.named(binding.expect("the binding"), b"turns");
-    let (named, _) = named.ok().flatten().expect("the named profile's spec");
+    let named = named.ok().flatten().and_then(|(named, _)| named);
+    let named = named.expect("the named profile's spec");
     let (own, kept) = (in_force.spec.engine(), named.spec.engine());
     assert_eq!(own.profiles().len(), kept.profiles().len());
     for (own, kept) in own.profiles().iter().zip(kept.profiles()) {

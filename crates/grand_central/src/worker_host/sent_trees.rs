@@ -21,12 +21,17 @@
 //! ahead of that pass loses what that life was sent by then too.
 //!
 //! **The size** is the model's `index` entry of the document in force: its
-//! `max_size`, in ids summed over the workers, met once every `sweep_s`
-//! seconds. Between two passes a tree grows past it. An entry whose cadence
-//! is the longest starts no pass, and its tree is held to no size, as a
-//! gateway's is. A document that changes a model's entry changes what the
-//! tree that stands is held to from its next pass on: the tree is the same
-//! tree, and nothing of it leaves at the apply.
+//! `max_size`, in tokens summed over the workers, met once every `sweep_s`
+//! seconds. A page counts as one block of the document's size, whatever
+//! size its request stated: the tree is held to `max_size` divided by that
+//! size, in pages, and to one page at least. The engine's own record of
+//! sent prefixes is held by the same rule under a tree index, over the
+//! size its model's workers registered where they registered one. Between
+//! two passes a tree grows past it. An entry whose cadence is the longest
+//! starts no pass, and its tree is held to no size, as a gateway's is. A
+//! document that changes a model's entry changes what the tree that stands
+//! is held to from its next pass on: the tree is the same tree, and
+//! nothing of it leaves at the apply.
 //!
 //! Both run in one pass, off every decision and off the holder's turn
 //! ([`SentTrees::due`], [`Pass::run`]): the host asks what is due on a tick
@@ -122,6 +127,10 @@ impl SentTrees {
         let left = mem::take(&mut standing.left);
         let mut trees = Vec::new();
         let mut sized = Vec::new();
+        // A page is one block: the bound's tokens over the document's block
+        // size, and one page at least. The engine's own record is held by
+        // the same rule, over the size its workers registered.
+        let block = u64::from(spec.block_size().max(1));
         for (model, kept) in &mut standing.models {
             if !left.is_empty() {
                 trees.push(Arc::clone(&kept.tree));
@@ -130,8 +139,8 @@ impl SentTrees {
             let every = Duration::from_secs(u64::from(entry.sweep_s));
             if entry.sweep_s != u32::MAX && now.saturating_duration_since(kept.met) >= every {
                 kept.met = now;
-                let size = usize::try_from(entry.max_size).unwrap_or(usize::MAX);
-                sized.push((Arc::clone(&kept.tree), size));
+                let pages = usize::try_from((entry.max_size / block).max(1)).unwrap_or(usize::MAX);
+                sized.push((Arc::clone(&kept.tree), pages.saturating_mul(Self::PAGE)));
             }
         }
         if trees.is_empty() && sized.is_empty() {

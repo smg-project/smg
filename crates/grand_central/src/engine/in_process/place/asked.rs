@@ -104,7 +104,7 @@ use crate::{
         lease::{LeaseId, ReleaseReason, Said, Side},
         DecisionGuard, Encoders, Placement,
     },
-    worker_host::Objects,
+    worker_host::{HeldRows, Objects},
 };
 
 /// The number the next ask of a request that states no id goes under.
@@ -504,6 +504,18 @@ fn frame<G: Generation>(
         };
         return Err((!by_rule).then_some(cause));
     }
+    // A single request held to one runtime is asked by the number its
+    // controller reads the held workers' rows by. Where it reads them by
+    // no one number the call asks nobody: a controller would hold the
+    // request to some of those workers, or to none. A pair's demand and
+    // an encode request's go out as stated.
+    let read_by = match (&request.lists, request.demands.runtime) {
+        (WorkerLists::Single(list), held) if held != 0 => objects.read_by(*list, held),
+        _ => HeldRows::AsStated,
+    };
+    if read_by == HeldRows::NoNumber {
+        return Err(None);
+    }
     let digest: [u8; 8];
     let document = engine.in_force();
     let spec = &engine.under(&document).document.spec;
@@ -538,6 +550,9 @@ fn frame<G: Generation>(
         Some(items) => wire::encode_request(&stated, items),
         None => wire::request(&stated, named),
     };
+    if let (HeldRows::Number(number), Some(demands)) = (read_by, asked.demands.as_mut()) {
+        demands.runtime = number;
+    }
     match decode_of {
         // A decode call names its lease, and states no later decode.
         Some(lease) => asked.decode_of = Some(lease.0),
@@ -800,8 +815,9 @@ fn open_window_left(worker: &dyn Worker) -> Option<Duration> {
 
 /// The first target of `pick` that `request` can be sent to, best first,
 /// with the host's own object of its worker: the object `objects` holds
-/// for the target's record, where it stands in `list`, is ready, and is
-/// admitted by the route's own rule ([`sends`]). The rule is asked of a
+/// for the target's record, where it stands in `list`, is ready, is
+/// admitted by the route's own rule ([`sends`]), and is on the runtime
+/// the request is held to ([`on_held_runtime`]). The rule is asked of a
 /// worker of the list that is ready, and of no other. A target whose
 /// record the holder was not told, or whose object the list does not hold,
 /// is passed over, and so is one that names a pair: the request is single.
@@ -823,10 +839,33 @@ fn holds<G: Generation>(
             return None;
         }
         let object = registry.get(&objects.object(target.id)?)?;
-        let listed = list.cell.place_of(list.workers, &object).is_some();
-        let sent = listed && sends(found, request, target.id, object.as_ref());
+        let place = list.cell.place_of(list.workers, &object)?;
+        let sent = sends(found, request, target.id, object.as_ref())
+            && on_held_runtime(request, list, place);
         sent.then_some((index, object, None))
     })
+}
+
+/// Whether the worker at `place` of `list` is one `request` is held to:
+/// every worker, for a request held to no runtime. A request held to one
+/// is held by what its host states of its workers ([`LentList::facts`]):
+/// the worker states the request's own number. Where the list carries no
+/// facts the host states nothing of its workers: its ask went out as
+/// stated ([`Objects::read_by`]), and every worker passes. A list whose
+/// facts name nobody the request is held to passes no worker: a request
+/// over one is asked of nobody, and an answer placed over another list
+/// than it was asked over is held to that list's facts.
+fn on_held_runtime(request: &PlaceRequest<'_>, list: LentList<'_>, place: usize) -> bool {
+    let held = request.demands.runtime;
+    if held == 0 {
+        return true;
+    }
+    let Some(facts) = list.facts else {
+        return true;
+    };
+    facts
+        .get(place)
+        .is_some_and(|facts| facts.demands.runtime == held)
 }
 
 /// [`holds`] for a pair over `lists`: the first target of `pick` both of
@@ -1322,7 +1361,8 @@ impl<G: Generation> Asked<'_, G> {
             // kept nowhere, and the call then states none. No later call
             // of a single request reads its name.
             let binding = engine.naming_binding(&document, request).ok().flatten();
-            placement.named = binding.and_then(|binding| document.number_of(binding, &named));
+            let numbered = |binding| document.named(binding, &named).ok().flatten()?.1;
+            placement.named = binding.and_then(numbered);
         }
         Ok(placement)
     }

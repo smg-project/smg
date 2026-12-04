@@ -11,7 +11,14 @@
 //! **Log-only.** A limit judges a request and counts its answer
 //! ([`Answer`]). A request the limit has room for is charged. One it has
 //! no room for takes nothing, and is counted as one the limit would
-//! refuse. Nothing here refuses a request.
+//! refuse.
+//!
+//! **In `enforce`.** A limit that enforces refuses the request it has no
+//! room for ([`judge`]). The limits of one admission that enforce answer
+//! a request together: each looks under its lock, and the locks are held
+//! until the last has answered. A request that one of them refuses
+//! charges no limit, and one that none refuses is charged in each. A
+//! refusal says how long the request is kept out ([`Wait`]).
 //!
 //! **By tenant.** A limit by tenant keeps one counter for each tenant's
 //! fingerprint, [`TENANTS`] at the most ([`Tenants`]). Past that bound a
@@ -45,6 +52,7 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use tracing::warn;
 
+use super::limit_hint::{Lack, Wait};
 use crate::document::spec::LimitBy;
 
 /// The most tenants one limit counts. A new tenant past it passes the
@@ -62,8 +70,8 @@ const SHARDS: usize = 16;
 const MINUTE_MICROS: f64 = 60_000_000.0;
 
 /// The results a limit counts, as its series names them, in the order of
-/// the counts a limit reads out ([`Limit::read`]). No limit refuses a
-/// request yet, so `refused` stands at zero.
+/// the counts a limit reads out ([`Limit::read`]). A limit that does not
+/// enforce refuses no request, so its `refused` stands at zero.
 pub(crate) const RESULTS: [&str; 5] = [
     "passed",
     "refused",
@@ -86,7 +94,11 @@ const PAST_BOUND: u8 = 2;
 pub(crate) enum Answer {
     /// The limit had room, and the request is charged.
     Passed = 0,
-    /// The limit had no room. The request takes nothing and goes on.
+    /// The limit enforces and had no room: the request is refused, and
+    /// takes nothing of any limit ([`judge`]).
+    Refused = 1,
+    /// The limit had no room, and does not enforce. The request takes
+    /// nothing of it and goes on.
     WouldRefuse = 2,
     /// The request states no tenant: it passes a limit by tenant uncounted.
     NoTenant = 3,
@@ -168,6 +180,33 @@ impl Counter {
         room
     }
 
+    /// How long what the counter has spent of `budget` keeps one request
+    /// of `tokens` tokens out: the longer wait of its two amounts, and no
+    /// wait where both have room. The counter is read as it stands: its
+    /// caller filled it again first ([`Self::refill`]).
+    ///
+    /// It says no wait exactly where [`Self::charge`] finds room.
+    fn wait(&self, budget: &Budget, tokens: f64) -> Wait {
+        let requests = Lack {
+            asked: 1.0,
+            spent: self.requests,
+            budget: budget.requests,
+        };
+        let tokens = Lack {
+            asked: tokens,
+            spent: self.tokens,
+            budget: budget.tokens,
+        };
+        requests.wait().max(tokens.wait())
+    }
+
+    /// Takes one request of `tokens` tokens with no question of room: its
+    /// caller looked first ([`Self::wait`]).
+    fn take(&mut self, tokens: f64) {
+        self.requests += 1.0;
+        self.tokens += tokens;
+    }
+
     /// Whether the counter has filled again by `now`: nothing of `budget`
     /// is spent.
     fn filled(&mut self, budget: &Budget, now: u64) -> bool {
@@ -177,11 +216,13 @@ impl Counter {
 }
 
 /// What the requests judged under one lock were answered: how many the
-/// limit charged, and how many it had no room for. Counted under that
-/// lock, so a judged request writes no word of its own for its count.
+/// limit charged, how many it refused, and how many it had no room for
+/// and let go on. Counted under that lock, so a judged request writes no
+/// word of its own for its count.
 #[derive(Clone, Copy, Debug, Default)]
 struct Judged {
     passed: u64,
+    refused: u64,
     would_refuse: u64,
 }
 
@@ -195,6 +236,20 @@ impl Judged {
         } else {
             self.would_refuse += 1;
             Answer::WouldRefuse
+        }
+    }
+
+    /// Settles one request that a limit that enforces looked at, where
+    /// every such limit of its admission has answered. A request that
+    /// goes on is charged in `counter` and counted as passed. One that
+    /// this limit keeps out, by `wait`, is counted as refused. One that
+    /// another limit alone refuses takes nothing and counts nothing here.
+    fn settle(&mut self, counter: &mut Counter, tokens: f64, wait: Wait, passed: bool) {
+        if passed {
+            counter.take(tokens);
+            self.passed += 1;
+        } else if wait != Wait::None {
+            self.refused += 1;
         }
     }
 }
@@ -253,8 +308,7 @@ impl Tenants {
         let counter = match counters.entry(tenant) {
             Entry::Occupied(held) => held.into_mut(),
             Entry::Vacant(free) => {
-                let place = |held: usize| (held < TENANTS).then_some(held + 1);
-                if self.held.try_update(Relaxed, Relaxed, place).is_err() {
+                if !self.takes_place() {
                     *past_bound += 1;
                     return Answer::PastBound;
                 }
@@ -262,6 +316,89 @@ impl Tenants {
             }
         };
         judged.count(counter.charge(budget, tokens, now))
+    }
+
+    /// Takes a place for a new tenant's counter. `false` where the table
+    /// holds [`TENANTS`] already.
+    fn takes_place(&self) -> bool {
+        let place = |held: usize| (held < TENANTS).then_some(held + 1);
+        self.held.try_update(Relaxed, Relaxed, place).is_ok()
+    }
+
+    /// Looks at the request `ask` states under its tenant's shard's lock,
+    /// as a limit that enforces does ([`Limit::enforce`]), holds the lock
+    /// while the limits of `rest` answer, and settles the request there.
+    /// Returns whether the request goes on, and whether it passed this
+    /// limit uncounted past the table's bound.
+    ///
+    /// A tenant the table does not hold has its whole budget. It takes
+    /// its place only where it is charged, so a request that is refused
+    /// leaves no counter behind. Where the table is full it is not judged:
+    /// it passes uncounted, as under a limit that does not enforce.
+    fn enforce(
+        &self,
+        budget: &Budget,
+        ask: Ask,
+        longest: &mut Wait,
+        rest: &[Limit],
+    ) -> (bool, bool) {
+        let mut shard = self.shard(ask.tenant).0.lock();
+        let Counted {
+            counters,
+            judged,
+            past_bound,
+        } = &mut *shard;
+        match counters.entry(ask.tenant) {
+            Entry::Occupied(held) => {
+                let counter = held.into_mut();
+                counter.refill(budget, ask.now);
+                let wait = counter.wait(budget, ask.tokens);
+                *longest = (*longest).max(wait);
+                let passed = enforced(rest, ask, longest);
+                judged.settle(counter, ask.tokens, wait, passed);
+                (passed, false)
+            }
+            Entry::Vacant(_) if self.held.load(Relaxed) >= TENANTS => {
+                let passed = enforced(rest, ask, longest);
+                *past_bound += u64::from(passed);
+                (passed, passed)
+            }
+            Entry::Vacant(free) => {
+                let mut counter = Counter::default();
+                counter.refill(budget, ask.now);
+                let wait = counter.wait(budget, ask.tokens);
+                *longest = (*longest).max(wait);
+                let passed = enforced(rest, ask, longest);
+                if passed && !self.takes_place() {
+                    *past_bound += 1;
+                    return (true, true);
+                }
+                judged.settle(&mut counter, ask.tokens, wait, passed);
+                if passed {
+                    free.insert(counter);
+                }
+                (passed, false)
+            }
+        }
+    }
+
+    /// Looks at the request `ask` states, which a limit of its admission
+    /// refused, as a limit that does not enforce does ([`Limit::look`]):
+    /// it is counted as one the limit would refuse where its tenant's
+    /// counter has no room for it. Nothing is taken. A tenant the table
+    /// does not hold takes no place: it has its whole budget, and is not
+    /// judged where the table is full.
+    fn look(&self, budget: &Budget, ask: Ask) {
+        let mut shard = self.shard(ask.tenant).0.lock();
+        let wait = match shard.counters.get_mut(&ask.tenant) {
+            Some(counter) => {
+                counter.refill(budget, ask.now);
+                counter.wait(budget, ask.tokens)
+            }
+            None if self.held.load(Relaxed) >= TENANTS => Wait::None,
+            None => Counter::default().wait(budget, ask.tokens),
+        };
+        shard.judged.would_refuse += u64::from(wait != Wait::None);
     }
 
     /// The upkeep's pass at `now`: drops every counter that has filled
@@ -319,14 +456,18 @@ impl State {
     }
 }
 
-/// One limit of an admission: its key and its budget under the document in
-/// force, the state it keeps across documents ([`Limit::succeed`]), and
-/// what it has said under this one ([`Limit::say`]).
+/// One limit of an admission: its key, its budget and its mode under the
+/// document in force, the state it keeps across documents
+/// ([`Limit::succeed`]), and what it has said under this one
+/// ([`Limit::say`]).
 #[derive(Debug)]
 pub(crate) struct Limit {
     by: LimitBy,
     budget: Budget,
-    /// Made at the limit's first charge, where the limit took over none.
+    /// Whether the limit refuses the request it has no room for: the
+    /// document's `enforce`. One that does not counts it and lets it go on.
+    enforces: bool,
+    /// Made at the limit's first request, where the limit took over none.
     state: OnceLock<Arc<State>>,
     /// The causes for which the limit passed a request uncounted under
     /// this document ([`NO_TENANT`], [`PAST_BOUND`]).
@@ -338,15 +479,26 @@ pub(crate) struct Limit {
 impl Limit {
     /// A limit by `by` that states `requests` or `tokens` for a minute, or
     /// both, in a host that holds `share` of them. Its counters start
-    /// full.
+    /// full, and it refuses no request ([`Self::enforcing`]).
     pub(crate) fn new(by: LimitBy, requests: Option<u32>, tokens: Option<u32>, share: f64) -> Self {
         Self {
             by,
             budget: Budget::of(requests, tokens, share),
+            enforces: false,
             state: OnceLock::new(),
             latched: AtomicU8::new(0),
             said: AtomicU8::new(0),
         }
+    }
+
+    /// The limit in the mode its document writes: one that `enforces`
+    /// refuses the request it has no room for ([`judge`]). The word is the
+    /// document's in force: a limit that takes over a standing one's
+    /// counters ([`Self::succeed`]) judges by its own.
+    #[must_use]
+    pub(crate) fn enforcing(mut self, enforces: bool) -> Self {
+        self.enforces = enforces;
+        self
     }
 
     /// Whose budget the limit is.
@@ -412,6 +564,68 @@ impl Limit {
                 }
                 answer
             }
+        }
+    }
+
+    /// Looks at the request `ask` states under the limit's lock, holds the
+    /// lock while the limits of `rest` answer ([`enforced`]), and settles
+    /// the request then ([`Judged::settle`]): one that goes on is charged
+    /// and counted as passed, and one this limit keeps out is counted as
+    /// refused. `longest` takes this limit's wait where it is the longest
+    /// so far. Returns whether the request goes on.
+    ///
+    /// A request that states no tenant passes a limit by tenant uncounted,
+    /// and so does a new tenant past the table's bound. Each is counted so
+    /// where the request goes on: a limit passes no request that another
+    /// refuses.
+    fn enforce(&self, ask: Ask, longest: &mut Wait, rest: &[Self]) -> bool {
+        let state = self.state();
+        match &state.counters {
+            Counters::Admission(counter) => {
+                let mut held = counter.lock();
+                let (counter, judged) = &mut *held;
+                counter.refill(&self.budget, ask.now);
+                let wait = counter.wait(&self.budget, ask.tokens);
+                *longest = (*longest).max(wait);
+                let passed = enforced(rest, ask, longest);
+                judged.settle(counter, ask.tokens, wait, passed);
+                passed
+            }
+            Counters::Tenants(_) if ask.tenant == 0 => {
+                let passed = enforced(rest, ask, longest);
+                if passed {
+                    state.no_tenant.fetch_add(1, Relaxed);
+                    self.latch(NO_TENANT);
+                }
+                passed
+            }
+            Counters::Tenants(tenants) => {
+                let (passed, past_bound) = tenants.enforce(&self.budget, ask, longest, rest);
+                if past_bound {
+                    self.latch(PAST_BOUND);
+                }
+                passed
+            }
+        }
+    }
+
+    /// Looks at the request `ask` states, which a limit of its admission
+    /// refused, in a limit that does not enforce: it is counted as one
+    /// the limit would refuse where the limit has no room for it, and as
+    /// nothing where it has. The request takes nothing. One that states
+    /// no tenant is nothing to a limit by tenant here: no limit passed it.
+    fn look(&self, ask: Ask) {
+        let state = self.state();
+        match &state.counters {
+            Counters::Admission(counter) => {
+                let mut held = counter.lock();
+                let (counter, judged) = &mut *held;
+                counter.refill(&self.budget, ask.now);
+                let wait = counter.wait(&self.budget, ask.tokens);
+                judged.would_refuse += u64::from(wait != Wait::None);
+            }
+            Counters::Tenants(tenants) if ask.tenant != 0 => tenants.look(&self.budget, ask),
+            Counters::Tenants(_) => {}
         }
     }
 
@@ -491,7 +705,7 @@ impl Limit {
                 tenants = TENANTS,
                 "an admission's limit counts its most tenants: a new tenant passes it uncounted"
             ),
-            Answer::Passed | Answer::WouldRefuse => {}
+            Answer::Passed | Answer::Refused | Answer::WouldRefuse => {}
         });
     }
 
@@ -513,6 +727,7 @@ impl Limit {
                 for shard in &tenants.shards {
                     let shard = shard.0.lock();
                     judged.passed += shard.judged.passed;
+                    judged.refused += shard.judged.refused;
                     judged.would_refuse += shard.judged.would_refuse;
                     past_bound += shard.past_bound;
                 }
@@ -520,10 +735,75 @@ impl Limit {
             }
         };
         counts[Answer::Passed as usize] = judged.passed;
+        counts[Answer::Refused as usize] = judged.refused;
         counts[Answer::WouldRefuse as usize] = judged.would_refuse;
         counts[Answer::NoTenant as usize] = state.no_tenant.load(Relaxed);
         counts[Answer::PastBound as usize] = past_bound;
         (counts, held)
+    }
+}
+
+/// What one request asks of the limits of its admission: its tenant's
+/// fingerprint, zero where it states none, its tokens, and the engine's
+/// clock in microseconds.
+#[derive(Clone, Copy, Debug)]
+struct Ask {
+    tenant: u64,
+    tokens: f64,
+    now: u64,
+}
+
+/// Judges one request in every limit of its admission, `limits`, at
+/// `now`, the engine's clock in microseconds: the request of the tenant
+/// whose fingerprint is `tenant`, zero where it states none, with
+/// `tokens` prompt tokens. Returns the retry hint of its refusal where a
+/// limit that enforces has no room for it ([`Wait::hint`]), and `None`
+/// for a request that goes on.
+///
+/// The limits that enforce answer first, and together ([`enforced`]). A
+/// request that one of them refuses charges no limit. Each of them that
+/// keeps it out counts it as refused, and a limit that does not enforce
+/// counts it as one it would refuse where it has no room for it either.
+/// A request that none refuses is charged in each of them, and then in
+/// each other limit that has room for it ([`Limit::charge`]): those judge
+/// alone, each under its own lock.
+pub(crate) fn judge(limits: &[Limit], tenant: u64, tokens: u32, now: u64) -> Option<u16> {
+    let ask = Ask {
+        tenant,
+        tokens: f64::from(tokens),
+        now,
+    };
+    let mut longest = Wait::None;
+    let passed = enforced(limits, ask, &mut longest);
+    for limit in limits.iter().filter(|limit| !limit.enforces) {
+        if passed {
+            limit.charge(tenant, tokens, now);
+        } else {
+            limit.look(ask);
+        }
+    }
+    if passed {
+        None
+    } else {
+        Some(longest.hint())
+    }
+}
+
+/// Asks each limit of `limits` that enforces, in the list's order,
+/// whether it has room for the request `ask` states, and returns whether
+/// the request goes on: no limit keeps it out. `longest` is the longest
+/// wait of the limits that answered so far.
+///
+/// Each limit looks under its lock and holds it while the limits behind
+/// it answer ([`Limit::enforce`]). So one request's locks are taken in
+/// the list's order and held together, its answer is one, and each limit
+/// settles it under the lock it looked under. A list holds four limits at
+/// the most, so four calls stand on one another at the deepest.
+fn enforced(limits: &[Limit], ask: Ask, longest: &mut Wait) -> bool {
+    match limits.split_first() {
+        None => *longest == Wait::None,
+        Some((limit, rest)) if limit.enforces => limit.enforce(ask, longest, rest),
+        Some((_, rest)) => enforced(rest, ask, longest),
     }
 }
 

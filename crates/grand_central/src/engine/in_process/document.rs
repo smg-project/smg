@@ -73,8 +73,8 @@ pub(super) enum PairBeside {
     /// counted.
     Shadows,
     /// The document turns an admission on, and none of its admissions
-    /// holds requests (`mode: log-only`): a pair's first decision is
-    /// judged ahead of it, out of line
+    /// keeps a booking (`mode: log-only` at the whole `share`): a pair's
+    /// first decision is judged ahead of it, out of line
     /// ([`admitted::pair`](super::admitted::pair)), and the pair is then
     /// decided as any pair is. The sides' shadows are asked where a
     /// binding names one.
@@ -84,6 +84,13 @@ pub(super) enum PairBeside {
     /// does the decode call of a pair that booked its part. Every pair's
     /// first decision is judged as under [`Self::Judges`]. The sides'
     /// shadows are asked where a binding names one.
+    ///
+    /// An admission under `log-only` at a `share` under 1 keeps a booking
+    /// as one that holds requests does
+    /// ([`Hold::keeps`](crate::engine::framework::admission::Hold::keeps)),
+    /// and its document takes this word too. What this module says of a
+    /// document that holds requests, on the road of a pair and on the
+    /// road of a lease's words, it says of such a document as well.
     Holds,
 }
 
@@ -114,10 +121,9 @@ pub(in crate::engine) struct InForce {
     /// Under a sessions rule beside which no stage and no count of sends
     /// takes a word on a lease, such a pick of a whole pass costs its
     /// request no lease either ([`super::single::issued`]), and a place one
-    /// pick decided is its request's whole answer where its worker reads
-    /// ready a second time ([`super::single::still_ready`]). Where it does
-    /// not, the pick is noted and takes its lease. A decision asks it by the
-    /// table's word of its pick ([`Self::hears_leases_of`]).
+    /// pick decided is its request's whole answer, with no second read of
+    /// its worker. A decision asks it by the table's word of its pick
+    /// ([`Self::hears_leases_of`]).
     hears_beside_table: EventSet,
     /// Whether a place one pick decided may not be the whole of what the
     /// document asks of its request: a stage, a count of sends or the
@@ -126,7 +132,6 @@ pub(in crate::engine) struct InForce {
     /// once, here: a place tests this word once, and under a document that
     /// asks neither it is the whole answer behind that test. Under one whose
     /// table alone takes a word, a place is the whole answer all the same
-    /// where its worker reads ready a second time
     /// ([`Self::hears_beside_table`]).
     pub(super) leases_or_samples: bool,
     /// Whether a count of sends is all that takes a word of a lease under
@@ -143,6 +148,20 @@ pub(in crate::engine) struct InForce {
     /// a list ([`SingleFirst`]), read once, here: that call tests this word
     /// and no other of the document ahead of its first ask.
     pub(super) single_first: SingleFirst,
+    /// Whether the draw that call asks first ([`SingleFirst::Drawn`]) is
+    /// asked by the binding a request's own facts find: a binding of the
+    /// document states a fact of the request in its `match`, and every
+    /// single place is drawn but for its match
+    /// ([`Engine::singles_drawn_by_request`](crate::engine::Engine::singles_drawn_by_request)).
+    /// Read once, here. The call reads it behind a list's word that names
+    /// no profile for the request's model alone: a model one binding takes
+    /// whole is drawn by its list's word, as under any document that draws
+    /// first. The document's view shows no header, so the facts that find
+    /// a binding are a request's own, with no list of headers made. And
+    /// no single decision of the document reads who holds a prompt, which
+    /// a list's bare word asks of its document too: the draw names no
+    /// holder.
+    pub(super) drawn_by_request: bool,
     /// The profiles' labels, by their positions in the document
     /// ([`Self::label_at`]): a labelled model's policy, and any other
     /// profile's name ([`labels::of`]), as strings that live as long as
@@ -216,7 +235,7 @@ pub(in crate::engine) struct InForce {
     /// read once, here: a pair's decision pays one test of this word for
     /// a shadow and for an admission.
     pub(super) pair_beside: PairBeside,
-    /// The bands that the document's admissions which hold requests hold,
+    /// The bands that the document's admissions which keep a booking hold,
     /// as one range, both ends inclusive
     /// ([`Admitted::held_bands`](crate::engine::framework::admission::Admitted::held_bands)):
     /// an empty range where none does. Read behind [`Self::pair_beside`]
@@ -330,7 +349,8 @@ struct Named {
     /// keeps the name it was placed under by it, and its later decision
     /// finds the name again under the document in force then
     /// ([`InForce::kept`]). `None` where the process has no number left: a
-    /// pair that names the profile is declined.
+    /// pair that names the profile is declined, and one that names the
+    /// binding's own profile keeps no name.
     number: Option<NonZeroU16>,
     /// What the engine holds of the document that decides a request which
     /// names the profile. It is the document in force with that binding's
@@ -339,6 +359,11 @@ struct Named {
     /// binding's own profile.
     document: Option<InForce>,
 }
+
+/// What [`InForce::named`] answers of a name its binding takes: the
+/// document held for the name, none for the binding's own profile, beside
+/// the name's number.
+pub(super) type Nameable<'d> = (Option<&'d InForce>, Option<NonZeroU16>);
 
 /// A request named a profile its binding cannot take ([`InForce::named`]).
 #[derive(Debug)]
@@ -368,18 +393,38 @@ pub(super) enum SingleFirst {
     /// target source ([`AppliedSpec::names_target`]), and the request's
     /// number is read ahead of a decision.
     Target,
+    /// Whether the request states a key of its place's sessions rule,
+    /// ahead of the request's maker. One pick decides every single place
+    /// the document names for a request that states none
+    /// ([`Engine::singles_alone_unkeyed`](crate::engine::Engine::singles_alone_unkeyed)),
+    /// the session table alone takes a word of a lease
+    /// ([`InForce::hears_beside_table`]), and the document keeps no sample.
+    /// The table has no word for a request that states no key, so its pick
+    /// is the whole of what the document asks of it, and nothing of it is
+    /// built. A request that states a key is its rule's: it is made with
+    /// the key that test derived, and decided. A request that is not plain,
+    /// or that states a route's rule, is asked a decision.
+    ///
+    /// It stands between the two words beside it: the call's out-of-line
+    /// arm reads the three by one comparison with the middle one
+    /// (`place::first_ahead`).
+    Key,
     /// The request's place by its picker's draw of two rows, ahead of the
     /// request's maker: that draw decides every single place the document
     /// names ([`Engine::singles_drawn`](crate::engine::Engine::singles_drawn)),
+    /// or decides each for the requests its binding takes, under a match
+    /// by a fact of the request ([`InForce::drawn_by_request`]),
     /// no binding names a source of a routing value
     /// ([`AppliedSpec::names_key_source`]), so no request states a key,
     /// and a count of sends is all that takes a word of a lease
     /// ([`InForce::owes_sends_alone`]), so the place owes its send and
     /// nothing of a plain request is built for it. Where the draw is not
     /// asked of a list, or names no worker, the decision the request's
-    /// bare facts are given names the place, with no request made. A
-    /// request that is not plain, or that states a route's rule, is asked
-    /// a decision.
+    /// bare facts are given names the place, with no request made. Under
+    /// a match by a fact of the request those facts state what a match
+    /// reads too, and that decision finds the request's binding by them.
+    /// A request that is not plain, or that states a route's rule, is
+    /// asked a decision.
     Drawn,
 }
 
@@ -468,12 +513,30 @@ impl InForce {
             && !hears.contains(EventKind::Issued);
         let leases_or_samples = hears.intersects(EventSet::LEASE) || samples;
         let owes_sends_alone = engine.owes_sends_alone();
+        let draws = owes_sends_alone && !spec.names_key_source();
+        // Under a match by the request each single place is drawn for the
+        // requests its binding takes. What finds a binding is stated with
+        // no request made where the view shows no header. And what a
+        // list's bare word asks of a model (`bare_stands`) is asked of the
+        // document: no source of a routing value (`draws`), and no single
+        // decision that reads who holds a prompt. A binding that says
+        // `override: allowed` states every profile's needs there, a
+        // profile's that no single place names too.
+        let drawn_by_request = draws
+            && engine.singles_drawn_by_request()
+            && spec.view_headers().next().is_none()
+            && !super::singles_read_holders(&spec);
         let single_first = if spec.names_target() {
             SingleFirst::Target
         } else if !leases_or_samples && engine.singles_alone() {
             SingleFirst::Place
-        } else if owes_sends_alone && !spec.names_key_source() && engine.singles_drawn() {
+        } else if draws && (engine.singles_drawn() || drawn_by_request) {
             SingleFirst::Drawn
+        } else if !samples
+            && !hears_beside_table.intersects(EventSet::LEASE)
+            && engine.singles_alone_unkeyed()
+        {
+            SingleFirst::Key
         } else {
             SingleFirst::Decision
         };
@@ -483,6 +546,7 @@ impl InForce {
             leases_or_samples,
             owes_sends_alone,
             single_first,
+            drawn_by_request,
             labels: labels::of(&spec),
             signals: needs.signal_cells,
             labels_road: holds_labels || admits,
@@ -594,10 +658,17 @@ impl InForce {
 
     /// What decides a request of the binding at `binding` that names the
     /// profile `name` ([`InProcess::place_overriding`]): the document held
-    /// for that profile beside the name's number ([`numbered`]), or `None`
-    /// where this document decides it. It does under a binding that does
-    /// not say `override: allowed`, where the name is ignored, and for the
-    /// name of the binding's own profile.
+    /// for that profile beside the name's number ([`numbered`]). For the
+    /// name of the binding's own profile it answers no document beside the
+    /// number: this document decides the request, and a pair's placement
+    /// keeps the name by that number all the same. A document put in force
+    /// later may write another profile on that binding, and the pair's
+    /// later decision goes by the name ([`Self::kept`]), as its controller
+    /// decides it where the decode call states the name again
+    /// (`InProcess::place_asked_overriding`).
+    ///
+    /// `None` under a binding that does not say `override: allowed`: the
+    /// name is ignored there, and this document decides.
     ///
     /// # Errors
     ///
@@ -609,26 +680,10 @@ impl InForce {
         &self,
         binding: u32,
         name: &[u8],
-    ) -> Result<Option<(&Self, Option<NonZeroU16>)>, NoSuchProfile> {
+    ) -> Result<Option<Nameable<'_>>, NoSuchProfile> {
         let by_name = |named: &Named| named.name.as_bytes().cmp(name);
         let found = self.nameable(binding, |allowed| allowed.binary_search_by(by_name).ok())?;
-        Ok(found.and_then(|named| Some((named.document.as_ref()?, named.number))))
-    }
-
-    /// The number of `name` among the profiles a request of the binding at
-    /// `binding` may name, the binding's own profile's too, which
-    /// [`Self::named`] answers with no number. A pair its controller
-    /// placed keeps its name by it
-    /// ([`InProcess::place_asked_overriding`]): the pair's decode call
-    /// states the name again, and the controller's document may write
-    /// another profile on that binding. `None` under a binding that does
-    /// not say `override: allowed`, for a name that binding cannot take,
-    /// and where the process has no number left.
-    #[cfg(feature = "follower")]
-    pub(super) fn number_of(&self, binding: u32, name: &[u8]) -> Option<NonZeroU16> {
-        let by_name = |named: &Named| named.name.as_bytes().cmp(name);
-        let found = self.nameable(binding, |allowed| allowed.binary_search_by(by_name).ok());
-        found.ok().flatten()?.number
+        Ok(found.map(|named| (named.document.as_ref(), named.number)))
     }
 
     /// [`Self::named`] for the name a pair's placement kept by `number`:
@@ -763,11 +818,11 @@ impl InForce {
             || (keyed && self.hears.intersects(EventSet::LEASE))
     }
 
-    /// Whether an admission of the document that holds requests may hold
+    /// Whether an admission of the document that keeps a booking may hold
     /// a request of the band `priority`: the band lies in the one range
     /// over those admissions' bands. A request of a band outside it is
     /// held by none of them, and is decided as under a document that
-    /// holds nothing.
+    /// keeps none.
     #[inline]
     pub(super) const fn holds_band(&self, priority: i32) -> bool {
         self.held_bands.0 <= priority && priority <= self.held_bands.1
@@ -1131,7 +1186,8 @@ impl<'d> Loaded<'_, 'd> {
             return Some(self);
         };
         let named = document.named(binding, name).ok()?;
-        Some(named.map_or(self, |(named, _)| Self {
+        let named = named.and_then(|(named, _)| named);
+        Some(named.map_or(self, |named| Self {
             document: named,
             ..self
         }))

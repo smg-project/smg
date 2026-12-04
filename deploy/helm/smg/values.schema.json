@@ -274,6 +274,36 @@
             "maxReplicas": { "type": "integer", "minimum": 1 },
             "targetCPUUtilizationPercentage": { "type": "integer", "minimum": 1, "maximum": 100 }
           }
+        },
+        "gatewayApi": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": ["boolean", "null"] },
+            "gatewayClassName": {
+              "type": ["string", "null"],
+              "minLength": 1,
+              "maxLength": 253,
+              "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+            },
+            "createGatewayClass": { "type": ["boolean", "null"] },
+            "gatewayName": { "type": ["string", "null"] },
+            "gatewayNamespace": {
+              "type": ["string", "null"],
+              "maxLength": 63,
+              "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+            },
+            "leaseName": {
+              "type": ["string", "null"],
+              "maxLength": 253,
+              "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+            },
+            "allowAllSecrets": { "type": ["boolean", "null"] },
+            "secretResourceNames": {
+              "type": ["array", "null"],
+              "items": { "type": "string", "minLength": 1 }
+            }
+          }
         }
       }
     },

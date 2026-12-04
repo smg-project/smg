@@ -1,7 +1,10 @@
 //! A worker's row as the log tells it, read back into the store's words: a
 //! row of a watch's page or of a snapshot, and a membership event whole. A
 //! standby reads its leader's rows here and a gateway's watcher reads its
-//! controller's. Both read one rule, so the two hold the same row.
+//! controller's. Both read one rule, so the two hold the same row, but
+//! for one fact: a gateway's watcher keeps the number its controller told
+//! of the row's runtime over its transport ([`followed_row`]), and a
+//! standby holds none, as its leader's own row does.
 //!
 //! A value this build cannot hold is refused by its path ([`Refused`]),
 //! never guessed.
@@ -60,6 +63,10 @@ pub(crate) fn demand_facts(
         host_pipeline: *host_pipeline,
         window: *window,
         decoding,
+        // No field of the block states it: a row's labels do, and its
+        // worker's object answers for them where a host states its rows'
+        // fixed facts.
+        realtime: false,
     })
 }
 
@@ -276,6 +283,39 @@ pub(crate) fn told_row(told: &proto::WorkerRow, now: Instant) -> Result<WorkerRo
         admitted_at: now.checked_sub(age).unwrap_or(now),
         maker,
     })
+}
+
+/// [`told_row`] as a gateway's watcher takes a row of its controller's:
+/// the row keeps the number the controller told of its runtime over its
+/// transport ([`WorkerFacts::wire_number`]), and zero where it told none.
+/// A request held to one runtime and transport is asked by that number.
+/// A standby reads no such number into its row: a controller derives it
+/// where it tells a row and where it decides.
+#[cfg(feature = "follower")]
+pub(crate) fn followed_row(told: &proto::WorkerRow, now: Instant) -> Result<WorkerRow, Refused> {
+    let mut row = told_row(told, now)?;
+    row.facts.wire_number = told.wire_number;
+    Ok(row)
+}
+
+/// [`told_change`] as a gateway's watcher takes an event of its
+/// controller's: the row the event tells keeps the number the controller
+/// told with it ([`followed_row`]).
+#[cfg(feature = "follower")]
+pub(crate) fn followed_change(
+    told: &proto::WorkerEvent,
+    now: Instant,
+) -> Result<(u64, MembershipChange, Option<WorkerRow>), Refused> {
+    let (epoch, change, mut row) = told_change(told, now)?;
+    let told = match told.event.as_ref() {
+        Some(Event::Registered(told) | Event::Relabelled(told)) => Some(told),
+        Some(Event::Replaced(replaced)) => replaced.new.as_ref(),
+        _ => None,
+    };
+    if let (Some(row), Some(told)) = (row.as_mut(), told) {
+        row.facts.wire_number = told.wire_number;
+    }
+    Ok((epoch, change, row))
 }
 
 /// A membership event of the leader's stream as a standby's store takes it

@@ -1,6 +1,6 @@
-//! `--admission held|unheld|enforced|enforced-unheld`: the cell's binding
-//! names an admission that is on, under `log-only` but for the two words
-//! of `enforced`. It keeps one
+//! `--admission held|unheld|enforced|enforced-unheld|shared|shared-unheld`:
+//! the cell's binding names an admission that is on, under `log-only` but
+//! for the two words of `enforced`. It keeps one
 //! pressure line a side of the binding's plan: the side's sends, against a
 //! capacity no run reaches, so its gate stands open. Under `held` the
 //! admission holds the band every
@@ -15,6 +15,11 @@
 //! `enforced-unheld` the admission holds the bands under zero under
 //! `enforce`: a request pays what it pays under `unheld`, and the count
 //! beside that word's is what the hold costs a band it does not hold.
+//! Under `shared` the admission holds band 0 under `log-only` at a `share`
+//! of 0.5: each request books its part as under `enforced`, and its send
+//! ends the booking. Under `shared-unheld` that admission holds the bands
+//! under zero: the count beside `unheld`'s is what the share costs a band
+//! it does not hold.
 //! The count beside the same run without the switch is what a log-only
 //! admission costs the requests of its binding. A cell whose host adds no
 //! stage takes the switch. An encode request's cell and a cell of three
@@ -43,6 +48,18 @@
 //! `--admission` the admission states the limit and no line, and holds no
 //! request. The count beside the same run without the switch is what a
 //! log-only limit costs the requests of its binding.
+//!
+//! `--limit both`: the admission states two such limits, one by admission
+//! and one by tenant, and each request states a tenant.
+//!
+//! `--limit-mode enforce|refused`: each limit is written in `enforce`.
+//! Under `enforce` the amounts are the same, so every request passes: it
+//! is looked at in each limit, under their locks held together, and
+//! charged. The count beside the same run without the switch is what the
+//! mode costs a request that passes. Under `refused` a limit holds one
+//! request a minute: every request behind a budget's first is shed under
+//! the limits' name. The count beside the run under `enforce` sets a
+//! refused request against a passed one.
 
 use smg_grand_central::{
     document::{AppliedSpec, BindingAdmission, PolicySpec},
@@ -95,6 +112,41 @@ pub(super) enum Limit {
     Tenant,
     /// One budget a tenant, over requests that state none.
     NoTenant,
+    /// Two limits: one budget for every request of the binding, and one a
+    /// tenant, over requests that each state one.
+    Both,
+}
+
+/// The mode a run's admission writes each limit in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    /// `log-only`: a limit counts, and refuses no request.
+    Counted,
+    /// `enforce`, in amounts no run reaches: every request passes.
+    Enforced,
+    /// `enforce`, with one request a minute: every request behind a
+    /// budget's first is refused.
+    Refused,
+}
+
+impl Mode {
+    /// The mode `value` names.
+    pub(super) fn named(value: &str) -> Self {
+        match value {
+            "log-only" => Self::Counted,
+            "enforce" => Self::Enforced,
+            "refused" => Self::Refused,
+            other => panic!("no limit mode {other}"),
+        }
+    }
+
+    /// The mode, as a document writes it.
+    const fn word(self) -> &'static str {
+        match self {
+            Self::Counted => "log-only",
+            Self::Enforced | Self::Refused => "enforce",
+        }
+    }
 }
 
 impl Limit {
@@ -104,22 +156,32 @@ impl Limit {
             "admission" => Self::Admission,
             "tenant" => Self::Tenant,
             "no-tenant" => Self::NoTenant,
+            "both" => Self::Both,
             other => panic!("no limit {other}"),
         }
     }
 
-    /// The limit's key, as a document writes it.
-    const fn by(self) -> &'static str {
+    /// The key of each limit the run's admission states, as a document
+    /// writes it.
+    const fn keys(self) -> &'static [&'static str] {
         match self {
-            Self::Admission => "admission",
-            Self::Tenant | Self::NoTenant => "tenant",
+            Self::Admission => &["admission"],
+            Self::Tenant | Self::NoTenant => &["tenant"],
+            Self::Both => &["admission", "tenant"],
         }
     }
 }
 
-/// Whether the run's requests each state a tenant: under `--limit tenant`.
+/// Whether the run's requests each state a tenant: under `--limit tenant`
+/// and `--limit both`.
 pub(super) fn states_tenants(run: &Run) -> bool {
-    run.limit == Some(Limit::Tenant)
+    matches!(run.limit, Some(Limit::Tenant | Limit::Both))
+}
+
+/// Whether a limit refuses the run's requests: under `--limit-mode
+/// refused`, where the run states a limit.
+pub(super) fn refuses(run: &Run) -> bool {
+    run.limit.is_some() && run.limit_mode == Mode::Refused
 }
 
 /// Writes the run's admission into `document` and names it at the cell's
@@ -152,6 +214,9 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         if run.enforced {
             written.push(r#""mode":"enforce""#.to_owned());
         }
+        if run.shared {
+            written.push(r#""share":0.5"#.to_owned());
+        }
         if held {
             written.push(r#""priority":{"max":0}"#.to_owned());
         }
@@ -161,10 +226,17 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         ));
     }
     if let Some(limit) = run.limit {
-        let by = limit.by();
-        written.push(format!(
-            r#""limits":[{{"by":"{by}","requests_per_minute":4000000000,"tokens_per_minute":4000000000}}]"#
-        ));
+        // Amounts no run reaches, but for a run that a limit refuses: one
+        // request a minute.
+        let requests: u64 = if refuses(run) { 1 } else { 4_000_000_000 };
+        let mode = run.limit_mode.word();
+        let one = |by: &&str| {
+            format!(
+                r#"{{"by":"{by}","requests_per_minute":{requests},"tokens_per_minute":4000000000,"mode":"{mode}"}}"#
+            )
+        };
+        let limits: Vec<_> = limit.keys().iter().map(one).collect();
+        written.push(format!(r#""limits":[{}]"#, limits.join(",")));
     }
     let written = format!("{{{}}}", written.join(","));
     let admission = serde_json::from_str(&written).expect("an admission");
@@ -261,8 +333,10 @@ pub(super) fn word(run: &Run) -> String {
         Some(_) if run.ticketed == Ticketed::Issue => " admission=enforced-issue",
         Some(_) if run.ticketed == Ticketed::Turn => " admission=enforced-turn",
         Some(true) if run.enforced => " admission=enforced",
+        Some(true) if run.shared => " admission=shared",
         Some(true) => " admission=held",
         Some(false) if run.enforced => " admission=enforced-unheld",
+        Some(false) if run.shared => " admission=shared-unheld",
         Some(false) => " admission=unheld",
         None => "",
     };
@@ -270,7 +344,13 @@ pub(super) fn word(run: &Run) -> String {
         Some(Limit::Admission) => " limit=admission",
         Some(Limit::Tenant) => " limit=tenant",
         Some(Limit::NoTenant) => " limit=no-tenant",
+        Some(Limit::Both) => " limit=both",
         None => "",
     };
-    format!("{admission}{limit}")
+    let mode = match (run.limit, run.limit_mode) {
+        (Some(_), Mode::Enforced) => " limit_mode=enforce",
+        (Some(_), Mode::Refused) => " limit_mode=refused",
+        (Some(_), Mode::Counted) | (None, _) => "",
+    };
+    format!("{admission}{limit}{mode}")
 }

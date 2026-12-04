@@ -58,6 +58,9 @@ mod by_canary;
 mod document;
 pub(super) mod encode;
 mod hold;
+pub(crate) use hold::Asker;
+#[cfg(feature = "controller")]
+pub(crate) use tickets::Turned;
 mod keys;
 mod labels;
 pub(super) mod lent_trees;
@@ -101,8 +104,9 @@ pub use self::document::SpecHandle;
 #[cfg(feature = "controller")]
 pub(crate) use self::place::target as named_worker;
 use self::{
-    document::InForce,
+    document::{InForce, PairBeside},
     encode::EncodeLists,
+    hold::NoAsker,
     lists::{HandedLists, LentList},
     overlap::{Affinity, PoolAffinity},
     place::Made,
@@ -187,6 +191,13 @@ pub const POLICY_FAULTS_HELP: &str = "Panics Grand Central held under its own ca
 /// words a stage did not hear ([`InProcess::unheard`]) and the steps of
 /// the upkeep that panicked ([`InProcess::upkeep_faults`]).
 pub const POLICY_FAULT_KINDS: [&str; 3] = ["decision", "event", "upkeep"];
+
+/// The longest name of a profile that a request names, in bytes: what a
+/// frame states of it (`DecideRequest.named_profile`). A document bounds
+/// no profile's name, so the contract does. The frame's range reads the
+/// bound here, and so does the read of the name a host's header states
+/// ([`InProcess::named_profile`]).
+pub(crate) const MAX_NAMED_PROFILE: usize = 256;
 
 /// The engine that decides in its host's own process.
 ///
@@ -333,6 +344,11 @@ type ShadowWord = (u32, ShadowRows);
 /// ahead of that decision ([`AloneAsks`]).
 type AloneWord = (AloneProfile, AloneAsks);
 
+/// What a list keeps of its first single request's model
+/// ([`PoolMembers::alone_at`]): the model, the document's word of its
+/// single place, and the place of its binding in the document's order.
+type AloneKept = (Box<str>, Option<AloneWord>, Option<u32>);
+
 /// A labelled place as a list keeps it ([`PoolMembers::labelled`]): its
 /// profile, the place of the list's cut for its binding's mask, and the
 /// kind of its profile's picker, which says how one pick is made among
@@ -361,8 +377,19 @@ enum Second<'a> {
 /// request's holders, which reads the prompt's blocks, is asked of none
 /// ([`single::decide`]).
 fn bare_stands(spec: &AppliedSpec, model: &str) -> bool {
-    spec.key_sources_by_lookup(model, Phase::Single).is_none()
-        && !spec.engine().needs_for_phase(Phase::Single).affinity
+    spec.key_sources_by_lookup(model, Phase::Single).is_none() && !singles_read_holders(spec)
+}
+
+/// Whether a single decision of `spec` reads who holds a prompt: the
+/// second thing a list's bare word asks of its document ([`bare_stands`]).
+/// The draw of a request under the binding its own facts find asks the
+/// same, once, where the document is put in force
+/// ([`document::InForce::drawn_by_request`]). Under a binding that says
+/// `override: allowed` the answer counts every profile of the document:
+/// a request may name one that no single place names
+/// (`Engine::allow_override`).
+fn singles_read_holders(spec: &AppliedSpec) -> bool {
+    spec.engine().needs_for_phase(Phase::Single).affinity
 }
 
 /// One pool of one model as the engine keeps it: the gateway's shared list
@@ -401,8 +428,10 @@ pub(crate) struct PoolMembers {
     /// of their registrations at the first whole decision over the list.
     wires: OnceLock<WireModes>,
     /// The model of the list's first single request and what one pick
-    /// decides of that model's single place ([`Self::alone`]).
-    alone: OnceLock<(Box<str>, Option<AloneWord>)>,
+    /// decides of that model's single place ([`Self::alone`]). Beside
+    /// them, the place of that model's binding in the document's order
+    /// ([`Self::alone_at`]).
+    alone: OnceLock<AloneKept>,
     /// The model of the list's first single request that asked it, and
     /// that model's labelled place where it has one ([`Self::labelled`]).
     labelled: OnceLock<(Box<str>, Option<LabelledWord>)>,
@@ -505,17 +534,62 @@ impl PoolMembers {
     /// ([`bare_stands`]). Found once a list, for the model of its first
     /// request: a gateway's list is one model's. Another model's request is
     /// answered by the document at its call.
+    ///
+    /// A model whose first binding asks a fact of the request has no word
+    /// here: its requests have no one profile. Under a document that draws
+    /// each single place but for its match, the placing call finds a plain
+    /// request's profile by the request's own facts, behind this word's
+    /// `None` (`place::drawn_ahead`).
     fn alone(&self, spec: &AppliedSpec, model: &str) -> Option<AloneWord> {
-        let find = || {
-            let word = spec.engine().alone_for(model, Phase::Single)?;
-            (word.1 != AloneAsks::Bare || bare_stands(spec, model)).then_some(word)
+        self.alone_at(spec, model).0
+    }
+
+    /// [`Self::alone`], and beside it the place of the model's binding in
+    /// the document's order, where the list keeps it: `None` where the
+    /// list's word is of another model, and where the model has no
+    /// binding. The short path asks a request's key by that place where it
+    /// holds no maker of the request ([`single::alone_by`]): the sources
+    /// are the binding's, and a request of the list's model finds its
+    /// binding no second time. A caller that is handed no place finds the
+    /// binding by the model.
+    ///
+    /// A request of the list's model reads what the list keeps, and
+    /// nothing is built for the two roads beside that read: the list's
+    /// first request ([`Self::alone_keep`]) and a request of another model
+    /// ([`Self::alone_found`]) each stand out of line.
+    #[inline]
+    fn alone_at(&self, spec: &AppliedSpec, model: &str) -> (Option<AloneWord>, Option<u32>) {
+        let (named, alone, at) = match self.alone.get() {
+            Some(kept) => kept,
+            None => self.alone_keep(spec, model),
         };
-        let (named, alone) = self.alone.get_or_init(|| (model.into(), find()));
         if **named == *model {
-            *alone
+            (*alone, *at)
         } else {
-            find()
+            (Self::alone_found(spec, model), None)
         }
+    }
+
+    /// The document's word of the single place of `model`, asked of the
+    /// document: what [`Self::alone`] answers where the list keeps no word
+    /// of that model. Out of line: a gateway's list is one model's.
+    #[cold]
+    #[inline(never)]
+    fn alone_found(spec: &AppliedSpec, model: &str) -> Option<AloneWord> {
+        let word = spec.engine().alone_for(model, Phase::Single)?;
+        (word.1 != AloneAsks::Bare || bare_stands(spec, model)).then_some(word)
+    }
+
+    /// Keeps the word of `model` for the list, with the place of the
+    /// model's binding: asked once a list, at its first single request
+    /// ([`Self::alone_at`]).
+    #[cold]
+    #[inline(never)]
+    fn alone_keep(&self, spec: &AppliedSpec, model: &str) -> &AloneKept {
+        self.alone.get_or_init(|| {
+            let at = spec.engine().binding_position(model, Phase::Single);
+            (model.into(), Self::alone_found(spec, model), at)
+        })
     }
 
     /// The labelled place of a single request of `model` over this list
@@ -1002,10 +1076,49 @@ impl InProcess {
     /// the name its client states for a request under such a document, and
     /// under no other: where no binding says the word,
     /// [`Self::place_overriding`] ignores every name. One load, and the
-    /// word turns where [`Self::pairing`] turns.
+    /// word turns where [`Self::pairing`] turns. One call reads the name
+    /// so, by the header a host names ([`Self::named_profile`]).
     #[must_use]
     pub fn takes_profile_names(&self) -> bool {
         document::names_of(self.words.load(Ordering::Acquire))
+    }
+
+    /// The profile a request names in the header its host names: the bytes
+    /// of that header's value, whole, as its client wrote them, and no
+    /// bytes where the request states none. `header` is the host's own
+    /// word: the engine names no header. A host hands the answer to the
+    /// call that places the request ([`Self::place_overriding`], or
+    /// `InProcess::place_asked_overriding` where it asks a controller).
+    ///
+    /// The header is read under a document in force that lets a request
+    /// name its profile, and under no other
+    /// ([`Self::takes_profile_names`]): a request pays one test of that
+    /// word there, and names nothing.
+    ///
+    /// A value longer than a frame carries, 256 bytes, is the name of no
+    /// profile: it is handed on as one byte that no profile's name holds.
+    /// So such a request is answered alike by this engine and by a
+    /// controller its host asks: declined under a binding that says
+    /// `override: allowed`, and placed by its binding's own profile under
+    /// one that does not. A host that reads the name here never reaches
+    /// the asked call's rule for a longer name.
+    #[must_use]
+    pub fn named_profile<'a>(
+        &self,
+        headers: &'a dyn place::HeaderRead,
+        header: &http::HeaderName,
+    ) -> &'a [u8] {
+        // A document writes a profile's name as text: no name holds this
+        // byte.
+        const NO_PROFILE: &[u8] = &[0xFF];
+        if !self.takes_profile_names() {
+            return &[];
+        }
+        match headers.header_by(header) {
+            None => &[],
+            Some(name) if name.len() > MAX_NAMED_PROFILE => NO_PROFILE,
+            Some(name) => name,
+        }
     }
 
     /// Whether some decision of one of `phases` places by a ring under the
@@ -1613,7 +1726,7 @@ impl Loaded<'_, '_> {
         maker: &impl LendsLists,
         now: Instant,
     ) -> Result<(super::decision::Decision, Option<Shadowed>), DecisionRefused> {
-        self.decide_without_lease_beside(maker, now, None)
+        self.decide_without_lease_beside(maker, None, now, None)
     }
 
     /// [`Self::decide_without_lease`], lent `sides` for what a pair's
@@ -1628,6 +1741,22 @@ impl Loaded<'_, '_> {
     /// document that names no shadow, which pays one test of that word.
     /// An entry lent no room is the entry above.
     ///
+    /// The entry is stated `asker` too, by a host that states what the
+    /// admission step reads of the request's asker ([`Asker`]): a
+    /// controller, of each ask of a gateway. The step of a made single
+    /// request reads it, and so does a pair's ([`Self::pair_asked`]). It
+    /// reads the ticket the ask states, the word a new ticket's number is
+    /// minted under, and whether the gateway holds requests. With none the
+    /// asker is a host's own process, which carries no ticket through this
+    /// entry. A pair that step answers leaves the room as it found it: its
+    /// sides' shadows are asked where the pair is decided.
+    ///
+    /// A pair's first decision is judged here, ahead of that step and of
+    /// the pair's decision, under a document that turns an admission on
+    /// ([`pair::judge_first`]). The judge charges the pair's limits, so a
+    /// pair the step answers is charged as one that passes it. A pair that
+    /// a limit in `enforce` refuses is answered its shed, ahead of the step.
+    ///
     /// In line in its callers: the entry lent no room keeps the code it
     /// had.
     ///
@@ -1638,6 +1767,7 @@ impl Loaded<'_, '_> {
     pub(crate) fn decide_without_lease_beside(
         self,
         maker: &impl LendsLists,
+        asker: Option<&Asker>,
         now: Instant,
         sides: Option<&mut [Option<Shadowed>; 2]>,
     ) -> Result<(super::decision::Decision, Option<Shadowed>), DecisionRefused> {
@@ -1654,7 +1784,9 @@ impl Loaded<'_, '_> {
                     // The engine's own value of the list, asked of its
                     // cell.
                     let members = own.members_of(lent);
-                    Ok(own.decide_made(maker, None, &mut request, members, now, &mut said))
+                    let decided =
+                        own.decide_made(maker, None, asker, &mut request, members, now, &mut said);
+                    Ok(decided)
                 }
                 // A pair is decided at its prefill, over its host's two
                 // lists, and so is a request that hands an encode
@@ -1665,6 +1797,33 @@ impl Loaded<'_, '_> {
                 ) => {
                     let read = own.loads_read(maker);
                     let loads = read.snapshot();
+                    // A first decision is judged here where its document
+                    // turns an admission on, and charged its limits: the
+                    // pair's decision holds no judge. The judge stands
+                    // ahead of the hold, as at the engine's own call
+                    // ([`pair::decided`]). One the decision declines for
+                    // its wires is not judged.
+                    let (facts, wires) = (&request.facts, request.constraints.wire_modes);
+                    let refused = pair::judge_first(own, &lists, facts, wires, true, loads, now);
+                    // A pair that a limit of its admission refuses is
+                    // answered that shed: it is neither held nor decided.
+                    if let Some(refused) = refused {
+                        return Ok((refused, None));
+                    }
+                    // A pair of a band an admission holds is that
+                    // admission's to answer first, where the host states
+                    // who asks: a ticket or a refusal is the answer.
+                    let booking = match asker {
+                        Some(asker) if own.document.pair_beside == PairBeside::Holds => {
+                            let lent = maker.workers();
+                            match own.pair_asked(&request.facts, lent, asker, loads, now) {
+                                hold::Step::Go => None,
+                                hold::Step::Answer(decision) => return Ok((decision, None)),
+                                hold::Step::Booked(booking) => Some(booking),
+                            }
+                        }
+                        _ => None,
+                    };
                     let sends_to = |target: &_| maker.sends_to(target);
                     let counted = || maker.session_counted_under();
                     // The room for the sides' shadows is the caller's,
@@ -1676,7 +1835,7 @@ impl Loaded<'_, '_> {
                     let room = sides
                         .filter(|_| own.document.any_shadow)
                         .map(|said| (said, lends));
-                    Ok(pair::decide(
+                    let mut decision = pair::decide(
                         own,
                         &lists,
                         &mut request,
@@ -1687,7 +1846,13 @@ impl Loaded<'_, '_> {
                         sends_to,
                         counted,
                         room,
-                    ))
+                    );
+                    if let Some(booking) = booking {
+                        // Kept under the request's seed: the host moves
+                        // it under the lease it files.
+                        booking.keep_unfiled(own, &mut decision);
+                    }
+                    Ok(decision)
                 }
                 (Phase::Single | Phase::Prefill, _) => Ok(single::over_none(own, &request)),
                 // A request that stands alone and hands no list.
@@ -1698,6 +1863,39 @@ impl Loaded<'_, '_> {
             };
             decision.map(|decision| (decision, said))
         })
+    }
+
+    /// The admission step of a pair whose host states who asks
+    /// ([`Asker`]), ahead of the pair's decision: [`hold::pair`] over the
+    /// two lists the host lends. It is asked under a document one of
+    /// whose admissions keeps a booking, and answers for a band one of
+    /// them may hold. Every other request goes on, and so does one that
+    /// hands an encode request's three lists: no line reads that plan's
+    /// pools.
+    ///
+    /// Out of line and cold: a pair under a document that keeps no
+    /// booking pays one test of the document's byte for it.
+    #[cold]
+    #[inline(never)]
+    fn pair_asked<'m>(
+        self,
+        facts: &super::view::RequestFacts<'_>,
+        lent: WorkerLists<'m>,
+        asker: &Asker,
+        loads: Option<&Arc<LoadSnapshot>>,
+        now: Instant,
+    ) -> hold::Step<'m> {
+        let WorkerLists::Pair(lists) = lent else {
+            return hold::Step::Go;
+        };
+        if !self.document.holds_band(facts.priority) {
+            return hold::Step::Go;
+        }
+        let sides = [
+            self.members_of(lists.prefill),
+            self.members_of(lists.decode),
+        ];
+        hold::pair(self, facts, sides, None, Some(asker), loads, now)
     }
 
     /// A pair's decode decided again behind the prefill of `held`, the
@@ -1735,6 +1933,37 @@ impl Loaded<'_, '_> {
         issued_micros: u64,
         now: Instant,
     ) -> Result<super::decision::Decision, DecisionRefused> {
+        self.decide_decode_without_lease_beside(maker, held, claimed, issued_micros, now, None)
+    }
+
+    /// [`Self::decide_decode_without_lease`], lent `sides` for what the
+    /// decode side's shadow says beside the decode decided again: under a
+    /// document that names a shadow, a decode side whose binding names one
+    /// is decided once more by it, behind the live decode
+    /// ([`pair::decide`]), and its word is left in the decode's place. It
+    /// is counted nowhere here: the caller counts it once its own filing of
+    /// the decode side's issue stands, and a shed's all the same
+    /// ([`Self::count_sides`]). A call that hands no pair's lists leaves
+    /// the room as it found it, and so does every call under a document
+    /// that names no shadow, which pays one test of that word. An entry
+    /// lent no room is the entry above.
+    ///
+    /// Out of line, unlike [`Self::decide_without_lease_beside`]: laid in a
+    /// decode call's function, it cost that call more than a call to it.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::decide_decode_without_lease`].
+    #[inline(never)]
+    pub(crate) fn decide_decode_without_lease_beside(
+        self,
+        maker: &impl LendsLists,
+        held: &super::decision::Target,
+        claimed: (super::view::Session, WorkerId),
+        issued_micros: u64,
+        now: Instant,
+        sides: Option<&mut [Option<Shadowed>; 2]>,
+    ) -> Result<super::decision::Decision, DecisionRefused> {
         let own = self;
         self.caught(|| {
             let mut request = own.made(maker);
@@ -1745,7 +1974,15 @@ impl Loaded<'_, '_> {
                     // The decode asked again is asked which decode it is sent to.
                     let sends_to = |target: &_| maker.sends_to(target);
                     let counted = || maker.session_counted_under();
-                    // No room is lent for the decode side's shadow yet.
+                    // The room for the decode side's shadow is the caller's,
+                    // lent on under a document that names a shadow, with
+                    // what the request lends a side's shadow profile.
+                    let spec = &own.document.spec;
+                    let lends: super::records::with_shadow::Lends<'_> =
+                        &|shadow| maker.shadow_ring(spec, shadow);
+                    let room = sides
+                        .filter(|_| own.document.any_shadow)
+                        .map(|said| (said, lends));
                     pair::decide(
                         own,
                         &lists,
@@ -1756,7 +1993,7 @@ impl Loaded<'_, '_> {
                         |page| maker.token_key(page),
                         sends_to,
                         counted,
-                        None,
+                        room,
                     )
                 }
                 _ => single::over_none(own, &request),
@@ -1802,11 +2039,21 @@ impl Loaded<'_, '_> {
     /// ([`PoolMembers::asks_ahead`]), and one call out of line, which
     /// takes either road. A document none of whose stages reads a signal
     /// and none of whose bindings lists a label pays one test.
+    ///
+    /// `asker` is a controller's word of the ask, which the hold of an
+    /// admission reads on that call's road and no other decision does
+    /// ([`Self::decide_without_lease_beside`]). A host's own call hands a
+    /// value of no size for it ([`NoAsker`]), and so no word.
     #[inline]
-    fn decide_made<'a>(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a made request, its list, its maker and the request its call made, its asker, the instant and the shadow's word"
+    )]
+    fn decide_made<'a, 'k>(
         self,
         maker: &impl RequestMaker,
         late: Option<&Made<'_, '_>>,
+        asker: impl Into<Option<&'k Asker>>,
         request: &mut Request<'a>,
         members: &'a PoolMembers,
         now: Instant,
@@ -1823,7 +2070,7 @@ impl Loaded<'_, '_> {
         let spec = &self.document.spec;
         let (model, phase) = (request.facts.model, request.facts.phase);
         if self.document.asks_ahead && members.asks_ahead(spec, model, phase) {
-            return signals::decide(self, request, members, maker, late, loads, now, said);
+            return signals::decide(self, request, members, maker, late, asker, loads, now, said);
         }
         self.decide_with_loads(request, members, maker, late, loads, now, said)
     }
@@ -1972,6 +2219,12 @@ impl Loaded<'_, '_> {
     /// under `profile`, whose decision of such a request is its picker's
     /// draw of two rows, as every single place is under the document that
     /// asks it ([`document::SingleFirst::Drawn`]).
+    ///
+    /// Under a document that matches by a fact of the request, `facts`
+    /// state what a match reads of the request beside the bare facts
+    /// ([`document::InForce::drawn_by_request`]), and `profile` is the one
+    /// of the binding they find. The decision that answers where the draw
+    /// is not asked finds the same binding by them.
     ///
     /// Over a list of two workers or more that stands and states no
     /// engine's ranks, the draw alone is asked
@@ -2164,11 +2417,10 @@ impl Loaded<'_, '_> {
             // The session table alone takes a word, and it has none for the
             // pick, made under a binding that states no rule or for a
             // request that states no key of its rule: the place is the
-            // whole answer where its worker reads ready a second time, as a
-            // noted pick's target is read at its walk. A worker that turned
-            // not ready behind the pick is noted.
-            if !document.hears_leases_of(SessionVerdict::None) && single::still_ready(pick, members)
-            {
+            // whole answer with no second read of its worker, as under a
+            // document that takes no word. A held request's pick over a
+            // list at rest read none, there and here.
+            if !document.hears_leases_of(SessionVerdict::None) {
                 if document.samples {
                     sample::place(self, maker, pick, members, clock);
                 }
@@ -2188,10 +2440,12 @@ impl Loaded<'_, '_> {
         }
         let mut request = self.made(maker);
         let later = request.constraints.decode_later;
-        let decided = match (request.facts.phase, maker.workers()) {
-            // A single, and a request of a phase its plan pairs no side of:
-            // one profile over its host's one list.
-            (phase, WorkerLists::Single(lent)) if self.stands_alone(request.facts.model, phase) => {
+        // A single, and a request of a phase its plan pairs no side of: one
+        // profile over its host's one list. The list is asked for by
+        // itself, ahead of a pair's two: matched beside them, a single
+        // request copied its maker's lists whole to read its one.
+        if let WorkerLists::Single(lent) = maker.workers() {
+            if self.stands_alone(request.facts.model, request.facts.phase) {
                 // The engine's own value of the list the request was made
                 // for: a maker may name its list while it makes the
                 // request. The cell the pick asked is not asked again.
@@ -2200,7 +2454,8 @@ impl Loaded<'_, '_> {
                     _ => self.members_of(lent),
                 };
                 let mut said = None;
-                let decision = self.decide_made(maker, late, &mut request, members, now, &mut said);
+                let decision =
+                    self.decide_made(maker, late, NoAsker, &mut request, members, now, &mut said);
                 // What a shadow said is counted behind the lease's issue.
                 if let Some(said) = said {
                     let decided = with_shadow::issued(self, decision, &request, now, said);
@@ -2228,9 +2483,25 @@ impl Loaded<'_, '_> {
                 sample::whole(self, maker, &request, now, whole.as_ref(), None);
                 return Ok(None);
             }
+        }
+        // A request the engine's own call made (`late`) is the maker
+        // itself, and lends its lists where they stand
+        // ([`Made::lists`]). A maker asked for them hands them by value:
+        // the whole record of its lists, written once more a pair.
+        let own;
+        let lists = match late {
+            Some(made) => made.lists(),
+            None => {
+                own = maker.workers();
+                &own
+            }
+        };
+        let decided = match (request.facts.phase, lists) {
             // A pair is decided at its prefill, over its host's two
             // lists. An encode request's three hand its pair's two: a
-            // request that states no item here is its pair's alone.
+            // request that states no item here is its pair's alone. The
+            // two lists are read where the maker's answer stands: bound
+            // by value, they were copied into the arm once more.
             (
                 Phase::Prefill,
                 WorkerLists::Pair(lists) | WorkerLists::Encode(EncodeLists { pair: lists, .. }),
@@ -2248,7 +2519,7 @@ impl Loaded<'_, '_> {
                 let unread = late.is_some() && !self.document.reads_best_rows();
                 pair::decided(
                     self,
-                    &lists,
+                    lists,
                     &mut request,
                     loads,
                     now,

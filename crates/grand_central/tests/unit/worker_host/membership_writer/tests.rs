@@ -80,6 +80,7 @@ mod engine_id;
 mod expectations;
 mod lives;
 mod ranks;
+mod references;
 mod removal;
 mod term;
 mod vision;
@@ -89,6 +90,7 @@ mod window;
 pub(crate) use self::{
     expectations::{check_event_signal, check_expectations},
     ranks::{check_one_row, check_rank_rows},
+    references::check_references,
     removal::{check_guard, check_health_scope, check_maker, check_provider},
     vision::check_vision,
     window::check_window,

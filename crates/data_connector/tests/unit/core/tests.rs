@@ -680,3 +680,87 @@ async fn the_default_page_read_says_the_list_ended_where_no_row_came_beyond_the_
         );
     }
 }
+
+/// A store of the five required methods takes the trait's scoped walk, as a remote
+/// store does: over a chain longer than the depth limit it keeps what the in-memory
+/// walk keeps, the newest records, and reads no record beyond those it keeps.
+#[tokio::test]
+async fn the_default_scoped_walk_keeps_what_the_in_memory_walk_keeps() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PlainStore {
+        inner: crate::memory::MemoryResponseStorage,
+        reads: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ResponseStorage for PlainStore {
+        async fn store_response(&self, response: StoredResponse) -> ResponseResult<ResponseId> {
+            self.inner.store_response(response).await
+        }
+
+        async fn get_response(
+            &self,
+            response_id: &ResponseId,
+        ) -> ResponseResult<Option<StoredResponse>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.get_response(response_id).await
+        }
+
+        async fn delete_response(&self, response_id: &ResponseId) -> ResponseResult<()> {
+            self.inner.delete_response(response_id).await
+        }
+
+        async fn list_identifier_responses(
+            &self,
+            identifier: &str,
+            tenant: Option<&str>,
+            limit: Option<usize>,
+        ) -> ResponseResult<Vec<StoredResponse>> {
+            self.inner
+                .list_identifier_responses(identifier, tenant, limit)
+                .await
+        }
+
+        async fn delete_identifier_responses(
+            &self,
+            identifier: &str,
+            tenant: Option<&str>,
+        ) -> ResponseResult<usize> {
+            self.inner
+                .delete_identifier_responses(identifier, tenant)
+                .await
+        }
+    }
+
+    let store = PlainStore {
+        inner: crate::memory::MemoryResponseStorage::new(),
+        reads: AtomicUsize::new(0),
+    };
+    let mut newest = None;
+    for _ in 0..150 {
+        let response = StoredResponse::new(newest.take());
+        newest = Some(store.store_response(response).await.unwrap());
+    }
+    let newest = newest.unwrap();
+    let ids = |chain: &ResponseChain| -> Vec<ResponseId> {
+        chain
+            .responses
+            .iter()
+            .map(|response| response.id.clone())
+            .collect()
+    };
+
+    let walked = store.get_response_chain_for(&newest, None).await.unwrap();
+    let kept = store
+        .inner
+        .get_response_chain_for(&newest, None)
+        .await
+        .unwrap();
+    assert_eq!(ids(&walked), ids(&kept), "the newest records, oldest first");
+    assert_eq!(
+        store.reads.load(Ordering::SeqCst),
+        walked.responses.len(),
+        "no record is read beyond those kept"
+    );
+}

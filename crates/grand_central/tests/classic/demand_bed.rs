@@ -197,7 +197,7 @@ impl LendsLists for Asked<'_> {
 }
 
 /// The one wire `wires` names, as a worker object dials one.
-fn dialed(wires: WireModes) -> Result<ConnectionMode, String> {
+pub fn dialed(wires: WireModes) -> Result<ConnectionMode, String> {
     match wires {
         WireModes::HTTP => Ok(ConnectionMode::Http),
         WireModes::GRPC => Ok(ConnectionMode::Grpc),

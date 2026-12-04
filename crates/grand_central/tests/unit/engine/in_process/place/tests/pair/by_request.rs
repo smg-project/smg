@@ -369,6 +369,102 @@ fn a_fact_of_the_request_chooses_a_pairs_decode_profile() {
     }
 }
 
+/// A prompt no binding of [`gold_for_long_prompts`] takes.
+const BRIEF: &[u32] = &[7; 3];
+
+/// The stock pair, a rotation for its prefills and the fewest requests for
+/// its decodes, stated by two bindings. A prompt of eight token ids or
+/// more pairs under the first, which holds its workers to those that carry
+/// `tier=gold`. One of four to seven pairs under the second, which lists
+/// no label, and no binding takes a shorter one. A pair's decode is picked
+/// after its prefill. The host's catalog says that it holds a binding's
+/// labels.
+fn gold_for_long_prompts() -> &'static InProcess {
+    let mut document = PolicySpec::pair_presets("round_robin", "least_load").expect("presets");
+    document.generation = 1;
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    document.view.labels = vec!["tier=gold".to_owned()];
+    let from = |min| {
+        Some(Bounds {
+            min: Some(min),
+            max: None,
+        })
+    };
+    let mut long = document.bindings[0].clone();
+    long.matcher.prompt_tokens = from(8);
+    long.matcher.labels = vec!["tier=gold".to_owned()];
+    document.bindings[0].matcher.prompt_tokens = from(4);
+    document.bindings.insert(0, long);
+    let catalog = StageRegistry::builtin().holding_labels();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    hosted(InProcess::new(applied.expect("the document validates")))
+}
+
+/// A fact of the request chooses the labels a pair is held to: those of
+/// the binding its request takes, a side at a time. Here the second
+/// prefill carries the label, and the first decode, which holds a request:
+/// the fewest requests name the second decode. Every long prompt's pair is
+/// the two that carry the label all the same. The short prompts' binding
+/// lists no label: their pairs take each prefill in its turn, and the
+/// second decode.
+#[test]
+fn a_fact_of_the_request_chooses_the_labels_a_pair_is_held_to() {
+    let engine = gold_for_long_prompts();
+    // Prefill 1 carries the label, and decode 0.
+    let lists = named::carrying([&[false, true], &[true, false]]);
+    let classes = lists.every();
+    let loaded = &lists.decodes[0];
+    loaded.increment_load();
+    let placed = |tokens: &'static [u32]| -> BTreeSet<(usize, usize)> {
+        let pair = lists.under(&classes, &Open);
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
+        request.prompt.tokens = Some(tokens);
+        let mut taken = BTreeSet::new();
+        for _ in 0..4 {
+            let placement = engine.place(&request).expect("a placement");
+            taken.insert(lists.places(&placement));
+        }
+        taken
+    };
+    assert_eq!(placed(LONG), BTreeSet::from([(1, 0)]));
+    assert_eq!(placed(SHORT), BTreeSet::from([(0, 1), (1, 1)]));
+    loaded.decrement_load();
+}
+
+/// A decode decided after its prefill is held to the labels of the binding
+/// its own request takes, whatever the pair's first decision was held to.
+/// Here the prefill carries the label, and the first decode, which holds a
+/// request at each decode call: the fewest requests name the second. A
+/// long prompt's pair asked again with a short prompt takes the second
+/// decode: the short prompts' binding lists no label. A short prompt's
+/// pair asked again with a long prompt takes the first: the long prompts'
+/// binding holds its decodes to the label. A call whose prompt no binding
+/// takes is held to the labels of the model's first pair binding, the long
+/// prompts': it takes the first decode too.
+#[test]
+fn a_decode_decided_again_is_held_to_the_labels_of_its_requests_binding() {
+    let engine = gold_for_long_prompts();
+    let lists = named::carrying([&[true], &[true, false]]);
+    let classes = lists.every();
+    let sized = |tokens: &'static [u32]| {
+        let pair = lists.under(&classes, &Open);
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
+        request.prompt.tokens = Some(tokens);
+        request.decode_again = true;
+        request
+    };
+    let loaded = &lists.decodes[0];
+    for (first, again, decode) in [(LONG, SHORT, 1), (SHORT, LONG, 0), (SHORT, BRIEF, 0)] {
+        let sizes = (first.len(), again.len());
+        let mut placement = engine.place(&sized(first)).expect("a placement");
+        placement.sent(Side::Prefill);
+        loaded.increment_load();
+        assert_eq!(placement.decode_again(&sized(again)), Ok(()), "{sizes:?}");
+        assert_eq!(lists.places(&placement), (0, decode), "{sizes:?}");
+        loaded.decrement_load();
+    }
+}
+
 /// A pair's binding beside a match on the request lets a request name its
 /// profile. Here the long prompts' binding says `override: allowed` and
 /// the other is locked. A long prompt that names `decode` is decided by

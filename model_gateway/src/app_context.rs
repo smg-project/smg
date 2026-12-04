@@ -64,7 +64,7 @@ use crate::{
             utils::{Names, ALIASES},
         },
     },
-    server::http_client_builder,
+    server::worker_client_builder,
     wasm::{config::WasmRuntimeConfig, module_manager::WasmModuleManager},
     workflow::{data::RegistrationNotes, JobQueue, TokenizerLoadFailures, WorkflowEngines},
 };
@@ -887,7 +887,7 @@ impl AppContextBuilder {
         // words. The engine is started last, from the document that was
         // checked here. A host's table is made the gateway's first, with
         // this gateway's own words (`RouterConfig::stage_table`): it lends
-        // its ring, states a request's caller and judges a caller's match.
+        // its ring, states a request's caller and says what a caller can be.
         let policy_stages = policy_stages.map(|own| router_config.stage_table(Some(own)));
         let policy = Self::policy_in_force(&router_config, policy_stages.as_ref())?;
         // The maker of every later spec takes the very table that check
@@ -1000,7 +1000,7 @@ impl AppContextBuilder {
         }
 
         let make_builder = || {
-            let mut client_builder = http_client_builder()
+            let mut client_builder = worker_client_builder()
                 .pool_idle_timeout(pool_idle_timeout)
                 .pool_max_idle_per_host(500)
                 .timeout(Duration::from_secs(timeout_secs))

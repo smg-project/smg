@@ -817,6 +817,14 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
                 },
                 "vision",
             ),
+            (
+                "a realtime session none takes",
+                Demands {
+                    realtime: true,
+                    ..none
+                },
+                "realtime",
+            ),
         ];
         for (what, demands, stage) in sheds {
             asked += 1;
@@ -868,6 +876,49 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
             named.extend(answer.expect("an answer").expect("a pick"));
         }
         assert_eq!(named, BTreeSet::from([seeing.id]), "vision");
+
+        // One more single worker's registration carries the label of a
+        // worker that takes realtime sessions. No field of its block states
+        // that: the controller asks the worker's object. A frame that
+        // demands a realtime session is then answered that worker and no
+        // other. The case's six workers stand at d0 to d5.
+        let request = RegisterWorkerRequest {
+            spec: Some(WorkerSpec {
+                url: "http://d6.fleet:8000".to_owned(),
+                wire: WireMode::Grpc as i32,
+                role: proto::Role::Single as i32,
+                models: vec![MODEL.to_owned()],
+                health_policy: Some(proto::HealthPolicy {
+                    disabled: true,
+                    ..Default::default()
+                }),
+                labels: [("realtime".to_owned(), "true".to_owned())].into(),
+                ..WorkerSpec::default()
+            }),
+            mode: Mode::Add as i32,
+            wait_ready: false,
+        };
+        let added = operator
+            .register_worker(stating(Some("operator-d"), request))
+            .await
+            .expect("the add is taken")
+            .into_inner();
+        let Some(Event::Registered(live)) = added.event else {
+            panic!("a registration's answer: {:?}", added.event);
+        };
+        assert_eq!(live.demand_facts, None, "no block states the fact");
+        let realtime = Demands {
+            realtime: true,
+            ..none
+        };
+        let mut named = BTreeSet::new();
+        for _ in 0..ASKS {
+            asked += 1;
+            let of = (MODEL, proto::Phase::Single);
+            let answer = demanded(&requests, &mut answers, asked, of, Some(realtime)).await;
+            named.extend(answer.expect("an answer").expect("a pick"));
+        }
+        assert_eq!(named, BTreeSet::from([live.id]), "realtime");
 
         // A frame of the encode phase states its demand too. This one
         // states no list of items, so it has no decision: it is answered

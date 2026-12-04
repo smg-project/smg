@@ -1573,8 +1573,8 @@ pub enum LimitBy {
 
 /// One limit of an admission's `limits`: a budget for a minute, in
 /// requests, in tokens or in both. The validator holds its shape. The
-/// engine over worker lists counts a limit of an admission that is on,
-/// and refuses no request by one yet: `enforce` is refused.
+/// engine over worker lists runs a limit of an admission that is on: it
+/// counts each request, and refuses one over a budget in `enforce`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -2518,9 +2518,10 @@ impl PolicySpec {
     /// empty and leaves out `single`, would load and never run.
     ///
     /// The engine itself asks such a shadow at whichever phase a lone
-    /// request is asked in. So this crate's validator takes the document,
-    /// and no check of the crate calls this: a document another host takes
-    /// stands as it stood.
+    /// request is asked in. So the validator takes the document over a
+    /// catalog that says nothing of it, and a document another host takes
+    /// stands as it stood. It calls this over a catalog whose host says
+    /// the word ([`StageRegistry::asking_singles_at_the_single_phase`]).
     ///
     /// # Errors
     ///
