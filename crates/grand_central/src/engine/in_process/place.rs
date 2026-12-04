@@ -4138,7 +4138,11 @@ impl InProcess {
     /// A ticket whose turn came stands: its host places its request, or
     /// gives it up. A second close ends nothing, and any thread may call
     /// it. The tickets are this engine's own: one a controller issued is
-    /// its controller's to end.
+    /// its controller's to end. The close that closes the step writes one
+    /// line of information to the log, with the tickets it ended: the
+    /// requests their host refuses. It is written under a document that
+    /// turns an admission on, and wherever the close ended a ticket: a
+    /// host under a document with no admission closes in silence.
     pub fn close_admission(&self) {
         self.close_tickets();
     }

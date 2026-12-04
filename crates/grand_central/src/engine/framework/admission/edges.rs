@@ -125,4 +125,4 @@ impl Lines {
 
 #[cfg(test)]
 #[path = "../../../../tests/unit/engine/framework/admission/edges/tests.rs"]
-mod tests;
+pub(crate) mod tests;

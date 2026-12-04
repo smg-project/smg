@@ -12,6 +12,7 @@ use super::*;
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{
+        framework::admission::edges::tests::logged,
         in_process::{place::Ticket, WorkerLists},
         PlaceRequest,
     },
@@ -442,7 +443,8 @@ fn a_ticket_given_up_leaves_the_file_and_wakes_its_order() {
 /// The close ends every waiting ticket with a hint drawn by its own seed,
 /// and says how many ended. Behind it a request that would take a ticket
 /// is refused as closed, one that fits still passes, and a second close
-/// ends nothing. A ticket whose turn came stands: its host places it.
+/// finds the step closed. A ticket whose turn came stands: its host places
+/// it.
 #[test]
 fn the_close_ends_every_waiting_ticket_and_issues_none_behind_it() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(1), Instant::now());
@@ -458,7 +460,7 @@ fn the_close_ends_every_waiting_ticket_and_issues_none_behind_it() {
     spec.pool().free.set(2);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
 
-    assert_eq!(tickets.close(&spec), 2);
+    assert_eq!(tickets.close(&spec), Some(2));
     assert_eq!(stands(&tickets, turned), Some(Wait::Now));
     let closed = |retry_after_secs| Some(Wait::Closed { retry_after_secs });
     assert_eq!(stands(&tickets, waiting), closed(4));
@@ -480,7 +482,7 @@ fn the_close_ends_every_waiting_ticket_and_issues_none_behind_it() {
             booked: Some((PART, 1))
         }
     );
-    assert_eq!(tickets.close(&spec), 0);
+    assert_eq!(tickets.close(&spec), None);
 }
 
 /// A pool left with no worker gives every ticket its turn at once, with
@@ -783,7 +785,7 @@ async fn a_wait_ends_at_its_turn_at_the_close_and_at_its_longest_wait() {
     let wait = tokio::spawn(async move { waiting.ended().await });
     tokio::task::yield_now().await;
     assert!(!wait.is_finished(), "nothing ended the wait yet");
-    assert_eq!(tickets.close(&spec), 1);
+    assert_eq!(tickets.close(&spec), Some(1));
     let ended = wait.await.expect("the wait's task");
     assert_eq!(
         ended,
@@ -1060,4 +1062,29 @@ fn a_wait_dropped_before_any_poll_gives_its_ticket_up() {
     assert_eq!(spec.pool().booked.get(), 1);
     drop(engine.turn(ticket(first)));
     assert_eq!(spec.pool().booked.get(), 1, "nothing is given up twice");
+}
+
+/// The close is written to the log once, by the call that closes the
+/// step: one line of information with the requests it refuses, which are
+/// the tickets it ended. This engine's document keeps no admission, so
+/// the line is written for those tickets. A second close finds the step
+/// closed and writes nothing.
+#[test]
+fn the_hosts_close_is_said_once_with_the_requests_it_refuses() {
+    let engine = engine();
+    let spec = Spec::of(0).under(engine);
+    for seed in [2, 3] {
+        let asked = asked(-100, seed);
+        held(
+            engine
+                .tickets
+                .admit(&asked, spec.pool(), &spec, Instant::now()),
+        );
+    }
+    let said = logged(|| engine.close_admission());
+    assert_eq!(said.lines().count(), 1, "{said}");
+    for word in ["INFO", "the admission step closed", "refused=2"] {
+        assert!(said.contains(word), "{word}: {said}");
+    }
+    assert_eq!(logged(|| engine.close_admission()), "");
 }
