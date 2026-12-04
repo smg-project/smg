@@ -249,6 +249,53 @@ async fn a_pairs_canary_by_tenants_takes_its_tenants_pairs_and_no_others() {
     }
 }
 
+/// Beside a pair's canary two `pd-pair` bindings that match on a fact of
+/// the request name a decode profile each, and the stage places a pair
+/// under such a spec. A prompt of eight token ids or more takes the first
+/// binding: its decode profile is `high`, and its canary lists one tenant
+/// and names the decode profile `own`. Every other pair takes the second
+/// binding, whose decode profile is `rest`. Both prefill sides say
+/// nothing. The table is this gateway's own (`RouterConfig::stage_table`).
+///
+/// A long prompt of the listed tenant is the canary's on its decode side.
+/// A long prompt of another tenant is decided by its own binding's decode
+/// profile, and a short prompt by the other binding's, whoever sends it.
+/// Each retry states its plan's prompt and its caller again, and reads
+/// the same.
+#[tokio::test]
+async fn a_canarys_pair_beside_two_decode_profiles_is_decided_by_its_own_binding() {
+    let bindings = format!(
+        r#"{{"match":{{"model":"*","prompt_tokens":{{"min":8}}}},
+            "plan":"pd-pair","profiles":{{"prefill":"decode","decode":"high"}},
+            "canary":{{"profiles":{{"decode":"own"}},"tenants":["{OWN_TENANT}"]}}}},
+           {{"match":{{"model":"*"}},
+            "plan":"pd-pair","profiles":{{"prefill":"decode","decode":"rest"}}}}"#
+    );
+    let own = |stages: StageRegistry| RouterConfig::default().stage_table(Some(stages));
+    let (stage, registry, said) = pair_stage_under(own, &bindings);
+    let rows = [
+        (8, Some(OWN_TENANT), "own"),
+        (8, Some("auth:other"), "high"),
+        (7, Some(OWN_TENANT), "rest"),
+        (7, None, "rest"),
+    ];
+    for (tokens, tenant, profile) in rows {
+        let mut first = pair_ctx(&registry, tenant, None, false);
+        first.state.preparation = Some(PreparationOutput::Generate {
+            original_text: None,
+            token_ids: vec![7; tokens],
+        });
+        stage.execute(&mut first).await.expect("a pair");
+        let row = format!("{tokens} token ids, {tenant:?}");
+        assert_eq!(said_since(&said), [profile], "{row}");
+
+        let plan = retained_plan(&vec![7; tokens]);
+        let mut retry = Box::new(first).into_dispatch().expect("the build");
+        stage.reselect(&mut retry, &plan).await.expect("a retry");
+        assert_eq!(said_since(&said), [profile], "{row}, the retry");
+    }
+}
+
 /// The addresses of the two prefills and of the two decodes that the cases
 /// below place a pair over.
 const PREFILLS: [&str; 2] = ["grpc://127.0.0.1:8000", "grpc://127.0.0.1:8001"];

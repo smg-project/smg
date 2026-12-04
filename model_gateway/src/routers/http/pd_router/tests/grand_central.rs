@@ -58,6 +58,16 @@ fn pair_router_beside(
     canary: Option<(&str, Value)>,
     beside_a_match: bool,
 ) -> (PDRouter, WorkerMonitor) {
+    let document = pair_document(decode, canary, beside_a_match);
+    pair_router_started(&pair_config(document, false), stages)
+}
+
+/// The document of [`pair_router_beside`].
+fn pair_document(
+    decode: DecodePick,
+    canary: Option<(&str, Value)>,
+    beside_a_match: bool,
+) -> PolicySpec {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
     let mut document = document.expect("the pair presets");
     document.generation = 1;
@@ -78,7 +88,7 @@ fn pair_router_beside(
         document.bindings.insert(0, long);
     }
     document.plans.pd_pair.decode = decode;
-    pair_router_started(&pair_config(document, false), stages)
+    document
 }
 
 /// The configuration of a pair gateway that runs Grand Central under
@@ -727,6 +737,30 @@ async fn a_pairs_canary_beside_a_match_is_the_canarys_at_both_decisions() {
         let stages = RouterConfig::hosted_stages(Some(stages));
         let every = json!({"percent": 100});
         pair_router_beside(&stages, DecodePick::AfterPrefill, Some((NEXT, every)), true)
+    };
+    assert_eq!(said_of_one_chat(started).await, DECIDED_TWICE);
+}
+
+/// A gateway's start takes two decode profiles beside a pair's canary, in
+/// a document that matches on a fact of the request. A binding of the long
+/// prompts stands ahead of the chat's own and names a decode profile of
+/// its own, a twin of the stock one. Each binding names the one canary of
+/// every pair. The chat's pair is its binding's canary's at both of its
+/// decisions: the scorer that the canary's decode profile alone names is
+/// asked at the pair's first decision, and again behind the prefill's
+/// answer.
+#[tokio::test]
+async fn a_pairs_canary_beside_two_decode_profiles_is_the_canarys_at_both_decisions() {
+    let started = |stages: StageRegistry| {
+        let stages = RouterConfig::hosted_stages(Some(stages));
+        let every = json!({"percent": 100});
+        let canary = Some((NEXT, every));
+        let mut document = pair_document(DecodePick::AfterPrefill, canary, true);
+        let twin = document.profiles["decode"].clone();
+        document.profiles.insert("long-d".into(), twin);
+        let long = &mut document.bindings[0].profiles;
+        long.insert("decode".to_owned(), "long-d".to_owned());
+        pair_router_started(&pair_config(document, false), &stages)
     };
     assert_eq!(said_of_one_chat(started).await, DECIDED_TWICE);
 }
