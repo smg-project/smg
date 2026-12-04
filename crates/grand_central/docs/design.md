@@ -320,7 +320,7 @@ A pair's first decision finds its binding by the request's facts, as a single re
 So does an encode request's decision, which places its items and its pair under that one binding.
 
 The document's check holds the bindings one model's requests can take to one plan.
-Under a plan of several sides it holds them to one overload block too, under the `epd` plan to one set of labels, and a pair's canaries to one decode profile.
+Under a plan of several sides it holds them to one overload block too, and under the `epd` plan to one set of labels.
 A binding that differs is refused by the differing field's path, with the binding it differs from.
 
 Under either plan the decode profiles of two bindings that name no canary may differ.
@@ -350,8 +350,10 @@ A `pd-pair` binding's `canary` stands beside such a field.
 Each binding's canary takes its own pairs at their first decision.
 A later decode follows what its pair says.
 A pair a canary took reads the canary of the binding its own request finds, and that binding's own decode profile where it names none.
-So those bindings name one decode profile for such a pair, and a canary names another than their own only where each of them names it.
-Beside a canary two such bindings name one decode profile of their own too: a canary's pair is labelled by the first of them.
+The canaries of two such bindings may name a decode profile each: a later decode of such a pair runs the canary's profile of the binding its own call's request finds.
+A call that states the facts its pair's first decision read finds that decision's binding, and so the canary that took the pair.
+Such a pair's decode side is labelled by the decode profile of the canary of the binding its request takes.
+Beside a canary two such bindings still name one decode profile of their own.
 The engine's own two decode entries hold no pair: they find their binding by the later call's request and ask its canary again.
 
 Every host refuses these things beside such a field, on a binding of either plan.
@@ -5148,7 +5150,7 @@ It is bounded by the tree's size bound and the time between two eviction passes.
   built under the `pd-pair` plan and the `epd` plan too, by any of those fields in a host's own process and through a served controller, where the bindings one model's requests can take state one plan and one overload block, under the `epd` plan one set of labels too, and no side of the plan reads who holds a prompt or a hash ring;
   two bindings of either plan that name no canary may name a decode profile each, two `epd` bindings may name an encode profile each, an `epd` binding may say `override: allowed`, and a `pd-pair` binding may say it in a document whose `pd-pair` bindings name no canary;
   two `pd-pair` bindings may list labels of their own, and each of a pair's decisions holds its sides to the labels of its request's own binding;
-  a `pd-pair` binding's `canary` stands there, where those bindings name one decode profile of their own and one for a canary's pairs, a binding that names no canary its own;
+  a `pd-pair` binding's `canary` stands there, where those bindings name one decode profile of their own, and their canaries may name a decode profile each: a later decode of a canary's pair runs the canary's of the binding its own call's request finds;
   not built: a routing key or a shadow on a binding of such a plan there, a `canary` on an `epd` binding there, `override: allowed` on a `pd-pair` binding beside a pair's canary, and a decode profile chosen by the request beside a canary;
   a document that states such a field beside one of those is refused as not in this build, by the path of what stands beside it;
   a sessions rule stands beside such a field on a binding of one profile, on one of the `pd-pair` plan and on one of the `epd` plan;
@@ -5177,7 +5179,7 @@ It is bounded by the tree's size bound and the time between two eviction passes.
   where the canary names none, each item's encoder runs the binding's own encode profile, whichever profile decides the pair;
   such a pair's decode byte says that the canary decided it (`DecodePlacing::under_canary`), and its placement labels each side by the profile that ran it;
   a side's canary profile may hold a plugin stage, asked for the pairs the canary takes, over that side's workers;
-  refused by the field's own path: `tenants` over a catalog that does not say so, one `profile` under a pair's plan, an `epd` binding's canary in a document that matches by a fact of the request, a canary's decode profile chosen by a fact of the request (the pair bindings one model's requests can take name one for a canary's pairs, a binding that names no canary its own), a pair's canary over a catalog that does not say the word of a later decode, as the stock table is, and a canary profile that would be named affinity rows of its own;
+  refused by the field's own path: `tenants` over a catalog that does not say so, one `profile` under a pair's plan, an `epd` binding's canary in a document that matches by a fact of the request, a pair's canary over a catalog that does not say the word of a later decode, as the stock table is, and a canary profile that would be named affinity rows of its own;
   the canary profile of a binding of one profile may read a hash ring by a place of its own, where no ring is lent and in a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`): a request the canary takes is stated that profile's places on the lent ring, in the place of the binding's own;
   such a ring place stays refused by the canary's path on a pair's side, in a document that matches by a fact of the request, and under a lender whose requests a maker of its own makes
 

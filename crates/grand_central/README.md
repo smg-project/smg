@@ -252,8 +252,6 @@ It still calls the policy spec "the policy document".
 
 - Labels chosen by the request under `epd`.
 
-- A canary's decode profile chosen by the request.
-
 - In the standalone service, two profiles with `prefix-affinity` or `warmup-slice` for one model beside such a match, where both read rows of their own.
 
 - A routing key, a shadow or the `consistent-hash` profile on a `pd-pair` or an `epd` binding beside such a match.

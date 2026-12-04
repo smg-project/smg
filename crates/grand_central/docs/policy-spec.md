@@ -1993,16 +1993,18 @@ A canary can stand in a spec that [matches on a fact of the request](#what-a-mat
 - A pair's later decode follows its pair, and its own request may find another binding.
   A pair a canary took is decided there by that binding's canary, and by its own decode profile where it names none.
 
-- So the `pd-pair` bindings that can take one model's requests name one decode profile for such a pair.
-  A canary that leaves its decode side out names its binding's own, and so does a binding that names no canary.
+- The canaries of the `pd-pair` bindings that can take one model's requests may name a decode profile each.
+  A canary that leaves its decode side out names its binding's own.
 
-- Beside a canary two such bindings name one `profiles.decode` of their own too.
+- A later call that states the facts of the pair's first decision finds that decision's binding.
+  So it runs the decode profile of the canary that took the pair.
+
+- Such a pair's decode side is labelled by the decode profile of the canary of the binding its request takes.
+
+- Beside a canary two such bindings still name one `profiles.decode` of their own.
   One that differs is refused at `profiles.decode`, with the binding it differs from.
 
-- A canary names another decode profile only where each of those bindings names a canary with it.
-  One that differs is refused at `canary.profiles.decode`, with the binding it differs from.
-
-- The canaries differ freely in their prefill profile and in what they take.
+- The canaries differ freely in their profiles and in what they take.
 
 - An `epd` binding of such a spec names no canary yet.
   The validator refuses it at `canary`.
@@ -2144,7 +2146,10 @@ A `pd-pair` or an `epd` binding names its canary's profiles by side, as in `cana
   A host that states other facts at the later call may meet another binding's canary.
 
 - A road that holds the pair asks no canary there.
-  Its pair reads the one decode profile those bindings name for a canary's pair, whatever its later call states.
+  A pair a canary took runs the canary's decode profile of the binding its later call's facts find, and that binding's own where it names no canary.
+
+- The canaries of those bindings may name a decode profile each.
+  So a later call that states the facts of the pair's first decision runs the decode profile of the canary that took the pair.
 
 - Each side's canary profile is held to the rules of what a canary profile reads, against the binding's profile of that side.
 
