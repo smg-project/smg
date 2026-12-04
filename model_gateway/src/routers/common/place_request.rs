@@ -248,13 +248,6 @@ pub(crate) fn stating<'a>(
 /// ([`should_forward_request_header`](super::header_utils::should_forward_request_header)).
 pub(crate) static PROFILE_HEADER: HeaderName = HeaderName::from_static("x-smg-policy-profile");
 
-/// The most bytes of a profile's name this gateway hands the engine: what
-/// the engine's contract takes of a name its controller is asked with.
-const LONGEST_PROFILE_NAME: usize = 256;
-
-/// What a longer name is handed as: one byte that no profile's name holds.
-const NO_PROFILES_NAME: &[u8] = &[0xFF];
-
 /// The profile a request names: the bytes of its [`PROFILE_HEADER`], whole,
 /// as its client wrote them, and no bytes where it states none. The engine
 /// places the request under that profile where its binding says
@@ -262,26 +255,17 @@ const NO_PROFILES_NAME: &[u8] = &[0xFF];
 /// and where the gateway asks its controller
 /// ([`InProcess::place_asked_overriding`]).
 ///
-/// The header is read under a spec in force that lets a request name its
-/// profile, and under no other ([`InProcess::takes_profile_names`]): a
-/// request pays one test of the engine's word there, and names nothing. A
+/// The engine reads the header, by the name this gateway gives it
+/// ([`InProcess::named_profile`]): under a spec in force that lets a
+/// request name its profile, and under no other. A value longer than the
+/// engine's contract takes is the name of no profile there, so this
+/// gateway's own engine and its controller answer such a request alike. A
 /// classic placement never makes the call.
-///
-/// A value over [`LONGEST_PROFILE_NAME`] bytes is the name of no profile:
-/// it is handed as [`NO_PROFILES_NAME`], which is none either. So such a
-/// request is answered alike by this gateway's own engine and by its
-/// controller, whose frame takes no longer name: declined under a binding
-/// that says the word, and placed by its binding's own profile under one
-/// that does not.
 #[inline]
 #[must_use]
 pub(crate) fn named_profile<'a>(engine: &InProcess, headers: Option<&'a HeaderMap>) -> &'a [u8] {
-    let read = headers.filter(|_| engine.takes_profile_names());
-    match read.and_then(|headers| headers.get(&PROFILE_HEADER)) {
-        None => &[],
-        Some(name) if name.len() > LONGEST_PROFILE_NAME => NO_PROFILES_NAME,
-        Some(name) => name.as_bytes(),
-    }
+    let read = headers.map(|headers| engine.named_profile(headers, &PROFILE_HEADER));
+    read.unwrap_or_default()
 }
 
 /// The workers at the engines a request's failed attempts were sent to,

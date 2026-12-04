@@ -267,8 +267,9 @@ A host that asks a controller hands the name with `InProcess::place_asked_overri
 The frame states it (`DecideRequest.named_profile`) over a session of protocol 3.
 A pair's decode call states it again, by the number its placement kept.
 The controller decides a named frame under the document its engine holds for the name.
-An SMG gateway reads the name from the request header `x-smg-policy-profile`.
-It reads the header under a document that says the word, and under no other (`InProcess::takes_profile_names`).
+A host reads the name from a header of its own naming by one call of the engine (`InProcess::named_profile`): an SMG gateway names the request header `x-smg-policy-profile`.
+The call reads the header under a document that says the word, and under no other (`InProcess::takes_profile_names`).
+It hands a value longer than a frame carries on as the name of no profile, so the host's own engine and its controller answer such a request alike.
 A named request reads what its profile reads.
 So for such a binding the engine's `needs_for`, `needs_for_phase` and `needs_rows` hold every profile's needs.
 Under a document a binding of which states a fact of the request, the binding a name stands in is the one that takes the request.

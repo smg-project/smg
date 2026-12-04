@@ -188,6 +188,13 @@ pub const POLICY_FAULTS_HELP: &str = "Panics Grand Central held under its own ca
 /// the upkeep that panicked ([`InProcess::upkeep_faults`]).
 pub const POLICY_FAULT_KINDS: [&str; 3] = ["decision", "event", "upkeep"];
 
+/// The longest name of a profile that a request names, in bytes: what a
+/// frame states of it (`DecideRequest.named_profile`). A document bounds
+/// no profile's name, so the contract does. The frame's range reads the
+/// bound here, and so does the read of the name a host's header states
+/// ([`InProcess::named_profile`]).
+pub(crate) const MAX_NAMED_PROFILE: usize = 256;
+
 /// The engine that decides in its host's own process.
 ///
 /// Built once, at the gateway's start, from the document in force then. It
@@ -1002,10 +1009,49 @@ impl InProcess {
     /// the name its client states for a request under such a document, and
     /// under no other: where no binding says the word,
     /// [`Self::place_overriding`] ignores every name. One load, and the
-    /// word turns where [`Self::pairing`] turns.
+    /// word turns where [`Self::pairing`] turns. One call reads the name
+    /// so, by the header a host names ([`Self::named_profile`]).
     #[must_use]
     pub fn takes_profile_names(&self) -> bool {
         document::names_of(self.words.load(Ordering::Acquire))
+    }
+
+    /// The profile a request names in the header its host names: the bytes
+    /// of that header's value, whole, as its client wrote them, and no
+    /// bytes where the request states none. `header` is the host's own
+    /// word: the engine names no header. A host hands the answer to the
+    /// call that places the request ([`Self::place_overriding`], or
+    /// `InProcess::place_asked_overriding` where it asks a controller).
+    ///
+    /// The header is read under a document in force that lets a request
+    /// name its profile, and under no other
+    /// ([`Self::takes_profile_names`]): a request pays one test of that
+    /// word there, and names nothing.
+    ///
+    /// A value longer than a frame carries, 256 bytes, is the name of no
+    /// profile: it is handed on as one byte that no profile's name holds.
+    /// So such a request is answered alike by this engine and by a
+    /// controller its host asks: declined under a binding that says
+    /// `override: allowed`, and placed by its binding's own profile under
+    /// one that does not. A host that reads the name here never reaches
+    /// the asked call's rule for a longer name.
+    #[must_use]
+    pub fn named_profile<'a>(
+        &self,
+        headers: &'a dyn place::HeaderRead,
+        header: &http::HeaderName,
+    ) -> &'a [u8] {
+        // A document writes a profile's name as text: no name holds this
+        // byte.
+        const NO_PROFILE: &[u8] = &[0xFF];
+        if !self.takes_profile_names() {
+            return &[];
+        }
+        match headers.header_by(header) {
+            None => &[],
+            Some(name) if name.len() > MAX_NAMED_PROFILE => NO_PROFILE,
+            Some(name) => name,
+        }
     }
 
     /// Whether some decision of one of `phases` places by a ring under the
