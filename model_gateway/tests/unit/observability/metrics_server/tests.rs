@@ -33,7 +33,10 @@ async fn scraped_around(
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let _guard = metrics::set_default_local_recorder(&recorder);
     let (handle, host) = (recorder.handle(), "127.0.0.1".to_string());
-    let (addr, _server) = start_metrics_server(handle, host, 0, engine).await.unwrap();
+    let (addr, _server) =
+        start_metrics_server(handle, host, 0, engine, ConnectionTimeouts::disabled())
+            .await
+            .unwrap();
     let url = format!("http://{addr}/metrics");
     let mut scrapes = Vec::new();
     let mut steps = steps.iter_mut();
@@ -253,9 +256,15 @@ async fn ipv6_host_binds_ipv6_with_or_without_brackets() {
         .build_recorder()
         .handle();
     for host in ["[::1]", "::1"] {
-        let (addr, _server) = start_metrics_server(handle.clone(), host.to_string(), 0, None)
-            .await
-            .unwrap();
+        let (addr, _server) = start_metrics_server(
+            handle.clone(),
+            host.to_string(),
+            0,
+            None,
+            ConnectionTimeouts::disabled(),
+        )
+        .await
+        .unwrap();
         assert!(addr.ip().is_ipv6(), "host {host} bound {addr}");
         let resp = http_client()
             .get(format!("http://{addr}/metrics"))
@@ -271,9 +280,15 @@ async fn unparsable_host_is_an_error_not_an_ipv4_fallback() {
     let handle = metrics_exporter_prometheus::PrometheusBuilder::new()
         .build_recorder()
         .handle();
-    let err = start_metrics_server(handle, "metrics-host".to_string(), 0, None)
-        .await
-        .unwrap_err();
+    let err = start_metrics_server(
+        handle,
+        "metrics-host".to_string(),
+        0,
+        None,
+        ConnectionTimeouts::disabled(),
+    )
+    .await
+    .unwrap_err();
     assert!(
         err.contains("invalid bind host 'metrics-host'"),
         "got: {err}"
@@ -296,9 +311,15 @@ async fn port_zero_binds_ephemeral_and_serves_metrics() {
     let handle = metrics_exporter_prometheus::PrometheusBuilder::new()
         .build_recorder()
         .handle();
-    let (addr, _server) = start_metrics_server(handle, "127.0.0.1".to_string(), 0, None)
-        .await
-        .unwrap();
+    let (addr, _server) = start_metrics_server(
+        handle,
+        "127.0.0.1".to_string(),
+        0,
+        None,
+        ConnectionTimeouts::disabled(),
+    )
+    .await
+    .unwrap();
     assert_ne!(addr.port(), 0);
 
     let resp = http_client()
@@ -319,8 +340,50 @@ async fn busy_port_returns_error_instead_of_panicking() {
     let handle = metrics_exporter_prometheus::PrometheusBuilder::new()
         .build_recorder()
         .handle();
-    let err = start_metrics_server(handle, "127.0.0.1".to_string(), busy.port(), None)
-        .await
-        .unwrap_err();
+    let err = start_metrics_server(
+        handle,
+        "127.0.0.1".to_string(),
+        busy.port(),
+        None,
+        ConnectionTimeouts::disabled(),
+    )
+    .await
+    .unwrap_err();
     assert!(err.contains("failed to bind metrics server"), "got: {err}");
+}
+
+/// The metrics and the probe listener end a connection that sends no
+/// request at the header read bound, as the data listener does.
+#[tokio::test]
+async fn side_listeners_end_a_connection_that_sends_no_request() {
+    use tokio::io::AsyncReadExt;
+
+    use crate::{
+        observability::inflight_tracker::InFlightRequestTracker,
+        server::health::{start_probe_listener, ProbeState},
+    };
+
+    let timeouts = ConnectionTimeouts {
+        header_read: Some(Duration::from_millis(200)),
+        idle: None,
+    };
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let host = "127.0.0.1".to_string();
+    let (metrics_addr, _server) = start_metrics_server(recorder.handle(), host, 0, None, timeouts)
+        .await
+        .unwrap();
+    let state = ProbeState::new(InFlightRequestTracker::new());
+    let probe_addr = start_probe_listener("127.0.0.1", 0, state, timeouts).unwrap();
+    for addr in [metrics_addr, probe_addr] {
+        let mut silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 1024];
+        let ended = tokio::time::timeout(Duration::from_secs(10), async {
+            while matches!(silent.read(&mut buf).await, Ok(n) if n > 0) {}
+        })
+        .await;
+        assert!(
+            ended.is_ok(),
+            "{addr}: a connection that sent nothing is still open"
+        );
+    }
 }

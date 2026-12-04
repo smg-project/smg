@@ -11,9 +11,12 @@
 
 use std::collections::BTreeSet;
 
-use smg::observability::{
-    metrics::{metrics_labels, Metrics},
-    metrics_server::start_metrics_server,
+use smg::{
+    observability::{
+        metrics::{metrics_labels, Metrics},
+        metrics_server::start_metrics_server,
+    },
+    server::connection_timeouts::ConnectionTimeouts,
 };
 use smg_worker::metrics::writers::{Metrics as WorkerMetrics, WorkerHandles};
 
@@ -32,9 +35,15 @@ fn families(body: &str, marker: &str) -> BTreeSet<String> {
 #[tokio::test]
 async fn every_smg_family_has_help_text() {
     let handle = recorder();
-    let (addr, _server) = start_metrics_server(handle, "127.0.0.1".to_string(), 0, None)
-        .await
-        .expect("metrics server binds an ephemeral port");
+    let (addr, _server) = start_metrics_server(
+        handle,
+        "127.0.0.1".to_string(),
+        0,
+        None,
+        ConnectionTimeouts::disabled(),
+    )
+    .await
+    .expect("metrics server binds an ephemeral port");
 
     // One family per layer: router, policy, PD, worker protection, retry,
     // circuit breaker, KV events. The tokenizer families are recorded by the
