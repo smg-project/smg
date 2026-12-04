@@ -10,7 +10,10 @@
 //! decision and at a decode decided again.
 
 use super::*;
-use crate::{document::spec::Bounds, engine::view::fingerprint};
+use crate::{
+    document::spec::Bounds,
+    engine::{framework::Engine, view::fingerprint},
+};
 
 /// A prompt the document's first binding takes, and one it leaves to the
 /// others.
@@ -393,6 +396,151 @@ fn a_fact_of_the_request_chooses_an_encode_requests_encode_profile() {
     }
     let long: Vec<usize> = (0..4).map(|_| placed(LONG)[0]).collect();
     assert!(long.contains(&0) && long.contains(&1), "{long:?}");
+}
+
+/// The encode document of [`fewest`], its decode picked after its prefill,
+/// stated by two bindings. A prompt of eight token ids or more is placed
+/// under the first, which holds its workers to those that carry
+/// `tier=gold`. Every other request is placed under the second, which
+/// lists no label. The host's catalog says that it holds a binding's
+/// labels.
+fn gold_for_long_prompts() -> &'static InProcess {
+    let mut document = fewest(DecodePick::AfterPrefill);
+    document.generation = 1;
+    document.view.labels = vec!["tier=gold".to_owned()];
+    let mut long = document.bindings[0].clone();
+    long.matcher.prompt_tokens = Some(Bounds {
+        min: Some(8),
+        max: None,
+    });
+    long.matcher.labels = vec!["tier=gold".to_owned()];
+    document.bindings.insert(0, long);
+    let catalog = StageRegistry::builtin().holding_labels();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    hosted(InProcess::new(applied.expect("the document validates")))
+}
+
+/// A fact of the request chooses the labels an encode request's three
+/// lists are held to: those of the binding its request takes. Here the
+/// second prefill carries the label, the first decode and the second
+/// encoder, and each of the three holds a request: the fewest requests
+/// name the other worker of each list. A long prompt's request is placed
+/// on the three that carry the label all the same, and one with no item on
+/// the pair of them. The short prompts' binding lists no label: their
+/// request takes the worker of each list that holds no request.
+#[test]
+fn a_fact_of_the_request_chooses_the_labels_an_encode_requests_lists_are_held_to() {
+    let engine = gold_for_long_prompts();
+    // Prefill 1 carries the label, decode 0 and encoder 1.
+    let carrying: [(usize, usize); 3] = [(0, 1), (1, 0), (2, 1)];
+    let three = named::gold_lists([&[false, true], &[true, false], &[false, true]]);
+    let said: Said<'_> = (&[PLAIN; 2], &[1; 2]);
+    let keys = [Identity::plain("item-a")];
+    for (list, place) in carrying {
+        three.workers[list][place].increment_load();
+    }
+    let placed = |tokens: &'static [u32], carries: bool| {
+        let items = EncodeItems {
+            keys: if carries { &keys } else { &[] },
+            ..EncodeItems::default()
+        };
+        let request = PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(tokens),
+                ..Prompt::NONE
+            },
+            ..asking(three.lists(said), items)
+        };
+        let placement = engine.place(&request).expect("a placement");
+        three.places(&placement)
+    };
+    assert_eq!(placed(LONG, true), (1, 0, vec![1]));
+    assert_eq!(placed(LONG, false), (1, 0, vec![]));
+    assert_eq!(placed(SHORT, true), (0, 1, vec![0]));
+    assert_eq!(placed(SHORT, false), (0, 1, vec![]));
+    for (list, place) in carrying {
+        three.workers[list][place].decrement_load();
+    }
+}
+
+/// An encode request's decode decided again is held to the labels of the
+/// binding its own call's request takes, as a pair's is. Here the prefill
+/// and the encoder carry the label, and the first decode, which holds a
+/// request at each decode call: the fewest requests name the second. A
+/// long prompt's request asked again with a short prompt takes the second
+/// decode: the short prompts' binding lists no label. A short prompt's
+/// request asked again with a long prompt takes the first: the long
+/// prompts' binding holds its decodes to the label.
+#[test]
+fn an_encode_requests_later_decode_is_held_to_the_labels_of_its_calls_binding() {
+    let engine = gold_for_long_prompts();
+    let three = named::gold_lists([&[true], &[true, false], &[true]]);
+    let said: Said<'_> = (&[PLAIN], &[1]);
+    let keys = [Identity::plain("item-a")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let sized = |tokens: &'static [u32]| PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(tokens),
+            ..Prompt::NONE
+        },
+        decode_again: true,
+        ..asking(three.lists(said), items)
+    };
+    let loaded = &three.workers[1][0];
+    for (first, again, decode) in [(LONG, SHORT, 1), (SHORT, LONG, 0)] {
+        let sizes = (first.len(), again.len());
+        let mut placement = engine.place(&sized(first)).expect("a placement");
+        placement.sent(Side::Prefill);
+        loaded.increment_load();
+        assert_eq!(placement.decode_again(&sized(again)), Ok(()), "{sizes:?}");
+        assert_eq!(three.places(&placement), (0, decode, vec![0]), "{sizes:?}");
+        loaded.decrement_load();
+    }
+}
+
+/// An encode request under a document one of whose `epd` bindings lists a
+/// label finds its binding ahead of the labels' road, and its decisions
+/// look nothing up. The pass looks it up there, for a long prompt's
+/// request, held to the workers that carry the label, and for a short
+/// one's, held to none. The engine's pass over the items and the pair's
+/// decision inside it take that binding by the word the pass lent, and
+/// neither runs the table's lookup. The word spares those lookups and no
+/// other. The pass's test of whether its rows rest finds the binding
+/// itself where a document's bindings differ in that word: this document
+/// holds no such bindings, and the count here reads the decisions'
+/// lookups alone.
+#[test]
+fn an_encode_request_beside_a_labelled_binding_finds_its_binding_once() {
+    let engine = gold_for_long_prompts();
+    let three = named::gold_lists([&[true, true], &[true, true], &[true, true]]);
+    let said: Said<'_> = (&[PLAIN; 2], &[1; 2]);
+    let keys = [Identity::plain("item-a")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    for tokens in [LONG, SHORT] {
+        let size = tokens.len();
+        let request = PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(tokens),
+                ..Prompt::NONE
+            },
+            ..asking(three.lists(said), items)
+        };
+        Engine::resolved_how();
+        for _ in 0..4 {
+            engine.place(&request).expect("a placement");
+        }
+        let (lent, found) = Engine::resolved_how();
+        assert!(
+            lent >= 8 && found == 0,
+            "{size} token ids: {lent} by the word, {found} by the table"
+        );
+    }
 }
 
 /// A sessions rule that reads a session's key in `x-talk`, and one that

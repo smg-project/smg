@@ -144,32 +144,38 @@ fn a_models_epd_bindings_state_one_plan_and_one_overload_block() {
     assert!(validated.is_ok(), "{apart}: {:?}", validated.err());
 }
 
-/// A model's `epd` bindings list their labels alike, where two bindings of
-/// a pair list their own: the labels an encode request is held to are
-/// asked of its model, ahead of its request's facts. Two that list the same
-/// labels in another order are alike. A later binding that lists others, or
-/// none, is refused by the field's path, in words that name the `epd` plan.
+/// A model's `epd` bindings list labels of their own, as two bindings of a
+/// pair do: an encode request's pass holds its three lists to the labels of
+/// its request's own binding, so the labels are asked of no model ahead of
+/// a request's facts. A later binding lists the same labels in another
+/// order, others, or none, and the mask an encode request is held to is
+/// that of the binding it takes. One of a model no binding names is held to
+/// none.
 #[cfg(feature = "in-process")]
 #[test]
-fn a_models_epd_bindings_list_their_labels_alike() {
+fn a_models_epd_bindings_list_labels_of_their_own() {
     let holding = StageRegistry::builtin().holding_labels();
-    let refused = |bindings: &str| {
+    let checked = |bindings: &str| {
         let mut document = document(bindings);
         document.view.labels = vec!["tier=gold".to_owned(), "zone=a".to_owned()];
-        document.validate_in(&holding, &[]).err()
+        document.validate_in(&holding, &[])
     };
-    let sized = concat!(
+    let long = concat!(
         r#""match":{"model":"m","prompt_tokens":{"min":4096},"#,
         r#""labels":["tier=gold","zone=a"]}"#
     );
     let rest = |labels: &str| format!(r#"{{"match":{{"model":"m"{labels}}},{EPD}}}"#);
-    let alike = rest(r#","labels":["zone=a","tier=gold"]"#);
-    assert_eq!(refused(&format!("{{{sized},{EPD}}},{alike}")), None);
-    let what = "labels chosen by a fact of the request under the epd plan";
-    for later in [rest(""), rest(r#","labels":["tier=gold"]"#)] {
-        let bindings = format!("{{{sized},{EPD}}},{later}");
-        let differs = differs("bindings[1].match.labels", what, 0);
-        assert_eq!(refused(&bindings), Some(differs), "{later}");
+    for (later, mask) in [
+        (rest(r#","labels":["zone=a","tier=gold"]"#), 0b11),
+        (rest(r#","labels":["tier=gold"]"#), 0b01),
+        (rest(""), 0),
+    ] {
+        let bindings = format!("{{{long},{EPD}}},{later}");
+        let engine = checked(&bindings);
+        let engine = engine.unwrap_or_else(|refused| panic!("{later}: {refused}"));
+        let held = |model, tokens| engine.pair_labels_lent(&sized(model, tokens), &mut None);
+        assert_eq!([held("m", 4096), held("m", 4095)], [0b11, mask], "{later}");
+        assert_eq!(held("other", 4096), 0, "{later}");
     }
 }
 
@@ -496,11 +502,13 @@ fn an_encode_requests_shadow_word_is_its_requests_bindings() {
 
 /// A question of an `epd` model alone is answered by the first binding the
 /// model's requests can take, where those bindings answer it alike: whether
-/// a phase is a side of the plan, the decode profile, and what the model's
-/// encoders are fed. No one binding is the model's. What a host feeds each
-/// side is the union over the model's bindings, with the fact each one's
-/// field reads of a request. A binding of the encode phase listed ahead of
-/// the plan's leaves the encode phase the plan's encode side.
+/// a phase is a side of the plan, and here the decode profile and what the
+/// model's encoders are fed, since the two bindings name one decode profile
+/// and one encode profile. No one binding is the model's. What a host feeds
+/// each side is the union over the model's bindings, with the fact each
+/// one's field reads of a request: the case below holds it for two encode
+/// profiles. A binding of the encode phase listed ahead of the plan's
+/// leaves the encode phase the plan's encode side.
 #[test]
 fn a_question_of_an_epd_models_encode_side_is_answered_by_its_first_binding() {
     // `first` reads load reports: it picks the encoders of both bindings.

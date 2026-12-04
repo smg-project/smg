@@ -9163,9 +9163,11 @@ impl Engine {
     /// requests can take more than one binding: the answer is the union
     /// over those bindings, with what each field they state reads of a
     /// request. The pair bindings among them may name a decode profile
-    /// each: the decode answer then carries the needs of every one's. A
+    /// each, and under `epd` an encode profile each: the decode answer
+    /// and the encode answer then carry the needs of every one's. A
     /// pair's decision runs the decode profile of its request's own
-    /// binding, and reads no more than that profile reads.
+    /// binding, and an encode request's pass its encode profile: each
+    /// reads no more than that profile reads.
     ///
     /// Under a binding that says `override: allowed` the answer holds every
     /// profile's needs: a request of the binding reads what the profile it
@@ -9698,13 +9700,14 @@ impl Engine {
     /// one binding answers for the model: the answer is the union over
     /// the pair bindings its requests can take
     /// ([`Self::asked_pair_side`]). Those bindings may name a decode
-    /// profile each. A pair's decision runs the profile of its request's
-    /// own binding ([`Self::pair_entry_of`]), and a host that asks ahead
-    /// of a request is told what any of them reads. A decision whose own
-    /// profile reads less is handed more than it reads: a decode
-    /// worker's events, a prompt's overlap, the signal cells and the rows
-    /// of vetoes are made for the union. Bindings that name one decode
-    /// profile answer as one binding does.
+    /// profile each, and under `epd` an encode profile each. A pair's
+    /// decision runs the profile of its request's own binding
+    /// ([`Self::pair_entry_of`]), an encode request's pass too, and a
+    /// host that asks ahead of a request is told what any of them reads.
+    /// A decision whose own profile reads less is handed more than it
+    /// reads: a decode worker's events, a prompt's overlap, the signal
+    /// cells and the rows of vetoes are made for the union. Bindings that
+    /// name one profile for a side answer for it as one binding does.
     ///
     /// Under a pair binding that says `override: allowed` the decode side
     /// holds every profile's needs and marks: a pair that names its
@@ -9780,22 +9783,24 @@ impl Engine {
     /// that binding's plan pairs. Each of a pair's decisions runs under it:
     /// the first one, and a decode decided after its prefill. Under a
     /// document that states no request field it is [`Self::pair_entry`] of
-    /// the request's model.
+    /// the request's model. A pass that found the binding ahead of the
+    /// labels' road lends it, and the lookup then runs nothing
+    /// ([`Self::prefill_entry_of`]).
     #[inline(always)]
     fn pair_entry_of(&self, facts: &RequestFacts<'_>) -> Option<&Entry> {
-        self.entry_of(facts, Phase::Prefill).and_then(paired)
+        self.prefill_entry_of(facts).and_then(paired)
     }
 
     /// The pair binding that answers for `model` whatever a request of it
     /// states: the first binding its prefill lookup can take
     /// ([`Self::first_taker`]), where that binding's plan pairs. It answers
     /// for what a model's pair bindings state alike: the plan and the word
-    /// for a pool the overload veto empties, and under the `epd` plan the
-    /// labels. Their decode profiles may differ under either plan, and
-    /// their encode profiles under `epd`: no question of either is asked
-    /// of it ahead of a request ([`Self::pair_side`]). Under the `pd-pair`
-    /// plan their labels may differ too: a pair's decision is held to
-    /// those of its request's own binding. A decode decided after its
+    /// for a pool the overload veto empties. Their decode profiles may
+    /// differ under either plan, and their encode profiles under `epd`: no
+    /// question of either is asked of it ahead of a request
+    /// ([`Self::pair_side`]). Their labels may differ under either plan
+    /// too: a pair's decision and an encode request's pass are held to
+    /// those of the request's own binding. A decode decided after its
     /// prefill finds its request's own binding first
     /// ([`Self::pair_entry_of`]), and runs under this one where none of the
     /// model's pair bindings takes that request: its decode profile and its

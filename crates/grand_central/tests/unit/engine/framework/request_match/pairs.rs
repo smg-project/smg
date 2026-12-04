@@ -833,7 +833,7 @@ fn a_models_pair_bindings_list_labels_of_their_own() {
     ] {
         let engine = checked(&format!("{{{long},{PAIR}}},{later}"));
         let engine = engine.unwrap_or_else(|refused| panic!("{later}: {refused}"));
-        let held = |model, tokens| engine.pair_labels_of(&sized(model, tokens));
+        let held = |model, tokens| engine.pair_labels_lent(&sized(model, tokens), &mut None);
         assert_eq!([held("m", 4096), held("m", 4095)], [0b11, mask], "{later}");
         assert_eq!(held("other", 4096), 0, "{later}");
     }

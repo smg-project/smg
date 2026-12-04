@@ -972,23 +972,27 @@ fn the_profiles_of_one_admission_keep_one_tally_a_side() {
     );
 }
 
-/// Two bindings of the `pd-pair` plan that take requests of one model may
-/// list other labels: each of a pair's decisions holds its sides to the
-/// labels of its request's own binding. Beside an admission that is on
-/// they may not: the bindings of one admission read the same workers,
-/// under that plan as under one profile, and the later one is refused at
-/// its `admission`.
+/// Two bindings of a plan of several sides that take requests of one
+/// model may list other labels: each of a pair's decisions holds its
+/// sides to the labels of its request's own binding, and an encode
+/// request's holds its three lists to them. Beside an admission that is
+/// on they may not: the bindings of one admission read the same workers,
+/// under either plan as under one profile, and the later one is refused
+/// at its `admission`.
 #[cfg(feature = "in-process")]
 #[test]
 fn the_pair_bindings_of_one_admission_state_the_same_labels() {
     let catalog = StageRegistry::builtin().holding_labels();
-    let under = |admission: Option<&str>, later: &str| -> PolicySpec {
+    let under = |plan: &str, admission: Option<&str>, later: &str| -> PolicySpec {
         let pair = |matcher: Value| {
             let mut binding = json!({
                 "match": matcher,
-                "plan": "pd-pair",
+                "plan": plan,
                 "profiles": { "prefill": "p", "decode": "d" }
             });
+            if plan == "epd" {
+                binding["profiles"]["encode"] = json!("p");
+            }
             if let Some(name) = admission {
                 binding["admission"] = json!(name);
             }
@@ -1006,16 +1010,17 @@ fn the_pair_bindings_of_one_admission_state_the_same_labels() {
         written
     };
     let refused = |document: PolicySpec| document.validate_in(&catalog, &[]).err();
-    assert_eq!(refused(under(None, "zone")), None);
-    assert_eq!(refused(under(Some("held"), "tier")), None);
-    assert_eq!(
-        refused(under(Some("held"), "zone")),
-        Some(SpecError::NotAlikeInBuild {
+    for plan in ["pd-pair", "epd"] {
+        assert_eq!(refused(under(plan, None, "zone")), None, "{plan}");
+        assert_eq!(refused(under(plan, Some("held"), "tier")), None, "{plan}");
+        let other = refused(under(plan, Some("held"), "zone"));
+        let labels = SpecError::NotAlikeInBuild {
             path: "bindings[1].admission".to_owned(),
             what: OTHER_LABELS,
             other: 0,
-        })
-    );
+        };
+        assert_eq!(other, Some(labels), "{plan}");
+    }
 }
 
 /// The bindings of one admission that take requests of one model state

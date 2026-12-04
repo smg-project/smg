@@ -839,14 +839,13 @@ const SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
 /// What this build lacks on a binding of a plan of several sides in a
 /// document that matches by a fact of the request, as a refusal prints it
 /// behind the field's path ([`note_beside_request_match`]), with the words
-/// of an overload block and of labels that differ ([`check_pairs_alike`]).
-/// Each names the plan the binding states. A canary has a word under the
-/// `epd` plan alone: a binding of the `pd-pair` plan takes one. So have
-/// labels that differ: two bindings of the `pd-pair` plan list their own.
-/// A shadow has none: a binding of either plan names one by side, and a
-/// side's shadow has the two words of what its profile may not read.
-/// A profile a request names has a word under the `pd-pair` plan alone,
-/// said beside a pair's canary: a binding of the `epd` plan takes a name.
+/// of an overload block that differs ([`check_pairs_alike`]). Each names
+/// the plan the binding states. A canary has a word under the `epd` plan
+/// alone: a binding of the `pd-pair` plan takes one. A shadow has none:
+/// a binding of either plan names one by side, and a side's shadow has
+/// the two words of what its profile may not read. A profile a request
+/// names has a word under the `pd-pair` plan alone, said beside a pair's
+/// canary: a binding of the `epd` plan takes a name.
 struct UnderAPlan {
     routing_key: &'static str,
     holders: &'static str,
@@ -856,7 +855,6 @@ struct UnderAPlan {
     named_profile: Option<&'static str>,
     canary: Option<&'static str>,
     overload: &'static str,
-    labels: Option<&'static str>,
 }
 
 impl UnderAPlan {
@@ -869,7 +867,6 @@ impl UnderAPlan {
         named_profile: Some("a profile a request names on a binding of the pd-pair plan in a document that matches by a fact of the request"),
         canary: None,
         overload: "an overload block chosen by a fact of the request under the pd-pair plan",
-        labels: None,
     };
     const EPD: Self = Self {
         routing_key: "a routing key on a binding of the epd plan in a document that matches by a fact of the request",
@@ -880,7 +877,6 @@ impl UnderAPlan {
         named_profile: None,
         canary: Some("a canary on a binding of the epd plan in a document that matches by a fact of the request"),
         overload: "an overload block chosen by a fact of the request under the epd plan",
-        labels: Some("labels chosen by a fact of the request under the epd plan"),
     };
 
     /// The words for a binding of `plan`: none for the plan of one profile.
@@ -896,7 +892,7 @@ impl UnderAPlan {
 /// What this build lacks where the bindings one model's requests can take
 /// differ in a field beside a pair's plan ([`check_pairs_alike`]), as a
 /// refusal prints it behind the field's path. The words of an overload
-/// block and of labels name their plan ([`UnderAPlan`]).
+/// block name their plan ([`UnderAPlan`]).
 const PLAN_BY_REQUEST: &str = "a plan chosen by a fact of the request";
 const DECODE_PROFILE_BY_REQUEST: &str = "a decode profile chosen by a fact of the request";
 
@@ -1262,16 +1258,13 @@ fn check_holders_alike(
 /// Holds the bindings one request can be taken by to state alike what a
 /// host asks of a pair ahead of a request's facts, where a pair's plan
 /// stands among them ([`BesideAPair`]): one plan, and under a plan of
-/// several sides one overload block. Under the `epd` plan they state one
-/// set of labels (`match.labels`) too. Their decode profiles may differ
-/// under either plan. A model's pair bindings then differ in what their
-/// `match` asks of a request, in their prefill profile, in their sessions
-/// rule and in their canaries, and the first of them answers for each
-/// question they state alike. The encode profile is no such question
-/// either: what a host feeds a model's encoders ahead of a request is
-/// answered for each of them. The labels an encode request is held to are
-/// asked of the model too, ahead of the request's facts
-/// ([`Engine::pair_labels`]).
+/// several sides one overload block. Their decode profiles and their
+/// labels may differ under either plan, and their encode profiles under
+/// `epd`. A model's pair bindings then differ in what their `match` asks
+/// of a request, in their profiles, in their sessions rule and in their
+/// canaries, and the first of them answers for each question they state
+/// alike. The encode profile is no such question: what a host feeds a
+/// model's encoders ahead of a request is answered for each of them.
 ///
 /// Under either plan the decode profile is no such question, and
 /// two bindings that name no canary may name one each. Each of a pair's
@@ -1280,10 +1273,11 @@ fn check_holders_alike(
 /// answered for every binding its requests can take
 /// (`Engine::needs_for`).
 ///
-/// Under the `pd-pair` plan the labels are no such question either, and
-/// two such bindings may list labels of their own. Each of a pair's
-/// decisions holds its sides to the labels of its request's own binding
-/// (`Engine::pair_labels_of`). The bindings of one admission that is on
+/// The labels (`match.labels`) are no such question under either plan,
+/// and two such bindings may list labels of their own. Each of a pair's
+/// decisions holds its sides to the labels of its request's own binding,
+/// and an encode request's holds its three lists to them
+/// (`Engine::pair_labels_lent`). The bindings of one admission that is on
 /// list them alike all the same, by the admission's own check
 /// (`check_admissions_alike`).
 ///
@@ -1306,18 +1300,11 @@ fn check_holders_alike(
 /// the place of the earlier one. `specs` are the document's bindings,
 /// place for place with the built ones `beside` asks.
 ///
-/// Each binding's four words get one number, so one compare tells two
+/// Each binding's three words get one number, so one compare tells two
 /// bindings that state them alike. Two that differ are asked whether one
 /// request can be taken by both, and no list of them is kept. So a
 /// document of many bindings that ask is checked in little time.
 fn check_pairs_alike(specs: &[BindingSpec], beside: &BesideAPair<'_>) -> Result<(), SpecError> {
-    /// The labels a binding lists, whatever their order: a worker carries
-    /// every one.
-    fn labels(b: &BindingSpec) -> Vec<&str> {
-        let mut listed: Vec<&str> = b.matcher.labels.iter().map(String::as_str).collect();
-        listed.sort_unstable();
-        listed
-    }
     let overload = |b: &BindingSpec| b.overload.clone().unwrap_or_default();
     let mut stated = Vec::new();
     let mut numbers = Vec::with_capacity(specs.len());
@@ -1328,9 +1315,7 @@ fn check_pairs_alike(specs: &[BindingSpec], beside: &BesideAPair<'_>) -> Result<
         // none is asked beside one that names a canary, below.
         let canary = b.canary.is_some();
         let decode = b.profiles.get("decode");
-        // The `epd` plan's alone: two bindings of a pair list their own.
-        let listed = (plan == PlanName::Epd).then(|| labels(b));
-        let words = (plan, decode.filter(|_| canary), overload(b), listed);
+        let words = (plan, decode.filter(|_| canary), overload(b));
         let known = stated.iter().position(|kept| *kept == words);
         numbers.push(known.unwrap_or_else(|| {
             stated.push(words);
@@ -1370,14 +1355,6 @@ fn check_pairs_alike(specs: &[BindingSpec], beside: &BesideAPair<'_>) -> Result<
             if let Some(under) = UnderAPlan::of(plan) {
                 if overload(earlier) != overload(later) {
                     return differs(at.field("overload"), under.overload);
-                }
-                // The labels are the `epd` plan's to list alike: each of
-                // a pair's decisions holds its sides to the labels of its
-                // request's own binding.
-                let unlike = under.labels.filter(|_| labels(earlier) != labels(later));
-                if let Some(what) = unlike {
-                    let path = at.sub("match").field("labels");
-                    return differs(path, what);
                 }
             }
         }

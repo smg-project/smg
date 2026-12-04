@@ -11,7 +11,7 @@ use smg_worker::identity::basic::WorkerLoadGuard;
 use super::*;
 use crate::{
     document::spec::Bounds,
-    engine::view::fingerprint,
+    engine::{framework::Engine, view::fingerprint},
     tracking::{Placed, PlacedPair, Stated},
 };
 
@@ -462,6 +462,42 @@ fn a_decode_decided_again_is_held_to_the_labels_of_its_requests_binding() {
         assert_eq!(placement.decode_again(&sized(again)), Ok(()), "{sizes:?}");
         assert_eq!(lists.places(&placement), (0, decode), "{sizes:?}");
         loaded.decrement_load();
+    }
+}
+
+/// A pair under a document one of whose pair bindings lists a label finds
+/// its binding ahead of the labels' road, and its decisions look nothing
+/// up. The pass looks it up there, for a long prompt's pair, held to the
+/// workers that carry the label, and for a short one's, held to none. The
+/// pair's decision takes that binding by the word the pass lent, and runs
+/// the table's lookup at no decision. So does a decode asked again, by its
+/// own call's request. The word spares those lookups and no other. The
+/// pass's test of whether its rows rest finds the binding itself where a
+/// document's bindings differ in that word, and a pair's side shadows
+/// asked of the request find it by the table: this document holds
+/// neither, and the count here reads the decisions' lookups alone.
+#[test]
+fn a_pair_beside_a_labelled_binding_finds_its_binding_once() {
+    let engine = gold_for_long_prompts();
+    let lists = named::carrying([&[true, true], &[true, true]]);
+    let classes = lists.every();
+    for tokens in [LONG, SHORT] {
+        let size = tokens.len();
+        let pair = lists.under(&classes, &Open);
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
+        request.prompt.tokens = Some(tokens);
+        request.decode_again = true;
+        Engine::resolved_how();
+        for _ in 0..4 {
+            let mut placement = engine.place(&request).expect("a placement");
+            placement.sent(Side::Prefill);
+            assert_eq!(placement.decode_again(&request), Ok(()), "{size}");
+        }
+        let (lent, found) = Engine::resolved_how();
+        assert!(
+            lent >= 8 && found == 0,
+            "{size} token ids: {lent} by the word, {found} by the table"
+        );
     }
 }
 

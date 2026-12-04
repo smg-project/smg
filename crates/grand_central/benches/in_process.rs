@@ -95,9 +95,10 @@
 //! placing call (`--entry place`). Under any other cell, and by the
 //! host's own entry, the request is made. `0`, the
 //! default, lists none, and a run under an `N` over 0 says `N` on its
-//! row. A single request's cell and a pair's take the switch: on a pair's
-//! cell the first worker of each `N` of each of its two lists carries the
-//! label, and each side is held to those. `--labels-at K` has the
+//! row. A single request's cell, a pair's and an encode request's take the
+//! switch: on a pair's cell the first worker of each `N` of each of its two
+//! lists carries the label, and each side is held to those, and an encode
+//! request's cell does the same over its three lists. `--labels-at K` has the
 //! document's binding at `K`, counted from 0, list that label in the place
 //! of the cell's own: the cell's requests are then held to no label, under
 //! a document that holds one. A single request's cell alone takes that
