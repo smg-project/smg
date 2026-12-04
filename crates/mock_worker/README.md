@@ -59,7 +59,12 @@ stated as a text (an entry of the library's `Config::server_args` is always
 one) enter the scheduler map as a list where the text is a JSON array of
 strings (`["epoch-a","epoch-b"]`), the kind the gateway reads; any other
 text stays a text there, and the gateway makes no label of it. The
-encode role (`--worker-type encode`) is the three gRPC wires'. On the
+encode role (`--worker-type encode`) is the three gRPC wires'. On each of
+them an admitted request's media count in the admin API's
+`encode_references` by modality (`image`, `video`, `audio`), and
+`--encode-ms-per-item <ms>` holds its answer that long for each media
+reference it takes (default 0: no wait), so a bench of media processing
+holds a known encode cost per item. On the
 vLLM wire the worker advertises `ec_role` ec_producer behind `ec_connector`
 ECCPUConnector (a prefill worker on that wire advertises the consumer side),
 reads as vision-capable with a worker-side media processor (`mm_processor`
