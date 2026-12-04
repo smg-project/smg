@@ -237,7 +237,7 @@ It still calls the policy spec "the policy document".
 
 - An SMG gateway that presents a certificate of its own to a standalone service.
 
-- A match on a prompt size, a header, a tenant or a priority beside a `consistent-hash` scorer or a target source in a routing key.
+- A match on a prompt size, a header, a tenant or a priority beside a target source in a routing key, a second `consistent-hash` profile, or one without `prefix_tokens`.
 
 - Such a match beside a shadow profile with `prefix-affinity` or `warmup-slice`.
 
@@ -249,7 +249,7 @@ It still calls the policy spec "the policy document".
 
 - In the standalone service, two profiles with `prefix-affinity` or `warmup-slice` for one model beside such a match, where both read rows of their own.
 
-- A routing key or a shadow on a `pd-pair` or an `epd` binding beside such a match.
+- A routing key, a shadow or the `consistent-hash` profile on a `pd-pair` or an `epd` binding beside such a match.
 
 - An admission that is on in the standalone service: [the admission step](docs/admission.md) is the design.
 

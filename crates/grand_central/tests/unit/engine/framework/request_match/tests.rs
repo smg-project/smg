@@ -591,7 +591,7 @@ fn a_document_that_states_no_request_field_keeps_its_lookup() {
 
 /// What this build lacks beside a binding that matches by a fact of the
 /// request is refused by its own path, on whichever binding states it. A
-/// profile that reads a hash ring is refused, bound or not. Each of the
+/// profile that reads a hash ring has its own cases below. Each of the
 /// four request fields is such a match, a tenant and a band under a host
 /// that states them. A canary is taken beside such a match. One of one
 /// profile under a pair's plan is still refused by the canary's own word.
@@ -750,19 +750,241 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
     );
     assert!(ruled(sessions).validate().is_ok());
     assert!(ruled(sessions).validate_in(&by_binding, &[]).is_ok());
+}
 
-    // A profile that reads a hash ring, bound or not.
-    let mut ring = document(sized);
-    let hashing = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
-    let profile = hashing.profiles.into_values().next().expect("its profile");
-    ring.profiles.insert("ring".to_owned(), profile);
-    assert_eq!(
-        ring.validate().err(),
-        Some(SpecError::NotInBuild {
-            path: "profiles.ring".to_owned(),
-            what: "a hash ring in a document that matches by a fact of the request",
-        })
+/// The document of `bindings` with each of `profiles` beside its three: a
+/// name, and the stock preset whose profile stands under it.
+fn with_presets(bindings: &str, profiles: &[(&str, &str)]) -> PolicySpec {
+    let mut document = document(bindings);
+    for (name, preset) in profiles {
+        let preset = PolicySpec::preset(preset).expect("a built-in preset");
+        let profile = preset.profiles.into_values().next();
+        let profile = profile.expect("its profile");
+        document.profiles.insert((*name).to_owned(), profile);
+    }
+    document
+}
+
+/// What this build lacks in `document`, with its path, over `catalog`:
+/// `None` where the document validates.
+fn lacks_in(document: &PolicySpec, catalog: &StageRegistry) -> Option<(String, &'static str)> {
+    match document.validate_in(catalog, &[]) {
+        Ok(_) => None,
+        Err(SpecError::NotInBuild { path, what }) => Some((path, what)),
+        Err(other) => panic!("refused as {other:?}"),
+    }
+}
+
+/// A document that matches by a fact of the request holds one profile
+/// that reads a hash ring, where the ring places by a request's heads
+/// (`consistent-hash` with `prefix_tokens`), bound or not. A second in the
+/// names' order is refused by its own path, and so is one that places by
+/// the routing key's own text, each in its own words. The one profile
+/// stands beside one that reads who holds a prompt. A document that states
+/// no request field takes every one of them.
+#[test]
+fn one_profile_that_reads_a_ring_by_heads_stands_beside_a_request_match() {
+    const SECOND: &str =
+        "a second profile that reads a hash ring in a document that matches by a fact of the request";
+    const BY_KEY: &str = concat!(
+        "a hash ring that places by the routing key in a document that matches by a fact of ",
+        "the request"
     );
+    let stock = StageRegistry::builtin();
+    let lacks = |bindings: &str, profiles: &[(&str, &str)]| {
+        lacks_in(&with_presets(bindings, profiles), &stock)
+    };
+    let sized = r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"first"}"#;
+    let bound = format!(r#"{sized},{{"profile":"ring"}}"#);
+    let by_heads = ("ring", "prefix_hash");
+    assert_eq!(lacks(sized, &[by_heads]), None);
+    assert_eq!(lacks(&bound, &[by_heads]), None);
+    // A second by heads, bound or not, in the names' order.
+    let second = Some(("profiles.zone".to_owned(), SECOND));
+    assert_eq!(lacks(sized, &[by_heads, ("zone", "prefix_hash")]), second);
+    assert_eq!(lacks(&bound, &[by_heads, ("zone", "prefix_hash")]), second);
+    // One that places by the routing key's text: alone, behind the one by
+    // heads and ahead of it. It counts for no second.
+    let plain = |name: &str| Some((format!("profiles.{name}"), BY_KEY));
+    assert_eq!(
+        lacks(sized, &[("ring", "consistent_hashing")]),
+        plain("ring")
+    );
+    let behind = [by_heads, ("zone", "consistent_hashing")];
+    assert_eq!(lacks(&bound, &behind), plain("zone"));
+    let ahead = [("key", "consistent_hashing"), by_heads];
+    assert_eq!(lacks(&bound, &ahead), plain("key"));
+    // A shadow's profile counts: the one may be a binding's shadow, and a
+    // second beside it is refused.
+    let shadowed = format!(r#"{},"shadow":"ring"}}"#, &sized[..sized.len() - 1]);
+    assert_eq!(lacks(&shadowed, &[by_heads]), None);
+    assert_eq!(
+        lacks(&shadowed, &[by_heads, ("zone", "prefix_hash")]),
+        second
+    );
+    // Beside a profile that reads who holds a prompt.
+    assert_eq!(lacks(&bound, &[by_heads, ("aware", "cache_aware")]), None);
+    // A document that states no request field.
+    let every = [
+        by_heads,
+        ("zone", "prefix_hash"),
+        ("key", "consistent_hashing"),
+    ];
+    assert_eq!(lacks(r#"{"profile":"first"}"#, &every), None);
+}
+
+/// A pair's side that names the profile that reads a hash ring is refused
+/// beside a match on the request, by the side's own path: the binding's
+/// own side, and its canary's. What answers for a model's place on a lent
+/// ring answers for a binding of one profile. The catalog is one that
+/// takes a pair's canary beside such a match, so the canary's side is
+/// refused where the canary itself stands.
+#[test]
+fn a_pairs_side_that_reads_a_ring_is_refused_beside_a_request_match() {
+    const SIDE: &str =
+        "a pair's side whose profile reads a hash ring in a document that matches by a fact of the request";
+    let says = StageRegistry::builtin().following_first_decisions();
+    let lacks = |bindings: &str| {
+        let document = with_presets(bindings, &[("ring", "prefix_hash")]);
+        lacks_in(&document, &says)
+    };
+    let sized = |sides: &str, more: &str| {
+        format!(
+            r#"{{"match":{{"model":"m","prompt_tokens":{{"min":1}}}},"plan":"pd-pair",
+                "profiles":{{{sides}}}{more}}},
+               {{"plan":"pd-pair","profiles":{{{sides}}}}}"#
+        )
+    };
+    // No side reads the ring: the pair stands beside the size.
+    let plain = r#""prefill":"second","decode":"third""#;
+    assert_eq!(lacks(&sized(plain, "")), None);
+    // The binding's own sides, each.
+    for (sides, side) in [
+        (r#""prefill":"ring","decode":"third""#, "prefill"),
+        (r#""prefill":"second","decode":"ring""#, "decode"),
+    ] {
+        let refused = Some((format!("bindings[0].profiles.{side}"), SIDE));
+        assert_eq!(lacks(&sized(sides, "")), refused, "{side}");
+    }
+    // Its canary's side, where the canary itself stands.
+    let canary = r#","canary":{"profiles":{"decode":"ring"},"percent":5}"#;
+    let refused = Some(("bindings[0].canary.profiles.decode".to_owned(), SIDE));
+    assert_eq!(lacks(&sized(plain, canary)), refused);
+}
+
+/// A side of an `epd` binding that names that profile is refused beside a
+/// match on the request too, by the side's own path and in words that name
+/// its plan: the encode side, the prefill's and the decode's.
+#[test]
+fn an_epd_bindings_side_that_reads_a_ring_is_refused_beside_a_request_match() {
+    const SIDE: &str =
+        "a side of the epd plan whose profile reads a hash ring in a document that matches by a fact of the request";
+    let says = StageRegistry::builtin().following_first_decisions();
+    let lacks = |bindings: &str| {
+        let document = with_presets(bindings, &[("ring", "prefix_hash")]);
+        lacks_in(&document, &says)
+    };
+    let sized = |sides: &str| {
+        format!(
+            r#"{{"match":{{"model":"m","prompt_tokens":{{"min":1}}}},"plan":"epd",
+                "profiles":{{{sides}}}}},
+               {{"plan":"epd","profiles":{{{sides}}}}}"#
+        )
+    };
+    // No side reads the ring: the plan stands beside the size.
+    let plain = r#""encode":"first","prefill":"second","decode":"third""#;
+    assert_eq!(lacks(&sized(plain)), None);
+    for (sides, side) in [
+        (
+            r#""encode":"ring","prefill":"second","decode":"third""#,
+            "encode",
+        ),
+        (
+            r#""encode":"first","prefill":"ring","decode":"third""#,
+            "prefill",
+        ),
+        (
+            r#""encode":"first","prefill":"second","decode":"ring""#,
+            "decode",
+        ),
+    ] {
+        let refused = Some((format!("bindings[0].profiles.{side}"), SIDE));
+        assert_eq!(lacks(&sized(sides)), refused, "{side}");
+    }
+}
+
+/// What answers for a matched model's place on a lent ring is the model's
+/// own: the rule of the one profile that reads a ring among the bindings
+/// its requests can take, whichever of them names it and whichever takes
+/// a request. So a host states every request of the model its heads'
+/// places, and a request another profile decides reads none. A matched
+/// model none of whose bindings reads the ring is stated none, and so is
+/// every matched model of a document that holds no such profile. The word
+/// of the routing key's own place is false for them all. A model one
+/// binding takes whole keeps its lookup.
+#[test]
+fn a_matched_model_is_stated_the_heads_of_its_one_ring_profile() {
+    let sized = |model: &str, long: &str, rest: &str| {
+        format!(
+            r#"{{"match":{{"model":"{model}","prompt_tokens":{{"min":4096}}}},"profile":"{long}"}},
+               {{"match":{{"model":"{model}"}},"profile":"{rest}"}}"#
+        )
+    };
+    let bindings = [
+        sized("ahead-*", "ring", "second"),
+        sized("behind-*", "second", "ring"),
+        sized("other-*", "first", "third"),
+        r#"{"match":{"model":"*"},"profile":"ring"}"#.to_owned(),
+    ];
+    let document = with_presets(&bindings.join(","), &[("ring", "prefix_hash")]);
+    let engine = document.validate().expect("the document validates");
+    let depth = |model: &str| {
+        let rule = engine.states_head_places(model, Phase::Single);
+        rule.map(|rule| rule.depth)
+    };
+    for model in ["ahead-1", "behind-1", "other-1", "whole-1"] {
+        assert!(!engine.states_key_place(model, Phase::Single), "{model}");
+    }
+    assert_eq!(depth("ahead-1"), Some(256));
+    assert_eq!(depth("behind-1"), Some(256));
+    assert_eq!(depth("other-1"), None);
+    assert_eq!(depth("whole-1"), Some(256));
+    // A document that holds no profile that reads a ring.
+    let none = engine_of(&sized("ahead-*", "first", "second"));
+    assert!(none.states_head_places("ahead-1", Phase::Single).is_none());
+}
+
+/// Over the catalog of a host that lends its ring, the one profile that
+/// reads a ring beside a request match is held to no block of the view,
+/// as under one binding: what makes a request states its heads' places for
+/// every request of the model. The stock catalog holds its depth to the
+/// blocks. Named as a shadow there, the profile is held to them over
+/// either catalog, as a shadow is under one binding.
+#[test]
+fn the_lent_ring_places_a_matched_models_one_ring_profile() {
+    let lending = StageRegistry::builtin().lending_rings();
+    let spec = |ahead: &str| -> PolicySpec {
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"block_size":512}},
+                "profiles":{{
+                  "plain":{{"filter":["healthy"],"pick":"random"}},
+                  "ring":{{"score":[{{"consistent-hash":{{"prefix_tokens":256}}}}],"pick":"best"}}}},
+                "bindings":[
+                  {{"match":{{"model":"m","prompt_tokens":{{"min":8}}}},{ahead}}},
+                  {{"profile":"plain"}}]}}"#
+        );
+        serde_json::from_str(&text).expect("a well-formed document")
+    };
+    let held = |document: &PolicySpec, catalog: &StageRegistry| {
+        let refusal = document.validate_in(catalog, &[]).err();
+        refusal.map(|refusal| matches!(refusal, SpecError::BadField { .. }))
+    };
+    let live = spec(r#""profile":"ring""#);
+    assert_eq!(held(&live, &lending), None);
+    assert_eq!(held(&live, &StageRegistry::builtin()), Some(true));
+    let shadow = spec(r#""profile":"plain","shadow":"ring""#);
+    assert_eq!(held(&shadow, &lending), Some(true));
+    assert_eq!(held(&shadow, &StageRegistry::builtin()), Some(true));
 }
 
 /// Under a host that may key a request by its model alone, the bindings

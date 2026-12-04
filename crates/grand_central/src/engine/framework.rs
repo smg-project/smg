@@ -9305,6 +9305,9 @@ impl Engine {
     /// answers. A caller that writes a request's facts itself asks it
     /// before it takes the place with the request's keys
     /// ([`KeySources::derive_keys`](crate::document::KeySources::derive_keys)).
+    /// `false` too for a model whose first binding asks a fact of the
+    /// request: a document that matches by a request holds no profile that
+    /// places by the routing value's text.
     #[must_use]
     pub fn states_key_place(&self, model: &str, phase: Phase) -> bool {
         self.key_place_of(self.ring_profiles(model, phase))
@@ -9317,9 +9320,18 @@ impl Engine {
     /// the plan pairs ([`Self::pair_entry`]), and the decode profile is
     /// read off it. What makes a request looks them up once and asks
     /// both of [`Self::key_place_of`] and [`Self::head_rule_of`].
+    ///
+    /// Where the model's first binding asks a fact of the request, no one
+    /// binding answers, and the answer is the model's: the first profile
+    /// that reads a ring among the bindings of one profile its requests
+    /// can take ([`Self::asked_ring`]). The validator leaves such a
+    /// document one profile that reads a ring, by a request's heads. So a
+    /// request of the model that another profile decides is stated the
+    /// same places, and reads none: the profile named here is not said to
+    /// decide the request.
     pub(crate) fn ring_profiles(&self, model: &str, phase: Phase) -> RingProfiles {
         let Some((entry, own, _)) = self.resolve(model, phase) else {
-            return (None, None);
+            return self.asked_ring(model, phase);
         };
         let decode = (phase == Phase::Prefill)
             .then(|| paired(entry))
@@ -9495,6 +9507,12 @@ impl Engine {
     /// and no stage is asked here. Only a request that lends a ring to a
     /// profile with no place for its key's text pays for the answer: one
     /// lookup of its binding, which names a pair's decode profile too.
+    ///
+    /// For a model whose first binding asks a fact of the request the rule
+    /// is the model's: that of the one profile that reads a ring among
+    /// the bindings its requests can take. Every request of the model is
+    /// stated its heads' places by that rule, and a request another profile
+    /// decides reads none of them.
     #[must_use]
     pub fn states_head_places(&self, model: &str, phase: Phase) -> Option<HeadRule<'_>> {
         self.head_rule_of(self.ring_profiles(model, phase))

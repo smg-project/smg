@@ -1120,14 +1120,21 @@ fn a_pairs_routing_key_and_its_shadows_beside_a_match_are_refused_by_their_paths
 /// The stock presets a pair's side takes beside a match on the request, by
 /// name: seven of the ten, on either side and in any two. The pair is
 /// [`PolicySpec::pair_presets`]'s, its binding stated twice: ahead for the
-/// long prompts, then for every other request. A preset that reads a hash
-/// ring is refused by its profile, as beside any match. The preset that
-/// reads who holds a prompt is refused by the side that names it. The
-/// `manual` preset's profile stands, and so does its sessions rule: the
-/// binding stated twice names one key.
+/// long prompts, then for every other request. The preset whose ring
+/// places by the routing key is refused by its profile, as beside any
+/// match. The preset whose ring places by a prompt's heads is the one
+/// profile such a document holds, and a second is refused by its own
+/// path. Its pair's binding names a routing key, which this catalog
+/// refuses first, by the key's path: the side that names the profile is
+/// refused behind it, and the case of a pair's side that reads a ring
+/// holds that refusal. The preset that reads who holds a prompt is refused
+/// by the side that names it. The `manual` preset's profile stands, and
+/// so does its sessions rule: the binding stated twice names one key.
 #[test]
 fn seven_stock_presets_stand_on_a_pairs_side_beside_a_match() {
-    const RING: &str = "a hash ring in a document that matches by a fact of the request";
+    const BY_KEY: &str = "a hash ring that places by the routing key in a document that matches by a fact of the request";
+    const SECOND: &str = "a second profile that reads a hash ring in a document that matches by a fact of the request";
+    const KEY: &str = "a routing key in a document that matches by a fact of the request";
     const HELD: &str = "a pair's side whose profile reads who holds a prompt in a document that matches by a fact of the request";
     let stock = StageRegistry::builtin();
     // What the document lacks with its first binding stated twice, ahead
@@ -1146,7 +1153,8 @@ fn seven_stock_presets_stand_on_a_pairs_side_beside_a_match() {
             Some(other) => panic!("{pair}: refused as {other:?}"),
         }
     };
-    let ring = |preset: &str| ["consistent_hashing", "prefix_hash"].contains(&preset);
+    let by_key = |preset: &str| preset == "consistent_hashing";
+    let by_heads = |preset: &str| preset == "prefix_hash";
     let holds = |preset: &str| preset == "cache_aware";
     let mut taken = 0;
     for prefill in PRESETS {
@@ -1155,12 +1163,19 @@ fn seven_stock_presets_stand_on_a_pairs_side_beside_a_match() {
             let document = serde_json::to_value(&spec).expect("the spec serializes");
             // The check walks the profiles by their names, the decode
             // side's first, and then the bindings, each by its sides in
-            // the same order: two sides that read who holds a prompt are
-            // refused by the decode side.
-            let expected = if ring(decode) {
-                Some(("profiles.decode", RING))
-            } else if ring(prefill) {
-                Some(("profiles.prefill", RING))
+            // the same order. So a ring by the routing key and a second
+            // ring by heads are refused first, by their profiles. A
+            // binding's routing key is noted ahead of its sides, and the
+            // pair of the ring by heads names one. Then the sides: two
+            // that read who holds a prompt are refused by the decode side.
+            let expected = if by_key(decode) {
+                Some(("profiles.decode", BY_KEY))
+            } else if by_key(prefill) {
+                Some(("profiles.prefill", BY_KEY))
+            } else if by_heads(decode) && by_heads(prefill) {
+                Some(("profiles.prefill", SECOND))
+            } else if by_heads(decode) || by_heads(prefill) {
+                Some(("bindings[0].routing_key", KEY))
             } else if holds(decode) {
                 Some(("bindings[0].profiles.decode", HELD))
             } else if holds(prefill) {

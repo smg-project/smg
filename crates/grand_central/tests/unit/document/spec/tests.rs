@@ -3714,13 +3714,13 @@ fn a_document_with_every_section_round_trips_and_writes_the_stage_forms() {
     assert!(written.contains(r#""pick":{"best-with-temperature":{"temperature":0.05}}"#));
     assert!(written.contains(r#""override":"allowed""#));
     // The shape is whole; this build lacks the stages, in document order.
-    // The uncached credit beside the hash index is none of them.
+    // The uncached credit beside the hash index is none of them, and
+    // neither is the document's one profile that reads a hash ring by a
+    // prompt's heads: the first is the tenant its pair's binding matches
+    // by, under a host that states none.
     assert_eq!(
         not_in_build(&spec),
-        (
-            "profiles.cache_aware".to_string(),
-            "a hash ring in a document that matches by a fact of the request"
-        )
+        ("bindings[0].match.tenant".to_string(), "the tenant matcher")
     );
     let yaml = serde_yaml::to_string(&spec).expect("yaml");
     let from_yaml: PolicySpec = serde_yaml::from_str(&yaml).expect("yaml round trip");

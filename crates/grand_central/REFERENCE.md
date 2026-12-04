@@ -135,7 +135,8 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 - A binding that matches on a fact of the request, beside these things.
   The fields are `match.prompt_tokens`, `match.tenant`, `match.priority` and `match.header`.
   A document that states one is refused where a binding of it states a target source in its routing key, or a shadow whose profile reads who holds a prompt.
-  It is refused too where a profile of it reads a hash ring (`consistent-hash`).
+  Such a document holds one profile that reads a hash ring, by a prompt's heads (`consistent-hash` with `prefix_tokens`).
+  A second one is refused at its own path, and so is one whose ring places by the routing key.
   Such a document holds one profile that reads who holds a prompt (`prefix-affinity`, `warmup-slice`) for a model's requests, or several that read the same rows.
   A second one that reads rows of its own is taken by a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), an SMG gateway among them: that host keeps a table of holders for each.
   The standalone service refuses it at the later of the two bindings.
@@ -164,7 +165,8 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 - A routing key or a shadow on a `pd-pair` or an `epd` binding of such a document, in any host.
   Over a catalog that takes the plan there, the validator refuses each by its path.
   No case of this build holds a pair's two decisions to one key read by its own binding's sources, and a pair's sides ask their shadows by the model alone.
-  An `epd` binding's two stay refused in the words they had on every binding.
+  Both reasons hold for an `epd` binding, whose pair is decided as a pair's is.
+  The shadow's refusal names the binding's plan, and the key's does under a host that keys a request by its own binding.
   The stock controller refuses the plan first.
 
 - A target source in a routing key of such a document, in any host.
@@ -179,6 +181,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 
 - `override: allowed` on a `pd-pair` or an `epd` binding of such a document.
   A side of either plan whose profile reads who holds a prompt is refused there too, the encode side among them.
+  So is a side whose profile reads a hash ring, a canary's side among them.
   Each refusal names its path.
 
 - A decode profile or an encode profile chosen by a fact of the request.
