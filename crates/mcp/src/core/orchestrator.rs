@@ -147,13 +147,16 @@ fn page_at(cursor: Option<String>) -> rmcp::model::PaginatedRequestParams {
 }
 
 /// [`tools_of`] for a configured server, under `bound`: a listing that has
-/// not ended by then fails like any other.
+/// not ended by then fails like any other. The listing is boxed, as every
+/// bounded listing is: a connect awaits it inline and the start of a gateway
+/// awaits each connect, so a listing held inline would grow both.
 async fn tools_within<S: rmcp::service::Service<RoleClient>>(
     bound: Duration,
     client: &RunningService<RoleClient, S>,
     server_key: &str,
 ) -> Result<Vec<ToolEntry>, String> {
-    match tokio::time::timeout(bound, tools_of(client, server_key, ToolCategory::Static)).await {
+    let listing = Box::pin(tools_of(client, server_key, ToolCategory::Static));
+    match tokio::time::timeout(bound, listing).await {
         Ok(listed) => listed,
         Err(_) => {
             warn!("Listing tools from '{}' did not end in time", server_key);
@@ -163,7 +166,8 @@ async fn tools_within<S: rmcp::service::Service<RoleClient>>(
 }
 
 /// The `kind` listing of a server under `bound`: `None`, after a warning,
-/// when it has not ended by then, as when it failed.
+/// when it has not ended by then, as when it failed. A caller hands the
+/// listing boxed, as [`tools_within`] boxes its own.
 async fn listed_within<T>(
     bound: Duration,
     listing: impl Future<Output = Option<T>>,
@@ -1001,9 +1005,9 @@ impl StaticConnector {
             Ok(tools) => (tools, None),
             Err(message) => (Vec::new(), Some(message)),
         };
-        let prompts = prompts_of(client.as_ref(), key);
+        let prompts = Box::pin(prompts_of(client.as_ref(), key));
         let prompts = listed_within(bound, prompts, key, "prompts").await;
-        let resources = resources_of(client.as_ref(), key);
+        let resources = Box::pin(resources_of(client.as_ref(), key));
         let resources = listed_within(bound, resources, key, "resources").await;
 
         // The write-back: nothing awaits between the guard and the entry.
@@ -1154,9 +1158,9 @@ impl McpOrchestrator {
                             else {
                                 continue;
                             };
-                            let prompts = prompts_of(client.as_ref(), key);
+                            let prompts = Box::pin(prompts_of(client.as_ref(), key));
                             let prompts = listed_within(bound, prompts, key, "prompts").await;
-                            let resources = resources_of(client.as_ref(), key);
+                            let resources = Box::pin(resources_of(client.as_ref(), key));
                             let resources =
                                 listed_within(bound, resources, key, "resources").await;
                             // The write-back is this connection's: a recovery
