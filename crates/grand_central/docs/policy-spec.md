@@ -1690,6 +1690,13 @@ An apply in audit mode names such shadows itself: [An audit](guarantees.md#an-au
 
 - A pair's sides are shadowed where a host's own process decides the pair over its two lists.
 
+- A side its binding's sessions rule or its picker's assignment places is shadowed under the same rule or assignment.
+  Under the rule its shadow starts from the session pins its live side read, and writes none.
+
+- A shadow with a picker of its own runs its own profile beside a side the assignment alone placed.
+
+- A shadow that reads a hash ring reads it under the rule or the assignment as beside any other side.
+
 - A served controller shadows a pair's sides at the pair's first decision, and at an encode request's.
   It counts each side's word once the pair's leases are filed, and for a pair its profiles shed too.
 
@@ -1848,7 +1855,7 @@ These rules are a `single` binding's:
 A pair's side has rules of its own:
 
 - A side can be skipped and counted too.
-  Among the cases: a pair its profiles shed, and a keyed pair under a sessions rule.
+  One such case is a pair its profiles shed.
 
 - A pair's decode shadow is asked over the partners of the live pair's prefill.
 
