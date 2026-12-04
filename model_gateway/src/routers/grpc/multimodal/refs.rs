@@ -18,6 +18,7 @@ use smg_grpc_client::{common_proto as common, vllm_proto as vllm, MediaItemHints
 use smg_worker::{
     identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
     labels::SUPPORTS_VISION_LABEL,
+    pd::pairing::PdPairingMode,
 };
 
 use super::{
@@ -29,8 +30,9 @@ use crate::{
     observability::metrics::Metrics,
     routers::{
         common::{
+            pair_index::PdWire,
             placement::{self, PipelinePin, NO_MEDIA_REF_CAPABLE_WORKER_CODE},
-            snapshot::WorkerRegistry,
+            snapshot::{WorkerRegistry, WorkerRegistryExt},
         },
         error,
         grpc::{
@@ -429,27 +431,36 @@ fn fleet_applies_media_hints(
     admitted
 }
 
-/// Whether at least one routable candidate (or compatible prefill/decode pair
-/// or encode worker) in `model_id`'s fleet can apply `MediaRef.detail` under
-/// `pin`.
+/// Whether at least one routable candidate — an encode worker with a
+/// forwardable handoff, a regular worker, or a compatible prefill/decode pair
+/// in the gRPC [`PdPairIndex`](crate::routers::common::pair_index::PdPairIndex)
+/// under `pd_pairing_mode` — in `model_id`'s fleet can apply `MediaRef.detail`
+/// under `pin`.
 ///
 /// Used when neither the router (`!router_serves`) nor every worker in the
-/// fleet can apply `detail`: if a capable worker/pair exists in a mixed fleet,
-/// the gateway preserves `detail` so selection steers the request to it rather
-/// than silently discarding the override.
+/// fleet can apply `detail`: if a capable worker or compatible pair exists in
+/// a mixed fleet, the gateway preserves `detail` (`detail_steered`) so
+/// selection steers the request to it rather than discarding the override.
 fn fleet_has_any_detail_worker(
     registry: &WorkerRegistry,
     model_id: &str,
     pin: PipelinePin,
+    pd_pairing_mode: PdPairingMode,
 ) -> bool {
     let workers = registry.get_by_model(model_id);
     let capable = |w: &dyn Worker| {
         worker_accepts_media_refs(w) && pipeline_admits(pin, w) && worker_takes_item_detail(w)
     };
     if pool_has_encode_worker(workers.iter()) {
-        return workers
-            .iter()
-            .any(|w| *w.worker_type() == WorkerType::Encode && capable(w.as_ref()));
+        return workers.iter().any(|w| {
+            *w.worker_type() == WorkerType::Encode
+                && (PdProtocol::encode_handoff(w.metadata().spec.runtime_type)
+                    == Some(EncodeHandoff::PreparedInput)
+                    || (PdProtocol::encode_handoff(w.metadata().spec.runtime_type)
+                        == Some(EncodeHandoff::Push)
+                        && worker_supports_ec_transfer(w.as_ref())))
+                && capable(w.as_ref())
+        });
     }
     if workers
         .iter()
@@ -457,13 +468,15 @@ fn fleet_has_any_detail_worker(
     {
         return true;
     }
-    let has_prefill = workers
+    let snapshot = registry.get_routing_snapshot(model_id);
+    let pairs = snapshot.pd_pairs(PdWire::Grpc, pd_pairing_mode);
+    pairs
+        .prefill
         .iter()
-        .any(|w| *w.worker_type() == WorkerType::Prefill && capable(w.as_ref()));
-    let has_decode = workers
-        .iter()
-        .any(|w| *w.worker_type() == WorkerType::Decode && capable(w.as_ref()));
-    has_prefill && has_decode
+        .zip(pairs.partners.iter())
+        .any(|(prefill, decodes)| {
+            capable(prefill.as_ref()) && decodes.iter().any(|decode| capable(decode.as_ref()))
+        })
 }
 
 /// Whether `worker` runs an engine with a vision encoder (`supports_vision`
@@ -717,8 +730,15 @@ pub(crate) fn resolve_mm_processing_for(
                         && fleet_runs_gateway_pipeline(registry, model_id);
                     ensure_worker_expandable(plan, placeholders, pipeline_fleet)?;
                     ensure_fleet_processes_media_refs(registry, model_id)?;
-                    if !pins_sglang && fleet_has_any_detail_worker(registry, model_id, pin) {
-                        (MmProcessing::Worker, "hints_forwarded")
+                    if !pins_sglang
+                        && fleet_has_any_detail_worker(
+                            registry,
+                            model_id,
+                            pin,
+                            components.pd_pairing_mode(),
+                        )
+                    {
+                        (MmProcessing::Worker, "detail_steered")
                     } else {
                         drop_detail = true;
                         (MmProcessing::Worker, "detail_dropped")
@@ -788,7 +808,14 @@ pub(crate) fn resolve_mm_processing_for(
                     && is_uniform(false)
                 {
                     let pin = media_refs_pipeline_pin(plan, placeholders);
-                    if !pins_sglang && fleet_has_any_detail_worker(registry, model_id, pin) {
+                    if !pins_sglang
+                        && fleet_has_any_detail_worker(
+                            registry,
+                            model_id,
+                            pin,
+                            components.pd_pairing_mode(),
+                        )
+                    {
                         mixed_detail_forward = true;
                     } else {
                         drop_detail = true;
@@ -814,6 +841,8 @@ pub(crate) fn resolve_mm_processing_for(
                         MmProcessing::Worker,
                         if drop_detail {
                             "detail_dropped"
+                        } else if mixed_detail_forward {
+                            "detail_steered"
                         } else if pipeline_fleet {
                             "auto_pipeline"
                         } else {
@@ -831,6 +860,16 @@ pub(crate) fn resolve_mm_processing_for(
         }
     };
 
+    // Intentional backwards-compatibility fallback (not a silent failure):
+    // reached only when neither the router (`!router_serves`, e.g. worker-only
+    // models with no gateway media spec or audio-carrying plans) nor any
+    // routable worker or compatible PD pair (`!fleet_has_any_detail_worker`)
+    // can apply `detail`. Many OpenAI SDK callers send `detail: "high"` by
+    // default, and vLLM's `inprocess`/`redis` processors ignore `detail`, so
+    // returning 400 here would break existing traffic under default `auto`
+    // placement. The drop is explicitly metered via
+    // `smg_mm_processing_total{reason="detail_dropped"}` and documented in
+    // `grpc_servicer/README.md`.
     if drop_detail {
         tracing::debug!(
             model = model_id,

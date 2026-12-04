@@ -865,6 +865,7 @@ impl WorkerMediaPipeline {
             // The worker processes its own requests' media: no router's
             // mode applies.
             pixels_go_to: WorkerType::Regular,
+            policy_registry: None,
         };
         // Only processors with a pixel-less Decode metadata contract advertise reuse.
         let sglang_identity_key = if spec_name == "glm53_flash"

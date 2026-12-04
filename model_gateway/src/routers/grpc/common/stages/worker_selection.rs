@@ -14882,6 +14882,136 @@ mod tests {
         );
     }
 
+    /// On a PD pair both sides take the references, so a detailed request stays
+    /// on workers advertising `mm_item_detail` on both first selection and
+    /// retry (even when other workers advertise `mm_item_hints` alone); a
+    /// hints-only PD pool refuses the detailed request with
+    /// `DetailNotAppliedBySelection`.
+    #[tokio::test]
+    async fn a_pairs_detailed_references_stay_on_workers_that_apply_detail() {
+        const APPLIES_HINTS_AND_DETAIL: &[(&str, &str)] = &[
+            ("mm_processor", multimodal::GATEWAY_PIPELINE_PROCESSOR),
+            ("mm_media_ref_schemes", "http,https,data"),
+            ("mm_item_hints", "true"),
+            ("mm_item_detail", "true"),
+        ];
+        const DETAILED_REFS: MediaDemands = MediaDemands {
+            detail: true,
+            ..REFS
+        };
+        let detailed_wire = WireConstraint {
+            requires_media_refs: true,
+            detail: true,
+            ..grpc_wire(RuntimeType::Vllm)
+        };
+
+        let model_id = "detailed-refs-pair-model";
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        for (url, worker_type, labels) in [
+            (
+                "grpc://127.0.0.1:9460",
+                WorkerType::Prefill,
+                APPLIES_HINTS_AND_DETAIL,
+            ),
+            ("grpc://127.0.0.1:9461", WorkerType::Prefill, APPLIES_HINTS),
+            (
+                "grpc://127.0.0.1:9462",
+                WorkerType::Decode,
+                APPLIES_HINTS_AND_DETAIL,
+            ),
+            ("grpc://127.0.0.1:9463", WorkerType::Decode, APPLIES_HINTS),
+        ] {
+            worker_registry
+                .register(labeled_worker(url, model_id, worker_type, labels))
+                .unwrap();
+        }
+        let stage = round_robin_pd_stage(Arc::clone(&worker_registry));
+        let only_detail = ["grpc://127.0.0.1:9460", "grpc://127.0.0.1:9462"];
+        let accepts_refs = |worker: &dyn Worker| DETAILED_REFS.accepts_refs(worker);
+        let mut first = std::collections::BTreeSet::new();
+        for _ in 0..8 {
+            let (prefill, decode, _) = stage
+                .select_pd_pair(
+                    model_id,
+                    PlacementInputs {
+                        candidate_filter: Some(&accepts_refs),
+                        ..Default::default()
+                    },
+                    None,
+                    None,
+                    PairDemands::new(false, true)
+                        .with_media_refs(true, PipelinePin::Any, false)
+                        .with_media_ref_detail(true),
+                )
+                .expect("a pair that applies detail");
+            first.insert(prefill.url().to_string());
+            first.insert(decode.url().to_string());
+        }
+        assert_eq!(first.into_iter().collect::<Vec<_>>(), only_detail);
+
+        for detailed in [true, false] {
+            let wire = if detailed {
+                detailed_wire
+            } else {
+                references_wire(false)
+            };
+            let mut sides = std::collections::BTreeSet::new();
+            for _ in 0..8 {
+                let mut ctx = dispatch_ctx(model_id, wire);
+                stage
+                    .reselect(&mut ctx, &retained_plan(&[1, 2, 3]))
+                    .await
+                    .expect("re-selection succeeds");
+                match ctx.workers.expect("a pair is selected") {
+                    WorkerSelection::Disaggregated {
+                        prefill, decode, ..
+                    } => {
+                        sides.insert(prefill.url().to_string());
+                        sides.insert(decode.url().to_string());
+                    }
+                    WorkerSelection::Single { .. } => panic!("expected a PD selection"),
+                }
+            }
+            if detailed {
+                assert_eq!(sides.into_iter().collect::<Vec<_>>(), only_detail);
+            } else {
+                assert_eq!(sides.len(), 4, "plain references pair on every worker");
+            }
+        }
+
+        let hints_only = "detailed-refs-pair-model-without-detail";
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        for (url, worker_type) in [
+            ("grpc://127.0.0.1:9464", WorkerType::Prefill),
+            ("grpc://127.0.0.1:9465", WorkerType::Decode),
+        ] {
+            worker_registry
+                .register(labeled_worker(url, hints_only, worker_type, APPLIES_HINTS))
+                .unwrap();
+        }
+        let stage = round_robin_pd_stage(Arc::clone(&worker_registry));
+        let response = stage
+            .select_pd_pair(
+                hints_only,
+                PlacementInputs {
+                    candidate_filter: Some(&accepts_refs),
+                    ..Default::default()
+                },
+                None,
+                None,
+                PairDemands::new(false, true)
+                    .with_media_refs(true, PipelinePin::Any, false)
+                    .with_media_ref_detail(true),
+            )
+            .map_err(|failure| stage.pd_selection_failure(hints_only, failure, DETAILED_REFS))
+            .expect_err("hints-only PD pool refuses detailed request");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            error::extract_error_code_from_response(&response),
+            "multimodal_hint_unsupported_in_worker_mode"
+        );
+    }
+
     /// The prefill side's probes count only the pairs whose workers apply
     /// the hints a request's references carry: a prefill worker with the
     /// vision encoder that applies none does not stand in for the one that
@@ -15133,6 +15263,173 @@ mod tests {
                 assert!(
                     matches!(picked, Err(EpdSelectionFailure::HintsNotApplied)),
                     "the hints, not the connector, rule the route out"
+                );
+            }
+        }
+    }
+
+    /// Detailed EPD references select only encoders that advertise
+    /// `mm_item_detail` and diagnose both EPD `DetailNotApplied` paths: when
+    /// no encoder applies detail (even if it applies sizing hints), and when
+    /// the detail-capable encoder shares no EC connector with the prefill
+    /// while a hints-only encoder does.
+    #[test]
+    fn detailed_epd_references_select_detail_capable_encoders_and_diagnose_refusals() {
+        const DETAILED_REFS: MediaDemands = MediaDemands {
+            detail: true,
+            ..REFS
+        };
+
+        // Case 1: no encoder advertises `mm_item_detail` -> DetailNotApplied;
+        // advertising `mm_item_detail="true"` places on the encoder.
+        for (model, applies_detail) in [
+            ("detailed-refs-epd-none", false),
+            ("detailed-refs-epd-applies", true),
+        ] {
+            let registry = Arc::new(WorkerRegistry::new());
+            for (port, role) in [
+                (9480, WorkerType::Encode),
+                (9481, WorkerType::Prefill),
+                (9482, WorkerType::Decode),
+            ] {
+                let mut worker = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+                    .model(ModelCard::new(model))
+                    .worker_type(role)
+                    .runtime_type(RuntimeType::Vllm)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .health_config(no_health_check())
+                    .label("kv_connector", "NixlConnector");
+                if role != WorkerType::Decode {
+                    worker = worker
+                        .label("supports_ec_transfer", "true")
+                        .label("ec_connector", "ECConnectorA")
+                        .label(
+                            "ec_role",
+                            if role == WorkerType::Encode {
+                                "ec_producer"
+                            } else {
+                                "ec_consumer"
+                            },
+                        );
+                }
+                if role == WorkerType::Encode {
+                    worker = worker
+                        .label("mm_processor", multimodal::GATEWAY_PIPELINE_PROCESSOR)
+                        .label("mm_media_ref_schemes", "http,https,data")
+                        .label("mm_item_hints", "true")
+                        .label(
+                            "mm_item_detail",
+                            if applies_detail { "true" } else { "false" },
+                        );
+                }
+                registry.register(Arc::new(worker.build())).unwrap();
+            }
+            let stage = WorkerSelectionStage::new(
+                registry,
+                Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+                WorkerSelectionMode::EncodePrefillDecode,
+                None,
+            );
+            let picked = stage.select_encode_prefill_decode_workers(
+                model,
+                PlacementInputs::default(),
+                &[vec![1]],
+                EpdDemands {
+                    wire: None,
+                    encode: DETAILED_REFS,
+                    decode_vision: false,
+                    image_fanout: false,
+                    partition: CachePartitionDemand::default(),
+                },
+                None,
+            );
+            if applies_detail {
+                let (encoders, ..) = picked.unwrap_or_else(|_| panic!("encoder applies detail"));
+                assert_eq!(encoders[0].worker.url(), "grpc://127.0.0.1:9480");
+            } else {
+                assert!(matches!(picked, Err(EpdSelectionFailure::DetailNotApplied)));
+            }
+        }
+
+        // Case 2: detail-capable encoder is on ECConnectorA, hints-only encoder
+        // shares ECConnectorB with prefill -> DetailNotApplied (not EcIncompatible);
+        // enabling `mm_item_detail` on the ECConnectorB encoder places on it.
+        for (model, shared_applies_detail) in [
+            ("detailed-refs-epd-split", false),
+            ("detailed-refs-epd-split-ok", true),
+        ] {
+            let registry = Arc::new(WorkerRegistry::new());
+            for (port, role, ec_connector, detail) in [
+                (9490, WorkerType::Encode, "ECConnectorA", "true"),
+                (
+                    9493,
+                    WorkerType::Encode,
+                    "ECConnectorB",
+                    if shared_applies_detail {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                ),
+                (9491, WorkerType::Prefill, "ECConnectorB", ""),
+                (9492, WorkerType::Decode, "", ""),
+            ] {
+                let mut worker = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+                    .model(ModelCard::new(model))
+                    .worker_type(role)
+                    .runtime_type(RuntimeType::Vllm)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .health_config(no_health_check())
+                    .label("kv_connector", "NixlConnector");
+                if role != WorkerType::Decode {
+                    worker = worker
+                        .label("supports_ec_transfer", "true")
+                        .label("ec_connector", ec_connector)
+                        .label(
+                            "ec_role",
+                            if role == WorkerType::Encode {
+                                "ec_producer"
+                            } else {
+                                "ec_consumer"
+                            },
+                        );
+                }
+                if role == WorkerType::Encode {
+                    worker = worker
+                        .label("mm_processor", multimodal::GATEWAY_PIPELINE_PROCESSOR)
+                        .label("mm_media_ref_schemes", "http,https,data")
+                        .label("mm_item_hints", "true")
+                        .label("mm_item_detail", detail);
+                }
+                registry.register(Arc::new(worker.build())).unwrap();
+            }
+            let stage = WorkerSelectionStage::new(
+                registry,
+                Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+                WorkerSelectionMode::EncodePrefillDecode,
+                None,
+            );
+            let picked = stage.select_encode_prefill_decode_workers(
+                model,
+                PlacementInputs::default(),
+                &[vec![1]],
+                EpdDemands {
+                    wire: None,
+                    encode: DETAILED_REFS,
+                    decode_vision: false,
+                    image_fanout: false,
+                    partition: CachePartitionDemand::default(),
+                },
+                None,
+            );
+            if shared_applies_detail {
+                let (encoders, ..) = picked
+                    .unwrap_or_else(|_| panic!("encoder on prefill's EC connector applies detail"));
+                assert_eq!(encoders[0].worker.url(), "grpc://127.0.0.1:9493");
+            } else {
+                assert!(
+                    matches!(picked, Err(EpdSelectionFailure::DetailNotApplied)),
+                    "detail, not the EC connector, rules the route out"
                 );
             }
         }

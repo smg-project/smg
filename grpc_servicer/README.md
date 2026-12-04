@@ -249,11 +249,13 @@ and its other models, and each vision worker without a media processor is
 warned about once at registration); the outcome is counted in
 `smg_mm_processing_total{model,mode,reason}` (`pipeline_workers` and
 `auto_pipeline` name the forwarded-by-the-pipeline case, `hints_forwarded` a
-request whose per-item hints or detail rode its references, `hint_fallback`
+request whose per-item hints or detail rode its references on a uniform fleet,
+`detail_steered` a detail-only request on a mixed worker-only or
+audio-carrying fleet steered to its `mm_item_detail` subset, `hint_fallback`
 one the router preprocessed for them, and `detail_dropped` a detail-only
 request on a worker-only or audio-carrying model forwarded without `detail`
-because neither the router nor any worker in the fleet can apply it), and the
-startup line
+because neither the router nor any worker/compatible pair in the fleet can
+apply it), and the startup line
 `multimodal processing mode` names the value and its source (`flag`, `env` or
 `default`). `SMG_MM_PROCESSING` is the deprecated env fallback: it applies only
 when the flag is absent, logs a deprecation line, and goes away in the next
@@ -780,7 +782,9 @@ preprocesses the request itself (`hint_fallback`), or refuses sizing hints it
 cannot preprocess with `multimodal_hint_unsupported_in_worker_mode`. For a
 detail-only request on a worker-only or audio-carrying model that the router
 cannot preprocess either, the gateway preserves `detail` whenever a mixed
-fleet includes a capable worker/pair to steer to, and otherwise clears
+fleet includes a capable worker or compatible PD pair to steer to
+(`detail_steered`, concentrating `detail` traffic onto the upgraded subset
+during rolling upgrades until the fleet is uniform), and otherwise clears
 `detail` and forwards (`detail_dropped`). Under `auto`, requests with sizing
 hints stay on the router, while detail-only image requests forward when the
 fleet uniformly advertises `mm_item_detail="true"` (falling back to router

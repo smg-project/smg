@@ -1487,16 +1487,29 @@ fn worker_only_model_drops_detail_instead_of_refusing_on_inprocess_fleet() {
             max_long_side_pixel: None,
         }]);
         assert!(plan_has_detail(&detail_plan));
-        let resolved = resolve_mm_processing_for(
-            &components(mode),
-            &inprocess_fleet,
-            MODEL,
-            &mut detail_plan,
-            &worker_only,
-            false,
-        )
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let resolved = metrics::with_local_recorder(&recorder, || {
+            resolve_mm_processing_for(
+                &components(mode),
+                &inprocess_fleet,
+                MODEL,
+                &mut detail_plan,
+                &worker_only,
+                false,
+            )
+        })
         .expect("worker-only model keeps forwarding detail-only request");
         assert_eq!(resolved, MmProcessing::Worker, "mode={mode:?}");
+        let rendered = handle.render();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.starts_with("smg_mm_processing_total{")
+                    && line.contains(r#"mode="worker""#)
+                    && line.contains(r#"reason="detail_dropped""#)),
+            "mode={mode:?}: {rendered}"
+        );
         assert!(
             !plan_has_detail(&detail_plan),
             "detail is stripped from the forwarded plan when neither side can apply it"
@@ -1532,16 +1545,29 @@ fn worker_only_model_drops_detail_instead_of_refusing_on_inprocess_fleet() {
             uuid: None,
             max_long_side_pixel: None,
         }]);
-        let resolved = resolve_mm_processing_for(
-            &components(mode),
-            &mixed_fleet,
-            MODEL,
-            &mut detail_plan,
-            &worker_only,
-            false,
-        )
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let resolved = metrics::with_local_recorder(&recorder, || {
+            resolve_mm_processing_for(
+                &components(mode),
+                &mixed_fleet,
+                MODEL,
+                &mut detail_plan,
+                &worker_only,
+                false,
+            )
+        })
         .expect("mixed worker-only fleet forwards with detail preserved");
         assert_eq!(resolved, MmProcessing::Worker, "mode={mode:?}");
+        let rendered = handle.render();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.starts_with("smg_mm_processing_total{")
+                    && line.contains(r#"mode="worker""#)
+                    && line.contains(r#"reason="detail_steered""#)),
+            "mode={mode:?}: {rendered}"
+        );
         assert!(
             plan_has_detail(&detail_plan),
             "detail is preserved when a capable worker exists in the mixed fleet"
@@ -1589,6 +1615,205 @@ fn worker_only_model_drops_detail_instead_of_refusing_on_inprocess_fleet() {
         ),
         Err(MmRefsError::HintUnsupported)
     );
+}
+
+/// On a mixed worker-only PD fleet, `resolve_mm_processing_for` checks the
+/// snapshot's gRPC [`PdPairIndex`] under the live [`PdPairingMode`]: when the
+/// detail-capable prefill and detail-capable decode have incompatible pairing
+/// keys (so selection cannot pair them), `detail` falls back to
+/// `detail_dropped` instead of failing at selection. When they share a
+/// compatible pair (or pairing checks are disabled via `PdPairingMode::Off`),
+/// `detail` is preserved and metered as `detail_steered`.
+#[test]
+fn mixed_worker_only_pd_fleet_checks_pair_compatibility_for_detail() {
+    use crate::{config::PolicyConfig, policies::PolicyRegistry};
+
+    let worker_only = PlaceholderTokens::worker_only();
+    let pd_worker = |url: &str, role: WorkerType, kv_connector: &str, detail: bool| {
+        let mut builder = BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(MODEL))
+            .worker_type(role)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .label("kv_connector", kv_connector)
+            .label(
+                MM_PROCESSOR_LABEL,
+                if detail {
+                    GATEWAY_PIPELINE_PROCESSOR
+                } else {
+                    "inprocess"
+                },
+            )
+            .label(MM_MEDIA_REF_SCHEMES_LABEL, "http,https,data");
+        if detail {
+            builder = builder
+                .label(MM_ITEM_HINTS_LABEL, "true")
+                .label(MM_ITEM_DETAIL_LABEL, "true");
+        }
+        Arc::new(builder.build()) as Arc<dyn Worker>
+    };
+    let components_with_pairing = |mode: MmProcessingMode, pairing: PdPairingMode| {
+        let mut c = components(mode);
+        c.policy_registry = Some(Arc::new(
+            PolicyRegistry::new(PolicyConfig::RoundRobin).with_pd_pairing_mode(pairing),
+        ));
+        c
+    };
+    let detail_image_plan = || {
+        plan(vec![MediaContentPart::ImageUrl {
+            url: "https://a/high.png".to_string().into(),
+            detail: Some(ImageDetail::High),
+            uuid: None,
+            max_long_side_pixel: None,
+        }])
+    };
+
+    // Disjoint connectors: detail-capable P1 (NixlConnector) only pairs with
+    // incapable D1 (NixlConnector); incapable P2 (MooncakeConnector) only pairs
+    // with detail-capable D2 (MooncakeConnector).
+    let incompatible_pd = registry_with(vec![
+        pd_worker(
+            "grpc://127.0.0.1:9970",
+            WorkerType::Prefill,
+            NIXL_CONNECTOR,
+            true,
+        ),
+        pd_worker(
+            "grpc://127.0.0.1:9971",
+            WorkerType::Decode,
+            NIXL_CONNECTOR,
+            false,
+        ),
+        pd_worker(
+            "grpc://127.0.0.1:9972",
+            WorkerType::Prefill,
+            "MooncakeConnector",
+            false,
+        ),
+        pd_worker(
+            "grpc://127.0.0.1:9973",
+            WorkerType::Decode,
+            "MooncakeConnector",
+            true,
+        ),
+    ]);
+    for mode in [MmProcessingMode::Auto, MmProcessingMode::Worker] {
+        let mut p = detail_image_plan();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let resolved = metrics::with_local_recorder(&recorder, || {
+            resolve_mm_processing_for(
+                &components_with_pairing(mode, PdPairingMode::Strict),
+                &incompatible_pd,
+                MODEL,
+                &mut p,
+                &worker_only,
+                false,
+            )
+        })
+        .expect("incompatible detail PD pair falls back to detail_dropped");
+        assert_eq!(resolved, MmProcessing::Worker, "mode={mode:?}");
+        assert!(
+            !plan_has_detail(&p),
+            "mode={mode:?}: detail must be dropped when no compatible detail pair exists"
+        );
+        let rendered = handle.render();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.starts_with("smg_mm_processing_total{")
+                    && line.contains(r#"mode="worker""#)
+                    && line.contains(r#"reason="detail_dropped""#)),
+            "mode={mode:?}: {rendered}"
+        );
+    }
+
+    // With pairing checks disabled (`PdPairingMode::Off`), same-runtime P1 and
+    // D2 can pair, so `detail` is preserved and steered.
+    for mode in [MmProcessingMode::Auto, MmProcessingMode::Worker] {
+        let mut p = detail_image_plan();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let resolved = metrics::with_local_recorder(&recorder, || {
+            resolve_mm_processing_for(
+                &components_with_pairing(mode, PdPairingMode::Off),
+                &incompatible_pd,
+                MODEL,
+                &mut p,
+                &worker_only,
+                false,
+            )
+        })
+        .expect("pairing=off admits P1+D2 detail pair");
+        assert_eq!(resolved, MmProcessing::Worker, "mode={mode:?}");
+        assert!(plan_has_detail(&p), "mode={mode:?}: detail preserved");
+        let rendered = handle.render();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.starts_with("smg_mm_processing_total{")
+                    && line.contains(r#"mode="worker""#)
+                    && line.contains(r#"reason="detail_steered""#)),
+            "mode={mode:?}: {rendered}"
+        );
+    }
+
+    // Compatible mixed PD fleet: detail-capable P1 and D2 share NixlConnector
+    // alongside incapable P2 and D1, so Strict pairing preserves `detail`.
+    let compatible_pd = registry_with(vec![
+        pd_worker(
+            "grpc://127.0.0.1:9974",
+            WorkerType::Prefill,
+            NIXL_CONNECTOR,
+            true,
+        ),
+        pd_worker(
+            "grpc://127.0.0.1:9975",
+            WorkerType::Decode,
+            NIXL_CONNECTOR,
+            false,
+        ),
+        pd_worker(
+            "grpc://127.0.0.1:9976",
+            WorkerType::Prefill,
+            NIXL_CONNECTOR,
+            false,
+        ),
+        pd_worker(
+            "grpc://127.0.0.1:9977",
+            WorkerType::Decode,
+            NIXL_CONNECTOR,
+            true,
+        ),
+    ]);
+    for mode in [MmProcessingMode::Auto, MmProcessingMode::Worker] {
+        let mut p = detail_image_plan();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let resolved = metrics::with_local_recorder(&recorder, || {
+            resolve_mm_processing_for(
+                &components_with_pairing(mode, PdPairingMode::Strict),
+                &compatible_pd,
+                MODEL,
+                &mut p,
+                &worker_only,
+                false,
+            )
+        })
+        .expect("compatible mixed PD fleet preserves detail");
+        assert_eq!(resolved, MmProcessing::Worker, "mode={mode:?}");
+        assert!(plan_has_detail(&p), "mode={mode:?}: detail preserved");
+        let rendered = handle.render();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.starts_with("smg_mm_processing_total{")
+                    && line.contains(r#"mode="worker""#)
+                    && line.contains(r#"reason="detail_steered""#)),
+            "mode={mode:?}: {rendered}"
+        );
+    }
 }
 
 /// A hinted image of a family the engine's processor does not expand is

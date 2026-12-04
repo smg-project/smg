@@ -16,6 +16,7 @@ use parking_lot::RwLock;
 use smg_worker::{
     connection::http_client::build_with,
     identity::basic::{RuntimeType, WorkerType},
+    pd::pairing::PdPairingMode,
 };
 use tracing::{debug, warn};
 
@@ -26,7 +27,7 @@ use super::{
     process::preprocessor_config_for,
     settings::MultimodalSettings,
 };
-use crate::observability::metrics::Metrics;
+use crate::{observability::metrics::Metrics, policies::PolicyRegistry};
 
 /// Cached model configuration files loaded from the tokenizer directory.
 #[derive(Debug)]
@@ -721,6 +722,10 @@ pub(crate) struct MultimodalComponents {
     /// (`Mode::pixels_go_to`); the regular workers unless the router says
     /// otherwise.
     pub pixels_go_to: WorkerType,
+    /// Shared policy registry wired by the gRPC router so media-ref capability
+    /// resolution reads the live [`PdPairingMode`] (including controller-pushed
+    /// policy specs) when checking for compatible prefill/decode pairs.
+    pub policy_registry: Option<Arc<PolicyRegistry>>,
 }
 
 impl MultimodalComponents {
@@ -814,7 +819,19 @@ impl MultimodalComponents {
             video_frame_budget: None,
             video_start_fps: None,
             pixels_go_to: WorkerType::Regular,
+            policy_registry: None,
         })
+    }
+
+    /// Live PD pairing mode for checking compatible prefill/decode pairs in
+    /// the routing snapshot; falls back to [`PdPairingMode::default`] when no
+    /// policy registry is attached (for example, standalone unit harnesses).
+    pub(crate) fn pd_pairing_mode(&self) -> PdPairingMode {
+        self.policy_registry
+            .as_ref()
+            .map_or_else(PdPairingMode::default, |policies| {
+                policies.pd_pairing_mode()
+            })
     }
 }
 
