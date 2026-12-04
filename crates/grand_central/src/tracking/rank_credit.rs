@@ -278,6 +278,16 @@ struct DispatchLane {
 /// ([`Credits::forget`]). Zero for a row of neither: every send it
 /// records ends here, in whatever order the decisions and the sends
 /// came. It never goes back.
+///
+/// A release through that instant or an earlier one starts nothing, so
+/// no part of the sums stands for a send that such a release lets go.
+/// The end of one takes nothing, one born ended adds nothing
+/// ([`RankCredit::record_ended`]), and a row that reads its sends as
+/// ended lets them go first ([`RankCredit::end_held`]). What the far
+/// bound lets go takes its part out only where the newest of it was
+/// made behind the instant ([`RankCredit::settle_held`]). The row then
+/// holds a send made no earlier, and the release that reaches that one
+/// starts the sums.
 #[derive(Debug, Default)]
 struct Ended {
     since: AtomicU64,
@@ -610,16 +620,23 @@ impl RankCredit {
     /// count takes nothing of
     /// ([`DispatchCredit::ahead`](super::dispatch_credit::DispatchCredit::ahead)).
     /// Its part joins the row's ended sends in the step that holds the
-    /// send, whatever instant they count behind, on the row that holds
-    /// it and under its lane's lock. A release holds every lane's lock:
-    /// it finds the send and its part, or neither. A line reads nothing
-    /// of the send.
+    /// send, on the row that holds it and under its lane's lock. A
+    /// release holds every lane's lock: it finds the send and its part,
+    /// or neither. A line reads nothing of the send.
+    ///
+    /// A send dated at or before the instant the ended sends count
+    /// behind adds no part ([`Ended`]): a report states it, and the
+    /// row's next release lets it go, whether it starts them or not.
+    /// The instant is read under the lane's lock, which a start holds
+    /// with every other.
     #[cfg(feature = "in-process")]
     #[cold]
     #[inline(never)]
     pub(crate) fn record_ended(&self, at_micros: u64, size: SendSize) {
         self.record_with(at_micros, size, |row| {
-            row.end(1, i64::from(size.read()));
+            if at_micros > row.ended().since.load(Ordering::SeqCst) {
+                row.end(1, i64::from(size.read()));
+            }
         });
     }
 
@@ -769,13 +786,17 @@ impl RankCredit {
             // What the far bound lets go leaves the row's ended sends as
             // it leaves the held word, ended or not: the sends less the
             // ended ones stay the sends in flight, whichever sends went.
-            // Ahead of the held word's step: a line reads the ended sends
-            // on both sides of that word and takes the lower, so it never
-            // reads the word without what went.
+            // Sends the newest of which was made at or before the instant
+            // the ended sends count behind leave nothing there: a report
+            // states each, and none has a part among them ([`Ended`]). A
+            // release stores its instant ahead of this settle, so what
+            // its own report covers goes that way too.
             let tokens = gone.tokens.saturating_add(gone.estimates);
             let tokens = i64::try_from(tokens).unwrap_or(i64::MAX);
-            self.end(-i64::from(gone.sends), -tokens);
-            self.let_go(i64::from(gone.sends), tokens, gone.newest_micros);
+            if gone.newest_micros > self.ended().since.load(Ordering::Relaxed) {
+                self.end(-i64::from(gone.sends), -tokens);
+                self.let_go(i64::from(gone.sends), tokens, gone.newest_micros);
+            }
             self.take_fold_out(gone);
         }
         self.publish_folds(folds);
@@ -1152,9 +1173,17 @@ impl RankCredit {
     /// ended is known to nobody. So a line reads none of them: it reads
     /// the row's sends from here on. Under every lane's lock, where no
     /// dispatch lands: the sums are the sends the row holds, and no more.
+    ///
+    /// The sends a release through the row's instant lets go leave
+    /// first, as a read through it lets them go: such a release starts
+    /// nothing, so none of them takes a part ([`Ended`]).
     #[cfg(feature = "in-process")]
     fn end_held(&self) {
-        let _held_lanes = self.lock_lanes();
+        let mut held_lanes = self.lock_lanes();
+        let since = self.ended().since.load(Ordering::Relaxed);
+        if self.reaches(since) {
+            self.release_held(&mut held_lanes, since);
+        }
         // What the far bound let go is none of the sends the row holds:
         // no later start lays it out of the sums.
         self.gone_behind(u64::MAX);
@@ -1265,9 +1294,10 @@ impl RankCredit {
     /// end and no line's read crosses a start, two starts never cross,
     /// and the second release through one instant starts nothing.
     ///
-    /// It runs ahead of the release's own steps. A line that reads
-    /// across the release finds the sums cleared or the sends still
-    /// held, and never the sends gone with their ends still counted.
+    /// It runs ahead of the release's own steps. The settle that the
+    /// release runs reads the instant stored here: it takes nothing out
+    /// of the new sums for sends that this release's report states
+    /// ([`Self::settle_held`]).
     ///
     /// The sums are cleared whole, but for what the row's far bound let
     /// go and this release falls short of ([`Self::gone_behind`]). An

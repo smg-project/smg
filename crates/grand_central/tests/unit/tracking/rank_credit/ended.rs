@@ -292,6 +292,62 @@ fn a_row_read_as_ended_reads_none_of_what_its_far_bound_let_go() {
     );
 }
 
+/// A report leaves nothing of what its own settle lets go. A row takes
+/// 57,345 sends of one token at the instants 1 to 57,345 with no read
+/// between them: more of them wait in its lanes than its fold still
+/// takes. A report sampled at the newest send settles them first: the
+/// fold fills, and the far bound lets one send go. The report states
+/// that send with every other, so it takes nothing out of the ended
+/// sends: the row reads no send in flight, and a later send alone.
+#[test]
+fn a_report_leaves_nothing_of_what_its_own_settle_lets_go() {
+    take_lane(0);
+    let row = RankCredit::default();
+    for at in 1..=57_345 {
+        row.record(at, SendSize::stated(1));
+    }
+    let singles = u64::try_from(row.singles_for_test()).expect("a count of sends");
+    let room = FOLDED_MOST - (57_345 - singles);
+    assert!(
+        singles - RANK_CREDIT_KEPT > room,
+        "more wait than the fold takes"
+    );
+    assert_eq!(flying(&row, 57_345), (0, 0), "the report states every send");
+    assert_eq!(
+        row.ended_so_far(),
+        (0, 0),
+        "nothing of what the bound let go"
+    );
+    row.record(60_000, SendSize::stated(1));
+    assert_eq!(flying(&row, 57_345), (1, 1), "a later send, and no other");
+    row.send_ended(1, 60_000);
+    assert_eq!(flying(&row, 57_345), (0, 0));
+}
+
+/// The same where the release starts nothing. A report sampled at
+/// 100,000 states the row's first send, and 57,345 sends dated before it
+/// land late. A second read through that report settles them, and the
+/// far bound lets one go. That send was made at or before the instant
+/// the ended sends count behind: it takes nothing out of them either.
+#[test]
+fn a_release_that_starts_nothing_leaves_nothing_of_what_its_settle_lets_go() {
+    take_lane(0);
+    let row = RankCredit::default();
+    row.record(1, SendSize::stated(1));
+    assert_eq!(flying(&row, 100_000), (0, 0), "a report states the first");
+    for at in 2..=57_346 {
+        row.record(at, SendSize::stated(1));
+    }
+    assert_eq!(flying(&row, 100_000), (0, 0), "the same report states each");
+    assert_eq!(
+        row.ended_so_far(),
+        (0, 0),
+        "nothing of what the bound let go"
+    );
+    row.record(100_001, SendSize::stated(1));
+    assert_eq!(flying(&row, 100_000), (1, 1), "a later send, and no other");
+}
+
 /// A copy takes the ended sends of the row it reads with that row's
 /// sends, and the instant they count behind.
 #[test]
@@ -415,9 +471,28 @@ fn a_row_of_sends_that_took_no_end_reads_each_as_ended() {
     assert_eq!(flying(&row, 0), (0, 0));
 }
 
+/// A row that reads its sends as ended lets go first what its last
+/// report states: a send that landed late, dated at or before the
+/// instant the ended sends count behind. The next read through that
+/// report would let it go and start nothing, so it takes no part.
+#[test]
+fn a_row_read_as_ended_lets_go_first_what_its_last_report_states() {
+    let row = RankCredit::default();
+    row.record(100, SendSize::stated(10));
+    assert_eq!(flying(&row, 500), (0, 0), "a report states the first");
+    row.record(450, SendSize::stated(10));
+    row.record(600, SendSize::stated(10));
+    row.end_held();
+    assert_eq!(row.ended_so_far(), (1, 10), "the send the row still holds");
+    assert_eq!(flying(&row, 500), (0, 0), "none of the sends it held");
+    row.record(700, SendSize::stated(10));
+    assert_eq!(flying(&row, 500), (1, 10), "a send since stands whole");
+}
+
 /// A send that is born ended joins the ended sends in the step that
-/// holds it, whatever instant they count behind: a line reads nothing
-/// of it, ahead of a release and behind one that leaves it in the row.
+/// holds it, where it is dated behind the instant they count behind: a
+/// line reads nothing of it, ahead of a release and behind one that
+/// leaves it in the row.
 #[test]
 fn a_send_ended_at_its_dispatch_reads_as_nothing() {
     let row = RankCredit::default();
@@ -441,6 +516,22 @@ fn a_send_born_ended_leaves_with_its_part_at_a_release() {
     assert_eq!(row.ended_so_far(), (0, 0), "its part went with it");
     row.record(300, SendSize::stated(10));
     assert_eq!(flying(&row, 150), (1, 10), "a later send stands whole");
+}
+
+/// A send born ended that a report already states adds no part: it is
+/// dated at or before the instant the ended sends count behind, and the
+/// next read through that report lets it go and starts nothing. No part
+/// of it is left to take a later send's.
+#[test]
+fn a_send_born_ended_that_a_report_states_adds_no_part() {
+    let row = RankCredit::default();
+    row.record(100, SendSize::stated(10));
+    assert_eq!(flying(&row, 500), (0, 0), "a report states the first");
+    row.record_ended(450, SendSize::stated(10));
+    assert_eq!(row.ended_so_far(), (0, 0), "a send the report states");
+    assert_eq!(flying(&row, 500), (0, 0), "the same report lets it go");
+    row.record(600, SendSize::stated(10));
+    assert_eq!(flying(&row, 500), (1, 10), "a later send stands whole");
 }
 
 /// A copy of a rank whose rows hold no send stands behind the instant

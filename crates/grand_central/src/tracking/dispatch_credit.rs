@@ -453,8 +453,10 @@ impl DispatchCredit {
     /// step, under the lock that holds the send
     /// ([`RankCredit::record_ended`](super::rank_credit::RankCredit::record_ended)):
     /// no release and no change of membership comes between the two,
-    /// and the part joins no other row. A send that states no holding
-    /// hands `held` as zero and is counted whole.
+    /// and the part joins no other row. A send that a report of its
+    /// worker already states adds no part: the row's next release lets
+    /// it go. A send that states no holding hands `held` as zero and is
+    /// counted whole.
     #[cfg(feature = "in-process")]
     #[cold]
     #[inline(never)]
