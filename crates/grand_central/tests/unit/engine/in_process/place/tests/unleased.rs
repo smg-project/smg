@@ -1,9 +1,9 @@
 //! The cases of a placement that owes its send under no lease
 //! ([`Placement::taken`]): under which documents a single request the
-//! placing call decides is issued no lease, over its bare facts and over
-//! the request the call made, that a count of sends is fed alike by a
-//! lease's dispatch and by such a placement's send, and what the placement
-//! answers its host.
+//! placing call decides is issued no lease, over its bare facts, at a
+//! place one pick decides and over the request the call made, that a count
+//! of sends is fed alike by a lease's dispatch and by such a placement's
+//! send, and what the placement answers its host.
 
 use super::{
     bare::{leveled, stated, word_under, Noted},
@@ -1112,6 +1112,48 @@ fn a_labelled_bindings_request_owes_its_send_where_its_sends_are_counted() {
             assert_eq!(sent, went, "each send on the rank of its worker");
         }
     }
+}
+
+/// A place one pick decides owes its send where another profile of its
+/// document counts sends. The rotation's binding takes no word of a lease,
+/// and its workers' sends are the other profile's to read: the placement
+/// states each send, and the count takes it on the rank of the worker
+/// taken, as it takes a lease's dispatch. No id of the engine's counter is
+/// taken.
+#[test]
+fn a_place_beside_another_profiles_count_of_sends_owes_its_send() {
+    let mut document = PolicySpec::preset("least_load").expect("a built-in preset");
+    let turns = PolicySpec::preset("round_robin").expect("a built-in preset");
+    document.generation = 1;
+    let mut plain = turns.bindings[0].clone();
+    "plain".clone_into(&mut plain.matcher.model);
+    document.profiles.extend(turns.profiles);
+    document.bindings.insert(0, plain);
+    let engine = hosted(engine_of(&document));
+    assert!(engine.loaded().document.owes_sends_alone);
+    let ids = || engine.leases.0.load(atomic::Ordering::Relaxed);
+    let before = ids();
+    let list = pool(8);
+    let members = PublishedList::new(Arc::clone(&list));
+    let mut went = [0_u64; 8];
+    for _ in 0..16 {
+        let request = PlaceRequest {
+            model: "plain",
+            ..stated(&members, Prompt::NONE)
+        };
+        let mut placement = engine.place(&request).expect("a placement");
+        assert!(placement.owes_events(), "its send is owed");
+        let taken = |worker: &Arc<dyn Worker>| Arc::ptr_eq(worker, &placement.worker);
+        let at = list.iter().position(taken);
+        went[at.expect("a worker of the list")] += 1;
+        placement.sent(Side::Single);
+        placement.ended(Side::Single, ok());
+    }
+    assert_eq!(went, [2; 8], "the rotation's turns");
+    assert_eq!(ids(), before, "no id is taken");
+    let sent = |worker: &Arc<dyn Worker>| counted(engine, worker_id(worker.as_ref())).0[0];
+    let sent: Vec<u64> = list.iter().map(sent).collect();
+    assert_eq!(sent, went, "each send on the rank of its worker");
 }
 
 /// Under a hash index the placing call's send to a holder of the prompt's

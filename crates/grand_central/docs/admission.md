@@ -960,8 +960,14 @@ Log lines come at an edge, and none at a request:
 - **That road's price.**
   A single request outside the held bands pays 57.7 to 67.0 instructions more than under `log-only` at the whole `share`, and a pair 207.9 to 233.6.
 
-- **A model with no admission** in such a spec pays that too: the test is the spec's.
+- **A model with no admission** in such a spec pays that too where its request holds a lease: the test is the spec's.
   A later change takes it back for a lease whose request booked nothing.
+
+- **Beside a line that counts sends**, a single request of a model with no admission holds no lease where one pick decides its place and the placing call asked.
+  Its placement states its send itself, and each count of sends and the lines take it by its worker.
+  `round_robin` then reads 1684.0 to 1686.3 instructions a decision, where a lease read 2472.0 to 2473.1.
+  With no admission in the spec it reads 500.0: the send's count and a longer road to the place stand, and a later change takes them.
+  A request whose place takes a whole decision keeps its lease, as do a pair, an encode request and a request of a host that asks `decide_at`.
 
 - **A request of a held band** reads its model's latched flag.
   With the gate open it also reads each line's room and books its part.
@@ -1024,6 +1030,10 @@ It was counted against its parent, and its rows add to the table's:
 
 Under a `log-only` admission `pair_least_load` reads 7.0 more, 0.06 percent at most.
 The single cells `least_load` and `round_robin` read 5.0 less there.
+
+The piece that leases no place beside another model's admission moved two cells with no admission on, by the placing call.
+`bucket` reads 3.4 to 5.0 more, 0.22 percent at most: its pick keeps its lease, behind one test more of the spec's word.
+`least_load` reads 0.8 to 2.0 more, 0.04 percent at most: the compiler lays the pass anew around that test.
 
 The cells to count, head against parent:
 
