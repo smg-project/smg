@@ -307,12 +307,15 @@ fn relative_path(target: &Path, from: &Path) -> PathBuf {
 }
 
 /// A file of a checkpoint the Hub failed to serve: no answer, a 5xx, a 429, a
-/// transport failure; never its 404, the answer that the checkpoint does not
-/// ship the file, nor a 401/403, a checkpoint this caller cannot read (see
-/// `is_refused`). The message names the model, the file and the cause (the Hub's
-/// answer or the transport failure, the file's URL included) for the log; a
-/// client is told only that the model's configuration could not be fetched,
-/// since the fault is on the Hub's side and the next resolution asks again.
+/// transport failure, a size announced above `MAX_HUB_FILE_BYTES` or a body of
+/// another length than announced; never its 404, the answer that the
+/// checkpoint does not ship the file, nor a 401/403, a checkpoint this caller
+/// cannot read (see `is_refused`). The message names the model, the file and
+/// the cause (the Hub's answer or the transport failure, the file's URL
+/// included) for the log; a client is told only that the model's
+/// configuration could not be fetched. Nothing of a failed fetch is kept, so
+/// the next resolution asks again: a passing fault may clear by then, while a
+/// file announced above the ceiling is refused the same way.
 #[derive(Debug)]
 pub struct HubFetchError {
     /// The checkpoint, as the source named it.
@@ -641,9 +644,8 @@ mod tests {
     /// A Hub on loopback that answers a file's metadata request (`Range:
     /// bytes=0-0`) with the commit, etag and content range the client reads
     /// (the file `announced` long), and the file's own request as `body`
-    /// says; it records the file's
-    /// request arriving and, for a withheld body, the client closing the
-    /// connection.
+    /// says; it records the file's request arriving and, for a withheld body,
+    /// the client closing the connection.
     struct StubHub {
         endpoint: String,
         /// The file's request arrived.
