@@ -330,6 +330,15 @@ pub(super) fn alone_by(
 /// where the place of `model` is no such place, and where the request is
 /// made for another cause, named below.
 ///
+/// `CHARGED` says which labelled place it picks. Without it, one whose
+/// request is charged nothing: a place under a limit answers `None`,
+/// since the list keeps that place's word apart
+/// ([`PoolMembers::labelled_charged`]). With it, that place: its caller
+/// charged the request ahead of the pick
+/// ([`labelled_made`](super::place::labelled_made)). The two are two
+/// copies of one body, so the pick that is charged nothing tests nothing
+/// of the other's.
+///
 /// The decision's pass asks it behind the short path ([`alone`]), where
 /// that path answered that the request is made ([`Ahead::Made`]), under a
 /// document that names such a place
@@ -383,7 +392,7 @@ pub(super) fn alone_by(
 /// request of a place that lists no label runs none of this.
 #[cold]
 #[inline(never)]
-pub(super) fn labelled(
+pub(super) fn labelled<const CHARGED: bool>(
     own: Loaded<'_, '_>,
     model: &str,
     plain: Plain,
@@ -397,7 +406,11 @@ pub(super) fn labelled(
         return None;
     }
     let spec = &own.document.spec;
-    let word = members.labelled(spec, model);
+    let word = if CHARGED {
+        members.labelled_charged(spec, model)
+    } else {
+        members.labelled(spec, model)
+    };
     let Some((profile, at, super::OwnPicker::Turns)) = word else {
         let (profile, at, _) = word?;
         return labelled_alone(own, members, profile, at);

@@ -242,6 +242,13 @@ pub(in crate::engine) struct InForce {
     /// request whose list's word names such a place, and no other request
     /// pays for it.
     pub(super) picks_charged: bool,
+    /// Whether a labelled place of the document is charged ahead of its
+    /// pick ([`Engine::charges_labelled`](crate::engine::Engine::charges_labelled)),
+    /// under a document that takes no word on a lease and keeps no sample.
+    /// Read once, here: the decision's pass reads it behind a labelled
+    /// pick that named nobody
+    /// ([`place::labelled_made`](super::place::labelled_made)).
+    pub(super) charges_labelled: bool,
     /// Whether the draw that the call asks first ([`SingleFirst::Drawn`])
     /// charges a request of a place of the document ahead of it: a single
     /// place where nothing but the charge of its binding's admission
@@ -632,6 +639,7 @@ impl InForce {
             holds_labels,
             picks_labelled: !leases_or_samples && engine.picks_labelled(),
             picks_charged: !leases_or_samples && engine.picks_charged(),
+            charges_labelled: !leases_or_samples && engine.charges_labelled(),
             draws_charged: single_first == SingleFirst::Drawn && engine.draws_charged(),
             asks_ahead: needs.signal_cells || holds_labels || admits,
             keepers_read_signals: engine.keepers_read_signals(),

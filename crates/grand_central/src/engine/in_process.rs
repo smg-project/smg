@@ -435,8 +435,11 @@ pub(crate) struct PoolMembers {
     /// ([`Self::alone_at`]).
     alone: OnceLock<AloneKept>,
     /// The model of the list's first single request that asked it, and
-    /// that model's labelled place where it has one ([`Self::labelled`]).
-    labelled: OnceLock<(Box<str>, Option<LabelledWord>)>,
+    /// that model's labelled place where it has one: the word of a place
+    /// that is charged nothing ([`Self::labelled`]), then the word of one
+    /// whose request is charged ahead of its pick
+    /// ([`Self::labelled_charged`]).
+    labelled: OnceLock<(Box<str>, [Option<LabelledWord>; 2])>,
     /// The model of the list's first single request that asked it, and
     /// the profile of that model's place whose draw is charged where it
     /// has one ([`Self::drawn_charged`]).
@@ -607,19 +610,50 @@ impl PoolMembers {
     /// ([`Engine::labelled_for`]): its profile, the place of its
     /// binding's mask among the document's masks, which is the place of
     /// the list's cut for it ([`PoolRecords::cut_at`]), and the kind of
-    /// its profile's picker. Found once a list,
+    /// its profile's picker. `None` at a place whose request is charged
+    /// ahead of its pick: that word is kept apart
+    /// ([`Self::labelled_charged`]), so this one's reader tests nothing
+    /// more. Found once a list,
     /// for the model of the first request that asks, as [`Self::alone`]
     /// is. Asked under a document that names such a place alone
     /// ([`InForce::picks_labelled`]), behind a short path that named no
     /// pick ([`single::labelled`]).
     fn labelled(&self, spec: &AppliedSpec, model: &str) -> Option<LabelledWord> {
-        let find = || spec.engine().labelled_for(model, Phase::Single);
-        let (named, labelled) = self.labelled.get_or_init(|| (model.into(), find()));
+        let find = || Self::labelled_found(spec, model);
+        let (named, [free, _]) = self.labelled.get_or_init(|| (model.into(), find()));
         if **named == *model {
-            *labelled
+            *free
         } else {
-            find()
+            find()[0]
         }
+    }
+
+    /// [`Self::labelled`] for a labelled place whose request is charged
+    /// ahead of its pick, in the limits of its binding's admission. Asked
+    /// under a document that names such a place
+    /// ([`InForce::charges_labelled`]), behind a labelled pick that named
+    /// nobody ([`place::labelled_made`]).
+    fn labelled_charged(&self, spec: &AppliedSpec, model: &str) -> Option<LabelledWord> {
+        let find = || Self::labelled_found(spec, model);
+        let (named, [_, charged]) = self.labelled.get_or_init(|| (model.into(), find()));
+        if **named == *model {
+            *charged
+        } else {
+            find()[1]
+        }
+    }
+
+    /// The document's word of the labelled place of `model`
+    /// ([`Engine::labelled_for`]) as a list keeps it: first where the
+    /// request is charged nothing, second where it is charged ahead of
+    /// its pick. One of the two is `None`.
+    fn labelled_found(spec: &AppliedSpec, model: &str) -> [Option<LabelledWord>; 2] {
+        let word = spec.engine().labelled_for(model, Phase::Single);
+        let kept = |charged: bool| {
+            let (profile, at, by, _) = word.filter(|word| word.3 == charged)?;
+            Some((profile, at, by))
+        };
+        [kept(false), kept(true)]
     }
 
     /// The profile of the place of a single request of `model` over this
@@ -2371,7 +2405,8 @@ impl Loaded<'_, '_> {
     /// its place is a labelled one that one pick decides among the workers
     /// that carry the labels ([`single::labelled`]). Nor is it made where
     /// its place is a charged one: it is charged, and one pick answers
-    /// ([`place::charged_made`]).
+    /// ([`place::charged_made`]; [`place::labelled_made`] at a labelled
+    /// place).
     ///
     /// A single request that call made holds no lease
     /// ([`single::unleased`]) under a document where a count of sends is
@@ -2438,8 +2473,18 @@ impl Loaded<'_, '_> {
                     // arm.
                     single::Ahead::Made if late.is_some() && self.document.picks_labelled => {
                         let model = maker.model();
-                        if let Some(pick) = single::labelled(self, model, plain, members) {
+                        let pick = single::labelled::<false>(self, model, plain, members);
+                        if let Some(pick) = pick {
                             return Ok(Some(pick));
+                        }
+                        // No labelled pick. A labelled place under a limit
+                        // is charged ahead of its pick, out of line: one
+                        // test more, under a document that names one.
+                        if let Some(made) = late.filter(|_| self.document.charges_labelled) {
+                            let charged = place::labelled_made(self, made, plain, members, whole);
+                            if let Some(answer) = charged {
+                                return Ok(answer);
+                            }
                         }
                         None
                     }

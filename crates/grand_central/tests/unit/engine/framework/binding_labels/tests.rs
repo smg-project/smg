@@ -302,7 +302,7 @@ fn the_place_of_a_labelled_binding_is_not_one_picks() {
     assert!(engine.alone_for("gold-1", Phase::Single).is_none());
     let labelled = |engine: &Engine, model| {
         let place = engine.labelled_for(model, Phase::Single);
-        place.map(|(_, at, _)| at)
+        place.map(|(_, at, _, _)| at)
     };
     assert_eq!(labelled(&engine, "gold-1"), Some(0));
 
@@ -396,7 +396,7 @@ fn a_labelled_place_is_one_picks_by_the_kind_its_builder_says() {
             };
             assert_eq!(in_the_way, Some(InTheWay::Labels), "{name}");
             let place = engine.labelled_for(&model, Phase::Single);
-            place.map(|(_, _, by)| by)
+            place.map(|(_, _, by, _)| by)
         })
     };
     assert_eq!(kinds(&engine), [None; 5], "an engine built in code");

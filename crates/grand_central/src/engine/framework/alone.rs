@@ -185,6 +185,11 @@ enum OnePick {
     /// by the picker's kind, ahead of the request's making. The labels
     /// stand in the way of a caller that asks for picks of a picker
     /// alone: its pick is made over every worker it hands.
+    ///
+    /// Or nothing but the labels and the charge of the binding's
+    /// admission, which states a limit and no pressure line: that call
+    /// charges the request ahead of the pick, and the admission is what
+    /// stands in such a caller's way ([`InTheWay::Admission`]).
     Labelled(InTheWay),
     /// Every request, charged in the limits of the binding's admission
     /// ahead of its pick: nothing but the admission stands in the way, and
@@ -409,6 +414,10 @@ impl Engine {
     /// request it states itself. `None` for any other place, and for a
     /// mask past the 256th of a document: the request is made.
     ///
+    /// The last word says whether the charge of the binding's admission
+    /// stands there beside the labels: that call charges such a request
+    /// ahead of the pick.
+    ///
     /// The mask's place is one search of the masks the engine keeps
     /// ([`Self::mask_place`]): no list of the masks is made here, where a
     /// request of a list's second model asks at each call.
@@ -417,14 +426,20 @@ impl Engine {
         &self,
         model: &str,
         phase: Phase,
-    ) -> Option<(AloneProfile, u8, super::OwnPicker)> {
+    ) -> Option<(AloneProfile, u8, super::OwnPicker, bool)> {
         let place = self.named(model, phase).ok()?;
-        let OnePick::Labelled(_) = self.one_pick(place) else {
+        let OnePick::Labelled(way) = self.one_pick(place) else {
             return None;
         };
         let by = self.own_picker(place.index)?;
         let at = self.mask_place(self.labels_at(place.at));
-        Some((AloneProfile(place.index), u8::try_from(at).ok()?, by))
+        let charged = matches!(way, InTheWay::Admission);
+        Some((
+            AloneProfile(place.index),
+            u8::try_from(at).ok()?,
+            by,
+            charged,
+        ))
     }
 
     /// The profile of the place of `model` and `phase` where nothing but
@@ -573,12 +588,26 @@ impl Engine {
     /// ([`OnePick::Labelled`], [`Self::labelled_for`]). The engine of a
     /// gateway's own process asks it once, where a document is put in
     /// force: under a document that names no such place the call that
-    /// places a request asks no labelled pick.
+    /// places a request asks no labelled pick. A labelled place that is
+    /// charged ahead of its pick counts ([`Self::charges_labelled`]).
     #[cfg(feature = "in-process")]
     pub(crate) fn picks_labelled(&self) -> bool {
         self.places()
             .filter(|place| place.phase == Phase::Single)
             .any(|place| matches!(self.one_pick(place), OnePick::Labelled(_)))
+    }
+
+    /// Whether a single place the document names is one pick's among the
+    /// workers that carry its binding's labels but for the charge of its
+    /// admission ([`OnePick::Labelled`] with [`InTheWay::Admission`]).
+    /// Asked once, where a document is put in force: under a document
+    /// that names no such place a labelled pick that names nobody is asked
+    /// no charge.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn charges_labelled(&self) -> bool {
+        self.places()
+            .filter(|place| place.phase == Phase::Single)
+            .any(|place| matches!(self.one_pick(place), OnePick::Labelled(InTheWay::Admission)))
     }
 
     /// Whether one pick decides a single place the document names but for
@@ -932,7 +961,9 @@ impl Engine {
     /// as its whole decision charges it, and picks the place by the
     /// profile's own picker. One pick of a caller's own charges none, so
     /// the admission stands in its way. A host's own maker makes its
-    /// request, as before.
+    /// request, as before. A binding that lists labels beside such an
+    /// admission is a labelled place under one of those pickers: its
+    /// request is charged, and then picked among the labelled workers.
     fn one_pick(&self, place: Named<'_>) -> OnePick {
         if let Some(stage) = self.stage_in_the_way(place.index, place.profile, place.phase) {
             let marks = self.marks.get(usize::from(place.index));
@@ -982,13 +1013,17 @@ impl Engine {
         if self.admitted_at(place.at) {
             // An admission of limits alone holds no request: where the
             // binding asks nothing else, the placing call charges the
-            // request and picks its place.
+            // request and picks its place. Where the binding lists labels
+            // too, under one of the crate's own pickers, that call picks
+            // among the labelled workers behind the charge.
             let charged = binding.plan == Plan::Single
                 && self.limits_alone_at(place.at)
-                && self.labels_at(place.at) == 0
                 && !self.asks_at(place.at);
-            return if charged {
+            let labelled = self.labels_at(place.at) != 0;
+            return if charged && !labelled {
                 OnePick::Charged(InTheWay::Admission)
+            } else if charged && self.own_picker(place.index).is_some() {
+                OnePick::Labelled(InTheWay::Admission)
             } else {
                 OnePick::No(InTheWay::Admission)
             };
