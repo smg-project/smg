@@ -9,8 +9,9 @@
 //! books and of a spec's update, `docs/metrics.md` the page of sampled
 //! decisions and the metrics, `docs/presets.md` the page of the presets and
 //! `docs/benchmarks.md` the page of the benchmarks and their gates, each
-//! cut out and held the same way. `REFERENCE.md` holds the rest of the
-//! detail. Seventeen things are read:
+//! cut out and held the same way. `docs/try-it.md` is the page of a first
+//! run behind a gateway: no part of the reference, and held the same way.
+//! `REFERENCE.md` holds the rest of the detail. Seventeen things are read:
 //!
 //! - every fenced `yaml` block of a page is a whole policy document: it
 //!   parses, and the stock catalog validates it (a fragment is fenced as
@@ -65,7 +66,7 @@
 //!   paragraph, an item, a cell or a heading. Each fenced block names its
 //!   language and is closed by a
 //!   bare fence: behind an open one the walk would read the page's prose
-//!   as code;
+//!   as code. The try-it page is held to the same bounds;
 //! - the walk that holds those bounds refuses a short text over each of
 //!   them and passes one that stands at a bound, and the reading of a
 //!   page's blocks, headings and links is held to short texts the same
@@ -74,7 +75,7 @@
 //!   too, holds one sentence a source row in its paragraphs and its list
 //!   items. A renderer joins the rows, and two changes to a paragraph meet
 //!   only in a sentence both turn;
-//! - every link of the twelve pages to a path of the checkout resolves, and
+//! - every link of the thirteen pages to a path of the checkout resolves, and
 //!   a link that names a heading names one its page holds;
 //! - each command the README shows names what the checkout holds: this
 //!   package, features and an example of its manifest, a unit test of the
@@ -154,6 +155,11 @@ const PRESETS_DOCUMENTS: usize = 10;
 /// blocks are commands.
 const BENCHMARKS_DOCUMENTS: usize = 0;
 
+/// The documents the try-it page shows running: the spec a gateway prints
+/// for its round-robin flags, and that file whole behind the page's edit.
+/// The edit itself is fenced as a diff.
+const TRY_IT_DOCUMENTS: usize = 2;
+
 /// The commands the README shows, counted as its documents are.
 const README_COMMANDS: usize = 4;
 
@@ -180,10 +186,10 @@ const SERIES: usize = 22;
 /// least: a walk that finds fewer has lost the shape of the manifest.
 const FEATURES: usize = 9;
 
-/// The most words a sentence of a short page holds: the README and the ten
-/// pages cut out of the reference are the short pages. Nothing but a
-/// sentence's end splits one, so a chain joined by semicolons is one
-/// sentence.
+/// The most words a sentence of a short page holds: the README, the ten
+/// pages cut out of the reference and the try-it page are the short pages.
+/// Nothing but a sentence's end splits one, so a chain joined by semicolons
+/// is one sentence.
 const SENTENCE_WORDS: usize = 30;
 
 /// The most sentences a paragraph of a short page holds.
@@ -283,6 +289,12 @@ fn benchmarks() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/benchmarks.md")
 }
 
+/// The try-it page: two mock workers behind one gateway, a decision read
+/// back, and one rule changed.
+fn try_it() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/try-it.md")
+}
+
 /// One fenced block of the page.
 struct Block<'a> {
     /// The fence's language: `yaml`, `text`, `rust` or `sh`.
@@ -368,6 +380,7 @@ fn every_document_of_the_page_runs_over_the_stock_catalog() {
         ("metrics page", metrics(), METRICS_DOCUMENTS),
         ("presets' page", presets(), PRESETS_DOCUMENTS),
         ("benchmarks page", benchmarks(), BENCHMARKS_DOCUMENTS),
+        ("try-it page", try_it(), TRY_IT_DOCUMENTS),
         ("reference", reference(), DOCUMENTS),
     ] {
         let page = fs::read_to_string(path).expect("the page is readable");
@@ -427,6 +440,7 @@ fn a_refused_document_is_refused_in_the_words_the_page_shows() {
         ("metrics page", metrics()),
         ("presets' page", presets()),
         ("benchmarks page", benchmarks()),
+        ("try-it page", try_it()),
         ("reference", reference()),
     ] {
         let page = fs::read_to_string(path).expect("the page is readable");
@@ -1561,6 +1575,17 @@ fn the_benchmarks_pages_prose_stays_inside_the_same_bounds() {
     );
 }
 
+#[test]
+fn the_try_it_pages_prose_stays_inside_the_same_bounds() {
+    let page = fs::read_to_string(try_it()).expect("the try-it page is readable");
+    let over = over_bounds(&page);
+    assert!(
+        over.is_empty(),
+        "the try-it page is held to the README's bounds, and it is over them:\n{}",
+        over.join("\n")
+    );
+}
+
 /// A sentence of `words` words: a capital first and a full stop last.
 fn sentence(words: usize) -> String {
     let mut sentence = String::from("One");
@@ -1852,6 +1877,7 @@ fn every_link_of_a_page_resolves_heading_and_all() {
         ("metrics page", metrics()),
         ("presets' page", presets()),
         ("benchmarks page", benchmarks()),
+        ("try-it page", try_it()),
         ("reference", reference()),
     ] {
         let dead = dead_links(&path);
