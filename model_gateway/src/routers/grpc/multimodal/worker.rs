@@ -28,8 +28,9 @@ use llm_multimodal::{
         PreProcessorConfig,
     },
     EncoderDtype, FrameSampling, ImageDetail, MediaConnector, MediaConnectorConfig,
-    MediaConnectorError, MediaContentPart, MediaErrorCode, MediaFault, Modality, ModelMetadata,
-    ModelRegistry, MultiModalError, Parallelism, TransformError, POOL_THREADS_ENV,
+    MediaConnectorError, MediaContentPart, MediaErrorCode, MediaFault, MediaFetchRetryConfig,
+    Modality, ModelMetadata, ModelRegistry, MultiModalError, Parallelism, TransformError,
+    POOL_THREADS_ENV,
 };
 use llm_tokenizer::TokenizerTrait;
 use openai_protocol::worker::MmProcessingMode;
@@ -110,10 +111,12 @@ pub struct WorkerMediaSettings {
     /// capped by the connector's own limits.
     pub max_item_bytes: Option<usize>,
     pub allowed_domains: Option<Vec<String>>,
-    /// Budget for one image or audio fetch by URL, connect to last byte.
+    /// Per-attempt budget for an image or audio fetch by URL, connect to last byte.
     pub fetch_timeout: Duration,
-    /// Budget for one video fetch by URL, connect to last byte.
+    /// Per-attempt budget for a video fetch by URL, connect to last byte.
     pub video_fetch_timeout: Duration,
+    /// Retry policy for transient HTTP media URL fetch failures (disabled by default).
+    pub fetch_retry: MediaFetchRetryConfig,
     /// The engine's own video frame budget: its `--media-io-kwargs`
     /// `video.num_frames` when set (`0` for every frame), else its loader's
     /// default; `None` when unknown. A spec that samples the way the engine's
@@ -829,6 +832,7 @@ impl WorkerMediaPipeline {
             allowed_local_media_path: None,
             fetch_timeout: settings.fetch_timeout,
             video_fetch_timeout: settings.video_fetch_timeout,
+            fetch_retry: settings.fetch_retry,
         };
         // The line shows the allow-list as the connector enforces it (trimmed,
         // a list with no names being none), not as it was spelled.
@@ -836,6 +840,7 @@ impl WorkerMediaPipeline {
             allowed_media_domains =
                 ?llm_multimodal::effective_allowed_domains(connector_config.allowed_domains.as_deref()),
             allow_private_media_hosts = connector_config.allow_private_hosts,
+            fetch_max_retries = connector_config.fetch_retry.max_retries,
             "media fetch policy for worker-side processing"
         );
         let connector = build_with(
@@ -1547,6 +1552,7 @@ mod tests {
             allowed_domains: None,
             fetch_timeout: Duration::from_secs(1),
             video_fetch_timeout: Duration::from_secs(1),
+            fetch_retry: MediaFetchRetryConfig::default(),
             video_frame_budget: None,
             video_loader_rule: None,
             encoder_budget: None,
@@ -1816,6 +1822,7 @@ mod tests {
             allowed_domains: None,
             fetch_timeout: Duration::from_secs(1),
             video_fetch_timeout: Duration::from_secs(1),
+            fetch_retry: MediaFetchRetryConfig::default(),
             video_frame_budget: None,
             video_loader_rule: None,
             encoder_budget: None,

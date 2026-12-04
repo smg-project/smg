@@ -34,7 +34,13 @@ use engine_servicer::{
     DEFAULT_ENGINE_PREFILL_TOKENS_PER_SEC, DEFAULT_ENGINE_SILENCE_TIMEOUT,
     DEFAULT_ENGINE_STARTUP_CEILING, DEFAULT_ENGINE_STARTUP_TIMEOUT, PIXEL_MODALITIES,
 };
-use llm_multimodal::{jpeg_turbo::TurboJpegPolicy, MediaErrorCode, Modality};
+use llm_multimodal::{
+    jpeg_turbo::TurboJpegPolicy,
+    media::{
+        DEFAULT_FETCH_INITIAL_BACKOFF_MS, DEFAULT_FETCH_MAX_BACKOFF_MS, DEFAULT_FETCH_MAX_RETRIES,
+    },
+    MediaErrorCode, MediaFetchRetryConfig, Modality,
+};
 use prost::Message;
 use pyo3::{
     exceptions::{PyMemoryError, PyRuntimeError, PyTimeoutError, PyValueError},
@@ -754,6 +760,35 @@ fn native_media_options(
         .map(|v| v.extract())
         .transpose()?
         .unwrap_or(30_000);
+    let fetch_max_retries: u32 = item("fetch_max_retries")?
+        .map(|v| v.extract())
+        .transpose()?
+        .unwrap_or(DEFAULT_FETCH_MAX_RETRIES);
+    let fetch_initial_backoff_ms: u64 = item("fetch_initial_backoff_ms")?
+        .map(|v| v.extract())
+        .transpose()?
+        .unwrap_or(DEFAULT_FETCH_INITIAL_BACKOFF_MS);
+    let fetch_max_backoff_ms: u64 = item("fetch_max_backoff_ms")?
+        .map(|v| v.extract())
+        .transpose()?
+        .unwrap_or(DEFAULT_FETCH_MAX_BACKOFF_MS);
+    if fetch_initial_backoff_ms == 0 {
+        return Err(PyValueError::new_err(
+            "fetch_initial_backoff_ms must be positive",
+        ));
+    }
+    if fetch_max_backoff_ms < fetch_initial_backoff_ms {
+        return Err(PyValueError::new_err(format!(
+            "fetch_max_backoff_ms ({fetch_max_backoff_ms}) must be >= \
+             fetch_initial_backoff_ms ({fetch_initial_backoff_ms})"
+        )));
+    }
+    let fetch_retry = MediaFetchRetryConfig {
+        max_retries: fetch_max_retries,
+        initial_backoff_ms: fetch_initial_backoff_ms,
+        max_backoff_ms: fetch_max_backoff_ms,
+        ..MediaFetchRetryConfig::default()
+    };
     // The engine's per-prompt limits by modality name; one the pipeline does
     // not fetch is of no consequence here.
     let engine_item_limits = item("engine_item_limits")?
@@ -799,6 +834,7 @@ fn native_media_options(
             allowed_domains,
             fetch_timeout: Duration::from_millis(fetch_timeout_ms),
             video_fetch_timeout: Duration::from_millis(video_fetch_timeout_ms),
+            fetch_retry,
             video_frame_budget,
             video_loader_rule: string("video_loader_rule")?,
             encoder_budget,
