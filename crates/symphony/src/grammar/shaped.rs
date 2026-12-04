@@ -4,9 +4,11 @@
 //! A shape's patterns read many spellings of a call; the tag writes the layout's. A call is the
 //! region's terminal and the header as written, the tool's name in its place; then the tool's
 //! parameters, one per property of its schema in the schema's order, each optional unless the
-//! schema requires it, each written as the layout writes a parameter (its tag with the key, the
-//! value, the end), with the layout's text before the first, between two and after the last; then
-//! the trailer and the terminal that closes the call. What follows a parameter whether another
+//! schema requires it (past the node bound of the `schema` module, where an end closes the tag,
+//! the same parameters as alternatives, any number of them), each written as the layout writes a
+//! parameter (its tag with the key, the value, the end), with the layout's text before the first,
+//! between two and after the last; then the trailer and the terminal that closes the call. What
+//! follows a parameter whether another
 //! follows or not (the text the layout writes between two parameters and after the last begin with
 //! alike, as the newline a template writes after each) is the parameter's own, so a call that
 //! writes no parameter has the header, the text before the first and the rest of the text after the
@@ -343,8 +345,10 @@ impl<'l> Parameters<'l> {
     /// the separator between two. `None` when the tag does not read back a key the schema
     /// requires, or, for a tag the stop ends (`limited`), a value with no text after it, which an
     /// engine could not end. A schema without properties takes any parameters, at most one in a
-    /// tag the stop ends. One whose pairs, joined, would take more nodes than [`schema::NODES`]
-    /// takes the same pairs as alternatives, any number of them ([`schema::alternatives`]).
+    /// tag the stop ends. Where an end closes the tag, one whose pairs, joined, would take more
+    /// nodes than [`schema::NODES`] takes the same pairs as alternatives, any number of them
+    /// ([`schema::alternatives`]); a tag the stop ends holds no repetition, so its pairs stay
+    /// joined.
     fn of_tool(
         &self,
         shape: &CallShape,
@@ -383,7 +387,7 @@ impl<'l> Parameters<'l> {
             let value = values.of(property, definitions);
             pairs.push((sequence(vec![text(&before), value, text(&after)]), required));
         }
-        if !self.separator.is_empty() {
+        if !self.separator.is_empty() && !limited {
             let weights: Vec<(usize, bool)> = pairs
                 .iter()
                 .map(|(pair, required)| (pair.nodes(), *required))
@@ -1218,9 +1222,11 @@ mod tests {
     #[test]
     fn parameters_past_the_node_bound_take_their_own_alternatives() {
         // `count` optional strings and no required one, in a layout that writes a separator
-        // between two parameters and a tag the stop ends: the joined parameters fit the bound up
-        // to a count, and from the next one on the tag takes the same parameters as alternatives,
-        // so a call past the bound still writes two of them, each typed.
+        // between two parameters: the joined parameters fit the bound up to a count, and from the
+        // next one on, where an end closes the tag, they take the same parameters as
+        // alternatives, so a call past the bound still writes two of them, each typed. A tag the
+        // stop ends holds no repetition, which the engines refuse there: its parameters stay
+        // joined.
         let format = stopped().with_layout(stopped_layout());
         let strings = |count: usize| {
             let properties: serde_json::Map<String, Value> = (0..count)
@@ -1258,14 +1264,30 @@ mod tests {
             under["format"]["tags"][0]["content"],
             exact(&strings(past - 1)).to_json()
         );
-        let past_tag = payload(&format, &[tool("f", strings(past))], one_call).expect("a tag");
-        let content = &past_tag["format"]["tags"][0]["content"];
+        // This format's tag ends at the stop: past the bound, the joined parameters still, a tag
+        // the engines take.
+        let past_tools = [tool("f", strings(past))];
+        let stopped_past = format.grammar_for(&past_tools, one_call).expect("a tag");
+        stopped_past.check().expect("a tag the engines take");
         assert_eq!(
-            *content,
+            stopped_past.payload()["format"]["tags"][0]["content"],
+            exact(&strings(past)).to_json()
+        );
+        // A layout that writes a text after the call, so an end closes the tag: past the bound,
+        // the same parameters as alternatives, a tag the engines take.
+        let closed = stopped().with_layout(Layout {
+            after_calls: "[z]".into(),
+            ..stopped_layout()
+        });
+        let closed_past = closed.grammar_for(&past_tools, one_call).expect("a tag");
+        closed_past.check().expect("a tag the engines take");
+        let closed_payload = closed_past.payload();
+        let closed_tag = &closed_payload["format"]["tags"][0];
+        assert_eq!(closed_tag["end"], "[z]");
+        assert_eq!(
+            closed_tag["content"],
             schema::alternatives(&own(&strings(past)), " ").to_json()
         );
-        let bare = payload(&format, &[tool("f", value!({"type": "object"}))], one_call);
-        assert_ne!(Some(past_tag.clone()), bare, "not the at-most-one form");
     }
 
     #[test]

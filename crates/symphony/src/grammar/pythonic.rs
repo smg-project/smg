@@ -5,8 +5,10 @@
 //!
 //! A call is the tool's name, `(`, its arguments and `)`. The arguments are `key=value` pairs in
 //! the schema's order, joined by `, `, each present when the schema requires it and otherwise
-//! optional, the comma between two present pairs only (the `schema` module's `joined`). A value
-//! follows the property's type in the dialect's spelling of a value, which is
+//! optional, the comma between two present pairs only (the `schema` module's `joined`), or, where
+//! those would pass its node bound, the same pairs as alternatives, any number of them (its
+//! `alternatives`). A value follows the property's type in the dialect's spelling of a value,
+//! which is
 //! the template's: LFM2.5 writes Python, a string in either quote (`"Paris"`, `'Paris'`), a
 //! string `enum` as one of its values quoted the same way, a boolean as `True` or `False`, `null`
 //! as `None`; Olmo 3 writes every value through `tojson`, so JSON, a string in double quotes, an
@@ -462,6 +464,20 @@ mod tests {
         properties.insert("gone".to_string(), value!({"$ref": "#/$defs/Gone"}));
         let schema = value!({"type": "object", "properties": properties});
         let dict = pairs(&schema, Values::Python, Keys::Dict).expect("pairs");
+        // Past the bound: the pairs as alternatives, the pointer's value replaced as for every
+        // pair.
+        let definitions = Definitions::of(&schema);
+        let own: Vec<(Grammar, bool)> = schema["properties"]
+            .as_object()
+            .expect("properties")
+            .iter()
+            .map(|(key, property)| {
+                let pair = argument(key, property, definitions, Values::Python, Keys::Dict);
+                (pair, false)
+            })
+            .collect();
+        assert!(joined(&own, ", ").nodes() > NODES, "past the bound");
+        assert_eq!(dict.to_json(), alternatives(&own, ", ").to_json());
         let written = dict.to_json().to_string();
         assert!(written.contains("'gone': "), "{written}");
         assert!(!written.contains("#/$defs/Gone"), "{written}");
