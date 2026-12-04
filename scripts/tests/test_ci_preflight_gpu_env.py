@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import io
 import json
 import re
@@ -613,6 +614,72 @@ def test_preflight_explicit_ucx_net_devices_and_mc_force_hca_port_selection(tmp_
         assert rc_nightly_1p3d == 0
         assert err_nightly_1p3d.getvalue() == ""
 
+        # Marker keyword '-k gpu', '-k=TestPDMixedTransport', and multi-target runs where
+        # one target is whole-file test_pd_topologies.py and another is node-qualified
+        # must all retain the mixed-transport NIXL port-1 check.
+        for extra_case in (
+            {"E2E_TEST_FILTER": "-k gpu"},
+            {"E2E_TEST_FILTER": '-k "gpu and 2p2d"'},
+            {"E2E_TEST_FILTER": "-k=TestPDMixedTransport"},
+            {"E2E_TEST_FILTER": "-k TestPDMixedTransport"},
+            {
+                "E2E_TEST_DIRS": (
+                    "e2e_test/router/test_pd_topologies.py "
+                    "e2e_test/router/test_pd_responses.py::TestPDResponsesGrpc"
+                )
+            },
+        ):
+            out_case, err_case = io.StringIO(), io.StringIO()
+            rc_case = preflight.run_preflight(
+                {
+                    "E2E_ENGINE": "vllm",
+                    "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
+                    "E2E_KV_BACKEND": "mooncake",
+                    "E2E_VLLM_KV_BACKEND": "mooncake",
+                    "E2E_VLLM_EXTRA_KV_BACKENDS": "mooncake",
+                    "E2E_PD_REQUIRE_RDMA": "1",
+                    **extra_case,
+                },
+                "nvidia",
+                sysfs_root=sysfs_p2_up,
+                memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+                run_cmd=_ibv_runner(
+                    active=set(),
+                    available=available,
+                    per_device_ports={"mlx5_0": {"1": "PORT_DOWN (1)", "2": "PORT_ACTIVE (4)"}},
+                ),
+                out=out_case,
+                err=err_case,
+            )
+            assert rc_case == 1, extra_case
+            assert "No ACTIVE RDMA HCA verified on port 1" in err_case.getvalue()
+
+        # '-k "not gpu"' excludes the gpu-marked mixed classes, so Mooncake passes.
+        out_not_gpu, err_not_gpu = io.StringIO(), io.StringIO()
+        rc_not_gpu = preflight.run_preflight(
+            {
+                "E2E_ENGINE": "vllm",
+                "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
+                "E2E_TEST_FILTER": '-k "not gpu"',
+                "E2E_KV_BACKEND": "mooncake",
+                "E2E_VLLM_KV_BACKEND": "mooncake",
+                "E2E_VLLM_EXTRA_KV_BACKENDS": "mooncake",
+                "E2E_PD_REQUIRE_RDMA": "1",
+            },
+            "nvidia",
+            sysfs_root=sysfs_p2_up,
+            memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+            run_cmd=_ibv_runner(
+                active=set(),
+                available=available,
+                per_device_ports={"mlx5_0": {"1": "PORT_DOWN (1)", "2": "PORT_ACTIVE (4)"}},
+            ),
+            out=out_not_gpu,
+            err=err_not_gpu,
+        )
+        assert rc_not_gpu == 0
+        assert err_not_gpu.getvalue() == ""
+
     # AMD NIXL enables UCX IB by default even without E2E_PD_REQUIRE_RDMA, so in a mixed
     # lane with active MC_FORCE_HCA=mlx5_0 and down UCX_NET_DEVICES=mlx5_1:1, preflight
     # must fail in both ibv_devinfo and sysfs fallback paths.
@@ -641,6 +708,53 @@ def test_preflight_explicit_ucx_net_devices_and_mc_force_hca_port_selection(tmp_
         )
         assert rc_amd == 1
         assert "No ACTIVE RDMA HCA verified for UCX_NET_DEVICES='mlx5_1:1'" in err_amd.getvalue()
+
+
+def test_mixed_transport_topology_cases_match_test_pd_topologies_ast():
+    tree = ast.parse((REPO_ROOT / "e2e_test/router/test_pd_topologies.py").read_text())
+    discovered: list[tuple[str, str, str, set[str]]] = []
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef):
+            continue
+        has_both = any(
+            isinstance(dec, ast.Name) and dec.id == "_NEEDS_BOTH_VLLM_TRANSPORTS"
+            for dec in node.decorator_list
+        )
+        if not has_both:
+            continue
+        markers: set[str] = {"skipif"}
+        param_id: str | None = None
+        for dec in node.decorator_list:
+            target = dec.func if isinstance(dec, ast.Call) else dec
+            if (
+                isinstance(target, ast.Attribute)
+                and isinstance(target.value, ast.Attribute)
+                and target.value.attr == "mark"
+            ):
+                markers.add(target.attr)
+                if target.attr == "parametrize" and isinstance(dec, ast.Call):
+                    for sub in ast.walk(dec):
+                        if isinstance(sub, ast.keyword) and sub.arg == "id":
+                            assert isinstance(sub.value, ast.Constant)
+                            param_id = str(sub.value.value)
+        methods = [
+            item.name
+            for item in node.body
+            if isinstance(item, ast.FunctionDef) and item.name.startswith("test_")
+        ]
+        assert len(methods) == 1 and param_id is not None
+        discovered.append((node.name, methods[0], param_id, markers))
+
+    recorded = [
+        (cls_name, func_name, param_id, set(keywords))
+        for cls_name, func_name, param_id, keywords in preflight._MIXED_TRANSPORT_TOPOLOGY_CASES
+    ]
+    assert len(recorded) == len(discovered)
+    for (cls_r, fn_r, pid_r, kw_r), (cls_d, fn_d, pid_d, markers_d) in zip(
+        recorded, discovered, strict=True
+    ):
+        assert (cls_r, fn_r, pid_r) == (cls_d, fn_d, pid_d)
+        assert markers_d <= kw_r
 
 
 def test_preflight_dual_port_validates_worker_port_1_in_ibv_and_sysfs(tmp_path):

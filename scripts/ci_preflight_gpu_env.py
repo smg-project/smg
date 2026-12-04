@@ -44,12 +44,49 @@ WORKER_RDMA_PORT = "1"
 _IBV_PORT_RE = re.compile(r"^port:\s*(\d+)\b")
 _SYSFS_ACTIVE_RE = re.compile(r"\bACTIVE\b", re.IGNORECASE)
 _PYTEST_K_TOKEN_RE = re.compile(r"\s*(\(|\)|[^\s()]+)")
-# Exact node IDs of the mixed NIXL+Mooncake tests in e2e_test/router/test_pd_topologies.py.
-_MIXED_TRANSPORT_TOPOLOGY_NODES = (
-    "e2e_test/router/test_pd_topologies.py::TestPDMixedTransport::"
-    "test_every_request_lands_on_a_matching_pair[2p2d-mixed-kv]",
-    "e2e_test/router/test_pd_topologies.py::TestPDMismatchedTransport::"
-    "test_request_is_refused_at_placement[1p1d-kv-mismatch]",
+# Exact pytest metadata (class, method, param id, keywords including markers) for
+# @_NEEDS_BOTH_VLLM_TRANSPORTS tests in e2e_test/router/test_pd_topologies.py.
+_MIXED_TRANSPORT_TOPOLOGY_CASES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
+    (
+        "TestPDMixedTransport",
+        "test_every_request_lands_on_a_matching_pair",
+        "2p2d-mixed-kv",
+        (
+            "e2e_test",
+            "router",
+            "test_pd_topologies.py",
+            "TestPDMixedTransport",
+            "test_every_request_lands_on_a_matching_pair[2p2d-mixed-kv]",
+            "engine",
+            "gpu",
+            "e2e",
+            "model",
+            "workers",
+            "gateway",
+            "parametrize",
+            "skipif",
+        ),
+    ),
+    (
+        "TestPDMismatchedTransport",
+        "test_request_is_refused_at_placement",
+        "1p1d-kv-mismatch",
+        (
+            "e2e_test",
+            "router",
+            "test_pd_topologies.py",
+            "TestPDMismatchedTransport",
+            "test_request_is_refused_at_placement[1p1d-kv-mismatch]",
+            "engine",
+            "gpu",
+            "e2e",
+            "model",
+            "workers",
+            "gateway",
+            "parametrize",
+            "skipif",
+        ),
+    ),
 )
 
 
@@ -324,11 +361,15 @@ def _extract_pytest_k_expr(test_filter: str) -> str | None:
     idx = 0
     while idx < len(argv):
         arg = argv[idx]
-        if arg == "-k" and idx + 1 < len(argv):
+        if arg == "--":
+            break
+        if arg in ("-k", "--keyword") and idx + 1 < len(argv):
             expr = argv[idx + 1]
             idx += 2
             continue
-        if arg.startswith("-k") and len(arg) > 2:
+        if arg.startswith("-k="):
+            expr = arg[3:]
+        elif arg.startswith("-k") and len(arg) > 2:
             expr = arg[2:]
         elif arg.startswith("--keyword="):
             expr = arg.split("=", 1)[1]
@@ -336,15 +377,17 @@ def _extract_pytest_k_expr(test_filter: str) -> str | None:
     return expr
 
 
-def _eval_pytest_k_expr(expr: str, candidate: str) -> bool:
-    """Evaluate a pytest ``-k`` boolean expression against a candidate node ID.
+def _eval_pytest_k_expr(expr: str, keywords: tuple[str, ...]) -> bool:
+    """Evaluate a pytest ``-k`` boolean expression against an item's keyword names.
 
-    Returns True conservatively if the expression cannot be parsed.
+    Matches pytest's ``KeywordMatcher`` semantics (case-insensitive substring match
+    against any item keyword, including path segments, class, method/param, and
+    marker names). Returns True conservatively if the expression cannot be parsed.
     """
     tokens = _PYTEST_K_TOKEN_RE.findall(expr)
     if not tokens:
         return True
-    haystack = candidate.lower()
+    lower_keywords = tuple(kw.lower() for kw in keywords)
     idx = 0
 
     def parse_or() -> bool:
@@ -387,7 +430,8 @@ def _eval_pytest_k_expr(expr: str, candidate: str) -> bool:
         if tok in (")", "and", "or"):
             raise ValueError(f"unexpected token {tok!r}")
         idx += 1
-        return tok.lower() in haystack
+        needle = tok.lower()
+        return any(needle in kw for kw in lower_keywords)
 
     try:
         result = parse_or()
@@ -398,17 +442,33 @@ def _eval_pytest_k_expr(expr: str, candidate: str) -> bool:
         return True
 
 
-def _topology_selects_mixed_transport(test_targets: str, test_filter: str) -> bool:
-    """Return True if the selected topology tests include mixed NIXL+Mooncake classes."""
-    if "::" in test_targets:
-        return any(
-            marker in test_targets
-            for marker in ("testpdmixedtransport", "testpdmismatchedtransport")
-        )
+def _topology_selects_mixed_transport(
+    test_targets: str,
+    test_filter: str,
+    gpu_tier: int,
+) -> bool:
+    """Return True if any selected target runs the mixed NIXL+Mooncake topology classes."""
     k_expr = _extract_pytest_k_expr(test_filter)
-    if k_expr is None:
-        return True
-    return any(_eval_pytest_k_expr(k_expr, node_id) for node_id in _MIXED_TRANSPORT_TOPOLOGY_NODES)
+    for raw_target in test_targets.split():
+        path_part, sep, node_part = raw_target.partition("::")
+        normalized_path = path_part.rstrip("/")
+        is_topology_file = normalized_path.endswith("test_pd_topologies.py")
+        is_router_dir = normalized_path == "e2e_test/router" and gpu_tier >= 4 and not sep
+        if not (is_topology_file or is_router_dir):
+            continue
+        node_parts = [part for part in node_part.split("::") if part] if sep else []
+        for cls_name, func_name, param_id, keywords in _MIXED_TRANSPORT_TOPOLOGY_CASES:
+            if node_parts:
+                if node_parts[0] != cls_name.lower():
+                    continue
+                if len(node_parts) >= 2 and node_parts[1] not in (
+                    func_name.lower(),
+                    f"{func_name}[{param_id}]".lower(),
+                ):
+                    continue
+            if k_expr is None or _eval_pytest_k_expr(k_expr, keywords):
+                return True
+    return False
 
 
 def _active_kv_backends(env: Mapping[str, str], gpu_vendor: str) -> set[str]:
@@ -455,11 +515,9 @@ def _active_kv_backends(env: Mapping[str, str], gpu_vendor: str) -> set[str]:
     if (
         engine in ("vllm", "")
         and gpu_vendor != "amd"
-        and (
-            "test_pd_topologies" in test_targets
-            or (_ROUTER_DIR_RE.search(test_targets) and _parse_gpu_tier(env) >= 4)
+        and _topology_selects_mixed_transport(
+            test_targets, env.get("E2E_TEST_FILTER", ""), _parse_gpu_tier(env)
         )
-        and _topology_selects_mixed_transport(test_targets, env.get("E2E_TEST_FILTER", ""))
     ):
         # test_pd_topologies.py (TestPDMixedTransport / TestPDMismatchedTransport)
         # explicitly launches both nixl and mooncake workers on non-AMD vLLM lanes.
