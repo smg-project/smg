@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import random
+import re
 import signal
 import socket
 import subprocess
@@ -684,8 +685,28 @@ def detect_rdma_fabric_devices() -> list[str]:
     return devices
 
 
+def _natural_device_key(name: str) -> tuple[tuple[int, int | str], ...]:
+    """Return a natural sort key so e.g. ``mlx5_2`` sorts before ``mlx5_10``."""
+    return tuple(
+        (0, int(part)) if part.isdigit() else (1, part) for part in re.split(r"(\d+)", name) if part
+    )
+
+
+def detect_rdma_fabric_device_names() -> list[str]:
+    """RDMA fabric HCA names attached to ``rdma*`` netdevs, naturally sorted."""
+    return sorted(
+        (spec.split(":", 1)[0] for spec in detect_rdma_fabric_devices()),
+        key=_natural_device_key,
+    )
+
+
 def detect_ib_device() -> str | None:
-    """Detect first active InfiniBand device (e.g., mlx5_0).
+    """Detect first active InfiniBand device, preferring RDMA fabric NICs.
+
+    When ``detect_rdma_fabric_devices()`` finds ``rdma*`` fabric NICs in sysfs,
+    only those devices are probed so non-fabric VM/management NICs are never
+    selected blindly. Falls back to probing ``mlx5_0``..``mlx5_11`` only when
+    no ``rdma*`` fabric netdevs exist in sysfs.
 
     Returns:
         Device name if found (e.g., "mlx5_0"), None otherwise.
@@ -700,8 +721,8 @@ def detect_ib_device() -> str | None:
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return None
 
-    for i in range(12):
-        dev = f"mlx5_{i}"
+    candidates = detect_rdma_fabric_device_names() or [f"mlx5_{i}" for i in range(12)]
+    for dev in candidates:
         try:
             res = subprocess.run(
                 ["ibv_devinfo", dev],

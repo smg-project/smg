@@ -11,6 +11,7 @@ import signal
 import subprocess
 import tempfile
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import IO, Any
 
@@ -33,6 +34,7 @@ from .constants import (
     WorkerType,
     effective_startup_timeout,
     get_gpu_offset,
+    get_gpu_vendor,
     get_mm_processing,
     get_mock_wire,
     get_runtime,
@@ -43,6 +45,7 @@ from .constants import (
     get_zmq_engine_count,
     host_port,
     moriio_host,
+    pd_rdma_required,
     profile_startup_timeout,
     sglang_transfer_backend,
     startup_profile_definition,
@@ -55,6 +58,7 @@ from .model_specs import get_model_spec
 from .process_utils import (
     ProcessExitedError,
     detect_ib_device,
+    detect_rdma_fabric_device_names,
     detect_rdma_fabric_devices,
     get_engine_port,
     get_open_port,
@@ -71,6 +75,45 @@ from .sglang_gptoss import apply_environment as apply_gptoss_environment
 from .sglang_gptoss import prepare_launch as prepare_gptoss_launch
 
 logger = logging.getLogger(__name__)
+
+# Single-node NVIDIA NIXL UCX transport list (CUDA IPC/copy + shm + self + tcp,
+# excluding IB verbs which fail on 64 KiB RLIMIT_MEMLOCK or faulty RoCE ports).
+DEFAULT_NVIDIA_UCX_TLS = "cuda_ipc,cuda_copy,sm,self,tcp"
+
+
+def _ucx_tls_allows_ib(tls: str | None) -> bool:
+    """Return True unless ``UCX_TLS`` explicitly excludes InfiniBand/verbs."""
+    if tls is None or not tls.strip():
+        return True
+    raw = tls.strip()
+    if raw.startswith("^"):
+        denied = {tok.strip().split(":", 1)[0].lower() for tok in raw[1:].split(",") if tok.strip()}
+        if "all" in denied or "ib" in denied:
+            return False
+        ib_verbs = {"rc_verbs", "rc_mlx5", "ud_verbs", "ud_mlx5", "dc_mlx5"}
+        return not ib_verbs.issubset(denied)
+    allowed = {tok.strip().split(":", 1)[0].lower() for tok in raw.split(",") if tok.strip()}
+    if "all" in allowed or "ib" in allowed or "srd" in allowed or "efa" in allowed:
+        return True
+    return any(tok.startswith(("rc", "ud", "dc", "ib", "gga")) for tok in allowed)
+
+
+def _use_mooncake_tcp(env: Mapping[str, str] | None = None) -> bool:
+    """Use Mooncake TCP transport for single-node NVIDIA PD unless RDMA is forced.
+
+    PyPI ``mooncake-transfer-engine-cuda13`` wheels build with ``USE_TCP=ON`` and
+    without ``USE_INTRA_NVLINK``, so ``MC_FORCE_TCP=1`` is required to decouple
+    SGLang/vLLM Mooncake workers from RDMA memlock and NIC constraints.
+    """
+    source = os.environ if env is None else env
+    if get_gpu_vendor() != "nvidia":
+        return False
+    if pd_rdma_required(source):
+        return False
+    if source.get("MC_FORCE_HCA", "").strip():
+        return False
+    return True
+
 
 # How much of a log line the failure text of a dead worker quotes.
 LOG_EXCERPT_CHARS = 300
@@ -689,6 +732,13 @@ class Worker:
             config: dict[str, Any]
             if backend == "mooncake":
                 config = {"kv_connector": "MooncakeConnector", "kv_role": kv_role}
+                merged_env = {**os.environ, **(self.extra_env or {})}
+                if not _use_mooncake_tcp(merged_env) and get_gpu_vendor() == "nvidia":
+                    fabric_names = detect_rdma_fabric_device_names()
+                    if fabric_names:
+                        config["kv_connector_extra_config"] = {
+                            "device_name": ",".join(fabric_names)
+                        }
             elif backend == "moriio":
                 config = {
                     "kv_connector": "MoRIIOConnector",
@@ -1105,21 +1155,38 @@ class Worker:
             env.setdefault("NO_PROXY", "*")
             env.setdefault("no_proxy", "*")
 
+        effective_env = {**env, **(self.extra_env or {})}
         if (
             self.worker_type in (WorkerType.PREFILL, WorkerType.DECODE)
             and self.effective_kv_backend() == "nixl"
         ):
-            # NIXL moves KV over UCX, which binds to the mlx5 device closest to
-            # the GPU. A host also exposes mlx5 devices for ordinary VM
-            # networking, and picking one of those breaks the worker: it either
-            # fails to open the device, when that NIC carries no RoCE GIDs, or
-            # opens it and dies on the first transfer, when it has GIDs but
-            # cannot route RDMA. Only the workers whose GPUs sit nearest such a
-            # NIC are affected, so a lane fails or passes by topology. Pin UCX
-            # to the fabric devices to take that choice away.
-            fabric_devices = detect_rdma_fabric_devices()
-            if fabric_devices:
-                env.setdefault("UCX_NET_DEVICES", ",".join(fabric_devices))
+            # Single-node NVIDIA NIXL transfers KV over CUDA IPC/NVLink and
+            # metadata/handshake over shm/self/tcp. Exclude InfiniBand verbs
+            # unless UCX_TLS or E2E_PD_REQUIRE_RDMA explicitly enables RDMA,
+            # since IB CQ creation fails under 64 KiB RLIMIT_MEMLOCK and hangs
+            # on faulty RoCE ports.
+            if (
+                get_gpu_vendor() == "nvidia"
+                and not pd_rdma_required(effective_env)
+                and "UCX_TLS" not in effective_env
+            ):
+                env["UCX_TLS"] = DEFAULT_NVIDIA_UCX_TLS
+                effective_env["UCX_TLS"] = DEFAULT_NVIDIA_UCX_TLS
+            # UCX_NET_DEVICES filters UCT_DEVICE_TYPE_NET for both ib and tcp;
+            # setting IB device specs ("mlx5_*:1") while IB is disabled starves
+            # tcp of OS interfaces. Restrict to fabric NICs only when IB is on.
+            if _ucx_tls_allows_ib(effective_env.get("UCX_TLS")):
+                fabric_devices = detect_rdma_fabric_devices()
+                if fabric_devices:
+                    env.setdefault("UCX_NET_DEVICES", ",".join(fabric_devices))
+
+        if (
+            self.engine in ("sglang", "vllm")
+            and self.worker_type in (WorkerType.PREFILL, WorkerType.DECODE)
+            and self.effective_kv_backend() == "mooncake"
+            and _use_mooncake_tcp(effective_env)
+        ):
+            env.setdefault("MC_FORCE_TCP", "1")
 
         if (
             self.engine == "sglang"
@@ -1554,9 +1621,16 @@ def start_workers(
         gpus_per_worker *= zmq_engine_count
     timeout = worker_startup_timeout(model_id, timeout)
 
-    # Detect IB device for PD workers
+    # Detect IB device only when SGLang Mooncake uses RDMA
     has_pd = worker_type in (WorkerType.PREFILL, WorkerType.DECODE)
-    ib_device = detect_ib_device() if has_pd else None
+    merged_env = {**os.environ, **(extra_env or {})}
+    needs_ib_device = (
+        has_pd
+        and engine == "sglang"
+        and (kv_backend or sglang_transfer_backend()) == "mooncake"
+        and not _use_mooncake_tcp(merged_env)
+    )
+    ib_device = detect_ib_device() if needs_ib_device else None
 
     workers: list[Worker] = []
 

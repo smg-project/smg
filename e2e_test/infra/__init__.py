@@ -82,6 +82,8 @@ from .model_specs import (  # Default model paths; Model groups
 )
 from .process_utils import (
     detect_ib_device,
+    detect_rdma_fabric_device_names,
+    detect_rdma_fabric_devices,
     get_open_port,
     kill_process_tree,
     release_port,
@@ -162,6 +164,8 @@ __all__ = [
     "wait_for_health",
     "wait_for_workers_ready",
     "detect_ib_device",
+    "detect_rdma_fabric_devices",
+    "detect_rdma_fabric_device_names",
     # GPU monitoring
     "GPUMonitor",
     "should_monitor_gpu",
