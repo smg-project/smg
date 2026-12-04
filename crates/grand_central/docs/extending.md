@@ -117,6 +117,9 @@ This holds there in this build:
 - `InProcess::decide_at` and `PairLists::decide` judge and charge at each decision.
   A host that asks one again for the same request states a later attempt, or the request is judged and charged again.
 
+- A host that places a request again at one attempt, with no ticket, states `PlaceRequest::asked_again`.
+  That ask is charged, judged, counted and held nowhere, and without the word the request is judged and charged again.
+
 - A host that decides over rows of its own, by `Engine::decide` or `Engine::decide_pair`, has no request judged or charged.
 
 - The engine's own task feeds the lines each load snapshot.

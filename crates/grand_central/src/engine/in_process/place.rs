@@ -513,6 +513,11 @@ pub struct PlaceRequest<'a> {
     /// to the prefills of a rule that takes no decode, the call answers
     /// the rule's own shed.
     pub budget_micros: u32,
+    /// Whether the request's host asks it again at one [`Self::attempt`]
+    /// with no [`Self::ticket`], as behind a wait of its own for a
+    /// prefill's room: the engine then charges no limit, judges and
+    /// counts the request against no admission, and holds it nowhere.
+    pub asked_again: bool,
     /// Whether the caller asks a pair's decode again behind its prefill's
     /// answer. Where the document picks the decode after the prefill, such
     /// a request's first decision books the prefill alone. A caller that
@@ -738,8 +743,8 @@ impl<'a> PlaceRequest<'a> {
     /// A first attempt for `model` over `lists` that states no other fact:
     /// no prompt, no header, no id, no value for an issued id, no tenant,
     /// no size of its body, no media, no demand, no encode item, nothing
-    /// tried, no budget, no second ask of a decode, no count on a decode,
-    /// no ring, no rule of its route and no ticket.
+    /// tried, no budget, no ask made again, no second ask of a decode, no
+    /// count on a decode, no ring, no rule of its route and no ticket.
     #[must_use]
     pub fn of(model: &'a str, lists: WorkerLists<'a>) -> Self {
         Self {
@@ -763,6 +768,7 @@ impl<'a> PlaceRequest<'a> {
             attempt: 0,
             tried: &[],
             budget_micros: 0,
+            asked_again: false,
             decode_again: false,
             counted_on_decode: false,
             ring: None,
@@ -3249,9 +3255,16 @@ pub(super) struct Call {
 /// request, or ask a decision, from inside a decision of its thread:
 /// that request is judged at the first ask of its own call, inside
 /// another call's later ask too.
+///
+/// An ask that the request's host states as made again at one attempt
+/// ([`PlaceRequest::asked_again`]) is no first ask either: the request
+/// was judged at the ask before it. The word counts where the request
+/// states no ticket. A ticket handed back is the hold's to take at its
+/// turn, so its request is asked as every ticket's is.
 pub(super) fn first_ask(late: Option<&Made<'_, '_>>) -> bool {
     let again = |call: &Call| call.spent & ASKED_AGAIN != 0;
-    !late.is_some_and(|made| made.of_call.is_some_and(again))
+    let stated = |request: &PlaceRequest<'_>| request.asked_again && request.ticket.is_none();
+    !late.is_some_and(|made| stated(made.request) || made.of_call.is_some_and(again))
 }
 
 /// The size of its body that the request of `late` states

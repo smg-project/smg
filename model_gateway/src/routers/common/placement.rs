@@ -199,6 +199,26 @@ pub(crate) struct PlacementInputs<'a> {
     /// request: a ticket issued to one is given up where the answer is
     /// read.
     pub hold: Option<&'a RequestHold>,
+    /// Whether the route asks Grand Central this request again at one
+    /// attempt: a selection that the prefill admission runs again
+    /// ([`Self::at_run`]), and the encode route's asks behind its first in
+    /// one run. A pair's request then states it, and no ticket
+    /// (`with_pair_request`). A single request is asked once.
+    pub asked_again: bool,
+}
+
+impl PlacementInputs<'_> {
+    /// These inputs at one run of a selection that the prefill admission
+    /// runs as its request arrives and again behind a wait for a slot.
+    /// `ran` is the selection's own word that it ran, which this call
+    /// sets: the first run states the request as it stands, and each
+    /// later one as asked again.
+    pub(crate) fn at_run(self, ran: &mut bool) -> Self {
+        Self {
+            asked_again: std::mem::replace(ran, true) || self.asked_again,
+            ..self
+        }
+    }
 }
 
 /// The pool a placement draws from, before the availability filter.
@@ -3173,8 +3193,13 @@ fn with_pair_request<'e, R>(
     request.ring = ring.lent();
     request.attempt = u8::try_from(inputs.tried.len().div_ceil(2)).unwrap_or(u8::MAX);
     request.decode_again = true;
-    // The turn the pair holds, where its route waited for one.
-    request.ticket = inputs.hold.and_then(RequestHold::stated);
+    // An ask made again at this attempt says so: the engine then judges
+    // and charges the request at its first ask alone.
+    let again = inputs.asked_again;
+    request.asked_again = again;
+    // The turn the pair holds, where its route waited for one. An ask
+    // made again states none: the first ask handed the turn back.
+    request.ticket = inputs.hold.filter(|_| !again).and_then(RequestHold::stated);
     ask(&mut request)
 }
 

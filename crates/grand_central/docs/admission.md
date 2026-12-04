@@ -444,6 +444,7 @@ This section is a host's own process.
 
 - **A request that had its turn** is not held again.
   A decision with `attempt` above zero passes the step, and so does a pair's decode decided again.
+  So does an ask that its host states as made again inside one attempt, with no ticket.
 
 **A pushed spec.**
 A ticket lives under the spec in force.
@@ -697,7 +698,7 @@ Under `--grand-central on`, a spec that holds meets them so:
 | The gateway's mechanism | Under a spec that holds |
 |---|---|
 | The priority scheduler (`--priority-scheduler-enabled`): queues by class for a free slot, in each gateway. | The start refuses the two together. Grand Central is then the one hold of the low bands. |
-| The prefill admission: a slot on a prefill worker, for every request. | It stays the gateway's, as the design says. The hold comes first. A request that had its turn takes its slot like any pair. |
+| The prefill admission: a slot on a prefill worker, for every request. | It stays the gateway's, as the design says. The hold comes first. A request that had its turn takes its slot like any pair. A run of that admission behind its first asks the engine again and says so: the request is judged and charged once, and books no part of a line at the later run. |
 | The request queue (`--queue-size`, `--queue-timeout-secs`). | It stays. A held request keeps its permit. The time on a ticket does not count toward the queue timeout. |
 | The tenant rate limiter (`--tenant-rate-limit-config`): a tenant's requests and tokens a minute, in each gateway. | It stays, ahead of the hold. A request is charged in its route, then held. A refusal by the hold keeps that charge, as every later refusal does today. |
 

@@ -174,7 +174,9 @@ impl Booking<'_> {
 /// placing call makes again, past targets it could not send to
 /// ([`first_ask`]): the request was asked at the call's first. The word
 /// is the call's own, so a request that a stage places from inside that
-/// later decision is asked here as any other.
+/// later decision is asked here as any other. An ask that its host
+/// states as made again, with no ticket, passes by the same test: the
+/// request was asked here at its first ask.
 fn step<'m>(
     own: Loaded<'_, '_>,
     lines: &'m Arc<Lines>,

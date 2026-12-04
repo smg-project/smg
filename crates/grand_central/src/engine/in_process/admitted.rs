@@ -260,11 +260,12 @@ pub(super) fn pair(
 ///
 /// What it skips is said here, once, and no caller tests it. A retry: its
 /// first attempt was charged. A decision that a placing call makes again
-/// ([`first_ask`]): the request was charged at the call's first. A
-/// ticket's turn ([`Made::ticket`]): the request was charged when it took
-/// its ticket. A ticket of another model or admission passes here as
-/// well, though the hold takes its request for a new arrival: this build
-/// charges that request nothing.
+/// ([`first_ask`]): the request was charged at the call's first. An ask
+/// that its host states as made again, by the same test: the request
+/// was charged at its first ask. A ticket's turn ([`Made::ticket`]): the
+/// request was charged when it took its ticket. A ticket of another
+/// model or admission passes here as well, though the hold takes its
+/// request for a new arrival: this build charges that request nothing.
 ///
 /// A pair's decode reaches no call of it: the decode asked again is
 /// decided behind the first decision its guard lends, and is judged
