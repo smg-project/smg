@@ -140,14 +140,15 @@ struct Laid {
 #[cfg(feature = "follower")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HeldRows {
-    /// The host names no worker the request is held to.
+    /// The host states nothing of its workers: the list carries no facts.
     AsStated,
     /// One number for the rows of them all, and for no other worker of the
     /// list.
     Number(u32),
-    /// No such number: a worker with no row, a row with no number, two
-    /// numbers, or a registration's number that another worker of the list
-    /// is read by too.
+    /// No such number: no worker of the list is one the request is held
+    /// to, a worker with no row, a row with no number, two numbers, or a
+    /// registration's number that another worker of the list is read by
+    /// too.
     NoNumber,
 }
 
@@ -1036,19 +1037,21 @@ impl<G: Generation> Objects<G> {
     /// the registration stated none
     /// ([`WorkerFacts::wire_number`]).
     ///
-    /// - [`HeldRows::AsStated`] where the list carries no facts, or none of
-    ///   its workers states `held`: the host names nobody the request is
-    ///   held to, and its frame states the demand as the request does.
+    /// - [`HeldRows::AsStated`] where the list carries no facts: the host
+    ///   states nothing of its workers, and its frame states the demand as
+    ///   the request does.
     /// - [`HeldRows::Number`] where the rows of all those workers are read
     ///   by one number, and that number names no other worker of the list.
-    /// - [`HeldRows::NoNumber`] where one of them stands for no row here,
-    ///   the row of one states no runtime and was told no number, or two
-    ///   are read by two numbers. A controller would hold such a request
-    ///   to some of the workers its host holds it to, or to none. So too
-    ///   where a registration stated the number and a worker of the list
-    ///   that the request is not held to is read by it: the controller
-    ///   could answer that worker, and its host would pass the answer
-    ///   over.
+    /// - [`HeldRows::NoNumber`] where the list carries facts and none of
+    ///   its workers states `held`: an answer names a worker of the list,
+    ///   and the host holds the request to none of them. So too where one
+    ///   of the held workers stands for no row here, the row of one states
+    ///   no runtime and was told no number, or two are read by two
+    ///   numbers. A controller would hold such a request to some of the
+    ///   workers its host holds it to, or to none. So too where a
+    ///   registration stated the number and a worker of the list that the
+    ///   request is not held to is read by it: the controller could answer
+    ///   that worker, and its host would pass the answer over.
     ///
     /// A told number names the held workers alone, with nothing more
     /// read: a controller makes it of the row's runtime and transport, and
@@ -1089,8 +1092,10 @@ impl<G: Generation> Objects<G> {
             read = Some(number);
             registered |= by_registration;
         }
+        // Nobody of the list is held: an answer could name no worker the
+        // host would send the request to.
         let Some(number) = read else {
-            return HeldRows::AsStated;
+            return HeldRows::NoNumber;
         };
         let mut others = stated().filter(|(_, facts)| facts.demands.runtime != held);
         let named = |(worker, _)| read_of(worker).is_some_and(|(other, _)| other == number);

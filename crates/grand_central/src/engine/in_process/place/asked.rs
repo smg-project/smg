@@ -80,7 +80,7 @@ use crate::{
             encode::EncodeLists, lists::LentList, pair::PairLists, InProcess, WorkerLists,
         },
         records::worker_id,
-        view::{fingerprint, FixedFacts, WorkerId},
+        view::{fingerprint, WorkerId},
     },
     service::{
         client::{reads_demands, wire, DecisionUnavailable, Link},
@@ -728,10 +728,11 @@ fn holds<G: Generation>(
 /// every worker, for a request held to no runtime. A request held to one
 /// is held by what its host states of its workers ([`LentList::facts`]):
 /// the worker states the request's own number. Where the list carries no
-/// facts, or none of its workers states that number, the host names
-/// nobody the request is held to: its ask went out as stated
-/// ([`Objects::read_by`]), and every worker passes. The list is walked for
-/// a target that does not state the number, and for no other.
+/// facts the host states nothing of its workers: its ask went out as
+/// stated ([`Objects::read_by`]), and every worker passes. A list whose
+/// facts name nobody the request is held to passes no worker: a request
+/// over one is asked of nobody, and an answer placed over another list
+/// than it was asked over is held to that list's facts.
 fn on_held_runtime(request: &PlaceRequest<'_>, list: LentList<'_>, place: usize) -> bool {
     let held = request.demands.runtime;
     if held == 0 {
@@ -740,8 +741,9 @@ fn on_held_runtime(request: &PlaceRequest<'_>, list: LentList<'_>, place: usize)
     let Some(facts) = list.facts else {
         return true;
     };
-    let states = |facts: &FixedFacts| facts.demands.runtime == held;
-    facts.get(place).is_some_and(states) || !facts.iter().any(states)
+    facts
+        .get(place)
+        .is_some_and(|facts| facts.demands.runtime == held)
 }
 
 /// [`holds`] for a pair over `lists`: the first target of `pick` both of

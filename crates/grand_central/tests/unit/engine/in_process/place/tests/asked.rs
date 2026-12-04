@@ -4746,9 +4746,8 @@ fn demanded(sent: proto::DecideRequest) -> u32 {
 /// controller reads the held workers' rows by: the number the controller
 /// told of a row whose registration stated no runtime, and the number the
 /// registration stated otherwise. The host's own number of a runtime
-/// crosses in no such frame. A request whose number no worker of the list
-/// states, and one over a list that states no facts, name nobody the
-/// request is held to: they are asked as stated.
+/// crosses in no such frame. A request over a list that states no facts is
+/// asked as stated: its host states nothing of its workers.
 #[tokio::test(start_paused = true)]
 async fn a_held_request_is_asked_by_the_number_its_controller_reads_the_held_rows_by() {
     let mut peer = Peer::speaking(9, 3);
@@ -4768,7 +4767,6 @@ async fn a_held_request_is_asked_by_the_number_its_controller_reads_the_held_row
     };
     assert_eq!(framed(&host, &mut peer, &list, 5, "a"), TOLD);
     assert_eq!(framed(&host, &mut peer, &list, 9, "b"), TOLD_OTHER);
-    assert_eq!(framed(&host, &mut peer, &list, 4, "c"), 4);
     let bare = PublishedList::new(Arc::clone(&host.workers));
     assert_eq!(framed(&host, &mut peer, &bare, 5, "d"), 5);
     assert_eq!(framed(&host, &mut peer, &list, 0, "e"), 0);
@@ -4792,6 +4790,11 @@ async fn a_held_request_is_asked_by_the_number_its_controller_reads_the_held_row
 /// read by two numbers; and a number a registration stated that a worker
 /// off the hold is read by too. No frame leaves, the call states no cause,
 /// and the host's own engine places the request on a held worker.
+///
+/// Nothing is asked either where the list states facts and no worker of it
+/// states the request's number: an answer names a worker of the list, and
+/// the host holds the request to none of them. The host's own engine then
+/// places nothing.
 #[tokio::test(start_paused = true)]
 async fn a_held_request_its_controller_reads_by_no_one_number_is_not_asked() {
     let mut peer = Peer::speaking(2, 3);
@@ -4831,6 +4834,16 @@ async fn a_held_request_its_controller_reads_by_no_one_number_is_not_asked() {
     assert!(asked.unavailable().is_none(), "no row: no cause");
     assert!(poll(pin!(peer.requests.next())).is_pending(), "no row");
     drop(asked);
+
+    // A number no worker of the list states: the host holds the request to
+    // nobody an answer could name.
+    let rows = [(TOLD, 0, 5), (TOLD, 0, 5), (TOLD_OTHER, 0, 9)];
+    let (host, list) = held_host(&peer, rows);
+    let request = held_to(&list, 4);
+    let asked = host.ask(&request).await;
+    assert!(asked.unavailable().is_none(), "nobody held: no cause");
+    assert!(poll(pin!(peer.requests.next())).is_pending(), "nobody held");
+    assert!(asked.place(&request).is_err(), "nobody held: no placement");
 }
 
 /// A target of an answer to a request held to one runtime holds only on a
@@ -4838,9 +4851,13 @@ async fn a_held_request_its_controller_reads_by_no_one_number_is_not_asked() {
 /// for the next, and the dispatch names the target taken. An answer whose
 /// every target is off the hold is given up, and the host's own engine
 /// places the request on a held worker.
+///
+/// No target passes either where the list the answer is placed over
+/// states the request's number of no worker: the answer is given up
+/// whoever it names, and the host's own engine places nothing.
 #[tokio::test(start_paused = true)]
 async fn an_answers_target_off_the_requests_hold_is_passed_over() {
-    let mut peer = Peer::speaking(2, 3);
+    let mut peer = Peer::speaking(3, 3);
     peer.read_hello().await;
     let rows = [(TOLD_OTHER, 0, 9), (TOLD, 0, 5), (TOLD, 0, 5)];
     let (host, list) = held_host(&peer, rows);
@@ -4865,5 +4882,15 @@ async fn an_answers_target_off_the_requests_hold_is_passed_over() {
     let held = host.workers[1..].iter();
     let on_held = |worker: &Arc<dyn Worker>| Arc::ptr_eq(worker, &placement.worker);
     assert!(held.clone().any(on_held), "on a held worker");
+    assert_eq!(report(&mut peer).await, released(Reason::CommitFailed));
+
+    // The answer names the two held workers, and the list it is placed
+    // over states the number of nobody.
+    let told = pick_of(&[host.rows[1], host.rows[2]]);
+    let (_, asked) = host.asked(&mut peer, &request, told).await;
+    let moved = numbered(&host.workers, &[9, 9, 9]);
+    let (placed, gave_up) = asked.place_saying(&held_to(&moved, 5));
+    assert_eq!(gave_up, Some(GivenUp::NoTargetHeld));
+    assert!(placed.is_err(), "nobody held: no placement");
     assert_eq!(report(&mut peer).await, released(Reason::CommitFailed));
 }

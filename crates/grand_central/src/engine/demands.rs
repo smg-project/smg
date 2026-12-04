@@ -228,9 +228,11 @@ impl Demands {
 
 /// What a worker states for the hard demands of a request beside its row,
 /// by its registration: one entry a row, in a column beside the rows. The
-/// default states nothing: it meets no demand for a runtime, for media by
-/// reference or for a way to decide a constraint, and it holds a request of
-/// any size.
+/// default states nothing: it meets no demand for media by reference or
+/// for a way to decide a constraint, and it holds a request of any size.
+/// It meets no demand for a runtime in a host's own process, and at a
+/// controller it meets one by the controller's number of its row
+/// ([`Self::runtime`]).
 /// Whether the worker takes
 /// images is no entry of the column: its row carries that bit
 /// ([`WorkerFacts::vision`](crate::store::WorkerFacts::vision)). Further

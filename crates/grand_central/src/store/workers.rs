@@ -201,7 +201,8 @@ pub struct WorkerFacts {
     /// What the worker states for a request's hard demands beside its
     /// vision ([`DemandFacts`]), in its registering host's own numbers. A
     /// host that states none registers a worker that meets no demand that
-    /// reads them.
+    /// reads them, but a demand for a runtime at a controller, which reads
+    /// such a row by a number of its own ([`DemandFacts::runtime`]).
     pub demand_facts: DemandFacts,
     /// The HTTP version the worker answered on a clear-text URL, where the
     /// registration that wrote the row probed for one: a controller's own

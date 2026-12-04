@@ -609,8 +609,8 @@ The `client` feature turns on `follower` and `controller` together.
 - On the gRPC routes a single request held to one runtime and transport is asked: every retry, and a first attempt that names an adapter or asks for token scoring.
   The service numbers each row by its runtime over its transport and tells the number beside the row (`WorkerRow.wire_number`).
 
-- The gateway's client asks under the number the service reads the held workers' rows by: the told number, or the one a registration stated.
-  The gateway's own engine decides where those rows bear no one number, or another worker of the list bears the same registered number.
+- The gateway's client asks under the number the service reads the held workers' rows by: the told number, or a registered one.
+  The gateway's own engine decides where those rows bear no one number, where another listed worker bears the same registered number, or where no listed worker is held.
 
 - A pair or an encode request held to one runtime and transport is not asked, and nor is the retry of either.
   The gateway's own engine decides them.

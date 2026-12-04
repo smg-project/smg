@@ -4098,8 +4098,8 @@ Any other stage reads `controller` there.
 So do the encode pass's own stages, which name the shed of an encode request whose demand no encoder meets.
 `wires` and `vision` also name the controller's own shed of a gateway's reach and of an encode request's media, as they do in process.
 What a worker states for the other demands crosses already **[built]**: a registration states it and the log's row tells it, so a standby and a watcher hold it.
-A worker whose row states none meets no demand for a runtime, for media by reference or for a way to decide a constraint.
-It takes a request of any size.
+A worker whose row states none meets no demand for media by reference or for a way to decide a constraint, and it takes a request of any size.
+It meets a demand for a runtime by its row's wire number alone (`WorkerRow.wire_number`).
 
 These things differ there from a gateway's own process (section 8.2).
 The rule, the order and the named prefill are open under rule 6.
@@ -4685,7 +4685,7 @@ It reads a row whose registration stated a runtime (`DemandFacts::runtime`) by t
 The gateway's client asks under the number its controller reads the held workers' rows by, and the frame states that number as the request's demand.
 The answer is placed only on a worker of the request's own hold.
 Nothing is asked where the held workers are read by no one number: a held worker of no told row, a row told with no number, or held workers under two numbers.
-Nor is anything asked where another worker of the list bears the same registered number.
+Nor is anything asked where another worker of the list bears the same registered number, or where the list holds no worker of the request's hold at all.
 The gateway's own engine decides such a request.
 It also decides a pair or an encode request held to one runtime and transport, and the retry of either.
 A decode asked again, a pair's or an encode request's, is the one exception.

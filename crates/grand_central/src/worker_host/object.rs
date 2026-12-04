@@ -278,12 +278,23 @@ pub(crate) const WIRE_NUMBERS_FROM: u32 = 1 << 24;
 /// ([`Objects::numbering_wires`](super::Objects::numbering_wires)).
 #[cfg(feature = "in-process")]
 pub(crate) fn wire_number(engine_kind: &str, modes: WireModes) -> u32 {
-    // The runtime by its place among the worker crate's runtimes, and a
-    // name that crate does not read as none of them: the object's own
-    // reading. One added later takes the next number.
-    let runtime = engine_kind
-        .parse::<smg_worker::worker::RuntimeType>()
-        .unwrap_or_default() as u32;
+    use smg_worker::worker::RuntimeType;
+
+    // The runtime as the row's object reads the name, and a name the
+    // worker crate does not read as none of them. Every runtime by its
+    // name and no rest: one added later does not build until it has a
+    // number of its own, and no number a controller told moves with the
+    // order of that crate's list.
+    let runtime = match engine_kind.parse::<RuntimeType>().unwrap_or_default() {
+        RuntimeType::Unspecified => 0,
+        RuntimeType::Sglang => 1,
+        RuntimeType::Vllm => 2,
+        RuntimeType::Trtllm => 3,
+        RuntimeType::Mlx => 4,
+        RuntimeType::TokenSpeed => 5,
+        RuntimeType::Generic => 6,
+        RuntimeType::External => 7,
+    };
     // Every transport by its name and no rest: one added later does not
     // build until it has a number of its own.
     let transport = match wire(modes) {
