@@ -4263,8 +4263,8 @@ async fn decode_video_with_ffmpeg_ppm(
         .unwrap_or_else(video_max_decoded_bytes)
         .min(video_max_decoded_bytes());
     let active_decode = ActiveVideoDecode::enter_async().await;
-    let mut command = ffmpeg_decode_command(decoder_threads(active_decode.count()), true);
-    command.arg(input_path);
+    let mut command =
+        ffmpeg_decode_command(decoder_threads(active_decode.count()), true, input_path);
     frame_args.apply(&mut command);
     command.args([
         "-fs",
@@ -4352,8 +4352,8 @@ async fn decode_video_with_ffmpeg_raw(
     // FFmpeg autorotation here; otherwise a
     // display-matrix rotation can swap output width/height and corrupt framing.
     let active_decode = ActiveVideoDecode::enter_async().await;
-    let mut command = ffmpeg_decode_command(decoder_threads(active_decode.count()), false);
-    command.arg(input_path);
+    let mut command =
+        ffmpeg_decode_command(decoder_threads(active_decode.count()), false, input_path);
     frame_args.apply(&mut command);
     command.args([
         "-fs",
@@ -4436,8 +4436,8 @@ async fn decode_video_with_ffmpeg_png(
     };
     let output_limit = video_max_decoded_bytes().to_string();
     let active_decode = ActiveVideoDecode::enter_async().await;
-    let mut command = ffmpeg_decode_command(decoder_threads(active_decode.count()), true);
-    command.arg(input_path);
+    let mut command =
+        ffmpeg_decode_command(decoder_threads(active_decode.count()), true, input_path);
     frame_args.apply(&mut command);
     command.args([
         "-fs",
@@ -5525,19 +5525,18 @@ impl FfmpegFrameArgs {
     }
 }
 
-/// An ffmpeg decode command whose decoder threads stay within the shared
-/// budget; the caller appends the input path.
-fn ffmpeg_decode_command(threads: i32, autorotate: bool) -> Command {
-    ffmpeg_decode_command_from(threads, autorotate, None)
+/// An ffmpeg decode command for `input_path` whose decoder threads stay
+/// within the shared budget.
+fn ffmpeg_decode_command(threads: i32, autorotate: bool, input_path: &Path) -> Command {
+    ffmpeg_decode_command_from(threads, autorotate, None, input_path)
 }
 
 /// An ffmpeg decode command that enters the input at `seek` seconds from the
 /// container's start (an input seek: the stream is entered at the keyframe
 /// before that position and decoded from there) and keeps the stream's own
-/// timestamps, so the frames can be named by them; the caller appends the
-/// input path.
-fn ffmpeg_seek_decode_command(threads: i32, seek: &str) -> Command {
-    ffmpeg_decode_command_from(threads, true, Some(seek))
+/// timestamps, so the frames can be named by them.
+fn ffmpeg_seek_decode_command(threads: i32, seek: &str, input_path: &Path) -> Command {
+    ffmpeg_decode_command_from(threads, true, Some(seek), input_path)
 }
 
 /// One run of a seek plan: the stream entered at the segment's keyframe,
@@ -5549,8 +5548,7 @@ fn ffmpeg_seek_run_command(
     output_limit: usize,
     passthrough: [&'static str; 2],
 ) -> Command {
-    let mut command = ffmpeg_seek_decode_command(1, &segment.seek_seconds);
-    command.arg(input_path);
+    let mut command = ffmpeg_seek_decode_command(1, &segment.seek_seconds, input_path);
     let filter = format!("{},{RGB_CONVERSION}", segment.frame_filter());
     command.args(["-vf", &filter, "-frames:v", &segment.pts.len().to_string()]);
     command.args(passthrough);
@@ -5568,7 +5566,17 @@ fn ffmpeg_seek_run_command(
     command
 }
 
-fn ffmpeg_decode_command_from(threads: i32, autorotate: bool, seek: Option<&str>) -> Command {
+/// Every decode maps the input's first video stream: the stream the probe
+/// describes (`v:0`) and the one vLLM's OpenCV video loader decodes. Without
+/// a map ffmpeg decodes the stream it rates best, the container's default
+/// track or the largest one, whose frames then carry another track's size
+/// and count.
+fn ffmpeg_decode_command_from(
+    threads: i32,
+    autorotate: bool,
+    seek: Option<&str>,
+    input_path: &Path,
+) -> Command {
     let threads = threads.to_string();
     let mut command = Command::new("ffmpeg");
     command.args([
@@ -5585,7 +5593,7 @@ fn ffmpeg_decode_command_from(threads: i32, autorotate: bool, seek: Option<&str>
     if let Some(seek) = seek {
         command.args(["-ss", seek, "-copyts"]);
     }
-    command.arg("-i");
+    command.arg("-i").arg(input_path).args(["-map", "0:v:0"]);
     command
 }
 

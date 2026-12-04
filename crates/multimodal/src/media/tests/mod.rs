@@ -1522,7 +1522,7 @@ fn budgeted_video_admits_bounded_pick_records_before_sampling() {
 #[test]
 fn ffmpeg_decodes_carry_the_thread_budget_ahead_of_the_input() {
     let args = |autorotate: bool| {
-        super::ffmpeg_decode_command(3, autorotate)
+        super::ffmpeg_decode_command(3, autorotate, Path::new("clip.mp4"))
             .as_std()
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -1537,11 +1537,15 @@ fn ffmpeg_decodes_carry_the_thread_budget_ahead_of_the_input() {
             "-nostdin",
             "-threads",
             "3",
-            "-i"
+            "-i",
+            "clip.mp4",
+            "-map",
+            "0:v:0"
         ]
     );
-    assert_eq!(args(false).last().map(String::as_str), Some("-i"));
-    assert!(args(false).contains(&"-noautorotate".to_string()));
+    let unrotated = args(false);
+    assert!(unrotated.ends_with(&["-i", "clip.mp4", "-map", "0:v:0"].map(String::from)));
+    assert!(unrotated.contains(&"-noautorotate".to_string()));
 }
 
 #[test]
