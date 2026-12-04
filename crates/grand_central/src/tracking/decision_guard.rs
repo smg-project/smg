@@ -558,8 +558,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// and the first it admits is taken ([`Self::take_decode`]): the
     /// answer is then `None`. Otherwise the answer is the decision the
     /// call made, and the handle stands as it stood before the call, on
-    /// the first decision's target with its decode chosen and booked
-    /// nowhere, so its host may ask again. That decision is the door's own
+    /// the first decision's target with its decode chosen and booked by
+    /// no stage, so its host may ask again. That decision is the door's own
     /// shed or queue, or a pick none of whose targets `sendable` admits:
     /// the side such a pick issued is released by name
     /// ([`ReleaseReason::CommitFailed`]).
@@ -575,6 +575,13 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// caller: a walk leaves no lease behind, and its host may still send
     /// the first decision's decode or ask again.
     ///
+    /// `stands_again` is told the handle as it stands again, behind the
+    /// release and its restore, on both of those roads: a door that keeps
+    /// a word of a decode that stands chosen puts it back there, as the
+    /// engine of a gateway's own process books the pair's part on its
+    /// admission's lines again. A call that takes its decode, and one its
+    /// door sheds or queues, tell it nothing.
+    ///
     /// # Errors
     ///
     /// As [`Self::decide_decode`].
@@ -588,6 +595,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             &HeldDecision<'_>,
         ) -> Result<DecideOutcome, DecisionRefused>,
         mut sendable: impl FnMut(&Target) -> bool,
+        stands_again: impl FnOnce(&HeldDecision<'_>),
     ) -> Result<Option<Decision>, DecisionRefused> {
         let (decision, lease) = (self.decided.decision, self.decided.lease);
         let before = (self.decided.decode_session, self.stated, self.index);
@@ -609,6 +617,11 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         (self.decided.decision, self.decided.lease) = (decision, lease);
         (self.decided.decode_session, self.stated, self.index) = before;
         (self.target, self.decode) = (target, chosen);
+        // The handle stands as before the call, and its door hears so,
+        // behind the release and on both roads.
+        if let Some(held) = self.held() {
+            stands_again(&held);
+        }
         match walked {
             Ok(_) => Ok(Some(unsent)),
             Err(panic) => resume_unwind(panic),

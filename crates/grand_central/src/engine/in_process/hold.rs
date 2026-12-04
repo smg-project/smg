@@ -32,8 +32,11 @@
 //! prefill, at the pair's first decision, or at its decode call. So the
 //! decodes' part of a pair ends behind that decision
 //! ([`Booking::keep_pair`]) or that call ([`decode_taken`]), and only a
-//! decode that stands chosen books on to its send. A request the decision
-//! places nowhere ends its booking at once. A side its sessions rule keeps
+//! decode that stands chosen books on to its send. A decode call that
+//! takes no decode leaves the pair as it stood, its decode chosen again,
+//! and its part stands on the decodes' lines again
+//! ([`decode_stands_again`]). A request the decision places nowhere ends
+//! its booking at once. A side its sessions rule keeps
 //! from the profile is in no profile's count of sends: the admissions' own
 //! count takes its send at its dispatch, a decode's too, and its part
 //! books on to that dispatch ([`Booking::keep`]). Such a decode that was
@@ -552,13 +555,15 @@ pub(super) fn pair<'m>(
 /// stages hear of it: the pair's booking ends on the decodes' lines.
 /// `first` is the decision the pair holds and `lease` the lease it was
 /// issued, as the call's host lends them. A count of sends took the
-/// decode at that issue, and its dispatch counts no more.
+/// decode at that issue, and its dispatch counts no more. The record of
+/// the booking stays until the pair's next word: the call may take no
+/// decode ([`decode_stands_again`]).
 pub(super) fn decode_taken(own: Loaded<'_, '_>, first: &Decision, lease: &Lease) {
     let Some(key) = lease_events::booked(first, lease) else {
         return;
     };
     if let Some(admitted) = own.document.spec.engine().admitted() {
-        admitted.unbook(key, DECODES);
+        admitted.asked_by_call(key, false);
     }
 }
 
@@ -575,7 +580,24 @@ pub(super) fn decode_kept(own: Loaded<'_, '_>, first: &Decision, lease: &Lease) 
         return;
     };
     if let Some(admitted) = own.document.spec.engine().admitted() {
-        admitted.books_to_send(key);
+        admitted.asked_by_call(key, true);
+    }
+}
+
+/// Behind a decode call that took no decode: none of the decodes its
+/// decision named could be sent to, or the walk over them panicked. The
+/// call gave the side it issued up by name, and the pair stands as it
+/// stood before the call, its decode chosen again. So its part stands on
+/// the decodes' lines again, under the booking's `key`: a decode that
+/// stands chosen books on to its send, and the line reads the pair
+/// until then ([`Admitted::books_again`]). The engine in force is asked:
+/// behind a later document it keeps no booking of the pair, and nothing
+/// stands again.
+///
+/// [`Admitted::books_again`]: crate::engine::framework::admission::Admitted::books_again
+pub(super) fn decode_stands_again(own: Loaded<'_, '_>, key: Key) {
+    if let Some(admitted) = own.document.spec.engine().admitted() {
+        admitted.books_again(key);
     }
 }
 

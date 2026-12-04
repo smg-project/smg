@@ -1072,13 +1072,16 @@ impl Placement<'_> {
     ///
     /// - [`Unplaced::Shed`]: the decode's own decision placed nobody, under
     ///   the reason and the stage it names. [`Unplaced::Queued`]: it queued
-    ///   the request. The first decision's decode still stands chosen and
-    ///   is booked nowhere: the caller may send it, or answer its client.
+    ///   the request. The first decision's decode still stands chosen, and
+    ///   no stage holds it booked: the caller may send it, or answer its
+    ///   client.
     /// - [`Unplaced::NoWorkers`]: the decision named decodes and none can
     ///   be sent to now. The decode side the call issued is given up at
     ///   once, and the stages that take a release hear it. The first
     ///   decision's decode stands chosen as before the call, and the
-    ///   caller may also ask again, stating what it tried.
+    ///   caller may also ask again, stating what it tried. Under an
+    ///   admission that keeps a booking, the part the pair booked on the
+    ///   decodes' lines stands there again, as before the call.
     /// - [`Unplaced::Refused`] with [`DecisionRefused::Decode`]: the call
     ///   came out of turn, and no decision was made. The guard refuses by
     ///   name, in this order ([`DecisionGuard::decide_decode`]). A single

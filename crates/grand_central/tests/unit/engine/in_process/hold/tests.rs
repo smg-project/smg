@@ -40,6 +40,7 @@ use crate::{
     },
 };
 
+mod decode_call;
 mod limits;
 mod signals;
 

@@ -189,6 +189,11 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
   The booking ends when its send enters the tally, or when the request is given up.
   On a pair's decode line it ends at the decode's send.
 
+- **A decode call that sends to nobody.**
+  A pair may ask for its decode in a later call.
+  Where that call can send to none of its picks, the pair's part is booked on the decode line again.
+  No room is tested: the request passed once.
+
 - **A line that only gates.**
   A line with no `sent.` term, as one on KV usage, opens and closes and sizes nothing.
   An admission needs at least one line with a `sent.` term.
