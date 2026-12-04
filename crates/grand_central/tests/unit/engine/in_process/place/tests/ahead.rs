@@ -369,6 +369,41 @@ fn a_pick_ahead_that_panics_costs_its_request_alone() {
     assert_eq!(engine.faults(), 1);
 }
 
+/// The charge and the pick of a charged place run under the engine's
+/// catch, with the list's value that they read, as a whole decision's do:
+/// a failure there is answered a fault and counted, and nothing unwinds.
+///
+/// The charge's own step takes no input that fails, and through the call
+/// the pick ahead makes the list's value first. So the road's own
+/// function is asked over a list whose value is not made yet, lent with
+/// facts of another count than its workers.
+#[test]
+fn a_fault_at_a_charged_place_costs_its_request_alone() {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{"turns":{"filter":["healthy","not-overloaded","not-tried"],
+          "pick":"round-robin"}},
+        "admissions":{"batch":{"enabled":true,
+          "limits":[{"by":"admission","requests_per_minute":600}]}},
+        "bindings":[{"match":{"model":"*"},"profile":"turns","admission":"batch"}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    let engine = hosted(engine_of(&document));
+    assert_eq!(first_under(engine), SingleFirst::Place);
+    let list = pool(3);
+    let (short, cell) = ([FixedFacts::default(); 2], ListCell::default());
+    let lent = LentList {
+        workers: &list,
+        cell: &cell,
+        facts: Some(&short),
+    };
+    let request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
+    let faulted = Some(Unplaced::Refused(DecisionRefused::Faulted));
+    for fault in 1..=2 {
+        let answer = charged_ahead(engine.loaded(), &request, lent);
+        assert_eq!(answer.err(), faulted, "the list's fill");
+        assert_eq!(engine.faults(), fault);
+    }
+}
+
 /// A budget sheds no first decision, behind a pick too. Over a list no
 /// worker of which is ready, a pick two milliseconds long keeps nobody. A
 /// request that states a budget of one millisecond is answered its

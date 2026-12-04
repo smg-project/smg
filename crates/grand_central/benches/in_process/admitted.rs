@@ -60,7 +60,11 @@
 //! one of a cell that a draw of two rows decides and then draws it,
 //! and every other request takes its whole decision and is charged ahead
 //! of it. The count beside the same run without the switch is what a
-//! log-only limit costs the requests of its binding.
+//! log-only limit costs the requests of its binding. The admission stands
+//! at the cell's own binding, behind the other models' where the run
+//! states some: under `--other-models 1 --labels N --labels-at 0` the
+//! other model's binding lists a label, so the document mixes the cell's
+//! charged place with a place of another kind.
 //!
 //! `--limit both`: the admission states two such limits, one by admission
 //! and one by tenant, and each request states a tenant.
@@ -204,14 +208,14 @@ pub(super) fn refuses(run: &Run) -> bool {
 }
 
 /// Writes the run's admission into `document` and names it at the cell's
-/// binding, the first: nothing where the run asks for none. Under
+/// own binding (`--other-models`): nothing where the run asks for none. Under
 /// `elsewhere` a copy of that binding under another model's name states
 /// it, ahead of the cell's own.
 pub(super) fn named(run: &Run, document: &mut PolicySpec) {
     if run.admission.is_none() && run.limit.is_none() {
         return;
     }
-    let binding = &document.bindings[0];
+    let binding = &document.bindings[run.other_models];
     let mut written = vec![r#""enabled":true"#.to_owned()];
     if let Some(held) = run.admission {
         // One line a side of the plan: a single request's one pool, or a
@@ -265,7 +269,7 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
     if run.elsewhere {
         // A copy of the cell's binding and of each profile it names, under
         // another model's name and ahead of the cell's own.
-        let mut other = document.bindings[0].clone();
+        let mut other = document.bindings[run.other_models].clone();
         "another-model".clone_into(&mut other.matcher.model);
         for (side, live) in &mut other.profiles {
             let copy = format!("{side}-elsewhere");
@@ -276,7 +280,7 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         other.admission = named;
         document.bindings.insert(0, other);
     } else {
-        document.bindings[0].admission = named;
+        document.bindings[run.other_models].admission = named;
     }
     document.admissions.insert("batch".to_owned(), admission);
 }

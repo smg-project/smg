@@ -438,10 +438,6 @@ pub(crate) struct PoolMembers {
     /// that model's labelled place where it has one ([`Self::labelled`]).
     labelled: OnceLock<(Box<str>, Option<LabelledWord>)>,
     /// The model of the list's first single request that asked it, and
-    /// the profile of that model's charged place where it has one
-    /// ([`Self::charged`]).
-    charged: OnceLock<(Box<str>, Option<AloneProfile>)>,
-    /// The model of the list's first single request that asked it, and
     /// the profile of that model's place whose draw is charged where it
     /// has one ([`Self::drawn_charged`]).
     drawn_charged: OnceLock<(Box<str>, Option<AloneProfile>)>,
@@ -541,7 +537,10 @@ impl PoolMembers {
     /// and the instant alone the word is that no pick decides and no
     /// request is made ([`AloneAsks::Bare`]), under a document that leaves
     /// a request made of such a place nothing more to state
-    /// ([`bare_stands`]). Found once a list, for the model of its first
+    /// ([`bare_stands`]). At a place that one pick decides but for the
+    /// charge of its binding's admission the word names the profile and
+    /// that charge ([`AloneAsks::Charged`]): the list keeps no second word
+    /// for it. Found once a list, for the model of its first
     /// request: a gateway's list is one model's. Another model's request is
     /// answered by the document at its call.
     ///
@@ -618,22 +617,6 @@ impl PoolMembers {
         let (named, labelled) = self.labelled.get_or_init(|| (model.into(), find()));
         if **named == *model {
             *labelled
-        } else {
-            find()
-        }
-    }
-
-    /// The profile of the charged place of a single request of `model`
-    /// over this list ([`Engine::charged_for`]). Found once a list, for
-    /// the model of the first request that asks, as [`Self::alone`] is.
-    /// Asked under a document that names such a place
-    /// ([`InForce::picks_charged`]), behind a short path that named no
-    /// pick ([`single::charged`]).
-    fn charged(&self, spec: &AppliedSpec, model: &str) -> Option<AloneProfile> {
-        let find = || spec.engine().charged_for(model, Phase::Single);
-        let (named, charged) = self.charged.get_or_init(|| (model.into(), find()));
-        if **named == *model {
-            *charged
         } else {
             find()
         }
@@ -1226,7 +1209,6 @@ impl InProcess {
             wires: OnceLock::new(),
             alone: OnceLock::new(),
             labelled: OnceLock::new(),
-            charged: OnceLock::new(),
             drawn_charged: OnceLock::new(),
             shadow: OnceLock::new(),
             affinity: PoolAffinity::default(),
@@ -2384,7 +2366,9 @@ impl Loaded<'_, '_> {
     /// where its place's whole decision reads no fact of it beside its
     /// seed and the instant ([`Self::decide_bare`]). Nor is it made where
     /// its place is a labelled one that one pick decides among the workers
-    /// that carry the labels ([`single::labelled`]).
+    /// that carry the labels ([`single::labelled`]). Nor is it made where
+    /// its place is a charged one: it is charged, and one pick answers
+    /// ([`place::charged_made`]).
     ///
     /// A single request that call made holds no lease
     /// ([`single::unleased`]) under a document where a count of sends is
@@ -2422,6 +2406,20 @@ impl Loaded<'_, '_> {
                         if let Some(made) = late {
                             self.decide_bare(made, plain, members, clock, whole);
                             return Ok(None);
+                        }
+                        None
+                    }
+                    // The place is a charged one. A request the engine's
+                    // own call states is charged and picked with none
+                    // made, where the document's word says that a pick
+                    // leaves nothing unsaid: one call, out of line. A
+                    // host's own maker makes its request, as before.
+                    single::Ahead::Charged => {
+                        if let Some(made) = late.filter(|_| self.document.picks_charged) {
+                            let charged = place::charged_made(self, made, members, whole);
+                            if let Some(answer) = charged {
+                                return Ok(answer);
+                            }
                         }
                         None
                     }

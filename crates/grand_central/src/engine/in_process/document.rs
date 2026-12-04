@@ -227,7 +227,9 @@ pub(in crate::engine) struct InForce {
     /// under a document that takes no word on a lease and keeps no sample
     /// ([`Self::leases_or_samples`]), as a pick leaves no record. Read
     /// once, here: the call that asks a request's place first reads it
-    /// behind a pick that named none, and no other request pays for it.
+    /// behind a pick that named none, the decision's pass reads it for a
+    /// request whose list's word names such a place, and no other request
+    /// pays for it.
     pub(super) picks_charged: bool,
     /// Whether the draw that the call asks first ([`SingleFirst::Drawn`])
     /// charges a request of a place of the document ahead of it: a single

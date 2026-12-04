@@ -135,11 +135,21 @@ fn a_request_over_a_whole_budget_is_shed_with_no_retry_under_each_stock_profile(
 /// decides but for the charge is shed with no request made, and takes no
 /// turn of its list: the pick behind it is the rotation's next. A request
 /// that its host says it asks again is picked, and judged by no limit.
+///
+/// So it is beside a place of another kind, where the charge stands
+/// inside the decision's pass: the limit's shed is that decision's answer.
 #[test]
 fn a_request_that_a_limit_refuses_ahead_of_its_pick_takes_no_turn() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]);
-    let engine = hosted(&limiting(stock("round_robin"), 1, limits));
-    assert_eq!(engine.in_force().single_first, SingleFirst::Place);
+    let alone = limiting(stock("round_robin"), 1, limits.clone());
+    refused_ahead(&alone, SingleFirst::Place);
+    refused_ahead(&mixed(limits), SingleFirst::Decision);
+}
+
+/// The requests of that case under `document`, whose call asks `first`.
+fn refused_ahead(document: &PolicySpec, first: SingleFirst) {
+    let engine = hosted(document);
+    assert_eq!(engine.in_force().single_first, first);
     let list = pool(3);
     let members = PublishedList::new(Arc::clone(&list));
     let lists = WorkerLists::Single(members.lent());

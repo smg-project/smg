@@ -1156,14 +1156,14 @@ pub(super) fn goes_to_the_rule(
             ..
         } => {
             let whole = request.demands.is_none();
-            whole && call.spent == 0 && request.admits.is_some() && !nothing_pairs(lists)
+            whole && call.spent.get() == 0 && request.admits.is_some() && !nothing_pairs(lists)
         }
         // The wait of a call's first ask, under a rule: the rule is asked
         // before the call waits. A call held to a worker its request
         // names had the rule asked where its pair was counted.
         Unplaced::PrefillsFull => {
             call.named == super::Named::Neither
-                && call.spent == 0
+                && call.spent.get() == 0
                 && request.admits.is_some()
                 && !nothing_pairs(lists)
         }
@@ -1512,7 +1512,7 @@ pub(super) fn again<'a>(
     // prefills alone, sheds no request over them.
     let mut unjudged = None;
     // The rule is asked of a list once a call: behind the first ask.
-    if call.spent == 0 {
+    if call.spent.get() == 0 {
         // The list the first decision shed the request over as saturated,
         // by that decision's own word, which stands behind such a shed
         // alone. Read ahead of the rule: a rule may place a request on

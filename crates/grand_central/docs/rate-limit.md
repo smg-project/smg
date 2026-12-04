@@ -361,9 +361,10 @@ The request still charges every other limit that has room, so a limit under tria
 ## Cost
 
 - **With no limit written**, no instruction more: that is the bar.
-  A model under a limit takes the engine's whole decision for every request, as under a hold, but for two kinds of spec.
-  Where one pick decides every single place of the spec but for a limit with no line, a plain request is charged and then picked.
-  Where a draw of two workers decides every such place but for the limit, a plain request is charged and then drawn.
+  A model under a limit takes the engine's whole decision for every request, as under a hold, but for two kinds of place.
+  Where one pick decides a place but for a limit with no line, a plain request of that place is charged and then picked.
+  That holds beside places of other kinds too, where nothing of the spec takes a lease's events and no sample is kept.
+  Where a draw of two workers decides every single place of the spec but for the limit, a plain request is charged and then drawn.
   A host that asks for one pick of a picker gets none for that model.
 
 - **A request under a limit** pays at its first decision alone: one lookup of its counter for each limit, then the refill, two compares and two subtractions.

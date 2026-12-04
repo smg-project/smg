@@ -31,7 +31,7 @@ use super::{admitting, counted, pool, side, stock, Open};
 use crate::{
     document::spec::{Admission, AppliedSpec, BindingAdmission, FilterSpec, PolicySpec},
     engine::{
-        framework::{InTheWay, Place, ADMISSIONS},
+        framework::{AloneAsks, InTheWay, Place, ADMISSIONS},
         in_process::{
             document::SingleFirst, lists::PublishedList, task::tests::MODEL, InProcess, WorkerLists,
         },
@@ -55,6 +55,24 @@ fn limiting(mut document: PolicySpec, number: u64, limits: Value) -> PolicySpec 
     document.generation = number;
     document.admissions.insert("batch".to_owned(), admission);
     document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document
+}
+
+/// The stock rotation's spec under `limits` ([`limiting`]), with a place
+/// of another kind ahead of its own: the model `whole` under a rotation
+/// that tests two of the three stock filters, which a whole decision
+/// decides. Its binding names no admission, and no stage of the spec
+/// takes a word on a lease.
+fn mixed(limits: Value) -> PolicySpec {
+    let mut document = limiting(stock("round_robin"), 1, limits);
+    let two = json!({ "filter": ["healthy", "not-tried"], "pick": "round-robin" });
+    let two = serde_json::from_value(two).expect("a well-formed profile");
+    document.profiles.insert("two".to_owned(), two);
+    let mut first = document.bindings[0].clone();
+    first.matcher.model = "whole".into();
+    first.profile = Some("two".into());
+    first.admission = None;
+    document.bindings.insert(0, first);
     document
 }
 
@@ -659,8 +677,8 @@ fn a_place_under_a_limit_alone_is_not_one_pick_and_asks_no_band() {
         panic!("a place that is alone, or none");
     };
     assert_eq!(in_the_way, InTheWay::Admission);
-    assert!(asked.alone_for(MODEL, Phase::Single).is_none());
-    assert!(asked.charged_for(MODEL, Phase::Single).is_some());
+    let word = |model| asked.alone_for(model, Phase::Single).map(|word| word.1);
+    assert_eq!(word(MODEL), Some(AloneAsks::Charged), "the list's one word");
     assert!(asked.picks_charged() && asked.singles_alone());
     assert!(document.picks_charged);
     assert_eq!(document.single_first, SingleFirst::Place);
@@ -678,10 +696,26 @@ fn a_place_under_a_limit_alone_is_not_one_pick_and_asks_no_band() {
     let engine = hosted(&both);
     let document = engine.in_force();
     let asked = document.spec.engine();
-    assert!(asked.charged_for(MODEL, Phase::Single).is_none());
+    assert!(asked.alone_for(MODEL, Phase::Single).is_none());
     assert!(!asked.picks_charged() && !asked.singles_alone());
     assert!(!document.picks_charged);
     assert_eq!(document.single_first, SingleFirst::Decision);
+    // A place of another kind beside the charged one: the call asks a
+    // decision first, and the list's word names the charged place.
+    let engine = hosted(&mixed(by("admission")));
+    let document = engine.in_force();
+    let asked = document.spec.engine();
+    let word = |model| asked.alone_for(model, Phase::Single).map(|word| word.1);
+    let words = (word(MODEL), word("whole"));
+    assert_eq!(words, (Some(AloneAsks::Charged), None));
+    assert!(document.picks_charged && !asked.singles_alone());
+    assert_eq!(document.single_first, SingleFirst::Decision);
+    // Beside a place whose stage takes a word on a lease, no pick is the
+    // whole of an answer: the charged place's request is made, as before.
+    let mut heard = mixed(by("admission"));
+    heard.profiles.extend(stock("least_load").profiles);
+    heard.bindings[0].profile = Some("least_load".into());
+    assert!(!hosted(&heard).in_force().picks_charged);
 }
 
 /// A plain single request of a place that one pick decides but for a
@@ -696,14 +730,25 @@ fn a_place_under_a_limit_alone_is_not_one_pick_and_asks_no_band() {
 /// A request that its host says it asks again is picked too, and charged
 /// nothing. A retry is a request made, as before: its whole decision
 /// charges nothing.
+///
+/// So it is under a spec that mixes such a place with a place of another
+/// kind. Its call asks a decision first, and the charge and the pick
+/// stand inside that decision's pass, ahead of the request's making.
 #[test]
 fn a_plain_request_under_a_limit_alone_is_picked_and_charged() {
     let limits = json!([
         { "by": "admission", "requests_per_minute": 600 },
         { "by": "tenant", "tokens_per_minute": 600 },
     ]);
-    let engine = hosted(&limiting(stock("round_robin"), 1, limits));
-    assert_eq!(engine.in_force().single_first, SingleFirst::Place);
+    let alone = limiting(stock("round_robin"), 1, limits.clone());
+    picked_and_charged(&alone, SingleFirst::Place);
+    picked_and_charged(&mixed(limits), SingleFirst::Decision);
+}
+
+/// The requests of that case under `document`, whose call asks `first`.
+fn picked_and_charged(document: &PolicySpec, first: SingleFirst) {
+    let engine = hosted(document);
+    assert_eq!(engine.in_force().single_first, first);
     let list = pool(3);
     let members = PublishedList::new(Arc::clone(&list));
     let lists = WorkerLists::Single(members.lent());
@@ -749,17 +794,29 @@ fn a_plain_request_under_a_limit_alone_is_picked_and_charged() {
 
 /// A request whose pick keeps nobody is charged once: ahead of the pick.
 /// It is then made, and its whole decision names its shed and charges
-/// nothing more.
+/// nothing more. So it is beside a place of another kind, whose own
+/// request is charged nothing.
 #[test]
 fn a_request_whose_pick_keeps_nobody_is_charged_once() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
-    let engine = hosted(&limiting(stock("round_robin"), 1, limits));
-    assert_eq!(engine.in_force().single_first, SingleFirst::Place);
+    charged_once(&limiting(stock("round_robin"), 1, limits.clone()), None);
+    charged_once(&mixed(limits), Some("whole"));
+}
+
+/// The requests of that case under `document`, behind one of the model
+/// `other` where the document names a place of another kind for it.
+fn charged_once(document: &PolicySpec, other: Option<&str>) {
+    let engine = hosted(document);
     let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    if let Some(model) = other {
+        let request = PlaceRequest::of(model, WorkerLists::Single(members.lent()));
+        drop(engine.place(&request).expect("a placement"));
+        assert_eq!(limits_of(engine), [([0; 5], 1)], "no charge");
+    }
     for worker in list.iter() {
         worker.set_status(WorkerStatus::NotReady);
     }
-    let members = PublishedList::new(Arc::clone(&list));
     let request = asked(Some("a"), 0, WorkerLists::Single(members.lent()));
     assert!(engine.place(&request).is_err(), "no worker can be sent to");
     assert_eq!(limits_of(engine), [([1, 0, 0, 0, 0], 1)], "one charge");
