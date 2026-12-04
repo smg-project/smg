@@ -80,10 +80,19 @@ thread_local! {
 /// decided as it was made.
 ///
 /// The binding is the one the request resolves to, found by the request
-/// ([`Engine::labels_of`](crate::engine::Engine::labels_of)): one lookup
-/// more than the decision makes itself. A request pays it whose model a
-/// labelled binding can take, or whose profile reads a signal under such
-/// a document ([`PoolMembers::asks_ahead`]), and no other.
+/// ([`Engine::labels_lent`](crate::engine::Engine::labels_lent)). A
+/// request pays that lookup whose model a labelled binding can take, or
+/// whose profile reads a signal under such a document
+/// ([`PoolMembers::asks_ahead`]), and no other.
+///
+/// Under a document the engine walks it is one lookup more than the
+/// decision makes itself. Where the engine holds a table of its bindings,
+/// as under every document that states a request field, the copy carries
+/// the binding found
+/// ([`RequestFacts::binding`](crate::engine::RequestFacts::binding)), and
+/// the decision over it looks nothing up. A request whose binding lists
+/// no label is there decided over a copy too, as it was made, and what
+/// its decision wrote is handed back ([`signals::hand_back`]).
 ///
 /// Out of line, behind the signals' road's first test
 /// ([`signals::decide`]). A document none of whose bindings lists a label
@@ -110,9 +119,19 @@ pub(super) fn decide(
     said: &mut Option<Shadowed>,
 ) -> Decision {
     let spec = &own.document.spec;
-    let mask = spec.engine().labels_of(&request.facts, request.facts.phase);
+    let (mask, binding) = spec.engine().labels_lent(&request.facts);
     if mask == 0 {
-        return behind(own, request, members, maker, late, loads, now, said);
+        if binding.is_none() {
+            return behind(own, request, members, maker, late, loads, now, said);
+        }
+        // Another binding's request, under a document whose lookup the
+        // word spares: it is decided as it was made, over a copy that
+        // carries its binding.
+        let mut found = *request;
+        found.facts.binding = binding;
+        let decision = behind(own, &mut found, members, maker, late, loads, now, said);
+        signals::hand_back(request, &found);
+        return decision;
     }
     let stated = request.constraints.places;
     let records = members.records(spec, &own.clock);
@@ -130,6 +149,7 @@ pub(super) fn decide(
             },
             ..*request
         };
+        held.facts.binding = binding;
         let decision = behind(own, &mut held, members, maker, late, loads, now, said);
         signals::hand_back(request, &held);
         decision

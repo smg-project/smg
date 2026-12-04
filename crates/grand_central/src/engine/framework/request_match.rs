@@ -716,6 +716,86 @@ impl Engine {
         }
     }
 
+    /// The binding the request of `facts` resolves to at its own phase
+    /// ([`Self::entry_of`]), and the word that lends it to a copy of the
+    /// request ([`super::LentBinding`]).
+    ///
+    /// The word names the binding where the engine holds a table of its
+    /// bindings ([`ByModel`]), as it does under every document that states
+    /// a request field: a decision over the copy is spared the table's
+    /// lookup, and the bindings' walk behind a miss. Under a document the
+    /// engine walks the word names none: the walk of a few bindings is
+    /// the whole lookup, and nothing reads a word there.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(super) fn lend_of<'a>(
+        &'a self,
+        facts: &RequestFacts<'_>,
+    ) -> (Option<&'a Entry>, super::LentBinding<'a>) {
+        let phase = facts.phase;
+        // The lookup's own branch says whether the word names the
+        // binding: no test stands behind it.
+        match &self.by_model {
+            Some(by_model) => {
+                let entry = by_model.entry_of(&self.bindings, facts, phase);
+                (entry, super::LentBinding(entry))
+            }
+            None => {
+                let mut bindings = self.bindings.iter();
+                let named =
+                    |entry: &&Entry| entry.binding.matches_as(&entry.glob, facts.model, phase);
+                (bindings.find(named), super::LentBinding(None))
+            }
+        }
+    }
+
+    /// [`Self::resolve_of`] at the request's own phase, for a decision that
+    /// may be made over a copy of the request lent its binding
+    /// ([`super::LentBinding`]): the binding is read off the copy's facts,
+    /// and no lookup runs. Every other request's binding is found as
+    /// [`Self::resolve_of`] finds it.
+    ///
+    /// The test of the word stands under the engine's table of its
+    /// bindings ([`ByModel`]), where the lookup branches already, and
+    /// nowhere else: no request is lent a binding under a document the
+    /// engine walks, and its lookup there is the walk, instruction for
+    /// instruction. A build that holds no engine over worker lists lends
+    /// none and tests none.
+    ///
+    /// A debug build holds the binding lent to the one the lookup finds
+    /// for the same facts: a copy that changed a fact a binding's match
+    /// reads, its model or its phase must not carry the word on.
+    #[inline(always)]
+    pub(super) fn resolve_lent<'a>(
+        &'a self,
+        facts: &RequestFacts<'a>,
+    ) -> Option<(&'a Entry, u16, &'a Profile)> {
+        let phase = facts.phase;
+        // The lookup of `entry_of`, arm for arm, with the word's test in
+        // the table's arm alone.
+        let entry = match &self.by_model {
+            Some(by_model) => match facts.binding.0 {
+                Some(lent) if cfg!(feature = "in-process") => {
+                    debug_assert!(
+                        by_model
+                            .entry_of(&self.bindings, facts, phase)
+                            .is_some_and(|found| std::ptr::eq(found, lent)),
+                        "a request is lent the binding its own lookup finds"
+                    );
+                    lent
+                }
+                _ => by_model.entry_of(&self.bindings, facts, phase)?,
+            },
+            None => {
+                let mut bindings = self.bindings.iter();
+                bindings.find(|entry| entry.binding.matches_as(&entry.glob, facts.model, phase))?
+            }
+        };
+        let index = profile_index(&entry.binding, phase)?;
+        let profile = self.profiles.get(usize::from(index))?;
+        Some((entry, index, profile))
+    }
+
     /// The first binding a request of `model` can take at `phase`: the
     /// model's own binding where one takes its every request
     /// ([`Self::entry`]), and else the first that names the model and the

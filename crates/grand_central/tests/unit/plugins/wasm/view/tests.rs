@@ -554,6 +554,8 @@ fn a_twelve_byte_model_name_puts_the_hashes_at_ninety_six() {
         ring_positions: &[],
         decode_ring_positions: None,
         session_key_from_rid: false,
+        // No guest is shown the binding a request is lent.
+        binding: Default::default(),
     };
     let exposure = Exposure {
         tenant: Reveal::Plain,

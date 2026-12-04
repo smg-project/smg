@@ -112,6 +112,65 @@ fn a_models_requests_can_be_held_where_a_binding_they_can_take_lists_a_label() {
     assert_eq!(held, [true, false, true]);
 }
 
+/// The labels' road asks a request's mask with the word that lends the
+/// binding found to a copy of the request. Where a fact of the request
+/// chooses among a model's bindings the word names that binding, whether
+/// it lists a label or not, and a decision's lookup reads it off the
+/// copy's facts: it answers the binding and the profile that the lookup
+/// by the request's own facts answers. So does the word under a document
+/// of more bindings that name an id than the engine walks. A request no
+/// binding takes is lent none, and under a document the engine walks no
+/// request is. The facts print a short word in the binding's place.
+#[test]
+fn the_labels_road_is_lent_the_binding_its_lookup_found() {
+    let sized = engine_of(
+        r#"{"match":{"model":"sized-*","prompt_tokens":{"min":8},"labels":["zone"]},
+            "profile":"turns"},
+           {"match":{"model":"sized-*"},"profile":"turns"}"#,
+    );
+    let tabled = engine_of(
+        r#"{"match":{"model":"a"},"profile":"turns"},
+           {"match":{"model":"b"},"profile":"turns"},
+           {"match":{"model":"c"},"profile":"turns"},
+           {"match":{"model":"sized-1","labels":["zone"]},"profile":"turns"}"#,
+    );
+    let of = |prompt_tokens| RequestFacts {
+        model: "sized-1",
+        prompt_tokens,
+        ..RequestFacts::default()
+    };
+    for (engine, tokens, mask) in [(&sized, 8, 0b010), (&sized, 7, 0), (&tabled, 8, 0b010)] {
+        let facts = of(tokens);
+        let (held, binding) = engine.labels_lent(&facts);
+        assert_eq!(held, mask, "{tokens} tokens");
+        assert!(!binding.is_none(), "{tokens} tokens");
+        let lent = RequestFacts { binding, ..facts };
+        let found = engine.resolve_of(&facts, Phase::Single);
+        let (found, at, _) = found.expect("a binding takes the request");
+        let (read, read_at, _) = engine.resolve_lent(&lent).expect("the binding lent");
+        assert!(
+            std::ptr::eq(found, read) && at == read_at,
+            "{tokens} tokens"
+        );
+        assert!(format!("{lent:?}").contains("binding: Lent"));
+        assert!(format!("{facts:?}").contains("binding: None"));
+    }
+
+    let stray = RequestFacts {
+        model: "other-1",
+        ..RequestFacts::default()
+    };
+    let (held, binding) = sized.labels_lent(&stray);
+    assert!(held == 0 && binding.is_none(), "no binding takes it");
+
+    let walked = engine_of(r#"{"match":{"model":"*","labels":["zone"]},"profile":"turns"}"#);
+    let (held, binding) = walked.labels_lent(&of(8));
+    assert!(
+        held == 0b010 && binding.is_none(),
+        "a document the engine walks"
+    );
+}
+
 /// An entry is a selector the view lists, to the letter: one the view
 /// does not list is refused by the entry's own path, in the words of a
 /// header the view does not list. Under a host whose catalog does not say

@@ -106,7 +106,9 @@ fn a_ready_record_can_be_sent_to_and_is_an_engine_of_its_own() {
 /// that copy the facts (`benches/decision.rs`).
 #[test]
 fn a_requests_facts_take_the_pinned_bytes() {
-    assert_eq!(size_of::<RequestFacts<'_>>(), 328);
+    // The binding the engine lends a copy of a request is such a field
+    // (`RequestFacts::binding`): one word, from 328 bytes to 336.
+    assert_eq!(size_of::<RequestFacts<'_>>(), 336);
 }
 
 #[test]

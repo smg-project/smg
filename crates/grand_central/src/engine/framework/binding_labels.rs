@@ -112,6 +112,20 @@ impl Engine {
         entry.map_or(0, |entry| entry.labels)
     }
 
+    /// [`Self::labels_of`] at the request's own phase, with the word that
+    /// lends the binding found to a copy of the request
+    /// ([`Self::lend_of`]): the labels' road asks it, and the decision it
+    /// makes over the copy looks nothing up.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn labels_lent<'a>(
+        &'a self,
+        facts: &RequestFacts<'_>,
+    ) -> (u64, super::LentBinding<'a>) {
+        let (entry, lent) = self.lend_of(facts);
+        (entry.map_or(0, |entry| entry.labels), lent)
+    }
+
     /// The mask every request of `model` is held to at `phase`: that of
     /// the binding that takes them all ([`Self::binding`]). `None` where
     /// that binding lists no label, and where no one binding takes the

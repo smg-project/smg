@@ -261,6 +261,84 @@ fn a_labelled_binding_takes_the_requests_its_other_fields_take() {
     assert_eq!(taken(&[7; 7]), ([2; 6], vec!["short"]));
 }
 
+/// A request beside a request field is decided by the binding its facts
+/// choose, found once and lent to its decision, over a list under the
+/// draw's floor and over one above it: 8 workers and 64. The first binding
+/// asks a prompt of eight tokens or more and holds its workers to
+/// `tier=gold`. Every worker carries the label, so the cut is the list, or
+/// every third does, so it is not. A long prompt's requests go round the
+/// workers that carry the label and reach each of them, under `long`. A
+/// short prompt's go round the whole list under `short`: the next
+/// binding's, which lists none. A retry of each lands on the same workers
+/// less the one it names tried. A debug build holds the binding a decision
+/// is lent to the one its own lookup finds, at each read.
+#[test]
+fn a_request_beside_a_request_field_is_decided_by_the_binding_found_once() {
+    let engine = long_held();
+    for (size, every) in [(8, 1), (8, 3), (64, 1), (64, 3)] {
+        let carries = |place: usize| place.is_multiple_of(every);
+        let list: Arc<[Arc<dyn Worker>]> = (0..size)
+            .map(|place| {
+                let labels: &[(&str, &str)] = if carries(place) {
+                    &[("tier", "gold")]
+                } else {
+                    &[]
+                };
+                carrying(place, labels)
+            })
+            .collect();
+        let members = PublishedList::new(Arc::clone(&list));
+        let tried = [worker_id(list[0].as_ref())];
+        let taken = |tokens: &[u32], retried: bool| {
+            let prompt = Prompt {
+                tokens: Some(tokens),
+                ..Prompt::NONE
+            };
+            let request = PlaceRequest {
+                prompt,
+                attempt: u8::from(retried),
+                tried: if retried { &tried[..] } else { &[] },
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            };
+            let (mut reached, mut profiles) = (BTreeSet::new(), BTreeSet::new());
+            for _ in 0..2 * size {
+                let (at, profile) = went(&list, engine.place(&request));
+                reached.insert(at);
+                profiles.insert(profile);
+            }
+            (reached, Vec::from_iter(profiles))
+        };
+        let said = format!("{size} workers, the label on every {every}");
+        let gold = BTreeSet::from_iter((0..size).filter(|&place| carries(place)));
+        let all = BTreeSet::from_iter(0..size);
+        let less_first = |places: &BTreeSet<usize>| {
+            let mut places = places.clone();
+            places.remove(&0);
+            places
+        };
+        assert_eq!(
+            taken(&[7; 8], false),
+            (gold.clone(), vec!["long"]),
+            "{said}"
+        );
+        assert_eq!(
+            taken(&[7; 7], false),
+            (all.clone(), vec!["short"]),
+            "{said}"
+        );
+        assert_eq!(
+            taken(&[7; 8], true),
+            (less_first(&gold), vec!["long"]),
+            "{said}, a retry"
+        );
+        assert_eq!(
+            taken(&[7; 7], true),
+            (less_first(&all), vec!["short"]),
+            "{said}, a retry"
+        );
+    }
+}
+
 /// A request that states its route's rule is held to the workers that
 /// carry its binding's labels and that the rule takes. Under a picker that
 /// takes turns the workers the rule takes are the call's places ahead of

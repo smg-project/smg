@@ -19,6 +19,7 @@ use std::sync::atomic::AtomicU64;
 use crate::{
     engine::{
         decision::{DecodePlacing, Pair, Target},
+        framework::LentBinding,
         sticky_sessions::{DecodeVerdict, SessionVerdict},
         view::{
             AffinityFacts, AffinityRows, Candidate, Engines, HashKind, Header, Health, Identity,
@@ -104,6 +105,9 @@ wit! {
     // Host-only: a pair's decode side's own places on that ring stay
     // with the ring, in process.
     Option<&[u64]> => "host-only",
+    // Host-only: the binding the engine lends a copy of a request is its
+    // own word of the document in force, and a guest is shown none.
+    LentBinding<'_> => "host-only",
 }
 
 // The spellings above that look inside a type, tied to it: an inner width that
@@ -220,7 +224,9 @@ pub(crate) fn all() -> Vec<Probe> {
             session_counted, affinity, named,
             model_fingerprint, signal_cells, client_key, ring, ring_positions,
             decode_ring_positions, session_key_from_rid,
+            binding,
         } host [
+            binding,
             prompt_chars, prompt_bytes, now_micros,
             session_counted,
             affinity, named, model_fingerprint, signal_cells, client_key, ring, ring_positions,
