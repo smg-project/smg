@@ -52,6 +52,19 @@ const HEIC_SIGNATURES: &[[u8; 16]] = &[
 
 const AVIF_SIGNATURES: &[[u8; 16]] = &[ftyp_major_brand(*b"avif"), ftyp_major_brand(*b"avis")];
 
+/// Returns whether `bytes` matches one of the ISOBMFF `ftyp` signatures handled by
+/// [`HeifDecoder`].
+pub(super) fn is_heif_container(bytes: &[u8]) -> bool {
+    if bytes.len() < FTYP_MAJOR_BRAND_MASK.len() {
+        return false;
+    }
+    HEIF_SIGNATURES
+        .iter()
+        .chain(HEIC_SIGNATURES)
+        .chain(AVIF_SIGNATURES)
+        .any(|sig| bytes[4..12] == sig[4..12])
+}
+
 /// Registers HEIF, HEIC, and AVIF decoding and format-detection hooks with the `image` crate.
 pub(super) fn register_decoding_hooks() {
     register_extension_hooks("heif", HEIF_SIGNATURES);

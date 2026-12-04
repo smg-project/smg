@@ -525,6 +525,105 @@ fn heif_feature_enforces_dimension_and_memory_limits() {
 
 #[cfg(feature = "heif")]
 #[test]
+fn heif_feature_reserves_both_destination_and_libheif_decoded_plane() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let single_rgb_plane = 8 * 8 * 3;
+    let peak_rgb_bytes = single_rgb_plane * 2;
+
+    for (label, bytes) in [
+        ("heic", SAMPLE_HEIC),
+        ("heif", SAMPLE_HEIF),
+        ("avif", SAMPLE_AVIF),
+    ] {
+        let charged = AtomicUsize::new(0);
+        let record = |additional: usize| {
+            charged.fetch_add(additional, Ordering::Relaxed);
+            Ok(())
+        };
+        read_image_header(bytes, None, TransparencyPolicy::KeepAlpha, Some(&record))
+            .unwrap_or_else(|e| panic!("{label} reservation recording failed: {e}"));
+        assert_eq!(
+            charged.load(Ordering::Relaxed),
+            peak_rgb_bytes,
+            "{label} reservation must cover both pooled destination and libheif decoded plane"
+        );
+
+        // A budget covering only one RGB8 plane must refuse admission.
+        let one_plane_budget = |additional: usize| {
+            if additional <= single_rgb_plane {
+                Ok(())
+            } else {
+                Err("request budget exhausted".to_string())
+            }
+        };
+        let err = read_image_header(
+            bytes,
+            None,
+            TransparencyPolicy::KeepAlpha,
+            Some(&one_plane_budget),
+        )
+        .expect_err("single-plane budget must reject HEIF/AVIF decode");
+        assert!(
+            matches!(err, MediaConnectorError::InputBudgetExhausted(_)),
+            "{label} expected InputBudgetExhausted, got {err:?}"
+        );
+
+        // A budget matching peak two-plane pixel storage must admit the image.
+        let two_plane_budget = |additional: usize| {
+            if additional <= peak_rgb_bytes {
+                Ok(())
+            } else {
+                Err("request budget exhausted".to_string())
+            }
+        };
+        read_image_header(
+            bytes,
+            None,
+            TransparencyPolicy::KeepAlpha,
+            Some(&two_plane_budget),
+        )
+        .unwrap_or_else(|e| panic!("{label} exact two-plane budget must succeed: {e}"));
+    }
+
+    // With downscaling, the decode phase peak still covers both 8x8 planes.
+    let resized_charged = AtomicUsize::new(0);
+    let record_resized = |additional: usize| {
+        resized_charged.fetch_add(additional, Ordering::Relaxed);
+        Ok(())
+    };
+    read_image_header(
+        SAMPLE_HEIC,
+        Some(4),
+        TransparencyPolicy::KeepAlpha,
+        Some(&record_resized),
+    )
+    .expect("resized HEIC reservation must succeed");
+    assert_eq!(resized_charged.load(Ordering::Relaxed), peak_rgb_bytes);
+
+    // Monochrome L8 reserves source (3 bpp floor) + libheif L8 plane (1 bpp).
+    let expected_mono_bytes = 8 * 8 * 3 + 8 * 8;
+    for (label, bytes) in [
+        ("mono avif", SAMPLE_AVIF_MONOCHROME),
+        ("mono heic", SAMPLE_HEIC_MONOCHROME),
+    ] {
+        let charged = AtomicUsize::new(0);
+        let record = |additional: usize| {
+            charged.fetch_add(additional, Ordering::Relaxed);
+            Ok(())
+        };
+        read_image_header(bytes, None, TransparencyPolicy::KeepAlpha, Some(&record))
+            .unwrap_or_else(|e| panic!("{label} reservation recording failed: {e}"));
+        assert_eq!(
+            charged.load(Ordering::Relaxed),
+            expected_mono_bytes,
+            "{label} reservation must cover libheif Y plane"
+        );
+    }
+}
+
+#[cfg(feature = "heif")]
+#[test]
 fn heif_feature_rejects_corrupt_and_truncated_containers_without_panicking() {
     let cases: &[(&str, &[u8])] = &[
         ("truncated heic header", &SAMPLE_HEIC[..24]),

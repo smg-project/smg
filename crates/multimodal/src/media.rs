@@ -6704,7 +6704,18 @@ fn read_image_header(
         } else {
             0
         };
-        let transform_bytes = orientation_bytes.max(alpha_bytes).max(narrow_bytes);
+        // `HeifDecoder::read_image` decodes into a `libheif`-owned pixel plane
+        // while the pooled destination buffer is already allocated, so both
+        // planes stay live until the row copy finishes.
+        let decode_scratch_bytes = if is_heif_image(bytes) {
+            pixel_bytes(width, height, usize::from(color.bytes_per_pixel()))
+        } else {
+            0
+        };
+        let transform_bytes = orientation_bytes
+            .max(alpha_bytes)
+            .max(narrow_bytes)
+            .max(decode_scratch_bytes);
         reserve_input_bytes(
             reserve,
             source_bytes.saturating_add(resize_bytes.max(transform_bytes)),
@@ -6712,6 +6723,19 @@ fn read_image_header(
     }
     let (width, height) = resized.unwrap_or((width, height));
     Ok((ImageSize::new(width, height), orientation))
+}
+
+/// Returns whether `bytes` will be decoded through [`heif`] in this build.
+fn is_heif_image(bytes: &[u8]) -> bool {
+    #[cfg(feature = "heif")]
+    {
+        heif::is_heif_container(bytes)
+    }
+    #[cfg(not(feature = "heif"))]
+    {
+        let _ = bytes;
+        false
+    }
 }
 
 #[cfg(test)]
