@@ -330,12 +330,14 @@ impl Sanitized {
     /// `found`, the marks of `unmarked`, moved onto `text` where the two
     /// differ only by whitespace runs of `unmarked` that touch a mark: a
     /// template that trims a string it cut at a spelling meets the mark
-    /// first and keeps the whitespace behind it. Each mark moves back by the
-    /// whitespace dropped ahead of it, so it keeps its place among the other
-    /// bytes. `None` where the two differ otherwise, where a dropped byte
-    /// stands ahead of a close mark or behind an open mark of its run (no
-    /// trim leaves whitespace between a mark and the spelling it marks), or
-    /// where a special token the matcher finds in either holds whitespace.
+    /// first and keeps the whitespace behind it. A run that differs is
+    /// aligned as a whole: its bytes ahead of its last close mark and behind
+    /// its first open mark are kept (no trim leaves whitespace between a mark
+    /// and the spelling it marks), and only bytes between them are dropped.
+    /// Each mark moves back by the whitespace dropped ahead of it, so it
+    /// keeps its place among the other bytes. `None` where the two differ
+    /// otherwise, where what a run drops does not fit between those marks,
+    /// or where a special token the matcher finds in either holds whitespace.
     fn aligned<'a>(
         &self,
         unmarked: &str,
@@ -352,14 +354,10 @@ impl Sanitized {
         }
         let (u, t) = (unmarked.as_bytes(), text.as_bytes());
         // Where a run of `unmarked` was dropped, and how long it is. The
-        // drops and the marks both stand in byte order: `run` is the
-        // whitespace run of the last drop, `first` the first mark not ahead
-        // of it.
+        // drops and the marks both stand in byte order: `first` is the first
+        // mark not ahead of the last run.
         let mut drops: Vec<(usize, usize)> = Vec::new();
-        let mut run = 0..0;
         let mut first = 0;
-        // The last close mark and the first open mark of that run.
-        let (mut last_close, mut first_open): (Option<usize>, Option<usize>) = (None, None);
         let (mut i, mut j) = (0, 0);
         while i < u.len() {
             if j < t.len() && u[i] == t[j] {
@@ -370,46 +368,71 @@ impl Sanitized {
             if !u[i].is_ascii_whitespace() {
                 return None;
             }
-            if !run.contains(&i) {
-                let mut start = i;
-                while start > 0 && u[start - 1].is_ascii_whitespace() {
-                    start -= 1;
-                }
-                let mut end = i;
-                while end < u.len() && u[end].is_ascii_whitespace() {
-                    end += 1;
-                }
-                // A mark ahead of this run is ahead of every later run too.
-                loop {
-                    #[cfg(test)]
-                    count_aligned_step();
-                    match found.get(first) {
-                        Some(mark) if mark.at < start => first += 1,
-                        Some(mark) if mark.at <= end => break,
-                        _ => return None,
-                    }
-                }
-                (last_close, first_open) = (None, None);
-                for mark in found[first..].iter().take_while(|mark| mark.at <= end) {
-                    #[cfg(test)]
-                    count_aligned_step();
-                    if mark.open {
-                        first_open.get_or_insert(mark.at);
-                    } else {
-                        last_close = Some(mark.at);
-                    }
-                }
-                run = start..end;
+            let mut start = i;
+            while start > 0 && u[start - 1].is_ascii_whitespace() {
+                start -= 1;
             }
-            let mut k = i;
-            while k < run.end && !(j < t.len() && u[k] == t[j]) {
-                k += 1;
+            let mut end = i;
+            while end < u.len() && u[end].is_ascii_whitespace() {
+                end += 1;
             }
-            if last_close.is_some_and(|at| at > i) || first_open.is_some_and(|at| at < k) {
+            // A mark ahead of this run is ahead of every later run too.
+            loop {
+                #[cfg(test)]
+                count_aligned_step();
+                match found.get(first) {
+                    Some(mark) if mark.at < start => first += 1,
+                    Some(mark) if mark.at <= end => break,
+                    _ => return None,
+                }
+            }
+            // Drops stand between the last close mark of the run (its start
+            // where it holds none) and its first open mark (its end where it
+            // holds none).
+            let (mut from, mut to) = (start, end);
+            for mark in found[first..].iter().take_while(|mark| mark.at <= end) {
+                #[cfg(test)]
+                count_aligned_step();
+                if mark.open {
+                    to = to.min(mark.at);
+                } else {
+                    from = mark.at;
+                }
+            }
+            // `u[start..i]` matched `text` one to one, so the run of `text`
+            // starts where that match started.
+            let t_start = j - (i - start);
+            let mut t_end = t_start;
+            while t_end < t.len() && t[t_end].is_ascii_whitespace() {
+                t_end += 1;
+            }
+            let cut = (end - start).saturating_sub(t_end - t_start);
+            if cut == 0 || to < from + cut {
                 return None;
             }
-            drops.push((i, k - i));
-            i = k;
+            let (head, tail) = (from - start, end - to);
+            if u[start..from] != t[t_start..t_start + head] || u[to..end] != t[t_end - tail..t_end]
+            {
+                return None;
+            }
+            let (mut a, mut b, stop) = (from, t_start + head, t_end - tail);
+            while a < to {
+                if b < stop && u[a] == t[b] {
+                    a += 1;
+                    b += 1;
+                    continue;
+                }
+                let mut k = a;
+                while k < to && !(b < stop && u[k] == t[b]) {
+                    k += 1;
+                }
+                drops.push((a, k - a));
+                a = k;
+            }
+            if b != stop {
+                return None;
+            }
+            (i, j) = (end, t_end);
         }
         if j != t.len() {
             return None;

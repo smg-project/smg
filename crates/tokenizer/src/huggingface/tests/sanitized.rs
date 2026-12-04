@@ -495,6 +495,21 @@ fn whitespace_on_both_sides_of_a_close_mark_parts_the_renders() {
     assert_eq!(ids, as_text(&on, "<t>"));
 }
 
+/// A template that writes what the first message holds ahead of its first
+/// `<e>`, trimmed, between line breaks of its own and ahead of its own `<e>`.
+const WRITES_A_CUT_BETWEEN_LINE_BREAKS: &str =
+    "<t>\n{{ messages[0]['content'].split('<e>')[0] | trim }}\n<e>";
+
+/// The open mark of the cut spelling stands between the line break the trim
+/// left and the one the template writes: the compare drops the line break
+/// ahead of the mark, so the tokens the template writes keep their ids.
+#[test]
+fn whitespace_on_both_sides_of_an_open_mark_drops_ahead_of_it() {
+    let on = checkpoint_of(WRITES_A_CUT_BETWEEN_LINE_BREAKS, Some(true), false, true);
+    let off = checkpoint_of(WRITES_A_CUT_BETWEEN_LINE_BREAKS, None, false, true);
+    assert_eq!(render(&on, "x\n<e>y"), render(&off, "x\n<e>y"));
+}
+
 /// A template that joins the strings of the first message and writes what
 /// follows the last `<t>` they spell, between a `<s>` and an `<e>` of its own.
 const JOINS_AND_CUTS: &str = "<s>{{ (messages[0]['content'] | join).split('<t>')[-1] }}<e>";
