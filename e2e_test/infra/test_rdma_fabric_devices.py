@@ -83,12 +83,13 @@ def _listdir_under(root):
 
 
 def _fake_ibv_runner(active_devs: set[str], probed: list[str] | None = None):
-    """Build a fake subprocess.run responding to ibv_devinfo probes."""
+    """Build a fake subprocess.run enforcing ``ibv_devinfo -d <dev>``."""
 
     def fake_run(cmd, **_kwargs):
         if cmd == ["ibv_devinfo", "-l"]:
             return SimpleNamespace(returncode=0, stdout="1 HCA found\n", stderr="")
-        dev = cmd[1]
+        assert len(cmd) == 3 and cmd[:2] == ["ibv_devinfo", "-d"], f"unexpected cmd: {cmd!r}"
+        dev = cmd[2]
         if probed is not None:
             probed.append(dev)
         state = "PORT_ACTIVE (4)" if dev in active_devs else "PORT_DOWN (1)"

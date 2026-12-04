@@ -80,6 +80,20 @@ logger = logging.getLogger(__name__)
 # excluding IB verbs which fail on 64 KiB RLIMIT_MEMLOCK or faulty RoCE ports).
 DEFAULT_NVIDIA_UCX_TLS = "cuda_ipc,cuda_copy,sm,self,tcp"
 
+_UCX_IB_VERBS = frozenset({"rc_verbs", "rc_mlx5", "ud_verbs", "ud_mlx5", "dc_mlx5"})
+_UCX_IB_ALIASES: dict[str, frozenset[str]] = {
+    "all": _UCX_IB_VERBS,
+    "ib": _UCX_IB_VERBS,
+    "rc": frozenset({"rc_verbs", "rc_mlx5"}),
+    "rc_v": frozenset({"rc_verbs"}),
+    "rc_x": frozenset({"rc_mlx5"}),
+    "ud": frozenset({"ud_verbs", "ud_mlx5"}),
+    "ud_v": frozenset({"ud_verbs"}),
+    "ud_x": frozenset({"ud_mlx5"}),
+    "dc": frozenset({"dc_mlx5"}),
+    "dc_x": frozenset({"dc_mlx5"}),
+}
+
 
 def _ucx_tls_allows_ib(tls: str | None) -> bool:
     """Return True unless ``UCX_TLS`` explicitly excludes InfiniBand/verbs."""
@@ -87,11 +101,13 @@ def _ucx_tls_allows_ib(tls: str | None) -> bool:
         return True
     raw = tls.strip()
     if raw.startswith("^"):
-        denied = {tok.strip().split(":", 1)[0].lower() for tok in raw[1:].split(",") if tok.strip()}
-        if "all" in denied or "ib" in denied:
-            return False
-        ib_verbs = {"rc_verbs", "rc_mlx5", "ud_verbs", "ud_mlx5", "dc_mlx5"}
-        return not ib_verbs.issubset(denied)
+        denied_tokens = {
+            tok.strip().split(":", 1)[0].lower() for tok in raw[1:].split(",") if tok.strip()
+        }
+        expanded: set[str] = set()
+        for tok in denied_tokens:
+            expanded.update(_UCX_IB_ALIASES.get(tok, frozenset({tok})))
+        return not _UCX_IB_VERBS.issubset(expanded)
     allowed = {tok.strip().split(":", 1)[0].lower() for tok in raw.split(",") if tok.strip()}
     if "all" in allowed or "ib" in allowed or "srd" in allowed or "efa" in allowed:
         return True

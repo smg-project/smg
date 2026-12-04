@@ -2,13 +2,23 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
+from pathlib import Path
 
 import pytest
 from infra import worker as worker_module
 from infra.constants import ENV_GPU_VENDOR, ENV_PD_REQUIRE_RDMA, ConnectionMode, WorkerType
 from infra.no_startup_profile import no_startup_profile  # noqa: F401
 from infra.worker import DEFAULT_NVIDIA_UCX_TLS, Worker, _ucx_tls_allows_ib
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+_PREFLIGHT_SPEC = importlib.util.spec_from_file_location(
+    "ci_preflight_gpu_env", REPO_ROOT / "scripts/ci_preflight_gpu_env.py"
+)
+assert _PREFLIGHT_SPEC and _PREFLIGHT_SPEC.loader
+_PREFLIGHT_MOD = importlib.util.module_from_spec(_PREFLIGHT_SPEC)
+_PREFLIGHT_SPEC.loader.exec_module(_PREFLIGHT_MOD)
 
 
 @pytest.fixture
@@ -64,11 +74,15 @@ def _pd_worker(
         (DEFAULT_NVIDIA_UCX_TLS, False),
         ("^ib", False),
         ("^all", False),
+        ("^rc,ud,dc", False),
+        ("^rc_v,rc_x,ud_v,ud_x,dc_x", False),
+        ("^rc_x,ud_x,dc_x", True),
         ("^rc_verbs", True),
     ],
 )
 def test_ucx_tls_allows_ib(tls, expected):
     assert _ucx_tls_allows_ib(tls) is expected
+    assert _PREFLIGHT_MOD._ucx_tls_allows_ib(tls) is expected
 
 
 @pytest.mark.parametrize("engine", ["sglang", "vllm"])

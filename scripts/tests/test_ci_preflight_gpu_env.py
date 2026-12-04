@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import resource
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import yaml
@@ -16,15 +18,23 @@ from scripts import ci_preflight_gpu_env as preflight
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def _make_ib_sysfs(tmp_path: Path, mapping: dict[str, str | None]) -> Path:
+def _make_ib_sysfs(
+    tmp_path: Path,
+    mapping: dict[str, str | None],
+    port_states: dict[str, str] | None = None,
+) -> Path:
     root = tmp_path / "infiniband"
     root.mkdir(parents=True, exist_ok=True)
     for dev, netdev in mapping.items():
         dev_dir = root / dev / "device"
         if netdev is None:
             dev_dir.mkdir(parents=True)
-            continue
-        (dev_dir / "net" / netdev).mkdir(parents=True)
+        else:
+            (dev_dir / "net" / netdev).mkdir(parents=True)
+        if port_states and dev in port_states:
+            port_dir = root / dev / "ports" / "1"
+            port_dir.mkdir(parents=True)
+            (port_dir / "state").write_text(port_states[dev], encoding="utf-8")
     return root
 
 
@@ -35,12 +45,128 @@ def _ibv_runner(active: set[str], available: bool = True):
                 raise FileNotFoundError("ibv_devinfo")
             if cmd == ["ibv_devinfo", "-l"]:
                 return SimpleNamespace(returncode=0, stdout="1 HCA\n", stderr="")
-            dev = cmd[1]
+            assert len(cmd) == 3 and cmd[:2] == ["ibv_devinfo", "-d"], f"unexpected cmd: {cmd!r}"
+            dev = cmd[2]
             state = "PORT_ACTIVE (4)" if dev in active else "PORT_DOWN (1)"
             return SimpleNamespace(returncode=0, stdout=f"\tstate:\t\t{state}\n", stderr="")
         return SimpleNamespace(returncode=0, stdout="GPU0\tNV12\n", stderr="")
 
     return fake_run
+
+
+_TOKEN_RE = re.compile(
+    r"\s*(?:"
+    r"('(?:[^']|'')*')"
+    r"|(\|\||&&|!=|==|[!(),])"
+    r"|([A-Za-z_][A-Za-z0-9_.-]*)"
+    r")"
+)
+
+
+def _eval_gha_expr(expr: str, ctx: dict[str, dict[str, Any]]) -> Any:
+    """Evaluate a GitHub Actions ``${{ ... }}`` expression against ``ctx``."""
+    stripped = expr.strip()
+    assert stripped.startswith("${{") and stripped.endswith("}}"), stripped
+    body = stripped[3:-2].strip()
+    tokens: list[tuple[str, str]] = []
+    pos = 0
+    while pos < len(body):
+        match = _TOKEN_RE.match(body, pos)
+        assert match is not None, f"Unexpected token at {body[pos:]!r}"
+        pos = match.end()
+        if match.group(1) is not None:
+            tokens.append(("STR", match.group(1)[1:-1].replace("''", "'")))
+        elif match.group(2) is not None:
+            tokens.append(("OP", match.group(2)))
+        elif match.group(3) is not None:
+            tokens.append(("IDENT", match.group(3)))
+    idx = 0
+
+    def peek() -> tuple[str, str] | None:
+        return tokens[idx] if idx < len(tokens) else None
+
+    def take(expected: str | None = None) -> tuple[str, str]:
+        nonlocal idx
+        tok = tokens[idx]
+        if expected is not None:
+            assert tok[1] == expected, f"Expected {expected!r}, got {tok!r}"
+        idx += 1
+        return tok
+
+    def parse_or(active: bool = True) -> Any:
+        left = parse_and(active)
+        while (tok := peek()) is not None and tok == ("OP", "||"):
+            take("||")
+            right = parse_and(active and not bool(left))
+            if active:
+                left = left if left else right
+        return left
+
+    def parse_and(active: bool = True) -> Any:
+        left = parse_eq(active)
+        while (tok := peek()) is not None and tok == ("OP", "&&"):
+            take("&&")
+            right = parse_eq(active and bool(left))
+            if active:
+                left = right if left else left
+        return left
+
+    def parse_eq(active: bool = True) -> Any:
+        left = parse_unary(active)
+        while (tok := peek()) is not None and tok[0] == "OP" and tok[1] in ("==", "!="):
+            op = take()[1]
+            right = parse_unary(active)
+            if active:
+                left = (left == right) if op == "==" else (left != right)
+        return left
+
+    def parse_unary(active: bool = True) -> Any:
+        if peek() == ("OP", "!"):
+            take("!")
+            val = parse_unary(active)
+            return (not val) if active else None
+        return parse_primary(active)
+
+    def parse_primary(active: bool = True) -> Any:
+        tok = peek()
+        assert tok is not None
+        if tok == ("OP", "("):
+            take("(")
+            val = parse_or(active)
+            take(")")
+            return val
+        if tok[0] == "STR":
+            val = take()[1]
+            return val if active else None
+        ident = take()[1]
+        if peek() == ("OP", "("):
+            take("(")
+            args: list[Any] = []
+            if peek() != ("OP", ")"):
+                args.append(parse_or(active))
+                while peek() == ("OP", ","):
+                    take(",")
+                    args.append(parse_or(active))
+            take(")")
+            if not active:
+                return None
+            if ident == "contains":
+                return str(args[1]).lower() in str(args[0]).lower()
+            if ident == "toJSON":
+                return json.dumps(args[0])
+            if ident == "fromJSON":
+                return json.loads(args[0])
+            if ident == "format":
+                return args[0].format(*args[1:])
+            raise AssertionError(f"Unsupported GHA function: {ident}")
+        if not active:
+            return None
+        root, _, key = ident.partition(".")
+        return ctx[root][key]
+
+    result = parse_or()
+    assert idx == len(tokens), f"Trailing tokens: {tokens[idx:]!r}"
+    return result
 
 
 def test_preflight_decoupled_nvidia_pd_passes_with_64kib_memlock_and_bad_nic(tmp_path):
@@ -92,6 +218,49 @@ def test_preflight_rdma_required_fails_fast_on_low_memlock(tmp_path, extra_env):
     assert "RLIMIT_MEMLOCK soft limit is 64 KiB" in err.getvalue()
 
 
+def test_preflight_recognizes_2gpu_pd_router_lane_and_excludes_1gpu_gateway(tmp_path):
+    sysfs = _make_ib_sysfs(tmp_path, {"mlx5_0": "rdma0"})
+    # Exact e2e-2gpu-pd workflow env: test_dirs=e2e_test/router, gpu_tier=2, vllm_kv_backend=nixl.
+    out, err = io.StringIO(), io.StringIO()
+    rc_2gpu = preflight.run_preflight(
+        {
+            "E2E_TEST_DIRS": "e2e_test/router",
+            "E2E_GPU_TIER": "2",
+            "E2E_VLLM_KV_BACKEND": "nixl",
+            "E2E_KV_BACKEND": "",
+            "UCX_TLS": "all",
+        },
+        "nvidia",
+        sysfs_root=sysfs,
+        memlock_reader=lambda: (65536, 65536),
+        run_cmd=_ibv_runner(active={"mlx5_0"}),
+        out=out,
+        err=err,
+    )
+    assert rc_2gpu == 1
+    assert "explicit UCX_TLS='all'" in out.getvalue()
+
+    # 1-GPU gateway lane also points at e2e_test/router but cannot run PD.
+    out_1gpu, err_1gpu = io.StringIO(), io.StringIO()
+    rc_1gpu = preflight.run_preflight(
+        {
+            "E2E_TEST_DIRS": "e2e_test/router",
+            "E2E_GPU_TIER": "1",
+            "E2E_VLLM_KV_BACKEND": "nixl",
+            "E2E_KV_BACKEND": "",
+            "UCX_TLS": "all",
+        },
+        "nvidia",
+        sysfs_root=sysfs,
+        memlock_reader=lambda: (65536, 65536),
+        run_cmd=_ibv_runner(active={"mlx5_0"}),
+        out=out_1gpu,
+        err=err_1gpu,
+    )
+    assert rc_1gpu == 0
+    assert err_1gpu.getvalue() == ""
+
+
 def test_preflight_rdma_required_fails_fast_when_only_vm_nic_is_active(tmp_path):
     sysfs = _make_ib_sysfs(tmp_path, {"mlx5_0": "rdma0", "mlx5_2": "eth0"})
     out, err = io.StringIO(), io.StringIO()
@@ -109,7 +278,52 @@ def test_preflight_rdma_required_fails_fast_when_only_vm_nic_is_active(tmp_path)
     )
 
     assert rc == 1
-    assert "No PORT_ACTIVE RDMA HCA found" in err.getvalue()
+    assert "No ACTIVE RDMA HCA verified" in err.getvalue()
+
+
+def test_preflight_rdma_required_fails_when_ibv_unavailable_and_no_sysfs_active(tmp_path):
+    sysfs = _make_ib_sysfs(tmp_path, {"mlx5_0": "rdma0"})
+    out, err = io.StringIO(), io.StringIO()
+    rc = preflight.run_preflight(
+        {
+            "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
+            "E2E_PD_REQUIRE_RDMA": "1",
+        },
+        "nvidia",
+        sysfs_root=sysfs,
+        memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+        run_cmd=_ibv_runner(active=set(), available=False),
+        out=out,
+        err=err,
+    )
+
+    assert rc == 1
+    assert "No ACTIVE RDMA HCA verified" in err.getvalue()
+
+
+def test_preflight_rdma_required_uses_sysfs_port_state_fallback(tmp_path):
+    sysfs = _make_ib_sysfs(
+        tmp_path,
+        {"mlx5_0": "rdma0", "mlx5_2": "eth0"},
+        port_states={"mlx5_0": "4: ACTIVE\n", "mlx5_2": "1: DOWN\n"},
+    )
+    out, err = io.StringIO(), io.StringIO()
+    rc = preflight.run_preflight(
+        {
+            "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
+            "E2E_PD_REQUIRE_RDMA": "1",
+        },
+        "nvidia",
+        sysfs_root=sysfs,
+        memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+        run_cmd=_ibv_runner(active=set(), available=False),
+        out=out,
+        err=err,
+    )
+
+    assert rc == 0
+    assert "Pre-flight check passed (active RDMA HCAs: ['mlx5_0'])" in out.getvalue()
+    assert err.getvalue() == ""
 
 
 def test_preflight_rdma_required_passes_when_memlock_unlimited_and_fabric_active(tmp_path):
@@ -154,47 +368,89 @@ def test_preflight_moriio_xgmi_does_not_require_rdma(tmp_path):
     assert err.getvalue() == ""
 
 
+def test_main_swallows_unexpected_errors_only_on_non_rdma_lanes(monkeypatch):
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("transient probe failure")
+
+    monkeypatch.setattr(preflight, "run_preflight", boom)
+    monkeypatch.delenv("E2E_PD_REQUIRE_RDMA", raising=False)
+    monkeypatch.delenv("MC_FORCE_HCA", raising=False)
+    monkeypatch.delenv("UCX_TLS", raising=False)
+    assert preflight.main(["--gpu-vendor", "nvidia"]) == 0
+
+    monkeypatch.setenv("E2E_PD_REQUIRE_RDMA", "1")
+    assert preflight.main(["--gpu-vendor", "nvidia"]) == 1
+
+
 def test_workflows_configure_unlimited_memlock_and_preflight():
     e2e_gpu = yaml.safe_load((REPO_ROOT / ".github/workflows/e2e-gpu-job.yml").read_text())
     job = e2e_gpu["jobs"]["run"]
     container_expr = job["container"]
-    assert "vars.SMG_CI_GPU_CONTAINER_IMAGE" in container_expr
-    assert "--ulimit memlock=-1:-1" in container_expr
-    assert "!contains(inputs.container_options, 'memlock')" in container_expr
 
+    steps_by_name = {step.get("name"): step for step in job["steps"]}
     step_names = [step.get("name") for step in job["steps"]]
-    assert "GPU & RDMA pre-flight diagnostics" in step_names
+    assert "GPU & RDMA pre-flight diagnostics" in steps_by_name
+    assert steps_by_name["GPU & RDMA pre-flight diagnostics"]["timeout-minutes"] == 2
     assert step_names.index("GPU & RDMA pre-flight diagnostics") < step_names.index("Run E2E tests")
     assert step_names.index("Validate Mooncake PD startup contract") < step_names.index(
         "GPU & RDMA pre-flight diagnostics"
     )
 
-    # Verify the container expression produces valid JSON payloads for both
-    # container_image and SMG_CI_GPU_CONTAINER_IMAGE inputs.
-    def eval_container(image_in: str, opts_in: str, var_img: str):
-        eff_img = image_in or var_img
-        if not eff_img:
-            return ""
-        extra = "" if "memlock" in opts_in else f"{' ' if opts_in else ''}--ulimit memlock=-1:-1"
-        return json.loads(json.dumps({"image": eff_img, "options": f"{opts_in}{extra}"}))
-
-    assert eval_container("", "", "") == ""
-    assert eval_container("", "", "ghcr.io/smg/gpu:1") == {
+    # Evaluate the literal GitHub Actions expression from e2e-gpu-job.yml.
+    assert (
+        _eval_gha_expr(
+            container_expr,
+            {
+                "inputs": {"container_image": "", "container_options": ""},
+                "vars": {"SMG_CI_GPU_CONTAINER_IMAGE": ""},
+            },
+        )
+        == ""
+    )
+    assert _eval_gha_expr(
+        container_expr,
+        {
+            "inputs": {"container_image": "", "container_options": ""},
+            "vars": {"SMG_CI_GPU_CONTAINER_IMAGE": "ghcr.io/smg/gpu:1"},
+        },
+    ) == {
         "image": "ghcr.io/smg/gpu:1",
         "options": "--ulimit memlock=-1:-1",
     }
-    assert eval_container("rocm:1", "--ipc=host", "") == {
+    assert _eval_gha_expr(
+        container_expr,
+        {
+            "inputs": {"container_image": "rocm:1", "container_options": "--ipc=host"},
+            "vars": {"SMG_CI_GPU_CONTAINER_IMAGE": ""},
+        },
+    ) == {
         "image": "rocm:1",
         "options": "--ipc=host --ulimit memlock=-1:-1",
     }
-    assert eval_container("rocm:1", "--ulimit memlock=-1:-1 --ipc=host", "") == {
+    assert _eval_gha_expr(
+        container_expr,
+        {
+            "inputs": {
+                "container_image": "rocm:1",
+                "container_options": "--ulimit memlock=-1:-1 --ipc=host",
+            },
+            "vars": {"SMG_CI_GPU_CONTAINER_IMAGE": ""},
+        },
+    ) == {
         "image": "rocm:1",
         "options": "--ulimit memlock=-1:-1 --ipc=host",
     }
 
     pr_test = yaml.safe_load((REPO_ROOT / ".github/workflows/pr-test-rust.yml").read_text())
     for job_name in ("benchmarks", "go-bindings-e2e", "go-bindings-benchmark"):
-        assert "--ulimit memlock=-1:-1" in pr_test["jobs"][job_name]["container"]
+        pr_expr = pr_test["jobs"][job_name]["container"]
+        assert _eval_gha_expr(pr_expr, {"vars": {"SMG_CI_GPU_CONTAINER_IMAGE": ""}}) == ""
+        assert _eval_gha_expr(
+            pr_expr, {"vars": {"SMG_CI_GPU_CONTAINER_IMAGE": "ghcr.io/smg/gpu:1"}}
+        ) == {
+            "image": "ghcr.io/smg/gpu:1",
+            "options": "--ulimit memlock=-1:-1",
+        }
     assert (
         "--ulimit memlock=-1:-1"
         in pr_test["jobs"]["e2e-1gpu-chat-amd"]["with"]["container_options"]

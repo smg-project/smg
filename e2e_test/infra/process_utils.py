@@ -725,7 +725,7 @@ def detect_ib_device() -> str | None:
     for dev in candidates:
         try:
             res = subprocess.run(
-                ["ibv_devinfo", dev],
+                ["ibv_devinfo", "-d", dev],
                 capture_output=True,
                 text=True,
                 timeout=2,

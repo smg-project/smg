@@ -145,7 +145,7 @@ on:
         type: string
         default: ""
       container_options:
-        description: "docker options for container_image (devices, IPC, memlock)"
+        description: "docker options for container_image or vars.SMG_CI_GPU_CONTAINER_IMAGE (devices, IPC, memlock; --ulimit memlock=-1:-1 is appended when omitted)"
         required: false
         type: string
         default: ""
@@ -325,6 +325,7 @@ jobs:
         run: bash scripts/ci_download_model.sh $EXTRA_MODELS
 
       - name: GPU & RDMA pre-flight diagnostics
+        timeout-minutes: 2
         env:
           E2E_GPU_VENDOR: ${{ inputs.gpu_vendor }}
           E2E_TEST_DIRS: ${{ inputs.test_dirs }}

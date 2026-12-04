@@ -23,6 +23,21 @@ from typing import Any
 MIN_RDMA_MEMLOCK_BYTES = 64 * 1024 * 1024
 DEFAULT_INFINIBAND_ROOT = Path("/sys/class/infiniband")
 
+_UCX_IB_VERBS = frozenset({"rc_verbs", "rc_mlx5", "ud_verbs", "ud_mlx5", "dc_mlx5"})
+_UCX_IB_ALIASES: dict[str, frozenset[str]] = {
+    "all": _UCX_IB_VERBS,
+    "ib": _UCX_IB_VERBS,
+    "rc": frozenset({"rc_verbs", "rc_mlx5"}),
+    "rc_v": frozenset({"rc_verbs"}),
+    "rc_x": frozenset({"rc_mlx5"}),
+    "ud": frozenset({"ud_verbs", "ud_mlx5"}),
+    "ud_v": frozenset({"ud_verbs"}),
+    "ud_x": frozenset({"ud_mlx5"}),
+    "dc": frozenset({"dc_mlx5"}),
+    "dc_x": frozenset({"dc_mlx5"}),
+}
+_ROUTER_DIR_RE = re.compile(r"(?:^|\s)e2e_test/router/?(?:\s|$)")
+
 
 def _natural_device_key(name: str) -> tuple[tuple[int, int | str], ...]:
     """Return a sort key ordering numeric suffixes numerically (mlx5_2 < mlx5_10)."""
@@ -41,26 +56,40 @@ def format_memlock_limit(limit_bytes: int) -> str:
     return f"{int(kib)} KiB ({limit_bytes} bytes)"
 
 
-def _ucx_tls_allows_ib(tls: str) -> bool:
-    """Return True when an explicit UCX_TLS setting permits InfiniBand transports."""
-    raw = tls.strip()
-    if not raw:
+def _ucx_tls_allows_ib(tls: str | None) -> bool:
+    """Return True unless ``UCX_TLS`` explicitly excludes InfiniBand/verbs."""
+    if tls is None or not tls.strip():
         return True
+    raw = tls.strip()
     if raw.startswith("^"):
-        denied = {tok.strip().split(":", 1)[0].lower() for tok in raw[1:].split(",") if tok.strip()}
-        if "all" in denied or "ib" in denied:
-            return False
-        return not {"rc_verbs", "rc_mlx5", "ud_verbs", "ud_mlx5", "dc_mlx5"}.issubset(denied)
+        denied_tokens = {
+            tok.strip().split(":", 1)[0].lower() for tok in raw[1:].split(",") if tok.strip()
+        }
+        expanded: set[str] = set()
+        for tok in denied_tokens:
+            expanded.update(_UCX_IB_ALIASES.get(tok, frozenset({tok})))
+        return not _UCX_IB_VERBS.issubset(expanded)
     allowed = {tok.strip().split(":", 1)[0].lower() for tok in raw.split(",") if tok.strip()}
     if "all" in allowed or "ib" in allowed or "srd" in allowed or "efa" in allowed:
         return True
     return any(tok.startswith(("rc", "ud", "dc", "ib", "gga")) for tok in allowed)
 
 
+def _parse_gpu_tier(env: Mapping[str, str]) -> int:
+    """Parse ``E2E_GPU_TIER`` as a non-negative integer, returning 0 when unset/invalid."""
+    raw = env.get("E2E_GPU_TIER", "").strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 0
+
+
 def _is_pd_scope(env: Mapping[str, str]) -> bool:
     """Return True if test targets or env configuration indicate PD disaggregation."""
     test_targets = f"{env.get('E2E_TEST_DIRS', '')} {env.get('E2E_TEST_FILES', '')}".lower()
     if any(token in test_targets for token in ("test_pd_", "test_epd_", "disagg")):
+        return True
+    if _ROUTER_DIR_RE.search(test_targets) and _parse_gpu_tier(env) >= 2:
         return True
     return any(
         env.get(var, "").strip()
@@ -94,6 +123,27 @@ def rdma_requirements(env: Mapping[str, str], gpu_vendor: str) -> tuple[bool, li
     if is_pd and gpu_vendor == "nvidia" and ucx_tls and _ucx_tls_allows_ib(ucx_tls):
         reasons.append(f"explicit UCX_TLS={ucx_tls!r} enables InfiniBand verbs")
     return bool(reasons), reasons
+
+
+def _read_sysfs_port_states(sysfs_root: Path, dev: str) -> list[str]:
+    """Read port state strings from ``<sysfs_root>/<dev>/ports/*/state``."""
+    ports_dir = sysfs_root / dev / "ports"
+    if not ports_dir.exists():
+        return []
+    states: list[str] = []
+    try:
+        ports = sorted(ports_dir.iterdir(), key=lambda p: _natural_device_key(p.name))
+    except OSError:
+        return []
+    for port in ports:
+        state_file = port / "state"
+        try:
+            state = state_file.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if state:
+            states.append(state)
+    return states
 
 
 def inspect_infiniband_devices(
@@ -146,22 +196,29 @@ def inspect_infiniband_devices(
         for dev in devices:
             try:
                 res = run_cmd(
-                    ["ibv_devinfo", dev],
+                    ["ibv_devinfo", "-d", dev],
                     capture_output=True,
                     text=True,
                     timeout=2,
                 )
             except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
                 continue
-            state_line = next(
-                (line.strip() for line in res.stdout.splitlines() if "state:" in line),
-                "state: unknown",
-            )
-            if res.returncode == 0 and "PORT_ACTIVE" in state_line:
+            state_lines = [line.strip() for line in res.stdout.splitlines() if "state:" in line]
+            state_summary = "; ".join(state_lines) if state_lines else "state: unknown"
+            if res.returncode == 0 and any("PORT_ACTIVE" in line for line in state_lines):
                 active_any.append(dev)
                 if dev in fabric:
                     active_fabric.append(dev)
-            details.append(f"{dev}: {state_line}")
+            details.append(f"{dev}: {state_summary}")
+    else:
+        for dev in devices:
+            port_states = _read_sysfs_port_states(sysfs_root, dev)
+            if any("ACTIVE" in state.upper() for state in port_states):
+                active_any.append(dev)
+                if dev in fabric:
+                    active_fabric.append(dev)
+            if port_states:
+                details.append(f"{dev}: sysfs_state={'; '.join(port_states)}")
 
     return {
         "present": devices,
@@ -253,10 +310,11 @@ def run_preflight(
     active_rdma = ib_info["active_fabric"] if ib_info["fabric"] else ib_info["active_any"]
     if not ib_info["present"]:
         failures.append(f"No InfiniBand devices found under {sysfs_root}.")
-    elif ib_info["ibv_available"] and not active_rdma:
+    elif not active_rdma:
         failures.append(
-            "No PORT_ACTIVE RDMA HCA found "
-            f"(present={ib_info['present']}, fabric={ib_info['fabric']})."
+            "No ACTIVE RDMA HCA verified "
+            f"(present={ib_info['present']}, fabric={ib_info['fabric']}, "
+            f"ibv_devinfo={ib_info['ibv_available']})."
         )
 
     if failures:
@@ -277,7 +335,13 @@ def main(argv: list[str] | None = None) -> int:
         help="Target GPU vendor (nvidia or amd)",
     )
     args = parser.parse_args(argv)
-    return run_preflight(os.environ, args.gpu_vendor.strip().lower() or "nvidia")
+    gpu_vendor = args.gpu_vendor.strip().lower() or "nvidia"
+    try:
+        return run_preflight(os.environ, gpu_vendor)
+    except Exception as exc:
+        requires_rdma, _ = rdma_requirements(os.environ, gpu_vendor)
+        print(f"WARNING: pre-flight check raised {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1 if requires_rdma else 0
 
 
 if __name__ == "__main__":

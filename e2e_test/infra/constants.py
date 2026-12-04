@@ -676,9 +676,6 @@ ENV_MORIIO_HOST = "E2E_MORIIO_HOST"
 ENV_PD_REQUIRE_RDMA = "E2E_PD_REQUIRE_RDMA"
 
 
-from collections.abc import Mapping
-
-
 def pd_rdma_required(env: Mapping[str, str] | None = None) -> bool:
     """Whether single-host PD workers explicitly opt into RDMA over NICs."""
     source = os.environ if env is None else env
