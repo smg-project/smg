@@ -61,6 +61,8 @@ mod hold;
 pub(crate) use hold::Asker;
 #[cfg(feature = "controller")]
 pub(crate) use tickets::Turned;
+#[cfg(feature = "follower")]
+pub(crate) use tickets::Waiter;
 mod keys;
 mod labels;
 pub(super) mod lent_trees;
@@ -435,6 +437,10 @@ pub(crate) struct PoolMembers {
     /// The model of the list's first single request that asked it, and
     /// that model's labelled place where it has one ([`Self::labelled`]).
     labelled: OnceLock<(Box<str>, Option<LabelledWord>)>,
+    /// The model of the list's first single request that asked it, and
+    /// the profile of that model's place whose draw is charged where it
+    /// has one ([`Self::drawn_charged`]).
+    drawn_charged: OnceLock<(Box<str>, Option<AloneProfile>)>,
     /// The model of the list's first whole decision under a document that
     /// names a shadow or a canary, whose binding names no canary, and the
     /// document's word of that model's shadow ([`Self::second`]). The word
@@ -531,7 +537,10 @@ impl PoolMembers {
     /// and the instant alone the word is that no pick decides and no
     /// request is made ([`AloneAsks::Bare`]), under a document that leaves
     /// a request made of such a place nothing more to state
-    /// ([`bare_stands`]). Found once a list, for the model of its first
+    /// ([`bare_stands`]). At a place that one pick decides but for the
+    /// charge of its binding's admission the word names the profile and
+    /// that charge ([`AloneAsks::Charged`]): the list keeps no second word
+    /// for it. Found once a list, for the model of its first
     /// request: a gateway's list is one model's. Another model's request is
     /// answered by the document at its call.
     ///
@@ -539,7 +548,9 @@ impl PoolMembers {
     /// here: its requests have no one profile. Under a document that draws
     /// each single place but for its match, the placing call finds a plain
     /// request's profile by the request's own facts, behind this word's
-    /// `None` (`place::drawn_ahead`).
+    /// `None` (`place::drawn_ahead`). So it does under a document that
+    /// picks each single place but for its match
+    /// (`place::picked_by_request`).
     fn alone(&self, spec: &AppliedSpec, model: &str) -> Option<AloneWord> {
         self.alone_at(spec, model).0
     }
@@ -606,6 +617,27 @@ impl PoolMembers {
         let (named, labelled) = self.labelled.get_or_init(|| (model.into(), find()));
         if **named == *model {
             *labelled
+        } else {
+            find()
+        }
+    }
+
+    /// The profile of the place of a single request of `model` over this
+    /// list whose draw is charged ([`Engine::drawn_charged_for`]), under a
+    /// document that leaves a request made of such a place nothing more
+    /// to state, as the list's bare word asks ([`bare_stands`]). Found
+    /// once a list, for the model of the first request that asks, as
+    /// [`Self::alone`] is. Asked under a document that names such a place
+    /// ([`InForce::draws_charged`]), behind a bare word that named no
+    /// profile (`place::drawn_ahead`).
+    fn drawn_charged(&self, spec: &AppliedSpec, model: &str) -> Option<AloneProfile> {
+        let find = || {
+            let profile = spec.engine().drawn_charged_for(model, Phase::Single)?;
+            bare_stands(spec, model).then_some(profile)
+        };
+        let (named, drawn) = self.drawn_charged.get_or_init(|| (model.into(), find()));
+        if **named == *model {
+            *drawn
         } else {
             find()
         }
@@ -1110,13 +1142,13 @@ impl InProcess {
     ) -> &'a [u8] {
         // A document writes a profile's name as text: no name holds this
         // byte.
-        const NO_PROFILE: &[u8] = &[0xFF];
+        const NO_PROFILES_NAME: &[u8] = &[0xFF];
         if !self.takes_profile_names() {
             return &[];
         }
         match headers.header_by(header) {
             None => &[],
-            Some(name) if name.len() > MAX_NAMED_PROFILE => NO_PROFILE,
+            Some(name) if name.len() > MAX_NAMED_PROFILE => NO_PROFILES_NAME,
             Some(name) => name,
         }
     }
@@ -1177,6 +1209,7 @@ impl InProcess {
             wires: OnceLock::new(),
             alone: OnceLock::new(),
             labelled: OnceLock::new(),
+            drawn_charged: OnceLock::new(),
             shadow: OnceLock::new(),
             affinity: PoolAffinity::default(),
             lines: Default::default(),
@@ -1746,9 +1779,11 @@ impl Loaded<'_, '_> {
     /// controller, of each ask of a gateway. The step of a made single
     /// request reads it, and so does a pair's ([`Self::pair_asked`]). It
     /// reads the ticket the ask states, the word a new ticket's number is
-    /// minted under, and whether the gateway holds requests. With none the
-    /// asker is a host's own process, which carries no ticket through this
-    /// entry. A pair that step answers leaves the room as it found it: its
+    /// minted under, and whether the gateway holds requests. The limits'
+    /// step reads the ticket the ask states too, and its gateway: an ask
+    /// that states its request's own ticket charges no limit again
+    /// ([`admitted::charge`]). With none the asker is a host's own
+    /// process, which carries no ticket through this entry. A pair that step answers leaves the room as it found it: its
     /// sides' shadows are asked where the pair is decided.
     ///
     /// A pair's first decision is judged here, ahead of that step and of
@@ -1804,7 +1839,8 @@ impl Loaded<'_, '_> {
                     // ([`pair::decided`]). One the decision declines for
                     // its wires is not judged.
                     let (facts, wires) = (&request.facts, request.constraints.wire_modes);
-                    let refused = pair::judge_first(own, &lists, facts, wires, true, loads, now);
+                    let refused =
+                        pair::judge_first(own, &lists, facts, wires, true, asker, loads, now);
                     // A pair that a limit of its admission refuses is
                     // answered that shed: it is neither held nor decided.
                     if let Some(refused) = refused {
@@ -2117,7 +2153,16 @@ impl Loaded<'_, '_> {
                 // request the canary decides asks no shadow: a shadow's
                 // answer is held against the binding's own profile's.
                 Second::Canary(canary, _) if canary.takes(&request.facts) => {
-                    return by_canary::decide(self, request, members, maker, late, loads, now);
+                    // A canary profile that reads a ring by a place of
+                    // its own is stated that profile's places, where this
+                    // engine's call made the request: one test here, and
+                    // the statement stands out of line.
+                    return match canary.ring_of_its_own().zip(late) {
+                        None => by_canary::decide(self, request, members, maker, late, loads, now),
+                        Some((profile, made)) => by_canary::decide_apart(
+                            self, profile, made, request, members, maker, loads, now,
+                        ),
+                    };
                 }
                 Second::Shadow(Some(binding)) | Second::Canary(_, Some(binding)) => {
                     let (decision, shadow) = with_shadow::decide(
@@ -2324,7 +2369,9 @@ impl Loaded<'_, '_> {
     /// where its place's whole decision reads no fact of it beside its
     /// seed and the instant ([`Self::decide_bare`]). Nor is it made where
     /// its place is a labelled one that one pick decides among the workers
-    /// that carry the labels ([`single::labelled`]).
+    /// that carry the labels ([`single::labelled`]). Nor is it made where
+    /// its place is a charged one: it is charged, and one pick answers
+    /// ([`place::charged_made`]).
     ///
     /// A single request that call made holds no lease
     /// ([`single::unleased`]) under a document where a count of sends is
@@ -2362,6 +2409,20 @@ impl Loaded<'_, '_> {
                         if let Some(made) = late {
                             self.decide_bare(made, plain, members, clock, whole);
                             return Ok(None);
+                        }
+                        None
+                    }
+                    // The place is a charged one. A request the engine's
+                    // own call states is charged and picked with none
+                    // made, where the document's word says that a pick
+                    // leaves nothing unsaid: one call, out of line. A
+                    // host's own maker makes its request, as before.
+                    single::Ahead::Charged => {
+                        if let Some(made) = late.filter(|_| self.document.picks_charged) {
+                            let charged = place::charged_made(self, made, members, whole);
+                            if let Some(answer) = charged {
+                                return Ok(answer);
+                            }
                         }
                         None
                     }
@@ -2724,6 +2785,8 @@ impl DecisionEngine for InProcess {
         self.affinity.sweep();
         self.admitted_swept(now);
         self.tickets.sweep(&*self.in_force(), now);
+        #[cfg(feature = "follower")]
+        self.asked_swept(now);
     }
 
     fn with_spec<R>(&self, read: impl FnOnce(&AppliedSpec) -> R) -> R {

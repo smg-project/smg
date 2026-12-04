@@ -244,15 +244,19 @@ impl Targets {
     /// pressure lines: the lines end the booking by the words of the
     /// pick's lease. The word is on no lease, so the pick alone carries
     /// it, in the byte of its placing, beside the word of who placed it.
-    /// A pick kept from the profile takes no such word, since no count of
-    /// sends hears its dispatch: the answer is whether the word was
-    /// written.
+    /// A pick kept from the profile takes the word too: no count of sends
+    /// hears its dispatch, and the admissions' own count takes it there
+    /// (`Admitted::dispatched_untold`). The answer is whether the word was
+    /// written: a pick that bears it already takes none.
     #[cfg(feature = "in-process")]
     pub(crate) fn book(&mut self) -> bool {
         let booked = match self.placing {
             Placing::Stages => Placing::StagesBooked,
             Placing::Rule => Placing::RuleBooked,
-            Placing::RuleUntold | Placing::StagesBooked | Placing::RuleBooked => return false,
+            Placing::RuleUntold => Placing::RuleUntoldBooked,
+            Placing::StagesBooked | Placing::RuleBooked | Placing::RuleUntoldBooked => {
+                return false
+            }
         };
         self.placing = booked;
         true
@@ -261,7 +265,7 @@ impl Targets {
     /// Whether the request's part stands booked ([`Self::book`]).
     #[cfg(feature = "in-process")]
     pub(crate) const fn booked(&self) -> bool {
-        matches!(self.placing, Placing::StagesBooked | Placing::RuleBooked)
+        self.placing as u8 & Placing::BOOKED != 0
     }
 
     /// Takes the word of `held`, a pair's list, for the prefill side: a
@@ -873,13 +877,18 @@ pub enum PlacedBy {
 /// A pick's one byte of its placing: who placed it ([`PlacedBy`]), and of
 /// a pick the binding's sessions rule placed, whether that rule keeps it
 /// from the profile ([`RulePlaced::Untold`]).
+///
+/// A booked word is its plain word with one bit more ([`Self::BOOKED`]),
+/// and the word of a pick kept from the profile holds a bit that no other
+/// plain word holds. So each of the two is read by one test of the byte,
+/// booked or not.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum Placing {
     #[default]
-    Stages,
-    Rule,
-    RuleUntold,
+    Stages = 0,
+    Rule = 1,
+    RuleUntold = 2,
     /// [`Self::Stages`] of a pick whose request's part stands booked on
     /// its admission's pressure lines ([`Targets::book`]): the word reads
     /// as the stages' to every reader but the lines. The engine over
@@ -887,10 +896,24 @@ pub(crate) enum Placing {
     /// its request's issue: it reaches no pair's byte
     /// ([`Targets::pair_under`]).
     #[cfg(feature = "in-process")]
-    StagesBooked,
+    StagesBooked = Self::BOOKED,
     /// [`Self::Rule`] of such a pick. It reaches no pair's byte either.
     #[cfg(feature = "in-process")]
-    RuleBooked,
+    RuleBooked = 1 | Self::BOOKED,
+    /// [`Self::RuleUntold`] of such a pick: the word reads as kept from
+    /// the profile to every reader but the lines.
+    #[cfg(feature = "in-process")]
+    RuleUntoldBooked = 2 | Self::BOOKED,
+}
+
+impl Placing {
+    /// The bit a booked word holds beside its plain word.
+    #[cfg(feature = "in-process")]
+    const BOOKED: u8 = 4;
+    /// The bit the word of a pick kept from the profile holds, booked or
+    /// not: the number of [`Self::RuleUntold`].
+    #[cfg(any(test, feature = "in-process"))]
+    const UNTOLD: u8 = Self::RuleUntold as u8;
 }
 
 /// What a pair keeps of its decode side's placing, in the last byte the
@@ -1026,7 +1049,7 @@ impl Pick {
             #[cfg(feature = "in-process")]
             Placing::StagesBooked => PlacedBy::Stages,
             #[cfg(feature = "in-process")]
-            Placing::RuleBooked => PlacedBy::Rule,
+            Placing::RuleBooked | Placing::RuleUntoldBooked => PlacedBy::Rule,
         }
     }
 
@@ -1039,7 +1062,8 @@ impl Pick {
     /// ([`Self::decode_untold`] of the other).
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) const fn untold(&self) -> bool {
-        matches!(self.targets.placing, Placing::RuleUntold)
+        // One bit says it of the rule's word, booked or not.
+        self.targets.placing as u8 & Placing::UNTOLD != 0
     }
 
     /// [`Self::untold`] of a pair's decode side: the word the pick's pairs
@@ -1494,8 +1518,9 @@ pub(crate) const BINDING_LABELS: &str = "binding-labels";
 
 /// What a shed reads under at a gateway that asks a controller, where the
 /// name the controller answered under is no stage of a demand and none of
-/// [`BINDING`], [`TARGET_WORKER`] and [`DECODE_LATER`]: the client's door
-/// keeps those by name and reads every other name as this one.
+/// [`BINDING`], [`TARGET_WORKER`], [`DECODE_LATER`], [`ADMISSION`] and
+/// [`PROFILE_OVERRIDE`]: the client's door keeps those by name and reads
+/// every other name as this one.
 pub(crate) const CONTROLLER: &str = "controller";
 
 /// Every name the engine refuses under by itself: its own words in a

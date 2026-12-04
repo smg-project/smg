@@ -20,9 +20,11 @@ use smg_worker::identity::basic::Worker;
 use super::{picked, sendable, Made, PlaceRequest, Unplaced};
 use crate::{
     engine::{
-        decision::PROFILE_OVERRIDE,
+        decision::{Target, PROFILE_OVERRIDE},
         decision_engine::{DecideOutcome, DecisionRefused, DecodeRefused, HeldDecision},
-        in_process::{encode::EncodeLists, single, InProcess, LendsLists, WorkerLists},
+        framework::admission::booked::Key,
+        in_process::{encode::EncodeLists, hold, single, InProcess, LendsLists, WorkerLists},
+        lease_events,
         records::worker_id,
     },
     tracking::DecisionGuard,
@@ -93,7 +95,7 @@ impl InProcess {
                 Some(named) => door.decode_named(named, request, &made, held, now),
             }
         };
-        let placed = held.decode_placed_under(now, decide, |target| {
+        let walk = |target: &Target| {
             let place = target.pair.map(|pair| pair.decode_position);
             let worker = place.and_then(|place| decodes?.workers.get(place as usize));
             debug_assert_eq!(
@@ -110,7 +112,17 @@ impl InProcess {
             };
             taken = worker.filter(sends).cloned();
             taken.is_some()
-        });
+        };
+        // A call that takes no decode leaves the pair as before the call,
+        // its decode chosen again: a part its request booked on an
+        // admission's lines stands there again. One test of the pick's
+        // word for a pair that booked none.
+        let stands_again = |held: &HeldDecision<'_>| {
+            if let Some(key) = lease_events::booked(held.decision, held.lease) {
+                engine.decode_stands_again(key);
+            }
+        };
+        let placed = held.decode_placed_under(now, decide, walk, stands_again);
         // The route's rule panicked inside the decision, at the question
         // of where the prompt goes. The walk held no decode, the guard
         // stands as it stood before the call, and the panic is the
@@ -126,6 +138,18 @@ impl InProcess {
             // reason.
             Some(unplaced) => Err(picked(&unplaced).err().unwrap_or(Unplaced::NoWorkers)),
         }
+    }
+
+    /// Behind a decode call of a placement that took no decode: the part
+    /// the pair booked under `key` stands on its admission's lines again
+    /// ([`hold::decode_stands_again`]), by the document in force. Out of
+    /// line and cold: a call that takes its decode runs none of it, and
+    /// neither does a pair that booked no part.
+    #[cold]
+    #[inline(never)]
+    fn decode_stands_again(&self, key: Key) {
+        let document = self.in_force();
+        hold::decode_stands_again(self.under(&document), key);
     }
 
     /// The engine's decode entry

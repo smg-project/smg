@@ -2346,9 +2346,10 @@ async fn a_stream_decides_for_the_gateway_its_principal_names() {
 }
 
 /// A stream reads off its gateway's row whether the gateway takes tickets.
-/// The case's document holds requests, and each request here finds no
-/// room. It is shed under the admission's name while the session's `Hello`
-/// has said no version, and over a session that speaks an older one.
+/// The case's document holds requests. Each request here finds no room,
+/// and says that its host holds requests. It is shed under the
+/// admission's name while the session's `Hello` has said no version, and
+/// over a session that speaks an older one.
 ///
 /// Over a session that speaks the first version that takes tickets, it is
 /// answered a queue ticket under the leader's term. Each frame reads the
@@ -2364,6 +2365,7 @@ async fn a_stream_reads_whether_its_gateway_takes_tickets_off_its_sessions_versi
     let held = |id: u8| {
         let mut frame = frame(id, u64::from(id));
         frame.facts.as_mut().expect("the frame's facts").priority = -100;
+        frame.holds_requests = true;
         frame
     };
     let shed_by = |answer: &proto::DecideAnswer| match outcome(answer) {
@@ -2433,6 +2435,7 @@ fn held_frame(id: u8, ticket: Option<u64>) -> proto::DecideRequest {
     let mut frame = frame(id, u64::from(id));
     frame.facts.as_mut().expect("the frame's facts").priority = -100;
     frame.ticket = ticket;
+    frame.holds_requests = true;
     frame
 }
 

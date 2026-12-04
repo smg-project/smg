@@ -107,8 +107,8 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 | The wait for `Hello` | 5 seconds |
 | The wait for each `HelloPage` behind a `Hello` that counts a lease or a pin | 5 seconds |
 | The wait for all the pages of a `Hello` | 30 seconds |
-| The leases a `Hello` counts for its pages | 65,536, held until the last page in 6 MiB |
-| The pins a `Hello` counts for its pages | 65,536, held until the last page in 1.5 MiB |
+| The leases a `Hello` counts for its pages | 65,536, held until the last page in 6.5 MiB |
+| The pins a `Hello` counts for its pages | 65,536, held until the last page in 2 MiB |
 | A gateway's grace after a disconnect | 10 seconds |
 | The gateways in the table | 4,096 |
 | The vetoes of a gateway | 4,096, and 8 kinds a worker |
@@ -433,6 +433,23 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   Each is under an id a controller minted, on a worker the controller lists at the rank the page names.
   `Welcome.leases_restored` counts them, a pair's side as one.
 
+- A page names a worker by its id, and states the fingerprint of that worker's registration key beside it.
+  Under an id it does not list, the controller reads the row on the worker it lists under that key.
+
+- So a lease and a pin return to a controller that started anew and numbered its workers anew, and to a worker registered again since.
+  A standby that takes the lead keeps its leader's ids, and reads no key for them.
+
+- A row is restored by its id alone where it states no key, or one the controller lists no worker under.
+  So is a row whose key's fingerprint two of the controller's workers share.
+
+- A controller that runs alone leads the same term at each start.
+  Where it decides on several threads, it counts its lease ids on behind the highest one it restored.
+
+- So one listed id can bring that count to the last quarter of a term's ids, where a leader hands its term over once.
+
+- A controller started anew that restored no lease counts its lease ids from the first again, and so does one that decides on one thread.
+  So it can hand a gateway an id that the gateway still holds from the run before, and that it did not restore.
+
 - A replica that does not lead reads no page.
   It answers `NotLeader` where a page is owed.
 
@@ -532,6 +549,9 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   A pin is a single request's key's, or the key's of one side of a pair.
   `Welcome.pins_restored` counts the pins that stand.
 
+- A pin follows its worker's key as a lease does, whatever that worker's registration states now.
+  Its role, its models or its wires may have moved since the session's last request.
+
 - The key then holds that one worker, read last where its page says: `idle_ms` before the controller read the last page.
 
 - The pin ends as a key of the shortest idle time among the spec's sessions rules does.
@@ -607,6 +627,9 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - The link keeps at least the 32,768 keys it sent last, and 65,536 at the most.
   It applies no idle time: it lists a key however long the session idled, and the controller restores none past its rules' idle time.
 
+- The link states a worker's key where its keeper's worker list holds the worker, and for one that left the list among the last 4,096 that did.
+  It keeps the keys of 8,192 such workers at the most, and a link with no keeper states none.
+
 - A pin idle for over 49.7 days is stated at 49.7 days, the most its page's field can say.
   Where a rule states an idle time the controller restores no pin stated so: its age is not known.
   Where no rule states one it is restored.
@@ -615,9 +638,13 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 **What is not restored yet.**
 
-- Anything behind the restart of a controller that runs alone.
-  It numbers its workers anew, so no lease or pin of the earlier run names a worker it lists, and its `Welcome` counts none restored.
-  A standby that takes the lead keeps its leader's ids.
+- A lease or a pin on a worker that a controller started anew has not registered again by the time it reads the pages.
+  Its key names no worker then, and the row waits for no later registration.
+
+- At such a controller, a row that states no key.
+  A gateway of an earlier build states none, and neither does a link with no keeper.
+
+- At a controller started anew that decides on several threads, a lease of the term it leads whose id is in the last quarter of that term's ids.
 
 - A session's pin where its gateway lists none: a key its link no longer keeps.
   Behind a change of leader such a session is placed anew at its next request.
@@ -995,7 +1022,9 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 
 - A dispatch told while an apply is under way can miss a tally that apply builds new.
 
-- No tally counts the dispatch of a pick that a sessions rule keeps from the profile (`rule_placed: untold`).
+- No profile's tally counts the dispatch of a pick that a sessions rule keeps from the profile (`rule_placed: untold`).
+
+- Where an admission with a line is on, the admissions count that dispatch in a tally of their own, which their lines alone read.
 
 - The session table can still hear that dispatch.
 

@@ -471,6 +471,10 @@ fn minimax_m2() -> Box<dyn Parser> {
     Box::new(Engine::new(Table::MinimaxM2.format(), recorded_tools()))
 }
 
+fn step5() -> Box<dyn Parser> {
+    Box::new(Engine::new(Table::Step5.format(), recorded_tools()))
+}
+
 fn steptml() -> Box<dyn Parser> {
     Box::new(Engine::new(Table::Steptml.format(), recorded_tools()))
 }
@@ -862,6 +866,12 @@ const FORMATS: &[Subject] = &[
         new: ripple,
         outputs: RIPPLE_OUTPUTS,
         table: Some(Table::Ripple),
+    },
+    Subject {
+        name: "step5",
+        new: step5,
+        outputs: STEP5_OUTPUTS,
+        table: Some(Table::Step5),
     },
     Subject {
         name: "qwen3",
@@ -2139,6 +2149,21 @@ const ZAYA_OUTPUTS: &[&str] = &[
     "",
 ];
 
+/// The Step 5 table: a thought, content and a tagged call; a call inside an unclosed thought;
+/// a parameterless call; a plain answer; a thought and an answer; text after a call; a call cut
+/// short; a thought cut short; and nothing.
+const STEP5_OUTPUTS: &[&str] = &[
+    "<think>\nThe user asks about Paris.\n</think>Let me check.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=unit>\ncelsius\n</parameter>\n</function>\n</tool_call>",
+    "<think>\nI ask the tool.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>",
+    "<tool_call>\n<function=get_weather>\n</function>\n</tool_call>",
+    "Hello!",
+    "<think>\nThe user greets me.\n</think>Hello!",
+    "<tool_call>\n<function=get_stock_price>\n<parameter=ticker>\nAAPL\n</parameter>\n</function>\n</tool_call>\nDone.",
+    "<tool_call>\n<function=get_weather>\n<parameter=city>\nPar",
+    "<think>\nThe user gre",
+    "",
+];
+
 /// Outputs in the tagged syntax: the recorded shapes, and the cuts and faults the assembler
 /// names.
 const QWEN3_TAGGED_OUTPUTS: &[&str] = &[
@@ -3097,6 +3122,10 @@ const CALLS_WITHOUT_ARGUMENTS: &[(&str, &str)] = &[
     ("qwen3", "<tool_call>\n{\"name\": \"get_weather\"}\n</tool_call>\n"),
     ("qwen2.5", "<tool_call>\n{\"name\": \"get_weather\"}\n</tool_call>"),
     ("ripple", "<tool_call>\n{\"name\": \"get_weather\"}\n</tool_call>"),
+    (
+        "step5",
+        "<tool_call>\n<function=get_weather>\n</function>\n</tool_call>",
+    ),
     (
         "qwen3 tagged",
         "<tool_call>\n<function=get_weather>\n</function>\n</tool_call>",

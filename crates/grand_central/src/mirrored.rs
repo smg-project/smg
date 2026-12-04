@@ -221,10 +221,10 @@ pub fn request_facts() -> &'static [&'static str] {
             model_fingerprint,
             signal_cells,
             client_key,
+            session_key_from_rid,
             ring,
             ring_positions,
             decode_ring_positions,
-            session_key_from_rid,
         }
     )
 }

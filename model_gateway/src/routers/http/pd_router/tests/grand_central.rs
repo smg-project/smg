@@ -6,7 +6,7 @@
 use std::sync::{atomic::AtomicBool, Mutex, PoisonError};
 
 use smg_grand_central::{
-    document::{DecodePick, PolicySpec},
+    document::{BindingAdmission, DecodePick, PolicySpec},
     engine::{Candidate, Decision, RequestFacts, Scorer, Target, TieBand, WorkerId},
     stages::{Lifecycle, StageRegistry},
     tracking::{EventSet, Lease, Outcome, ReleaseReason, Side},
@@ -262,8 +262,8 @@ fn sequential_row(
     row
 }
 
-/// One chat request through the pair route, answered whole.
-async fn one_chat(router: &PDRouter) {
+/// One chat request through the pair route, and the route's answer to it.
+async fn chat_answer(router: &PDRouter) -> Response {
     let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
     let chat: ChatCompletionRequest = serde_json::from_value(json!({
         "model": "m",
@@ -271,9 +271,14 @@ async fn one_chat(router: &PDRouter) {
         "messages": [{"role": "user", "content": "hi"}],
     }))
     .expect("valid chat request");
-    let response = router
+    router
         .route_chat(None, &tenant, Arc::new(chat), UNKNOWN_MODEL_ID)
-        .await;
+        .await
+}
+
+/// One chat request through the pair route, answered whole.
+async fn one_chat(router: &PDRouter) {
+    let response = chat_answer(router).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
     drop(body.expect("the decode's answer"));
@@ -971,6 +976,116 @@ async fn the_engine_reads_the_output_limit_a_retried_attempt_states() {
             assert!(limits.iter().all(|word| *word == "limit 50"), "{order:?}");
         }
     }
+}
+
+// ---- a limit in `enforce` ------------------------------------------------------------------
+
+/// A prefill server that keeps each request until `gate` holds a permit,
+/// and counts in `asked` the requests it took. It answers the handoff.
+async fn spawn_prefill_behind(
+    gate: &Arc<tokio::sync::Semaphore>,
+    asked: &Arc<AtomicUsize>,
+) -> String {
+    let (gate, asked) = (Arc::clone(gate), Arc::clone(asked));
+    spawn_stub(axum::Router::new().fallback(axum::routing::any(move || {
+        let (gate, asked) = (Arc::clone(&gate), Arc::clone(&asked));
+        async move {
+            asked.fetch_add(1, Ordering::Relaxed);
+            let open = gate.acquire().await;
+            drop(open.expect("the gate is never closed"));
+            let handoff =
+                r#"{"kv_transfer_params":{"remote_engine_id":"eng0","remote_block_ids":[1,2]}}"#;
+            ([(CONTENT_TYPE, "application/json")], handoff)
+        }
+    })))
+    .await
+}
+
+/// A pair gateway whose own start takes a document with a limit in
+/// `enforce`: the stock pair document under one admission, whose limit
+/// passes two requests a minute. Its prefill takes one send at a time, and
+/// one pair waits for it. Beside the router and the monitor stands that
+/// prefill admission.
+fn pair_router_limiting() -> (PDRouter, WorkerMonitor, Arc<PrefillAdmission>) {
+    let document = PolicySpec::pair_presets("round_robin", "round_robin");
+    let mut document = document.expect("the pair presets");
+    document.generation = 1;
+    let limits = json!({
+        "enabled": true,
+        "limits": [{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }],
+    });
+    let limits = serde_json::from_value(limits).expect("an admission");
+    document.admissions.insert("batch".into(), limits);
+    document.bindings[0].admission = Some(BindingAdmission::Named("batch".into()));
+    let stages = StageRegistry::builtin();
+    let (mut router, monitor) = pair_router_started(&pair_config(document, false), &stages);
+    let admission = Arc::new(PrefillAdmission::new(1, 1, PENDING_ANSWER));
+    router.prefill_admission = Some(Arc::clone(&admission));
+    (router, monitor, admission)
+}
+
+/// Waits until `reached` says so, ten seconds at the most.
+async fn until(what: &str, mut reached: impl FnMut() -> bool) {
+    let waits = async {
+        while !reached() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    };
+    let bound = std::time::Duration::from_secs(10);
+    assert!(tokio::time::timeout(bound, waits).await.is_ok(), "{what}");
+}
+
+/// A chat that waits for a prefill's slot under a limit in `enforce` is
+/// answered, and the chat behind it reads the limit's 429. Two requests a
+/// minute pass. The first chat takes the prefill's one send, and its
+/// prefill keeps it. The second takes the limit's last unit as it arrives
+/// and queues for the slot. The route asks the engine again when the slot
+/// opens and says so, so the pair's own charge does not refuse it: both
+/// chats are answered. A third chat is over the budget and reads the 429
+/// under the limit's code, with a `Retry-After`.
+#[tokio::test]
+async fn a_chat_that_waits_for_a_prefills_slot_is_not_refused_under_enforce() {
+    let (router, _monitor, admission) = pair_router_limiting();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let prefill_url = spawn_prefill_behind(&gate, &asked).await;
+    let said = Said::default();
+    let chat_completion = r#"{"object":"chat.completion"}"#;
+    let decode_url = spawn_saying(&said, "a decode is asked", chat_completion, None).await;
+    for worker in sequential_pair(prefill_url, decode_url) {
+        router.worker_registry.register_or_replace(worker);
+    }
+
+    let (first, second) = (chat_answer(&router), chat_answer(&router));
+    tokio::pin!(first, second);
+    let kept = || asked.load(Ordering::Relaxed) == 1;
+    tokio::select! {
+        biased;
+        early = &mut first => panic!("answered behind a shut gate: {}", early.status()),
+        () = until("the first chat's prefill is asked", kept) => {}
+    }
+    let queued = || admission.queued_requests() == 1;
+    tokio::select! {
+        biased;
+        early = &mut first => panic!("answered behind a shut gate: {}", early.status()),
+        early = &mut second => panic!("answered ahead of the slot: {}", early.status()),
+        () = until("the second chat queues for the slot", queued) => {}
+    }
+
+    gate.add_permits(1);
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(
+        second.status(),
+        StatusCode::OK,
+        "its own charge does not refuse the chat that waited"
+    );
+
+    let late = chat_answer(&router).await;
+    assert_eq!(late.status(), StatusCode::TOO_MANY_REQUESTS);
+    let code = error::extract_error_code_from_response(&late);
+    assert_eq!(code, placement::POLICY_RATE_LIMIT_CODE);
+    assert!(late.headers().contains_key(RETRY_AFTER));
 }
 
 // ---- the request's caller ------------------------------------------------------------------

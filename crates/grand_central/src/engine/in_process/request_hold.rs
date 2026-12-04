@@ -10,7 +10,7 @@
 use std::{
     fmt,
     future::Future,
-    mem::ManuallyDrop,
+    mem::{self, ManuallyDrop},
     sync::OnceLock,
     time::{Duration, Instant},
 };
@@ -41,19 +41,31 @@ use crate::tracking::lease::ReleaseReason;
 /// ticket's end stands for every later one: a request that is held again
 /// waits no longer than its first ticket allowed.
 ///
-/// Its two parts are boxed where they are written, for a request the step
-/// held alone: a request that never waits costs its host three words.
+/// Its two parts stand in one box, made where the first of them is
+/// written, for a request the step held alone. A request that never waits
+/// costs its host two words, and its hold is dropped by one test of them
+/// in the host's own rows: only a hold that kept a ticket leaves them for
+/// its drop.
 #[derive(Default)]
 pub struct RequestHold {
+    /// The hold's parts, boxed at the first write of either: nothing for a
+    /// request no admission held. The hold's own drop lets them go, so the
+    /// field drops nothing by itself.
+    parts: ManuallyDrop<OnceLock<Box<Parts>>>,
+}
+
+/// What a hold keeps for a request the admission step held.
+#[derive(Default)]
+struct Parts {
     /// The ticket whose turn came, with the instant at which the wait it
     /// was issued ends on this clock: what the next ask states
-    /// ([`Self::stated`]). It is kept as the ask's ticket is: a hold
+    /// ([`RequestHold::stated`]). It is kept as the ask's ticket is: a hold
     /// dropped behind its turn gives it up.
-    turned: Option<Box<(Kept, Instant)>>,
+    turned: Option<(Kept, Instant)>,
     /// The ticket the admission step held the request on, at the ask this
     /// hold was lent to, and the engine that issued it. Written once an
     /// ask at the most.
-    answer: OnceLock<Box<Kept>>,
+    answer: OnceLock<Kept>,
 }
 
 /// A ticket as a hold keeps it, with the engine that issued it: between
@@ -71,6 +83,26 @@ impl Drop for Kept {
     }
 }
 
+impl Drop for RequestHold {
+    /// One test for a hold that kept nothing, in its host's own rows. The
+    /// parts of a hold that kept a ticket are let go out of line.
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.parts.get().is_some() {
+            let_go(&mut self.parts);
+        }
+    }
+}
+
+/// Drops the parts of a hold that kept a ticket, which gives the ticket up
+/// ([`Kept`]). Few requests are held, so it stands outside every host's own
+/// rows.
+#[cold]
+#[inline(never)]
+fn let_go(parts: &mut ManuallyDrop<OnceLock<Box<Parts>>>) {
+    drop(ManuallyDrop::into_inner(mem::take(parts)));
+}
+
 impl RequestHold {
     /// The ticket as the next ask states it ([`PlaceRequest::ticket`]):
     /// its number, and the wait left to it on this clock, which is the
@@ -82,7 +114,7 @@ impl RequestHold {
     #[inline]
     #[must_use]
     pub fn stated(&self) -> Option<Ticket> {
-        let (kept, ends) = self.turned.as_deref()?;
+        let (kept, ends) = self.parts.get()?.turned.as_ref()?;
         let mut ticket = kept.1;
         let left = ends.saturating_duration_since(Instant::now()).as_micros();
         ticket.max_wait_micros = u32::try_from(left).unwrap_or(u32::MAX);
@@ -106,7 +138,10 @@ impl RequestHold {
         match lent {
             // A hold that still keeps a ticket hands this one back: dropped
             // here, it is given up.
-            Some(hold) => drop(hold.answer.set(Box::new(Kept(engine, ticket)))),
+            Some(hold) => {
+                let parts = hold.parts.get_or_init(Box::default);
+                drop(parts.answer.set(Kept(engine, ticket)));
+            }
             None => engine.give_up(ticket, ReleaseReason::Abandoned),
         }
     }
@@ -118,7 +153,8 @@ impl RequestHold {
     #[inline]
     #[must_use]
     pub fn waits(&self) -> bool {
-        self.answer.get().is_some()
+        let parts = self.parts.get();
+        parts.is_some_and(|parts| parts.answer.get().is_some())
     }
 
     /// What a host does behind an ask this hold was lent to. `None` where
@@ -140,11 +176,16 @@ impl RequestHold {
     #[inline]
     #[must_use]
     pub fn turn(self) -> Option<impl Future<Output = Result<Self, Turn>> + Send> {
+        // The hold ends here: its parts are taken out of it, and nothing
+        // of it is left to drop.
+        let mut ended = ManuallyDrop::new(self);
+        let parts = ManuallyDrop::into_inner(mem::take(&mut ended.parts));
+        let Parts { turned, answer } = *parts.into_inner()?;
         // The engine's wait gives the ticket up from its call on: the
         // hold's own word for the ticket ends here.
-        let kept = ManuallyDrop::new(*self.answer.into_inner()?);
+        let kept = ManuallyDrop::new(answer.into_inner()?);
         let (engine, ticket) = (kept.0, kept.1);
-        let first = self.turned.map(|turned| turned.1);
+        let first = turned.map(|turned| turned.1);
         let wait = engine.turn(ticket);
         Some(async move {
             let asked = Instant::now();
@@ -154,9 +195,11 @@ impl RequestHold {
                     // request held again states no longer wait.
                     let ends = asked + Duration::from_micros(ticket.max_wait_micros.into());
                     let ends = first.map_or(ends, |first| first.min(ends));
+                    let turned = Some((Kept(engine, ticket), ends));
+                    let answer = OnceLock::new();
+                    let parts = OnceLock::from(Box::new(Parts { turned, answer }));
                     Ok(Self {
-                        turned: Some(Box::new((Kept(engine, ticket), ends))),
-                        answer: OnceLock::new(),
+                        parts: ManuallyDrop::new(parts),
                     })
                 }
                 ended => Err(ended),
@@ -167,8 +210,11 @@ impl RequestHold {
 
 impl fmt::Debug for RequestHold {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let turned = self.turned.as_deref().map(|(kept, _)| kept.1);
-        let held = self.answer.get().map(|answer| answer.1);
+        let parts = self.parts.get();
+        let turned = parts.and_then(|parts| parts.turned.as_ref());
+        let turned = turned.map(|(kept, _)| kept.1);
+        let held = parts.and_then(|parts| parts.answer.get());
+        let held = held.map(|answer| answer.1);
         let mut shown = f.debug_struct("RequestHold");
         shown.field("turned", &turned).field("held", &held);
         shown.finish_non_exhaustive()

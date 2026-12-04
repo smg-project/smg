@@ -180,7 +180,7 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
     // thread's buffers, as a pair's does ([`pair::ask`]): the walk behind
     // it runs under none.
     let _word = TURNLESS.then(|| pair::turnless_for(engine, request));
-    let decided = engine.decide_encode_at(&made, items, placed, clock);
+    let decided = engine.decide_encode_at(&made, items, placed, clock, Some(&made));
     // The route's rule panicked inside the decision, at the question of
     // where the prompt goes: the panic is the caller's, as a pair's is.
     if let Some(panic) = made.panicked.take() {

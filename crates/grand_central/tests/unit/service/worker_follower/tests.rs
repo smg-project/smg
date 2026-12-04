@@ -31,7 +31,7 @@ use super::{
     PemFile, Tls, WorkerFollower, WorkerFollowerSettings, FIRST_RETRY, REDIRECTS,
 };
 use crate::{
-    document::operator::test_support::Logged,
+    document::operator::test_support::{Logged, RANDOM},
     engine::view::WorkerId,
     service::{
         client::DecisionUnavailable,
@@ -822,6 +822,74 @@ async fn a_keeper_lifts_its_links_breaker_veto_behind_a_status_its_watch_lays() 
 
     keeper.stop().await;
     controller.stop().await;
+}
+
+/// A request in flight returns to a controller that starts anew. That run
+/// numbers its workers anew, so the page of the request's lease names a
+/// worker it lists under no id. The keeper told its link each worker's key
+/// behind the lays of its watch, and the link's page states that key
+/// beside the worker. The new run restores the lease on the worker it
+/// registered under the key: its `Welcome` counts one lease restored, and
+/// the lease books that worker there.
+#[tokio::test]
+async fn a_request_in_flight_returns_to_a_controller_started_anew_by_its_workers_key() {
+    let file = reads_pushes::spec_file(RANDOM);
+    let mut first = Serving::running(Some(file.path())).await;
+    let told = time::timeout(WAIT, register(&mut first.control, 31016))
+        .await
+        .unwrap();
+    let row = WorkerId(told.id);
+    stand(&first.workers, &first.store, row, WorkerStatus::Ready);
+    let store = Arc::new(MemoryStore::new());
+    let (keeper, _calls) = keeping(settings(first.address), &store);
+    let link = keeper.link().clone();
+    until("the first snapshot", || keeper.has_first_snapshot()).await;
+
+    // A request takes its lease on the worker, and its dispatch is said.
+    let mut request = ask();
+    request.facts.as_mut().expect("its facts").budget_micros = 5_000_000;
+    let asked = time::timeout(WAIT, link.ask(request, WAIT)).await.unwrap();
+    let (decision, _) = asked.expect("the controller places the request");
+    let [held] = decision.leases.as_slice() else {
+        panic!("a single's pick under one lease: {decision:?}");
+    };
+    link.queue_frame(proto::gateway_frame::Frame::Dispatched(proto::Dispatched {
+        lease_id: held.id,
+        target_index: held.target_index,
+        side: held.side,
+        since_decision_micros: 0,
+    }));
+    let booked = |workers: &Objects<Members>, row: WorkerId| {
+        let object = workers.object_of(row);
+        object.map_or(0, |object| object.load())
+    };
+    until("the dispatch at the controller", || {
+        booked(&first.workers, row) == 1
+    })
+    .await;
+
+    first.stop().await;
+    until("the session's end", || !link.stands()).await;
+
+    // A controller starts anew, and registers the worker under its key.
+    let mut second = Serving::running(Some(file.path())).await;
+    let again = time::timeout(WAIT, register(&mut second.control, 31016))
+        .await
+        .unwrap();
+    let anew = WorkerId(again.id);
+    assert_ne!(anew, row, "the new run numbers the worker anew");
+    let endpoint = Channel::from_shared(format!("http://{}", second.address)).unwrap();
+    let dialed = time::timeout(WAIT, link.redial(endpoint, "test-gateway")).await;
+    dialed.unwrap().expect("the new run welcomes the link");
+    assert_eq!(link.welcome().leases_restored, 1);
+    assert_eq!(
+        booked(&second.workers, anew),
+        1,
+        "the lease books the worker of its key"
+    );
+
+    keeper.stop().await;
+    second.stop().await;
 }
 
 /// The frames of a response the test keeps open: what it sends follows the

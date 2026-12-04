@@ -3,7 +3,7 @@
 
 use serde_json::{json, Value};
 
-use super::{ON_BESIDE_UNTOLD, ON_UNDER_EPD, SECOND_TALLY};
+use super::{ON_UNDER_EPD, SECOND_TALLY};
 use crate::{
     document::spec::{
         AcrossRanks, Admission, AdmissionMode, AppliedSpec, BindingAdmission, PolicySpec,
@@ -123,18 +123,53 @@ fn an_admission_in_enforce_is_built_under_a_host_that_holds_requests() {
     assert!(admitted.is_some_and(|admitted| admitted.holds()));
 }
 
-/// A line that names a signal, in its sum or as its capacity, is built
-/// under a host whose load reports restate the lines, as an SMG gateway's
-/// do. No stage of the document reads a signal, so it asks its host no
+/// An admission on a binding of the plan `epd` is taken under `log-only`.
+/// Its lines read the pool of the binding's prefills and of its decodes,
+/// as a pair's do, and the engine keeps them. One that holds requests is
+/// refused there by the binding's path, as a thing that is not in this
+/// build, under a host that holds requests too: an encode request's road
+/// issues no ticket.
+#[test]
+fn an_epd_bindings_admission_is_taken_unless_it_holds_requests() {
+    let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
+    let sides = json!([
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+    ]);
+    let logged = admitting(presets.expect("presets"), sides);
+    let taken = validated(&logged).expect("in this build");
+    let admitted = taken.engine().admitted().expect("an admission is on");
+    assert!(admitted.has_lines() && !admitted.holds());
+    assert_eq!(admitted.of_binding(0), Some(0));
+
+    let mut enforce = logged;
+    for admission in enforce.admissions.values_mut() {
+        admission.mode = AdmissionMode::Enforce;
+    }
+    let holds = StageRegistry::builtin()
+        .stating_priorities()
+        .holding_requests();
+    let Err(refused) = AppliedSpec::validate_in(&enforce, &holds, &[]) else {
+        panic!("an admission that holds requests is taken under `epd`");
+    };
+    let SpecError::NotInBuild { path, what } = refused else {
+        panic!("another refusal: {refused}");
+    };
+    assert_eq!(
+        (path.as_str(), what),
+        ("bindings[0].admission", ON_UNDER_EPD)
+    );
+}
+
+/// A line that names a signal, in its sum or as its capacity, is built.
+/// No stage of the document reads a signal, so it asks its host no
 /// cells beside a decision's rows: a line's values come with the load
 /// reports, which the document asks already. So does a document whose
 /// line names signals alone: the shape check holds every admission with
 /// lines to one line that counts the engine's own sends, and that line
-/// asks the reports. A host whose reports restate no line, as the
-/// standalone service's, answers such a document as it answers one whose
-/// lines name none.
+/// asks the reports.
 #[test]
-fn a_line_that_names_a_signal_is_built_where_the_reports_restate_the_lines() {
+fn a_line_that_names_a_signal_is_built() {
     let declare = |mut document: PolicySpec| {
         let held = SignalSpec {
             unit: "tokens".into(),
@@ -144,15 +179,6 @@ fn a_line_that_names_a_signal_is_built_where_the_reports_restate_the_lines() {
         document.signals.insert("held".into(), held);
         document
     };
-    // What the standalone service is answered: its reports restate no line.
-    let unfed = |document: &PolicySpec| {
-        let catalog = StageRegistry::builtin()
-            .stating_priorities()
-            .without_restated_lines();
-        AppliedSpec::validate_in(document, &catalog, &[]).err()
-    };
-    let plain = unfed(&admitting(single(), sends()));
-    assert!(plain.is_some(), "that host runs no admission");
     let summed = json!([{ "used": { "sent.requests": 1, "signal.held": 1 }, "capacity": 4 }]);
     let bounded = json!([{ "used": { "sent.requests": 1 }, "capacity": "signal.held" }]);
     let alone = json!([
@@ -165,15 +191,14 @@ fn a_line_that_names_a_signal_is_built_where_the_reports_restate_the_lines() {
         assert!(built.engine().admitted().is_some());
         let needs = built.needs();
         assert!(needs.loads && !needs.signal_cells);
-        assert_eq!(unfed(&document), plain);
     }
 }
 
 /// What this build does not run of an admission that is on is refused by
-/// its path, as a thing that is not in this build: the plan `epd`, a
-/// binding that lists labels, a sessions rule that keeps its picks from
-/// the profile, and two bindings whose profiles keep two counts of sends
-/// on one side.
+/// its path, as a thing that is not in this build: a line of the `encode`
+/// pool, and two bindings whose profiles keep two counts of sends on one
+/// side. A `share` under 1 beside `log-only` is taken, and a binding that
+/// lists labels keeps its admission.
 #[test]
 fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
     let on = admitting(single(), sends());
@@ -181,12 +206,15 @@ fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
     let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
     let sides = json!([
         { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "pool": "encode", "used": { "sent.requests": 1 }, "capacity": 4 },
     ]);
     let three_sided = admitting(presets.expect("presets"), sides);
     assert_eq!(
         lacks(&three_sided),
-        ("bindings[0].admission".to_owned(), ON_UNDER_EPD)
+        (
+            "admissions.batch.lines[1].pool".to_owned(),
+            super::ENCODE_LINE
+        )
     );
 
     // A share under 1 is a part of the room between a host's own sends
@@ -213,30 +241,6 @@ fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
     labelled.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
     let built = validated(&labelled).expect("in this build");
     assert!(built.engine().admitted().is_some());
-
-    // No count takes the send of a pick that a sessions rule keeps from
-    // its profile, so a line that counts sends would read none of them.
-    // The rule is refused by its own path, on the binding that names the
-    // admission and on one that names none.
-    let keeps = |mut document: PolicySpec, binding: usize| {
-        let rule = json!({ "sticky_header": "x-session-id", "rule_placed": "untold" });
-        document.view.headers = vec!["x-session-id".to_owned()];
-        let rule = serde_json::from_value(rule).expect("a well-formed rule");
-        document.bindings[binding].sessions = Some(rule);
-        document
-    };
-    let at = "bindings[0].sessions.rule_placed".to_owned();
-    assert_eq!(
-        lacks(&keeps(admitting(single(), sends()), 0)),
-        (at, ON_BESIDE_UNTOLD)
-    );
-    let mut beside = admitting(single(), sends());
-    let mut other = beside.bindings[0].clone();
-    other.matcher.model = "other-*".to_owned();
-    other.admission = None;
-    beside.bindings.push(other);
-    let at = "bindings[1].sessions.rule_placed".to_owned();
-    assert_eq!(lacks(&keeps(beside, 1)), (at, ON_BESIDE_UNTOLD));
 
     // A second binding of the admission, for another model, whose profile
     // ends a send at another time: the line reads the first one's count.
@@ -275,10 +279,10 @@ fn limiting(mut document: PolicySpec, limits: Value, share: f64) -> PolicySpec {
 /// limits alone. The engine keeps them and no line, so the document asks
 /// its host no report and no band, and the engine leases no send for a
 /// line. The admission's `share` scales each budget: what a line lacks
-/// under a share is noted of no admission without a line. Nor is a
-/// sessions rule that keeps its picks from the profile: a limit counts no
-/// send. A limit of tokens asks each request's size, and a limit by tenant
-/// each request's tenant.
+/// under a share is noted of no admission without a line. Beside a
+/// sessions rule that keeps its picks from the profile the admissions
+/// keep no count of their own: a limit counts no send. A limit of tokens
+/// asks each request's size, and a limit by tenant each request's tenant.
 #[test]
 fn an_admission_with_no_line_is_turned_on_with_its_limits_alone() {
     let requests = json!([{ "by": "admission", "requests_per_minute": 8 }]);
@@ -325,20 +329,24 @@ fn an_admission_with_no_line_is_turned_on_with_its_limits_alone() {
         "a limit by tenant reads each request's tenant"
     );
 
-    // A sessions rule that keeps its picks from the profile is a line's
-    // lack: no count takes such a pick's send, and a limit counts none.
+    // A line that counts sends asks a count of the admissions' own, for
+    // the picks a sessions rule keeps from the profile. A limit counts no
+    // send: an admission with no line keeps no such count, under such a
+    // rule too.
     let requests = json!([{ "by": "admission", "requests_per_minute": 8 }]);
     let mut kept = limiting(single(), requests, 1.0);
     let rule = json!({ "sticky_header": "x-session-id", "rule_placed": "untold" });
     kept.view.headers = vec!["x-session-id".to_owned()];
     kept.bindings[0].sessions = Some(serde_json::from_value(rule).expect("a well-formed rule"));
-    assert!(validated(&kept).is_ok(), "no line: no count of sends");
+    let kept = validated(&kept).expect("in this build");
+    let admitted = kept.engine().admitted().expect("an admission is on");
+    assert_eq!(admitted.untold_counts(), 0, "no line: no count of sends");
 }
 
 /// An admission of lines and limits is turned on with both: the engine
 /// keeps its lines as before, and its limits beside them. A limit under
-/// the plan `epd` is noted as a line is: no decision of that plan charges
-/// one yet.
+/// the plan `epd` is taken as a line is: an encode request is charged at
+/// its first decision, as its pair is.
 #[test]
 fn an_admission_of_lines_and_limits_is_turned_on_with_both() {
     let mut both = admitting(single(), sends());
@@ -361,8 +369,52 @@ fn an_admission_of_lines_and_limits_is_turned_on_with_both() {
 
     let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
     let three_sided = limiting(presets.expect("presets"), limits, 1.0);
+    let charged = validated(&three_sided).expect("in this build");
+    let admitted = charged.engine().admitted();
+    assert!(admitted.is_some_and(|admitted| admitted.has_limits() && !admitted.has_lines()));
+}
+
+/// A sessions rule that keeps its picks from the profile tells no count of
+/// sends of them. A line that counts sends reads the admissions' own count
+/// of them beside its side's: one count a pool, whatever the bindings say
+/// of such a rule. So a spec that drops the rule keeps the count, and a
+/// pick an earlier spec kept has a count to land in at its send.
+#[test]
+fn a_line_that_counts_sends_builds_the_admissions_own_count_of_them() {
+    let keeps = |mut document: PolicySpec, binding: usize| {
+        let rule = json!({ "sticky_header": "x-session-id", "rule_placed": "untold" });
+        document.view.headers = vec!["x-session-id".to_owned()];
+        let rule = serde_json::from_value(rule).expect("a well-formed rule");
+        document.bindings[binding].sessions = Some(rule);
+        document
+    };
+    let own_counts = |document: &PolicySpec| {
+        let applied = validated(document).expect("the document validates");
+        let admitted = applied.engine().admitted();
+        admitted.expect("an admission that is on").untold_counts()
+    };
+    assert_eq!(own_counts(&keeps(admitting(single(), sends()), 0)), 1);
+    let mut beside = admitting(single(), sends());
+    let mut other = beside.bindings[0].clone();
+    other.matcher.model = "other-*".to_owned();
+    other.admission = None;
+    beside.bindings.push(other);
     assert_eq!(
-        lacks(&three_sided),
-        ("bindings[0].admission".to_owned(), ON_UNDER_EPD)
+        own_counts(&keeps(beside, 1)),
+        1,
+        "the rule of a binding that names no admission"
     );
+    assert_eq!(
+        own_counts(&admitting(single(), sends())),
+        1,
+        "no rule keeps a pick, and the count stands"
+    );
+    // A pair's two pools keep a count each.
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin");
+    let sides = json!([
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+    ]);
+    let pair = admitting(presets.expect("the pair presets"), sides);
+    assert_eq!(own_counts(&keeps(pair, 0)), 2, "one count a pool");
 }

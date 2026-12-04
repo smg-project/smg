@@ -9,8 +9,8 @@
 //! decision. Every decision of the engine over worker lists passes
 //! there. A host that decides over rows of its own, by `Engine::decide`
 //! or `Engine::decide_pair`, has no request judged. This build runs an
-//! admission in an SMG gateway and in a host that links the library, and
-//! the standalone service refuses one that is on. An admission that
+//! admission in an SMG gateway, in the standalone service and in a host
+//! that links the library. An admission that
 //! keeps a booking, under `enforce` or under `log-only` at a `share`
 //! under 1, has its answer from the step that holds requests
 //! ([`super::hold`]). At an entry that issues no lease a pair under
@@ -33,7 +33,10 @@
 //! counts every band, and an admission with no line judges nothing
 //! more. A request that a limit in `enforce` has no room for is refused
 //! there: it charges no limit, neither its judge nor its hold is asked,
-//! and its decision is a shed under the limits' name. One byte of the
+//! and its decision is a shed under the limits' name. Where one pick
+//! decides a place but for such an admission, the placing call charges a
+//! plain request by the same step and picks its place with no request
+//! made ([`place`](super::place)). One byte of the
 //! document says whether an admission states a limit
 //! ([`InForce::charges`](super::document::InForce::charges)): a request
 //! under an admission of a document that states none tests that byte,
@@ -53,9 +56,11 @@
 //! of its host's channel ([`InProcess::admitted_loads`]), each send, by
 //! its dispatch's word ([`Engine::admit`]), and the upkeep, once a second
 //! ([`InProcess::admitted_swept`]). A host that runs no task of the engine
-//! has no entry to the first in this build: a line that reads a report
-//! takes none behind its list's first ask there, and its gate soon reads
-//! closed for the bands it holds.
+//! tells it each snapshot itself ([`InProcess::reported`]): the standalone
+//! service does, at each publication of its load monitor. Under a host
+//! that does neither, a line that reads a report takes none behind its
+//! list's first ask, and its gate soon reads closed for the bands it
+//! holds.
 //!
 //! [`Admitted::staffed`]: crate::engine::framework::admission::Admitted::staffed
 //! [`Engine::admit`]: crate::engine::Engine::admit
@@ -68,7 +73,7 @@ use super::{
     hold,
     pair::PairLists,
     place::{first_ask, Made},
-    InProcess, Loaded, PoolMembers,
+    Asker, InProcess, Loaded, PoolMembers,
 };
 use crate::engine::{
     decision::{Decision, Shed, ShedReason, Trace, ADMISSION_LIMIT},
@@ -134,7 +139,8 @@ impl PoolMembers {
 /// same room. One that keeps a booking is not judged here: the
 /// answer is its lines, for the road that keeps the booking behind the
 /// decision ([`super::hold`]) or ends it where no lease is issued
-/// ([`pair_unleased`]). `None` for every other request: no
+/// ([`pair_unleased`]), or where no lease's word ends one yet: an encode
+/// request's ask ([`super::encode`]). `None` for every other request: no
 /// admission holds it ([`held_by`]), it is not its call's first decision,
 /// or it was judged here.
 ///
@@ -260,7 +266,7 @@ pub(super) fn pair(
 ) -> Option<Decision> {
     if first_ask(late) {
         // The body's lines are the hold's to ask, behind this call.
-        return judged(own, facts, lists, wires, late, loads, now).0;
+        return judged(own, facts, lists, wires, late, None, loads, now).0;
     }
     None
 }
@@ -276,6 +282,11 @@ pub(super) fn pair(
 /// for a request that goes on. A limit counts a request of every band,
 /// whatever its lines answer.
 ///
+/// The admission's list says in one word whether a limit of it enforces
+/// ([`Admitted::limited_of`]), and the judge is handed that word. Under a
+/// list where none does it skips the walk of the limits that enforce: the
+/// request is charged limit by limit.
+///
 /// `body_tokens` is the size that the request's host states of its body,
 /// and a limit of tokens charges that word alone: here the placing call's
 /// own ([`body_tokens`](super::place::body_tokens)). Zero states none:
@@ -283,11 +294,15 @@ pub(super) fn pair(
 /// holds.
 ///
 /// It stands ahead of the judge and of the hold, at a request's first
-/// ask: a single request's ([`super::signals::decide`]), and a pair's in
-/// the one body every entry of a pair runs ahead of its decision
-/// ([`judged`]). `late` is the request as the engine's own call made it,
-/// and `pools` are the pools its plan books, a single request's one or
-/// a pair's two: a ticket bears them.
+/// ask: a single request's ([`super::signals::decide`]), a pair's in the
+/// one body every entry of a pair runs ahead of its decision
+/// ([`judged`]), and an encode request's in the ask every entry of its
+/// lists makes ([`super::encode`]). `late` is the request as the engine's
+/// own call made it, and `pools` are the pools its plan books, a single
+/// request's one or a pair's two: a ticket bears them. `asker` is what a
+/// controller says of the ask ([`Asker`]). Its roads hand no call's
+/// request, and the step reads the asker's ticket and its gateway in that
+/// place.
 ///
 /// What it skips is said here, once, and no caller tests it. A retry: its
 /// first attempt was charged. A decision that a placing call makes again
@@ -308,6 +323,15 @@ pub(super) fn pair(
 /// two requests that hand one turned ticket back at once both pass here
 /// uncharged.
 ///
+/// An ask that a controller decides states its ticket by the asker's
+/// word, and is skipped where that ticket is the request's own
+/// ([`Tickets::own_for`](super::tickets::Tickets::own_for)): its gateway
+/// holds it, it is of the request's model and its pools, and it stands
+/// turned or still waits under the request's admission. A gateway asks
+/// its controller again for a held request, while its ticket waits and at
+/// its turn, and the hold answers each of those asks by the ticket: none
+/// of them charges the request again.
+///
 /// A pair's decode reaches no call of it: the decode asked again is
 /// decided behind the first decision its guard lends, and is judged
 /// nowhere. A request whose binding names no admission that states a
@@ -315,6 +339,8 @@ pub(super) fn pair(
 ///
 /// Out of line and cold, as the judge is: a document that states no limit
 /// calls it nowhere.
+///
+/// [`Admitted::limited_of`]: crate::engine::framework::admission::Admitted::limited_of
 #[cold]
 #[inline(never)]
 pub(super) fn charge(
@@ -323,6 +349,7 @@ pub(super) fn charge(
     body_tokens: u32,
     pools: u8,
     late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
     now: Instant,
 ) -> Option<Decision> {
     if facts.attempt != 0 || !first_ask(late) {
@@ -331,20 +358,29 @@ pub(super) fn charge(
     let engine = own.document.spec.engine();
     let admitted = engine.admitted()?;
     let at = engine.binding_position_of(facts, facts.phase)?;
-    let list = admitted.limits_of(at);
-    if list.is_empty() {
+    let (list, enforces) = admitted.limited_of(at)?;
+    // The request's own ticket: it was charged when it took the ticket,
+    // under the admission its document named then. Any other ticket
+    // leaves its request a new arrival.
+    let (tickets, model) = (&own.tickets, facts.model);
+    let charged = match asker {
+        // A controller's word of the ask: the ticket its gateway states,
+        // at its turn and while it still waits, as the hold answers it.
+        Some(asker) => asker.ticket.is_some_and(|id| {
+            let named = admitted.limited_name_of(at).unwrap_or_default();
+            tickets.own_for(id, asker.gateway, named, model, pools)
+        }),
+        // The engine's own call: the turn of the ticket it carried.
+        None => {
+            let carried = late.and_then(Made::ticket);
+            carried.is_some_and(|ticket| tickets.turned_for(ticket.id, model, pools))
+        }
+    };
+    if charged {
         return None;
     }
-    if let Some(ticket) = late.and_then(Made::ticket) {
-        // The ticket's own turn: its request was charged when it took the
-        // ticket, under the admission its document named then. Any other
-        // ticket leaves its request a new arrival.
-        if own.tickets.turned_for(ticket.id, facts.model, pools) {
-            return None;
-        }
-    }
     let (tenant, now_micros) = (facts.tenant.hash, own.clock.micros(now));
-    let retry_after_secs = limits::judge(list, tenant, body_tokens, now_micros)?;
+    let retry_after_secs = limits::judge(list, enforces, tenant, body_tokens, now_micros)?;
     let generation = own.document.spec.generation();
     Some(limited(retry_after_secs, facts.seed, generation))
 }
@@ -385,6 +421,10 @@ fn limited(retry_after_secs: u16, seed: u64, generation: u64) -> Decision {
 /// The answer is [`pair`]'s: the shed of a pair that a limit in `enforce`
 /// refuses. Such a pair is not judged, and takes no step here.
 ///
+/// `asker` is what a controller says of the ask ([`Asker`]): the limits'
+/// step reads the ticket it states and its gateway ([`charge`]). The
+/// lists' own decision hands none.
+///
 /// Out of line and cold, as [`pair`] is.
 #[cold]
 #[inline(never)]
@@ -393,12 +433,13 @@ pub(super) fn pair_unleased(
     facts: &RequestFacts<'_>,
     lists: &PairLists<'_>,
     wires: WireModes,
+    asker: Option<&Asker>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
 ) -> Option<Decision> {
     // An entry here is handed no call's request. A pair that a limit
     // refuses comes with no lines.
-    let (refused, lines) = judged(own, facts, lists, wires, None, loads, now);
+    let (refused, lines) = judged(own, facts, lists, wires, None, asker, loads, now);
     if let Some(lines) = lines.filter(|lines| !lines.hold().enforce) {
         // The booking ends at this value's drop. The step is handed no
         // asker's word: under `log-only` it takes no ticket back.
@@ -414,16 +455,23 @@ pub(super) fn pair_unleased(
 /// over its two lists ([`judge`]). The limits come first: this body
 /// stands ahead of the pair's decision and of its hold, and a pair that
 /// a limit in `enforce` refuses leaves it with its shed, not judged.
-/// `late` is the pair's request as the engine's own call made it. The
+/// `late` is the pair's request as the engine's own call made it, and
+/// `asker` what a controller says of the ask where one decides the pair
+/// ([`Asker`]): the limits' step reads the ticket of the ask off it. The
 /// answer is that shed, where a limit refuses, and the judge's own: the
 /// lines of an admission that keeps a booking.
 #[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what a pair's judge takes at its two entries, and a controller's word of the ask"
+)]
 fn judged<'m>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
     lists: &PairLists<'m>,
     wires: WireModes,
     late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
 ) -> (Option<Decision>, Option<&'m Arc<Lines>>) {
@@ -434,7 +482,7 @@ fn judged<'m>(
     }
     if own.document.charges {
         let (stated, pools) = (super::place::body_tokens(late), FIRST | DECODES);
-        let refused = charge(own, facts, stated, pools, late, now);
+        let refused = charge(own, facts, stated, pools, late, asker, now);
         if refused.is_some() {
             return (refused, None);
         }
@@ -483,9 +531,10 @@ impl InProcess {
     /// A load snapshot was published: each worker whose report is new in
     /// `loads` has its part restated in the lines that count it, and no
     /// other worker has. The engine's own task calls it at each snapshot
-    /// it takes of its host's channel, and nothing else does in this
-    /// build: a host that runs no such task feeds its lines no report. A
-    /// snapshot told twice restates nothing the second time.
+    /// it takes of its host's channel. A host that runs no such task
+    /// calls it at each snapshot it reads itself ([`Self::reported`]),
+    /// and one that does neither feeds its lines no report. A snapshot
+    /// told twice restates nothing the second time.
     ///
     /// A report may open room: each order of tickets is woken behind it,
     /// on the lines as the report left them.

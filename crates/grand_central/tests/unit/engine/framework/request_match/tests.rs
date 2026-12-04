@@ -842,21 +842,22 @@ fn one_profile_that_reads_a_ring_stands_beside_a_request_match() {
     assert_eq!(lacks(r#"{"profile":"first"}"#, &every), None);
 }
 
-/// A pair's side that names the profile that reads a hash ring is refused
-/// beside a match on the request, by the side's own path: the binding's
-/// own side, and its canary's. What answers for a model's place on a lent
-/// ring answers for a binding of one profile. The catalog is one that
+/// A pair's side may name the profile that reads a hash ring beside a
+/// match on the request, where its binding names no canary: the prefill
+/// side, the decode side or both, whichever way the ring places. What
+/// answers for a model's place on a lent ring names that profile on a
+/// side too. Beside a canary the side stands refused, by the side's own
+/// path: the binding's own side, and its canary's. The catalog is one that
 /// takes a pair's canary beside such a match, so the canary's side is
-/// refused where the canary itself stands.
+/// refused where the canary itself stands. The rule is the binding's own:
+/// beside another binding's canary a binding that names none reads the
+/// ring on its prefill side. Its decode side cannot: beside a canary the
+/// bindings one model's requests can take name one decode profile, and
+/// the canary's binding names no ring.
 #[test]
-fn a_pairs_side_that_reads_a_ring_is_refused_beside_a_request_match() {
-    const SIDE: &str =
-        "a pair's side whose profile reads a hash ring in a document that matches by a fact of the request";
+fn a_pairs_side_reads_the_ring_beside_a_request_match_where_no_canary_is_named() {
+    const SIDE: &str = "a pair's side whose profile reads a hash ring on a binding that names a canary in a document that matches by a fact of the request";
     let says = StageRegistry::builtin().following_first_decisions();
-    let lacks = |bindings: &str| {
-        let document = with_presets(bindings, &[("ring", "prefix_hash")]);
-        lacks_in(&document, &says)
-    };
     let sized = |sides: &str, more: &str| {
         format!(
             r#"{{"match":{{"model":"m","prompt_tokens":{{"min":1}}}},"plan":"pd-pair",
@@ -864,61 +865,87 @@ fn a_pairs_side_that_reads_a_ring_is_refused_beside_a_request_match() {
                {{"plan":"pd-pair","profiles":{{{sides}}}}}"#
         )
     };
-    // No side reads the ring: the pair stands beside the size.
-    let plain = r#""prefill":"second","decode":"third""#;
-    assert_eq!(lacks(&sized(plain, "")), None);
-    // The binding's own sides, each.
-    for (sides, side) in [
-        (r#""prefill":"ring","decode":"third""#, "prefill"),
-        (r#""prefill":"second","decode":"ring""#, "decode"),
-    ] {
-        let refused = Some((format!("bindings[0].profiles.{side}"), SIDE));
-        assert_eq!(lacks(&sized(sides, "")), refused, "{side}");
+    for ring in ["prefix_hash", "consistent_hashing"] {
+        let lacks = |bindings: &str| {
+            let document = with_presets(bindings, &[("ring", ring)]);
+            lacks_in(&document, &says)
+        };
+        // The binding's own sides: neither, each, and both.
+        let plain = r#""prefill":"second","decode":"third""#;
+        for sides in [
+            plain,
+            r#""prefill":"ring","decode":"third""#,
+            r#""prefill":"second","decode":"ring""#,
+            r#""prefill":"ring","decode":"ring""#,
+        ] {
+            assert_eq!(lacks(&sized(sides, "")), None, "{ring}: {sides}");
+        }
+        // Beside a canary: the binding's own side.
+        let own = r#""prefill":"second","decode":"ring""#;
+        let canary = r#","canary":{"profiles":{"prefill":"second"},"percent":5}"#;
+        let refused = Some(("bindings[0].profiles.decode".to_owned(), SIDE));
+        assert_eq!(lacks(&sized(own, canary)), refused, "{ring}");
+        // And its canary's side, where the canary itself stands.
+        let canary = r#","canary":{"profiles":{"decode":"ring"},"percent":5}"#;
+        let refused = Some(("bindings[0].canary.profiles.decode".to_owned(), SIDE));
+        assert_eq!(lacks(&sized(plain, canary)), refused, "{ring}");
+        // Beside another binding's canary: the prefill side of a binding
+        // that names none.
+        let apart = |sides: &str| {
+            format!(
+                r#"{{"match":{{"model":"m","prompt_tokens":{{"min":1}}}},"plan":"pd-pair",
+                    "profiles":{{{sides}}}}},
+                   {{"plan":"pd-pair","profiles":{{{plain}}},
+                    "canary":{{"profiles":{{"prefill":"second"}},"percent":5}}}}"#
+            )
+        };
+        let prefill = r#""prefill":"ring","decode":"third""#;
+        assert_eq!(lacks(&apart(prefill)), None, "{ring}: {prefill}");
+        // Its decode side differs from the decode profile of the canary's
+        // binding, which is refused as not alike.
+        let document = with_presets(&apart(own), &[("ring", ring)]);
+        let differs = document.validate_in(&says, &[]);
+        assert!(
+            matches!(differs, Err(SpecError::NotAlikeInBuild { other: 0, .. })),
+            "{ring}: {differs:?}"
+        );
     }
-    // Its canary's side, where the canary itself stands.
-    let canary = r#","canary":{"profiles":{"decode":"ring"},"percent":5}"#;
-    let refused = Some(("bindings[0].canary.profiles.decode".to_owned(), SIDE));
-    assert_eq!(lacks(&sized(plain, canary)), refused);
 }
 
-/// A side of an `epd` binding that names that profile is refused beside a
-/// match on the request too, by the side's own path and in words that name
-/// its plan: the encode side, the prefill's and the decode's.
+/// A side of an `epd` binding may name that profile beside a match on the
+/// request too: the encode side, the prefill's and the decode's, whichever
+/// way the ring places. Beside a canary the side stands refused by its
+/// own path, in words that name the plan, ahead of the canary's own
+/// refusal.
 #[test]
-fn an_epd_bindings_side_that_reads_a_ring_is_refused_beside_a_request_match() {
-    const SIDE: &str =
-        "a side of the epd plan whose profile reads a hash ring in a document that matches by a fact of the request";
+fn an_epd_bindings_sides_read_the_ring_beside_a_request_match() {
+    const SIDE: &str = "a side of the epd plan whose profile reads a hash ring on a binding that names a canary in a document that matches by a fact of the request";
     let says = StageRegistry::builtin().following_first_decisions();
-    let lacks = |bindings: &str| {
-        let document = with_presets(bindings, &[("ring", "prefix_hash")]);
-        lacks_in(&document, &says)
-    };
-    let sized = |sides: &str| {
+    let sized = |sides: &str, more: &str| {
         format!(
             r#"{{"match":{{"model":"m","prompt_tokens":{{"min":1}}}},"plan":"epd",
-                "profiles":{{{sides}}}}},
+                "profiles":{{{sides}}}{more}}},
                {{"plan":"epd","profiles":{{{sides}}}}}"#
         )
     };
-    // No side reads the ring: the plan stands beside the size.
-    let plain = r#""encode":"first","prefill":"second","decode":"third""#;
-    assert_eq!(lacks(&sized(plain)), None);
-    for (sides, side) in [
-        (
+    for ring in ["prefix_hash", "consistent_hashing"] {
+        let lacks = |bindings: &str| {
+            let document = with_presets(bindings, &[("ring", ring)]);
+            lacks_in(&document, &says)
+        };
+        for sides in [
+            r#""encode":"first","prefill":"second","decode":"third""#,
             r#""encode":"ring","prefill":"second","decode":"third""#,
-            "encode",
-        ),
-        (
             r#""encode":"first","prefill":"ring","decode":"third""#,
-            "prefill",
-        ),
-        (
             r#""encode":"first","prefill":"second","decode":"ring""#,
-            "decode",
-        ),
-    ] {
-        let refused = Some((format!("bindings[0].profiles.{side}"), SIDE));
-        assert_eq!(lacks(&sized(sides)), refused, "{side}");
+        ] {
+            assert_eq!(lacks(&sized(sides, "")), None, "{ring}: {sides}");
+        }
+        // Beside a canary: the binding's own side.
+        let own = r#""encode":"first","prefill":"second","decode":"ring""#;
+        let canary = r#","canary":{"profiles":{"prefill":"second"},"percent":5}"#;
+        let refused = Some(("bindings[0].profiles.decode".to_owned(), SIDE));
+        assert_eq!(lacks(&sized(own, canary)), refused, "{ring}");
     }
 }
 

@@ -38,6 +38,7 @@ use super::{
 use crate::{
     engine::{
         decision::MAX_TARGETS,
+        in_process::Waiter,
         view::{Phase, WorkerId},
     },
     service::{
@@ -53,7 +54,7 @@ use crate::{
         },
     },
     store::GatewayId,
-    tracking::lease::REMEMBERED_FOR,
+    tracking::lease::{DISPATCH_TTL, REMEMBERED_FOR},
 };
 
 /// About six seconds at ten thousand reports a second, and about three
@@ -80,9 +81,9 @@ const PAGE_LEASES: usize = 512;
 
 /// The room a page keeps for one more lease: an entry at its longest as
 /// encoded, and the frame around the page. A request's id takes 256 bytes
-/// of an entry. Every other field of the entry and of the frame takes
-/// under 160 together.
-const ENTRY_MAX: usize = MAX_REQUEST_ID + 160;
+/// of an entry. Every other field of the entry, its worker's key among
+/// them, and of the frame takes under 170 together.
+const ENTRY_MAX: usize = MAX_REQUEST_ID + 170;
 
 /// How far apart two readings of the end of one open window of a circuit
 /// breaker lie at the most: the worker crate's breaker counts its window in
@@ -98,14 +99,23 @@ const WINDOW_GRAIN: Duration = Duration::from_millis(2);
 const VETO_KINDS: [gateway_veto::Kind; 2] =
     [gateway_veto::Kind::Breaker, gateway_veto::Kind::Liveness];
 
-/// The pins one page lists at most. A pin takes 32 bytes of a page at its
-/// longest as encoded: two fixed numbers, two short ones, no model, and
+/// The pins one page lists at most. A pin takes 41 bytes of a page at its
+/// longest as encoded: three fixed numbers, two short ones, no model, and
 /// its entry's tag and length.
 const PAGE_PINS: usize = 1_024;
 
 /// The keys one generation of the link's pins holds at most ([`Pins`]):
 /// its two generations hold what a hello counts.
 const PIN_GENERATION: usize = HELLO_LEASES as usize / 2;
+
+/// The turns a link keeps of tickets nobody waits on yet, at most
+/// ([`State::turn`]), and the tickets it remembers that it let go
+/// ([`Link::lets_go`]).
+const TURNS: usize = 1_024;
+
+/// The workers one generation of the keys of those that left holds at most
+/// ([`Keys`]): as many keys as a store files as gone.
+const KEYS_LEFT: usize = 4_096;
 
 /// A stream's clean end, as the message of the `OK` status the link keeps
 /// of it ([`Link::ended`]).
@@ -323,8 +333,9 @@ impl Link {
     /// cause. The first cause is kept, including the whole status of the
     /// session or decide stream. A clean end reads as an `OK` status that
     /// names the stream. A frame below the term floor, a replica that
-    /// stopped leading, an empty answer, a full report queue or the link's
-    /// next dial ([`Error::Redialed`]) can also end a session.
+    /// stopped leading, an empty answer, a full report queue, a turn the
+    /// link has no room to keep or the link's next dial
+    /// ([`Error::Redialed`]) can also end a session.
     pub fn ended(&self) -> Option<Arc<Error>> {
         self.shared.state.lock().ended.clone()
     }
@@ -790,6 +801,66 @@ impl Link {
         state.vetoes.iter().filter_map(stands).collect()
     }
 
+    /// Files `waiter` for the ticket of number `id`, which an answer of
+    /// the link's controller queued a request under: the session's reader
+    /// tells it the ticket's turn. A turn told ahead of this call is told
+    /// here: the answer was still on the other stream.
+    pub(crate) fn holds(&self, id: u64, waiter: &Arc<Waiter>) {
+        let mut state = self.shared.state.lock();
+        let early = state.turned.iter().position(|(told, _)| *told == id);
+        if let Some(early) = early {
+            state.turned.swap_remove(early);
+            waiter.turned();
+        }
+        state.tickets.insert(id, Arc::clone(waiter));
+    }
+
+    /// The ticket of number `id` ended at its host, filed here or given
+    /// up ahead of that: the reader tells no turn of it from here, and a
+    /// turn kept for it goes. The link remembers the [`TURNS`] tickets it
+    /// let go last, and keeps no turn told of one ([`State::turn`]): such
+    /// a turn crossed the word that ended its ticket.
+    pub(crate) fn lets_go(&self, id: u64) {
+        let mut state = self.shared.state.lock();
+        state.tickets.remove(&id);
+        state.turned.retain(|(told, _)| *told != id);
+        state.gone.push_front(id);
+        state.gone.truncate(TURNS);
+    }
+
+    /// The keeper's word of one event its watch laid ([`Keys`]): the row
+    /// `left` stands in its list of workers no more, and the row `laid`
+    /// entered it, with the fingerprint of the registration key that row
+    /// states. A replacement says both, a removal the first and a
+    /// registration the second. One lock of the keys.
+    pub(crate) fn key_row(&self, left: Option<WorkerId>, laid: Option<(WorkerId, u64)>) {
+        let mut keys = self.shared.keys.lock();
+        if let Some(left) = left {
+            if let Some(key) = keys.listed.remove(&left.0) {
+                keys.leaves(left.0, key);
+            }
+        }
+        if let Some((laid, key)) = laid {
+            keys.listed.insert(laid.0, key);
+        }
+    }
+
+    /// The keeper's word of a snapshot its watch laid ([`Keys`]): `rows`
+    /// are its list of workers whole, each with the fingerprint of the
+    /// registration key it states. Every worker the keys listed that
+    /// `rows` do not hold left the list. The table is made ahead of the
+    /// lock.
+    pub(crate) fn key_rows(&self, rows: Vec<(WorkerId, u64)>) {
+        let listed = rows.into_iter().map(|(row, key)| (row.0, key)).collect();
+        let mut keys = self.shared.keys.lock();
+        let before = mem::replace(&mut keys.listed, listed);
+        for (row, key) in before {
+            if !keys.listed.contains_key(&row) {
+                keys.leaves(row, key);
+            }
+        }
+    }
+
     /// Gives back the leases of a decision its host could not read.
     pub(crate) fn release_late(&self, decision: Decision) {
         self.shared.release(decision);
@@ -798,15 +869,16 @@ impl Link {
 
 /// The ranges the controller's check reads in a request, by that check's
 /// own functions: the lease a decode call names, then the facts, then the
-/// items of an encode request, then the hard demands it states, then the
-/// profile it names. A request with no facts reads as one that leaves
-/// every field of them unset, a single's.
+/// ticket the request holds, then the items of an encode request, then the
+/// hard demands it states, then the profile it names. A request with no
+/// facts reads as one that leaves every field of them unset, a single's.
 fn in_range(request: &DecideRequest) -> Result<(), Error> {
     let checked = frame_ranges::asked_decode(request.decode_of).and_then(|decode_of| {
         let phase = match &request.facts {
             Some(facts) => frame_ranges::ranges(facts)?.0,
             None => Phase::Single,
         };
+        frame_ranges::asked_ticket(request.ticket, decode_of)?;
         frame_ranges::stated_items(request.encode.as_ref(), phase, decode_of)?;
         if let Some(stated) = &request.demands {
             frame_ranges::stated_demands(stated)?;
@@ -837,6 +909,10 @@ struct Shared {
     // Whether the host turned the saying of its breaker vetoes on
     // (`Link::say_breaker_vetoes`). It is never turned off.
     says_breaker: AtomicBool,
+    // The key of each worker a page can name, as the link's keeper told it
+    // (`Link::key_row`). A lock of its own: a hello reads it and the
+    // keeper writes it, and no request's road takes it.
+    keys: Mutex<Keys>,
 }
 
 #[derive(Debug)]
@@ -897,6 +973,14 @@ struct State {
     // A controller refused the pages of the hello before, by name: the
     // next hello sends none. The welcome after it clears the word.
     unpaged: bool,
+    // Who waits for the turn of each ticket the controller's answers
+    // queued this host's requests under, by the ticket's number.
+    tickets: FxHashMap<u64, Arc<Waiter>>,
+    // The turns told of tickets nobody waits on yet, each with the
+    // instant it was told.
+    turned: Vec<(u64, Instant)>,
+    // The tickets the host let go last, the newest first.
+    gone: VecDeque<u64>,
 }
 
 /// Where a keyed request, or a keyed side of a pair, was sent last: the
@@ -969,8 +1053,55 @@ impl Pins {
             idle_ms: u32::try_from(now.saturating_duration_since(pinned.at).as_millis())
                 .unwrap_or(u32::MAX),
             model: String::new(),
+            // Stated where the hello is made, off the link's keys.
+            worker_key: 0,
         };
         self.young.iter().chain(older).map(said).collect()
+    }
+}
+
+/// The registration key of each worker a page can name, by the worker's
+/// id: the key's fingerprint as the worker's row stated it, kept where the
+/// link's keeper lays the row ([`Link::key_row`], [`Link::key_rows`]). A
+/// hello's pages state it beside the worker of a side and of a pin. A
+/// controller that lists no worker under the id finds the worker by it.
+///
+/// A row of the keeper's list of workers stands in `listed`. One that left
+/// the list keeps its key in two generations, as the pins stand in theirs
+/// ([`Pins`]): a side the link still holds and a session's pin can name a
+/// worker that left. A leave writes the younger generation. Once that
+/// holds [`KEYS_LEFT`] workers it becomes the older one, and the keys of
+/// the older one before it are forgotten. So the link keeps the keys of at
+/// least the [`KEYS_LEFT`] workers that left last, and of twice as many at
+/// the most. A worker the keys do not hold is stated with no key: its side
+/// or its pin is restored by its id alone.
+///
+/// The keys stand under a lock of their own. The keeper writes them behind
+/// a lay of its watch and a hello reads them: no request's road takes that
+/// lock. A link with no keeper holds none.
+#[derive(Debug, Default)]
+struct Keys {
+    listed: FxHashMap<u64, u64>,
+    left: [FxHashMap<u64, u64>; 2],
+}
+
+impl Keys {
+    /// The key the row of `worker` stated, and 0 for a worker the keys do
+    /// not hold.
+    fn of(&self, worker: u64) -> u64 {
+        let [young, old] = &self.left;
+        let listed = self.listed.get(&worker);
+        let held = listed.or_else(|| young.get(&worker).or_else(|| old.get(&worker)));
+        held.copied().unwrap_or(0)
+    }
+
+    /// `worker` left the list, with the key its row stated.
+    fn leaves(&mut self, worker: u64, key: u64) {
+        let [young, old] = &mut self.left;
+        if young.len() >= KEYS_LEFT {
+            *old = mem::take(young);
+        }
+        young.insert(worker, key);
     }
 }
 
@@ -1155,7 +1286,8 @@ impl Held {
     /// its report named, or waiting on the first target of its pick. That
     /// is the one a `Dispatched` names by index 0, where a controller that
     /// did not issue the lease files it. A decode no call issued is stated
-    /// chosen until its dispatch.
+    /// chosen until its dispatch. The worker's key is stated where the
+    /// hello is made, off the link's keys ([`Shared::hello`]).
     fn asserted(&self, now: Instant) -> LeaseAssertion {
         let index = self.sent.unwrap_or(0);
         let (worker_id, dp_rank) = self.target(index).unwrap_or_default();
@@ -1167,6 +1299,7 @@ impl Held {
             dispatched: self.sent.is_some(),
             age_ms: u32::try_from(now.duration_since(self.made).as_millis()).unwrap_or(u32::MAX),
             chosen: self.stands_chosen(),
+            worker_key: 0,
         }
     }
 
@@ -1222,6 +1355,36 @@ impl State {
         }
         self.floor = term;
         Some(open)
+    }
+
+    /// The turn of the ticket of number `id` came, told at `now`: its
+    /// waiter is told. With none on file the turn is kept for the one
+    /// that files behind it ([`Link::holds`]): the answer that queued the
+    /// request may still be on the other stream. A turn is kept for a
+    /// lease's dispatch deadline, [`TURNS`] of them at most. Its
+    /// controller ends a turn nobody takes up by then. The turn of a
+    /// ticket the host let go is kept for nobody ([`Link::lets_go`]): the
+    /// turns kept are those of answers still on their way.
+    ///
+    /// `false` where the link keeps [`TURNS`] turns already. The turn is
+    /// not kept then, and the reader ends its session for it
+    /// ([`Shared::read_session`]).
+    fn turn(&mut self, id: u64, now: Instant) -> bool {
+        if let Some(waiter) = self.tickets.get(&id) {
+            waiter.turned();
+            return true;
+        }
+        if self.gone.contains(&id) {
+            return true;
+        }
+        let fresh =
+            |(_, told): &(u64, Instant)| now.saturating_duration_since(*told) < DISPATCH_TTL;
+        self.turned.retain(fresh);
+        let room = self.turned.len() < TURNS;
+        if room {
+            self.turned.push((id, now));
+        }
+        room
     }
 
     /// Whether the session `session` is seated or stands.
@@ -1539,10 +1702,14 @@ impl Shared {
                 pins: Pins::default(),
                 paged: false,
                 unpaged: false,
+                tickets: FxHashMap::default(),
+                turned: Vec::new(),
+                gone: VecDeque::new(),
             }),
             dialing: AsyncMutex::new(()),
             spec: watch::Sender::new(None),
             says_breaker: AtomicBool::new(false),
+            keys: Mutex::default(),
         })
     }
 
@@ -1734,9 +1901,13 @@ impl Shared {
     /// The hello counts the link's pins too ([`Pins`]), and pages of their
     /// own list them behind the leases, [`PAGE_PINS`] a page at most. The
     /// last page of all says so.
+    ///
+    /// Each side and each pin states the key of its worker, where the
+    /// link's keys hold it ([`Keys`]): read under the keys' own lock,
+    /// behind the state's.
     fn hello(&self, gateway_id: &str, floor: u64, offered: u32) -> Vec<GatewayFrame> {
         let now = Instant::now();
-        let (generation, vetoes, (held, pins)) = {
+        let (generation, vetoes, (held, mut pins)) = {
             let mut state = self.state.lock();
             state.vetoes.retain(|_, end| *end > now);
             let vetoes = state
@@ -1757,8 +1928,10 @@ impl Shared {
         }
         let mut pages = Vec::new();
         let (mut page, mut size) = (HelloPage::default(), 0);
+        let keys = self.keys.lock();
         for (at, lease) in held.iter().enumerate() {
-            let said = lease.asserted(now);
+            let mut said = lease.asserted(now);
+            said.worker_key = keys.of(said.worker_id);
             let body = said.encoded_len();
             // An entry of the page's list, with its tag and its length.
             size += 1 + length_delimiter_len(body) + body;
@@ -1770,6 +1943,10 @@ impl Shared {
                 size = 0;
             }
         }
+        for pin in &mut pins {
+            pin.worker_key = keys.of(pin.worker_id);
+        }
+        drop(keys);
         for listed in pins.chunks(PAGE_PINS) {
             pages.push(HelloPage {
                 pins: listed.to_vec(),
@@ -2123,6 +2300,17 @@ impl Shared {
                 let before = self.spec.send_replace(Some(Arc::new(push)));
                 drop(state);
                 drop(before);
+            }
+            // The turns of tickets this host holds. A turn the link has no
+            // room to keep ends the session, as a full report queue does.
+            // The next session is told every turn that stands again, so
+            // the turns kept here go with this one.
+            Some(controller_frame::Frame::Turns(turns)) => {
+                let now = Instant::now();
+                if !turns.tickets.into_iter().all(|id| state.turn(id, now)) {
+                    state.turned.clear();
+                    Self::end(state, session, Error::FrameQueueFull);
+                }
             }
             _ => {}
         }

@@ -41,6 +41,8 @@ use crate::{
     tracking::lease::{EventSet, Lease, LeaseId, Side},
 };
 
+mod admitted;
+mod by_request;
 mod labels;
 mod prepared_input;
 mod rested;
@@ -3165,7 +3167,12 @@ fn a_decision_that_panics_behind_a_placed_key_leaves_no_key_placed() {
 /// The decode of `first`, a pair's first decision whose decode is sent
 /// later, asked again of `host`'s engine over the lists `asks` hands, a
 /// millisecond behind `now`.
-fn decode_again(host: &Host, asks: &Asks<'_>, first: DecideOutcome, now: Instant) -> DecideOutcome {
+fn decode_again(
+    host: &Host,
+    asks: &impl LendsLists,
+    first: DecideOutcome,
+    now: Instant,
+) -> DecideOutcome {
     let lease = first.lease.expect("the pair's lease").lease;
     let picked = first.decision.pick().expect("a pick");
     let target = *picked.targets.first().expect("a target");

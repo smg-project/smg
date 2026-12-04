@@ -21,16 +21,18 @@ use axum::{
 use rand::RngExt;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use smg_grand_central::engine::DecodeAsked;
+// What the cases below and beside this file read of an answer.
+#[cfg(test)]
+use smg_grand_central::engine::{ShedReason, BINDING, PROFILE_OVERRIDE, TARGET_WORKER};
 pub(crate) use smg_grand_central::{
     engine::RequestHold,
     tracking::{Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent},
 };
 use smg_grand_central::{
     engine::{
-        Asked, EncodeItems, EncodeLists, InProcess, LentList, MediaCounts, OverlapSource,
+        Asked, Declined, EncodeItems, EncodeLists, InProcess, LentList, MediaCounts, OverlapSource,
         PairAdmission, PairLists, PairSide, Phase, PlaceRequest, References,
-        Refusal as EngineRefusal, ShedReason, Turn, Unplaced, WorkerLists, BINDING,
-        PROFILE_OVERRIDE, TARGET_WORKER,
+        Refusal as EngineRefusal, Turn, Unplaced, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
     tracking::{Placement, PlacementSide},
@@ -580,62 +582,6 @@ fn report_unplaced(model_id: &str, unplaced: &Unplaced, placed_none: &'static st
     }
 }
 
-/// What Grand Central declined a request by name for.
-#[derive(Debug, PartialEq, Eq)]
-enum Declined {
-    /// The policy spec in force binds no plan of the request's kind for the
-    /// model: the engine's decline under `binding`.
-    Unbound,
-    /// The request names a profile that its binding cannot take: the
-    /// engine's decline under `profile-override`.
-    Profile,
-    /// The stage, the picker or the rule of this name picked nobody: the
-    /// engine's word where a classic pass names its policy.
-    By(&'static str),
-}
-
-/// Whether Grand Central declined by name the request it did not place
-/// ([`ShedReason::PolicyDeclined`]), and under which name. The gateway reads
-/// the engine's names here and nowhere else, by the crate's constants
-/// ([`BINDING`], [`TARGET_WORKER`]). The engine declines an unbound request
-/// under `binding` ahead of either side, so that decline names no side. No
-/// policy spec that names a stage of that name validates. A stage that
-/// answers the name all the same, which only a host's own code can put in
-/// a plan, reads here as the engine's own where it declines for no side. A
-/// shed under the worker the request names (`target-worker`) is a decline
-/// whatever its reason: a classic pass answers a target that its hash
-/// policy finds nowhere as that policy's decline
-/// ([`PlacementFailure::PolicyDeclined`]).
-///
-/// A request that names a profile its binding cannot take is declined
-/// under a third constant ([`PROFILE_OVERRIDE`]), by the gateway's own
-/// engine and by a controller's answer alike.
-fn declined(unplaced: &Unplaced) -> Option<Declined> {
-    match *unplaced {
-        Unplaced::Shed {
-            reason: ShedReason::PolicyDeclined,
-            emptied_by: BINDING,
-            side: None,
-            ..
-        } => Some(Declined::Unbound),
-        Unplaced::Shed {
-            reason: ShedReason::PolicyDeclined,
-            emptied_by: PROFILE_OVERRIDE,
-            ..
-        } => Some(Declined::Profile),
-        Unplaced::Shed {
-            reason: ShedReason::PolicyDeclined,
-            emptied_by,
-            ..
-        }
-        | Unplaced::Shed {
-            emptied_by: emptied_by @ TARGET_WORKER,
-            ..
-        } => Some(Declined::By(emptied_by)),
-        _ => None,
-    }
-}
-
 /// Why a single placement placed nobody, in the two words a route answers
 /// by. A classic pass says nothing ([`Self::UNSAID`]). Under Grand Central
 /// it is the engine's answer ([`Unplaced`]), read once where the engine is
@@ -689,10 +635,10 @@ impl SingleMiss {
         }
         match *unplaced {
             Unplaced::Refused(_) => Self::Unnamed(Unnamed::Refused),
-            Unplaced::Shed { emptied_by, .. } => match declined(unplaced) {
+            Unplaced::Shed { emptied_by, .. } => match unplaced.declined() {
                 Some(Declined::Unbound) => Self::Unnamed(Unnamed::Unbound),
                 Some(Declined::Profile) => Self::Unnamed(Unnamed::Profile),
-                Some(Declined::By(_)) | None => Self::Shed(emptied_by),
+                _ => Self::Shed(emptied_by),
             },
             _ => Self::UNSAID,
         }
@@ -1122,8 +1068,10 @@ impl OwnPlacer {
     /// a pair: the gateway's controller where the gateway runs an engine
     /// and is under a controller it has not left, else this placer. The
     /// HTTP pair route asks this of the pair, and again of a decode it asks
-    /// behind the prefill's answer. The gRPC pair stage asks it of a pair
-    /// pinned to no wire.
+    /// behind the prefill's answer. The gRPC pair stage asks it of a pair,
+    /// pinned to a wire or to none, and the gRPC encode stage of an encode
+    /// request. Both gRPC stages ask it again of a decode they ask behind
+    /// the prefill's answer (`WorkerSelectionStage::decode_decider`).
     ///
     /// A route makes the placer of the registry's engine, read once as
     /// [`select_single`] reads it, and asks this under an engine alone. With
@@ -1509,14 +1457,40 @@ pub(crate) struct AskedSingle<'k>(Box<Asked<'k, ModelWorkerSnapshot>>);
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) struct AskedSingle<'k>(std::convert::Infallible, std::marker::PhantomData<&'k ()>);
 
+/// What a single request's ask of a controller lends the engine
+/// ([`LentRing`]): where a text stands on a ring of this gateway
+/// ([`HashRing::hash_position`]). A text's place is its own, whatever
+/// workers a ring holds, so no ring is read for it. It places no head and
+/// its walk names no worker: the frame states a routing value's place
+/// alone, and the controller's answer places the request.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug)]
+struct TextPlace;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl LentRing for TextPlace {
+    fn position(&self, key: &str) -> u64 {
+        HashRing::hash_position(key)
+    }
+
+    fn walk(&self, _: u64, _: &mut dyn FnMut(&str) -> bool) {}
+}
+
 /// Asks the controller this gateway is under for a single request's worker:
 /// the request is made over the pool's list of `snapshot` and its frame
 /// written, and the wait that is answered holds nothing of the request
 /// ([`InProcess::place_asked_overriding`]). The frame states the profile
-/// the request names, where it names one ([`named_profile`]). The ring
-/// crosses in no frame: it is read where the answer is placed.
+/// the request names, where it names one ([`named_profile`]).
 /// `REALTIME` is the request's one demand more ([`with_single_request`]):
 /// the frame of a realtime session's set-up states it.
+///
+/// Under a document that places a single request by a ring, the request
+/// lends where its routing value's text stands on this gateway's rings
+/// ([`TextPlace`]). Under a profile that places by that text the frame
+/// states the place, and the controller gives the value the worker this
+/// gateway's ring does. The document's word is one word, read with no
+/// counted reference of it ([`InProcess::needs_ring`]). No ring crosses in
+/// a frame, and the model's own is read where the answer is placed.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[expect(
     clippy::too_many_arguments,
@@ -1534,10 +1508,12 @@ fn single_ask<'k, const REALTIME: bool>(
 ) -> Ask<'k> {
     let lent = snapshot.lent(pool);
     let named = named_profile(engine, inputs.headers);
+    let keyed = engine.needs_ring(&[Phase::Single]);
+    let ring: Option<&dyn LentRing> = if keyed { Some(&TextPlace) } else { None };
     let asks = |request: &PlaceRequest<'_>| {
         engine.place_asked_overriding(&under.link, &under.objects, request, named, CONTROLLER_WAIT)
     };
-    let ask = with_single_request::<REALTIME, _>(model_id, lent, None, wire, inputs, stated, asks);
+    let ask = with_single_request::<REALTIME, _>(model_id, lent, ring, wire, inputs, stated, asks);
     Box::pin(async move { AskedSingle(Box::new(ask.await)) })
 }
 
@@ -3306,8 +3282,8 @@ fn with_pair_request<'e, R>(
 /// slot and asks again. A decision the engine refused is
 /// [`PlacementFailure::DecisionFailed`], judged from no pool and for no
 /// side: a classic pass has no engine to refuse. A request the engine
-/// declined by name ([`declined`]) answers by that name. Where the policy
-/// spec in force binds no pair plan
+/// declined by name ([`Unplaced::declined`]) answers by that name. Where
+/// the policy spec in force binds no pair plan
 /// for the model it is [`PlacementFailure::NoPlanBound`], an answer a
 /// classic pass has none for: it reads no spec. Under any other name it is
 /// [`PlacementFailure::PolicyDeclined`] with the engine's name, where a
@@ -3419,8 +3395,8 @@ fn pair_by_engine<'k>(
 /// [`PlacementFailure::Refused`], as a pair's is ([`rate_limited`]). A
 /// request the engine declined because
 /// the policy spec in force binds its model no plan with an encode side
-/// ([`declined`]) answers [`PlacementFailure::NoPlanBound`], as a pair
-/// with no pair plan does, in the words of its own plan. Any other miss is
+/// ([`Unplaced::declined`]) answers [`PlacementFailure::NoPlanBound`], as a
+/// pair with no pair plan does, in the words of its own plan. Any other miss is
 /// judged by nobody here, and its failure names no side to read: the
 /// encode stage answers the request by its classic lines, which name a gap
 /// of the fleet or ask this placement for the pair alone.
@@ -3542,7 +3518,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
             // The spec's own verdict, judged from no pool: the pair's
             // whole, as an unbound pair's is, and as a pair's is that
             // names a profile its binding cannot take.
-            match declined(&refused) {
+            match refused.declined() {
                 Some(Declined::Unbound) => {
                     let refusal = no_plan_bound(model_id, "encode");
                     let verdict = PlacementFailure::NoPlanBound(refusal);
@@ -3552,7 +3528,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                     let verdict = PlacementFailure::Refused(unknown_profile());
                     return Err(fail(WorkerRole::Single, verdict));
                 }
-                Some(Declined::By(_)) | None => {}
+                _ => {}
             }
             return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
         }
@@ -3664,7 +3640,7 @@ fn pair_unplaced(
     if let Some(answer) = unplaced.refusal().and_then(refusal_answer) {
         return fail(WorkerRole::Single, PlacementFailure::Refused(answer));
     }
-    match declined(unplaced) {
+    match unplaced.declined() {
         Some(Declined::Unbound) => {
             let refusal = no_plan_bound(model_id, "pair");
             let verdict = PlacementFailure::NoPlanBound(refusal);
@@ -3681,7 +3657,7 @@ fn pair_unplaced(
             row(role);
             return fail(role, PlacementFailure::PolicyDeclined(name));
         }
-        None => {}
+        _ => {}
     }
     let admitted = |worker: &Arc<dyn Worker>| {
         WireConstraint::admits(wire, worker.as_ref())
@@ -9820,41 +9796,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// The engine's names are read in one function. A decline under
-    /// `binding` that names no side is a spec that binds no plan: the engine
-    /// declines so ahead of either side. Any other decline names what
-    /// picked nobody, and so does a shed under the worker a request names,
-    /// whatever its reason. A decline under `binding` for a side is read as
-    /// any other decline: the engine's own names no side, and no policy
-    /// spec that names a stage of that name validates. A shed for another
-    /// reason under any other name is no decline, and neither is an answer
-    /// that is no shed.
-    #[test]
-    fn the_engines_decline_is_read_by_its_name_in_one_place() {
-        let read_for = |reason, emptied_by, side| {
-            declined(&Unplaced::Shed {
-                reason,
-                emptied_by,
-                retry_after_secs: 1,
-                side,
-            })
-        };
-        let read = |reason, emptied_by| read_for(reason, emptied_by, None);
-        let by = |name| Some(Declined::By(name));
-        let unbound = read(ShedReason::PolicyDeclined, "binding");
-        assert_eq!(unbound, Some(Declined::Unbound));
-        let prefills = Some(PairSide::Prefill);
-        let sided = read_for(ShedReason::PolicyDeclined, "binding", prefills);
-        assert_eq!(sided, by("binding"));
-        assert_eq!(read(ShedReason::PolicyDeclined, "a-picker"), by("a-picker"));
-        let named = "target-worker";
-        assert_eq!(read(ShedReason::PolicyDeclined, named), by(named));
-        assert_eq!(read(ShedReason::NoEndpoints, named), by(named));
-        assert_eq!(read(ShedReason::NoEndpoints, "binding"), None);
-        assert_eq!(read(ShedReason::Saturated, "overload"), None);
-        assert_eq!(declined(&Unplaced::NoWorkers), None);
-    }
-
     /// A pair that names its worker by a number is refused for the side
     /// that number reaches nobody on, under the engine as under a classic
     /// placement: a declined policy with that side's role. A classic pass
@@ -11745,7 +11686,7 @@ pub(crate) mod tests {
     /// default settings, as its start makes it of that configuration
     /// (`PolicyRegistry::of_config`); `pair` makes the configuration a pair
     /// gateway's.
-    fn supplied_with(document: &PolicySpec, pair: bool) -> PolicyRegistry {
+    pub(super) fn supplied_with(document: &PolicySpec, pair: bool) -> PolicyRegistry {
         use crate::config::{RouterConfig, RoutingMode};
 
         let mut config = RouterConfig {
@@ -13606,6 +13547,10 @@ pub(crate) mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/common/placement/decode_profile.rs"]
+mod decode_profile;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/common/placement/holders_by_profile.rs"]

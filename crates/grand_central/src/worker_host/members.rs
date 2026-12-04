@@ -84,6 +84,11 @@ pub(super) struct Stated {
 struct Cut {
     lists: [PublishedList; 4],
     reach: [ListReach; 4],
+    /// The hash ring over the lists' workers ([`Members::ring`]): laid at
+    /// its first ask, once. Behind a pointer: the cell is two words of
+    /// the generation's value, which stays in memory past the
+    /// generation's fall wherever a weak hold names it.
+    ring: OnceLock<Box<MembersRing>>,
 }
 
 /// A role's place among a generation's lists and cells.
@@ -127,6 +132,27 @@ impl Members {
         &self.by_role.get_or_init(cut).reach[place(role)]
     }
 
+    /// The hash ring over the generation's workers, as a gateway lays its
+    /// own over them and the wire contract spells it ([`MembersRing`]):
+    /// every worker of the lists [`Self::lent`] lends, each once. A host
+    /// that decides for gateways lends it to the decision of a request
+    /// whose gateway states its place on that ring, and the decision then
+    /// finds the worker the gateway's own ring finds.
+    ///
+    /// It is laid at its first ask, once, of the lists as they were cut,
+    /// and `state` is asked as [`Self::lent`] asks it where no list was
+    /// cut yet. A generation whose requests state no place lays none. A
+    /// walk names a worker by the id the lists state of it.
+    pub(super) fn ring(
+        &self,
+        state: impl FnOnce(&[Arc<dyn Worker>]) -> Box<[Option<Stated>]>,
+    ) -> &MembersRing {
+        let cut = || self.cut(&state(&self.members));
+        let cut = self.by_role.get_or_init(cut);
+        let laid = || Box::new(MembersRing::over(cut.lists.iter().map(PublishedList::lent)));
+        cut.ring.get_or_init(laid)
+    }
+
     /// Each role's members that `stated` answers for, in the members'
     /// order, with what it says of each, and the reach of each role's
     /// list. Answers of another count than the members are refused, in
@@ -151,6 +177,7 @@ impl Members {
                 PublishedList::stating(workers.into(), facts.into())
             }),
             reach: reach.map(ListReach::new),
+            ring: OnceLock::new(),
         }
     }
 }
@@ -160,9 +187,13 @@ mod encode;
 #[cfg(feature = "in-process")]
 mod pairs;
 #[cfg(feature = "in-process")]
+mod ring;
+#[cfg(feature = "in-process")]
 pub use encode::EncodeColumns;
 #[cfg(feature = "in-process")]
 pub use pairs::OpenAdmission;
+#[cfg(feature = "in-process")]
+pub(crate) use ring::MembersRing;
 
 #[cfg(test)]
 #[path = "../../tests/unit/worker_host/members/tests/mod.rs"]

@@ -395,12 +395,11 @@ An *admission* is a hold, a list of rate limits, or both, and bindings name it.
 `admissions` lists up to 16 of them, each under a name written as a signal's name is.
 The validator checks each one's shape.
 
-One that is on under `log-only` runs in an SMG gateway and in a host that links the library.
+One that is on under `log-only` runs in an SMG gateway, in the standalone service and in a host that links the library.
 The engine judges each request of a held band against the lines and counts it as `passed` or `would-hold`.
 It places the request at once.
-The standalone service still refuses one that is on.
 
-A limit of one that is on runs in the same two hosts.
+A limit of one that is on runs in an SMG gateway and in a host that links the library.
 The engine charges each request once, at its first decision: one request, and the size its host states of its body.
 A limit in `enforce` refuses a request it has no room for: the engine sheds it under the name `admission-limit`, with a retry hint, and charges it nowhere.
 The engine counts each request by each limit's answer: `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`.
@@ -413,6 +412,7 @@ So requests that arrive together are judged against the same room, and `would-ho
 At a `share` under 1 a request that passes keeps its part booked until its send, as under `enforce`.
 Requests that arrive together are then judged with each other's parts.
 Such a spec pays what one that holds requests pays for each word of a lease and for a pair: [Cost](admission.md#cost) has the counts.
+The standalone service judges at the whole `share`, whatever the spec states: a controller keeps one room for every gateway.
 
 Under `enforce` the engine holds a request of a held band that finds no room.
 A line is crossed, its part does not fit, or a ticket of its model waits ahead.
@@ -507,8 +507,8 @@ An admission that is on is refused as not in this build in these cases:
 - Under a host that states no priority band, where the admission has a line.
   The example below shows that refusal.
 
-- Under the standalone service.
-  Its load reports restate no line yet, and it counts no limit yet, so it keeps the refusal.
+- A limit, under the standalone service.
+  It counts no limit yet.
 
 - In a build without the `in-process` feature, which holds no engine over worker lists.
 
@@ -516,12 +516,13 @@ An admission that is on is refused as not in this build in these cases:
 
 - A limit's `mode: enforce`, where an amount times the `share` is under 1.
 
-- A binding of the `epd` plan that names it.
+- A binding of the `epd` plan that names it, where it has a line under `mode: enforce`.
+  No admission holds an encode request yet.
+
+- A line that reads the `encode` pool.
+  Under `epd` a line reads the `prefill` pool or the `decode` pool.
 
 - Two bindings that name it whose profiles of one side state another `sent_ttl_ms` or `sent_report_delay_ms`, where it has a line.
-
-- A spec where a binding's `sessions.rule_placed` is `untold`, where the admission has a line.
-  No count takes the send of a pick that such a rule keeps from its profile, and an admission's lines count sends.
 
 - A limit by `tenant`, under a host that states no tenant.
 
@@ -584,7 +585,10 @@ admissions.batch.enabled: an admission that is on, under a host that states no p
 ```
 
 An SMG gateway states each request's band, so it runs such a spec.
-Its metrics endpoint shows what each admission counts: [Admissions](metrics.md#admissions) lists the six families.
+Its metrics endpoint shows what each admission counts: [Admissions](metrics.md#admissions) lists the eight families.
+
+The standalone service states bands too.
+Its engine's lines read each publication of its own load monitor, and its metrics page shows the same families.
 
 An admission may state limits alone.
 Here each tenant has 600 requests and two million tokens a minute, and all tenants together have thirty million tokens.
@@ -612,6 +616,7 @@ bindings:
 
 [The admission step](admission.md) is the hold's design.
 This section is five of its pieces: its shape, the lines under `log-only`, a gateway's reads, the hold under `enforce`, and the gateway's hold.
+A controller's own lines are the first part of its sixth.
 [The rate limit](rate-limit.md) is the limit's design, and this section is the shape of its list and its counter under `log-only`.
 
 ## Bindings
@@ -839,6 +844,15 @@ Four fields read a fact of the request: `match.prompt_tokens`, `match.tenant`, `
   Its `view` lists no header and it keeps no sample.
   Where a binding says `override: allowed`, no profile of the spec reads who holds a prompt.
 
+- A second kind of spec keeps a plain request's one pick ahead of that decision.
+  The placing call finds the request's binding the same way, and that binding's profile picks the worker.
+
+- Each `single` binding of the second kind names a profile that one pick decides, like the `round_robin`, `random` and `passthrough` presets'.
+  None of them states a `shadow`, a `canary` or a label, or names an admission that is on.
+
+- No binding of the second kind states `sessions` or a `routing_key`, and no stage of the spec counts sends or takes a lease's events.
+  Its `view` lists no header and it keeps no sample.
+
 In this build a spec that states one of the four is refused where it also holds one of these:
 
 | Beside the field | The refusal names |
@@ -855,6 +869,11 @@ It is counted over the whole spec, named by a binding or not, where the profiles
 Every request of a model that can take the ring's profile is stated its places on the ring: its heads', or its routing key's.
 A request that another profile decides reads none of them.
 A ring by the routing key places the key of the binding that takes the request.
+
+A `pd-pair` or an `epd` binding that names no canary may name the ring's profile on a side.
+A pair's side walks the ring from the place its request states, and an encode side places each item from where the item's text stands.
+On a pair's side the key of a ring by the routing key is a sessions rule's: such a binding states no routing key beside such a field.
+A request may name the ring's profile under such a binding that says `override: allowed`: the ring then places both sides of its pair.
 
 Such a spec holds its profiles that read who holds a prompt by model.
 Bindings of models that share no id can each name one.
@@ -918,6 +937,9 @@ A binding of such a spec can name a `routing_key` in such a host too.
 A `single` binding of such a spec can name a `shadow`.
 [A shadow profile](#a-shadow-profile) says whose shadow decides behind a request there.
 
+A `pd-pair` or an `epd` binding of such a spec can name a `shadow` for each side of its pair.
+[A pair beside a match on the request](#a-pair-beside-a-match-on-the-request) says whose shadows a pair asks there.
+
 ### A pair beside a match on the request
 
 A binding under `pd-pair` or `epd` can state any of the four request fields.
@@ -977,6 +999,13 @@ Both pick their decode by `decode`.
 - A decode picked after its prefill is held to the labels of the binding its call's request takes.
   Where no binding takes that request, it is held to the labels of the first binding that names the model.
 
+- A `pd-pair` or an `epd` binding can name a `shadow` for a side of its pair there.
+  A pair's sides ask the shadows of the binding its request takes, and each count is that binding's.
+  The pair of a request with encode items asks the same way.
+
+- A decode picked after its prefill asks the decode's shadow of the binding its call's request takes.
+  Where no binding takes that request, it asks the shadow of the first binding that names the model.
+
 - An SMG gateway states an encode request's prompt size, its headers and its caller.
   So a binding under `epd` matches on any of the four fields there.
 
@@ -988,16 +1017,15 @@ In this build such a spec is refused where it holds one of these:
 | What the spec holds | The refusal names |
 |---|---|
 | A side of either plan whose profile holds `prefix-affinity` or `warmup-slice`. | `bindings[N].profiles.prefill`, `bindings[N].profiles.decode` or `bindings[N].profiles.encode` |
-| A side of either plan whose profile holds `consistent-hash`, or such a side of either plan's `canary`. | `bindings[N].profiles.prefill`, `bindings[N].profiles.decode` or `bindings[N].profiles.encode`, or the same side under `bindings[N].canary` |
+| A side of either plan whose profile holds `consistent-hash`, where its binding names a `canary`, or such a side of that `canary`. | `bindings[N].profiles.prefill`, `bindings[N].profiles.decode` or `bindings[N].profiles.encode`, or the same side under `bindings[N].canary` |
 | A `pd-pair` binding that says `override: allowed`, in a spec whose `pd-pair` bindings name a `canary`. | `bindings[N].override` |
 | A `pd-pair` or `epd` binding with a `routing_key`, in any host. | `bindings[N].routing_key` |
 | An `epd` binding with a `canary`, in any host. | `bindings[N].canary` |
-| A `pd-pair` or `epd` binding with a `shadow`, in any host. | `bindings[N].shadow` |
+| A `pd-pair` or an `epd` side's `shadow` whose profile holds `prefix-affinity`, `warmup-slice` or `consistent-hash`, in any host. | `bindings[N].shadow.prefill` or `bindings[N].shadow.decode` |
 | Two bindings that can take one model's requests, under two plans. | `bindings[N].plan`, the later binding's |
 | Two such `pd-pair` bindings with two decode profiles, one of which names a `canary`. | `bindings[N].profiles.decode`, the later binding's |
 | Two such bindings with two `overload` blocks. | `bindings[N].overload`, the later binding's |
 | Two such `epd` bindings with two sets of `match.labels`. | `bindings[N].match.labels`, the later binding's |
-| Two such `pd-pair` bindings that name two decode profiles for a canary's pairs. | `bindings[N].canary.profiles.decode`, the later binding's |
 
 Each refusal of two bindings also names the earlier binding, the one the field differs from.
 A `pd-pair` binding names a `canary` there under a host that takes a pair's canary: [a canary profile](#a-canary-profile) has the rule of its decode profile.
@@ -1201,7 +1229,7 @@ Among what sends it elsewhere: the rule's cap, a filter that refuses the worker 
 - A picker that places by session assignment runs on the pair's two sides of `epd`, and is refused on its encode side.
 
 - `rule_placed: untold` runs in every host: on a single request, and on each side of a pair by that side's own word.
-  The one case apart is a spec with an admission that is on: [Admissions](#admissions) lists that refusal.
+  Where an admission with a line is on, the admissions count such a request's send in a count of their own, which their lines alone read.
 
 | `sessions` field | Default | Meaning |
 |---|---|---|
@@ -1257,7 +1285,7 @@ A key keeps two pins at most.
 
 **A request the rule placed alone.**
 Under `told` the request is the profile's own: its issue, its dispatch, its completion and its release are told as any request's are.
-Under `untold` no stage hears its issue or its dispatch, and no count of sends takes it.
+Under `untold` no stage hears its issue or its dispatch, and no profile's count of sends takes it.
 A completion and a release are told the same way under either word.
 
 **How the stock controller counts a key.**
@@ -1759,8 +1787,11 @@ A `single` binding of a spec that [matches on a fact of the request](#what-a-mat
 - A shadow profile that holds `prefix-affinity` or `warmup-slice` is refused there by its path, `bindings[N].shadow`.
   No caller names such a shadow rows of its own.
 
-- A binding under `pd-pair` or `epd` cannot name a shadow there, in any host.
-  A pair's sides ask their shadows by the model alone.
+- A binding under `pd-pair` or `epd` can name a shadow for a side of its pair there.
+  A pair's sides ask the shadows of their request's binding, and a decode picked after its prefill those of its call's own.
+  [A pair beside a match on the request](#a-pair-beside-a-match-on-the-request) has the rule.
+
+- Such a side's shadow that holds `prefix-affinity`, `warmup-slice` or `consistent-hash` is refused there by the side's path.
 
 - `Engine::shadow`, which a host calls itself, answers none for a model whose first binding matches on such a fact.
 
@@ -1993,16 +2024,18 @@ A canary can stand in a spec that [matches on a fact of the request](#what-a-mat
 - A pair's later decode follows its pair, and its own request may find another binding.
   A pair a canary took is decided there by that binding's canary, and by its own decode profile where it names none.
 
-- So the `pd-pair` bindings that can take one model's requests name one decode profile for such a pair.
-  A canary that leaves its decode side out names its binding's own, and so does a binding that names no canary.
+- The canaries of the `pd-pair` bindings that can take one model's requests may name a decode profile each.
+  A canary that leaves its decode side out names its binding's own.
 
-- Beside a canary two such bindings name one `profiles.decode` of their own too.
+- A later call that states the facts of the pair's first decision finds that decision's binding.
+  So it runs the decode profile of the canary that took the pair.
+
+- Such a pair's decode side is labelled by the decode profile of the canary of the binding its request takes.
+
+- Beside a canary two such bindings still name one `profiles.decode` of their own.
   One that differs is refused at `profiles.decode`, with the binding it differs from.
 
-- A canary names another decode profile only where each of those bindings names a canary with it.
-  One that differs is refused at `canary.profiles.decode`, with the binding it differs from.
-
-- The canaries differ freely in their prefill profile and in what they take.
+- The canaries differ freely in their profiles and in what they take.
 
 - An `epd` binding of such a spec names no canary yet.
   The validator refuses it at `canary`.
@@ -2032,7 +2065,16 @@ It decides over what the binding's own profile is handed:
 - It reads the cached-block rows named for the binding's profile, or none.
   So `least_load` can be a canary behind `cache_aware`, and `cache_aware` cannot be one behind `least_load`.
 
-- It reads a hash ring only by the place the binding's profile states on it.
+- On a `single` binding it can read a hash ring by a place of its own.
+  That is another ring form than the binding's profile, another `prefix_tokens`, or a ring behind a profile that reads none.
+
+- A request such a canary takes is placed by the canary profile's place, and every other request by the binding's profile.
+  An SMG gateway and the standalone service take such a canary.
+
+- A spec that names such a canary pays one cost: each request's prompt blocks are hashed when the request is made, also where the gateway's ring places it.
+
+- On a side of `pd-pair` or `epd` it reads a hash ring only by the place the binding's profile states on it.
+  The same holds in a spec that matches on a fact of the request.
 
 - It can hold a plugin stage.
   A plugin that the canary's profile alone names is asked for the requests the canary decides and for no other.
@@ -2135,7 +2177,10 @@ A `pd-pair` or an `epd` binding names its canary's profiles by side, as in `cana
   A host that states other facts at the later call may meet another binding's canary.
 
 - A road that holds the pair asks no canary there.
-  Its pair reads the one decode profile those bindings name for a canary's pair, whatever its later call states.
+  A pair a canary took runs the canary's decode profile of the binding its later call's facts find, and that binding's own where it names no canary.
+
+- The canaries of those bindings may name a decode profile each.
+  So a later call that states the facts of the pair's first decision runs the decode profile of the canary that took the pair.
 
 - Each side's canary profile is held to the rules of what a canary profile reads, against the binding's profile of that side.
 
@@ -2172,9 +2217,11 @@ The validator refuses each of these by its own path:
 | `canary` | A canary of one `profile` under a pair's plan. |
 | `canary.profiles.encode` | A picker that places by the `sessions` rule on the canary's encode side. |
 | `canary` | A canary on an `epd` binding in a spec that matches on a fact of the request. |
-| `canary.profiles.decode` | A pair's canary whose decode profile differs from that of another `pd-pair` binding the model's requests can take, in a spec that matches on a fact of the request. |
 | `canary` | A canary under `pd-pair` or `epd` over a catalog that does not say `following_first_decisions`. An SMG gateway and the standalone service say it. |
-| `canary.profile`, `canary.profiles.<side>` | A profile that would read cached-block rows or a hash ring place of its own. |
+| `canary.profile`, `canary.profiles.<side>` | A profile that would read cached-block rows of its own. |
+| `canary.profiles.<side>` | A profile with a hash ring place of its own, on a side of `pd-pair` or `epd`. |
+| `canary.profile` | A profile with a hash ring place of its own, in a spec that matches on a fact of the request. |
+| `canary.profile` | A profile with a hash ring place of its own, under a host that lends its ring and makes its own requests. An SMG gateway is no such host. |
 
 **Limits.**
 
@@ -2356,7 +2403,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | `canary.tenants` | Any value, under a host that states no tenant. | Tenant ids, each once. |
 | `override` | `allowed` in a host that hands the engine no name. | See [A request that names its profile](#a-request-that-names-its-profile). |
 | A binding's `admission.enabled` | `true`. Name an admission of `admissions` instead. | The block v1 reserved: `{ enabled: false }` names no admission. |
-| `admissions.NAME.enabled` | `true`, with a line under a host that states no band, or under the standalone service. | See [Admissions](#admissions). |
+| `admissions.NAME.enabled` | `true`, with a line under a host that states no band. | See [Admissions](#admissions). |
 | `admissions.NAME.mode` | `enforce`, under a host that does not hold requests. | `log-only`. |
 | `admissions.NAME.limits` | A limit of an admission that is on, under the standalone service or in a build without the `in-process` feature. | See [Admissions](#admissions). |
 | `admissions.NAME.limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant. | `tenant` or `admission`. |

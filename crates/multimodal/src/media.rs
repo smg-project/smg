@@ -6882,15 +6882,16 @@ fn read_image_header(
         None => read_header_parts(bytes)?,
     };
     let ImageHeader {
-        size: (width, height),
+        size: (stored_width, stored_height),
         orientation,
         color,
+        coefficient_bytes,
         heif_peak_decode_bytes,
     } = header;
     let (width, height) = if orientation_swaps_axes(orientation) {
-        (height, width)
+        (stored_height, stored_width)
     } else {
-        (width, height)
+        (stored_width, stored_height)
     };
     let resized = max_long_side_pixel.and_then(|cap| capped_dimensions(width, height, cap));
     if reserve.is_some() {
@@ -6935,7 +6936,14 @@ fn read_image_header(
             0
         };
         let transform_bytes = orientation_bytes.max(alpha_bytes).max(narrow_bytes);
-        let post_decode_bytes = source_bytes.saturating_add(resize_bytes.max(transform_bytes));
+        // The coefficients a JPEG decode holds for its whole frame stand
+        // beside the pixels until it ends. Where the walk read no frame of a
+        // JPEG, the most that any frame of its stored size holds stands for
+        // them: the frame is decoded before it is turned.
+        let coefficient_bytes = coefficient_bytes
+            .unwrap_or_else(|| JpegFrame::most_coefficient_bytes(stored_width, stored_height));
+        let post_decode_bytes =
+            source_bytes.saturating_add(resize_bytes.max(transform_bytes).max(coefficient_bytes));
         let peak_bytes = heif_peak_decode_bytes.map_or(post_decode_bytes, |decode_peak| {
             decode_peak.max(post_decode_bytes)
         });
@@ -6958,27 +6966,39 @@ pub(crate) fn encoded_image_size(
     )
 }
 
-/// Dimensions, orientation, pixel layout, and optional HEIF decode-peak estimate
-/// returned by [`read_header_parts`].
+/// Dimensions, orientation, pixel layout, what a decode holds beside the
+/// pixels, and the optional HEIF decode-peak estimate returned by
+/// [`read_header_parts`]. `coefficient_bytes` is a JPEG's coefficients, `None`
+/// for a JPEG whose frame the walk did not read.
 struct ImageHeader {
     size: (u32, u32),
     orientation: image::metadata::Orientation,
     color: image::ColorType,
+    coefficient_bytes: Option<usize>,
     heif_peak_decode_bytes: Option<usize>,
 }
 
-/// The dimensions, orientation tag and pixel color type read by the image decoder.
+/// The dimensions, orientation tag, pixel color type and coefficient bytes read by the image decoder.
 #[cfg(test)]
 fn header_of(
     bytes: &[u8],
-) -> Result<((u32, u32), image::metadata::Orientation, image::ColorType), MediaConnectorError> {
+) -> Result<
+    (
+        (u32, u32),
+        image::metadata::Orientation,
+        image::ColorType,
+        Option<usize>,
+    ),
+    MediaConnectorError,
+> {
     let ImageHeader {
         size,
         orientation,
         color,
+        coefficient_bytes,
         ..
     } = read_header_parts(bytes)?;
-    Ok((size, orientation, color))
+    Ok((size, orientation, color, coefficient_bytes))
 }
 
 /// Reads the header fields needed by [`read_image_header`] and [`header_of`].
@@ -6991,6 +7011,7 @@ fn read_header_parts(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
             size: info.dimensions,
             orientation: image::metadata::Orientation::NoTransforms,
             color: info.color_type,
+            coefficient_bytes: Some(0),
             heif_peak_decode_bytes: Some(info.peak_decode_bytes),
         });
     }
@@ -7002,21 +7023,29 @@ fn read_header_parts(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
     // rules its decoder parses by, the walk states what that decoder would
     // and the decoder is not built: it copies what it is handed and builds a
     // lookup table for each Huffman definition, which no decode here reads.
-    let walked = if format == Some(image::ImageFormat::Jpeg) {
+    let jpeg = reader.format() == Some(image::ImageFormat::Jpeg);
+    let walked = if jpeg {
         walked_jpeg_header(bytes)
     } else {
         None
+    };
+    let coefficient_bytes = if jpeg {
+        walked.and_then(|header| header.coefficient_bytes)
+    } else {
+        Some(0)
     };
     if let Some(WalkedJpegHeader {
         size: Some(size),
         orientation,
         color,
+        ..
     }) = walked
     {
         return Ok(ImageHeader {
             size,
             orientation,
             color,
+            coefficient_bytes,
             heif_peak_decode_bytes: None,
         });
     }
@@ -7033,6 +7062,7 @@ fn read_header_parts(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
         size: (width, height),
         orientation,
         color: decoder.color_type(),
+        coefficient_bytes,
         heif_peak_decode_bytes: None,
     })
 }
@@ -7074,6 +7104,10 @@ struct WalkedJpegHeader {
     size: Option<(u32, u32)>,
     /// The decoder's pixel layout when the walk supplies the size.
     color: image::ColorType,
+    /// What the decode of the frame holds beside its pixels
+    /// ([`JpegFrame::coefficient_bytes`]); `None` where the walk read no
+    /// frame.
+    coefficient_bytes: Option<usize>,
 }
 
 /// The orientation tag and the frame size of a JPEG, read by a walk of its
@@ -7094,7 +7128,7 @@ struct WalkedJpegHeader {
 /// and so loses the marker behind it: the caller asks the decoder then. The
 /// tag stands only with a size or behind a header parse that succeeded: the
 /// parse refuses segments this walk steps over, and each of them takes the
-/// size away ([`jpeg_segment_parses`]).
+/// size away ([`jpeg_segment_parses`]), not the frame read behind it.
 fn walked_jpeg_header(bytes: &[u8]) -> Option<WalkedJpegHeader> {
     use image::metadata::Orientation;
     let mut exif = None;
@@ -7128,6 +7162,7 @@ fn walked_jpeg_header(bytes: &[u8]) -> Option<WalkedJpegHeader> {
                         .filter(|frame| parses && frame.takes_scan(scan))
                         .map(|frame| frame.size),
                     color,
+                    coefficient_bytes: frame.map(|frame| frame.coefficient_bytes(scan)),
                 });
             }
             // The length counts its own two bytes.
@@ -7146,7 +7181,11 @@ fn walked_jpeg_header(bytes: &[u8]) -> Option<WalkedJpegHeader> {
                     }
                 }
             }
-            parses = parses && jpeg_segment_parses(byte, body, &mut frame);
+            // The frame is read behind a segment the parse refuses or leaves
+            // to the decoder too: where the decoder takes the header, its
+            // coefficients are those of that frame.
+            let segment_parses = jpeg_segment_parses(byte, body, &mut frame);
+            parses = parses && segment_parses;
             // The frame header sets grayscale for one component. A later Adobe
             // transform changes the layout that image exposes to RGB.
             if byte == 0xEE && body.starts_with(b"Adobe") {
@@ -7168,6 +7207,11 @@ struct JpegFrame {
     /// The identifiers of its components, `count` of the four.
     components: [u8; 4],
     count: usize,
+    /// Each component's sampling factors as the header packs them: the
+    /// horizontal one in the high four bits.
+    sampling: [u8; 4],
+    /// Whether the frame is progressive (`SOF2`).
+    progressive: bool,
 }
 
 impl JpegFrame {
@@ -7176,7 +7220,7 @@ impl JpegFrame {
     /// empty side, one to four components that fill the segment, each with a
     /// horizontal factor of 1, 2 or 4, a vertical factor of 1 to 4 and a
     /// quantization table of 0 to 3.
-    fn read(body: &[u8]) -> Option<Self> {
+    fn read(body: &[u8], progressive: bool) -> Option<Self> {
         let (&[precision, h0, h1, w0, w1, count], components) = body.split_first_chunk::<6>()?;
         let (width, height) = (u16::from_be_bytes([w0, w1]), u16::from_be_bytes([h0, h1]));
         let count = usize::from(count);
@@ -7189,19 +7233,80 @@ impl JpegFrame {
             return None;
         }
         let mut identifiers = [0; 4];
+        let mut factors = [0; 4];
         let components = components.as_chunks::<3>().0;
-        for (identifier, &[id, sampling, table]) in identifiers.iter_mut().zip(components) {
+        for ((identifier, factor), &[id, sampling, table]) in
+            identifiers.iter_mut().zip(&mut factors).zip(components)
+        {
             let (horizontal, vertical) = (sampling >> 4, sampling & 0x0F);
             if !matches!(horizontal, 1 | 2 | 4) || !(1..=4).contains(&vertical) || table > 3 {
                 return None;
             }
             *identifier = id;
+            *factor = sampling;
         }
         Some(Self {
             size: (u32::from(width), u32::from(height)),
             components: identifiers,
             count,
+            sampling: factors,
+            progressive,
         })
+    }
+
+    /// The coefficients a decoder holds for the whole frame until its last
+    /// scan, where `scan` holds the bytes behind the marker of the first scan
+    /// header: two bytes each, 64 a block, each component's blocks at its
+    /// sampling factors, rounded up to whole multiples of them. They stand for
+    /// a progressive frame and for a frame whose first scan does not name
+    /// every component; any other frame is decoded a row of blocks at a time:
+    /// none.
+    fn coefficient_bytes(&self, scan: &[u8]) -> usize {
+        let every_component_first = scan
+            .get(2)
+            .is_some_and(|&count| usize::from(count) == self.count);
+        if !self.progressive && every_component_first {
+            return 0;
+        }
+        let factors = &self.sampling[..self.count];
+        let largest = |factor: fn(u8) -> u8| {
+            usize::from(
+                factors
+                    .iter()
+                    .map(|&packed| factor(packed))
+                    .max()
+                    .unwrap_or(1),
+            )
+        };
+        let (most_across, most_down) = (
+            largest(|packed| packed >> 4),
+            largest(|packed| packed & 0x0F),
+        );
+        let (width, height) = (self.size.0 as usize, self.size.1 as usize);
+        factors
+            .iter()
+            .map(|&packed| {
+                let (across, down) = (usize::from(packed >> 4), usize::from(packed & 0x0F));
+                let columns = (width * across)
+                    .div_ceil(8 * most_across)
+                    .next_multiple_of(across);
+                let rows = (height * down)
+                    .div_ceil(8 * most_down)
+                    .next_multiple_of(down);
+                columns * rows * 128
+            })
+            .sum()
+    }
+
+    /// The most [`Self::coefficient_bytes`] counts for any frame of `width`
+    /// x `height` that decoder takes: four components, each at the largest
+    /// sampling factors, so every component's blocks are padded to whole
+    /// groups of four across and of three or four down.
+    fn most_coefficient_bytes(width: u32, height: u32) -> usize {
+        let across = (width as usize).div_ceil(8).next_multiple_of(4);
+        let down = (height as usize).div_ceil(8);
+        let down = down.next_multiple_of(3).max(down.next_multiple_of(4));
+        across.saturating_mul(down).saturating_mul(4 * 128)
     }
 
     /// Whether that decoder parses the scan header whose bytes behind the
@@ -7259,7 +7364,7 @@ fn jpeg_segment_parses(marker: u8, body: &[u8], frame: &mut Option<JpegFrame>) -
             if frame.is_some() {
                 return false;
             }
-            *frame = JpegFrame::read(body);
+            *frame = JpegFrame::read(body, marker == 0xC2);
             frame.is_some()
         }
         0xC4 => huffman_definitions_parse(body),

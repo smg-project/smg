@@ -7,12 +7,11 @@
 //! runs one that is on, and says what of it this build lacks where it
 //! builds the lines ([`admitted_of`](super::lines::admitted_of)). A build
 //! without that engine runs none: one that is on is refused there by
-//! name, behind every check of shape. So is one whose host says its load
-//! reports restate no line, as the standalone controller's do not yet
-//! ([`Host::restates_lines`]). That engine counts a limit of one that is
-//! on, in a host that counts limits ([`Host::counts_limits`]). Elsewhere
-//! the limit is refused at its `limits`. Every build refuses a limit in
-//! `enforce` whose amount times `share` is under 1, at its `mode`.
+//! name, behind every check of shape. That engine counts a limit of one
+//! that is on, in a host that counts limits ([`Host::counts_limits`]).
+//! Elsewhere the limit is refused at its `limits`. Every build refuses a
+//! limit in `enforce` whose amount times `share` is under 1, at its
+//! `mode`.
 
 use std::{collections::BTreeMap, fmt};
 
@@ -32,10 +31,8 @@ use crate::{
     stages::cost_terms::signal_named,
 };
 
-/// What a build lacks under an admission that is on. Without the engine
-/// over worker lists no engine keeps its lines. With it, a host whose
-/// load reports restate no line keeps the refusal
-/// ([`Host::restates_lines`]).
+/// What a build without the engine over worker lists lacks under an
+/// admission that is on: no engine keeps its lines.
 const ADMISSION_ON: &str = "an admission that is on";
 
 /// What this build lacks under a host that states no priority band: every
@@ -106,13 +103,6 @@ pub(super) struct Host {
     pub(super) states_bands: bool,
     /// Whether the host holds a request on a ticket until its turn.
     pub(super) holds_requests: bool,
-    /// Whether the host's load reports restate an admission's lines
-    /// (`StageRegistry::restates_lines`). Where they do not, a line reads
-    /// a report at a list's first ask and none behind it, and a send is
-    /// ended by no report: the admission would misjudge. Such a host
-    /// keeps the refusal of an admission that is on. The standalone
-    /// controller is one, until its store tells the lines a report.
-    pub(super) restates_lines: bool,
     /// Whether the host states each request's tenant.
     pub(super) states_tenants: bool,
     /// Whether the host counts an admission's limits
@@ -187,7 +177,7 @@ pub(super) fn check_admissions(
         if !admission.limits.is_empty() && !counted {
             deferred.note(at.field("limits"), LIMIT_ON);
         }
-        if cfg!(not(feature = "in-process")) || !host.restates_lines {
+        if cfg!(not(feature = "in-process")) {
             deferred.note(at.field("enabled"), ADMISSION_ON);
         }
     }

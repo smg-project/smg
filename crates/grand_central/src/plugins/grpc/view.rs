@@ -254,6 +254,9 @@ fn request(facts: &RequestFacts<'_>, exposure: &Exposure, needs: Needs) -> proto
         // Who handed the session key is the host's and the controller's
         // too: no exposure shows it.
         session_key_from_rid: false,
+        // Where the request stands on its host's ring is the host's and
+        // the controller's as well: a plugin is lent no ring to read it by.
+        ring_positions: Vec::new(),
     }
 }
 

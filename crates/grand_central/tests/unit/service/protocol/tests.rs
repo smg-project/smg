@@ -66,6 +66,16 @@ struct OlderAssertion {
     age_ms: u32,
 }
 
+/// A `Pin` as a peer of a build before the worker's key reads one: its
+/// session key and its worker.
+#[derive(Clone, PartialEq, Message)]
+struct OlderPin {
+    #[prost(fixed64, tag = "1")]
+    key: u64,
+    #[prost(fixed64, tag = "2")]
+    worker_id: u64,
+}
+
 /// This build speaks protocol 3 and the one before it.
 #[test]
 fn this_build_speaks_protocol_three_and_the_one_before_it() {
@@ -237,4 +247,53 @@ fn an_assertion_states_a_chosen_side_and_an_older_peer_reads_past_it() {
     };
     let read = proto::HelloPage::decode(crossed(&page).as_slice()).expect("read");
     assert!(read.leases.first().is_some_and(|lease| lease.chosen) && read.last);
+}
+
+/// A page's rows state the key of their worker: a lease's assertion under
+/// field 8 and a pin under field 6, nine bytes each. A row that states
+/// none is the one a build before the field wrote, byte for byte, and such
+/// a build reads past a stated key.
+#[test]
+fn a_pages_rows_state_their_workers_key_and_an_older_peer_reads_past_it() {
+    // A fixed64 field's tag: its number, and the wire type 1.
+    let tag = |field: u8| field << 3 | 1;
+    let plain = proto::LeaseAssertion {
+        worker_id: 5,
+        dispatched: true,
+        age_ms: 40,
+        ..Default::default()
+    };
+    let before = OlderAssertion {
+        worker_id: 5,
+        dispatched: true,
+        age_ms: 40,
+    };
+    assert_eq!(crossed(&plain), before.encode_to_vec());
+    let stated = proto::LeaseAssertion {
+        worker_key: u64::MAX,
+        ..plain
+    };
+    let bytes = crossed(&stated);
+    assert_eq!(bytes.len(), before.encoded_len() + 9);
+    assert_eq!(bytes[bytes.len() - 9], tag(8));
+    assert_eq!(OlderAssertion::decode(bytes.as_slice()), Ok(before));
+
+    let plain = proto::Pin {
+        key: 41,
+        worker_id: 5,
+        ..Default::default()
+    };
+    let before = OlderPin {
+        key: 41,
+        worker_id: 5,
+    };
+    assert_eq!(crossed(&plain), before.encode_to_vec());
+    let stated = proto::Pin {
+        worker_key: 1,
+        ..plain
+    };
+    let bytes = crossed(&stated);
+    assert_eq!(bytes.len(), before.encoded_len() + 9);
+    assert_eq!(bytes[bytes.len() - 9], tag(6));
+    assert_eq!(OlderPin::decode(bytes.as_slice()), Ok(before));
 }

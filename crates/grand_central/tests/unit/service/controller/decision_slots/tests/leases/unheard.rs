@@ -25,11 +25,13 @@ fn holds(steps: impl IntoIterator<Item = Step>) -> Bed {
     bed
 }
 
-/// The frame of request `id` in a held band, which states `ticket`.
+/// The frame of request `id` in a held band, which states `ticket`. Its
+/// host holds requests.
 fn held_frame(id: u8, ticket: Option<u64>) -> proto::DecideRequest {
     let mut frame = frame(id, u64::from(id));
     frame.facts.as_mut().expect("the frame's facts").priority = -100;
     frame.ticket = ticket;
+    frame.holds_requests = true;
     frame
 }
 

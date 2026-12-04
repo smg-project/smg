@@ -1337,7 +1337,8 @@ impl<'a> DecisionCall<'a, Checked> {
 
     /// What the admission step reads of the request's asker: its gateway,
     /// the ticket its frame states and the word of its term. It says too
-    /// whether the gateway's session takes tickets.
+    /// whether the gateway takes a ticket: its frame says that its host
+    /// holds requests, over a session that takes tickets.
     ///
     /// The term is the one the request was judged under, and stands where
     /// a lease's id bears it ([`LeaseId::MINTED_UNDER`]). It is under the
@@ -1635,6 +1636,12 @@ const fn busy_of(refused: DecodeRefused) -> Reason {
 /// or what a later one kept of its stages ([`issuing`]). A side that moved
 /// since was ended or issued anew by another hand, and nothing is told of
 /// it here.
+///
+/// Under a document with an admission the release ends the decodes' part
+/// of the pair's booking first, ahead of the stages' word
+/// ([`frame_decision::decode_taken`]). The issue of a side its sessions
+/// rule keeps from the profile left that part booked, and the lease may
+/// leave the file at this write: no later word then ends it.
 fn take_back(
     store: &MemoryStore,
     world: &StoreSnapshot,
@@ -1644,6 +1651,10 @@ fn take_back(
     reason: ReleaseReason,
 ) {
     if store.unissue_decode(gateway, lease.id, issue) {
+        let stages = world.spec().engine();
+        if stages.admitted().is_some() {
+            frame_decision::decode_taken(stages, lease.id);
+        }
         if let Some(engine) = issuing(world, lease) {
             engine.released(lease, reason);
         }

@@ -186,6 +186,13 @@ impl Lines {
         self.latch.load(Relaxed) & CROSSED == 0 && self.holds_booked(part, pools, false)
     }
 
+    /// Books `part` on the lines of `pools` again, with no test of room:
+    /// the part of a request that passed once, which a word took off the
+    /// lines and its pair's state puts back ([`Admitted::books_again`]).
+    pub(crate) fn book_again(&self, part: Part, pools: u8) {
+        of_pools(&self.booked, pools).for_each(|sums| sums.add(part));
+    }
+
     /// Ends a booking of `part` on the lines of `pools`.
     pub(crate) fn unbook(&self, part: Part, pools: u8) {
         of_pools(&self.booked, pools).for_each(|sums| sums.end(part));
@@ -281,13 +288,21 @@ fn of_pools(sums: &[Sums; 2], pools: u8) -> impl Iterator<Item = &Sums> {
 /// its key.
 const SHARDS: usize = 16;
 
-/// One part that stands booked: the lines it is booked on, and the pools
-/// that still book it.
+/// One part that stands booked: the lines it is booked on, the pools
+/// that still book it, whether its decodes' part books on to the
+/// decode's send ([`Admitted::books_to_send`]), and whether a decode call
+/// issued the side ([`Admitted::asked_by_call`]).
 #[derive(Debug)]
 struct Booking {
     lines: Arc<Lines>,
     part: Part,
     pools: u8,
+    to_send: bool,
+    /// A decode call issued the pair's decode, and no other word of the
+    /// pair came since but a release of that side alone. The record then
+    /// stands with no pool left too: a call that takes no decode books
+    /// the part again from it ([`Admitted::books_again`]).
+    asked: bool,
 }
 
 /// The key a booking is kept under: its request's seed, or the number of
@@ -351,9 +366,23 @@ impl Admitted {
                     lines: Arc::clone(lines),
                     part,
                     pools,
+                    to_send: false,
+                    asked: false,
                 });
                 true
             }
+        }
+    }
+
+    /// The decodes' part of the booking under `key` books on to its
+    /// decode's send: the side was issued, with its prefill or by a
+    /// decode call, and no count of sends took it there, since its
+    /// sessions rule keeps it from the profile. The admissions' own count
+    /// takes it at its send, which ends the part ([`Self::unbook`]), as
+    /// its release does. Its prefill's end leaves it ([`Self::left`]).
+    pub(crate) fn books_to_send(&self, key: Key) {
+        if let Some(booking) = self.bookings.of(key).lock().get_mut(&key) {
+            booking.to_send = true;
         }
     }
 
@@ -362,13 +391,25 @@ impl Admitted {
     /// it again, and a key that keeps no booking ends nothing: a lease of
     /// an earlier document's engine, or a request that booked none.
     pub(crate) fn unbook(&self, key: Key, pools: u8) {
+        self.end(key, pools, false);
+    }
+
+    /// [`Self::unbook`], by a word that is the release of the decode alone
+    /// where `released`. Behind a decode call such a release may be the
+    /// call's own, of a side it issued and could send to nobody: the
+    /// record of a pair that a call asked stays then, off the lines, for
+    /// the part to stand again ([`Self::books_again`]). Every other word
+    /// ends that wait, and a record with no pool left goes with it. The
+    /// prefill's last word always comes, so no record outlives its pair.
+    fn end(&self, key: Key, pools: u8, released: bool) {
         let mut kept = self.bookings.of(key).lock();
         let Some(booking) = kept.get_mut(&key) else {
             return;
         };
         booking.lines.unbook(booking.part, booking.pools & pools);
         booking.pools &= !pools;
-        if booking.pools == 0 {
+        booking.asked &= released;
+        if booking.pools == 0 && !booking.asked {
             kept.remove(&key);
         }
     }
@@ -398,6 +439,50 @@ impl Admitted {
         }
     }
 
+    /// A decode call issued the decode of the pair booked under `key`. A
+    /// count of sends took the side at that issue where its stages hear
+    /// of it: its part leaves the decodes' lines. A side `kept` from the
+    /// profile books on to its send ([`Self::books_to_send`]). Either way
+    /// the record stays until the pair's next word: the call may take no
+    /// decode, and the part then stands again ([`Self::books_again`]).
+    /// One lock, the one this word took before it kept the record.
+    pub(crate) fn asked_by_call(&self, key: Key, kept: bool) {
+        let mut records = self.bookings.of(key).lock();
+        let Some(booking) = records.get_mut(&key) else {
+            return;
+        };
+        if kept {
+            booking.to_send = true;
+        } else {
+            booking.lines.unbook(booking.part, booking.pools & DECODES);
+            booking.pools &= !DECODES;
+        }
+        booking.asked = true;
+    }
+
+    /// Behind a decode call that took no decode: the pair stands as it
+    /// stood before the call, its decode chosen again, and its part
+    /// stands on the decodes' lines again. It is booked with no test of
+    /// room: the request passed once, and no line holds it a second time.
+    /// A decode that stands chosen leaves with its prefill, so the mark of
+    /// a side that goes at its own instant is cleared. A pair that no call
+    /// asked, or that keeps no record under this engine, books nothing.
+    pub(crate) fn books_again(&self, key: Key) {
+        let mut kept = self.bookings.of(key).lock();
+        let Some(booking) = kept.get_mut(&key) else {
+            return;
+        };
+        if !booking.asked {
+            return;
+        }
+        booking.asked = false;
+        booking.to_send = false;
+        if booking.pools & DECODES == 0 {
+            booking.lines.book_again(booking.part, DECODES);
+            booking.pools |= DECODES;
+        }
+    }
+
     /// Ends, on the pools `pools`, the booking of the request `held`
     /// lends, where its pick bears the word of one
     /// ([`lease_events::booked`]): a side of the request was given up, or
@@ -407,7 +492,35 @@ impl Admitted {
     #[inline(never)]
     pub(crate) fn ended(&self, held: &HeldDecision<'_>, pools: u8) {
         if let Some(key) = lease_events::booked(held.decision, held.lease) {
-            self.unbook(key, pools);
+            // A release that ends the prefill is the pair's last word.
+            self.end(key, pools, pools & FIRST == 0);
+        }
+    }
+
+    /// Ends the decodes' part of the booking of the request `held` lends
+    /// at its prefill's end, or at the release of a prefill that never
+    /// went: a decode that never went leaves with its prefill. A part
+    /// that books on to its decode's send stays
+    /// ([`Self::books_to_send`]): that decode goes at its own later
+    /// instant, and the lines read it until then. Out of line and cold,
+    /// as [`Self::ended`] is.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn left(&self, held: &HeldDecision<'_>) {
+        let Some(key) = lease_events::booked(held.decision, held.lease) else {
+            return;
+        };
+        // One request's words come one at a time: no decode call marks the
+        // booking between this read and the end below. The prefill's end
+        // is no release of the decode: a call's wait ends here.
+        let mut kept = self.bookings.of(key).lock();
+        let stays = kept.get_mut(&key).is_some_and(|booking| {
+            booking.asked = false;
+            booking.to_send && booking.pools & DECODES != 0
+        });
+        drop(kept);
+        if !stays {
+            self.unbook(key, DECODES);
         }
     }
 

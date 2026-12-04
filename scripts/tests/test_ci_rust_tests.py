@@ -27,11 +27,6 @@ REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "scripts" / "ci_rust_tests.sh"
 WORKFLOW = REPO / ".github" / "workflows" / "pr-test-rust.yml"
 
-# The deliberate splits of one package over several shards.
-SPLIT_PACKAGES = {
-    "smg": lambda shard: shard in ("gateway-unit", "gateway-integration"),
-    "smg-radix-tree": lambda shard: shard in ("kv", "radix-fuzz"),
-}
 INFRA_FILES = (
     "Cargo.toml",
     "Cargo.lock",
@@ -173,11 +168,8 @@ class ShardTableTests(unittest.TestCase):
         )
         for name in members:
             shards = owners[name]
-            if name in SPLIT_PACKAGES:
-                self.assertTrue(
-                    all(SPLIT_PACKAGES[name](s) for s in shards) and len(shards) > 1,
-                    f"{name}: {sorted(shards)}",
-                )
+            if name == "smg":
+                self.assertEqual(shards, {"gateway-unit", "gateway-integration"})
             else:
                 self.assertEqual(len(shards), 1, f"{name} is tested by {sorted(shards)}")
 
@@ -219,7 +211,6 @@ class ShardTableTests(unittest.TestCase):
 
     def test_shard_filters_exclude_unrelated_crates(self):
         filters = path_filters()
-        self.assertFalse(filter_matches(filters["rust-gateway"], "crates/radix_tree/src/lib.rs"))
         self.assertFalse(filter_matches(filters["rust-tokenizer"], "model_gateway/src/lib.rs"))
         self.assertFalse(filter_matches(filters["rust-multimodal"], "crates/tokenizer/src/lib.rs"))
         self.assertFalse(filter_matches(filters["rust-gateway"], "docs/README.md"))
@@ -584,8 +575,8 @@ class ShardTableTests(unittest.TestCase):
 
     def test_commands_only_name_the_packages_of_the_shard(self):
         for row in shard_table():
-            if row["shard"].startswith("gateway-") or row["shard"] in ("kv",):
-                continue  # these expand cargo metadata; the script's `check` mode covers them
+            if row["shard"] == "gateway-integration":
+                continue  # this expands cargo metadata; the script's `check` mode covers it
             commands = script("commands", row["shard"]).splitlines()
             named = {m for c in commands for m in re.findall(r"-p (\S+)", c)}
             self.assertEqual(named, set(script("packages", row["shard"]).split()), row["shard"])

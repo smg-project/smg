@@ -27,7 +27,7 @@ use serde_json::Value;
 
 use super::{
     repeated,
-    schema::{joined, joined_nodes, keyword, shape, Definitions},
+    schema::{joined, joined_nodes, keyword, shape, Definitions, NODES},
     CallMarkers, Count, Grammar, Tag,
 };
 use crate::gemma::Spelling;
@@ -42,11 +42,6 @@ const KEY: &str = r"[^:,{}\[\]<]+";
 /// otherwise nest as deep as the value budget, which overflows a two-megabyte stack in a debug
 /// build; no recorded tool nests further.
 const DEPTH: usize = 8;
-/// How many nodes an object's members may take, the objects below it included, so the whole tag
-/// stays within it: the full spelling copies each pair into the starts before it ([`joined`]), and
-/// an object of objects would multiply by that at every level without the bound. Twenty-nine
-/// optional strings still take the full spelling; thirty take any pairs.
-const NODES: usize = 4_096;
 /// The JSON schema types, once each: the branches a `type` list can have.
 const TYPES: [&str; 7] = [
     "string", "integer", "number", "boolean", "null", "object", "array",

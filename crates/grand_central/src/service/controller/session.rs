@@ -96,7 +96,7 @@ use super::{
     gateways::{
         over_kinds, Refused, SessionPlace, SpecAnswer, Vetoed, ANSWER_ERROR_MAX, KINDS_MAX,
     },
-    hello_pages::Pages,
+    hello_pages::{KeysRead, Pages},
     principal::Principal,
     service::{LeaseHand, Shared},
     wire::{millis, spec_push},
@@ -522,11 +522,17 @@ async fn session(
     // the Welcome leaves, a step at a time: the thread is let go between
     // two. A session a newer one replaced restores nothing from there on:
     // it is asked ahead of each step. The pages' pins follow the leases,
-    // a step at a time too.
+    // a step at a time too. Ahead of the first step a worker this replica
+    // lists under no id of a page is read by the key its page states, in
+    // steps of its own.
     let mut hand = shared.hand(gateway);
     let (mut leases_restored, mut pins_restored) = (0_u32, 0_u32);
-    if let Some(pages) = pages.as_ref().filter(|_| !seat.replaced()) {
+    if let Some(pages) = pages.as_mut().filter(|_| !seat.replaced()) {
         hand.release_unlisted(pages);
+        let mut keys = KeysRead::default();
+        while !seat.replaced() && hand.follow_keys(pages, &mut keys) {
+            tokio::task::yield_now().await;
+        }
         for step in pages.steps().take_while(|_| !seat.replaced()) {
             leases_restored += hand.restored(step, now);
             tokio::task::yield_now().await;

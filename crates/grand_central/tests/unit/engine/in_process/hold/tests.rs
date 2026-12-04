@@ -35,9 +35,12 @@ use crate::{
     },
     stages::{pickers::push_drawn, registry::StageRegistry, Lifecycle},
     store::GatewayId,
-    tracking::lease::{Dispatch, EventSet, Lease, LeaseId, Outcome, ReleaseReason, Said, Side},
+    tracking::lease::{
+        Dispatch, EventSet, Lease, LeaseId, Outcome, ReleaseReason, Said, Side, TransportClass,
+    },
 };
 
+mod decode_call;
 mod limits;
 mod signals;
 
@@ -321,6 +324,60 @@ fn a_log_only_admission_at_the_whole_share_books_nothing_behind_its_judgment() {
     drop((burst, late));
 }
 
+/// A request that its binding's sessions rule places alone and keeps from
+/// the profile books its part as any request of a held band does. No
+/// count of sends takes its send: the admissions' own count does, and the
+/// booking ends there, so the line reads the request once. Given up ahead
+/// of its send, it books its part no more.
+#[test]
+fn a_request_its_rule_keeps_from_the_profile_books_until_its_send_or_its_release() {
+    // Two workers of four sends each: the line's limit is eight.
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 4 }]);
+    let mut document = holding(stock("round_robin"), 1, lines, 8);
+    document.view.headers = vec!["x-talk".to_owned()];
+    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    let engine = hosted(&document);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let talks = [("x-talk", "talk-1")];
+    let place = || {
+        let request = PlaceRequest {
+            headers: &talks,
+            ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+        };
+        engine.place(&request).expect("a placement")
+    };
+    let own_count_holds = || {
+        let document = engine.in_force();
+        let admitted = document.spec.engine().admitted();
+        admitted.expect("an admission is on").untold_holds()
+    };
+    // The key's first request is its profile's: a count of sends takes it.
+    let mut first = place();
+    first.sent(Side::Single);
+    assert_eq!(held(engine), (vec![1.0], 0));
+    assert!(!own_count_holds(), "a send its stages hear of");
+    // Its next ones follow the pin: the rule places each alone.
+    let mut kept = place();
+    let other = place();
+    for placement in [&kept, &other] {
+        assert!(Arc::ptr_eq(&placement.worker, &first.worker), "the pin");
+    }
+    assert_eq!(
+        held(engine),
+        (vec![3.0], 2),
+        "each part is in the line ahead of its send"
+    );
+    kept.sent(Side::Single);
+    assert!(own_count_holds(), "the admissions' own count took the send");
+    assert_eq!(held(engine), (vec![3.0], 1), "a send is read once");
+    drop(other);
+    assert_eq!(held(engine), (vec![2.0], 0), "given up ahead of its send");
+    drop((first, kept));
+    assert_eq!(held(engine), (vec![2.0], 0));
+}
+
 /// A request of a held band with no room takes a ticket, and the
 /// admission holds its `queue_size` tickets at the most: the next request is
 /// shed under the admission's name, with a retry hint of the admission's
@@ -380,6 +437,48 @@ async fn a_request_with_no_room_waits_on_a_ticket_until_room_opens() {
     assert_eq!(held(engine), (vec![1.0], 1));
     drop(placed);
     assert_eq!(held(engine), (vec![0.0], 0));
+}
+
+/// A request that hands back a ticket the file does not hold is a new
+/// arrival, whatever number it states: one the file never issued, and
+/// one that left the file at its turn. Its pass is counted as a new
+/// arrival's is. A pass at its own ticket's turn is the ticket's, which
+/// was counted where it was issued.
+#[tokio::test]
+async fn a_pass_under_a_ticket_not_on_file_is_counted_as_a_new_arrivals() {
+    // Two workers of one send each: the line's limit is two.
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let engine = hosted(&holding(stock("round_robin"), 1, lines, 1));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |ticket: Option<Ticket>| {
+        let request = request(-100, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    let never = Ticket {
+        id: 77,
+        max_wait_micros: 1,
+    };
+    let first = place(Some(never)).expect("room, and a new arrival");
+    assert_eq!(counted(engine, AdmissionResult::Passed), 1);
+    let second = place(None).expect("room");
+    let waits = place(None).map(|_| ());
+    let Err(Unplaced::Held(ticket)) = waits else {
+        panic!("the line is full: {waits:?}");
+    };
+    assert_eq!(counted(engine, AdmissionResult::Passed), 2);
+
+    drop((first, second));
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let turned = place(Some(ticket)).expect("its turn came");
+    let passed = counted(engine, AdmissionResult::Passed);
+    assert_eq!(passed, 2, "a turn is the ticket's");
+    // The ticket left the file at its turn: stated again, it is no word
+    // of a request.
+    let again = place(Some(ticket)).expect("room, and a new arrival");
+    assert_eq!(counted(engine, AdmissionResult::Passed), 3);
+    drop((turned, again));
 }
 
 /// A turn books the part its ticket was issued for, and that part is what
@@ -846,6 +945,240 @@ fn a_later_decode_books_until_its_send_its_decode_call_or_its_prefills_end() {
     drop((chosen, asked));
 }
 
+/// A decode that a decode call issues, and that its sessions rule keeps
+/// from the profile, is in no count of sends at that issue: the
+/// admissions' own count takes it at its send. So the decodes' part books
+/// on from the call to that send, past its prefill's end, and the line
+/// reads the pair once all along. Given up behind its call, the side books
+/// its part no more.
+#[test]
+fn a_kept_decode_that_a_call_issues_books_on_to_its_send() {
+    let lines = json!([
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+    ]);
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let mut document = holding(presets, 1, lines, 8);
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    document.view.headers = vec!["x-talk".to_owned()];
+    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    let engine = hosted(&document);
+    let sides = Sides::two();
+    let talks = [("x-talk", "talk-1")];
+    let request = PlaceRequest {
+        headers: &talks,
+        ..sides.request(true)
+    };
+    let own_count_holds = || {
+        let document = engine.in_force();
+        let admitted = document.spec.engine().admitted();
+        admitted.expect("an admission is on").untold_holds()
+    };
+
+    // The talk's first pair is its profiles': a count of sends takes each
+    // side, the decode at its call.
+    let mut first = engine.place(&request).expect("room on both pools");
+    first.sent(Side::Prefill);
+    assert_eq!(first.decode_again(&request), Ok(()));
+    first.sent(Side::Decode);
+    assert_eq!(held(engine), (vec![1.0, 1.0], 0));
+    assert!(!own_count_holds(), "sends their stages hear of");
+
+    // Its next pair follows the pins: the rule places each side alone.
+    let mut kept = engine.place(&request).expect("room on both pools");
+    kept.sent(Side::Prefill);
+    assert_eq!(held(engine), (vec![2.0, 2.0], 1), "the decode books on");
+    assert_eq!(kept.decode_again(&request), Ok(()));
+    assert_eq!(
+        held(engine),
+        (vec![2.0, 2.0], 1),
+        "no count took the decode at its call"
+    );
+    let end = Outcome {
+        side: Side::Prefill,
+        served: kept.id(),
+        status: 200,
+        class: TransportClass::Ok,
+        ttft_micros: 0,
+        tokens_in: 0,
+        tokens_out: 0,
+        duration_micros: 0,
+    };
+    kept.ended(Side::Prefill, end);
+    assert_eq!(
+        held(engine),
+        (vec![2.0, 2.0], 1),
+        "the part stands past its prefill's end"
+    );
+    kept.sent(Side::Decode);
+    assert_eq!(held(engine), (vec![2.0, 2.0], 0), "its send is read once");
+
+    // A kept decode that never goes ends its part at its release, behind
+    // its prefill's end too.
+    let mut given_up = engine.place(&request).expect("room on both pools");
+    given_up.sent(Side::Prefill);
+    assert_eq!(given_up.decode_again(&request), Ok(()));
+    let end = Outcome {
+        served: given_up.id(),
+        ..end
+    };
+    given_up.ended(Side::Prefill, end);
+    assert_eq!(
+        held(engine),
+        (vec![3.0, 3.0], 1),
+        "the part stands past its prefill's end"
+    );
+    drop(given_up);
+    assert_eq!(
+        held(engine),
+        (vec![3.0, 2.0], 0),
+        "the side's release ends the part"
+    );
+    drop((first, kept));
+}
+
+/// A decode issued with its prefill, that its sessions rule keeps from the
+/// profile, is in no count of sends at that issue either. Its prefill may
+/// end ahead of its send: the decodes' part stands past that end, until
+/// the decode's send or its release, and the line reads the pair once all
+/// along.
+#[test]
+fn a_kept_decode_issued_with_its_prefill_books_on_past_its_prefills_end() {
+    let lines = json!([
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+    ]);
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let mut document = holding(presets, 1, lines, 8);
+    document.view.headers = vec!["x-talk".to_owned()];
+    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    let engine = hosted(&document);
+    let sides = Sides::two();
+    let talks = [("x-talk", "talk-1")];
+    let request = PlaceRequest {
+        headers: &talks,
+        ..sides.request(false)
+    };
+
+    // The talk's first pair is its profiles': a count of sends takes its
+    // decode at its issue, with its prefill.
+    let mut first = engine.place(&request).expect("room on both pools");
+    first.sent(Side::Prefill);
+    first.sent(Side::Decode);
+    assert_eq!(held(engine), (vec![1.0, 1.0], 0));
+
+    // Its next pair follows the pins: the rule places each side alone, and
+    // both parts book on.
+    let mut kept = engine.place(&request).expect("room on both pools");
+    assert_eq!(held(engine), (vec![2.0, 2.0], 1), "both parts book");
+    kept.sent(Side::Prefill);
+    let end = Outcome {
+        side: Side::Prefill,
+        served: kept.id(),
+        status: 200,
+        class: TransportClass::Ok,
+        ttft_micros: 0,
+        tokens_in: 0,
+        tokens_out: 0,
+        duration_micros: 0,
+    };
+    kept.ended(Side::Prefill, end);
+    assert_eq!(
+        held(engine),
+        (vec![2.0, 2.0], 1),
+        "the decodes' part stands past its prefill's end"
+    );
+    kept.sent(Side::Decode);
+    assert_eq!(held(engine), (vec![2.0, 2.0], 0), "its send is read once");
+
+    // The same with the side's release behind its prefill's end.
+    let mut given_up = engine.place(&request).expect("room on both pools");
+    given_up.sent(Side::Prefill);
+    let end = Outcome {
+        served: given_up.id(),
+        ..end
+    };
+    given_up.ended(Side::Prefill, end);
+    assert_eq!(held(engine), (vec![3.0, 3.0], 1));
+    drop(given_up);
+    assert_eq!(
+        held(engine),
+        (vec![3.0, 2.0], 0),
+        "the side's release ends the part"
+    );
+    drop((first, kept));
+}
+
+/// Under `log-only` at a `share` under 1 the admission keeps a booking as
+/// under `enforce`, so a side its sessions rule keeps from the profile
+/// books on to its send there too. A kept decode issued with its prefill
+/// stands booked past its prefill's end, the admissions' own count takes
+/// its send, and the line reads the pair once all along.
+#[test]
+fn a_kept_side_books_on_to_its_send_under_log_only_at_a_share_under_one() {
+    // Two workers a side of four sends each: this host's half of each
+    // pool's room is four.
+    let lines = json!([
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+    ]);
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let mut document = logging(presets, 1, lines, 0.5);
+    document.view.headers = vec!["x-talk".to_owned()];
+    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    let engine = log_hosted(&document);
+    let sides = Sides::two();
+    let talks = [("x-talk", "talk-1")];
+    let request = PlaceRequest {
+        headers: &talks,
+        ..sides.request(false)
+    };
+    let own_count_holds = || {
+        let document = engine.in_force();
+        let admitted = document.spec.engine().admitted();
+        admitted.expect("an admission is on").untold_holds()
+    };
+
+    // The talk's first pair is its profiles': a count of sends takes its
+    // decode at its issue, with its prefill.
+    let mut first = engine.place(&request).expect("a placement");
+    first.sent(Side::Prefill);
+    first.sent(Side::Decode);
+    assert_eq!(held(engine), (vec![1.0, 1.0], 0));
+    assert!(!own_count_holds(), "sends their stages hear of");
+
+    // Its next pair follows the pins: the rule places each side alone, and
+    // both parts book on.
+    let mut kept = engine.place(&request).expect("a placement");
+    assert_eq!(counted(engine, AdmissionResult::Passed), 2);
+    assert_eq!(held(engine), (vec![2.0, 2.0], 1), "both parts book");
+    kept.sent(Side::Prefill);
+    let end = Outcome {
+        side: Side::Prefill,
+        served: kept.id(),
+        status: 200,
+        class: TransportClass::Ok,
+        ttft_micros: 0,
+        tokens_in: 0,
+        tokens_out: 0,
+        duration_micros: 0,
+    };
+    kept.ended(Side::Prefill, end);
+    assert_eq!(
+        held(engine),
+        (vec![2.0, 2.0], 1),
+        "the decodes' part stands past its prefill's end"
+    );
+    kept.sent(Side::Decode);
+    assert!(own_count_holds(), "the admissions' own count took the send");
+    assert_eq!(held(engine), (vec![2.0, 2.0], 0), "its send is read once");
+    assert_eq!(counted(engine, AdmissionResult::WouldHold), 0);
+    drop((first, kept));
+}
+
 /// A picker that names every worker the filters keep, in the list's order.
 #[derive(Debug)]
 struct InOrder;
@@ -1271,6 +1604,55 @@ fn a_chosen_decode_its_host_gives_up_by_name_leaves_with_its_prefill() {
         (vec![1.0, 0.0], 0),
         "and so does the release of a prefill that never went"
     );
+}
+
+/// A split pair whose host gives up its prefill side before it went out
+/// says that side's release alone. A decode issued with that prefill,
+/// that its sessions rule keeps from the profile, is still to go: its
+/// part stays on the decodes' line past that release, as past its
+/// prefill's end, until its send, which the admissions' own count takes.
+#[test]
+fn a_kept_decode_issued_with_its_prefill_books_on_past_its_prefills_release() {
+    let lines = json!([
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+    ]);
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let mut document = holding(presets, 1, lines, 8);
+    document.view.headers = vec!["x-talk".to_owned()];
+    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    let engine = hosted(&document);
+    // The sides of a split placement outlive the call that placed it:
+    // the lists they read are their host's for the life of the process.
+    let sides: &'static Sides = Box::leak(Box::new(Sides::two()));
+    let talks: &'static [(&str, &str); 1] = &[("x-talk", "talk-1")];
+    let request = PlaceRequest {
+        headers: talks,
+        ..sides.request(false)
+    };
+
+    // The talk's first pair is its profiles': a count of sends takes its
+    // decode at its issue, with its prefill.
+    let mut first = engine.place(&request).expect("room on both pools");
+    first.sent(Side::Prefill);
+    first.sent(Side::Decode);
+    assert_eq!(held(engine), (vec![1.0, 1.0], 0));
+
+    // Its next pair follows the pins, and both parts book on. Its host
+    // gives the prefill up unsent and still sends the decode.
+    let (prefill, decode) = engine.place(&request).expect("room").sides();
+    let mut decode = decode.expect("a pair's second side");
+    assert_eq!(held(engine), (vec![2.0, 2.0], 1), "both parts book");
+    drop(prefill);
+    assert_eq!(
+        held(engine),
+        (vec![1.0, 2.0], 1),
+        "the decodes' part stands past its prefill's release"
+    );
+    decode.sent();
+    assert_eq!(held(engine), (vec![1.0, 2.0], 0), "its send is read once");
+    drop((first, decode));
 }
 
 /// A picker that names every worker the filters keep, in the list's
