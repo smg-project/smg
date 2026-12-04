@@ -58,6 +58,13 @@ pub(crate) const HELLO_LEASES: u32 = 65_536;
 /// its own, so the contract does.
 pub(crate) const MAX_ITEMS: usize = 256;
 
+/// The most places a frame states of its request on its host's hash ring
+/// (`RequestFacts.ring_positions`): a longer list is out of the field's
+/// range. A stage reads the list from its first place, and a host whose
+/// request stands at more places states the first of them: the engine
+/// states no bound of its own, so the contract does.
+pub(crate) const MAX_RING_POSITIONS: usize = 64;
+
 /// The longest name a frame states for the profile its request names
 /// (`DecideRequest.named_profile`), in bytes: a longer one is out of the
 /// field's range. A document bounds no profile's name, so the contract
@@ -81,14 +88,9 @@ pub(crate) fn asked_decode(decode_of: Option<u64>) -> Result<u64, Refusal> {
 /// it holds none. A number of 0 is no ticket's and out of the field's
 /// range. So is a ticket on a frame that asks a lease's decode side
 /// (`decode_of`, as [`asked_decode`] read it): that frame is no request's
-/// first decision, and no admission holds it.
-#[cfg_attr(
-    not(feature = "controller"),
-    expect(
-        dead_code,
-        reason = "a controller's check reads it: no link states a ticket yet"
-    )
-)]
+/// first decision, and no admission holds it. The check of a frame
+/// received reads the field here, and so does a sender whose callers share
+/// one stream.
 #[inline(always)]
 pub(crate) fn asked_ticket(ticket: Option<u64>, decode_of: u64) -> Result<u64, Refusal> {
     match ticket {
@@ -139,6 +141,11 @@ pub(crate) fn ranges(facts: &proto::RequestFacts) -> Result<(Phase, HashKind, u6
         .any(|header| u8::try_from(header.name).is_err())
     {
         return Err(Refusal::OutOfRange("facts.headers.name"));
+    }
+    // The places by their count: eight bytes each, so the frame's size
+    // bounds them only far past what any stage reads.
+    if facts.ring_positions.len() > MAX_RING_POSITIONS {
+        return Err(Refusal::OutOfRange("facts.ring_positions"));
     }
     // A session key's hash form is the session's value: the key's
     // fingerprint is read back from it within the request's model and

@@ -73,6 +73,7 @@ impl DecisionSlots {
     }
 }
 
+pub(crate) mod admitted;
 mod busy;
 pub(crate) mod encode;
 mod faults;

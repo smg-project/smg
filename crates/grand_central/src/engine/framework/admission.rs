@@ -10,6 +10,9 @@
 //! - **A send is counted** ([`Admitted::sent`]), on its request's road:
 //!   two adds a pool. It ends at its worker's next restate, where the
 //!   side's count of sends lets it go.
+//!   The send of a pick that a sessions rule keeps from the profile is in
+//!   no side's count: the admissions keep a count of their own for it
+//!   ([`Admitted::untold_count`]), and a restate reads the two as one.
 //! - **A worker joins or leaves** ([`Admitted::staffed`]). A pool is the
 //!   workers of the lists that stand for its model and side: under
 //!   bindings that hold their workers to labels, those of them that carry
@@ -257,6 +260,12 @@ pub(crate) struct LineRule {
     pub(crate) reopen: f64,
     /// The side's count of sends, where a term reads it.
     pub(crate) sent: Option<Arc<DispatchCredit>>,
+    /// The admission's own count of the side's sends that count does not
+    /// take: those of picks a sessions rule keeps from the profile
+    /// (`sessions.rule_placed: untold`). It stands under the same two
+    /// settings wherever a term reads the sends, whatever the document's
+    /// bindings say of such a rule. The line reads the two as one sum.
+    pub(crate) untold: Option<Arc<DispatchCredit>>,
     /// The signals the sum names, each with its coefficient, as the rule
     /// of `has-room` holds them. Such a line counts a worker under a
     /// fresh value of each alone.
@@ -291,7 +300,9 @@ impl LineRule {
             }
             used = self.terms.report_sum(row)?;
         }
-        if let Some(sent) = &self.sent {
+        // The side's count and the admission's own, one sum: a send is in
+        // one of the two, by whether its pick's stages heard of it.
+        for sent in [&self.sent, &self.untold].into_iter().flatten() {
             let facts = RequestFacts {
                 now_micros,
                 ..RequestFacts::default()
@@ -934,6 +945,9 @@ struct Admission {
 struct Limited {
     name: Box<str>,
     limits: Box<[Limit]>,
+    /// Whether a limit of the list enforces ([`Limit::enforces`]): said
+    /// once, where the list is turned on.
+    enforces: bool,
 }
 
 /// The admissions of a document that are on, and what the engine keeps of
@@ -963,6 +977,9 @@ pub(crate) struct Admitted {
     /// The document's signals, where a line names one
     /// ([`Self::name_signals`]): none where no line does.
     columns: Box<[SignalColumn]>,
+    /// The admissions' own counts of sends, each with its pool
+    /// ([`Self::untold_count`]): one for a pool and a pair of settings.
+    untold: Vec<(usize, Arc<DispatchCredit>)>,
 }
 
 impl Admitted {
@@ -979,6 +996,7 @@ impl Admitted {
             kept: Mutex::default(),
             bookings: booked::Bookings::default(),
             columns: Box::default(),
+            untold: Vec::new(),
         }
     }
 
@@ -997,16 +1015,26 @@ impl Admitted {
         }
         self.limited.push(Limited {
             name: name.into(),
+            enforces: limits.iter().any(Limit::enforces),
             limits: limits.into(),
         });
     }
 
     /// The limits of the admission the binding at `at` names, where that
+    /// one is on and states a limit, and whether one of them enforces
+    /// ([`Limit::enforces`]). The judge is handed that word
+    /// ([`limits::judge`]): under a list where no limit enforces it
+    /// skips the walk of the limits that enforce.
+    pub(crate) fn limited_of(&self, at: u32) -> Option<(&[Limit], bool)> {
+        let limited = self.limited_of_binding.get(at as usize).copied();
+        let limited = limited.flatten().and_then(|at| self.limited.get(at))?;
+        Some((&limited.limits, limited.enforces))
+    }
+
+    /// The limits of the admission the binding at `at` names, where that
     /// one is on: none where it states none.
     pub(crate) fn limits_of(&self, at: u32) -> &[Limit] {
-        let limited = self.limited_of_binding.get(at as usize).copied();
-        let limited = limited.flatten().and_then(|at| self.limited.get(at));
-        limited.map_or(&[], |limited| &limited.limits)
+        self.limited_of(at).map_or(&[], |(limits, _)| limits)
     }
 
     /// Whether the binding at `at` names an admission that is on: one that
@@ -1031,6 +1059,30 @@ impl Admitted {
     pub(crate) fn limits_by_tenant(&self) -> bool {
         let mut limits = self.limited.iter().flat_map(|limited| &*limited.limits);
         limits.any(|limit| limit.by() == LimitBy::Tenant)
+    }
+
+    /// The admissions' own count of the sends of `pool` beside `sent`, that
+    /// side's count of sends, made at its first ask: the count a line of
+    /// the pool reads beside that one ([`LineRule::untold`]). It takes the
+    /// sends that count does not: those of picks a sessions rule keeps
+    /// from the profile ([`Self::dispatched_untold`]). It is a count of
+    /// that kind under the same two settings, and lets a send go as that
+    /// count does: at a report sampled at or after the send, at the time
+    /// limit, and with its row.
+    pub(crate) fn untold_count(
+        &mut self,
+        pool: usize,
+        sent: &DispatchCredit,
+    ) -> Arc<DispatchCredit> {
+        let stands = |(of, count): &&(usize, Arc<DispatchCredit>)| {
+            *of == pool && count.settings == sent.settings
+        };
+        if let Some((_, count)) = self.untold.iter().find(stands) {
+            return Arc::clone(count);
+        }
+        let count = Arc::new(DispatchCredit::new(sent.settings));
+        self.untold.push((pool, Arc::clone(&count)));
+        count
     }
 
     /// Turns on the admission `name`, which holds the bands `bands` under
@@ -1095,6 +1147,14 @@ impl Admitted {
         let mut limits = self.limited.iter().flat_map(|limited| &*limited.limits);
         let sizes = rules().any(|rule| rule.terms.sizes_sends());
         (loads, sizes || limits.any(Limit::counts_tokens))
+    }
+
+    /// The range `admission` draws a refusal's retry hint from
+    /// (`retry_after_s`): `None` for a place that holds no admission.
+    #[cfg(feature = "follower")]
+    pub(crate) fn retry_range(&self, admission: usize) -> Option<(u16, u16)> {
+        let of = self.admissions.get(admission)?;
+        Some(of.hold.retry_after_s)
     }
 
     /// The lines of `admission` for `model`, made at the model's first
@@ -1391,6 +1451,61 @@ impl Admitted {
         }
     }
 
+    /// Counts the dispatch of a side that no count of sends takes: one
+    /// its sessions rule keeps from the profile
+    /// ([`stages_hear`](crate::engine::lease_events::stages_hear)). Each
+    /// of the admissions' own counts of the side's pool takes it once, as
+    /// each count of sends takes a send its stages hear. Its caller adds
+    /// the send to the lines' sums behind this ([`Self::sent`]): a restate
+    /// takes those sums first and reads the counts second, so it finds
+    /// the send in one of the two.
+    pub(crate) fn dispatched_untold(
+        &self,
+        lease: &crate::tracking::Lease,
+        target: &crate::engine::Target,
+        side: crate::tracking::Side,
+        since_decision_micros: u32,
+        present: &impl Fn() -> bool,
+    ) {
+        let pool = usize::from(side == crate::tracking::Side::Decode);
+        for (_, count) in self.untold.iter().filter(|(of, _)| *of == pool) {
+            count.dispatched(lease, target, side, since_decision_micros, present);
+        }
+    }
+
+    /// How many counts of sends the admissions keep as their own.
+    #[cfg(test)]
+    pub(crate) fn untold_counts(&self) -> usize {
+        self.untold.len()
+    }
+
+    /// The sends the admissions' own counts of `pool` hold of `row`.
+    #[cfg(test)]
+    pub(crate) fn untold_sent(&self, pool: usize, row: &Candidate) -> u32 {
+        let facts = RequestFacts::default();
+        let counts = self.untold.iter().filter(|(of, _)| *of == pool);
+        counts
+            .map(|(_, count)| count.read(&facts, row).requests)
+            .sum()
+    }
+
+    /// Whether one of the admissions' own counts holds an entry of any
+    /// row: a row enters at its first send.
+    #[cfg(test)]
+    pub(crate) fn untold_holds(&self) -> bool {
+        let facts = RequestFacts::default();
+        let mut counts = self.untold.iter();
+        counts.any(|(_, count)| count.pass(&facts).holds_any())
+    }
+
+    /// The admissions' own counts hear a change of membership, as the
+    /// counts of sends do: a row that leaves takes its sends with it.
+    pub(crate) fn membership(&self, change: &crate::tracking::Membership<'_>) {
+        for (_, count) in &self.untold {
+            count.membership(change);
+        }
+    }
+
     /// Goes on from the counts of `standing`, the engine this one takes
     /// the place of: an admission whose name stands there counts into that
     /// one's cells. So a request judged under either engine is in the one
@@ -1402,6 +1517,12 @@ impl Admitted {
     /// ([`Limit::succeed`]): what a tenant spent under the standing
     /// document is spent under this one, as the standing limits settled
     /// it at the push ([`Self::settle`]).
+    ///
+    /// The admissions' own counts of sends go on too, each as a count of
+    /// sends does ([`Engine::succeed`]): one takes over the entries of the
+    /// standing count of its pool under the same two settings, and one
+    /// that finds none takes a copy of the sends that pool's standing
+    /// counts hold.
     pub(crate) fn succeed(&self, standing: &Self) {
         for own in &self.admissions {
             let mut stood = standing.admissions.iter();
@@ -1417,6 +1538,14 @@ impl Admitted {
             };
             for (own, stood) in own.limits.iter().zip(stood.limits.iter()) {
                 own.succeed(stood);
+            }
+        }
+        for (pool, count) in &self.untold {
+            let of_pool = standing.untold.iter().filter(|(of, _)| of == pool);
+            let prior: Vec<_> = of_pool.map(|(_, stood)| Arc::clone(stood)).collect();
+            match prior.iter().find(|stood| stood.settings == count.settings) {
+                Some(stood) => count.succeed(stood),
+                None => count.copy_fullest(&prior),
             }
         }
     }

@@ -9,8 +9,8 @@
 //! decision. Every decision of the engine over worker lists passes
 //! there. A host that decides over rows of its own, by `Engine::decide`
 //! or `Engine::decide_pair`, has no request judged. This build runs an
-//! admission in an SMG gateway and in a host that links the library, and
-//! the standalone service refuses one that is on. An admission that
+//! admission in an SMG gateway, in the standalone service and in a host
+//! that links the library. An admission that
 //! keeps a booking, under `enforce` or under `log-only` at a `share`
 //! under 1, has its answer from the step that holds requests
 //! ([`super::hold`]). At an entry that issues no lease a pair under
@@ -33,7 +33,10 @@
 //! counts every band, and an admission with no line judges nothing
 //! more. A request that a limit in `enforce` has no room for is refused
 //! there: it charges no limit, neither its judge nor its hold is asked,
-//! and its decision is a shed under the limits' name. One byte of the
+//! and its decision is a shed under the limits' name. Where one pick
+//! decides a place but for such an admission, the placing call charges a
+//! plain request by the same step and picks its place with no request
+//! made ([`place`](super::place)). One byte of the
 //! document says whether an admission states a limit
 //! ([`InForce::charges`](super::document::InForce::charges)): a request
 //! under an admission of a document that states none tests that byte,
@@ -53,9 +56,11 @@
 //! of its host's channel ([`InProcess::admitted_loads`]), each send, by
 //! its dispatch's word ([`Engine::admit`]), and the upkeep, once a second
 //! ([`InProcess::admitted_swept`]). A host that runs no task of the engine
-//! has no entry to the first in this build: a line that reads a report
-//! takes none behind its list's first ask there, and its gate soon reads
-//! closed for the bands it holds.
+//! tells it each snapshot itself ([`InProcess::reported`]): the standalone
+//! service does, at each publication of its load monitor. Under a host
+//! that does neither, a line that reads a report takes none behind its
+//! list's first ask, and its gate soon reads closed for the bands it
+//! holds.
 //!
 //! [`Admitted::staffed`]: crate::engine::framework::admission::Admitted::staffed
 //! [`Engine::admit`]: crate::engine::Engine::admit
@@ -134,7 +139,8 @@ impl PoolMembers {
 /// same room. One that keeps a booking is not judged here: the
 /// answer is its lines, for the road that keeps the booking behind the
 /// decision ([`super::hold`]) or ends it where no lease is issued
-/// ([`pair_unleased`]). `None` for every other request: no
+/// ([`pair_unleased`]), or where no lease's word ends one yet: an encode
+/// request's ask ([`super::encode`]). `None` for every other request: no
 /// admission holds it ([`held_by`]), it is not its call's first decision,
 /// or it was judged here.
 ///
@@ -276,6 +282,11 @@ pub(super) fn pair(
 /// for a request that goes on. A limit counts a request of every band,
 /// whatever its lines answer.
 ///
+/// The admission's list says in one word whether a limit of it enforces
+/// ([`Admitted::limited_of`]), and the judge is handed that word. Under a
+/// list where none does it skips the walk of the limits that enforce: the
+/// request is charged limit by limit.
+///
 /// `body_tokens` is the size that the request's host states of its body,
 /// and a limit of tokens charges that word alone: here the placing call's
 /// own ([`body_tokens`](super::place::body_tokens)). Zero states none:
@@ -283,11 +294,12 @@ pub(super) fn pair(
 /// holds.
 ///
 /// It stands ahead of the judge and of the hold, at a request's first
-/// ask: a single request's ([`super::signals::decide`]), and a pair's in
-/// the one body every entry of a pair runs ahead of its decision
-/// ([`judged`]). `late` is the request as the engine's own call made it,
-/// and `pools` are the pools its plan books, a single request's one or
-/// a pair's two: a ticket bears them.
+/// ask: a single request's ([`super::signals::decide`]), a pair's in the
+/// one body every entry of a pair runs ahead of its decision
+/// ([`judged`]), and an encode request's in the ask every entry of its
+/// lists makes ([`super::encode`]). `late` is the request as the engine's
+/// own call made it, and `pools` are the pools its plan books, a single
+/// request's one or a pair's two: a ticket bears them.
 ///
 /// What it skips is said here, once, and no caller tests it. A retry: its
 /// first attempt was charged. A decision that a placing call makes again
@@ -315,6 +327,8 @@ pub(super) fn pair(
 ///
 /// Out of line and cold, as the judge is: a document that states no limit
 /// calls it nowhere.
+///
+/// [`Admitted::limited_of`]: crate::engine::framework::admission::Admitted::limited_of
 #[cold]
 #[inline(never)]
 pub(super) fn charge(
@@ -331,10 +345,7 @@ pub(super) fn charge(
     let engine = own.document.spec.engine();
     let admitted = engine.admitted()?;
     let at = engine.binding_position_of(facts, facts.phase)?;
-    let list = admitted.limits_of(at);
-    if list.is_empty() {
-        return None;
-    }
+    let (list, enforces) = admitted.limited_of(at)?;
     if let Some(ticket) = late.and_then(Made::ticket) {
         // The ticket's own turn: its request was charged when it took the
         // ticket, under the admission its document named then. Any other
@@ -344,7 +355,7 @@ pub(super) fn charge(
         }
     }
     let (tenant, now_micros) = (facts.tenant.hash, own.clock.micros(now));
-    let retry_after_secs = limits::judge(list, tenant, body_tokens, now_micros)?;
+    let retry_after_secs = limits::judge(list, enforces, tenant, body_tokens, now_micros)?;
     let generation = own.document.spec.generation();
     Some(limited(retry_after_secs, facts.seed, generation))
 }
@@ -483,9 +494,10 @@ impl InProcess {
     /// A load snapshot was published: each worker whose report is new in
     /// `loads` has its part restated in the lines that count it, and no
     /// other worker has. The engine's own task calls it at each snapshot
-    /// it takes of its host's channel, and nothing else does in this
-    /// build: a host that runs no such task feeds its lines no report. A
-    /// snapshot told twice restates nothing the second time.
+    /// it takes of its host's channel. A host that runs no such task
+    /// calls it at each snapshot it reads itself ([`Self::reported`]),
+    /// and one that does neither feeds its lines no report. A snapshot
+    /// told twice restates nothing the second time.
     ///
     /// A report may open room: each order of tickets is woken behind it,
     /// on the lines as the report left them.

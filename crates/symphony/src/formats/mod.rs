@@ -55,6 +55,7 @@ pub mod registry;
 pub mod ripple;
 pub mod sarashina;
 pub mod seed_oss;
+pub mod step5;
 pub mod steptml;
 pub mod xlam;
 pub mod zaya;
@@ -101,6 +102,7 @@ pub use registry::{for_model, for_model_shared, groups, table_for, table_for_car
 pub use ripple::ripple;
 pub use sarashina::sarashina;
 pub use seed_oss::seed_oss;
+pub use step5::step5;
 pub use steptml::steptml;
 pub use xlam::xlam;
 pub use zaya::zaya;

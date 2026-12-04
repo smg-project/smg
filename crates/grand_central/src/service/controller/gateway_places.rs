@@ -344,11 +344,11 @@ type Named = (GatewayId, usize);
 /// pays the join and a few entries written: nothing here walks the table.
 /// What a thread's table holds at the bound, in bytes: its entries, under
 /// 1 MiB; its vetoes at 40 bytes each, 10 MiB; and the value of each
-/// generation it names that fell since, under 1 KiB each and 3 MiB in
-/// all. A run costs the table no byte while the store publishes it, and a
-/// generation none while it stands. A run the store let go stays for as
-/// long as a join made under it: until that join's list is asked under a
-/// later run, or the join is let go.
+/// generation it names that fell since, under 1 KiB each and 3 MiB and
+/// 64 KiB in all. A run costs the table no byte while the store publishes
+/// it, and a generation none while it stands. A run the store let go stays
+/// for as long as a join made under it: until that join's list is asked
+/// under a later run, or the join is let go.
 #[derive(Debug, Default)]
 pub(crate) struct Joins {
     joins: FxHashMap<Named, Join>,

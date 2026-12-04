@@ -464,12 +464,6 @@ pub struct StageRegistry {
     /// a lent ring (`Self::stating_canary_places`, in a build with the
     /// `in-process` feature).
     states_canary_places: bool,
-    /// Whether the host's load reports restate an admission's lines. The
-    /// standalone controller's do not yet: its store runs the engine's
-    /// upkeep and no task of the engine, and that task alone tells the
-    /// lines a report. So an admission that is on is in no build of that
-    /// host.
-    restates_lines: bool,
     /// Whether the host counts an admission's limits. The standalone
     /// controller does not yet: its count is one counter for every
     /// gateway, charged at the ask it decides, and it stands with the
@@ -580,7 +574,6 @@ impl StageRegistry {
             follows_first_decisions: false,
             reads_holders_by_profile: false,
             states_canary_places: false,
-            restates_lines: true,
             counts_limits: true,
             reads_share: true,
             judge: None,
@@ -679,8 +672,10 @@ impl StageRegistry {
     /// The price of a word not kept: a request that comes with no ring is
     /// placed on the stage's own, which counts in blocks. Under a depth
     /// that holds no whole block it has no key, and the profile's next
-    /// stage places it. A controller keeps its own ring, and its catalog
-    /// does not say the word.
+    /// stage places it. A controller lends its lay of its gateways' ring
+    /// to a routing value's place alone, and to no head's: under the
+    /// prefix form it keeps its own ring, and its catalog does not say
+    /// the word.
     ///
     /// [`RequestFacts::ring`]: crate::engine::RequestFacts::ring
     /// [`RoutingSettings::policy_document_in`]: crate::document::RoutingSettings::policy_document_in
@@ -1043,6 +1038,14 @@ impl StageRegistry {
         self
     }
 
+    /// The catalog less that word, whatever it was handed: the standalone
+    /// controller's ([`Self::reading_holders_by_profile`]).
+    #[cfg(feature = "controller")]
+    pub(crate) fn reading_no_holders_by_profile(mut self) -> Self {
+        self.reads_holders_by_profile = false;
+        self
+    }
+
     /// Whether the host reads who holds a prompt by each profile's own
     /// rows.
     pub(crate) fn reads_holders_by_profile(&self) -> bool {
@@ -1117,21 +1120,6 @@ impl StageRegistry {
     /// first decision.
     pub(crate) fn follows_first_decisions(&self) -> bool {
         self.follows_first_decisions
-    }
-
-    /// The catalog of a host whose load reports restate no admission's
-    /// lines, as the standalone controller's do not yet: the validator
-    /// refuses through it an admission that is on, by the admission's
-    /// path.
-    #[cfg(any(test, feature = "controller"))]
-    pub(crate) fn without_restated_lines(mut self) -> Self {
-        self.restates_lines = false;
-        self
-    }
-
-    /// Whether the host's load reports restate an admission's lines.
-    pub(crate) fn restates_lines(&self) -> bool {
-        self.restates_lines
     }
 
     /// The catalog of a host that counts no admission's limits, as the
@@ -1477,7 +1465,6 @@ impl fmt::Debug for StageRegistry {
             .field("follows_first_decisions", &self.follows_first_decisions)
             .field("reads_holders_by_profile", &self.reads_holders_by_profile)
             .field("states_canary_places", &self.states_canary_places)
-            .field("restates_lines", &self.restates_lines)
             .field("counts_limits", &self.counts_limits)
             .field("reads_share", &self.reads_share)
             .field("judged", &self.judge.is_some())

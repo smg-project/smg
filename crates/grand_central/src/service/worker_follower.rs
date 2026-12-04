@@ -736,7 +736,10 @@ async fn kept<G: Generation>(
 /// ([`next_lifting`](crate::service::watcher::WatchStream::next_lifting)):
 /// where the host says its breaker vetoes over the link, the veto of a
 /// worker whose breaker lets a request through again is lifted behind the
-/// lay of that worker's event, or of a snapshot's last page.
+/// lay of that worker's event, or of a snapshot's last page. Behind the
+/// same lay the link is told the key of each row that entered the list or
+/// left it: its next hello states that key beside the worker of a lease
+/// and of a pin.
 async fn follow<G: Generation>(
     link: &Link,
     watcher: &mut Watcher<G>,

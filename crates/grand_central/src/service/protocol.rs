@@ -35,10 +35,15 @@ pub const PROTOCOL_VERSION: u32 = 3;
 /// and upgrades first.
 pub const PROTOCOL_FLOOR: u32 = PROTOCOL_VERSION - 1;
 
-/// The first protocol version whose gateways hold requests: a session
-/// that speaks it takes a queue ticket. A controller issues no ticket over
-/// an older session, and sheds the request where it would hold it.
-#[cfg(feature = "controller")]
+/// The first protocol version whose gateways hold requests: over a
+/// session that speaks it, an ask that says its host holds requests
+/// takes a queue ticket (`DecideRequest.holds_requests`). A controller
+/// issues no ticket over an older session, and sheds the request where
+/// it would hold it. A host states the ticket of a request it asks again
+/// over such a session alone. The field and the version both stand: the
+/// field is its host's word, and the version keeps a ticket's frames off
+/// a session that never agreed to them.
+#[cfg(any(feature = "follower", feature = "controller"))]
 pub(crate) const TAKES_TICKETS: u32 = 3;
 
 /// The metadata entry a caller states its name in, on a listener that takes

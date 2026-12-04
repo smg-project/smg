@@ -373,12 +373,14 @@ impl Step3VLProcessor {
         let (width, height) = rgb.dimensions();
         if (width, height) == (side, side) {
             let (pixels, _) = transforms::rgb_pixels(rgb).as_chunks::<3>();
+            // Eight pixels a step: a plane's walk looks up eight bytes
+            // between two tests of its end, and an array a step keeps the
+            // extend trusted, so every float is still written once.
+            let (eights, rest) = pixels.as_chunks::<8>();
             for (channel, table) in self.table.iter().enumerate() {
-                planes.extend(
-                    pixels
-                        .iter()
-                        .map(|pixel| table[usize::from(pixel[channel])]),
-                );
+                let value = |pixel: [u8; 3]| table[usize::from(pixel[channel])];
+                planes.extend(eights.iter().flat_map(|eight| eight.map(value)));
+                planes.extend(rest.iter().map(|&pixel| value(pixel)));
             }
         } else {
             let resized = transforms::resize_bilinear_torch_aa_normalized(
@@ -804,6 +806,36 @@ mod tests {
             out.model_specific.get(PATCH_NEWLINE_MASK),
             Some(ModelSpecificValue::IntTensor { data, shape }) if data == &[0, 0] && shape == &[2]
         ));
+    }
+
+    /// An image already of the square's side is appended as its bytes
+    /// through the table, the red plane, then the green, then the blue,
+    /// whether its pixels fill whole groups of eight or leave up to seven
+    /// past the last group.
+    #[test]
+    fn an_image_of_the_side_appends_its_bytes_through_the_table() {
+        let processor = Step3VLProcessor::new();
+        for side in 1..=9_u32 {
+            let bytes: Vec<u8> = (0..3 * side * side).map(|i| (i * 37 % 256) as u8).collect();
+            let rgb = RgbImage::from_raw(side, side, bytes.clone()).unwrap();
+            let mut planes = vec![-1.0];
+            processor
+                .normalized_square(&rgb, side, &mut planes)
+                .unwrap();
+            let pixels = (side * side) as usize;
+            assert_eq!(planes.len(), 1 + 3 * pixels, "side {side}");
+            assert_eq!(planes[0], -1.0, "side {side}");
+            for channel in 0..3 {
+                for pixel in 0..pixels {
+                    let byte = bytes[3 * pixel + channel];
+                    assert_eq!(
+                        planes[1 + channel * pixels + pixel].to_bits(),
+                        processor.table[channel][usize::from(byte)].to_bits(),
+                        "side {side}, channel {channel}, pixel {pixel}"
+                    );
+                }
+            }
+        }
     }
 
     /// Two images of a batch stack their views and lay their crops back to

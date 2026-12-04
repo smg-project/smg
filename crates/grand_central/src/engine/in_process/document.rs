@@ -162,6 +162,20 @@ pub(in crate::engine) struct InForce {
     /// a list's bare word asks of its document too: the draw names no
     /// holder.
     pub(super) drawn_by_request: bool,
+    /// Whether the place that call asks first ([`SingleFirst::Place`]) is
+    /// picked under the binding a request's own facts find: a binding of
+    /// the document states a fact of the request in its `match`, and one
+    /// pick decides every single place but for its match
+    /// ([`Engine::singles_alone_by_request`](crate::engine::Engine::singles_alone_by_request)).
+    /// Read once, here. The call reads it behind a list's word that names
+    /// no pick: a model one binding takes whole is picked by its list's
+    /// word, as under any document that asks a place first. The
+    /// document's view shows no header, so the facts that find a binding
+    /// are a request's own, with no list of headers made. And no binding
+    /// names a source of a routing value
+    /// ([`AppliedSpec::names_key_source`]): the placement of a request
+    /// made names the request's key, and a pick's names none.
+    pub(super) picked_by_request: bool,
     /// The profiles' labels, by their positions in the document
     /// ([`Self::label_at`]): a labelled model's policy, and any other
     /// profile's name ([`labels::of`]), as strings that live as long as
@@ -204,6 +218,29 @@ pub(in crate::engine) struct InForce {
     /// once, here: under any other document a request made pays one test
     /// of this word.
     pub(super) picks_labelled: bool,
+    /// Whether one pick decides a charged place of the document for a
+    /// request the engine's own call states
+    /// ([`single::charged`](super::single::charged)): a single place
+    /// where nothing but the charge of its binding's admission stands in
+    /// the way, which states a limit and no pressure line
+    /// ([`Engine::picks_charged`](crate::engine::Engine::picks_charged)),
+    /// under a document that takes no word on a lease and keeps no sample
+    /// ([`Self::leases_or_samples`]), as a pick leaves no record. Read
+    /// once, here: the call that asks a request's place first reads it
+    /// behind a pick that named none, the decision's pass reads it for a
+    /// request whose list's word names such a place, and no other request
+    /// pays for it.
+    pub(super) picks_charged: bool,
+    /// Whether the draw that the call asks first ([`SingleFirst::Drawn`])
+    /// charges a request of a place of the document ahead of it: a single
+    /// place where nothing but the charge of its binding's admission
+    /// stands between it and its picker's draw of two rows, which states
+    /// a limit and no pressure line
+    /// ([`Engine::draws_charged`](crate::engine::Engine::draws_charged)).
+    /// Read once, here: the call reads it behind a list's word that names
+    /// no profile for the request's model, where a request ends at a
+    /// whole decision under any other document.
+    pub(super) draws_charged: bool,
     /// Whether a made single request is asked a word ahead of its
     /// decision: a stage of the document reads a named signal
     /// ([`Self::signals`]), a binding of it holds its workers to labels
@@ -383,11 +420,16 @@ pub(super) enum SingleFirst {
     /// The request's place, ahead of the request's maker. One pick decides
     /// every single place the document names
     /// ([`Engine::singles_alone`](crate::engine::Engine::singles_alone)),
+    /// or decides each for the requests its binding takes, under a match
+    /// by a fact of the request ([`InForce::picked_by_request`]),
     /// and the pick is the whole of what the document asks of a plain
     /// request ([`InForce::leases_or_samples`]). So nothing of such a
     /// request is built for its pick. A request that is not plain, or that
     /// states a route's rule, is asked a decision, and so is one whose
-    /// pick keeps nobody, behind that pick.
+    /// pick keeps nobody, behind that pick. A place that one pick decides
+    /// but for the charge of its binding's admission counts as one: its
+    /// request is charged and picked behind the pick ahead, which names
+    /// no place of it ([`InForce::picks_charged`]).
     Place,
     /// The worker the request names: a binding of the document names a
     /// target source ([`AppliedSpec::names_target`]), and the request's
@@ -424,7 +466,9 @@ pub(super) enum SingleFirst {
     /// a match by a fact of the request those facts state what a match
     /// reads too, and that decision finds the request's binding by them.
     /// A request that is not plain, or that states a route's rule, is
-    /// asked a decision.
+    /// asked a decision. A place that draw decides but for the charge of
+    /// its binding's admission counts as one: its request is charged
+    /// ahead of its draw ([`InForce::draws_charged`]).
     Drawn,
 }
 
@@ -526,9 +570,21 @@ impl InForce {
             && engine.singles_drawn_by_request()
             && spec.view_headers().next().is_none()
             && !super::singles_read_holders(&spec);
+        // Under a match by the request one pick decides each single place
+        // for the requests its binding takes, and the pick is the whole of
+        // what the document asks of a plain request, as under a document
+        // that asks a place first with no match. What finds a binding is
+        // stated with no request made where the view shows no header.
+        // And no binding names a source of a routing value: a request
+        // made states its key, which its placement names, and a pick
+        // names none.
+        let picked_by_request = !leases_or_samples
+            && engine.singles_alone_by_request()
+            && spec.view_headers().next().is_none()
+            && !spec.names_key_source();
         let single_first = if spec.names_target() {
             SingleFirst::Target
-        } else if !leases_or_samples && engine.singles_alone() {
+        } else if picked_by_request || (!leases_or_samples && engine.singles_alone()) {
             SingleFirst::Place
         } else if draws && (engine.singles_drawn() || drawn_by_request) {
             SingleFirst::Drawn
@@ -540,6 +596,15 @@ impl InForce {
         } else {
             SingleFirst::Decision
         };
+        // The call's draw asks a request's own facts ahead of a charged
+        // draw, and a draw under the binding they find charges nothing.
+        // So the two words never both hold: a document that draws by the
+        // request names no place whose draw is charged
+        // (`Engine::singles_drawn_by_request`).
+        debug_assert!(
+            !(drawn_by_request && engine.draws_charged()),
+            "a document that draws by the request names no charged draw"
+        );
         Self {
             hears,
             hears_beside_table,
@@ -547,11 +612,14 @@ impl InForce {
             owes_sends_alone,
             single_first,
             drawn_by_request,
+            picked_by_request,
             labels: labels::of(&spec),
             signals: needs.signal_cells,
             labels_road: holds_labels || admits,
             holds_labels,
             picks_labelled: !leases_or_samples && engine.picks_labelled(),
+            picks_charged: !leases_or_samples && engine.picks_charged(),
+            draws_charged: single_first == SingleFirst::Drawn && engine.draws_charged(),
             asks_ahead: needs.signal_cells || holds_labels || admits,
             keepers_read_signals: engine.keepers_read_signals(),
             reads_loads: needs.loads || needs.signal_cells,

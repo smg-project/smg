@@ -519,8 +519,7 @@ It states the wait left to the first ticket.
 A request that is held again with its ticket as issued would wait the admission's whole wait again.
 A hold that is dropped while it keeps a ticket gives the ticket up, the one whose turn came too.
 
-`Unplaced::Held` names a ticket that this engine's own admission issued.
-A queue that a controller answers still reads `Unplaced::Queued`.
+`Unplaced::Held` names a ticket of this engine's own admission, or of its controller.
 A ticket that is on file no more has its turn at once, and giving it up twice is safe.
 A ticket handed back with a request of another model is given up, and that request is judged as a new one.
 
@@ -533,6 +532,11 @@ A request whose admission a later spec renamed or replaced passes at its turn wi
 
 A ticket whose turn is never asked ends five seconds behind its turn or, with no turn, behind its longest wait.
 Until then a waiting ticket counts toward `queue_size`, and a turned one keeps the part its turn booked: `InProcess::give_up` is the host's word for it.
+
+Under a controller the same word promises the same four steps.
+`Asked::place` answers `Unplaced::Held` with the ticket the controller queued the request under, and the asked call places the request again.
+The controller tells the turn, and the longest wait runs on the host's clock.
+A host that does not say the word is issued no ticket: its controller sheds the request where it would hold it, under `admission`, with a retry hint.
 
 A request that passes books its part on the admission's lines until its send is counted.
 The words of its lease end the booking: `Placement::sent`, a release and the placement's drop.

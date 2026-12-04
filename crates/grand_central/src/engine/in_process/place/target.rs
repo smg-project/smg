@@ -354,7 +354,7 @@ pub(super) fn single<'a>(
     call.admitted = Some(vec![place]);
     // The call's one decision: behind a worker it cannot send to, no
     // second one is made.
-    call.spent = ASKS - 1;
+    call.spent.set(ASKS - 1);
     held(super::single(engine, request, Some(list), &mut call), None)
 }
 
@@ -1163,7 +1163,7 @@ fn decode_alone<'a>(
     let stated = lists.prefill_places;
     hold_to_rule(request, Some(lists.prefill), stated, &mut prefills)?;
     if prefills.is_some() {
-        call.spent = 1;
+        call.spent.set(1);
     }
     // A text that is no number reaches no decode, where a decision counts.
     call.named_decode = Some(named.unwrap_or(u32::MAX));

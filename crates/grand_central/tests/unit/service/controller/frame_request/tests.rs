@@ -27,6 +27,7 @@ use crate::{
         },
         PairAdmission, PairLists,
     },
+    policies::consistent_hashing::LentRing,
     service::{
         controller::wire::{
             tests::{full, kept, made},
@@ -368,6 +369,55 @@ fn a_request_made_with_no_key_states_neither_of_its_frames_keys() {
     assert_eq!((bare.model, bare.seed), (keyed.model, keyed.seed));
     assert_eq!((bare.tenant, bare.headers), (keyed.tenant, keyed.headers));
     assert_eq!(bare.block_hashes, keyed.block_hashes);
+}
+
+/// A maker lent its replica's ring states the ring and the places its
+/// frame states on it, the two together and in the one list both sides of
+/// a pair read. A maker lent none states neither, whatever its frame
+/// states. Neither does one that makes its request with no key: the place
+/// is its key's.
+#[test]
+fn a_request_lent_a_ring_states_its_frames_places_beside_it() {
+    /// A ring of no worker.
+    #[derive(Debug)]
+    struct Lender;
+
+    impl LentRing for Lender {
+        fn position(&self, _: &str) -> u64 {
+            0
+        }
+
+        fn walk(&self, _: u64, _: &mut dyn FnMut(&str) -> bool) {}
+    }
+
+    let spec = applied(&preset("random"));
+    let frame = Checked::new(full()).expect("a frame the record holds");
+    assert_eq!(frame.ring_places(), [30, 31], "the full frame's places");
+    let mut buffers = Lists::default();
+    let lists = buffers.of(&frame);
+    let maker = FrameRequest::new(&frame, &lists, LEFT, WorkerLists::None);
+    let bare = maker.make(&spec).facts;
+    assert!(bare.ring.is_none(), "a maker lent no ring");
+    assert!(bare.ring_positions.is_empty());
+
+    let ring = Lender;
+    let lent = maker.lending(Some(&ring));
+    let stated = lent.make(&spec).facts;
+    assert!(stated.ring.is_some());
+    assert_eq!(stated.ring_positions, [30, 31]);
+    assert!(
+        stated.decode_ring_positions.is_none(),
+        "one list, both sides'"
+    );
+    // Every other fact is the frame's.
+    assert_eq!((stated.model, stated.seed), (bare.model, bare.seed));
+    assert_eq!(stated.client_key, bare.client_key);
+    assert_eq!(stated.session_key, bare.session_key);
+
+    let unkeyed = lent.unkeyed();
+    let keyless = unkeyed.make(&spec).facts;
+    assert!(keyless.ring.is_none(), "no key, no place");
+    assert!(keyless.ring_positions.is_empty());
 }
 
 /// A decider reads frame after frame onto the same buffers: a later frame's

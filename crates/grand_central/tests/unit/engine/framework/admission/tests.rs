@@ -29,7 +29,7 @@ use crate::{
     stages::cost_terms::{Coefficients, CostTerm, LoadField},
     tracking::{
         dispatch_credit::{DispatchCredit, SentSettings},
-        lease::{Lease, Side},
+        lease::{Lease, Membership, Side},
     },
 };
 
@@ -60,6 +60,7 @@ fn line(terms: &[(CostTerm, f64)], capacity: f64, sent: Option<&Arc<DispatchCred
         bound: capacity,
         reopen: 0.5,
         sent: sent.cloned(),
+        untold: None,
         signals: Box::default(),
         capacity: None,
     }
@@ -81,8 +82,15 @@ fn list(from: usize, workers: usize) -> Arc<[Arc<dyn Worker>]> {
 }
 
 fn room(rules: Vec<LineRule>, workers: usize) -> Room {
+    room_of(|_| rules, workers)
+}
+
+/// [`room`] whose rules are made over the admissions as they stand: a rule
+/// that reads the admissions' own count of sends asks them for it.
+fn room_of(rules: impl FnOnce(&mut Admitted) -> Vec<LineRule>, workers: usize) -> Room {
     let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
     let mut admitted = Admitted::new(1, max_age);
+    let rules = rules(&mut admitted);
     admitted.admit("batch", (i32::MIN, -1), rules, LOG_ONLY, [0]);
     let lines = admitted.lines(0, MODEL).expect("the admission is on");
     let workers = list(0, workers);
@@ -160,6 +168,47 @@ impl Room {
         };
         self.admitted.sent(self.ids[worker], 0, part);
     }
+
+    /// One send of `tokens` tokens to `worker` that no count of sends
+    /// takes, told to the admissions' own count and then to the lines, as
+    /// the engine tells the dispatch of a pick its sessions rule keeps
+    /// from the profile.
+    fn send_untold(&self, worker: usize, tokens: u32, at: Instant) {
+        let lease = Lease {
+            issued_micros: self.clock.micros(at),
+            tokens,
+            ..Lease::default()
+        };
+        let target = Target {
+            id: self.ids[worker],
+            ..Target::default()
+        };
+        self.admitted
+            .dispatched_untold(&lease, &target, Side::Single, 0, &|| true);
+        let part = Part {
+            requests: 1,
+            tokens,
+        };
+        self.admitted.sent(self.ids[worker], 0, part);
+    }
+}
+
+/// A room of one line over `terms` that reads `tally`, its side's count of
+/// sends, and the admissions' own count beside it.
+fn keeping(
+    terms: &[(CostTerm, f64)],
+    capacity: f64,
+    tally: &Arc<DispatchCredit>,
+    workers: usize,
+) -> Room {
+    let rules = |admitted: &mut Admitted| {
+        let untold = Some(admitted.untold_count(0, tally));
+        vec![LineRule {
+            untold,
+            ..line(terms, capacity, Some(tally))
+        }]
+    };
+    room_of(rules, workers)
 }
 
 /// A request of `priority` at its call's first decision.
@@ -1387,4 +1436,89 @@ fn lines_no_request_asked_say_once_a_pass_that_no_list_stands() {
     assert!(!room.lines.unlisted(), "the word of lines not asked ended");
     room.admitted.swept(&room.clock, start);
     assert!(!room.lines.unlisted(), "the pool never asked says none");
+}
+
+/// A send that no count of sends takes, of a pick its sessions rule keeps
+/// from the profile, is in its line from its dispatch on and behind each
+/// restate: the admissions' own count states it there. It stands beside a
+/// send its side's count holds, in one sum. A report sampled behind the
+/// two ends both.
+#[test]
+fn a_send_kept_from_its_profile_counts_until_the_report_that_states_it() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let terms = [(CostTerm::SentRequests, 1.0), (CostTerm::SentTokens, 0.5)];
+    let room = keeping(&terms, 1000.0, &tally, 1);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    let sent = start + Duration::from_secs(1);
+    room.send_untold(0, 300, sent);
+    assert_eq!(
+        room.first().0,
+        151.0,
+        "one request and 300 tokens, with no restate"
+    );
+    let facts = RequestFacts::default();
+    assert!(!tally.pass(&facts).holds_any(), "no count of sends took it");
+    // Each restate reads the send in the admissions' own count: once.
+    room.admitted.swept(&room.clock, sent);
+    assert_eq!(room.first().0, 151.0, "behind a restate");
+    room.admitted
+        .swept(&room.clock, sent + Duration::from_millis(500));
+    assert_eq!(room.first().0, 151.0, "and behind the next");
+    // A send its stages hear stands beside it, in its side's count.
+    room.send(&tally, 0, 100, sent);
+    room.admitted
+        .swept(&room.clock, sent + Duration::from_millis(600));
+    assert_eq!(room.first().0, 202.0, "the two counts, one sum");
+    // A report sampled behind both states them: each count lets go.
+    let reported = sent + Duration::from_secs(1);
+    let loads = room.loads(&[(0, 0)], reported);
+    room.admitted.reported(&loads, &room.clock, reported);
+    assert_eq!(room.first().0, 0.0, "ended by the report");
+}
+
+/// A later engine goes on from the admissions' own count of sends: a send
+/// the standing engine counted there is in the later one's line at its
+/// first restate. So under the same two settings, by the standing count's
+/// entries, and under two others, by a copy of the sends that stand.
+#[test]
+fn a_later_engine_goes_on_from_the_admissions_own_count_of_sends() {
+    let terms = [(CostTerm::SentRequests, 1.0)];
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let standing = keeping(&terms, 4.0, &tally, 1);
+    let start = Instant::now();
+    standing.staffed(&standing.loads(&[(0, 0)], start), start);
+    let sent = start + Duration::from_secs(1);
+    standing.send_untold(0, 0, sent);
+    let limited = SentSettings {
+        ttl_ms: Some(9_000),
+        ..SentSettings::default()
+    };
+    for settings in [SentSettings::default(), limited] {
+        let tally = Arc::new(DispatchCredit::new(settings));
+        let later = keeping(&terms, 4.0, &tally, 1);
+        later.admitted.succeed(&standing.admitted);
+        later.staffed(&later.loads(&[(0, 0)], start), sent);
+        assert_eq!(later.first().0, 1.0, "{settings:?}");
+    }
+}
+
+/// A worker that leaves takes its sends out of the admissions' own count,
+/// as out of a count of sends: that count hears the change of membership,
+/// and the line's next restate reads the worker's row empty.
+#[test]
+fn a_worker_that_leaves_takes_its_sends_out_of_the_admissions_own_count() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let room = keeping(&[(CostTerm::SentRequests, 1.0)], 4.0, &tally, 2);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0), (1, 0)], start), start);
+    let sent = start + Duration::from_secs(1);
+    room.send_untold(0, 0, sent);
+    room.send_untold(1, 0, sent);
+    room.admitted.swept(&room.clock, sent);
+    assert_eq!(room.first().0, 2.0, "a send to each worker");
+    room.admitted.membership(&Membership::Removed(room.ids[0]));
+    room.admitted
+        .swept(&room.clock, sent + Duration::from_millis(100));
+    assert_eq!(room.first().0, 1.0, "the leaver's send left with its row");
 }

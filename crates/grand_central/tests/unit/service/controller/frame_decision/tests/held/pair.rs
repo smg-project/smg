@@ -6,6 +6,8 @@
 
 use super::*;
 
+mod kept;
+
 /// A preset whose profile takes turns: a side under it reads no number.
 const TURNS: &str = "round_robin";
 
@@ -57,6 +59,7 @@ fn pair_frame(n: u8, later: bool) -> proto::DecideRequest {
     let mut frame = at_prefill(n, WireModes::NONE, None);
     frame.facts.as_mut().expect("the frame's facts").priority = -100;
     frame.decode_later = later;
+    frame.holds_requests = true;
     frame
 }
 

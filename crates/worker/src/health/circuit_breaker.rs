@@ -229,14 +229,7 @@ impl CircuitBreaker {
         } else {
             self.record_failure();
         }
-
-        let outcome_str = if success {
-            metrics_labels::CB_SUCCESS
-        } else {
-            metrics_labels::CB_FAILURE
-        };
-        Metrics::record_worker_cb_outcome(&self.metrics, outcome_str);
-        self.publish_gauge_metrics();
+        self.publish_outcome(success);
     }
 
     /// Record a successful request
@@ -382,13 +375,7 @@ impl CircuitBreaker {
                 self.entered(CircuitState::Closed, CircuitState::Open, None);
             }
         }
-        let outcome = if success {
-            metrics_labels::CB_SUCCESS
-        } else {
-            metrics_labels::CB_FAILURE
-        };
-        Metrics::record_worker_cb_outcome(&self.metrics, outcome);
-        self.publish_gauge_metrics();
+        self.publish_outcome(success);
         true
     }
 
@@ -580,6 +567,22 @@ impl CircuitBreaker {
     fn publish_gauge_metrics(&self) {
         Metrics::set_worker_cb_consecutive_failures(&self.metrics, self.consecutive_failures());
         Metrics::set_worker_cb_consecutive_successes(&self.metrics, self.consecutive_successes());
+    }
+
+    /// The metrics of a recorded outcome: the outcome and the two counts
+    /// it left, written together.
+    fn publish_outcome(&self, success: bool) {
+        let outcome = if success {
+            metrics_labels::CB_SUCCESS
+        } else {
+            metrics_labels::CB_FAILURE
+        };
+        Metrics::record_worker_cb_outcome_and_counts(
+            &self.metrics,
+            outcome,
+            self.consecutive_failures(),
+            self.consecutive_successes(),
+        );
     }
 }
 

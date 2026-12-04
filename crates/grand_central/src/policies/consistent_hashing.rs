@@ -869,8 +869,8 @@ impl ConsistentHash {
     /// the ring's order, the first at `1.0` and each next one a step below,
     /// at most [`MAX_TARGETS`] of them, and the first of them is the
     /// place's owner: the worker the bound tests is the one that leads the
-    /// ranking. A worker the ring names is the survivor that carries its
-    /// address's id ([`survivor_at`]).
+    /// ranking. A worker the ring names is the survivor that carries the
+    /// id its walk answers ([`survivor_at`]).
     ///
     /// A ring that reaches no survivor holds no worker yet, or is of
     /// another membership than the rows. Under the plain ring a place's
@@ -968,7 +968,7 @@ impl ConsistentHash {
 /// ([`ConsistentHash::lent`]).
 type Lent<'a> = (&'a dyn LentRing, u64, &'a [u64]);
 
-/// The survivor a lent ring names by its address's `id`
+/// The survivor a lent ring's walk names by `id`
 /// ([`LentRing::walk_ids`]), by its place among `kept`: the last of them
 /// whose row carries the id, `None` where none does.
 fn survivor_at(id: WorkerId, candidates: &[Candidate], kept: &[u32]) -> Option<usize> {

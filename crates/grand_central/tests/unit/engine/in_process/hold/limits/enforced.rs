@@ -24,8 +24,8 @@ fn enforcing(document: PolicySpec, lines: Value, queue_size: u16, requests: u32)
     document
 }
 
-/// What the one limit of the admission `batch` counted under the document
-/// `engine` runs: the requests it passed, and those it refused.
+/// What the one limit of the one admission that is on counted under the
+/// document `engine` runs: the requests it passed, and those it refused.
 fn judged(engine: &InProcess) -> (u64, u64) {
     let document = engine.in_force();
     let admitted = document.spec.engine().admitted();
@@ -330,4 +330,53 @@ fn a_pair_a_controller_asks_for_over_a_budget_takes_no_ticket() {
     let held = counted(engine, AdmissionResult::Held);
     assert_eq!(held, 1, "the hold was asked of no second pair");
     drop(fitted);
+}
+
+/// A ticket that still waits when an apply names its admission otherwise
+/// is turned by that apply, with nothing booked: no admission of its name
+/// is left to hold it. That turn is its request's own as well. The request
+/// was charged when it took the ticket, so the renamed admission's limit
+/// charges it nothing, and a spent budget does not refuse it.
+#[tokio::test]
+async fn a_ticket_that_waits_through_an_apply_that_renames_the_admission_is_charged_once() {
+    // Two workers of one send each: the line's limit is two. The budget is
+    // three requests a minute.
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let engine = hosted(&enforcing(stock("round_robin"), lines.clone(), 4, 3));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        let request = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    let fitted: Vec<_> = (0..2).map(|_| place(-100, None).expect("room")).collect();
+    let waits = place(-100, None).map(|_| ());
+    let Err(Unplaced::Held(ticket)) = waits else {
+        panic!("the line is full: {waits:?}");
+    };
+    assert_eq!(judged(engine), (3, 0), "charged where it took its ticket");
+
+    // The line is still full and the ticket waits. The later spec names
+    // the admission otherwise, with a budget of one request a minute, which
+    // a request of a band it does not hold spends.
+    let mut next = enforcing(stock("round_robin"), lines, 4, 1);
+    next.generation = 2;
+    let admission = next.admissions.remove("batch").expect("the admission");
+    next.admissions.insert("bulk".to_owned(), admission);
+    next.bindings[0].admission = Some(BindingAdmission::Named("bulk".to_owned()));
+    engine
+        .apply(validated(&next))
+        .expect("a number above the standing");
+    let turned = tokio::time::timeout(std::time::Duration::from_secs(5), engine.turn(ticket));
+    assert_eq!(turned.await.ok(), Some(Turn::Now), "the apply turned it");
+    let unheld = place(0, None).expect("a band the admission does not hold");
+    assert_eq!(
+        judged(engine),
+        (1, 0),
+        "the renamed admission's budget is spent"
+    );
+
+    let placed = place(-100, Some(ticket)).expect("its turn came, and no limit refuses it");
+    assert_eq!(judged(engine), (1, 0), "its turn is charged nowhere again");
+    drop((fitted, unheld, placed));
 }

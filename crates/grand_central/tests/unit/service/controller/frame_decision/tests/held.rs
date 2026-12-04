@@ -50,11 +50,13 @@ fn bed_of(document: AppliedSpec) -> (Arc<MemoryStore>, Arc<Objects<Members>>) {
     (store, objects)
 }
 
-/// The frame of request `id` in the band -100, which states `ticket`.
+/// The frame of request `id` in the band -100, which states `ticket`
+/// and says that its host holds requests.
 fn frame_of(id: u8, ticket: Option<u64>) -> proto::DecideRequest {
     let mut frame = frame_for(BOOKED, id, u64::from(id));
     frame.facts.as_mut().expect("the frame's facts").priority = -100;
     frame.ticket = ticket;
+    frame.holds_requests = true;
     frame
 }
 
@@ -137,6 +139,34 @@ fn a_frame_of_a_session_that_takes_no_ticket_is_shed_where_it_would_be_held() {
     assert_eq!(shed_of(&asked(&bed, (4, GATEWAY), None, true)), shed);
     let stating = asked(&bed, (5, OTHER), Some(ticket), true);
     assert_eq!(shed_of(&stating), shed, "its ticket is not read");
+}
+
+/// A controller issues a ticket to a frame that says its host holds
+/// requests, and to no other. A frame that does not say so is shed where
+/// it would be held, under the admission's name, as at the cap, over a
+/// session that takes tickets too. No ticket is filed for it: the next
+/// frame that says the word takes the number behind the last one. The
+/// ticket such a frame states is not read, and one that fits is placed.
+#[test]
+fn a_frame_that_states_no_hold_is_shed_where_it_would_be_held() {
+    let bed = holding();
+    let unheld = |id: u8, ticket: Option<u64>| {
+        let mut frame = frame_of(id, ticket);
+        frame.holds_requests = false;
+        answered(&bed, frame, GATEWAY, false)
+    };
+    let fits = unheld(1, None);
+    assert!(fits.pick().is_some(), "{fits:?}");
+    let fits = asked(&bed, (2, OTHER), None, false);
+    assert!(fits.pick().is_some(), "{fits:?}");
+    let ticket = ticket_of(&asked(&bed, (3, OTHER), None, false));
+
+    let shed = Some((ShedReason::FlowLimit, ADMISSION));
+    assert_eq!(shed_of(&unheld(4, None)), shed);
+    let stating = unheld(5, Some(ticket));
+    assert_eq!(shed_of(&stating), shed, "its ticket is not read");
+    let next = ticket_of(&asked(&bed, (6, GATEWAY), None, false));
+    assert_eq!(next, ticket + 1, "no ticket was filed for either");
 }
 
 /// A frame that names its worker is held at its gateway's word on each

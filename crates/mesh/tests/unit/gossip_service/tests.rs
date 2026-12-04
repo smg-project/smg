@@ -333,3 +333,106 @@ async fn a_ping_req_for_an_address_no_member_holds_dials_nothing() {
     }
     assert_eq!(accepted.load(Ordering::SeqCst), 0);
 }
+
+/// A peer's table that names this node at a later version leaves the status
+/// and address of this node's own entry as they stand and raises its version
+/// one past the peer's; another member of the same table is still taken.
+#[test]
+fn a_peer_table_leaves_the_status_and_address_of_this_node_as_they_stand() {
+    use std::{collections::BTreeMap, sync::Arc};
+
+    use parking_lot::RwLock;
+
+    use super::{ClusterState, GossipService, NodeState, NodeStatus};
+
+    let address: SocketAddr = "127.0.0.1:39527".parse().unwrap();
+    let own = NodeState {
+        name: "node-a".to_string(),
+        address: address.to_string(),
+        status: NodeStatus::Alive as i32,
+        version: 1,
+        ..Default::default()
+    };
+    let state: ClusterState = Arc::new(RwLock::new(BTreeMap::from([(own.name.clone(), own)])));
+    let service = GossipService::new(Arc::clone(&state), address, address, "node-a");
+
+    let updated = service.merge_state(vec![
+        NodeState {
+            name: "node-a".to_string(),
+            address: "127.0.0.1:1".to_string(),
+            status: NodeStatus::Leaving as i32,
+            version: 7,
+            ..Default::default()
+        },
+        NodeState {
+            name: "node-b".to_string(),
+            address: "127.0.0.1:39528".to_string(),
+            status: NodeStatus::Alive as i32,
+            version: 1,
+            ..Default::default()
+        },
+    ]);
+
+    assert!(updated, "the other member joins");
+    let table = state.read();
+    let entry = &table["node-a"];
+    assert_eq!(
+        (entry.status, entry.version, entry.address.as_str()),
+        (NodeStatus::Alive as i32, 8, "127.0.0.1:39527")
+    );
+    assert!(table.contains_key("node-b"));
+}
+
+/// A node a peer suspected once answers with its own entry one version past
+/// the peer's, so the peer holds it `Alive` again, and its leave goes out
+/// above that version too, so the peer takes its `Leaving`.
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_suspected_this_node_takes_its_entry_and_its_leave() {
+    use std::sync::Arc;
+
+    use super::{GossipService, NodeState, NodeStatus};
+
+    let address: SocketAddr = "127.0.0.1:39529".parse().unwrap();
+    let peer_address: SocketAddr = "127.0.0.1:39530".parse().unwrap();
+    let (_node_server, node) =
+        MeshServerBuilder::new("node-a".to_string(), address, address, Vec::new()).build();
+    let (_peer_server, peer) =
+        MeshServerBuilder::new("node-b".to_string(), peer_address, peer_address, Vec::new())
+            .build();
+    let node_service = GossipService::new(Arc::clone(&node.state), address, address, "node-a");
+    let peer_service = GossipService::new(
+        Arc::clone(&peer.state),
+        peer_address,
+        peer_address,
+        "node-b",
+    );
+
+    // One failed probe: the peer holds node-a `Suspected` one version up, and
+    // node-a takes a table of the peer that says so.
+    let suspected = NodeState {
+        name: "node-a".to_string(),
+        address: address.to_string(),
+        status: NodeStatus::Suspected as i32,
+        version: 2,
+        ..Default::default()
+    };
+    peer_service.merge_state(vec![suspected.clone()]);
+    node_service.merge_state(vec![suspected]);
+
+    let own = node.state.read()["node-a"].clone();
+    peer_service.merge_state(vec![own]);
+    let on_peer = peer.state.read()["node-a"].clone();
+    assert_eq!(
+        (on_peer.status, on_peer.version),
+        (NodeStatus::Alive as i32, 3)
+    );
+
+    node.graceful_shutdown().await.expect("node-a leaves");
+    let leaving = node.state.read()["node-a"].clone();
+    peer_service.merge_state(vec![leaving]);
+    let on_peer = peer.state.read()["node-a"].clone();
+    assert_eq!(
+        (on_peer.status, on_peer.version),
+        (NodeStatus::Leaving as i32, 4)
+    );
+}

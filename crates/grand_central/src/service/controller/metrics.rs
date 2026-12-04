@@ -163,7 +163,8 @@ pub const LIFECYCLE_FAULTS_TOTAL: &str = "smg_grand_central_lifecycle_faults_tot
 /// never starts again at a new document.
 ///
 /// On a controller `upkeep` is a run of the upkeep at the presence sweep's
-/// tick, and `event` is a stage's panic at a change of membership: the one
+/// tick, or a read of a load snapshot for an admission's lines. There
+/// `event` is a stage's panic at a change of membership: the one
 /// word a store says under the engine's catch. A stage's panic at a
 /// lease's word is held by the controller: it counts with the requests
 /// that got no decision where it unwinds the decision that told the word,

@@ -232,8 +232,6 @@ It still calls the policy spec "the policy document".
 
 - An SMG gateway that asks a standalone service for an encode request with an item that names its worker.
 
-- An SMG gateway that asks a standalone service for a gRPC pair or encode request at its retry, or held to one runtime and transport.
-
 - An SMG gateway under a standalone service that presents its client certificate to a followed worker.
 
 - HTTP/2 on a clear-text URL to a followed worker that discovery did not find by an `http://` address.
@@ -252,19 +250,19 @@ It still calls the policy spec "the policy document".
 
 - Labels chosen by the request under `epd`.
 
-- A canary's decode profile chosen by the request.
-
 - In the standalone service, two profiles with `prefix-affinity` or `warmup-slice` for one model beside such a match, where both read rows of their own.
 
-- A routing key, a shadow or the `consistent-hash` profile on a `pd-pair` or an `epd` binding beside such a match.
+- A routing key on a `pd-pair` or an `epd` binding beside such a match.
 
-- An admission that is on in the standalone service: [the admission step](docs/admission.md) is the design.
+- A shadow on an `epd` binding beside such a match, and a `pd-pair` side's shadow with `consistent-hash` there.
+
+- The `consistent-hash` profile on a side of a `pd-pair` binding that names a canary, beside such a match.
+
+- An admission's `mode: enforce` and a limit that is on in the standalone service, which runs an admission's lines under `log-only`: [the admission step](docs/admission.md) is the design.
 
 - An admission's hold in an SMG gateway under a controller.
 
-- The `epd` plan under an admission.
-
-- A `rule_placed: untold` sessions rule beside an admission's line.
+- Under the `epd` plan, an admission that holds requests and a line that reads the encoders' pool.
 
 - An admission's rate limit in the standalone service, and a limit that counts a response's tokens: [the rate limit](docs/rate-limit.md) is the design.
 

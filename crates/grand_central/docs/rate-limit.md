@@ -143,10 +143,12 @@ All tenants together may send thirty million tokens a minute: that limit is only
   The gateway's limiter counts the same way, so one number means one thing in both.
 
 - **One charge a request.**
-  It falls at the request's first decision.
+  It falls at the request's first decision, or ahead of the one pick or the draw that decides its place.
   A retry, a ticket's turn and a pair's decode charge nothing, and a shadow charges nothing.
-  A host that asks a request again inside one attempt says so (`PlaceRequest::asked_again`), and one that does not is charged again.
   A canary's request is charged once, under its binding's admission.
+
+- **An ask made again inside one attempt.**
+  A host that asks a request again inside one attempt says so (`PlaceRequest::asked_again`), and one that does not is charged again.
 
 - **A retry is known by its attempt.**
   The engine takes a request's first decision from the attempt that its host states.
@@ -155,6 +157,8 @@ All tenants together may send thirty million tokens a minute: that limit is only
 - **The limits that enforce answer as one; the rest judge alone.**
   A request that an enforced limit refuses charges no limit.
   Any other request goes on, and it charges each limit that has room for its part.
+
+- **A log-only limit with no room.**
   A log-only limit with no room takes nothing and counts `would-refuse`, whatever the other limits answer.
 
 - **A charge is kept.**
@@ -164,6 +168,8 @@ All tenants together may send thirty million tokens a minute: that limit is only
 - **Tokens at the decision.**
   A limit charges the body's own size, as its host states it.
   A request that states none is charged one request and no token.
+
+- **Tokens that the routes report.**
   On main the gRPC routes report a lease's tokens, and under a limit of tokens so do the HTTP routes that piece 4 names.
   Until a limit trues up by them, a budget of tokens is a budget of prompt tokens.
 
@@ -287,6 +293,8 @@ On main a gateway states one only under a spec that reads a tenant.
 It states the fingerprint of its canonical tenant key, the key that its own limiter counts by.
 A limit by tenant asks it for every request, on every route.
 
+An unauthenticated caller with no trusted tenant header is keyed by its connection's address, so such callers behind one proxy share one budget under a limit by tenant.
+
 Why the fingerprint: the engine needs who a caller is, and never the caller's text.
 A fingerprint is eight bytes and no copy.
 It keeps an address or a key's hash out of the engine's records and a controller's memory, and it is the form that main's gateway states.
@@ -353,7 +361,10 @@ The request still charges every other limit that has room, so a limit under tria
 ## Cost
 
 - **With no limit written**, no instruction more: that is the bar.
-  A model under a limit takes the engine's whole decision for every request, as under a hold.
+  A model under a limit takes the engine's whole decision for every request, as under a hold, but for two kinds of place.
+  Where one pick decides a place but for a limit with no line, a plain request of that place is charged and then picked.
+  That holds beside places of other kinds too, where nothing of the spec takes a lease's events and no sample is kept.
+  Where a draw of two workers decides every single place of the spec but for the limit, a plain request is charged and then drawn.
   A host that asks for one pick of a picker gets none for that model.
 
 - **A request under a limit** pays at its first decision alone: one lookup of its counter for each limit, then the refill, two compares and two subtractions.
@@ -457,6 +468,7 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
    A lease's end states its tokens in and out.
    Built over gRPC: a generation, one its reader stopped, embeddings and classify.
    Built over HTTP under a limit of tokens: an answer with usage on chat completions, completions, responses and messages.
+
    A whole `/generate` answer states them too, each prompt counted once however many samples it gets.
    A `/generate` stream states none, and no other HTTP route states any.
 
@@ -490,4 +502,4 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
 
 - A list of tenants in a limit, weights, fair shares between tenants, a bound on requests in flight, and counters replicated between controllers.
 
-- The `epd` plan and `Engine::decide`, as on the admission page.
+- `Engine::decide`, as on the admission page.

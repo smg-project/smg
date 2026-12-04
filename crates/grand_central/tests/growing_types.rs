@@ -27,6 +27,8 @@ use std::{
 };
 
 #[cfg(feature = "in-process")]
+use smg_grand_central::engine::Declined;
+#[cfg(feature = "in-process")]
 use smg_grand_central::engine::{GivenUp, Refusal, TextKey, TokenKey};
 use smg_grand_central::{
     document::Needs,
@@ -184,6 +186,23 @@ fn a_match_on_a_refusal_names_todays_case_and_keeps_an_arm_for_the_rest() {
     assert_eq!(word(Refusal::Limit { retry_after: hint }), "limit");
     let none = Refusal::Limit { retry_after: None };
     assert_eq!(word(none), "limit, no retry helps");
+}
+
+/// What the engine declined a request by name for is matched with the
+/// three answers it has today and an arm for the rest, on every build of
+/// the engine in process.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_match_on_a_decline_by_name_keeps_an_arm_for_the_rest() {
+    let word = |word: Declined| match word {
+        Declined::Unbound => "unbound",
+        Declined::Profile => "profile",
+        Declined::By(name) => name,
+        _ => ANOTHER,
+    };
+    assert_eq!(word(Declined::Unbound), "unbound");
+    assert_eq!(word(Declined::Profile), "profile");
+    assert_eq!(word(Declined::By("a-picker")), "a-picker");
 }
 
 /// The two records a stage answers with are made by their calls, and a

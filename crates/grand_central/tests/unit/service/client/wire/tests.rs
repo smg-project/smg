@@ -243,6 +243,36 @@ fn a_request_copies_no_more_hashes_than_a_frame_holds() {
     assert_eq!(left_out, 1_000);
 }
 
+/// The places a request states on the ring its host lent cross as it
+/// states them, in their order, and the controller keeps them as they
+/// came. A list longer than the field's range crosses as its first 64: a
+/// frame the controller reads. A request that states none sends none.
+#[test]
+fn a_requests_places_on_its_hosts_ring_cross_inside_their_range() {
+    use crate::service::protocol::frame_ranges::MAX_RING_POSITIONS;
+    let crossed = |places: &[u64]| {
+        let asked = Request {
+            id: b"a request",
+            facts: RequestFacts {
+                model: "model-a",
+                session_key: Identity::plain("session-a"),
+                ring_positions: places,
+                budget_micros: 2_000,
+                ..RequestFacts::default()
+            },
+            constraints: Constraints::default(),
+        };
+        let (sent, _) = request(&asked, None);
+        let checked = Checked::new(sent).expect("the controller reads the request");
+        checked.ring_places().to_vec()
+    };
+    assert!(crossed(&[]).is_empty());
+    assert_eq!(crossed(&[0xf73b_ad05_1bc2_1359]), [0xf73b_ad05_1bc2_1359]);
+    assert_eq!(crossed(&[3, 1, 2]), [3, 1, 2]);
+    let long: Vec<u64> = (0..MAX_RING_POSITIONS as u64 + 9).collect();
+    assert_eq!(crossed(&long), long[..MAX_RING_POSITIONS]);
+}
+
 /// An empty text is a key at the door in process, and the controller
 /// reads an empty text as no key. The empty key crosses as its hash, so
 /// the controller decides over the same tenant and session.

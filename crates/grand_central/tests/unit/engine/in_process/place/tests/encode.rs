@@ -1,11 +1,13 @@
 //! The cases of a request with an encode request's three lists.
 
+mod admitted;
 mod budget;
 mod by_request;
 mod canary;
 mod limit;
 mod named;
 mod overriding;
+mod ring_by_request;
 mod rows;
 mod ruled;
 mod sessions;

@@ -87,7 +87,7 @@ fn takes_images(spec: &WorkerSpec) -> bool {
 /// standing row's. This reading takes both of the worker crate's rule for a
 /// worker ([`accepts_media_refs`], [`runs_gateway_pipeline`]): a gateway's
 /// own selection reads a worker by the same rule, which its own file
-/// states. So a registration that moves either writes it in place, whatever
+/// calls. So a registration that moves either writes it in place, whatever
 /// the standing row states, and a word laid on a standing row by another
 /// hand does not outlast this reading. The block's two other parts, the
 /// number of the worker's runtime and the way it decides a constraint, are

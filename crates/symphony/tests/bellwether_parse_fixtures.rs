@@ -989,7 +989,7 @@ impl Recorded for Table {
     fn known_differences(self, slug: &str, prompt: GenerationPrompt) -> Vec<KnownDifference> {
         let list = match self {
             Self::Qwen3 | Self::Qwen2_5 | Self::Ripple => KNOWN_DIFFERENCES,
-            Self::Qwen3Tagged | Self::Qwen3TaggedDirect => KNOWN_TAGGED_DIFFERENCES,
+            Self::Qwen3Tagged | Self::Qwen3TaggedDirect | Self::Step5 => KNOWN_TAGGED_DIFFERENCES,
             // Seed-OSS, Hy4, Olmo 3, Llama 4, xLAM, the json table, Kimi K3, Muse Spark, K2-Horizon,
             // Inkling, Gemma 4, LongCat, gpt-oss, Ergo and the plain table read neither of the
             // probes' Qwen markers: `</think>` stays reasoning text and the fenced `<tool_call>`
@@ -1335,7 +1335,6 @@ const MEASURED_AFTER: &[(&str, &str)] = &[
     ("lfm3-vl-2b", ""),
     ("lfm3-omni-2b", ""),
     ("d1-2b", ""),
-    ("step-5-preview", ""),
 ];
 
 #[test]

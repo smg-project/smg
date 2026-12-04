@@ -415,9 +415,8 @@ jobs:
           bash scripts/ci_retry.sh 5 10 timeout 180 rustup component add clippy
           bash scripts/ci_rust_tests.sh lint ${{ matrix.leg }}
 
-      # The shard table is a partition of the workspace: every package, every
-      # gateway test binary and every radix-tree test binary in exactly one
-      # shard of rust-tests (cargo metadata only; one leg is enough).
+      # Verify workspace package ownership and that the gateway's integration
+      # test binaries each run once. The default build checks Cargo metadata.
       - name: Check the Rust test shards
         if: matrix.leg == 'default-build'
         run: |
@@ -998,19 +997,12 @@ jobs:
               - 'scripts/ci_retry.sh'
               - 'scripts/ci_install_build_deps.sh'
               - 'scripts/ci_install_protoc.sh'
-            # The gateway and everything it links: every crate but the radix tree,
-            # the OpenAPI generator (the gateway's control-plane route test reads
-            # its route list), plus the sources two gateway integration tests read from disk
-            # (the metrics catalogue test walks model_gateway, crates, clients,
-            # bindings and examples for recorder and family names, Rust sources
-            # only; the dashboard test reads the Helm chart), which the previous
-            # filter ran the gateway tests for too. The radix tree keeps its own
-            # shard: no gateway metric is named there.
+            # The gateway, its dependencies, and the sources its integration tests
+            # read from disk: OpenAPI routes, metric names, and the Helm dashboard.
             rust-gateway: &rust-gateway
               - *rust-infra
               - 'model_gateway/**'
               - 'crates/**'
-              - '!crates/radix_tree/**'
               - 'clients/openapi-gen/**'
               - 'bindings/python/src/**/*.rs'
               - 'bindings/golang/src/**/*.rs'
@@ -1099,7 +1091,6 @@ jobs:
               - 'examples/grand-central/**'
               - 'examples/wasm/wasm-guest-policy/**'
               - 'scripts/ci_install_wasm_tools.sh'
-              - 'crates/radix_tree/**'
               - 'crates/grpc_client/**'
               - 'crates/engine_zmq_client/**'
               - 'crates/engine_zmq_adapter/**'
@@ -1109,10 +1100,6 @@ jobs:
               - 'crates/worker/**'
               - 'crates/workflow/**'
               - 'crates/tokenizer/**'
-            rust-radix:
-              - *rust-infra
-              - 'crates/radix_tree/**'
-              - 'crates/kv_index/**'
             # The dependency graph: the cargo-audit job runs on a pull request
             # that changes it (or the audit's ignore list and script).
             dependencies:
@@ -1408,7 +1395,6 @@ jobs:
               ("crates/grpc_client/go/**",                       NONE),
               ("crates/mock_worker/**",                          NONE),
               ("crates/gateway_perf/**",                         NONE),
-              ("crates/radix_tree/**",                           NONE),
               # the Gateway API crate: the gateway does not link it yet
               ("crates/gateway_api/**",                          NONE),
               # the Grand Central crate: the gateway links it, and its engine decides
