@@ -284,3 +284,13 @@ async fn a_hold_dropped_behind_its_turn_gives_the_turned_ticket_up() {
     held(ask(engine, &members, None));
     drop(placed);
 }
+
+/// A hold costs its host two words, whatever it keeps: its parts stand in
+/// one box, made for a request the admission step held. A hold that kept
+/// nothing has no turn.
+#[test]
+fn a_hold_is_two_words_in_its_host_whatever_it_keeps() {
+    let words = 2 * size_of::<usize>();
+    assert!(size_of::<RequestHold>() <= words);
+    assert!(RequestHold::default().turn().is_none());
+}
