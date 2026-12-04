@@ -163,10 +163,10 @@ def _is_pd_scope(env: Mapping[str, str]) -> bool:
     target_paths = {
         _normalize_target_path(tok.partition("::")[0]) for tok in _split_shell_targets(test_targets)
     }
-    if "e2e_test/router" in target_paths and _parse_gpu_tier(env) >= 2:
-        # Conservative default: e2e_test/router at GPU tier >= 2 includes PD tests
-        # (including generic -k filters such as '-k streaming'); non-PD gateway lanes
-        # on tier >= 2 pass E2E_PD_SCOPE=false.
+    if target_paths & {"e2e_test/router", "e2e_test", "."} and _parse_gpu_tier(env) >= 2:
+        # Conservative default: e2e_test/router (and parent directories that collect it)
+        # at GPU tier >= 2 include PD tests (including generic -k filters such as
+        # '-k streaming'); non-PD gateway lanes on tier >= 2 pass E2E_PD_SCOPE=false.
         return True
     return any(
         env.get(var, "").strip()
@@ -197,7 +197,13 @@ def rdma_requirements(env: Mapping[str, str], gpu_vendor: str) -> tuple[bool, li
         reasons.append("MoRIIO PD lane is configured with backend=rdma")
 
     ucx_tls = env.get("UCX_TLS", "").strip()
-    if is_pd and gpu_vendor == "nvidia" and ucx_tls and _ucx_tls_allows_ib(ucx_tls):
+    if (
+        is_pd
+        and gpu_vendor == "nvidia"
+        and ucx_tls
+        and _ucx_tls_allows_ib(ucx_tls)
+        and "nixl" in _active_kv_backends(env, gpu_vendor)
+    ):
         reasons.append(f"explicit UCX_TLS={ucx_tls!r} enables InfiniBand verbs")
     return bool(reasons), reasons
 
@@ -318,6 +324,7 @@ def inspect_infiniband_devices(
     for dev in devices:
         port_states: dict[str, str] = {}
         from_ibv = False
+        timed_out = False
         if ibv_available:
             try:
                 res = run_cmd(
@@ -326,7 +333,10 @@ def inspect_infiniband_devices(
                     text=True,
                     timeout=2,
                 )
-            except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            except subprocess.TimeoutExpired:
+                res = None
+                timed_out = True
+            except (FileNotFoundError, OSError):
                 res = None
             if res is not None and res.returncode == 0:
                 port_states = _parse_ibv_port_states(res.stdout)
@@ -338,6 +348,12 @@ def inspect_infiniband_devices(
                 f"port {port}: {state}" for port, state in port_states.items()
             )
             details.append(f"{dev}: {state_summary}")
+        elif timed_out:
+            # A timed-out ibv_devinfo call typically indicates a wedged HCA query_port
+            # firmware command; do not re-issue the same blocking query via unbounded
+            # sysfs read_text().
+            dev_active = []
+            details.append(f"{dev}: ibv_devinfo timed out")
         else:
             port_states = _read_sysfs_port_states(sysfs_root, dev)
             dev_active = [

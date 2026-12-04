@@ -973,18 +973,20 @@ def test_preflight_moriio_xgmi_does_not_require_rdma(tmp_path):
     assert err.getvalue() == ""
 
 
-def test_preflight_per_hca_sysfs_fallback_keeps_verified_down_distinct(tmp_path):
+def test_preflight_per_hca_sysfs_fallback_keeps_verified_down_and_timeout_distinct(
+    tmp_path, monkeypatch
+):
     sysfs = _make_ib_sysfs(
         tmp_path,
         {"mlx5_0": "rdma0"},
         port_states={"mlx5_0": {"1": "4: ACTIVE\n"}},
     )
 
-    def timeout_on_dev(cmd, **_kwargs):
+    def fail_on_dev(cmd, **_kwargs):
         if cmd == ["ibv_devinfo", "-l"]:
             return SimpleNamespace(returncode=0, stdout="1 HCA\n", stderr="")
         if cmd == ["ibv_devinfo", "-d", "mlx5_0"]:
-            raise subprocess.TimeoutExpired(cmd, timeout=2)
+            return SimpleNamespace(returncode=1, stdout="", stderr="permission denied")
         return SimpleNamespace(returncode=0, stdout="GPU0\tNV12\n", stderr="")
 
     out_fb, err_fb = io.StringIO(), io.StringIO()
@@ -996,13 +998,41 @@ def test_preflight_per_hca_sysfs_fallback_keeps_verified_down_distinct(tmp_path)
         "nvidia",
         sysfs_root=sysfs,
         memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
-        run_cmd=timeout_on_dev,
+        run_cmd=fail_on_dev,
         out=out_fb,
         err=err_fb,
     )
     assert rc_fb == 0
     assert "sysfs_state=port 1: 4: ACTIVE" in out_fb.getvalue()
     assert err_fb.getvalue() == ""
+
+    # A timed-out ibv_devinfo -d call must NOT fall back to unbounded sysfs read_text().
+    def timeout_on_dev(cmd, **_kwargs):
+        if cmd == ["ibv_devinfo", "-l"]:
+            return SimpleNamespace(returncode=0, stdout="1 HCA\n", stderr="")
+        if cmd == ["ibv_devinfo", "-d", "mlx5_0"]:
+            raise subprocess.TimeoutExpired(cmd, timeout=2)
+        return SimpleNamespace(returncode=0, stdout="GPU0\tNV12\n", stderr="")
+
+    def forbid_sysfs(*_args, **_kwargs):
+        raise AssertionError("timed-out HCA must not fall back to sysfs read")
+
+    monkeypatch.setattr(preflight, "_read_sysfs_port_states", forbid_sysfs)
+    out_to, err_to = io.StringIO(), io.StringIO()
+    rc_to = preflight.run_preflight(
+        {
+            "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
+            "E2E_PD_REQUIRE_RDMA": "1",
+        },
+        "nvidia",
+        sysfs_root=sysfs,
+        memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+        run_cmd=timeout_on_dev,
+        out=out_to,
+        err=err_to,
+    )
+    assert rc_to == 1
+    assert "mlx5_0: ibv_devinfo timed out" in out_to.getvalue()
 
     # Verified PORT_DOWN from ibv_devinfo must NOT fall back to sysfs ACTIVE.
     out_down, err_down = io.StringIO(), io.StringIO()
@@ -1020,6 +1050,59 @@ def test_preflight_per_hca_sysfs_fallback_keeps_verified_down_distinct(tmp_path)
     )
     assert rc_down == 1
     assert "No ACTIVE RDMA HCA verified on port 1" in err_down.getvalue()
+
+
+def test_preflight_ucx_tls_ignored_on_mooncake_tcp_and_enforced_on_default_e2e_dir(tmp_path):
+    empty_sysfs = _make_ib_sysfs(tmp_path / "empty", {})
+
+    # Pure Mooncake TCP lanes ignore inherited UCX_TLS=all (workers use MC_FORCE_TCP=1).
+    for mooncake_env in (
+        {
+            "E2E_ENGINE": "sglang",
+            "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
+            "E2E_PD_SCOPE": "true",
+            "UCX_TLS": "all",
+        },
+        {
+            "E2E_ENGINE": "vllm",
+            "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
+            "E2E_TEST_FILTER": "-k 1p3d",
+            "E2E_KV_BACKEND": "mooncake",
+            "UCX_TLS": "all",
+        },
+    ):
+        out_mc, err_mc = io.StringIO(), io.StringIO()
+        rc_mc = preflight.run_preflight(
+            mooncake_env,
+            "nvidia",
+            sysfs_root=empty_sysfs,
+            memlock_reader=lambda: (65536, 65536),
+            run_cmd=_ibv_runner(active=set(), available=False),
+            out=out_mc,
+            err=err_mc,
+        )
+        assert rc_mc == 0, mooncake_env
+        assert err_mc.getvalue() == ""
+
+    # Default parent directory 'e2e_test/' at tier 4 with vLLM + UCX_TLS=all is PD scope
+    # and must fail fast when no InfiniBand devices exist.
+    out_dir, err_dir = io.StringIO(), io.StringIO()
+    rc_dir = preflight.run_preflight(
+        {
+            "E2E_TEST_DIRS": "e2e_test/",
+            "E2E_GPU_TIER": "4",
+            "E2E_ENGINE": "vllm",
+            "UCX_TLS": "all",
+        },
+        "nvidia",
+        sysfs_root=empty_sysfs,
+        memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+        run_cmd=_ibv_runner(active=set(), available=False),
+        out=out_dir,
+        err=err_dir,
+    )
+    assert rc_dir == 1
+    assert "No InfiniBand devices found" in err_dir.getvalue()
 
 
 def test_main_swallows_unexpected_errors_only_on_non_rdma_lanes(monkeypatch):
