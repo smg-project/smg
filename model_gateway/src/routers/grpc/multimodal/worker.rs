@@ -1276,6 +1276,7 @@ impl WorkerMediaPipeline {
             },
             Modality::Video => MediaContentPart::VideoUrl {
                 url: Arc::new(item.url),
+                detail: item.detail,
                 uuid: None,
                 fps: hints.fps,
                 max_long_side_pixel: hints.max_long_side_pixel,
@@ -2500,10 +2501,12 @@ mod tests {
         };
         assert_eq!(max_long_side_pixel, Some(504));
         let video = WorkerMediaItem {
+            detail: Some(ImageDetail::High),
             hints: hints(Some(1008), Some(2.0)),
             ..WorkerMediaItem::new(Modality::Video, "https://a/1.mp4".to_string())
         };
         let MediaContentPart::VideoUrl {
+            detail,
             max_long_side_pixel,
             fps,
             ..
@@ -2511,7 +2514,10 @@ mod tests {
         else {
             panic!("a video item is a video part");
         };
-        assert_eq!((max_long_side_pixel, fps), (Some(1008), Some(2.0)));
+        assert_eq!(
+            (detail, max_long_side_pixel, fps),
+            (Some(ImageDetail::High), Some(1008), Some(2.0))
+        );
         let error = pipeline
             .part(
                 2,
@@ -2877,6 +2883,70 @@ mod tests {
             assert_eq!(ids[1], 32001);
             assert_eq!(ids[ids.len() - 2], 32002);
         }
+    }
+
+    /// Managed SGLang encoder compact preprocessing honors `WorkerMediaItem.detail`
+    /// (`low` = 672, `auto` = 2016, `high` = 3584) on MiniMax-M3 images and keeps
+    /// distinct item hashes per tier.
+    #[tokio::test]
+    async fn sglang_minimax_encoder_compact_applies_image_detail_tiers() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type":"minimax_m3_vl","image_token_index":32000}"#,
+        )
+        .unwrap();
+        for name in ["tokenizer.json", "tokenizer_config.json"] {
+            std::fs::write(dir.path().join(name), "{}").unwrap();
+        }
+        let tokenizer = Arc::new(MockTokenizer::new().with_tokens(&[
+            ("]<]image[>[", 32000),
+            ("]<]start of image[>[", 32001),
+            ("]<]end of image[>[", 32002),
+        ]));
+        let pipeline = WorkerMediaPipeline::new_sglang(
+            pipeline_settings(dir.path().to_str().unwrap()),
+            tokenizer,
+        )
+        .await
+        .unwrap();
+
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(4000, 2000)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        let url = format!(
+            "data:image/png;base64,{}",
+            STANDARD.encode(bytes.into_inner())
+        );
+
+        let mut item_hashes = Vec::new();
+        for (detail, expected_grid, expected_tokens) in [
+            (Some(ImageDetail::Low), [1, 24, 48], 288u32),
+            (Some(ImageDetail::Auto), [1, 72, 144], 2592u32),
+            (Some(ImageDetail::High), [1, 128, 256], 8192u32),
+        ] {
+            let item = WorkerMediaItem {
+                detail,
+                ..WorkerMediaItem::new(Modality::Image, url.clone())
+            };
+            let (compact, _) = pipeline
+                .process_sglang_encoder_compact(vec![item], 128 * 1024 * 1024, 1, |_| Ok(()))
+                .await
+                .unwrap();
+            assert_eq!(compact.batches.len(), 1);
+            let batch = &compact.batches[0];
+            assert_eq!(batch.grid_thw, vec![expected_grid], "detail={detail:?}");
+            assert_eq!(
+                batch.placeholder_lengths,
+                vec![expected_tokens],
+                "detail={detail:?}"
+            );
+            item_hashes.push(batch.item_hashes[0].clone());
+        }
+        assert_ne!(item_hashes[0], item_hashes[1]);
+        assert_ne!(item_hashes[1], item_hashes[2]);
     }
 
     /// A Step3-VL checkpoint on an SGLang worker takes SGLang's crop window
