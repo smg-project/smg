@@ -1017,12 +1017,13 @@ impl Engine {
     /// it, and the rest of the terminal and every byte the header read are handed back to read
     /// again. None of them was emitted, so the tokens are still counted in the output's order.
     ///
-    /// Where the header read the terminal again and stood behind it as the header of a new call
-    /// would, it starts again there ([`shape::Assembler::restart_header`]) and only the bytes
-    /// up to that terminal are handed back: the header keeps what it read after it and waits in
-    /// `moved` for the terminal to come out of them ([`Self::scan_again`]). An answer that
-    /// writes the terminal over and over with no header then has each byte read by one header,
-    /// where each terminal's header read every byte after it up to the hold cap.
+    /// Where the header read the terminal again and came to stand, behind it or further on, as
+    /// the header of a new call would, it starts again behind that terminal
+    /// ([`shape::Assembler::restart_header`]) and only the bytes up to it are handed back: the
+    /// header keeps what it read after it and waits in `moved` for the terminal to come out of
+    /// them ([`Self::scan_again`]). An answer that writes the terminal over and over with no
+    /// header then has each byte read by one header, where each terminal's header read every
+    /// byte after it up to the hold cap.
     fn give_back(&mut self, out: &mut Events) -> String {
         let Some(mut pending) = self.pending.take() else {
             return String::new();

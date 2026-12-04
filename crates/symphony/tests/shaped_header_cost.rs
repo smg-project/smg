@@ -99,10 +99,23 @@ fn allocated<'d>(engine: &mut Engine, deltas: &[&'d str], out: &mut Events<'d>) 
     ALLOCATED.with(Cell::get) - before
 }
 
-/// The tables whose header reads on over its opener written again, each with that opener: the
-/// header of `muse_spark` names the tool behind other attributes, that of `gpt_oss` begins with
-/// the tool's name.
-const TABLES: [(&str, &str); 2] = [("muse_spark", "<atem:invoke"), ("gpt_oss", "to=functions.")];
+/// The tables whose header reads on over its opener written again, each with a piece an answer
+/// repeats, the opener and what follows it: the header of `muse_spark` names the tool behind
+/// other attributes, that of `gpt_oss` begins with the tool's name. The opener alone; behind
+/// it a name the header of `gpt_oss` closes, which the header of every later piece notes at
+/// another place; behind it a name the header of `muse_spark` holds open over the next opener,
+/// until that piece's own name begins further on.
+const TABLES: [(&str, &str); 6] = [
+    ("muse_spark", "<atem:invoke"),
+    ("gpt_oss", "to=functions."),
+    ("gpt_oss", "to=functions.a "),
+    ("muse_spark", "<atem:invoke xxxxxxxxxxxxxxxxxxxx name=\"a"),
+    ("gpt_oss", "to=functions.to=functions.a "),
+    (
+        "muse_spark",
+        "<atem:invoke<atem:invoke xxxxxxxxxxxxxxxxxxxx name=\"a",
+    ),
+];
 
 /// The openers of one answer: their bytes pass the header's hold cap, so the cap decides the
 /// header of most of them and the end of the stream none.
@@ -110,7 +123,7 @@ const OPENERS: usize = 1024;
 
 /// The bytes an answer may allocate for each byte fed. A run of `muse_spark` allocates 31 fed
 /// whole and 27 fed an opener a delta; every opener handing its header's bytes back allocated
-/// 3,081. A run of `gpt_oss` allocates 30 and 27, and allocated 3,313 fed whole.
+/// 3,081. A run of `gpt_oss` allocates 30 and 27, and allocated 3,330 fed whole.
 const BOUND: usize = 64;
 
 #[test]
