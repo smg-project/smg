@@ -930,7 +930,7 @@ A host that embeds the store takes the same door with the crate's `operator` fea
   An explicit generation keeps a stale number from taking over.
 
 - A controller that holds no spec decides nothing.
-  It answers each request `Busy` with no reason, and the request's gateway decides it.
+  It answers each request `Busy` with no reason, and the request's gateway decides it, or asks again where the request holds a ticket.
 
 - So it is for a controller with no spec source, for one whose spec store is empty, and for a new leader awaiting its first spec.
 

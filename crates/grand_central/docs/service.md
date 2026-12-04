@@ -117,6 +117,7 @@ Choose exactly one of `--spec-file` and `--spec-store`.
 
 - A gateway that followed the run before keeps the worker list it held until the new run's list is proven, 120 seconds at most, and decides its requests itself meanwhile.
   [What each call does](#what-each-call-does) says how, under `WatchWorkers`.
+  A request that holds a ticket keeps it and asks again.
 
 - The new run restores that gateway's leases and pins on the workers it has registered again by then, by the keys its pages state.
   [When a gateway meets a new leader](guarantees.md#when-a-gateway-meets-a-new-leader) has the rules.
@@ -514,6 +515,8 @@ The `client` feature turns on `follower` and `controller` together.
   Each waits 5 ms for the answer.
   The request's dispatch and its end are reported on the session.
 
+- An ask that states a ticket of the service waits for its answer as long as that ticket has left.
+
 - The ask states the caller's tenant under a spec that matches by a tenant, and the band under one that matches by a band.
   The tenant crosses as the fingerprint of the gateway's key, never as its text ([the tenant and the priority band](policy-spec.md#the-tenant-and-the-priority-band)).
 
@@ -582,6 +585,8 @@ The `client` feature turns on `follower` and `controller` together.
 
 - With no session, no answer in time or no target it can send to, the gateway's own engine decides over the followed list, under the policy spec the service pushes.
   Until the first push it runs the spec its own flags mean.
+
+- A request that holds its controller's ticket is not decided so with no answer: it keeps the ticket and asks again.
 
 - A request the gateway decides so under a session that stands tells the service its end, and no dispatch ([what each call does](#what-each-call-does)).
   With no session it tells nothing.
@@ -869,7 +874,7 @@ The call takes no principal.
   While the pair's prefill waits, the controller keeps the lease past its dispatch deadline.
   The hold ends at the prefill's `Dispatched`, at a `Released`, or with the gateway.
 
-- A request can be answered `Busy` with an unspecified reason, and its gateway then decides it.
+- A request can be answered `Busy` with an unspecified reason, and its gateway then decides it, or asks again with the request's ticket.
   Among the cases: a frame of the encode phase that does not state `DecideRequest.encode`, and a decode request that names no lease under a pair plan.
 
 - A controller that holds no spec answers every request so.
@@ -1450,6 +1455,11 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 
 - An answer the handle cannot read returns `DecisionUnavailable::Unsent` and the link releases its leases as late.
 
+- A queue that no asker reads is given up by its ticket, as a pick is given back by its lease.
+  So is the queue of an `Asked` that is dropped unplaced.
+
+- A ticket that a request of the host still holds is not given up: that request asks again with it.
+
 - The caller handles an unanswered request.
 
 ## Placing a request under a controller
@@ -1539,6 +1549,20 @@ let placement = asked.place(&request)?;
 **What the host decides itself.**
 
 - The host's engine decides the request, as `InProcess::place` does, where the controller gives no answer in time.
+
+- A request that states its controller's ticket keeps the ticket there.
+  `Asked::place` answers `Unplaced::Held` again, with the wait the ticket has left.
+
+- The wait on a kept ticket ends as a turn does where a session stands on the link, or behind a `Busy` answer's retry time.
+
+- It ends one second behind a refusal that names no time, and behind an ask that was not sent.
+  The wait its host gave the ask sets no pace.
+
+- The host's engine decides such a request where a later ask would not leave either, and behind the host's close.
+  The ticket is then given up by name.
+
+- The ask of such a request waits for its answer as long as the ticket has left, where the host's wait is shorter and not zero.
+  A late answer then means that the ticket's wait is over, and the request is refused with its retry hint.
 
 - `Asked::unavailable` says why no answer came, and is read ahead of `place`.
   It answers the link's own `DecisionUnavailable`, a record that may grow.

@@ -68,7 +68,7 @@ flowchart TD
 | Part | On main | Missing |
 |---|---|---|
 | The third answer | `Decision::Queue` carries a ticket and its longest wait. The engine over worker lists issues one, keeps the order and gives each its turn. An SMG gateway holds the request meanwhile. | A gateway that holds a request under a controller. |
-| The wire | A decision carries a queue ticket, an ask its request's ticket, and `Released` gives one up. A controller tells each turn. The library's call holds on that ticket. | A held request that waits out a late answer, a lost session or a new leader. |
+| The wire | A decision carries a queue ticket, an ask its request's ticket, and `Released` gives one up. A controller tells each turn. The library's call holds on that ticket. | A request of a held band whose first ask has no answer. A new leader that keeps an older leader's order. |
 | The spec's block | The `admissions` section lists each admission with its pressure lines, and a binding names one. `log-only` runs in every kind of host. `enforce` runs in a host that holds requests. | `enforce` in the standalone service. |
 | The class | A request states a priority band, and `match.priority` reads it. The standalone service states bands. The SMG gateway states one, with its priority scheduler on or off. | Nothing more. |
 | Pressure | A worker's load report, named signals, a report's longest age and a latched overload verdict. `has-room` judges one worker. A controller's regime frame sums a model's workers. | The reports' feed in a host that does not spawn the engine's task. |
@@ -674,6 +674,9 @@ It reaches a line at the workers' next report.
 - A turn that no ask follows within a lease's dispatch deadline ends as abandoned.
   The controller frees its booking, and a later ask with that ticket is a new arrival.
 
+- A gateway gives up at once a ticket that an answer brings and none of its requests waits on.
+  Such an answer bears no lease, so the ticket would else keep its place, and its turn would hold room until it ends as abandoned.
+
 - Each new word adds to a generated public type.
   A host that matches the controller's frame whole, or writes a `DecideRequest` as a literal, no longer builds as it is.
 
@@ -685,14 +688,23 @@ For those bands that changes the design's decision 6, which lets a gateway decid
   Under a controller it takes every line as crossed, whatever the line reads: it gets no load report, and its counts are one gateway's.
   So a held band's request gets its own ticket, and never a turn.
 
-- The gateway holds that request and takes the controller's answer when it comes.
+- The gateway holds that request and asks its controller again.
   A pick is placed.
   A ticket takes the place of the gateway's own.
 
-- Where no answer comes, the gateway asks again: when a session stands, or behind a `Busy` answer's retry time.
-  The ask names the ticket it has.
+- Where no answer comes, a request that has a ticket keeps it, and the gateway asks again.
+  It asks when its next session stands, and behind a `Busy` answer's retry time.
 
-- When its session with a new leader stands, a gateway asks once for each request it holds, in its own order.
+- Where a session stands and no time is named, it asks once a second.
+  That is the pace under the library's controller, whose `Busy` names no time yet.
+
+- An ask that cannot leave, now or later, ends its ticket: the gateway gives it up, and its own engine decides.
+
+- The ask names the ticket it has, and waits as long as that ticket has left.
+  An answer behind its ask's wait is not taken, so a shorter wait would lose a turn's pick.
+  A pick more than a lease's dispatch deadline behind its ask is not placed.
+
+- When a session stands, a gateway asks once for each ticket it holds, in its own order.
   So a held request waits out a change of leader, and not its whole time.
 
 - A new leader files an older leader's tickets by band, then by number, ahead of its own.
@@ -1232,6 +1244,7 @@ Pieces 8 to 10 are proposed with their sections.
 6. **Under a controller.**
    The three wire words and the protocol number, the controller's order, and the gateway's ask again.
    Built so far: the order, the lines' feed from a controller's load monitor, and the library's hold on a controller's ticket.
+   So is the library's ask again with that ticket.
    The standalone service runs `log-only`.
 
 7. **A cluster proof.**

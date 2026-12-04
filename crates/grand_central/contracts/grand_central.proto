@@ -54,7 +54,8 @@
 // releases nothing.
 // Flow: design 5.2. Budgets are relative to receipt, never absolute; credits
 // ride the Decide stream as deltas (Credit) and are never taken back; with
-// no credit the gateway decides locally, and a DecideRequest sent with none
+// no credit the gateway decides locally (but for a request that states a
+// ticket, below), and a DecideRequest sent with none
 // is answered Busy { NO_CREDIT } and spends none; a Decide whose budget is
 // gone on arrival, or ends while it is decided, is answered
 // Busy { BUDGET_GONE_ON_ARRIVAL } without a lease, and so is a pick whose
@@ -66,6 +67,8 @@
 // fallback is answered with Released.
 // A DecideRequest the controller has no decision for is answered Busy with
 // no reason, and the gateway decides it locally.
+// A request that states a ticket (DecideRequest.ticket) is not decided
+// locally for want of an answer: its gateway keeps the ticket and asks again.
 // Where the controller leads, a Decide stream is a present gateway's: one
 // whose Session stands or ended within Welcome.grace_period_ms. A replica
 // that does not lead opens the stream and answers each DecideRequest

@@ -1,7 +1,12 @@
 //! The cases of a request its controller holds. They cover the queue
 //! ticket a host that holds requests is answered, and the turn its session
 //! tells. They cover the ask that states the ticket, and each way the
-//! ticket ends at the host.
+//! ticket ends at the host. They cover the ask made again with no turn
+//! told: at a session that stands, and behind an ask with no answer. They
+//! cover the pause of an ask that named no time, and a turn told between
+//! two waits. They cover the wait of an ask that states a ticket, and the
+//! ticket of a queue that nobody places. They cover the hold a host lends
+//! its asks, which keeps a ticket that an ask's answer bears again.
 
 use serde_json::json;
 
@@ -11,6 +16,7 @@ use crate::{
     engine::{
         decision::{ADMISSION, ADMISSION_CLOSED},
         framework::admission::edges::tests::logged,
+        RequestHold,
     },
     service::proto::controller_frame,
     tracking::lease::{LeaseId, ReleaseReason, DISPATCH_TTL},
@@ -112,6 +118,17 @@ async fn turned(host: &Host, peer: &Peer, tickets: &[u64]) {
     timeout(PATIENCE, read).await.expect("the reader took it");
 }
 
+/// Returns once the link's reader took a frame that states `term`, a term
+/// above the link's floor.
+async fn read_to(host: &Host, term: u64) {
+    let read = async {
+        while host.link.term_floor() < term {
+            tokio::task::yield_now().await;
+        }
+    };
+    timeout(PATIENCE, read).await.expect("the reader took it");
+}
+
 /// The ticket the host is answered for `request`, which its controller
 /// queues under `told`.
 async fn held(host: &Host, peer: &mut Peer, request: &PlaceRequest<'_>, told: Answer) -> Ticket {
@@ -120,6 +137,16 @@ async fn held(host: &Host, peer: &mut Peer, request: &PlaceRequest<'_>, told: An
     let answered = asked.place(request).map(|_| ());
     let Err(Unplaced::Held(ticket)) = answered else {
         panic!("the host holds requests: {answered:?}");
+    };
+    ticket
+}
+
+/// The ticket a request keeps, where `answered` is the second half of an
+/// ask that stated it and had no answer.
+fn kept_by(answered: Result<Placement<'_>, Unplaced>) -> Ticket {
+    let answered = answered.map(|_| ());
+    let Err(Unplaced::Held(ticket)) = answered else {
+        panic!("the request keeps its ticket: {answered:?}");
     };
     ticket
 }
@@ -568,11 +595,13 @@ async fn a_close_is_said_where_it_ends_a_controllers_ticket_alone() {
     assert!(silent(&mut peer), "a later close says no word");
 }
 
-/// An ask that states a ticket and gets no answer gives the ticket up by
-/// name: its controller may still hold it. The host's engine then decides
-/// the request, as it does any request with no answer.
+/// An ask that states a ticket and gets no answer keeps the ticket: its
+/// controller may hold it still, so the host says no word of it. The host
+/// reads the ticket again, with the wait it has left. Behind a refusal
+/// that names a retry time the wait ends at that time, as a turn does.
+/// The ask that follows states the ticket, and its pick ends it.
 #[tokio::test(start_paused = true)]
-async fn a_stated_ticket_with_no_answer_is_given_up_and_the_host_decides() {
+async fn a_stated_ticket_with_no_answer_is_kept_and_asked_again() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
     let host = Host::of(holding(false), 2, &peer);
@@ -581,12 +610,617 @@ async fn a_stated_ticket_with_no_answer_is_given_up_and_the_host_decides() {
         ticket: Some(ticket),
         ..host.request()
     };
-    let busy = Answer::Busy(proto::Busy::default());
+    let retry = Duration::from_secs(2);
+    let busy = Answer::Busy(proto::Busy {
+        retry_after_micros: 2_000_000,
+        ..proto::Busy::default()
+    });
     let (sent, asked) = host.asked_beside(&mut peer, &again, busy, None).await;
     assert_eq!(sent.ticket, Some(TICKET));
+    let kept = kept_by(asked.place(&again));
+    assert_eq!(kept.id, TICKET);
+    assert!(kept.max_wait_micros <= 30_000_000, "the wait it has left");
+    assert!(silent(&mut peer), "its controller may hold it still");
+
+    let began = tokio::time::Instant::now();
+    assert_eq!(host.engine.turn(kept).await, Turn::Now);
+    assert!((retry..LEFT).contains(&began.elapsed()), "the retry time");
+
+    let again = PlaceRequest {
+        ticket: Some(kept),
+        ..host.request()
+    };
+    let told = pick_of(&[host.rows[1]]);
+    let (sent, asked) = host.asked_beside(&mut peer, &again, told, None).await;
+    assert_eq!(sent.ticket, Some(TICKET), "the ask is the ticket's");
+    asked.place(&again).expect("the pick is placed");
+    assert!(
+        host.engine.asked_waiter(TICKET).is_none(),
+        "on file no more"
+    );
+}
+
+/// A session that stands tells every ticket's waiter, as at a turn: a
+/// controller that took the lead holds no ticket of the one before, and
+/// would tell no turn of it. Each host asks again with its ticket, once
+/// a session.
+#[tokio::test(start_paused = true)]
+async fn a_session_that_stands_asks_each_held_request_again() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(false), 2, &peer);
+    let request = host.request();
+    let first = held(&host, &mut peer, &request, queued(TICKET)).await;
+    let second = held(&host, &mut peer, &request, queued(TICKET + 1)).await;
+    let mut waits = [
+        Box::pin(host.engine.turn(first)),
+        Box::pin(host.engine.turn(second)),
+    ];
+    for wait in &mut waits {
+        assert!(poll(wait.as_mut()).is_pending(), "no turn was told");
+    }
+    drop(peer.redial_speaking(8, 3));
+    for wait in waits {
+        assert_eq!(wait.await, Turn::Now, "the session that stands");
+    }
+    let again = PlaceRequest {
+        ticket: Some(first),
+        ..host.request()
+    };
+    let sent = host.frame(&mut peer, &again);
+    assert_eq!(sent.ticket, Some(TICKET), "the ask states the ticket");
+}
+
+/// What a host does behind an ask it lent `hold` to, for a request placed
+/// nowhere: the hold keeps the ticket the ask left
+/// ([`RequestHold::keep`]), and the host waits on it
+/// ([`RequestHold::turn`]).
+fn waits_on(
+    host: &Host,
+    hold: RequestHold,
+    answered: Result<Placement<'_>, Unplaced>,
+) -> std::pin::Pin<Box<impl Future<Output = Result<RequestHold, Turn>>>> {
+    let miss = answered.map(|_| ()).expect_err("the request is held");
+    RequestHold::keep(Some(&hold), host.engine, &miss);
+    Box::pin(hold.turn().expect("the request waits"))
+}
+
+/// The hold a host lends its asks keeps the ticket an ask states, where
+/// the answer bears that ticket's own number again: the ask had no
+/// answer, and its controller queued the request again at a session that
+/// stands. A hold gives up no ticket whose number it keeps. Its
+/// controller reads no word of the ticket, the ticket stays on file, and
+/// the host's wait on it is pending. The wait let go gives it up, once.
+#[tokio::test(start_paused = true)]
+async fn a_hold_keeps_the_ticket_that_its_asks_answer_bears_again() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(false), 2, &peer);
+    let request = host.request();
+    let (_, asked) = host.asked(&mut peer, &request, queued(TICKET)).await;
+    let mut wait = waits_on(&host, RequestHold::default(), asked.place(&request));
+    assert!(poll(wait.as_mut()).is_pending(), "no turn was told");
+    turned(&host, &peer, &[TICKET]).await;
+    let hold = wait.await.expect("its turn came");
+
+    // No answer: the request keeps the ticket, under its own number.
+    let again = PlaceRequest {
+        ticket: hold.stated(),
+        ..host.request()
+    };
+    let busy = Answer::Busy(proto::Busy {
+        retry_after_micros: 2_000_000,
+        ..proto::Busy::default()
+    });
+    let (sent, asked) = host.asked_beside(&mut peer, &again, busy, None).await;
+    assert_eq!(sent.ticket, Some(TICKET), "the ask is the ticket's");
+    let mut wait = waits_on(&host, hold, asked.place(&again));
+    assert!(poll(wait.as_mut()).is_pending(), "it waits on its ticket");
+    assert!(silent(&mut peer), "no word of a ticket the hold keeps");
+    assert!(host.engine.asked_waiter(TICKET).is_some(), "on file");
+
+    // A session that stands ends the wait as a turn does, and its
+    // controller queues the request again under the ticket's number.
+    drop(peer.redial_speaking(8, 3));
+    peer.read_hello().await;
+    let hold = wait.await.expect("the session that stands");
+    let again = PlaceRequest {
+        ticket: hold.stated(),
+        ..host.request()
+    };
+    let told = queued(TICKET);
+    let (sent, asked) = host.asked_beside(&mut peer, &again, told, None).await;
+    assert_eq!(sent.ticket, Some(TICKET), "the ask is the ticket's");
+    let mut wait = waits_on(&host, hold, asked.place(&again));
+    assert!(poll(wait.as_mut()).is_pending(), "it waits again");
+    assert!(silent(&mut peer), "no word of a ticket the hold keeps");
+    assert!(host.engine.asked_waiter(TICKET).is_some(), "on file");
+
+    drop(wait);
+    assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Abandoned));
+    assert!(silent(&mut peer), "one word of the ticket");
+}
+
+/// A ticket answered again waits again: its host is handed a new waiter,
+/// so the turn that ended the first wait is told no second time. The
+/// ticket keeps the deadline it had, whatever wait the queue states: a
+/// request's wait runs from its first answer.
+#[tokio::test(start_paused = true)]
+async fn a_ticket_answered_again_waits_again_to_the_deadline_it_had() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(false), 2, &peer);
+    let first = held(&host, &mut peer, &host.request(), queued(TICKET)).await;
+    turned(&host, &peer, &[TICKET]).await;
+    assert_eq!(host.engine.turn(first).await, Turn::Now);
+
+    let again = PlaceRequest {
+        ticket: Some(first),
+        ..host.request()
+    };
+    let longer = queued_for(TICKET, 4 * LEFT);
+    let second = held(&host, &mut peer, &again, longer).await;
+    assert_eq!(second.id, TICKET);
+    assert!(silent(&mut peer), "the ticket stands at its controller");
+    let began = tokio::time::Instant::now();
+    let mut turn = pin!(host.engine.turn(second));
+    assert!(poll(turn.as_mut()).is_pending(), "it waits again");
+    let ended = turn.await;
+    assert!(matches!(ended, Turn::Waited { .. }), "{ended:?}");
+    assert!(began.elapsed() < 2 * LEFT, "the deadline it had");
+    assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Abandoned));
+}
+
+/// An ask that finds no session keeps its ticket for the next one. The
+/// wait ends where a session stands, and at once where one stood between
+/// the ask and its second half.
+#[tokio::test(start_paused = true)]
+async fn a_ticket_asked_with_no_session_waits_for_the_next_one() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(false), 2, &peer);
+    let ticket = held(&host, &mut peer, &host.request(), queued(TICKET)).await;
+    let again = PlaceRequest {
+        ticket: Some(ticket),
+        ..host.request()
+    };
+    peer.end_session().await;
+    let asked = host.ask(&again).await;
+    assert!(matches!(asked.unavailable(), Some(Unavailable::Ended)));
+    let kept = kept_by(asked.place(&again));
+    let mut turn = pin!(host.engine.turn(kept));
+    assert!(poll(turn.as_mut()).is_pending(), "no session stands");
+    drop(peer.redial_speaking(8, 3));
+    assert_eq!(turn.await, Turn::Now, "the session that stands");
+
+    peer.end_session().await;
+    let asked = host.ask(&again).await;
+    assert!(matches!(asked.unavailable(), Some(Unavailable::Ended)));
+    drop(peer.redial_speaking(8, 3));
+    let kept = kept_by(asked.place(&again));
+    let turn = timeout(PATIENCE, host.engine.turn(kept)).await;
+    assert_eq!(turn, Ok(Turn::Now), "a session stood by then");
+}
+
+/// A session that stands between a refusal and its second half is lost to
+/// no request. The wait before that ask had ended, so the link keeps the
+/// session's word with the ticket, and the wait behind the refusal ends
+/// at once. The host asks the new session with its ticket, whatever retry
+/// time the refusal named: one past the ticket's own wait here.
+#[tokio::test(start_paused = true)]
+async fn a_session_that_stood_behind_a_refusal_ends_the_next_wait_at_once() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(false), 2, &peer);
+    let ticket = held(&host, &mut peer, &host.request(), queued(TICKET)).await;
+    turned(&host, &peer, &[TICKET]).await;
+    assert_eq!(host.engine.turn(ticket).await, Turn::Now);
+
+    let again = PlaceRequest {
+        ticket: Some(ticket),
+        ..host.request()
+    };
+    let busy = Answer::Busy(proto::Busy {
+        retry_after_micros: 60_000_000,
+        ..proto::Busy::default()
+    });
+    let (sent, asked) = host.asked_beside(&mut peer, &again, busy, None).await;
+    assert_eq!(sent.ticket, Some(TICKET), "the ask is the ticket's");
+    drop(peer.redial_speaking(8, 3));
+    let kept = kept_by(asked.place(&again));
+    let turn = timeout(PATIENCE, host.engine.turn(kept)).await;
+    assert_eq!(turn, Ok(Turn::Now), "a session stood behind the refusal");
+
+    let again = PlaceRequest {
+        ticket: Some(kept),
+        ..host.request()
+    };
+    let sent = host.frame(&mut peer, &again);
+    assert_eq!(sent.ticket, Some(TICKET), "the ask states the ticket");
+}
+
+/// An ask that states a ticket waits for its answer as long as the ticket
+/// has left, whatever shorter wait its host states, and its frame states
+/// that wait. So an answer that comes behind the host's own wait is
+/// taken: a turn's pick is not lost to it. A first ask waits its host's
+/// wait and no longer.
+#[tokio::test(start_paused = true)]
+async fn an_ask_that_states_a_ticket_waits_as_long_as_the_ticket_has_left() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(false), 2, &peer);
+    let ticket = held(&host, &mut peer, &host.request(), queued(TICKET)).await;
+    let again = PlaceRequest {
+        ticket: Some(ticket),
+        ..host.request()
+    };
+    let budget = |sent: &proto::DecideRequest| {
+        let facts = sent.facts.as_ref().expect("the request's facts");
+        Duration::from_micros(facts.budget_micros.into())
+    };
+    let mut ask = pin!(host.ask(&again));
+    assert!(poll(ask.as_mut()).is_pending(), "the ask waits");
+    let sent = peer.requests.next().await.expect("the ask went out");
+    let stated = budget(&sent);
+    assert!(stated > WAIT && stated <= LEFT, "the ticket's: {stated:?}");
+    tokio::time::advance(10 * WAIT).await;
+    assert!(poll(ask.as_mut()).is_pending(), "behind its host's wait");
+    let told = pick_of(&[host.rows[1]]);
+    peer.answer(1, host.link.term_floor(), told);
+    let asked = timeout(PATIENCE, ask).await.expect("the answer is taken");
+    asked.place(&again).expect("the pick is placed");
+
+    let first = host.frame(&mut peer, &host.request());
+    assert_eq!(budget(&first), WAIT, "a first ask waits its host's wait");
+}
+
+/// A queue that comes behind its ask's wait is not taken. The link gives
+/// its ticket up by name, as it gives a late pick's lease back: the
+/// ticket would keep its place at the controller with no request on it.
+/// A ticket that a request of the host holds is said no word of: that
+/// request asks again with it.
+#[tokio::test(start_paused = true)]
+async fn a_late_queue_is_given_up_but_for_a_ticket_its_request_holds() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(false), 2, &peer);
+    let request = host.request();
+    let asked = host.ask(&request).await;
+    assert!(matches!(asked.unavailable(), Some(Unavailable::Late)));
+    peer.requests.next().await.expect("the ask went out");
+    let placement = asked.place(&request).expect("the host's engine decides");
+    peer.answer(1, host.link.term_floor(), queued(TICKET));
+    let gone = given_up(TICKET, Reason::LateDecision);
+    assert_eq!(report(&mut peer).await, gone);
+    drop(placement);
+
+    // The asker of a held ticket left ahead of the ticket's queue again.
+    let held_one = TICKET + 1;
+    let ticket = held(&host, &mut peer, &request, queued(held_one)).await;
+    let again = PlaceRequest {
+        ticket: Some(ticket),
+        ..host.request()
+    };
+    assert_eq!(host.frame(&mut peer, &again).ticket, Some(held_one));
+    let term = host.link.term_floor() + 1;
+    peer.answer(1, term, queued(held_one));
+    read_to(&host, term).await;
+    assert!(silent(&mut peer), "the ticket is its request's still");
+}
+
+/// An answer that is read and let go unplaced gives its queue's ticket up
+/// by name: a queue bears no lease, and the ticket would keep its place
+/// at the controller with no request on it. The ticket's own queue again,
+/// let go by a request that holds the ticket, says no word: that
+/// request's hold ends the ticket.
+#[tokio::test(start_paused = true)]
+async fn a_queue_let_go_unplaced_gives_its_ticket_up() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(false), 2, &peer);
+    let request = host.request();
+    let (_, asked) = host.asked(&mut peer, &request, queued(TICKET)).await;
+    drop(asked);
+    assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Abandoned));
+
+    let held_one = TICKET + 1;
+    let ticket = held(&host, &mut peer, &request, queued(held_one)).await;
+    let again = PlaceRequest {
+        ticket: Some(ticket),
+        ..host.request()
+    };
+    let (_, asked) = host.asked(&mut peer, &again, queued(held_one)).await;
+    drop(asked);
+    assert!(silent(&mut peer), "the request's own hold ends it");
+    host.engine.give_up(ticket, ReleaseReason::ClientGone);
+    let gone = given_up(held_one, Reason::ClientGone);
+    assert_eq!(report(&mut peer).await, gone);
+}
+
+/// A queue's ticket given up before it was filed is let go at the link
+/// too: one that came behind its ask's wait, and one read and let go
+/// unplaced. A turn that crosses either word takes no place among the
+/// turns the link keeps. So the link keeps 1,024 other turns behind both.
+#[tokio::test(start_paused = true)]
+async fn a_turn_of_a_queue_given_up_late_or_unplaced_takes_no_place() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(false), 2, &peer);
+    let request = host.request();
+    let (late, unplaced) = (TICKET, TICKET + 1);
+
+    // A queue behind its ask's wait: the link gives its ticket up.
+    let asked = host.ask(&request).await;
+    assert!(matches!(asked.unavailable(), Some(Unavailable::Late)));
+    peer.requests.next().await.expect("the ask went out");
+    let placement = asked.place(&request).expect("the host's engine decides");
+    peer.answer(1, host.link.term_floor(), queued(late));
+    let gone = given_up(late, Reason::LateDecision);
+    assert_eq!(report(&mut peer).await, gone);
+    drop(placement);
+
+    // A queue read and let go unplaced: its guard gives the ticket up.
+    let (_, asked) = host.asked(&mut peer, &request, queued(unplaced)).await;
+    drop(asked);
+    let gone = given_up(unplaced, Reason::Abandoned);
+    assert_eq!(report(&mut peer).await, gone);
+
+    turned(&host, &peer, &[late, unplaced]).await;
+    let others: Vec<u64> = (TICKET + 2..).take(1_024).collect();
+    turned(&host, &peer, &others).await;
+    assert!(host.link.stands(), "neither turn took a place");
+}
+
+/// A kept ticket's longest wait runs on, from the request's first
+/// answer. Past it the host refuses the request and gives the ticket up
+/// by name, whatever time its last ask named.
+#[tokio::test(start_paused = true)]
+async fn a_kept_ticket_ends_at_its_longest_wait() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(false), 2, &peer);
+    let ticket = held(&host, &mut peer, &host.request(), queued(TICKET)).await;
+    let again = PlaceRequest {
+        ticket: Some(ticket),
+        ..host.request()
+    };
+    let busy = Answer::Busy(proto::Busy {
+        retry_after_micros: u32::MAX,
+        ..proto::Busy::default()
+    });
+    let (_, asked) = host.asked_beside(&mut peer, &again, busy, None).await;
+    let kept = kept_by(asked.place(&again));
+    let began = tokio::time::Instant::now();
+    let ended = host.engine.turn(kept).await;
+    assert!(matches!(ended, Turn::Waited { .. }), "{ended:?}");
+    assert!(began.elapsed() < 2 * LEFT, "the wait of its first answer");
+    assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Abandoned));
+}
+
+/// The wait on `kept` ends as a turn does one second on: the pause of an
+/// ask that had no answer and named no time. That is neither the wait its
+/// host gave the ask nor the ticket's retry hint. A case reads it once,
+/// as its first wait by the clock.
+async fn asks_again_a_second_on(host: &Host, kept: Ticket) {
+    let began = tokio::time::Instant::now();
+    assert_eq!(host.engine.turn(kept).await, Turn::Now);
+    let (waited, second) = (began.elapsed(), Duration::from_secs(1));
+    let hint = Duration::from_secs(HINT.into());
+    assert!(WAIT < second && second < hint, "the three are told apart");
+    assert!((second..hint).contains(&waited), "a second on: {waited:?}");
+}
+
+/// A refusal that names no retry time is asked again one second on. The
+/// wait a host gives an ask is the budget of that ask's answer, and no
+/// pace: a controller that decides nothing for a time refuses every ask
+/// so, and each request it holds asks it once a second.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_that_names_no_time_is_asked_again_a_second_on() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(true), 2, &peer);
+    let ticket = held(&host, &mut peer, &host.request(), queued(TICKET)).await;
+    let again = PlaceRequest {
+        ticket: Some(ticket),
+        ..host.request()
+    };
+    let busy = Answer::Busy(proto::Busy::default());
+    let (_, asked) = host.asked_beside(&mut peer, &again, busy, None).await;
+    let kept = kept_by(asked.place(&again));
+    assert!(silent(&mut peer), "its controller may hold it still");
+    asks_again_a_second_on(&host, kept).await;
+}
+
+/// An ask that its stream has no credit for is not sent. Its request
+/// keeps the ticket, and asks again one second on.
+#[tokio::test(start_paused = true)]
+async fn an_ask_with_no_credit_is_made_again_a_second_on() {
+    let mut peer = Peer::speaking(1, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(true), 2, &peer);
+    let ticket = held(&host, &mut peer, &host.request(), queued(TICKET)).await;
+    let again = PlaceRequest {
+        ticket: Some(ticket),
+        ..host.request()
+    };
+    let asked = host.ask(&again).await;
+    assert!(matches!(asked.unavailable(), Some(Unavailable::NoCredit)));
+    let kept = kept_by(asked.place(&again));
+    assert!(silent(&mut peer), "its controller may hold it still");
+    asks_again_a_second_on(&host, kept).await;
+}
+
+/// An ask under an id whose answer is still due is not sent. Its request
+/// keeps the ticket, and asks again one second on.
+#[tokio::test(start_paused = true)]
+async fn an_ask_under_an_id_in_flight_is_made_again_a_second_on() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(true), 2, &peer);
+    let ticket = held(&host, &mut peer, &host.request(), queued(TICKET)).await;
+    let again = PlaceRequest {
+        ticket: Some(ticket),
+        ..host.request()
+    };
+    // The asker of this ask leaves: its id stays taken for the answer.
+    assert_eq!(host.frame(&mut peer, &again).ticket, Some(TICKET));
+    let asked = host.ask(&again).await;
+    assert!(matches!(asked.unavailable(), Some(Unavailable::InFlight)));
+    let kept = kept_by(asked.place(&again));
+    assert!(silent(&mut peer), "its controller may hold it still");
+    asks_again_a_second_on(&host, kept).await;
+}
+
+/// A turn told between two waits is the next one's. A wait that ends with
+/// no turn told leaves its waiter with the link until the answer of the
+/// ask that follows files the next. The link keeps a turn that reaches it
+/// in between for that one: the waiter that ended takes none. A turn kept
+/// for a ticket goes with the ticket, and is told to no later one.
+#[tokio::test(start_paused = true)]
+async fn a_turn_told_between_two_waits_is_kept_for_the_next() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(false), 2, &peer);
+    let request = host.request();
+    let ticket = held(&host, &mut peer, &request, queued(TICKET)).await;
+    drop(peer.redial_speaking(8, 3));
+    let turn = timeout(PATIENCE, host.engine.turn(ticket)).await;
+    assert_eq!(turn, Ok(Turn::Now), "the session that stands");
+
+    // Its controller queues the ask again, and tells the turn ahead of
+    // the host's second half.
+    let again = PlaceRequest {
+        ticket: Some(ticket),
+        ..host.request()
+    };
+    let (_, asked) = host.asked(&mut peer, &again, queued(TICKET)).await;
+    turned(&host, &peer, &[TICKET]).await;
+    let kept = kept_by(asked.place(&again));
+    let turn = timeout(PATIENCE, host.engine.turn(kept)).await;
+    assert_eq!(turn, Ok(Turn::Now), "the turn told between the two");
+
+    // A second word of that turn finds a waiter that ended, and is kept.
+    // The pick ends the ticket, and the kept turn with it.
+    turned(&host, &peer, &[TICKET]).await;
+    let again = PlaceRequest {
+        ticket: Some(kept),
+        ..host.request()
+    };
+    let told = pick_of(&[host.rows[1]]);
+    let (_, asked) = host.asked_beside(&mut peer, &again, told, None).await;
+    let placement = asked.place(&again).expect("the pick is placed");
+    let later = held(&host, &mut peer, &request, queued(TICKET)).await;
+    assert!(
+        poll(pin!(host.engine.turn(later))).is_pending(),
+        "a kept turn went with its ticket"
+    );
+    drop(placement);
+}
+
+/// A turn told between two waits stays with its ticket, whatever the link
+/// keeps of tickets nobody waits on yet. The link's store of those turns
+/// is full here: one more of them would end the session. The held
+/// ticket's turn takes no room of that store. The session stands, and the
+/// next wait reads the turn.
+#[tokio::test(start_paused = true)]
+async fn a_turn_told_between_two_waits_takes_no_room_of_the_early_turns() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(false), 2, &peer);
+    let request = host.request();
+    let ticket = held(&host, &mut peer, &request, queued(TICKET)).await;
+    drop(peer.redial_speaking(8, 3));
+    let turn = timeout(PATIENCE, host.engine.turn(ticket)).await;
+    assert_eq!(turn, Ok(Turn::Now), "the session that stands");
+
+    // The turns of 1,024 tickets nobody waits on fill the link's store.
+    let early: Vec<u64> = (TICKET + 1..).take(1_024).collect();
+    turned(&host, &peer, &early).await;
+    assert!(host.link.stands(), "the link keeps that many");
+    // The held ticket's waiter ended at the session's start: its turn is
+    // kept with the ticket.
+    turned(&host, &peer, &[TICKET]).await;
+    assert!(host.link.stands(), "its turn takes no room there");
+    let again = PlaceRequest {
+        ticket: Some(ticket),
+        ..host.request()
+    };
+    let (_, asked) = host.asked(&mut peer, &again, queued(TICKET)).await;
+    let kept = kept_by(asked.place(&again));
+    let turn = timeout(PATIENCE, host.engine.turn(kept)).await;
+    assert_eq!(turn, Ok(Turn::Now), "the turn told between the two");
+}
+
+/// A ticket that no later ask would mend is given up by name, and the
+/// host's engine decides its request, as it does any request with no
+/// answer. Under a wait of zero nothing is sent, with a session and with
+/// none: a host whose wait is zero asks at no later session either, so
+/// its ticket does not wait for one. Behind the close no ticket is kept:
+/// one at its turn stood there.
+#[tokio::test(start_paused = true)]
+async fn a_ticket_no_later_ask_would_mend_is_given_up_and_the_host_decides() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(false), 2, &peer);
+    {
+        let ticket = held(&host, &mut peer, &host.request(), queued(TICKET)).await;
+        let again = PlaceRequest {
+            ticket: Some(ticket),
+            ..host.request()
+        };
+        let unasked = host
+            .engine
+            .place_asked(&host.link, &host.objects, &again, Duration::ZERO);
+        let asked = unasked.await;
+        assert!(matches!(asked.unavailable(), Some(Unavailable::Late)));
+        let placement = asked.place(&again).expect("the host's engine decides");
+        assert!(host.decided_itself(&placement));
+        assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Abandoned));
+    }
+    assert!(silent(&mut peer), "a placement let go tells nothing");
+
+    // No session stands, and the link says so ahead of the wait's own
+    // test. The word of the ticket waits for the next session.
+    let unasked = TICKET + 2;
+    {
+        let ticket = held(&host, &mut peer, &host.request(), queued(unasked)).await;
+        let again = PlaceRequest {
+            ticket: Some(ticket),
+            ..host.request()
+        };
+        peer.end_session().await;
+        let asked = host
+            .engine
+            .place_asked(&host.link, &host.objects, &again, Duration::ZERO)
+            .await;
+        assert!(matches!(asked.unavailable(), Some(Unavailable::Ended)));
+        let placement = asked.place(&again).expect("the host's engine decides");
+        assert!(host.decided_itself(&placement));
+        assert!(
+            host.engine.asked_waiter(unasked).is_none(),
+            "on file no more"
+        );
+    }
+    drop(peer.redial_speaking(8, 3));
+    peer.read_hello().await;
+    assert_eq!(
+        report(&mut peer).await,
+        given_up(unasked, Reason::Abandoned)
+    );
+
+    let other = TICKET + 1;
+    let ticket = held(&host, &mut peer, &host.request(), queued(other)).await;
+    turned(&host, &peer, &[other]).await;
+    host.engine.close_admission();
+    let again = PlaceRequest {
+        ticket: Some(ticket),
+        ..host.request()
+    };
+    let busy = Answer::Busy(proto::Busy::default());
+    let (_, asked) = host.asked_beside(&mut peer, &again, busy, None).await;
     let placement = asked.place(&again).expect("the host's engine decides");
     assert!(host.decided_itself(&placement));
-    assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Abandoned));
+    assert_eq!(report(&mut peer).await, given_up(other, Reason::Abandoned));
 }
 
 /// A frame states a ticket its controller issued, over a session that

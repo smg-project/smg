@@ -538,6 +538,16 @@ Under a controller the same word promises the same four steps.
 The controller tells the turn, and the longest wait runs on the host's clock.
 A host that does not say the word is issued no ticket: its controller sheds the request where it would hold it, under `admission`, with a retry hint.
 
+A wait can end at `Turn::Now` with no turn told: the host then asks again all the same.
+It ends so where a session stands on the link, since a controller that took the lead knows no ticket until it is asked with one.
+An ask that states a ticket and gets no answer keeps the ticket: `Asked::place` answers `Unplaced::Held` again.
+That wait ends behind a `Busy` answer's retry time, or one second on where no time was named.
+The wait a host gives an ask sets no pace.
+
+An answer that comes behind its ask's wait is not taken: a pick's lease is given back, and its request would ask again as a new arrival.
+So for a request that states its ticket the asked call waits as long as the ticket has left, where the host's wait is shorter and not zero.
+A pick that comes more than a lease's dispatch deadline behind its ask is not placed all the same.
+
 A request that passes books its part on the admission's lines until its send is counted.
 The words of its lease end the booking: `Placement::sent`, a release and the placement's drop.
 A retry books no part, and neither does a decision that a placing call makes again behind a pick it gave up.
