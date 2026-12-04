@@ -110,7 +110,18 @@ impl<G: Generation> WorkerRegistry<G> {
             return;
         }
         let base = rank.base_url();
-        if (0..rank.dp_size().unwrap_or(0)).all(|i| self.get_by_url(&rank_url(base, i)).is_none()) {
+        // A departed rank URL can be registered again as a literal IPC path.
+        // Only surviving members of this registration keep its ID reserved.
+        let has_ranks = (0..rank.dp_size().unwrap_or(0)).any(|i| {
+            let Some(worker) = self.get_by_url(&rank_url(base, i)) else {
+                return false;
+            };
+            let Some(basic) = worker.as_any().downcast_ref::<BasicWorker>() else {
+                return false;
+            };
+            matches!(&basic.zmq_rank_discovery, ZmqRankDiscovery::Expanded { id: parent, .. } if parent == id)
+        });
+        if !has_ranks {
             let released = self.url_to_id.remove_if(base, |_, bound| {
                 bound == id && !self.workers.contains_key(bound)
             });
@@ -171,8 +182,12 @@ mod tests {
         }
         registry.remove(&ranks[0].0).unwrap();
         assert_eq!(registry.get_url_by_id(&id).as_deref(), Some(source.url()));
+        let literal = registry
+            .register(Arc::new(BasicWorkerBuilder::new(ranks[0].1.url()).build()))
+            .unwrap();
         registry.remove(&ranks[1].0).unwrap();
         assert!(registry.get_url_by_id(&id).is_none());
+        assert!(registry.get(&literal).is_some());
     }
 
     #[test]

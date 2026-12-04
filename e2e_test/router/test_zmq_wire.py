@@ -279,7 +279,10 @@ class TestZmqLockstepLateAdd(_LockstepGroupTurns):
 @pytest.mark.engine("mock")
 @pytest.mark.gpu(1)
 @pytest.mark.model(_MODEL)
-def test_posted_endpoint_keeps_its_id_after_its_ranks_connect():
+@pytest.mark.parametrize("ipc_suffix", ["", "@0"], ids=["plain-path", "literal-at-digit"])
+def test_posted_endpoint_keeps_its_id_after_its_ranks_connect(ipc_suffix):
+    from smg.serve import _zmq_handshake_port
+
     gateway = Gateway()
     gateway.start(igw_mode=True, extra_args=["--model-path", get_model_spec(_MODEL)["model"]])
     workers = []
@@ -291,10 +294,16 @@ def test_posted_endpoint_keeps_its_id_after_its_ranks_connect():
             wait_ready=False,
             extra_engine_args=_LOCKSTEP_WORKER_ARGS,
         )
-        endpoint = workers[0].base_url
-        accepted, worker_id = gateway.add_worker(
-            endpoint, spec={"runtime_type": "vllm", "connection_mode": "zmq"}, wait_ready=False
-        )
+        # The mock dials the handshake port chosen by the harness. Register
+        # the data socket independently so its literal name can end in @0.
+        mock_url = workers[0].base_url
+        endpoint = mock_url + ipc_suffix
+        spec = {
+            "runtime_type": "vllm",
+            "connection_mode": "zmq",
+            "zmq_handshake_address": f"tcp://127.0.0.1:{_zmq_handshake_port(mock_url)}",
+        }
+        accepted, worker_id = gateway.add_worker(endpoint, spec=spec, wait_ready=False)
         assert accepted and worker_id, worker_id
         wait_for_workers_ready(gateway.base_url, _LOCKSTEP_RANKS, workers=workers)
         with httpx.Client(base_url=gateway.base_url, timeout=5) as client:
@@ -310,6 +319,18 @@ def test_posted_endpoint_keeps_its_id_after_its_ranks_connect():
                 if group["is_healthy"]:
                     break
                 assert time.monotonic() < deadline, group
+                time.sleep(0.1)
+            client.patch(
+                f"/workers/{worker_id}", json={"labels": {"pool": "blue"}}
+            ).raise_for_status()
+            deadline = time.monotonic() + 30
+            while True:
+                ranks = client.get("/workers").raise_for_status().json()["workers"]
+                if len(ranks) == _LOCKSTEP_RANKS and all(
+                    rank.get("labels", {}).get("pool") == "blue" for rank in ranks
+                ):
+                    break
+                assert time.monotonic() < deadline, ranks
                 time.sleep(0.1)
             client.delete(f"/workers/{worker_id}").raise_for_status()
             deadline = time.monotonic() + 30

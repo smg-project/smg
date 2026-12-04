@@ -148,7 +148,7 @@ mod tests {
 
         let registry = WorkerRegistry::new();
         let source: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new("ipc:///tmp/decodes")
+            BasicWorkerBuilder::new("ipc:///tmp/decodes@0")
                 .connection_mode(ConnectionMode::Zmq)
                 .engine_connection(ScriptedAnswers::reporting_zmq_ranks(2))
                 .zmq_rank_discovery(ZmqRankDiscovery::AwaitingHandshake)
@@ -159,10 +159,18 @@ mod tests {
         registry
             .expand_connected_zmq_ranks(&id, source.revision(), &source)
             .unwrap();
+        let group_url = registry
+            .get_url_by_id(&id)
+            .expect("the original registration ID");
+        let sibling = registry
+            .register(Arc::new(
+                BasicWorkerBuilder::new("ipc:///tmp/decodes@00").build(),
+            ))
+            .unwrap();
         let registry = Arc::new(registry);
         let data = WorkerRemovalWorkflowData {
             config: WorkerRemovalRequest {
-                url: source.url().to_owned(),
+                url: group_url,
                 expected_revisions: Some(pins),
             },
             asker: WorkerJobAsker::Api,
@@ -183,7 +191,8 @@ mod tests {
             .execute(&mut context)
             .await
             .unwrap();
-        assert!(registry.is_empty());
+        assert_eq!(registry.len(), 1);
+        assert!(registry.get(&sibling).is_some());
         assert!(registry.get_url_by_id(&id).is_none());
     }
 }
