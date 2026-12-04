@@ -6598,14 +6598,14 @@ fn read_image_header(
     // and the orientation tag. Where that part does not read, the whole file
     // is read and its answer stands, a refusal too.
     let header = header_part(bytes).and_then(|part| header_of(part).ok());
-    let ((width, height), orientation, color, coefficient_bytes) = match header {
+    let ((stored_width, stored_height), orientation, color, coefficient_bytes) = match header {
         Some(header) => header,
         None => header_of(bytes)?,
     };
     let (width, height) = if orientation_swaps_axes(orientation) {
-        (height, width)
+        (stored_height, stored_width)
     } else {
-        (width, height)
+        (stored_width, stored_height)
     };
     let resized = max_long_side_pixel.and_then(|cap| capped_dimensions(width, height, cap));
     if reserve.is_some() {
@@ -6652,9 +6652,10 @@ fn read_image_header(
         let transform_bytes = orientation_bytes.max(alpha_bytes).max(narrow_bytes);
         // The coefficients a JPEG decode holds for its whole frame stand
         // beside the pixels until it ends. Where the walk read no frame of a
-        // JPEG, the most that any frame of its size holds stands for them.
-        let coefficient_bytes =
-            coefficient_bytes.unwrap_or_else(|| JpegFrame::most_coefficient_bytes(width, height));
+        // JPEG, the most that any frame of its stored size holds stands for
+        // them: the frame is decoded before it is turned.
+        let coefficient_bytes = coefficient_bytes
+            .unwrap_or_else(|| JpegFrame::most_coefficient_bytes(stored_width, stored_height));
         reserve_input_bytes(
             reserve,
             source_bytes.saturating_add(resize_bytes.max(transform_bytes).max(coefficient_bytes)),

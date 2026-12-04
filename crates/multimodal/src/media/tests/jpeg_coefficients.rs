@@ -90,6 +90,39 @@ fn a_narrow_jpeg_the_walk_reads_no_frame_of_charges_its_padded_blocks() {
     assert_eq!(charged(&unread), pixels + 4 * 4 * 4098 * 128);
 }
 
+/// Where the walk reads no frame of a JPEG its orientation tag turns, the
+/// charge covers the blocks of the frame as stored, which the decoder fills
+/// before the turn: here the progressive frame of [`header`] one pixel wide
+/// and 64 high, read as 64 by 1.
+#[test]
+fn a_jpeg_stored_sideways_charges_the_blocks_of_the_frame_it_stores() {
+    let mut bytes = header(0xC2, 3);
+    bytes.splice(7..11, [0x00, 0x40, 0x00, 0x01]);
+    // An EXIF segment of one entry, the orientation tag 0x0112 with value 6,
+    // then an APP0 segment of length 6: the decoder reads a tag laid ahead of
+    // that segment, and the walk reads no frame.
+    let mut segments = vec![0xFF, 0xE1, 0x00, 0x22];
+    segments.extend_from_slice(b"Exif\0\0II*\0\x08\0\0\0\x01\0");
+    segments.extend_from_slice(&[0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00]);
+    segments.extend_from_slice(&[0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    segments.extend_from_slice(&[
+        0xFF, 0xE0, 0x00, 0x06, b'J', b'F', b'I', b'F', 0xFF, 0xFE, 0x00, 0x04, b'x', b'x',
+    ]);
+    bytes.splice(2..2, segments);
+    assert_eq!(walked_jpeg_header(&bytes), None);
+    assert_eq!(
+        encoded_image_size(&bytes, None).expect("size"),
+        (
+            ImageSize::new(64, 1),
+            image::metadata::Orientation::Rotate90
+        )
+    );
+    let pixels = 64 * 3;
+    // Four components at the largest factors: 4 by 9 blocks each, the one
+    // column padded to a group of four and the eight rows to a group of three.
+    assert_eq!(charged(&bytes), pixels + 4 * 4 * 9 * 128);
+}
+
 /// A segment the walk leaves to the decoder (an `APP14` body shorter than
 /// the Adobe tag, which the decoder steps over) takes the size from the walk
 /// but not the frame read behind it: its own count stands, none for a
