@@ -65,8 +65,8 @@ use crate::{
         },
         utils::tonic_ext::TonicStatusExt,
         zmq_client::{
-            self, fold_tokenizer_eos_backstop, EncodeRendezvous, SglangProfileStart, ZmqDialect,
-            ZmqEngineClient,
+            self, fold_tokenizer_eos_backstop, CacheSessionHeaders, EncodeRendezvous,
+            SglangProfileStart, ZmqDialect, ZmqEngineClient,
         },
         MultimodalData,
     },
@@ -247,6 +247,14 @@ impl BackendClient {
         &mut self,
         req: ProtoGenerateRequest,
     ) -> Result<ProtoStream, tonic::Status> {
+        self.generate_with_cache_session(req, None).await
+    }
+
+    pub(crate) async fn generate_with_cache_session(
+        &mut self,
+        req: ProtoGenerateRequest,
+        session_headers: Option<&CacheSessionHeaders<'_>>,
+    ) -> Result<ProtoStream, tonic::Status> {
         match self {
             Self::Grpc(client) => client.generate(req).await,
             // The ZMQ submit future is boxed so that its state (the per-dialect
@@ -256,7 +264,7 @@ impl BackendClient {
             // backends, which never take this arm, were paying one jemalloc size
             // class (10,240 -> 12,288 B per request) for the ZMQ arm's growth.
             Self::Zmq(client) => Ok(ProtoStream::Zmq(
-                Box::pin(zmq_client::generate(client, req)).await?,
+                Box::pin(zmq_client::generate(client, req, session_headers)).await?,
             )),
         }
     }
@@ -552,6 +560,9 @@ impl EngineConnector for BackendConnector {
     }
 
     async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+        if link.runtime == RuntimeType::TokenSpeed {
+            zmq_client::validate_cache_session_config()?;
+        }
         let client = zmq_client::connect_for_worker(
             &link.base_url,
             link.model_id,
