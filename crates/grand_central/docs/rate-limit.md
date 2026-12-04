@@ -500,4 +500,4 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
 
 - A list of tenants in a limit, weights, fair shares between tenants, a bound on requests in flight, and counters replicated between controllers.
 
-- The `epd` plan and `Engine::decide`, as on the admission page.
+- `Engine::decide`, as on the admission page.

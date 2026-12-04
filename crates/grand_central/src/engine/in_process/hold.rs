@@ -304,7 +304,7 @@ impl Booking<'_> {
 /// rule and books nothing ([`Lines::fits`]).
 ///
 /// `keeps` is the admission's own word ([`Hold::keeps`]), as the caller
-/// read it: each of the four callers stands on one side of it. The step
+/// read it: each caller stands on one side of it. The step
 /// is in line there, so each holds the road of its side alone: one step
 /// in the source. The judge of an admission that keeps no booking runs
 /// the judgment and the count, and a road that keeps a booking holds no

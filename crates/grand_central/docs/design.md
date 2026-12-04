@@ -3706,7 +3706,7 @@ request ──> route (HTTP or gRPC, any family)
   The ask states the wait left to the first ticket, so a request that is held again waits no longer than that.
   The crate's `RequestHold` keeps the ticket and that wait for the route.
   Every route that asks for a new arrival waits so: a single request's, a transcription's, a realtime session's set-up, a pair's and the pair route's token count.
-  An encode request with an item meets no ticket: no spec turns an admission on under the plan `epd`.
+  An encode request with an item meets no ticket: no admission holds a request under the plan `epd`.
   One with no item is a pair's, and waits as a pair does.
   A gateway under a controller holds no request: no load report reaches it, so its table does not say that it holds requests, and every check of a spec there refuses `enforce` at its `mode`.
   A held band under a controller is **[planned]**.

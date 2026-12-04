@@ -124,6 +124,20 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
   A pair has two.
   Write a line for the prefill pool's queue or work, and one for the decode pool's KV usage.
 
+- **Under `epd`.**
+  A line names `prefill` or `decode` and reads that pool, as a pair's line does.
+  No line reads the encoders' pool yet, and no admission holds a request there: the validator refuses both.
+
+- **An encode request.**
+  It is judged as its pair is: once, at its call's first decision, over those two pools, with an item or with none.
+  Its part is its prefill's send.
+  No tally takes an encoder's send, so an item adds nothing.
+
+- **An encode request with an item, under a `single` or `pd-pair` binding.**
+  The engine declines it under `binding`.
+  Its binding's admission is asked first: limits charge it, `log-only` lines count it, and no hold takes it.
+  A limit under `enforce` with no room sheds it under `admission-limit` instead.
+
 - **The sums.**
   A line's *use* is `used` summed over the pool's workers.
   Its *limit* is `(1 - headroom) * capacity`, summed the same way.
@@ -278,7 +292,8 @@ It also refuses these:
 | `admissions.NAME.limits[N].mode` | `enforce` in an admission that is on, where an amount times `share` is under 1: the limit would refuse every request. |
 | `view.max_report_age_ms`, `signals.NAME.max_age_ms` | Left unset while a line reads a `load.` name, or that signal. |
 | `bindings[N].admission` | A name that the spec does not list. |
-| `bindings[N].admission` | A line's side that the binding's plan does not have, a pair's line that names none, and an admission that is on under `epd`. |
+| `bindings[N].admission` | A line's side that the binding's plan does not have, a pair's line that names none, and an admission under `enforce` on an `epd` binding. |
+| `admissions.NAME.lines[N].pool` | `encode`, in an admission that is on: no line reads the encoders' pool. |
 | `bindings[N].admission`, the later binding's | A word of the three below that two bindings state apart. |
 
 **One name is one hold, and its bindings agree.**
@@ -707,7 +722,7 @@ Under `--grand-central on`, a spec that holds meets them so:
 | The gateway's mechanism | Under a spec that holds |
 |---|---|
 | The priority scheduler (`--priority-scheduler-enabled`): queues by class for a free slot, in each gateway. | The start refuses the two together. Grand Central is then the one hold of the low bands. |
-| The prefill admission: a slot on a prefill worker, for every request. | It stays the gateway's, as the design says. The hold comes first. A request that had its turn takes its slot like any pair. A run of that admission behind its first asks the engine again and says so: the request is judged and charged once, and books no part of a line at the later run. |
+| The prefill admission: a slot on a prefill worker, for every request. | It stays the gateway's, as the design says. The hold comes first. A request that had its turn takes its slot like any pair. |
 | The request queue (`--queue-size`, `--queue-timeout-secs`). | It stays. A held request keeps its permit. The time on a ticket does not count toward the queue timeout. |
 | The tenant rate limiter (`--tenant-rate-limit-config`): a tenant's requests and tokens a minute, in each gateway. | It stays, ahead of the hold. A request is charged in its route, then held. A refusal by the hold keeps that charge, as every later refusal does today. |
 
@@ -717,6 +732,9 @@ Under `--grand-central on`, a spec that holds meets them so:
 - Write a line that closes before the prefill slots are full.
   A request that waits for a slot stands in that gate's one queue, with every other band.
 
+- A run of the prefill admission behind its first asks the engine again and says so.
+  The request is judged and charged once, and books no part of a line at the later run.
+
 - The start refuses a spec whose admissions' `queue_size` sum is not under `--max-concurrent-requests`, where that bound is on.
 
 - On main the gateway states a band with its priority scheduler on or off.
@@ -724,6 +742,9 @@ Under `--grand-central on`, a spec that holds meets them so:
 
 - The band is the class the `X-SMG-Priority` header names, by the scheduler's own classes and its bound for a tenant.
   Each is read with the scheduler off too, and the contract now says 0 where the host states none.
+
+- An encode request states its caller as every request does.
+  So an `epd` binding's admission judges it by its band, and a limit charges its tenant.
 
 **The HTTP answer.**
 A full hold and a wait that ran out answer 429 with `Retry-After`, each under a code of its own.
@@ -803,6 +824,9 @@ The engine judges each request of a held band as under `enforce`, counts what it
 - A pair that `PairLists::decide` decides is counted at a `share` under 1, and keeps no booking.
   That call issues no lease, and only a lease's words end a pair's booking.
   So `would-hold` reads low under a burst of such pairs.
+
+- An encode request with an item is counted so too, at a `share` under 1: none of its leases ends a booking yet.
+  One with no item is placed as its pair, and books as a pair does.
 
 - A controller judges at the whole `share`, whatever the spec states.
   So no request books its part there under `log-only`, and `would-hold` reads low under a burst.
@@ -1226,4 +1250,4 @@ Pieces 8 to 10 are proposed with their sections.
   They are the gateway's.
 
 - `Engine::decide`, the call of a host that writes its own rows: it issues no ticket.
-  And the `epd` plan, until a line can read its pools.
+  And under the `epd` plan, a hold and a line that reads the encoders' pool.

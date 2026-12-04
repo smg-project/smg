@@ -211,7 +211,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   Under a controller it refuses `enforce` by the mode's path, at its start and in a pushed spec.
   No load report reaches such a gateway, and no gateway reads a controller's turn yet.
   The standalone service refuses `enforce`, since it holds no request yet.
-  Every build refuses the plan `epd` beside one.
+  Under the plan `epd` every build refuses an admission that holds requests and a line that reads the encoders' pool.
   An SMG gateway and a host that links the library run a limit of one that is on, each request once at its first decision: a limit in `enforce` refuses a request over its budget, and one in `log-only` counts it.
   The standalone service refuses a limit that is on.
   No limit counts a response's tokens yet.
