@@ -472,6 +472,11 @@ pub(crate) struct PoolMembers {
     /// third is the word of a list that stands as the encoders of the plan
     /// `epd`.
     lines: [OnceLock<(Box<str>, admitted::LinesWord)>; super::framework::admission::POOLS],
+    /// Whether the lines of the list's first model read the encoders'
+    /// pool, as the list's first ask found them ([`Self::lines`]): not
+    /// asked yet, yes or no. An encode request reads it off its prefills'
+    /// list ([`Self::may_gate_encoders`]).
+    encoders_line: AtomicU8,
 }
 
 /// A word every pick over a pool writes, on cache lines of its own: what
@@ -1282,6 +1287,7 @@ impl InProcess {
             shadow: OnceLock::new(),
             affinity: PoolAffinity::default(),
             lines: Default::default(),
+            encoders_line: AtomicU8::new(admitted::UNASKED),
         }
     }
 }
