@@ -293,10 +293,11 @@ async fn an_encode_request_is_placed_by_its_bindings_canary_by_tenants() {
 
 /// [`stage_under`] a spec whose two `epd` bindings name a decode profile
 /// each: the pairs of [`OWN_TENANT`] are decoded by `own`, and every other
-/// request's by `rest`. The tenant's binding lets a request name its
-/// profile, and `named` is the profile no binding names. Each of the three
-/// says its name. The check takes a decode profile for each `epd` binding
-/// beside a match, and `override: allowed` on one of them.
+/// request's by `rest`. Both name the prefill profile `first`. The tenant's
+/// binding lets a request name its profile, and `named` is the profile no
+/// binding names. Each of the four says its name. The check takes a decode
+/// profile for each `epd` binding beside a match, and `override: allowed`
+/// on one of them.
 fn decode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     let sides = |decode: &str, named: &str| {
         let profiles = format!(r#"{{"encode":"items","prefill":"first","decode":"{decode}"}}"#);
@@ -308,7 +309,7 @@ fn decode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
         own = sides("own", r#","override":"allowed""#),
         rest = sides("rest", ""),
     );
-    stage_under(&["own", "rest", "named"], &["items", "first"], &bindings)
+    stage_under(&["first", "own", "rest", "named"], &["items"], &bindings)
 }
 
 /// [`stage_under`] a spec whose two `epd` bindings name an encode profile
@@ -331,19 +332,25 @@ fn items_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
 
 /// Under `epd` the bindings one model's requests can take name a decode
 /// profile each. An encode request's pair is decoded by the profile of the
-/// binding its caller names, with an image and with none. A request that
-/// names a profile on the binding that allows it is decided by that profile
-/// on both sides of its pair: the binding's own decode profile is not asked.
+/// binding its caller names, with an image and with none, behind the prefill
+/// profile both bindings name. A request that names a profile on the binding
+/// that allows it is decided by that profile on both sides of its pair:
+/// neither profile of the binding is asked. The other binding allows no
+/// name: a request that names the profile there is placed as its request
+/// that names none is.
 #[tokio::test]
 async fn an_encode_requests_pair_is_decoded_by_the_profile_of_the_binding_its_caller_names() {
     let (stage, registry, said) = decode_stage();
+    let rows: [(Option<&str>, bool, &[&str]); 6] = [
+        (Some(OWN_TENANT), false, &["first", "own"]),
+        (Some("auth:other"), false, &["first", "rest"]),
+        (None, false, &["first", "rest"]),
+        (Some(OWN_TENANT), true, &["named"]),
+        (Some("auth:other"), true, &["first", "rest"]),
+        (None, true, &["first", "rest"]),
+    ];
     for pictured in [true, false] {
-        for (tenant, named, profile) in [
-            (Some(OWN_TENANT), false, "own"),
-            (Some("auth:other"), false, "rest"),
-            (None, false, "rest"),
-            (Some(OWN_TENANT), true, "named"),
-        ] {
+        for (tenant, named, profiles) in rows {
             let mut ctx = encode_ctx(&registry, tenant, None, pictured);
             if named {
                 let mut headers = HeaderMap::new();
@@ -352,7 +359,7 @@ async fn an_encode_requests_pair_is_decoded_by_the_profile_of_the_binding_its_ca
             }
             stage.execute(&mut ctx).await.expect("a placement");
             let row = format!("{tenant:?}, a name: {named}, an image: {pictured}");
-            assert_eq!(said_since(&said), [profile], "{row}");
+            assert_eq!(said_since(&said), profiles, "{row}");
             assert_eq!(encoders_of(&ctx), usize::from(pictured), "{row}");
         }
     }
