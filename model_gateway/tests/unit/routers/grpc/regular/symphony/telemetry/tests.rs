@@ -48,6 +48,17 @@ fn every_registry_table_labels_itself_and_the_rest_is_named() {
 }
 
 #[test]
+fn a_series_is_built_at_its_first_read_alone() {
+    let slots = SeriesSlots::new();
+    let index = series_index(NO_TABLE);
+    assert!(std::ptr::eq(slots.get(index), slots.get(index)));
+    let built: Vec<usize> = (0..SERIES_COUNT)
+        .filter(|&i| slots.0[i].get().is_some())
+        .collect();
+    assert_eq!(built, [index]);
+}
+
+#[test]
 fn a_tally_counts_the_runs_their_bytes_and_where_the_first_one_starts() {
     let mut tally = Tally::default();
     let events = [
