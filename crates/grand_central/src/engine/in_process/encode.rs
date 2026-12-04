@@ -1366,7 +1366,7 @@ fn held_from_a_later_decode(request: &Request<'_>, items: &EncodeItems<'_>) -> b
 ///
 /// Three lists with no item that the placing call places are not asked
 /// here: they are placed as their pair
-/// ([`place::encode::three`](super::place::encode::three)), and the pair's
+/// (`place::encode::three`), and the pair's
 /// own road keeps such a request's booking under its lease, as a pair's.
 ///
 /// No admission holds a request under the plan `epd`. This road issues no
