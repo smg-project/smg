@@ -31,6 +31,10 @@ pub struct Qwen3AudioParams {
     pub n_window: usize,
     pub padding_value: f32,
     pub max_samples: Option<usize>,
+    /// A shorter clip is zero-padded to this many samples before its
+    /// features, and the mask counts the padding as real frames. 0 pads
+    /// nothing.
+    pub min_length: usize,
 }
 
 impl Default for Qwen3AudioParams {
@@ -43,6 +47,7 @@ impl Default for Qwen3AudioParams {
             n_window: 50,
             padding_value: 0.0,
             max_samples: None,
+            min_length: 0,
         }
     }
 }
@@ -111,6 +116,9 @@ impl Qwen3AudioParams {
                             })
                     })
             });
+        if let Some(value) = preprocessor_config.get_extra::<usize>("min_length") {
+            params.min_length = value;
+        }
 
         params
     }
@@ -212,6 +220,11 @@ impl Qwen3AudioProcessor {
                 return Err(TransformError::ShapeError(
                     "decoded audio contains no samples after truncation".to_string(),
                 ));
+            }
+            if samples.len() < self.params.min_length {
+                let mut padded = samples.into_owned();
+                padded.resize(self.params.min_length, 0.0);
+                samples = Cow::Owned(padded);
             }
             if samples.len() < self.params.hop_length {
                 return Err(TransformError::ShapeError(format!(
@@ -1247,5 +1260,46 @@ mod tests {
             ),
             "a clone after the first clip carries the same tables"
         );
+    }
+
+    fn padding_processor(min_length: usize) -> Qwen3AudioProcessor {
+        Qwen3AudioProcessor::with_params(Qwen3AudioParams {
+            min_length,
+            ..Qwen3AudioParams::default()
+        })
+    }
+
+    #[test]
+    fn pads_a_clip_under_min_length_with_real_frames() {
+        // 1600 samples pad to 8000: 50 true frames and 7 tokens, the reading
+        // of 8001 samples, which no pad changes.
+        let output = padding_processor(8000)
+            .preprocess_decoded_clips(&[&decoded(1600), &decoded(8001)])
+            .unwrap();
+
+        assert_eq!(output.encoder_input.shape(), &[2, 128, 50]);
+        assert_eq!(output.feature_token_counts, vec![7, 7]);
+        assert_eq!(output.item_sizes, vec![(128, 50), (128, 50)]);
+    }
+
+    #[test]
+    fn serves_a_sub_hop_clip_padded_to_min_length() {
+        let output = padding_processor(8000)
+            .preprocess_decoded_clips(&[&decoded(100)])
+            .unwrap();
+
+        assert_eq!(output.feature_token_counts, vec![7]);
+        assert!(matches!(
+            output.model_specific.get("audio_feature_lengths"),
+            Some(ModelSpecificValue::IntTensor { data, .. }) if data == &vec![50]
+        ));
+    }
+
+    #[test]
+    fn reads_min_length_from_the_config() {
+        let preprocessor = PreProcessorConfig::from_json(r#"{"min_length": 8000}"#).unwrap();
+        let params = Qwen3AudioParams::from_configs(&serde_json::json!({}), &preprocessor);
+        assert_eq!(params.min_length, 8000);
+        assert_eq!(Qwen3AudioParams::default().min_length, 0);
     }
 }
