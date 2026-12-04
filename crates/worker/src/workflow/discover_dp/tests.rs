@@ -323,6 +323,20 @@ async fn a_grouped_prefill_skips_the_rank_load_probe() {
         ScriptedConnector::default(),
     ));
 
+    // Newer SGLang versions can report attention DP separately; the product
+    // is the modulus the scheduler uses. A launch hint cannot replace it.
+    ctx.data.discovered_labels = labels_of(&[("dp_size", "1"), ("attn_dp_size", "4")]);
+    ctx.data.config.dp_size = Some(8);
+    DiscoverDpInfoStep.execute(&mut ctx).await.unwrap();
+    CreateLocalWorkerStep.execute(&mut ctx).await.unwrap();
+    let workers = ctx.data.actual_workers.as_ref().unwrap();
+    assert_eq!(workers.len(), 1);
+    assert_eq!(workers[0].dp_rank(), None);
+    assert_eq!(workers[0].dp_size(), Some(4));
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+    // With no reported width the grouped worker stays unpinned.
+    ctx.data.discovered_labels.clear();
     DiscoverDpInfoStep.execute(&mut ctx).await.unwrap();
     assert!(ctx.data.dp_info.is_none());
     assert_eq!(reads.load(Ordering::SeqCst), 0);

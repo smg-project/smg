@@ -197,10 +197,16 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
         spec.url.clone_from(&url);
         spec.dp_base_url = None;
         spec.dp_rank = None;
-        // A grouped ZMQ worker still awaits the number of engines its endpoint specified.
-        spec.dp_size = config
-            .dp_size
-            .filter(|_| *connection_mode == ConnectionMode::Zmq);
+        spec.dp_size = match connection_mode {
+            // A grouped ZMQ link still awaits its explicit engine count.
+            ConnectionMode::Zmq => config.dp_size,
+            // The HTTP prefill token scheduler can pick a rank within a group.
+            // Its bootstrap room must agree with the engine's reported width.
+            ConnectionMode::Http if !rank_aware && config.worker_type == WorkerType::Prefill => {
+                context.data.dp_info.as_ref().map(|info| info.dp_size)
+            }
+            _ => None,
+        };
         spec.kv_connector = None;
         spec.kv_role = None;
         spec.kv_engine_id = None;

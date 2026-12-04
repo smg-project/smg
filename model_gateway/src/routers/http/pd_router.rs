@@ -6649,6 +6649,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_grouped_prefill_pins_only_a_rank_its_bootstrap_room_can_reach() {
+        use std::time::Duration;
+
+        use openai_protocol::worker::{ConnectionMode, WorkerGroupKey, WorkerSpec, WorkerStatus};
+        use smg_worker::{load::monitor::poll_group_once_for_test, test_support::LoadReaders};
+
+        use crate::{policies::MinimumTokensPolicy, routers::common::snapshot::WorkerMonitor};
+
+        // The least-loaded row (rank 7) is stale. Rank 3 has a higher load
+        // but is within the four-rank engine's reported width.
+        const LOADS: &str = r#"{"loads":[
+            {"dp_rank":7,"num_used_tokens":0,"max_total_num_tokens":1024},
+            {"dp_rank":3,"num_used_tokens":80,"max_total_num_tokens":1024}]}"#;
+        for (width, expected) in [(Some(4), Some(3)), (None, None)] {
+            let (url, prefill_seen) = spawn_recording_stub(LOADS).await;
+            let (decode_url, decode_seen) = spawn_recording_stub("{}").await;
+            let router = create_test_pd_router();
+            let mut spec = WorkerSpec::new(url);
+            spec.worker_type = WorkerType::Prefill;
+            spec.runtime_type = RuntimeType::Sglang;
+            spec.dp_size = width;
+            let prefill = BasicWorkerBuilder::from_spec(spec).build();
+            let group = WorkerGroupKey {
+                model_id: prefill.model_id().to_owned(),
+                worker_type: WorkerType::Prefill,
+                connection_mode: ConnectionMode::Http,
+            };
+            prefill.set_status(WorkerStatus::Ready);
+            router
+                .worker_registry
+                .register_or_replace(Arc::new(prefill));
+            router
+                .worker_registry
+                .register_or_replace(Arc::from(create_test_worker(
+                    decode_url,
+                    WorkerType::Decode,
+                    true,
+                )));
+            let monitor = Arc::new(WorkerMonitor::new(
+                Arc::clone(&router.worker_registry),
+                Arc::new(LoadReaders::Aware),
+                1,
+                false,
+                false,
+            ));
+            poll_group_once_for_test(&monitor, &group, Duration::from_secs(10), Instant::now())
+                .await;
+            router
+                .policy_registry
+                .set_dp_rank_policy(Arc::new(MinimumTokensPolicy::new(Some(Arc::clone(
+                    &monitor.worker_load_manager,
+                )))));
+            taken(&prefill_seen);
+
+            let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+            let request = serde_json::from_value(json!({"input_ids": [[1, 2], [3, 4]]})).unwrap();
+            let response = router
+                .route_generate(None, &tenant, request, UNKNOWN_MODEL_ID)
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let p = &taken(&prefill_seen)[0].1;
+            let d = &taken(&decode_seen)[0].1;
+            assert_eq!(p["bootstrap_room"], d["bootstrap_room"]);
+            assert_eq!(p["routed_dp_rank"].as_u64(), expected);
+            assert_eq!(d["disagg_prefill_dp_rank"].as_u64(), expected);
+            if let (Some(width), Some(rank)) = (width, expected) {
+                let rooms = p["bootstrap_room"].as_array().unwrap();
+                assert_eq!(rooms.len(), 2);
+                assert!(rooms
+                    .iter()
+                    .all(|room| room.as_u64().unwrap() % width as u64 == rank));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn messages_count_tokens_tracks_load_auth_and_body_failure() {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 

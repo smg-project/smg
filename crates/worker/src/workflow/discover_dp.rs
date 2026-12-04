@@ -23,7 +23,7 @@ use crate::{
         counts::FetchFailure,
         monitor::{NativeLoads, WorkerMonitor, ENGINE_LOADS_ROUTE},
     },
-    worker::WorkerSpec,
+    worker::{WorkerSpec, WorkerType},
     UNKNOWN_MODEL_ID,
 };
 
@@ -216,18 +216,25 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
 
         let config = &context.data.config;
         let host = require_host(context.data.host.as_ref())?;
-        if !host
+        let rank_aware = host
             .registration_settings()
-            .dp_aware_for(config.worker_type)
-        {
-            // A grouped worker takes no rank pin and needs no rank-specific load probe.
-            // ZMQ still uses the explicit count in its spec to connect the whole group.
-            context.data.dp_info = None;
-            return Ok(StepResult::Success);
-        }
+            .dp_aware_for(config.worker_type);
         let labels = &context.data.discovered_labels;
-
         let dp_info = match context.data.connection_mode {
+            // HTTP prefill can still choose a rank for a bootstrap room within
+            // a grouped worker. It needs the reported width, without the load
+            // probe that verifies a set of independently registered workers.
+            Some(ConnectionMode::Http)
+                if !rank_aware && config.worker_type == WorkerType::Prefill =>
+            {
+                context
+                    .data
+                    .detected_runtime_type
+                    .as_deref()
+                    .filter(|runtime| reports_dp(runtime))
+                    .and_then(|_| dp_info_of(labels, &config.url, None))
+            }
+            _ if !rank_aware => None,
             // A gRPC worker reports its DP size in its server info, already
             // flattened into the discovered labels. The vLLM wire accepts rank
             // pins independently of its width report. Other servicers either
