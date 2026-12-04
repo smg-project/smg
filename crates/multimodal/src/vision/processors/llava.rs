@@ -552,13 +552,16 @@ impl VisionPreProcessor for LlavaProcessor {
 
     /// The count `preprocess` gives an image of `width` x `height`:
     /// the patch grid of the tensor that size becomes. A size with a side of
-    /// zero is no image and counts the square target.
+    /// zero is no image and counts the square target. A size whose float
+    /// tensor passes the allocation limit of the image decoder is refused by
+    /// the size alone, as `process_one_image` refuses that tensor.
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
         if width == 0 || height == 0 {
             let side = self.target_side();
             return Ok(self.grid_tokens(side, side));
         }
         let (width, height) = self.emitted_size(width, height);
+        hold_tensor_to_decoder_limit(width, height)?;
         Ok(self.grid_tokens(width, height))
     }
 
@@ -1394,6 +1397,40 @@ mod tests {
         processor.transforms.filter = FilterType::CatmullRom;
         let wide = DynamicImage::new_rgb8(2, 1);
         let error = processor.preprocess(&[&wide]).unwrap_err().to_string();
+        assert!(
+            error.contains("6700x6700 image becomes a float tensor of 538680000 bytes"),
+            "{error}"
+        );
+    }
+
+    /// The count holds the float tensor of a size as the preprocessing does,
+    /// by the size alone: the kept image at the two sides of the limit and
+    /// the square of a pad target past it. No image is built.
+    #[test]
+    fn the_count_holds_the_float_tensor_by_the_size_alone() {
+        assert_a_6700_tensor_alone_passes_the_limit();
+        let mut padded = LlavaProcessor::new_with_pad();
+        padded.transforms.do_resize = false;
+        let mut cropless = LlavaProcessor::new();
+        cropless.transforms.do_resize = false;
+        cropless.transforms.do_center_crop = false;
+        for processor in [&padded, &cropless] {
+            assert_eq!(
+                processor.calculate_num_tokens(6_688, 6_688).unwrap(),
+                processor.grid_tokens(6_688, 6_688)
+            );
+            let error = processor
+                .calculate_num_tokens(6_689, 6_689)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("6689x6689 image becomes a float tensor of 536912652 bytes"),
+                "{error}"
+            );
+        }
+        let mut target = LlavaProcessor::new_with_pad();
+        target.transforms.target_size = Some((6_700, 6_700));
+        let error = target.calculate_num_tokens(2, 1).unwrap_err().to_string();
         assert!(
             error.contains("6700x6700 image becomes a float tensor of 538680000 bytes"),
             "{error}"
