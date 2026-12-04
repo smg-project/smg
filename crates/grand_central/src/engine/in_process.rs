@@ -61,6 +61,8 @@ mod hold;
 pub(crate) use hold::Asker;
 #[cfg(feature = "controller")]
 pub(crate) use tickets::Turned;
+#[cfg(feature = "follower")]
+pub(crate) use tickets::Waiter;
 mod keys;
 mod labels;
 pub(super) mod lent_trees;
@@ -2782,6 +2784,8 @@ impl DecisionEngine for InProcess {
         self.affinity.sweep();
         self.admitted_swept(now);
         self.tickets.sweep(&*self.in_force(), now);
+        #[cfg(feature = "follower")]
+        self.asked_swept(now);
     }
 
     fn with_spec<R>(&self, read: impl FnOnce(&AppliedSpec) -> R) -> R {

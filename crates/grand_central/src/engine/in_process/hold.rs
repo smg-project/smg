@@ -446,6 +446,10 @@ fn filed<'m>(
         }))
     };
     match own.tickets.admit(&asked, &**lines, own.document, now) {
+        // A new arrival's pass is counted, whatever ticket it stated.
+        tickets::Admitted::Arrived { booked } => passed(lines, facts, true, booked),
+        // A turn's pass is its ticket's, and so is the pass of an earlier
+        // document's request that states one.
         tickets::Admitted::Passed { booked } => {
             passed(lines, facts, asker.ticket.is_none(), booked)
         }

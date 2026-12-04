@@ -2917,7 +2917,7 @@ pub struct Placement<'a> {               // built, see part 3
 pub enum Unplaced {
     Shed { reason: ShedReason, emptied_by: &'static str, retry_after_secs: u16, side: Option<PairSide> },
     Queued,
-    Held(Ticket), // an admission of this engine holds the request: the host awaits the ticket's turn
+    Held(Ticket), // an admission of this engine or of its controller holds the request: the host awaits the ticket's turn
     PrefillsFull, // the host's admission holds back every prefill of a pair that has an open partner: the host waits for room
     NoWorkers,
     Refused(DecisionRefused),
@@ -4195,8 +4195,9 @@ The controller's count passes over a worker a demand leaves out, as a gateway's 
 
 A frame that demands vision is held to the workers that take images.
 A registration states that bit (`WorkerSpec.vision`) **[built]**, the log's row tells it, and the handle sends that part as it sends any other.
-A shed keeps its demand's stage through the handle, and four names of the engine's own: `binding`, `target-worker`, `decode-later` and `profile-override`.
+A shed keeps its demand's stage through the handle, and five names of the engine's own: `binding`, `target-worker`, `decode-later`, `profile-override` and `admission`.
 An encode request's later decode is declined under the third, and a request that names a profile its binding cannot take under the fourth.
+An admission sheds a request at its cap under the fifth.
 Any other stage reads `controller` there.
 So do the encode pass's own stages, which name the shed of an encode request whose demand no encoder meets.
 `wires` and `vision` also name the controller's own shed of a gateway's reach and of an encode request's media, as they do in process.

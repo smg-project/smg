@@ -80,7 +80,9 @@ use smg_worker::{
     registry::Generation,
 };
 
-use super::{admitted, picked, ready_by, sendable, target, GivenUp, Made, PlaceRequest, Unplaced};
+use super::{
+    admitted, picked, ready_by, sendable, target, GivenUp, Made, PlaceRequest, Ticket, Unplaced,
+};
 use crate::{
     document::spec::AppliedSpec,
     engine::{
@@ -97,7 +99,10 @@ use crate::{
     service::{
         client::{reads_demands, reads_names, wire, DecisionUnavailable, Link},
         proto,
-        protocol::frame_ranges::{MAX_NAMED_PROFILE, MAX_REQUEST_ID},
+        protocol::{
+            frame_ranges::{MAX_NAMED_PROFILE, MAX_REQUEST_ID},
+            TAKES_TICKETS,
+        },
     },
     store::{EncodeHandoff, GatewayId},
     tracking::{
@@ -594,7 +599,15 @@ fn frame<G: Generation>(
         Some(lease) => asked.decode_of = Some(lease.0),
         // A pair asks its decode later where the link's frames state the
         // word: the rule is the link's, and a handle's own ask goes by it.
-        None => asked.decode_later = link.states_later(stated.constraints.decode_later),
+        None => {
+            asked.decode_later = link.states_later(stated.constraints.decode_later);
+            asked.ticket = request
+                .ticket
+                .and_then(|ticket| stated_ticket(link, ticket));
+            // The host's word that it keeps a request on a ticket: its
+            // controller issues one to an ask that says so alone.
+            asked.holds_requests = spec.engine().host_holds();
+        }
     }
     // A decode call states the name its pair's placement kept, as the
     // document in force writes the name of that number: a lease keeps none.
@@ -635,6 +648,16 @@ fn read_by_all<'l, G: Generation>(
         all = Some(read);
     }
     all.unwrap_or(HeldRows::AsStated)
+}
+
+/// The number a frame states for `ticket`, which its request hands back:
+/// a ticket a controller issued, over a session whose welcome chose a
+/// protocol that takes tickets. A ticket of the host's own engine crosses
+/// no wire. A controller of an older protocol reads no such field, and
+/// issued no ticket.
+fn stated_ticket(link: &Link, ticket: Ticket) -> Option<u64> {
+    let asked = ticket.id != 0 && ticket.id & LeaseId::OWN == 0;
+    (asked && link.welcome().protocol >= TAKES_TICKETS).then_some(ticket.id)
 }
 
 /// The workers of `lists` among `tried`, each by the id of its record as
@@ -1214,7 +1237,8 @@ impl<G: Generation> Asked<'_, G> {
     /// For a host that waits between the two halves, as one that queues a
     /// request at an admission of its own. It reads this first and, where
     /// it says `true`, places at once: [`Self::place`] answers the refusal,
-    /// as [`Unplaced::Shed`] or [`Unplaced::Queued`], and reads no worker
+    /// as [`Unplaced::Shed`], [`Unplaced::Queued`] or a queue's ticket
+    /// ([`Unplaced::Held`]), and reads no worker
     /// of the request's lists for it. So a request its controller refused
     /// takes no place in that wait. One request is answered otherwise
     /// there: an encode request stated again beside a table of another
@@ -1391,11 +1415,31 @@ impl<G: Generation> Asked<'_, G> {
         } = self;
         let (mut held, beside) = match answer {
             Ok(answered) => answered,
-            // The link said no session stood for the ask: nothing is told
-            // of the request, and its link is read no second time.
-            Err(Some(DecisionUnavailable::Ended)) => return own(engine, request, &named),
-            Err(_) => return decided_itself(engine, link, objects, request, &named),
+            Err(cause) => {
+                // Its controller may still hold the ticket the request
+                // states: with no answer it is given up by name.
+                if let Some(stated) = request.ticket {
+                    engine.asked_ended(stated.id, Some(ReleaseReason::Abandoned));
+                }
+                return match cause {
+                    // The link said no session stood for the ask: nothing
+                    // is told of the request, and its link is read no
+                    // second time.
+                    Some(DecisionUnavailable::Ended) => own(engine, request, &named),
+                    _ => decided_itself(engine, link, objects, request, &named),
+                };
+            }
         };
+        // An answer that is no queue ended the ticket the request states,
+        // and the host gives it up by name. Its controller reads a stated
+        // ticket at its hold alone. An answer made ahead of that step, or
+        // on a road that runs none, left the ticket on that file, and the
+        // word ends it there. A ticket on file no more is no error to it.
+        if let Some(stated) = request.ticket {
+            if !matches!(held.decision(), Decision::Queue(_)) {
+                engine.asked_ended(stated.id, Some(ReleaseReason::Abandoned));
+            }
+        }
         // An answer held past its lease's dispatch deadline is not placed:
         // its controller ends such a lease, and a dispatch said from here
         // would meet none. The clock is read under a lease alone, once,
@@ -1415,7 +1459,14 @@ impl<G: Generation> Asked<'_, G> {
             // The host's own engine declines such a request, whatever the
             // answer says: a pick, a shed and a queue are each given up.
             (_, WorkerLists::Encode(lists)) if !columns_fit(lists, request.encode.as_ref()) => None,
-            (Err(unplaced), _) => return Err(unplaced),
+            (Err(unplaced), _) => {
+                return Err(match held.decision() {
+                    // The controller holds the request: a host that holds
+                    // requests keeps it on the ticket.
+                    Decision::Queue(queue) => engine.asked_held(link, request, queue),
+                    _ => unplaced,
+                });
+            }
             (Ok(pick), WorkerLists::Single(list)) => {
                 holds(objects, link, request, *list, pick).map(no_item)
             }
@@ -1433,6 +1484,12 @@ impl<G: Generation> Asked<'_, G> {
             if held.owes() {
                 let now = read.map_or_else(Instant::now, |(_, now)| now);
                 held.released(ReleaseReason::CommitFailed, now);
+            }
+            // A queue is given up here where the host's own engine declines
+            // its request. Its ticket is given up by name, and the ticket
+            // the request stated ends with it: nobody waits on either.
+            if let Decision::Queue(queue) = held.decision() {
+                engine.asked_declined(link, request.ticket, queue);
             }
             *gave_up = picks.then_some(GivenUp::NoTargetHeld);
             return decided_itself(engine, link, objects, request, &named);

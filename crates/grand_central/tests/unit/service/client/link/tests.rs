@@ -493,6 +493,26 @@ async fn an_ask_out_of_the_calls_ranges_sends_nothing_and_the_link_stands() {
         ),
         "{refused:?}"
     );
+    // So is a ticket of 0, and a ticket on a decode call's frame.
+    let no_number = DecideRequest {
+        ticket: Some(0),
+        ..request(1)
+    };
+    let beside_a_decode = DecideRequest {
+        ticket: Some(7),
+        decode_of: Some(9),
+        ..request(1)
+    };
+    for wrong in [no_number, beside_a_decode] {
+        let refused = peer.link.ask(wrong, WAIT).await;
+        assert!(
+            matches!(
+                refused,
+                Err(DecisionUnavailable::Unsent(Error::OutOfRange("ticket")))
+            ),
+            "{refused:?}"
+        );
+    }
     assert!(poll(Box::pin(peer.requests.next()).as_mut()).is_pending());
     assert!(peer.link.stands() && peer.link.ended().is_none());
     // The window of one is whole: the next ask is sent.

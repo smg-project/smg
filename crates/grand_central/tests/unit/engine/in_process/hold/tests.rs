@@ -438,6 +438,48 @@ async fn a_request_with_no_room_waits_on_a_ticket_until_room_opens() {
     assert_eq!(held(engine), (vec![0.0], 0));
 }
 
+/// A request that hands back a ticket the file does not hold is a new
+/// arrival, whatever number it states: one the file never issued, and
+/// one that left the file at its turn. Its pass is counted as a new
+/// arrival's is. A pass at its own ticket's turn is the ticket's, which
+/// was counted where it was issued.
+#[tokio::test]
+async fn a_pass_under_a_ticket_not_on_file_is_counted_as_a_new_arrivals() {
+    // Two workers of one send each: the line's limit is two.
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let engine = hosted(&holding(stock("round_robin"), 1, lines, 1));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |ticket: Option<Ticket>| {
+        let request = request(-100, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    let never = Ticket {
+        id: 77,
+        max_wait_micros: 1,
+    };
+    let first = place(Some(never)).expect("room, and a new arrival");
+    assert_eq!(counted(engine, AdmissionResult::Passed), 1);
+    let second = place(None).expect("room");
+    let waits = place(None).map(|_| ());
+    let Err(Unplaced::Held(ticket)) = waits else {
+        panic!("the line is full: {waits:?}");
+    };
+    assert_eq!(counted(engine, AdmissionResult::Passed), 2);
+
+    drop((first, second));
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let turned = place(Some(ticket)).expect("its turn came");
+    let passed = counted(engine, AdmissionResult::Passed);
+    assert_eq!(passed, 2, "a turn is the ticket's");
+    // The ticket left the file at its turn: stated again, it is no word
+    // of a request.
+    let again = place(Some(ticket)).expect("room, and a new arrival");
+    assert_eq!(counted(engine, AdmissionResult::Passed), 3);
+    drop((turned, again));
+}
+
 /// A turn books the part its ticket was issued for, and that part is what
 /// ends behind the request's send, where the request states another size
 /// at its turn: an estimate at first, a count then. The line then reads

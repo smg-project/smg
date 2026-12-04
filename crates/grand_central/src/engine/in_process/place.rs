@@ -2452,9 +2452,10 @@ pub enum Unplaced {
     /// ([`StageRegistry::holding_requests`](crate::stages::StageRegistry::holding_requests))
     /// keeps the request and its connection, waits for the ticket's turn
     /// ([`InProcess::turn`]) and places the request again with the ticket
-    /// ([`PlaceRequest::ticket`]). The ticket is one this engine's own
-    /// admission issued: a queue that a controller answers reads
-    /// [`Self::Queued`].
+    /// ([`PlaceRequest::ticket`]). The ticket is this engine's own
+    /// admission's, or its controller's where the host asks one
+    /// (`InProcess::place_asked`): the same calls take both. A host that
+    /// holds no request reads a controller's queue as [`Self::Queued`].
     Held(Ticket),
     /// The caller's admission limit alone left a pair's request no prefill
     /// ([`PairAdmission::has_capacity`](crate::engine::PairAdmission::has_capacity)):
@@ -2742,9 +2743,10 @@ fn decide_pass(
 
 /// The pick of a whole decision, or why the decision placed nothing: its
 /// shed, with the reason and the stage that left nobody, or its queue. A
-/// queue is answered as queued whatever number it names: a controller's
-/// answer is read here, and no call of this engine knows a ticket its own
-/// admission did not issue ([`picked_own`]).
+/// queue is answered as queued whatever number it names. A controller's
+/// answer is read here, and the asked call's second half reads its queue
+/// again for a host that holds requests. A decision of this engine's own
+/// is read by [`picked_own`].
 pub(super) fn picked(decision: &Decision) -> Result<&Pick, Unplaced> {
     match decision {
         Decision::Pick(pick) => Ok(pick),
@@ -4791,6 +4793,11 @@ impl InProcess {
     /// polls it on a runtime that has one, and arms none of its own. A
     /// ticket that is on file no more has its turn at once: the request
     /// asked again with it is a new arrival.
+    ///
+    /// A ticket a controller issued waits here too. Its controller tells
+    /// the turn on the host's session, and its longest wait runs on the
+    /// host's clock, from the request's first answer. Where that wait
+    /// passes the ticket is given up at its controller by name.
     pub fn turn(&'static self, ticket: Ticket) -> impl Future<Output = Turn> {
         self.turn_of(ticket.id)
     }
@@ -4803,8 +4810,21 @@ impl InProcess {
     /// ([`Self::render_series`]): a ticket holds no lease, and no count
     /// reads the reason. A ticket that is on file no more gives nothing
     /// up: a second call is safe. So is a call behind the close, which
-    /// counted the ticket as `closed`.
+    /// counted the ticket as `closed`. A ticket a controller issued is
+    /// given up at that controller by name (`Released.ticket`): as its
+    /// client's leaving under that reason, and as abandoned under any
+    /// other.
     pub fn give_up(&self, ticket: Ticket, reason: ReleaseReason) {
+        #[cfg(feature = "follower")]
+        {
+            let said = match reason {
+                ReleaseReason::ClientGone => reason,
+                _ => ReleaseReason::Abandoned,
+            };
+            if self.asked_ended(ticket.id, Some(said)) {
+                return;
+            }
+        }
         let _ = reason;
         self.given_up(ticket.id);
     }
@@ -4815,13 +4835,16 @@ impl InProcess {
     /// A ticket whose turn came stands: its host places its request, or
     /// gives it up. It is counted as `closed` all the same, as every
     /// ticket on file is ([`Self::render_series`]). A second close ends
-    /// nothing, and any thread may call it. The tickets are this engine's
-    /// own: one a controller issued is its controller's to end.
+    /// nothing, and any thread may call it. A ticket a controller issued
+    /// ends here too, and is given up at that controller by name. A queue
+    /// a controller answers behind the close is given up at once: the
+    /// asked call sheds its request under the same name.
     /// The close that closes the step writes one line of information to
     /// the log, with the tickets it ended: the requests their host
     /// refuses. It is written under a document that turns an admission
     /// on, and wherever the close ended a ticket. A close that ended none
-    /// under a document with no admission is silent.
+    /// under a document with no admission is silent. The line counts a
+    /// controller's tickets with the engine's own.
     pub fn close_admission(&self) {
         self.close_tickets();
     }

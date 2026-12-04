@@ -1436,13 +1436,14 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 - Candidate positions stay with the controller.
 
 - A shed keeps its stage where that is one a demand sheds under: `wires`, `vision`, `references`, `pipeline`, `context-window`, `decoding` or `realtime`.
-  Any other stage reads `controller`, but for four names of the engine's own.
+  Any other stage reads `controller`, but for five names of the engine's own.
 
-- A shed keeps those four names too.
+- A shed keeps those five names too.
   `binding` is for a request that no binding takes, and `target-worker` for a request whose named worker cannot take it.
 
 - `decode-later` is for an encode request whose later decode is declined.
   `profile-override` is for a request that names a profile its binding cannot take.
+  `admission` is for a request shed at an admission's cap.
 
 - An answer the handle cannot read returns `DecisionUnavailable::Unsent` and the link releases its leases as late.
 
@@ -1522,6 +1523,12 @@ let placement = asked.place(&request)?;
 - Its `profile` reads `controller`, and its `id` is the host's own id of the worker.
 
 - A controller's shed is the request's answer, as the engine's own shed is.
+
+- A controller's queue is the request's answer too.
+  A host that holds requests reads its ticket (`Unplaced::Held`), waits for its turn (`InProcess::turn`) and asks again with the ticket (`PlaceRequest::ticket`).
+
+- Each ask says whether its host holds requests (`DecideRequest.holds_requests`).
+  A host that holds none is issued no ticket: its controller sheds the request where it would hold it, under `admission`.
 
 - A host that waits between the two halves reads `asked.refused()` first: `true` for the controller's shed or its queue.
   The host then places at once, and that answer is given ahead of the wait.

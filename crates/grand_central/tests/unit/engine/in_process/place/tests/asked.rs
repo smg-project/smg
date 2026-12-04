@@ -4,6 +4,8 @@
 //! the host's own worker objects. Each case states its request once for
 //! each half, as a host does.
 
+mod held;
+
 use std::{future::Future, pin::pin, task::Poll};
 
 use smg_worker::{identity::basic::WorkerLoadGuard, registry::WorkerRegistry};
@@ -1157,9 +1159,8 @@ async fn a_controllers_shed_is_the_requests_answer() {
     };
     assert_eq!(asked.place(&host.request()).err(), Some(answer));
 
-    // The queue names a ticket, and is answered as queued all the same:
-    // the ticket is its controller's, and no call of this host's engine
-    // knows it.
+    // The queue names a ticket, and a host that holds no request is
+    // answered as queued all the same. It gives the ticket up by name.
     let numbered = proto::Queue {
         ticket: 7,
         ..proto::Queue::default()
@@ -1170,6 +1171,8 @@ async fn a_controllers_shed_is_the_requests_answer() {
     });
     let (_, asked) = host.asked(&mut peer, &host.request(), told).await;
     assert_eq!(asked.place(&host.request()).err(), Some(Unplaced::Queued));
+    let gone = held::given_up(7, Reason::Abandoned);
+    assert_eq!(report(&mut peer).await, gone);
     assert!(silent(&mut peer), "neither answer holds a lease");
 }
 

@@ -1103,11 +1103,15 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// pick among workers the demand rules out.
     ///
     /// A shed keeps the stage of the demand that left nobody
-    /// (`Shed::emptied_by`), as the door in process names it, and three
-    /// names of the engine's own: of a request no binding takes
-    /// (`binding`), of a request whose named worker cannot take it
-    /// (`target-worker`), and of an encode request whose later decode is
-    /// declined (`decode-later`). Any other stage of a controller's shed
+    /// (`Shed::emptied_by`), as the door in process names it. It keeps
+    /// five names of the engine's own too. Two are of a request no binding
+    /// takes (`binding`) and of one whose named worker cannot take it
+    /// (`target-worker`). Two are of an encode request whose later decode
+    /// is declined (`decode-later`) and of a request shed at an
+    /// admission's cap (`admission`). The last is of a request that names
+    /// a profile its binding cannot take (`profile-override`).
+    ///
+    /// Any other stage of a controller's shed
     /// reads `controller`. So do the encode pass's own stages, which name the
     /// shed of an encode request whose demand no encoder meets. `wires`
     /// and `vision` also name the controller's own shed of a gateway's

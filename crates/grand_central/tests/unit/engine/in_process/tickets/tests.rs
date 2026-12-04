@@ -243,7 +243,7 @@ fn a_request_passes_where_it_fits_and_takes_a_ticket_where_it_does_not() {
     let passed = tickets.admit(&asked(-100, 1), spec.pool(), &spec, now);
     assert_eq!(
         passed,
-        Admitted::Passed {
+        Admitted::Arrived {
             booked: Some((PART, 1))
         }
     );
@@ -307,7 +307,7 @@ fn a_new_arrival_passes_no_ticket_ahead_of_it() {
     let higher = tickets.admit(&asked(-10, 4), spec.pool(), &spec, now);
     assert_eq!(
         higher,
-        Admitted::Passed {
+        Admitted::Arrived {
             booked: Some((PART, 1))
         }
     );
@@ -412,7 +412,7 @@ fn a_waiting_ticket_stated_under_another_model_is_given_up() {
 
     spec.pool().free.set(1);
     let fits = tickets.admit(&asked(-100, 2), spec.pool(), &spec, now);
-    let passes = Admitted::Passed {
+    let passes = Admitted::Arrived {
         booked: Some((PART, 1)),
     };
     assert_eq!(fits, passes, "no ticket stands ahead in its order");
@@ -717,7 +717,7 @@ fn a_host_that_holds_no_request_is_refused_where_it_would_take_a_ticket() {
     let fits = tickets.admit(&unheld(1), spec.pool(), &spec, now);
     assert_eq!(
         fits,
-        Admitted::Passed {
+        Admitted::Arrived {
             booked: Some((PART, 1))
         }
     );
@@ -915,7 +915,7 @@ fn the_close_ends_every_waiting_ticket_and_issues_none_behind_it() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(1), Instant::now());
     assert_eq!(
         tickets.admit(&asked(-100, 0), spec.pool(), &spec, now),
-        Admitted::Passed {
+        Admitted::Arrived {
             booked: Some((PART, 1))
         }
     );
@@ -943,7 +943,7 @@ fn the_close_ends_every_waiting_ticket_and_issues_none_behind_it() {
     let fits = tickets.admit(&asked(-100, 9), spec.pool(), &spec, now);
     assert_eq!(
         fits,
-        Admitted::Passed {
+        Admitted::Arrived {
             booked: Some((PART, 1))
         }
     );
@@ -964,7 +964,7 @@ fn a_pool_with_no_worker_gives_every_ticket_its_turn() {
     assert_eq!(stands(&tickets, second), Some(Wait::Now));
     assert_eq!(spec.pool().booked.get(), 0);
     let arrival = tickets.admit(&asked(-100, 3), spec.pool(), &spec, now);
-    assert_eq!(arrival, Admitted::Passed { booked: None });
+    assert_eq!(arrival, Admitted::Arrived { booked: None });
 }
 
 /// One order a model: a pressed model's tickets stop no other model's. A
@@ -984,7 +984,7 @@ fn one_models_tickets_stop_no_other_models() {
         .expect("the other model's room");
     assert_eq!(
         tickets.admit(&elsewhere, room, &spec, now),
-        Admitted::Passed {
+        Admitted::Arrived {
             booked: Some((PART, 1))
         }
     );
@@ -1044,7 +1044,7 @@ fn a_pushed_spec_keeps_a_ticket_by_its_admissions_name() {
     let (tickets, now) = (Tickets::default(), Instant::now());
     assert_eq!(
         tickets.admit(&asked(-100, 0), before.pool(), &before, now),
-        Admitted::Passed {
+        Admitted::Arrived {
             booked: Some((PART, 1))
         }
     );

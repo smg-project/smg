@@ -6596,6 +6596,10 @@ pub struct Engine {
     /// What the door needs of a seat, zero on the plain path.
     seat_flags: u8,
     explain_sample: u32,
+    /// Whether the document's host holds requests
+    /// ([`Self::host_holds_requests`]).
+    #[cfg(feature = "follower")]
+    host_holds: bool,
     /// The age limit of load reports a decision by rank checks a report
     /// by: the limit its document's build started under
     /// ([`Engine::built`]), and none for an engine made in code.
@@ -8600,6 +8604,8 @@ impl Engine {
             some_stand: if rows_stand { [false; 2] } else { some_stand },
             seat_flags: u8::from(shadows) * SHADOWS,
             explain_sample: 0,
+            #[cfg(feature = "follower")]
+            host_holds: false,
             max_report_age_ms: None,
             keepers,
             takers,
@@ -9374,6 +9380,21 @@ impl Engine {
             return hears.with(EventKind::Released);
         }
         hears
+    }
+
+    /// The document's host said that it holds requests
+    /// ([`StageRegistry::holding_requests`](crate::stages::StageRegistry::holding_requests)).
+    /// The call such a host makes under a controller reads the word: a
+    /// ticket its controller issues is kept for that host alone.
+    #[cfg(feature = "follower")]
+    pub(crate) fn host_holds_requests(&mut self) {
+        self.host_holds = true;
+    }
+
+    /// Whether the document's host holds requests.
+    #[cfg(feature = "follower")]
+    pub(crate) fn host_holds(&self) -> bool {
+        self.host_holds
     }
 
     pub(crate) fn set_explain_sample(&mut self, sample: u32) {
