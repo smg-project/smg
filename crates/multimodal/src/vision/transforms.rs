@@ -706,11 +706,12 @@ thread_local! {
 }
 
 /// The scratch bytes the thread's resizer keeps between calls. It grows its
-/// buffers to the largest call it meets and never shrinks them, so a thread
-/// that resized one large photo would hold that scratch for good; past this
-/// bound the scratch is given back behind the call. A 4032x3024 photo resized
-/// to 1344x1008 keeps its 12,192,771 bytes.
-const RESIZER_KEEPS: usize = 16 << 20;
+/// buffers to the largest call it meets, doubling them as they grow, and never
+/// shrinks them, so a thread that resized one large photo would hold that
+/// scratch for good; past this bound the scratch is given back behind the
+/// call. A 4032x3024 photo resized to 1344x1008 takes 12,192,771 bytes, and a
+/// slightly larger photo behind it doubles them and still stays under it.
+const RESIZER_KEEPS: usize = 32 << 20;
 
 /// `resize` on the thread's resizer, its scratch given back behind the call
 /// where it grew past [`RESIZER_KEEPS`].
@@ -7356,13 +7357,32 @@ mod tests {
             let before = resize_photo();
             let kept = held();
             assert!(kept > 0 && kept <= RESIZER_KEEPS, "{kept}");
-            // 6000 columns to 1000 rows: 18,000,003 bytes of scratch.
-            let wide = lcg_bytes(6000 * 8 * 3, 6);
-            resize_rgb_bytes(&wide, 6000, 8, 3000, 1000, FilterType::Triangle).unwrap();
+            // 12000 columns to 1000 rows: 36,000,003 bytes of scratch.
+            let wide = lcg_bytes(12000 * 8 * 3, 6);
+            resize_rgb_bytes(&wide, 12000, 8, 6000, 1000, FilterType::Triangle).unwrap();
             assert_eq!(held(), 0);
             let after = resize_photo();
             assert_eq!(held(), kept);
             assert_eq!(after.as_raw(), before.as_raw());
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// A scratch past half the bound that grows a little doubles its buffer
+    /// and stays under the bound, so a thread that resizes photos of near sizes
+    /// in turn keeps its scratch.
+    #[test]
+    fn a_scratch_that_doubles_as_it_grows_is_kept() {
+        std::thread::spawn(|| {
+            let held = || RESIZER.with(|r| r.borrow().size_of_internal_buffers());
+            // 4000, then 4100 columns to 1000 rows: 12,000,003 bytes of
+            // scratch, then 12,300,003, which doubles the buffer.
+            let first = lcg_bytes(4000 * 8 * 3, 7);
+            resize_rgb_bytes(&first, 4000, 8, 2000, 1000, FilterType::Triangle).unwrap();
+            let second = lcg_bytes(4100 * 8 * 3, 8);
+            resize_rgb_bytes(&second, 4100, 8, 2050, 1000, FilterType::Triangle).unwrap();
+            assert!(held() >= 12_300_003, "{}", held());
         })
         .join()
         .unwrap();
