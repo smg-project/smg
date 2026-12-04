@@ -992,8 +992,8 @@ async fn the_controller_places_a_retry(
 /// the `epd` binding. The profile keeps the first worker that stands among
 /// those the request did not try. The admission writes no mode, so it is
 /// under `log-only`: the engine holds no request, and counts each request
-/// it judges. Its one line takes far more sends a prefill than a case
-/// makes.
+/// it judges. Its one line has room for far more sends on a prefill than a
+/// case makes.
 fn judging_each_request() -> PolicySpec {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "profiles":{"p":{"filter":["healthy","not-tried"],"pick":"passthrough"}},
