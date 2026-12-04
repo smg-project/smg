@@ -4,8 +4,9 @@
 //! A shape's patterns read many spellings of a call; the tag writes the layout's. A call is the
 //! region's terminal and the header as written, the tool's name in its place; then the tool's
 //! parameters, one per property of its schema in the schema's order, each optional unless the
-//! schema requires it (past the node bound of the `schema` module, where an end closes the tag,
-//! the same parameters as alternatives, any number of them), each written as the layout writes a
+//! schema requires it (past the node bound of the `schema` module, where an end closes the tag
+//! and the same parameters as alternatives, any number of them, take fewer nodes, those
+//! alternatives), each written as the layout writes a
 //! parameter (its tag with the key, the value, the end), with the layout's text before the first,
 //! between two and after the last; then the trailer and the terminal that closes the call. What
 //! follows a parameter whether another

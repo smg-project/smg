@@ -6,8 +6,9 @@
 //! A call is the tool's name, `(`, its arguments and `)`. The arguments are `key=value` pairs in
 //! the schema's order, joined by `, `, each present when the schema requires it and otherwise
 //! optional, the comma between two present pairs only (the `schema` module's `joined`), or, where
-//! those would pass its node bound, the same pairs as alternatives, any number of them (its
-//! `alternatives`). A value follows the property's type in the dialect's spelling of a value,
+//! those would pass its node bound and the same pairs as alternatives, any number of them (its
+//! `alternatives`), take fewer nodes (its `takes_alternatives`), those alternatives. A value
+//! follows the property's type in the dialect's spelling of a value,
 //! which is
 //! the template's: LFM2.5 writes Python, a string in either quote (`"Paris"`, `'Paris'`), a
 //! string `enum` as one of its values quoted the same way, a boolean as `True` or `False`, `null`
