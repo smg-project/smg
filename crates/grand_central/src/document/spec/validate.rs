@@ -841,13 +841,15 @@ const SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
 /// behind the field's path ([`note_beside_request_match`]), with the words
 /// of an overload block and of labels that differ ([`check_pairs_alike`]).
 /// Each names the plan the binding states. A canary has a word under the
-/// `epd` plan alone: a binding of the `pd-pair` plan takes one.
+/// `epd` plan alone: a binding of the `pd-pair` plan takes one. A profile
+/// a request names has a word under the `pd-pair` plan alone, said beside
+/// a pair's canary: a binding of the `epd` plan takes a name.
 struct UnderAPlan {
     routing_key: &'static str,
     shadow: &'static str,
     holders: &'static str,
     ring: &'static str,
-    named_profile: &'static str,
+    named_profile: Option<&'static str>,
     canary: Option<&'static str>,
     overload: &'static str,
     labels: &'static str,
@@ -859,7 +861,7 @@ impl UnderAPlan {
         shadow: "a shadow on a binding of the pd-pair plan in a document that matches by a fact of the request",
         holders: "a pair's side whose profile reads who holds a prompt in a document that matches by a fact of the request",
         ring: "a pair's side whose profile reads a hash ring in a document that matches by a fact of the request",
-        named_profile: "a profile a request names on a binding of the pd-pair plan in a document that matches by a fact of the request",
+        named_profile: Some("a profile a request names on a binding of the pd-pair plan in a document that matches by a fact of the request"),
         canary: None,
         overload: "an overload block chosen by a fact of the request under the pd-pair plan",
         labels: "labels chosen by a fact of the request under the pd-pair plan",
@@ -869,7 +871,7 @@ impl UnderAPlan {
         shadow: "a shadow on a binding of the epd plan in a document that matches by a fact of the request",
         holders: "a side of the epd plan whose profile reads who holds a prompt in a document that matches by a fact of the request",
         ring: "a side of the epd plan whose profile reads a hash ring in a document that matches by a fact of the request",
-        named_profile: "a profile a request names on a binding of the epd plan in a document that matches by a fact of the request",
+        named_profile: None,
         canary: Some("a canary on a binding of the epd plan in a document that matches by a fact of the request"),
         overload: "an overload block chosen by a fact of the request under the epd plan",
         labels: "labels chosen by a fact of the request under the epd plan",
@@ -960,14 +962,14 @@ const SESSIONS_KEY_BY_REQUEST: &str = "a sessions key chosen by a fact of the re
 /// ring (`ring` of the context), the binding's own and its canary's: what
 /// answers for the model's place on a lent ring answers for a binding of
 /// one profile ([`Engine::ring_profiles`]). A profile a request names is
-/// taken on a binding of the `pd-pair` plan: the document held for a name
+/// taken on a binding of either plan: the document held for a name
 /// writes it on that one binding's two sides, and the bindings one
 /// model's requests can take may name a decode profile each. Beside a
-/// pair's canary it stands refused, in the words it had: there those
-/// bindings name one decode profile, so no name but that profile's would
-/// stand. On a binding of the `epd` plan it stands refused: the document
-/// held for a name writes it on that one binding's decode side, where
-/// those bindings name one decode profile ([`check_pairs_alike`]).
+/// pair's canary it stands refused on a binding of the `pd-pair` plan, in
+/// the words it had: there those bindings name one decode profile, so no
+/// name but that profile's would stand ([`check_pairs_alike`]). A binding
+/// of the `epd` plan shares a request with no binding that names a
+/// canary: an `epd` binding's own is refused, below.
 ///
 /// A routing key and a shadow stand refused on such a binding too, each
 /// by its own path and in words that name the binding's plan. The key is
@@ -1066,11 +1068,11 @@ fn note_beside_request_match(
             deferred.note(path, under.ring);
         }
     }
-    // The `epd` plan's, and a pair's beside a pair's canary: a pair's
-    // binding takes a name elsewhere.
+    // A pair's alone, beside a pair's canary: a binding of either plan
+    // takes a name elsewhere.
     let names = b.profile_override == Override::Allowed;
-    if names && (plan == PlanName::Epd || cx.pair_canary) {
-        deferred.note(at.field("override"), under.named_profile);
+    if let Some(lacks) = under.named_profile.filter(|_| names && cx.pair_canary) {
+        deferred.note(at.field("override"), lacks);
     }
     // The `epd` plan's alone: a pair's binding takes a canary.
     if let Some(lacks) = under.canary.filter(|_| b.canary.is_some()) {
@@ -1115,8 +1117,8 @@ fn check_holders_alike(
 /// host asks of a pair ahead of a request's facts, where a pair's plan
 /// stands among them ([`BesideAPair`]): one plan, and under a plan of
 /// several sides one encode profile, one overload block and one set of
-/// labels (`match.labels`). Under the `epd` plan they state one decode
-/// profile too. A model's pair bindings then differ in what their `match`
+/// labels (`match.labels`). Their decode profiles may differ under
+/// either plan. A model's pair bindings then differ in what their `match`
 /// asks of a request, in their prefill profile, in their sessions rule
 /// and in their canaries, and the first of them answers for each question
 /// they state alike. The encode profile is the `epd` plan's: a host reads
@@ -1124,7 +1126,7 @@ fn check_holders_alike(
 /// them. The labels a pair or an encode request is held to are asked of
 /// the model too, ahead of the request's facts ([`Engine::pair_labels`]).
 ///
-/// Under the `pd-pair` plan the decode profile is no such question, and
+/// Under either plan the decode profile is no such question, and
 /// two bindings that name no canary may name one each. Each of a pair's
 /// decisions runs the decode profile of its request's own binding, and
 /// what a host asks of a model's decode side ahead of a request is
@@ -1166,14 +1168,14 @@ fn check_pairs_alike(specs: &[BindingSpec], beside: &BesideAPair<'_>) -> Result<
     let mut numbers = Vec::with_capacity(specs.len());
     for b in specs {
         let plan = b.plan.unwrap_or_default();
-        // The `epd` plan's, and a pair's binding's that names a canary:
-        // two of a pair that name none may name one each. One that names
+        // The decode profile of a binding that names a canary: two
+        // bindings that name none may name one each. One that names
         // none is asked beside one that names a canary, below.
         let canary = b.canary.is_some();
         let decode = b.profiles.get("decode");
         let words = (
             plan,
-            decode.filter(|_| plan == PlanName::Epd || canary),
+            decode.filter(|_| canary),
             b.profiles.get("encode"),
             overload(b),
             labels(b),
@@ -1205,13 +1207,12 @@ fn check_pairs_alike(specs: &[BindingSpec], beside: &BesideAPair<'_>) -> Result<
             if earlier.plan.unwrap_or_default() != plan {
                 return differs(at.field("plan"), PLAN_BY_REQUEST);
             }
-            // The decode profile is the `epd` plan's to state alike, and
-            // a pair's where one of the two names a canary: two bindings
-            // of a pair that name none may name one each.
+            // The decode profile is stated alike where one of the two
+            // names a canary: two bindings that name none may name one
+            // each, under either plan.
             let canaries = earlier.canary.is_some() || later.canary.is_some();
-            let decode = plan == PlanName::Epd || canaries;
             let sides = [
-                (decode, "decode", DECODE_PROFILE_BY_REQUEST),
+                (canaries, "decode", DECODE_PROFILE_BY_REQUEST),
                 (true, "encode", ENCODE_PROFILE_BY_REQUEST),
             ];
             for (alike, side, what) in sides {

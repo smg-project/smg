@@ -54,13 +54,14 @@ fn the_epd_plan_stands_beside_a_match_on_the_request() {
 }
 
 /// The bindings one model's requests can take state alike what a host asks
-/// of the `epd` plan ahead of a request's facts: one plan, one decode
-/// profile, one encode profile and one overload block. A field that differs
-/// is refused by its path on the later binding, with the place of the
-/// earlier one, and the overload block's word names the plan. What their
-/// `match` asks of a request and their prefill profile differ freely.
+/// of the `epd` plan ahead of a request's facts: one plan, one encode
+/// profile and one overload block. A field that differs is refused by its
+/// path on the later binding, with the place of the earlier one, and the
+/// overload block's word names the plan. What their `match` asks of a
+/// request, their prefill profile and their decode profile differ freely:
+/// a pair's decisions run the decode profile of its request's own binding.
 #[test]
-fn a_models_epd_bindings_differ_in_their_match_and_their_prefill_profile_alone() {
+fn a_models_epd_bindings_state_one_plan_one_encode_profile_and_one_overload_block() {
     let stock = StageRegistry::builtin();
     let alike = rest(
         r#"{"encode":"first","prefill":"third","decode":"third"}"#,
@@ -68,20 +69,21 @@ fn a_models_epd_bindings_differ_in_their_match_and_their_prefill_profile_alone()
     );
     let alike = format!("{{{SIZED},{EPD}}},{alike}");
     assert!(document(&alike).validate().is_ok(), "{alike}");
+    // A decode profile each, with one prefill profile and with two.
+    for decodes in [
+        r#"{"encode":"first","prefill":"second","decode":"second"}"#,
+        r#"{"encode":"first","prefill":"third","decode":"second"}"#,
+    ] {
+        let apart = format!("{{{SIZED},{EPD}}},{}", rest(decodes, ""));
+        let validated = document(&apart).validate();
+        assert!(validated.is_ok(), "{apart}: {:?}", validated.err());
+    }
 
     for (later, path, what) in [
         (
             format!(r#"{{"match":{{"model":"m"}},{PAIR}}}"#),
             "bindings[1].plan",
             "a plan chosen by a fact of the request",
-        ),
-        (
-            rest(
-                r#"{"encode":"first","prefill":"second","decode":"second"}"#,
-                "",
-            ),
-            "bindings[1].profiles.decode",
-            "a decode profile chosen by a fact of the request",
         ),
         (
             rest(
@@ -94,6 +96,16 @@ fn a_models_epd_bindings_differ_in_their_match_and_their_prefill_profile_alone()
         (
             rest(
                 r#"{"encode":"first","prefill":"second","decode":"third"}"#,
+                r#","overload":{"shed_when_all_vetoed":true}"#,
+            ),
+            "bindings[1].overload",
+            "an overload block chosen by a fact of the request under the epd plan",
+        ),
+        // A decode profile of its own beside another overload block: the
+        // refusal names the block.
+        (
+            rest(
+                r#"{"encode":"first","prefill":"second","decode":"second"}"#,
                 r#","overload":{"shed_when_all_vetoed":true}"#,
             ),
             "bindings[1].overload",
@@ -161,11 +173,11 @@ fn a_models_epd_bindings_list_their_labels_alike() {
 
 /// What this build lacks on an `epd` binding beside a match on the request
 /// is refused by its path, in words that name the `epd` plan: a side whose
-/// profile reads who holds a prompt, the encode side among them, and a
-/// binding that lets a request name its profile. An `epd` binding matches
-/// by a tenant or a priority band as a pair's binding and a binding of one
-/// profile do: taken under a host that states the fact, and refused by the
-/// field's own name under one that does not.
+/// profile reads who holds a prompt, the encode side among them. An `epd`
+/// binding that lets a request name its profile is taken there. An `epd`
+/// binding matches by a tenant or a priority band as a pair's binding and
+/// a binding of one profile do: taken under a host that states the fact,
+/// and refused by the field's own name under one that does not.
 #[test]
 fn what_is_not_built_on_an_epd_binding_beside_a_match_is_refused_by_its_path() {
     // A tenant and a band are the request's own on an `epd` binding too,
@@ -221,36 +233,46 @@ fn what_is_not_built_on_an_epd_binding_beside_a_match_is_refused_by_its_path() {
         assert_eq!(lacks(refused), (path.to_owned(), HELD), "{profiles}");
     }
 
-    // An `epd` binding that lets a request name its profile, under a host
-    // that hands names: the one that asks, and one that asks nothing. Under
+    // An `epd` binding lets a request name its profile, under a host that
+    // hands names: the one that asks, and one that asks nothing. The
+    // document held for a name writes it on that one binding's two sides,
+    // and a model's `epd` bindings may name a decode profile each. Under
     // no match the binding says the word, as before.
     #[cfg(feature = "in-process")]
     {
-        const NAMED: &str = "a profile a request names on a binding of the epd plan in a document that matches by a fact of the request";
         let naming = StageRegistry::builtin().naming_profiles();
         let allowed = r#","override":"allowed""#;
         let profiles = r#"{"encode":"first","prefill":"second","decode":"third"}"#;
-        for (bindings, path) in [
-            (
-                format!(
-                    r#"{{{SIZED},{EPD},"override":"allowed"}},{}"#,
-                    rest(profiles, "")
-                ),
-                "bindings[0].override",
-            ),
-            (
-                format!("{{{SIZED},{EPD}}},{}", rest(profiles, allowed)),
-                "bindings[1].override",
-            ),
-        ] {
-            assert_eq!(
-                lacks(refusal(&bindings, &naming)),
-                (path.to_owned(), NAMED),
-                "{bindings}"
-            );
+        let asks = format!(r#"{{{SIZED},{EPD},"override":"allowed"}}"#);
+        let named = [
+            format!("{asks},{}", rest(profiles, "")),
+            format!("{{{SIZED},{EPD}}},{}", rest(profiles, allowed)),
+        ];
+        for bindings in &named {
+            let validated = document(bindings).validate_in(&naming, &[]);
+            assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
         }
         let plain = rest(profiles, allowed);
         assert!(document(&plain).validate_in(&naming, &[]).is_ok());
+
+        // A pair's canary refuses the word on a pair's binding, where a
+        // model's pair bindings name one decode profile. It refuses none
+        // on an `epd` binding: no request of an `epd` binding can be taken
+        // by a binding that names a canary. Here the canary is another
+        // model's.
+        let follows = StageRegistry::builtin()
+            .naming_profiles()
+            .following_first_decisions();
+        let canary = concat!(
+            r#"{"match":{"model":"other"},"plan":"pd-pair","#,
+            r#""profiles":{"prefill":"second","decode":"third"},"#,
+            r#""canary":{"profiles":{"prefill":"first"},"percent":5}}"#
+        );
+        for bindings in &named {
+            let beside = format!("{bindings},{canary}");
+            let validated = document(&beside).validate_in(&follows, &[]);
+            assert!(validated.is_ok(), "{beside}: {:?}", validated.err());
+        }
     }
 }
 

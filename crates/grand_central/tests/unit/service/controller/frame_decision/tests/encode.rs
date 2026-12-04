@@ -96,7 +96,7 @@ fn decided_on(
 }
 
 /// [`decided_on`] with buffers of the frame's own.
-fn served_encode(
+pub(super) fn served_encode(
     store: &MemoryStore,
     objects: &Objects<Members>,
     frame: proto::DecideRequest,

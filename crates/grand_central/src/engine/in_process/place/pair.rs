@@ -80,14 +80,14 @@ use crate::{
 /// `request` resolves to, and that binding's one profile where it names no
 /// other
 /// ([`Engine::decode_profile_of`](crate::engine::framework::Engine::decode_profile_of)).
-/// Where a request's facts choose among the model's `pd-pair` bindings,
+/// Where a request's facts choose among the model's pair bindings,
 /// each may name a decode profile of its own: the label is that of the
 /// binding `request` takes, found by the facts a binding's match reads
-/// ([`decode_asked`]). It is looked up under a document two `pd-pair`
+/// ([`decode_asked`]). It is looked up under a document two pair
 /// bindings of which name a decode profile each for one request, and
 /// under no other: a model that one binding answers for pays nothing for
-/// it, and neither does one whose bindings name one decode profile, as
-/// those of the `epd` plan do. The empty label where no binding matches.
+/// it. An encode request's pair is labelled so too, under the `epd`
+/// plan. The empty label where no binding matches.
 ///
 /// Drawn into its caller, with [`decode_label_under`]: the lookup by the
 /// request stands out of line, so a pair's call holds the one lookup of

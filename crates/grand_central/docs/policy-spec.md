@@ -947,12 +947,12 @@ Both pick their decode by `decode`.
 
 - The bindings that can take one model's requests state the same plan.
   Under `pd-pair` and `epd` they also state the same `overload` block and list the same `match.labels`.
-  Under `epd` they name the same `profiles.decode` and the same `profiles.encode` too.
+  Under `epd` they name the same `profiles.encode` too.
 
-- So `pd-pair` bindings differ in what `match` asks of a request, in their two profiles, in `sessions` and in their canaries.
-  No fact of a request chooses an `epd` binding's decode profile, an encode profile, an `overload` block or labels yet.
+- So such bindings differ in what `match` asks of a request, in their prefill and decode profiles and in `sessions`, and `pd-pair` bindings in their canaries.
+  No fact of a request chooses an encode profile, an `overload` block or labels yet.
 
-- A fact of a request can choose a pair's decode profile, between two bindings that name no canary.
+- A fact of a request can choose a pair's decode profile under either plan, between two bindings that name no canary.
   Two `pd-pair` bindings name the same `profiles.decode` where one of them names a `canary`.
 
 - A decode picked after its prefill runs the decode profile of the binding its call's request takes, under the spec then in force.
@@ -971,13 +971,12 @@ In this build such a spec is refused where it holds one of these:
 |---|---|
 | A side of either plan whose profile holds `prefix-affinity` or `warmup-slice`. | `bindings[N].profiles.prefill`, `bindings[N].profiles.decode` or `bindings[N].profiles.encode` |
 | A side of either plan whose profile holds `consistent-hash`, or such a side of either plan's `canary`. | `bindings[N].profiles.prefill`, `bindings[N].profiles.decode` or `bindings[N].profiles.encode`, or the same side under `bindings[N].canary` |
-| An `epd` binding that says `override: allowed`. | `bindings[N].override` |
 | A `pd-pair` binding that says `override: allowed`, in a spec whose `pd-pair` bindings name a `canary`. | `bindings[N].override` |
 | A `pd-pair` or `epd` binding with a `routing_key`, in any host. | `bindings[N].routing_key` |
 | An `epd` binding with a `canary`, in any host. | `bindings[N].canary` |
 | A `pd-pair` or `epd` binding with a `shadow`, in any host. | `bindings[N].shadow` |
 | Two bindings that can take one model's requests, under two plans. | `bindings[N].plan`, the later binding's |
-| Two such `epd` bindings with two decode profiles, or two such `pd-pair` bindings one of which names a `canary`. | `bindings[N].profiles.decode`, the later binding's |
+| Two such `pd-pair` bindings with two decode profiles, one of which names a `canary`. | `bindings[N].profiles.decode`, the later binding's |
 | Two such `epd` bindings with two encode profiles. | `bindings[N].profiles.encode`, the later binding's |
 | Two such bindings with two `overload` blocks. | `bindings[N].overload`, the later binding's |
 | Two such bindings with two sets of `match.labels`. | `bindings[N].match.labels`, the later binding's |
@@ -2267,8 +2266,8 @@ The binding that takes the request says whether its name counts.
 - Several bindings can take one model's requests there.
   Where one of them says the word, the engine tells its host every profile's needs for that model.
 
-- A `pd-pair` binding of such a spec can say the word: the named profile decides both sides of its pair.
-  It cannot in a spec whose `pd-pair` bindings name a `canary`, and an `epd` binding cannot yet.
+- A `pd-pair` or an `epd` binding of such a spec can say the word: the named profile decides both sides of its pair.
+  A `pd-pair` binding cannot in a spec whose `pd-pair` bindings name a `canary`.
   Such a spec is refused by `bindings[N].override`.
 
 **Limits.**

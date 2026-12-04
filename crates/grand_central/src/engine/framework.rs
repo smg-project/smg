@@ -7418,7 +7418,7 @@ struct ByModel {
     /// Whether a miss answers the question of a model's decode profile by
     /// the first binding that names the model ([`Self::first_decoding`]):
     /// under a document that states a request field, until the engine is
-    /// told that two `pd-pair` bindings name a decode profile each for one
+    /// told that two pair bindings name a decode profile each for one
     /// request ([`Engine::decode_by_request`]). That miss tests this one
     /// word where another question's miss tests the list
     /// ([`Self::first_named`]).
@@ -9703,8 +9703,7 @@ impl Engine {
     /// ([`Self::first_taker`]), where that binding's plan pairs. It answers
     /// for what a model's pair bindings state alike: the plan, the labels,
     /// the encode profile of the `epd` plan and the word for a pool the
-    /// overload veto empties. Under the `epd` plan they state one decode
-    /// profile too. Under the `pd-pair` plan their decode profiles may
+    /// overload veto empties. Under either plan their decode profiles may
     /// differ, and no question of a decode profile is asked of it ahead of
     /// a request ([`Self::pair_side`]). A decode decided after its prefill
     /// finds its request's own binding first ([`Self::pair_entry_of`]), and
@@ -9740,10 +9739,10 @@ impl Engine {
     /// of the decode side.
     ///
     /// Where a request's facts choose among the model's pair bindings, the
-    /// first of them answers where those name one decode profile: under
-    /// the `epd` plan, and under a document no two `pd-pair` bindings of
-    /// which name one each for one request. Under any other document a
-    /// `pd-pair` model is answered `None` ([`Self::decode_by_request`]),
+    /// first of them answers where those name one decode profile: under a
+    /// document no two pair bindings of which name one each for one
+    /// request. Under any other document such a model is answered `None`,
+    /// under either plan ([`Self::decode_by_request`]),
     /// and the pair's request says which binding decided it
     /// ([`Self::decode_profile_by`]). The lookup is this question's own
     /// ([`Self::first_decoder`]): it finds a binding as every question of

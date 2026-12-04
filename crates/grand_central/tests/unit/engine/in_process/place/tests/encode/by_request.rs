@@ -2,8 +2,8 @@
 //! bindings ask a fact of the request. The call makes the request, and the
 //! binding the request takes decides its pair. Each item's encoder is
 //! placed by the one encode profile the bindings name, and a decode decided
-//! again on the placement runs the one decode profile they name, whatever
-//! request its call is handed. A tenant and a priority band are facts of
+//! again on the placement runs the decode profile of the binding its call's
+//! request takes. A tenant and a priority band are facts of
 //! the request too, under a host that states them. The call reads the
 //! request's key off the binding that takes the request, and the pass
 //! decides the pair under that binding's sessions rule, at its first
@@ -204,6 +204,138 @@ fn an_encode_requests_later_decode_runs_the_one_decode_profile_whatever_its_call
         let labels = (placement.profile, placement.decode_profile);
         assert_eq!(labels, (prefill, Some("decode")));
         named.decrement_load();
+    }
+}
+
+/// The encode document of [`fewest`], its decode picked after its prefill,
+/// stated by two bindings. A prompt of eight token ids or more pairs under
+/// the decode profile `turned`, a copy of `decode` that takes its list's
+/// turns. Every other request picks its decode by `decode`, the fewest
+/// requests. The two bindings name the one encode profile and the one
+/// prefill profile.
+fn decodes_by_size() -> PolicySpec {
+    let mut document = fewest(DecodePick::AfterPrefill);
+    document.generation = 1;
+    let mut turned = document.profiles["decode"].clone();
+    turned.pick = "round-robin".into();
+    document.profiles.insert("turned".to_owned(), turned);
+    let mut long = document.bindings[0].clone();
+    long.matcher.prompt_tokens = Some(Bounds {
+        min: Some(8),
+        max: None,
+    });
+    long.profiles
+        .insert("decode".to_owned(), "turned".to_owned());
+    document.bindings.insert(0, long);
+    document
+}
+
+/// A fact of the request chooses the decode profile of an encode request's
+/// pair. The placement names the decode profile of the binding its request
+/// takes, by its label: no one binding answers for the model, so the call
+/// finds the label by the request. A decode decided again runs the decode
+/// profile of the binding its call's request takes. Here two long prompts'
+/// requests are asked again with a short prompt while the first decode
+/// holds a request: each call takes the other decode, by the fewest
+/// requests, where the long prompts' rotation would take each decode once.
+/// The placement keeps the label of its first decision, and its item keeps
+/// its encoder.
+#[test]
+fn a_fact_of_the_request_chooses_the_decode_profile_of_an_encode_requests_pair() {
+    let engine = hosted(engine_of(&decodes_by_size()));
+    let three = Three::of([1, 2, 1], |_, _| false);
+    let said: Said<'_> = (&[PLAIN], &[1]);
+    let keys = [Identity::plain("item-a")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let sized = |tokens: &'static [u32]| PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(tokens),
+            ..Prompt::NONE
+        },
+        decode_again: true,
+        ..asking(three.lists(said), items)
+    };
+    for (tokens, decode) in [(LONG, "turned"), (SHORT, "decode")] {
+        let placement = engine.place(&sized(tokens)).expect("a placement");
+        let labels = (placement.profile, placement.decode_profile);
+        assert_eq!(labels, ("prefill", Some(decode)));
+    }
+    let loaded = &three.workers[1][0];
+    for turn in 0..2 {
+        let mut placement = engine.place(&sized(LONG)).expect("a placement");
+        placement.sent(Side::Prefill);
+        loaded.increment_load();
+        assert_eq!(placement.decode_again(&sized(SHORT)), Ok(()), "{turn}");
+        assert_eq!(three.places(&placement), (0, 1, vec![0]), "{turn}");
+        assert_eq!(placement.decode_profile, Some("turned"), "{turn}");
+        loaded.decrement_load();
+    }
+}
+
+/// An `epd` binding beside a match on the request lets a request name its
+/// profile. Here the long prompts' binding says `override: allowed` and
+/// the other is locked. A long prompt that names `decode` is decided by
+/// that profile on its pair's two sides, under its own binding, and its
+/// decode decided again goes by the name too. A short prompt's name is
+/// ignored, and a long prompt that names none is decided by its binding's
+/// own profiles. Each request's item is placed by the one encode profile.
+#[test]
+fn an_epd_binding_beside_a_match_takes_a_name() {
+    let mut document = decodes_by_size();
+    document.bindings[0].profile_override = serde_json::from_str(r#""allowed""#).expect("the word");
+    let catalog = StageRegistry::builtin().naming_profiles();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let engine = hosted(InProcess::new(spec.expect("the document validates")));
+    let three = Three::of([1, 2, 1], |_, _| false);
+    let said: Said<'_> = (&[PLAIN], &[1]);
+    let keys = [Identity::plain("item-a")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let sized = |tokens: &'static [u32]| PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(tokens),
+            ..Prompt::NONE
+        },
+        decode_again: true,
+        ..asking(three.lists(said), items)
+    };
+    // The labels name the binding that took each request: the long
+    // prompts' own decode profile is `turned`, and the other's `decode`.
+    for (tokens, name, labels) in [
+        (LONG, Some(&b"decode"[..]), ("decode", "decode")),
+        (LONG, None, ("prefill", "turned")),
+        (SHORT, Some(&b"turned"[..]), ("prefill", "decode")),
+    ] {
+        let request = sized(tokens);
+        let placement = match name {
+            Some(name) => engine.place_overriding(&request, name),
+            None => engine.place(&request),
+        };
+        let placement = placement.expect("a placement");
+        let named = (placement.profile, placement.decode_profile);
+        assert_eq!(named, (labels.0, Some(labels.1)), "{name:?}");
+        assert_eq!(three.places(&placement).2, [0], "{name:?}");
+    }
+    // The named request's decode decided again goes by its name: the call
+    // finds its request's binding by the request, as the first call did.
+    // Asked while the first decode holds a request, it takes the other by
+    // the fewest requests, twice, where the binding's own rotation would
+    // take each decode once.
+    let loaded = &three.workers[1][0];
+    for turn in 0..2 {
+        let request = sized(LONG);
+        let placement = engine.place_overriding(&request, b"decode");
+        let mut placement = placement.expect("a placement");
+        placement.sent(Side::Prefill);
+        loaded.increment_load();
+        assert_eq!(placement.decode_again(&request), Ok(()), "{turn}");
+        assert_eq!(three.places(&placement), (0, 1, vec![0]), "{turn}");
+        loaded.decrement_load();
     }
 }
 
