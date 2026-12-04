@@ -6,6 +6,14 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 
 ### Changed
 
+- A stop sequence longer than 1,024 bytes is refused on every request form (`stop` of a
+  chat, completion or responses request and of the generate `sampling_params`,
+  `stop_sequences` of an interactions or messages request) with the code
+  `stop_sequence_too_long`, and a `CreateMessageRequest` with more than 64 `stop_sequences`
+  is refused with `too_many_stop_sequences`; the counts of the other forms stand as they
+  were. Every stop sequence of a request is compiled into its stop matcher, so the bound
+  settles the memory and the work one stop sequence can ask of that matcher, and with the
+  count bound of a form what one request can ask.
 - A `CompletionRequest` whose `best_of` equals `n` validates: the public API gives both fields
   the default 1, so a request that states both defaults is the plain one and is no longer refused
   under `best_of_less_than_n`. A `best_of` under `n` is still refused with that code (its sentence
