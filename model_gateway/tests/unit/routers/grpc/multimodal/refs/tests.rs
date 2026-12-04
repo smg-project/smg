@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use openai_protocol::model_card::ModelCard;
 use smg_worker::{
-    identity::basic::{WorkerType, NIXL_CONNECTOR},
+    identity::basic::{ConnectionMode, WorkerType, NIXL_CONNECTOR},
     test_support::no_health_check,
 };
 
