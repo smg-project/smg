@@ -1,0 +1,272 @@
+//! The cases of an admission's limits in `enforce` at the engine over
+//! worker lists: a request over a budget is shed under the limits' name at
+//! its call's first decision, with a retry hint, and charges no limit.
+
+use super::*;
+use crate::engine::{
+    decision::{Decision, Shed, ShedReason, Trace},
+    in_process::{admitted::limited, place::Unplaced},
+};
+
+/// The answer for a request that a limit refused with the hint
+/// `retry_after_secs`: a shed with the reason of a flow limit, under the
+/// limits' name, that names no side.
+fn shed(retry_after_secs: u16) -> Unplaced {
+    Unplaced::Shed {
+        reason: ShedReason::FlowLimit,
+        emptied_by: "admission-limit",
+        retry_after_secs,
+        side: None,
+    }
+}
+
+/// A limit's shed says the reason of a flow limit under the limits' name,
+/// with the hint it is handed: a count of seconds, or zero where no retry
+/// helps. It names no side, lets no host hold the request, and its trace
+/// bears the request's seed and the generation in force, and nothing
+/// more.
+#[test]
+fn a_limits_shed_says_its_name_and_the_hint_it_is_handed() {
+    for hint in [0_u16, 1, 37, u16::MAX] {
+        assert_eq!(
+            limited(hint, 11, 4),
+            Decision::Shed(Shed {
+                reason: ShedReason::FlowLimit,
+                emptied_by: "admission-limit",
+                retry_after_secs: hint,
+                wait_allowed: false,
+                side: None,
+                trace: Trace {
+                    seed: 11,
+                    generation: 4,
+                    ..Trace::default()
+                },
+            })
+        );
+    }
+}
+
+/// A request over a budget in `enforce` is shed at its call's first
+/// decision: with the reason of a flow limit, under the limits' name, and
+/// with the seconds until the budget has room for it. It charges no
+/// limit. A limit beside it that is only counted takes nothing: it says
+/// that it would refuse where it has no room either, and nothing where it
+/// has. A later decision of a call is not judged.
+#[test]
+fn a_request_over_a_budget_in_enforce_is_shed_under_the_limits_name() {
+    // Two requests a minute are enforced, and four tokens a tenant are
+    // counted: one request of the cases' body.
+    let limits = json!([
+        { "by": "admission", "requests_per_minute": 2, "mode": "enforce" },
+        { "by": "tenant", "tokens_per_minute": 4 },
+    ]);
+    let engine = hosted(&limiting(stock("round_robin"), 1, limits));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |tenant: Option<&'static str>, attempt: u8| {
+        let request = asked(tenant, attempt, WorkerLists::Single(members.lent()));
+        engine.place(&request).map(drop)
+    };
+    assert_eq!(place(Some("a"), 0), Ok(()));
+    assert_eq!(place(Some("b"), 0), Ok(()));
+    assert_eq!(
+        limits_of(engine),
+        [([2, 0, 0, 0, 0], 1), ([2, 0, 0, 0, 0], 2)]
+    );
+    // The admission's two are spent. The third request waits for one
+    // request's refill: half a minute, less the moment that passed.
+    let Err(Unplaced::Shed {
+        reason,
+        emptied_by,
+        retry_after_secs,
+        side,
+    }) = place(Some("a"), 0)
+    else {
+        panic!("a request over the budget is shed");
+    };
+    assert_eq!(
+        (reason, emptied_by, side),
+        (ShedReason::FlowLimit, "admission-limit", None)
+    );
+    assert!(
+        (1..=30).contains(&retry_after_secs),
+        "{retry_after_secs} seconds"
+    );
+    assert_eq!(
+        limits_of(engine),
+        [([2, 1, 0, 0, 0], 1), ([2, 0, 1, 0, 0], 2)],
+        "refused by the one, and counted by the other, which has no room either"
+    );
+    // A tenant whose own limit has room: that limit counts nothing, and
+    // keeps no counter for the tenant.
+    assert!(place(Some("c"), 0).is_err());
+    assert_eq!(
+        limits_of(engine),
+        [([2, 2, 0, 0, 0], 1), ([2, 0, 1, 0, 0], 2)]
+    );
+    // A later decision of a call is neither judged nor charged.
+    assert_eq!(place(Some("a"), 1), Ok(()));
+    assert_eq!(
+        limits_of(engine),
+        [([2, 2, 0, 0, 0], 1), ([2, 0, 1, 0, 0], 2)]
+    );
+}
+
+/// A request that asks more than a whole budget in `enforce` is shed with
+/// a hint of zero: no retry helps. Every road a single request takes to
+/// its worker sheds it so, under each stock profile.
+#[test]
+fn a_request_over_a_whole_budget_is_shed_with_no_retry_under_each_stock_profile() {
+    for name in ["round_robin", "random", "power_of_two", "least_load"] {
+        // Three tokens a minute, and the cases' body is four.
+        let limits = json!([{ "by": "admission", "tokens_per_minute": 3, "mode": "enforce" }]);
+        let engine = hosted(&limiting(stock(name), 1, limits));
+        let list = pool(3);
+        let members = PublishedList::new(Arc::clone(&list));
+        for _ in 0..2 {
+            let request = asked(Some("a"), 0, WorkerLists::Single(members.lent()));
+            assert_eq!(engine.place(&request).err(), Some(shed(0)), "{name}");
+        }
+        assert_eq!(limits_of(engine), [([0, 2, 0, 0, 0], 1)], "{name}");
+    }
+}
+
+/// A pair over a budget in `enforce` is shed at its first decision, ahead
+/// of its two sides, and its shed names no side. A pair that states no
+/// tenant passes a limit by tenant uncounted, as a single request does.
+#[test]
+fn a_pair_over_a_budget_in_enforce_is_shed_ahead_of_its_two_sides() {
+    // Two requests a minute for the admission, and three tokens a tenant:
+    // less than the cases' body.
+    let limits = json!([
+        { "by": "admission", "requests_per_minute": 2, "mode": "enforce" },
+        { "by": "tenant", "tokens_per_minute": 3, "mode": "enforce" },
+    ]);
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let engine = hosted(&limiting(presets, 1, limits));
+    let prefills = side("prefill", WorkerType::Prefill, 2);
+    let decodes = side("decode", WorkerType::Decode, 2);
+    let published = [&prefills, &decodes].map(|list| PublishedList::new(Arc::clone(list)));
+    let classes = PartnerClasses::number(2, [&[0_u32, 1][..], &[0, 1][..]]);
+    let place = |tenant: Option<&'static str>, attempt: u8| {
+        let lists = PairLists {
+            prefill: published[0].lent(),
+            decode: published[1].lent(),
+            classes: &classes,
+            admission: &Open,
+            prefill_places: None,
+            decode_places: None,
+            prefill_stalled: &[],
+            prefill_held: &[],
+            decode_stalled: &[],
+            decode_held: &[],
+        };
+        let request = asked(tenant, attempt, WorkerLists::Pair(lists));
+        engine.place(&request).map(drop)
+    };
+    assert_eq!(place(None, 0), Ok(()));
+    assert_eq!(place(None, 0), Ok(()));
+    assert_eq!(
+        limits_of(engine),
+        [([2, 0, 0, 0, 0], 1), ([0, 0, 0, 2, 0], 0)],
+        "one charge a pair, and no tenant to count it under"
+    );
+    // The admission's two are spent: a third pair waits for its refill.
+    let Err(Unplaced::Shed {
+        reason,
+        emptied_by,
+        retry_after_secs,
+        side,
+    }) = place(None, 0)
+    else {
+        panic!("a pair over the budget is shed");
+    };
+    assert_eq!(
+        (reason, emptied_by, side),
+        (ShedReason::FlowLimit, "admission-limit", None)
+    );
+    assert!(
+        (1..=30).contains(&retry_after_secs),
+        "{retry_after_secs} seconds"
+    );
+    // A tenant's pair asks more than its whole budget: no retry helps.
+    assert_eq!(place(Some("a"), 0), Err(shed(0)));
+    assert_eq!(
+        limits_of(engine),
+        [([2, 2, 0, 0, 0], 1), ([0, 1, 0, 2, 0], 0)],
+        "refused pairs charge nothing, and a refused tenant keeps no counter"
+    );
+    // A later decision of a pair's call is not judged. It is decided whole
+    // behind the refusals: the thread's rows stand as they stood.
+    assert_eq!(place(Some("a"), 1), Ok(()));
+    assert_eq!(
+        limits_of(engine),
+        [([2, 2, 0, 0, 0], 1), ([0, 1, 0, 2, 0], 0)]
+    );
+}
+
+/// The budget comes first: a request that a limit refuses is not judged
+/// against its admission's lines, whatever its band.
+#[test]
+fn a_request_that_a_limit_refuses_is_not_judged_against_the_lines() {
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
+    let mut document = admitting(stock("round_robin"), 1, lines);
+    let limits = json!([{ "by": "admission", "requests_per_minute": 1, "mode": "enforce" }]);
+    for admission in document.admissions.values_mut() {
+        admission.limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
+    }
+    let engine = hosted(&document);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |priority: i32| {
+        let request = PlaceRequest {
+            priority,
+            ..asked(Some("a"), 0, WorkerLists::Single(members.lent()))
+        };
+        engine.place(&request).map(drop)
+    };
+    assert_eq!(place(-100), Ok(()));
+    assert_eq!(
+        counted(engine, Some(-100)),
+        (1, 0),
+        "charged first, and judged then"
+    );
+    assert!(place(-100).is_err(), "the budget's one is spent");
+    assert!(place(0).is_err(), "a limit counts every band");
+    assert_eq!(limits_of(engine), [([1, 2, 0, 0, 0], 1)]);
+    assert_eq!(
+        counted(engine, Some(-100)),
+        (1, 0),
+        "the lines were not asked of the refused request"
+    );
+}
+
+/// A pushed document that turns a limit from `log-only` to `enforce`, at
+/// its place and by its key, keeps what was spent: the limit refuses from
+/// its next request on, and its counts go on.
+#[test]
+fn a_limit_that_a_pushed_document_turns_to_enforce_refuses_at_once() {
+    let by_admission =
+        |mode: &str| json!([{ "by": "admission", "requests_per_minute": 2, "mode": mode }]);
+    let engine = hosted(&limiting(stock("round_robin"), 1, by_admission("log-only")));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = || {
+        let request = asked(Some("a"), 0, WorkerLists::Single(members.lent()));
+        engine.place(&request).map(drop)
+    };
+    for _ in 0..3 {
+        assert_eq!(place(), Ok(()), "counted alone");
+    }
+    assert_eq!(limits_of(engine), [([2, 0, 1, 0, 0], 1)]);
+    let enforced = applied(&limiting(stock("round_robin"), 2, by_admission("enforce")));
+    engine
+        .apply(enforced)
+        .expect("a number above the standing one");
+    assert!(place().is_err(), "what was spent is spent");
+    assert_eq!(
+        limits_of(engine),
+        [([2, 1, 1, 0, 0], 1)],
+        "the counts go on"
+    );
+}

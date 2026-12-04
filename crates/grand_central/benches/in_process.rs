@@ -75,7 +75,13 @@
 //! states one of 1,024 tenants by its turn's seed (`--entry place` alone).
 //! `--limit no-tenant` states the same limit over requests that state no
 //! tenant: each passes it uncounted. With no `--admission` the admission
-//! states the limit and no line.
+//! states the limit and no line. `--limit both` states two limits, one by
+//! admission and one by tenant, over requests that each state a tenant.
+//! `--limit-mode enforce` writes each limit in `enforce`: a request is
+//! looked at in each, under their locks held together, and charged.
+//! `--limit-mode refused` writes each in `enforce` with one request a
+//! minute: every request behind a budget's first is shed under the limits'
+//! name, and a turn answered so counts (`--entry place` alone).
 //! `--labels N` has the cell's binding list one label, which the first
 //! worker of each `N` of the list carries: each request is then held to
 //! those workers. Under the cells `round_robin`, `random` and
@@ -1667,6 +1673,10 @@ struct Run {
     /// the cell's requests state a tenant: the bench's `admitted` file
     /// reads it.
     limit: Option<admitted::Limit>,
+    /// The mode the cell's admission writes each limit in, and whether a
+    /// limit refuses the run's requests: the bench's `admitted` file reads
+    /// it.
+    limit_mode: admitted::Mode,
     /// How many lists of the cell's workers a caller asks by turns: one, or
     /// two.
     lists: u64,
@@ -1715,6 +1725,7 @@ fn run() -> Run {
         labels: 0,
         labels_at: None,
         limit: None,
+        limit_mode: admitted::Mode::Counted,
         lists: 1,
         live_gates: false,
         no_room: 0,
@@ -1763,6 +1774,7 @@ fn run() -> Run {
             "--labels" => run.labels = number() as usize,
             "--labels-at" => run.labels_at = Some(number() as usize),
             "--limit" => run.limit = Some(admitted::Limit::named(&value)),
+            "--limit-mode" => run.limit_mode = admitted::Mode::named(&value),
             "--lists" => run.lists = number(),
             "--live-gates" => run.live_gates = number() != 0,
             "--no-room" => run.no_room = number() as usize,
@@ -2199,6 +2211,18 @@ fn main() {
             });
             return;
         }
+        if admitted::refuses(&run) {
+            assert!(
+                run.entry == "place",
+                "--limit-mode refused at the entry `place`"
+            );
+            let tenants = admitted::states_tenants(&run);
+            measure(&run, &host, upkeep, publish, converted, |seed| {
+                ask(beside);
+                place::limited(&host, seed, tenants)
+            });
+            return;
+        }
         if admitted::states_tenants(&run) {
             assert!(run.entry == "place", "--limit tenant at the entry `place`");
             measure(&run, &host, upkeep, publish, converted, |seed| {
@@ -2216,6 +2240,10 @@ fn main() {
     assert!(
         !admitted::states_tenants(&run),
         "--limit tenant takes the entry `place`: the engine's own entry states no tenant here"
+    );
+    assert!(
+        !admitted::refuses(&run),
+        "--limit-mode refused takes the entry `place`: a turn that a limit sheds counts there"
     );
     // The cell's workers published a second time: a list of its own, asked
     // ahead of each turn's own decision (`--lists 2`).

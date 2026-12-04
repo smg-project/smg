@@ -420,8 +420,8 @@ The engine writes them as text at each scrape (`InProcess::render_series`), and 
   They read zero where the admission never held a request.
 
 - `smg_policy_admission_limit_requests_total{admission,limit,result}` counts the requests at their first decision by a limit's answer.
-  `result` is `passed`, `would-refuse`, `no-tenant` or `past-bound`.
-  `refused` reads zero: no limit refuses a request yet.
+  `result` is `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`.
+  A limit in `enforce` counts `refused` for a request that it keeps out, and a limit in `log-only` counts `would-refuse`.
 
 - `smg_policy_admission_limit_counters{admission,limit}` is the counters the limit holds now.
   A limit by admission holds one.

@@ -2301,9 +2301,10 @@ pub enum Unplaced {
     /// The engine shed the request. A caller answers by `reason`: the
     /// model's workers are overloaded ([`ShedReason::Saturated`]), it has
     /// no worker for the request ([`ShedReason::NoEndpoints`]), a queue is
-    /// at its limit ([`ShedReason::FlowLimit`]), the decision's time
-    /// passed ([`ShedReason::Deadline`]), or the policy declined the
-    /// request ([`ShedReason::PolicyDeclined`]).
+    /// at its limit or, under the name `admission-limit`, a rate limit's
+    /// budget has no room for the request ([`ShedReason::FlowLimit`]), the
+    /// decision's time passed ([`ShedReason::Deadline`]), or the policy
+    /// declined the request ([`ShedReason::PolicyDeclined`]).
     Shed {
         /// Why.
         reason: ShedReason,
@@ -2328,7 +2329,10 @@ pub enum Unplaced {
         /// refusal line can name it.
         emptied_by: &'static str,
         /// The seconds after which a retry may find room: a caller's
-        /// retry hint.
+        /// retry hint. Under the name `admission-limit` the engine
+        /// counts it from the limit's budget, and zero says that no
+        /// retry helps: the request asks more than a whole budget
+        /// ([`Shed::retry_after_secs`](crate::engine::decision::Shed::retry_after_secs)).
         retry_after_secs: u16,
         /// The side of a pair this refusal is for, by the one definition
         /// at the decision's field

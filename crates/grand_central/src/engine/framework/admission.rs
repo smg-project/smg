@@ -1056,6 +1056,14 @@ impl Admitted {
         limited.map_or(&[], |limited| &limited.limits)
     }
 
+    /// The name of the admission the binding at `at` names, where that
+    /// one is on and states a limit: the name a ticket of its hold bears.
+    pub(crate) fn limited_name_of(&self, at: u32) -> Option<&str> {
+        let limited = self.limited_of_binding.get(at as usize).copied();
+        let limited = limited.flatten().and_then(|at| self.limited.get(at));
+        limited.map(|limited| &*limited.name)
+    }
+
     /// Whether the binding at `at` names an admission that is on: one that
     /// states a line, or one that states a limit.
     pub(crate) fn named_at(&self, at: u32) -> bool {

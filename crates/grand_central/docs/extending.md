@@ -114,6 +114,13 @@ This holds there in this build:
 - A limit of tokens charges the size that the host states of a request's body, `PlaceRequest::body_tokens`.
   A request that states none is charged one request and no token.
 
+- A request over a budget in `enforce` is refused at that charge, ahead of the hold: it takes no ticket.
+  The placing call answers `Unplaced::Shed` with the reason `FlowLimit`, under the name `admission-limit`.
+  Its retry hint is the wait in seconds, and zero says that no retry helps.
+
+- A request that hands a ticket back at the ticket's turn is charged no second time.
+  One that hands back any other ticket is a new arrival to the limits, as it is to the hold.
+
 - `InProcess::decide_at` and `PairLists::decide` judge and charge at each decision.
   A host that asks one again for the same request states a later attempt, or the request is judged and charged again.
 

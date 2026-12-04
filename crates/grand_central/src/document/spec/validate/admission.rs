@@ -12,7 +12,7 @@
 //! ([`Host::restates_lines`]). That engine counts a limit of one that is
 //! on, in a host that counts limits ([`Host::counts_limits`]). Elsewhere
 //! the limit is refused at its `limits`. Every build refuses a limit in
-//! `enforce`, at its `mode`.
+//! `enforce` whose amount times `share` is under 1, at its `mode`.
 
 use std::{collections::BTreeMap, fmt};
 
@@ -65,9 +65,10 @@ const BOTH_ENDS: &str = "a range with both min and max";
 /// ([`Host::counts_limits`]).
 const LIMIT_ON: &str = "a limit of an admission that is on";
 
-/// What this build lacks under a limit in `enforce`: a limit counts what
-/// it would refuse, and no engine refuses a request by one yet.
-const LIMIT_IN_ENFORCE: &str = "a limit in `enforce`";
+/// What no build runs: a limit in `enforce` with an amount that the
+/// admission's `share` brings under 1. Its budget in this host has no room
+/// for one request, or for one token, so it would refuse every request.
+const ENFORCED_UNDER_ONE: &str = "a limit in `enforce` whose amount times `share` is under 1";
 
 /// What this build lacks under a host that states no request's tenant: a
 /// limit by tenant would count nobody there.
@@ -126,9 +127,10 @@ pub(super) struct Host {
 /// Checks the admissions `spec` lists: their count, each name, which is
 /// written as a signal's, and each field by its path. `signals` are the
 /// document's, resolved. An admission that is on is noted in `deferred`
-/// by what `host` says, then by a limit in `enforce`, then by a limit
-/// where the host or the build counts none, and last by the lack of a
-/// build without the engine over worker lists.
+/// by what `host` says, then by a limit in `enforce` whose budget is under
+/// one request or one token, then by a limit where the host or the build
+/// counts none, and last by the lack of a build without the engine over
+/// worker lists.
 pub(super) fn check_admissions(
     spec: &PolicySpec,
     signals: &[SignalColumn],
@@ -167,10 +169,19 @@ pub(super) fn check_admissions(
             let path = format!("{}.limits[{index}].by", at.0);
             deferred.note(path, BY_TENANT_WITH_NO_TENANT);
         }
-        let enforced = |limit: &AdmissionLimit| limit.mode == AdmissionMode::Enforce;
-        if let Some(index) = admission.limits.iter().position(enforced) {
+        // A limit in `enforce` refuses the request it has no room for. One
+        // whose budget in this host is under one request, or under one
+        // token, would refuse them all: an outage written in a spec.
+        let under_one = |amount: Option<u32>| {
+            amount.is_some_and(|amount| f64::from(amount) * admission.share < 1.0)
+        };
+        let starved = |limit: &AdmissionLimit| {
+            limit.mode == AdmissionMode::Enforce
+                && (under_one(limit.requests_per_minute) || under_one(limit.tokens_per_minute))
+        };
+        if let Some(index) = admission.limits.iter().position(starved) {
             let path = format!("{}.limits[{index}].mode", at.0);
-            deferred.note(path, LIMIT_IN_ENFORCE);
+            deferred.note(path, ENFORCED_UNDER_ONE);
         }
         let counted = cfg!(feature = "in-process") && host.counts_limits;
         if !admission.limits.is_empty() && !counted {

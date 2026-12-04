@@ -38,6 +38,8 @@ use crate::{
     stages::registry::StageRegistry,
 };
 
+mod enforced;
+
 /// The prompt of each request of these cases: four token ids.
 const PROMPT: [u32; 4] = [7; 4];
 
