@@ -250,7 +250,9 @@ warned about once at registration); the outcome is counted in
 `smg_mm_processing_total{model,mode,reason}` (`pipeline_workers` and
 `auto_pipeline` name the forwarded-by-the-pipeline case, `hints_forwarded` a
 request whose per-item hints rode its references, `hint_fallback` one the
-router preprocessed for them), and the startup line
+router preprocessed for them, `detail_fallback` one the router preprocessed
+because a detail-resizing family's image or video set non-default `detail`
+without a `PreparedInput` encode pool), and the startup line
 `multimodal processing mode` names the value and its source (`flag`, `env` or
 `default`). `SMG_MM_PROCESSING` is the deprecated env fallback: it applies only
 when the flag is absent, logs a deprecation line, and goes away in the next
@@ -769,14 +771,19 @@ reads `"false"` for those processors and for a servicer older than the hints,
 which drops them as unknown fields. Under `--mm-processing worker` the router
 forwards a hinted request's references only to a model whose
 media-processing workers all have the label `"true"`, and places it on those
-workers alone, first attempt and retries. A hinted request whose image sets
-its `detail` stays with the router, as a reference has no field for it, and
-so does one pinned to SGLang (a LoRA adapter, scoring), whose workers apply
-no hints.
-Otherwise it preprocesses the
+workers alone, first attempt and retries. A request pinned to SGLang (a LoRA
+adapter, scoring) stays with the router when hinted, as SGLang workers apply
+no hints. For a family whose spec resizes source media by `detail` (such as
+MiniMax-M3), any image or video part setting a non-default `detail`
+(`low`/`high`)—hinted or unhinted—also stays with the router under both
+`worker` and `auto` (`detail_fallback`), as ordinary media references have no
+field for `detail`; the exception is an unhinted SGLang `PreparedInput` encode
+pool, which forwards `detail` via `ImageOption.detail`. Families that do not
+resize by `detail` (and models without a spec) forward regardless of `detail`.
+Otherwise `worker` preprocesses the
 request itself (`hint_fallback`), or refuses one it cannot preprocess with
 `multimodal_hint_unsupported_in_worker_mode`. `auto` preprocesses every
-hinted request itself.
+hinted request itself (`plan_not_forwardable`).
 
 The in-flight cap, the saturation refusal, the advertised `mm_processor` /
 `mm_media_ref_schemes` / `mm_processor_source` and the PD prefill side's

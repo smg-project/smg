@@ -1252,11 +1252,11 @@ fn a_hinted_request_pinned_to_sglang_keeps_the_router_pipeline() {
     assert_eq!(resolve(false), Some(MmProcessing::Worker));
 }
 
-/// A hinted image that sets its `detail` stays with the router's pipeline,
-/// which applies the detail a media reference has no field for: under
-/// `worker` placement it is preprocessed here (`hint_fallback`) even for a
-/// fleet that applies hints. `auto`, the default, is no detail of its own and
-/// forwards.
+/// A hinted image of a detail-resizing family that sets its `detail` stays with
+/// the router's pipeline, which applies the detail a media reference has no
+/// field for: under `worker` placement it is preprocessed here
+/// (`detail_fallback`) even for a fleet that applies hints. `auto`, the
+/// default, is no detail of its own and forwards.
 #[test]
 fn a_hinted_image_that_sets_its_detail_keeps_the_router_pipeline() {
     let components = components(MmProcessingMode::Worker);
@@ -1425,6 +1425,64 @@ fn non_default_image_and_video_detail_respects_worker_transport_capability() {
             &resizing
         ),
         Ok(MmProcessing::Router)
+    );
+
+    // Unhinted non-default `detail` fallback emits `reason="detail_fallback"`
+    // under both `worker` and `auto` modes when the fleet would otherwise
+    // forward, while a non-uniform fleet under `auto` preserves `auto_mixed`.
+    for mode in [MmProcessingMode::Auto, MmProcessingMode::Worker] {
+        let comp = components(mode);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let resolved = metrics::with_local_recorder(&recorder, || {
+            resolve_mm_processing(
+                &comp,
+                &vllm_fleet,
+                MODEL,
+                &image(Some(ImageDetail::High)),
+                &resizing,
+            )
+        });
+        assert_eq!(resolved, Ok(MmProcessing::Router), "mode={mode:?}");
+        let rendered = handle.render();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.starts_with("smg_mm_processing_total{")
+                    && line.contains(r#"mode="router""#)
+                    && line.contains(r#"reason="detail_fallback""#)),
+            "mode={mode:?} metrics:\n{rendered}"
+        );
+    }
+    let mixed_vllm_fleet = registry_with(vec![
+        applies_hints("grpc://127.0.0.1:9944"),
+        worker(
+            "grpc://127.0.0.1:9945",
+            RuntimeType::Vllm,
+            ConnectionMode::Grpc,
+            &[],
+        ),
+    ]);
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let resolved = metrics::with_local_recorder(&recorder, || {
+        resolve_mm_processing(
+            &auto,
+            &mixed_vllm_fleet,
+            MODEL,
+            &image(Some(ImageDetail::High)),
+            &resizing,
+        )
+    });
+    assert_eq!(resolved, Ok(MmProcessing::Router));
+    let rendered = handle.render();
+    assert!(
+        rendered
+            .lines()
+            .any(|line| line.starts_with("smg_mm_processing_total{")
+                && line.contains(r#"mode="router""#)
+                && line.contains(r#"reason="auto_mixed""#)),
+        "mixed fleet metrics:\n{rendered}"
     );
 }
 

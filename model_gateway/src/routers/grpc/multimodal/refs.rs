@@ -601,19 +601,25 @@ pub(crate) fn resolve_mm_processing_for(
             // for `detail`, so forwarding would size the media at the default.
             // So does a hinted request pinned to SGLang, whose workers apply no
             // hints.
-            if (hinted
+            let hint_fallback = hinted
                 && (pins_sglang
                     || !fleet_applies_hints(
                         registry,
                         model_id,
                         media_refs_pipeline_pin(plan, placeholders),
-                    )))
-                || !detail_forwarded
-            {
+                    ));
+            if hint_fallback || !detail_forwarded {
                 if !router_serves(plan, placeholders) {
                     return Err(MmRefsError::HintUnsupported);
                 }
-                (MmProcessing::Router, "hint_fallback")
+                (
+                    MmProcessing::Router,
+                    if hint_fallback {
+                        "hint_fallback"
+                    } else {
+                        "detail_fallback"
+                    },
+                )
             } else {
                 // A family the engine's processor does not expand still
                 // forwards when every media-processing worker of the model
@@ -659,15 +665,16 @@ pub(crate) fn resolve_mm_processing_for(
                                 && worker_accepts_media_refs(worker.as_ref())
                         });
                 let sets_detail = placeholders.resizes_source_images() && plan_sets_detail(plan);
+                let fleet_uniform = push_encode
+                    || (!workers.is_empty()
+                        && !epd
+                        && workers
+                            .iter()
+                            .all(|worker| worker_accepts_media_refs(worker.as_ref())));
                 let uniform = if sets_detail {
                     prepared_input_encode
                 } else {
-                    push_encode
-                        || (!workers.is_empty()
-                            && !epd
-                            && workers
-                                .iter()
-                                .all(|worker| worker_accepts_media_refs(worker.as_ref())))
+                    fleet_uniform
                 };
                 // The gateway's own pipeline on every worker expands any
                 // spec's anchor; a fleet mixing it with the engine's
@@ -690,8 +697,8 @@ pub(crate) fn resolve_mm_processing_for(
                             "auto_uniform"
                         },
                     )
-                } else if sets_detail {
-                    (MmProcessing::Router, "plan_not_forwardable")
+                } else if sets_detail && fleet_uniform {
+                    (MmProcessing::Router, "detail_fallback")
                 } else if epd {
                     (MmProcessing::Router, "auto_epd")
                 } else {
