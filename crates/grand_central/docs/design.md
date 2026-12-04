@@ -4900,7 +4900,7 @@ The trees of the page before are let go whole, a model's token tree and its stri
 A spec of the size in force moves nothing.
 And a push can start a sample (`explain.sample`), and end one.
 A gateway under a controller restates a request's id on the request while the document in force keeps a sample, so a decision kept behind such a push stands under the id the response shows.
-While the document keeps none, a client's own value under that header stays as it came.
+While the document keeps none and issues no session id, a client's own value under that header stays as it came.
 A request that crossed the gateway's edge ahead of a push is decided with what stood under the header then.
 
 The gateway states one name to its controller, made once at the start: its host's name, a dash and its listen port, as `gateway-7c9f4-30000`.
