@@ -2491,7 +2491,9 @@ impl Loaded<'_, '_> {
     /// that carry the labels ([`single::labelled`]). Nor is it made where
     /// its place is a charged one: it is charged, and one pick answers
     /// ([`place::charged_made`]; [`place::labelled_made`] at a labelled
-    /// place).
+    /// place). Under a document that takes a word on a lease and keeps no
+    /// sample, that pick is answered as a pick of no limit is there: its
+    /// place, or the pick noted with its lease ([`single::noted`]).
     ///
     /// A single request that call made holds no lease
     /// ([`single::unleased`]) under a document where a count of sends is
@@ -2561,6 +2563,12 @@ impl Loaded<'_, '_> {
                     // made, where the document's word says that a pick
                     // leaves nothing unsaid: one call, out of line. A
                     // host's own maker makes its request, as before.
+                    //
+                    // Under a document that takes a word on a lease and
+                    // keeps no sample the same call charges and picks,
+                    // behind one test more. The pick then goes on as a
+                    // pick of no limit does: the place where nobody
+                    // takes a word of it, and else noted, below.
                     single::Ahead::Charged => {
                         if let Some(made) = late.filter(|_| self.document.picks_charged) {
                             let charged = place::charged_made(self, made, members, whole);
@@ -2568,7 +2576,15 @@ impl Loaded<'_, '_> {
                                 return Ok(answer);
                             }
                         }
-                        None
+                        match late.filter(|_| self.document.notes_charged) {
+                            Some(made) => match place::charged_made(self, made, members, whole) {
+                                Some(Some(pick)) => Some((pick, members, plain)),
+                                // The limit's shed, written into `whole`.
+                                Some(None) => return Ok(None),
+                                None => None,
+                            },
+                            None => None,
+                        }
                     }
                     // The short path names no pick, and the place may be
                     // a labelled one, one pick's among the workers that
@@ -2582,7 +2598,7 @@ impl Loaded<'_, '_> {
                     // arm.
                     single::Ahead::Made if late.is_some() && self.document.picks_labelled => {
                         let model = maker.model();
-                        let pick = single::labelled::<false>(self, model, plain, members);
+                        let pick = single::labelled(self, model, plain, members);
                         if let Some(pick) = pick {
                             return Ok(Some(pick));
                         }
@@ -2649,9 +2665,10 @@ impl Loaded<'_, '_> {
             }
             // The counts of sends, with the lines of an admission where
             // one is on, are all that take a word, and one pick decides no
-            // place of a binding that names an admission. The place is the
-            // whole answer of a request the engine's own call states, on
-            // the pick's one read of its worker as above: that call's
+            // place of a binding whose admission states a line: a charged
+            // pick's states limits alone, and books nothing. The place is
+            // the whole answer of a request the engine's own call states,
+            // on the pick's one read of its worker as above: that call's
             // placement owes its send. A host's own maker holds no
             // placement, and its pick is noted.
             if document.owes_sends_unadmitted && late.is_some() {
@@ -2667,6 +2684,12 @@ impl Loaded<'_, '_> {
             if single::noted(self, pick, members, plain, text, now, whole) {
                 sample::noted(self, maker, now, whole.as_ref());
                 return Ok(None);
+            }
+            // The list holds no worker at the place, and the request is
+            // made. Where its pick was a charged one, it was charged
+            // ahead of the pick: its call is told so, out of line.
+            if let Some(made) = late {
+                place::unnoted(self, made, members);
             }
         }
         let mut request = self.made(maker);

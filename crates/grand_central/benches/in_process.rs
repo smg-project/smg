@@ -114,6 +114,9 @@
 //! names one of them: the cell's own binding, of every model, stands
 //! behind them. Each one's id is as long as the cell's own, up to
 //! 100,000 of them: a lookup that compares two ids reads their letters.
+//! `--other-profile NAME` binds each of them to the profile of the stock
+//! spec `NAME` in the place of that copy: the cell then stands beside a
+//! place of another kind.
 //! A cell the engine picks alone for finds its binding once a list: a
 //! timed decision that keeps that pick looks no binding up. A call that
 //! decides again looks one up, as under `--entry place_held` where the
@@ -1749,6 +1752,9 @@ struct Run {
     /// How many other models the document states, each bound to a copy of
     /// the cell's profile under a name of its own.
     other_models: usize,
+    /// The stock spec whose profile each other model is bound to, in the
+    /// place of a copy of the cell's.
+    other_profile: Option<String>,
     overloaded: bool,
     publish_ms: u64,
     /// What refuses every pair of a pair's cell: the bench's `pair` file
@@ -1792,6 +1798,7 @@ fn run() -> Run {
         live_gates: false,
         no_room: 0,
         other_models: 0,
+        other_profile: None,
         overloaded: false,
         publish_ms: 0,
         refused: pair::Refused::No,
@@ -1845,6 +1852,7 @@ fn run() -> Run {
             "--live-gates" => run.live_gates = number() != 0,
             "--no-room" => run.no_room = number() as usize,
             "--other-models" => run.other_models = number() as usize,
+            "--other-profile" => run.other_profile = Some(value.clone()),
             "--runtimes" => RUNTIMES.store(number() as u32, Ordering::Relaxed),
             "--overloaded" => run.overloaded = number() != 0,
             "--publish-ms" => run.publish_ms = number(),
@@ -2177,7 +2185,11 @@ fn main() {
         // the profile it names, ahead of the cell's.
         let own = document.bindings[usize::from(run.shadow == Shadowed::Other)].clone();
         let live = own.profile.as_ref().expect("a binding of one profile");
-        let profile = document.profiles[live].clone();
+        // The profile of the stock spec the run names, its first by name
+        // where the spec states more: the other models' in the copy's place.
+        let stock = run.other_profile.as_deref().map(preset);
+        let stock = stock.and_then(|stock| stock.profiles.into_values().next());
+        let profile = stock.unwrap_or_else(|| document.profiles[live].clone());
         let others = (0..run.other_models).map(|at| {
             // An id as long as the cell's own, up to 100,000 of them: a
             // lookup that compares the two ids reads their letters.
@@ -2386,15 +2398,17 @@ fn measure(
     // nothing but the binding's labels stands between the two, a spec may
     // state loads for a whole decision that no request of the cell asks.
     // No request then converts the list's reports, and none is waited for.
+    // So it is where an admission of limits alone stands between the two:
+    // the request is charged and picked, with none made.
     let spec = host.engine.spec();
-    let one_pick = matches!(
-        spec.place_for(MODEL, Phase::Single),
-        Place::Alone(_)
-            | Place::NotAlone {
-                in_the_way: InTheWay::Labels,
-                ..
-            }
-    );
+    let charged = run.admission.is_none() && run.limit.is_some();
+    let one_pick = match spec.place_for(MODEL, Phase::Single) {
+        Place::Alone(_) => true,
+        Place::NotAlone { in_the_way, .. } => {
+            in_the_way == InTheWay::Labels || (charged && in_the_way == InTheWay::Admission)
+        }
+        _ => false,
+    };
     assert!(
         read() || one_pick,
         "the engine's task keeps the reports at hand"
@@ -2491,6 +2505,10 @@ fn measure(
     // document that holds them.
     if run.other_models > 0 {
         print!(" other_models={}", run.other_models);
+        // The profile is theirs: with no other model none is bound to it.
+        if let Some(name) = &run.other_profile {
+            print!(" other_profile={name}");
+        }
     }
     // And a run whose binding holds its workers to a label: its decisions
     // are whole, among the workers that carry it. Where another model's

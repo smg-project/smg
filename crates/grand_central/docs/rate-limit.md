@@ -534,8 +534,11 @@ The request still charges every other limit that has room, so a limit under tria
 - **With no limit written**, no instruction more: that is the bar.
   A model under a limit takes the engine's whole decision for every request, as under a hold, but for two kinds of place.
   Where one pick decides a place but for a limit with no line, a plain request of that place is charged and then picked.
-  That holds beside places of other kinds too, where nothing of the spec takes a lease's events and no sample is kept.
-  A place whose binding lists labels is charged and picked so too, among the workers that carry them, under `round_robin`, `passthrough` or `random`.
+  That holds beside places of other kinds too, where the spec keeps no sample.
+  Where a stage or a count of the spec takes a lease's events, such a pick tells them what a pick under no limit tells them.
+  Where the placing call picks another place of the spec ahead of the request's maker, a charged place's request is built, and its decision charges it.
+  A place whose binding lists labels is charged and picked so too, among the workers that carry them, under `round-robin`, `passthrough` or `random`.
+  That labelled pick stands where nothing of the spec takes a lease's events and no sample is kept.
   Where a draw of two workers decides every single place of the spec but for the limit, a plain request is charged and then drawn.
   A host that asks for one pick of a picker gets none for that model.
 
