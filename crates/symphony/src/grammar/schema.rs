@@ -105,6 +105,19 @@ fn starts_of(required: impl Iterator<Item = bool>) -> (Option<usize>, usize) {
     (first_required, first_required.map_or(count, |at| at + 1))
 }
 
+/// `pairs` as alternatives, any number of them, `separator` between two: what a tool whose
+/// [`joined`] pairs would pass [`NODES`] takes instead. It grows by the pairs, not by their
+/// square, and holds neither a required pair nor the rule that a pair stands once; every pair
+/// keeps its own value.
+pub(super) fn alternatives(pairs: &[(Grammar, bool)], separator: &str) -> Grammar {
+    let one = Grammar::Or(pairs.iter().map(|(pair, _)| pair.clone()).collect());
+    let more = Grammar::Star(Box::new(Grammar::Sequence(vec![
+        Grammar::ConstString(separator.to_string()),
+        one.clone(),
+    ])));
+    Grammar::Optional(Box::new(Grammar::Sequence(vec![one, more])))
+}
+
 /// The nodes [`joined`] makes of pairs of the given weights (each a pair's nodes), as
 /// [`Grammar::nodes`] counts them: each pair is copied into every start before it, so the pair at
 /// `i` goes into `i + 1` starts, or into every start when the required pairs leave fewer, each

@@ -23,7 +23,7 @@ use openai_protocol::common::Tool;
 use serde_json::{json, Value};
 
 use super::{
-    schema::{joined, joined_nodes, keyword, shape, Definitions, NODES},
+    schema::{alternatives, joined, joined_nodes, keyword, shape, Definitions, NODES},
     words, CallMarkers, Count, Grammar, Tag,
 };
 use crate::{
@@ -197,9 +197,10 @@ fn arguments(parameters: &Value, values: Values) -> Grammar {
 }
 
 /// The pairs the tool's schema asks for, joined by `, `: every pair the schema requires, and
-/// each other pair optional, the comma between two present pairs only ([`joined`]). None where
-/// the schema has no properties, and where the joined pairs would take more nodes than
-/// [`NODES`] ([`joined_nodes`] counts them first): the call then takes the open form.
+/// each other pair optional, the comma between two present pairs only ([`joined`]). Where the
+/// joined pairs would take more nodes than [`NODES`] ([`joined_nodes`] counts them first), the
+/// same pairs as alternatives, any number of them ([`alternatives`]). None where the schema has
+/// no properties: the call then takes the open form.
 fn pairs(parameters: &Value, values: Values, keys: Keys) -> Option<Grammar> {
     let properties = parameters
         .get("properties")
@@ -224,7 +225,11 @@ fn pairs(parameters: &Value, values: Values, keys: Keys) -> Option<Grammar> {
         .iter()
         .map(|(pair, required)| (pair.nodes(), *required))
         .collect();
-    (joined_nodes(&weights) <= NODES).then(|| joined(&pairs, ", "))
+    Some(if joined_nodes(&weights) <= NODES {
+        joined(&pairs, ", ")
+    } else {
+        alternatives(&pairs, ", ")
+    })
 }
 
 /// One pair: the key as the syntax writes it, and the value the property's schema pins. Where
@@ -401,28 +406,29 @@ mod tests {
     };
 
     #[test]
-    fn pairs_past_the_node_bound_take_the_open_form() {
+    fn pairs_past_the_node_bound_take_their_own_alternatives() {
         // `count` optional strings and no required one: the joined pairs fit the bound up to a
-        // count and take the open form from the next one on, in a call and in a dict alike.
+        // count and take the same pairs as alternatives from the next one on, in a call and in a
+        // dict alike.
         let schema = |count: usize| {
             let properties: serde_json::Map<String, Value> = (0..count)
                 .map(|at| (format!("p{at}"), value!({"type": "string"})))
                 .collect();
             value!({"type": "object", "properties": properties})
         };
-        let exact = |schema: &Value| {
+        let own = |schema: &Value, keys: Keys| {
             let definitions = Definitions::of(schema);
-            let pairs: Vec<(Grammar, bool)> = schema["properties"]
+            schema["properties"]
                 .as_object()
                 .expect("properties")
                 .iter()
                 .map(|(key, property)| {
-                    let pair = argument(key, property, definitions, Values::Python, Keys::Keyword);
+                    let pair = argument(key, property, definitions, Values::Python, keys);
                     (pair, false)
                 })
-                .collect();
-            joined(&pairs, ", ")
+                .collect::<Vec<(Grammar, bool)>>()
         };
+        let exact = |schema: &Value| joined(&own(schema, Keys::Keyword), ", ");
         let past = (1..)
             .find(|&count| exact(&schema(count)).nodes() > NODES)
             .expect("a count past the bound");
@@ -433,10 +439,32 @@ mod tests {
             exact(&under).to_json()
         );
         assert!(pairs(&under, Values::Python, Keys::Dict).is_some());
+        // Past the bound: every property stays callable, its value typed as under the bound, so
+        // a `)` inside a quoted string is the string's and does not end the call.
         let grammar = arguments(&schema(past), Values::Python);
         assert!(grammar.nodes() <= NODES, "{} nodes", grammar.nodes());
-        assert_eq!(grammar.to_json(), any_arguments().to_json());
-        assert!(pairs(&schema(past), Values::Python, Keys::Dict).is_none());
+        assert_eq!(
+            grammar.to_json(),
+            alternatives(&own(&schema(past), Keys::Keyword), ", ").to_json()
+        );
+        assert_ne!(grammar.to_json(), any_arguments().to_json());
+        assert_eq!(
+            pairs(&schema(past), Values::Python, Keys::Dict).map(|pairs| pairs.to_json()),
+            Some(alternatives(&own(&schema(past), Keys::Dict), ", ").to_json())
+        );
+    }
+
+    #[test]
+    fn a_pointer_that_names_nothing_past_the_node_bound_is_not_handed_on() {
+        let mut properties: serde_json::Map<String, Value> = (0..36)
+            .map(|at| (format!("p{at}"), value!({"type": "string"})))
+            .collect();
+        properties.insert("gone".to_string(), value!({"$ref": "#/$defs/Gone"}));
+        let schema = value!({"type": "object", "properties": properties});
+        let dict = pairs(&schema, Values::Python, Keys::Dict).expect("pairs");
+        let written = dict.to_json().to_string();
+        assert!(written.contains("'gone': "), "{written}");
+        assert!(!written.contains("#/$defs/Gone"), "{written}");
     }
 
     fn python_string_json() -> Value {

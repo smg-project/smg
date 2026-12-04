@@ -343,8 +343,8 @@ impl<'l> Parameters<'l> {
     /// the separator between two. `None` when the tag does not read back a key the schema
     /// requires, or, for a tag the stop ends (`limited`), a value with no text after it, which an
     /// engine could not end. A schema without properties takes any parameters, at most one in a
-    /// tag the stop ends, and so does one whose pairs, joined, would take more nodes than
-    /// [`schema::NODES`].
+    /// tag the stop ends. One whose pairs, joined, would take more nodes than [`schema::NODES`]
+    /// takes the same pairs as alternatives, any number of them ([`schema::alternatives`]).
     fn of_tool(
         &self,
         shape: &CallShape,
@@ -389,7 +389,7 @@ impl<'l> Parameters<'l> {
                 .map(|(pair, required)| (pair.nodes(), *required))
                 .collect();
             if schema::joined_nodes(&weights) > schema::NODES {
-                return self.any(layout, values, limited);
+                return Some(schema::alternatives(&pairs, self.separator));
             }
         }
         Some(self.joined(pairs))
@@ -1216,10 +1216,11 @@ mod tests {
     }
 
     #[test]
-    fn parameters_past_the_node_bound_take_the_open_form() {
+    fn parameters_past_the_node_bound_take_their_own_alternatives() {
         // `count` optional strings and no required one, in a layout that writes a separator
-        // between two parameters: the joined parameters fit the bound up to a count, and from the
-        // next one on the tag is the one a schema without properties has.
+        // between two parameters and a tag the stop ends: the joined parameters fit the bound up
+        // to a count, and from the next one on the tag takes the same parameters as alternatives,
+        // so a call past the bound still writes two of them, each typed.
         let format = stopped().with_layout(stopped_layout());
         let strings = |count: usize| {
             let properties: serde_json::Map<String, Value> = (0..count)
@@ -1231,8 +1232,8 @@ mod tests {
         let string = Grammar::AnyText {
             excludes: ["</k>", "<k ", "[e]", "[s]"].map(String::from).into(),
         };
-        let exact = |parameters: &Value| {
-            let pairs: Vec<(Grammar, bool)> = parameters["properties"]
+        let own = |parameters: &Value| {
+            parameters["properties"]
                 .as_object()
                 .expect("properties")
                 .keys()
@@ -1244,9 +1245,9 @@ mod tests {
                     ]);
                     (pair, false)
                 })
-                .collect();
-            schema::joined(&pairs, " ")
+                .collect::<Vec<(Grammar, bool)>>()
         };
+        let exact = |parameters: &Value| schema::joined(&own(parameters), " ");
         let past = (1..)
             .find(|&count| exact(&strings(count)).nodes() > schema::NODES)
             .expect("a count past the bound");
@@ -1257,12 +1258,14 @@ mod tests {
             under["format"]["tags"][0]["content"],
             exact(&strings(past - 1)).to_json()
         );
-        let open = payload(&format, &[tool("f", value!({"type": "object"}))], one_call);
-        assert!(open.is_some());
+        let past_tag = payload(&format, &[tool("f", strings(past))], one_call).expect("a tag");
+        let content = &past_tag["format"]["tags"][0]["content"];
         assert_eq!(
-            payload(&format, &[tool("f", strings(past))], one_call),
-            open
+            *content,
+            schema::alternatives(&own(&strings(past)), " ").to_json()
         );
+        let bare = payload(&format, &[tool("f", value!({"type": "object"}))], one_call);
+        assert_ne!(Some(past_tag.clone()), bare, "not the at-most-one form");
     }
 
     #[test]
