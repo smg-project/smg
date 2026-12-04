@@ -37,6 +37,15 @@ _UCX_IB_ALIASES: dict[str, frozenset[str]] = {
     "dc_x": frozenset({"dc_mlx5"}),
 }
 _ROUTER_DIR_RE = re.compile(r"(?:^|\s)e2e_test/router/?(?:\s|$)")
+_PD_FILTER_RE = re.compile(
+    r"\b(?:pd|epd|disagg|nixl|mooncake|moriio|\d+p\d+d)\b|test_e?pd_|TestE?PD|Disagg",
+    re.IGNORECASE,
+)
+# Matches the port number emitted by e2e_test/infra/process_utils.py:detect_rdma_fabric_devices()
+# (``f"{name}:1"`` -> ``UCX_NET_DEVICES``).
+WORKER_RDMA_PORT = "1"
+_IBV_PORT_RE = re.compile(r"^port:\s*(\d+)\b")
+_SYSFS_ACTIVE_RE = re.compile(r"\bACTIVE\b", re.IGNORECASE)
 
 
 def _natural_device_key(name: str) -> tuple[tuple[int, int | str], ...]:
@@ -90,7 +99,9 @@ def _is_pd_scope(env: Mapping[str, str]) -> bool:
     if any(token in test_targets for token in ("test_pd_", "test_epd_", "disagg")):
         return True
     if _ROUTER_DIR_RE.search(test_targets) and _parse_gpu_tier(env) >= 2:
-        return True
+        test_filter = env.get("E2E_TEST_FILTER", "").strip()
+        if not test_filter or _PD_FILTER_RE.search(test_filter):
+            return True
     return any(
         env.get(var, "").strip()
         for var in ("E2E_KV_BACKEND", "E2E_VLLM_EXTRA_KV_BACKENDS", "E2E_SGLANG_TRANSFER_BACKEND")
@@ -125,16 +136,38 @@ def rdma_requirements(env: Mapping[str, str], gpu_vendor: str) -> tuple[bool, li
     return bool(reasons), reasons
 
 
-def _read_sysfs_port_states(sysfs_root: Path, dev: str) -> list[str]:
-    """Read port state strings from ``<sysfs_root>/<dev>/ports/*/state``."""
+def _parse_ibv_port_states(stdout: str) -> dict[str, str]:
+    """Map port number strings to their ``state:`` values from ``ibv_devinfo`` output."""
+    port_states: dict[str, str] = {}
+    current_port: str | None = None
+    implicit_port = 0
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        port_match = _IBV_PORT_RE.match(line)
+        if port_match:
+            current_port = port_match.group(1)
+            continue
+        if line.startswith("state:"):
+            if current_port is not None:
+                port_key = current_port
+            else:
+                implicit_port += 1
+                port_key = str(implicit_port)
+            state_value = line.split(":", 1)[1].strip()
+            port_states.setdefault(port_key, state_value)
+    return port_states
+
+
+def _read_sysfs_port_states(sysfs_root: Path, dev: str) -> dict[str, str]:
+    """Read port state strings keyed by port number from ``<sysfs_root>/<dev>/ports/*/state``."""
     ports_dir = sysfs_root / dev / "ports"
     if not ports_dir.exists():
-        return []
-    states: list[str] = []
+        return {}
+    states: dict[str, str] = {}
     try:
         ports = sorted(ports_dir.iterdir(), key=lambda p: _natural_device_key(p.name))
     except OSError:
-        return []
+        return {}
     for port in ports:
         state_file = port / "state"
         try:
@@ -142,15 +175,23 @@ def _read_sysfs_port_states(sysfs_root: Path, dev: str) -> list[str]:
         except OSError:
             continue
         if state:
-            states.append(state)
+            states[port.name] = state
     return states
 
 
 def inspect_infiniband_devices(
     sysfs_root: Path = DEFAULT_INFINIBAND_ROOT,
     run_cmd: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    *,
+    probe_ports: bool = True,
 ) -> dict[str, Any]:
-    """Summarize InfiniBand/RoCE sysfs devices, fabric classification, and link states."""
+    """Summarize InfiniBand/RoCE sysfs devices, fabric classification, and optional port states.
+
+    When ``probe_ports`` is False, skips ``ibv_devinfo`` and sysfs ``ports/*/state``
+    queries so non-RDMA lanes cannot block on driver ``query_port`` firmware commands
+    on nodes with wedged HCAs. When ``probe_ports`` is True, validates ``WORKER_RDMA_PORT``
+    (port 1), matching the ``<HCA>:1`` device specs installed in ``UCX_NET_DEVICES``.
+    """
     devices: list[str] = []
     fabric: list[str] = []
     non_fabric: list[str] = []
@@ -180,6 +221,18 @@ def inspect_infiniband_devices(
             f"netdevs={','.join(netdevs) or 'none'}"
         )
 
+    if not probe_ports:
+        return {
+            "present": devices,
+            "fabric": fabric,
+            "non_fabric": non_fabric,
+            "active_fabric": active_fabric,
+            "active_any": active_any,
+            "ibv_available": None,
+            "port_probe_skipped": True,
+            "details": details,
+        }
+
     ibv_available = False
     try:
         probe = run_cmd(
@@ -203,22 +256,29 @@ def inspect_infiniband_devices(
                 )
             except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
                 continue
-            state_lines = [line.strip() for line in res.stdout.splitlines() if "state:" in line]
-            state_summary = "; ".join(state_lines) if state_lines else "state: unknown"
-            if res.returncode == 0 and any("PORT_ACTIVE" in line for line in state_lines):
+            port_states = _parse_ibv_port_states(res.stdout) if res.returncode == 0 else {}
+            port1_state = port_states.get(WORKER_RDMA_PORT, "")
+            if res.returncode == 0 and "PORT_ACTIVE" in port1_state:
                 active_any.append(dev)
                 if dev in fabric:
                     active_fabric.append(dev)
+            state_summary = (
+                "; ".join(f"port {port}: {state}" for port, state in port_states.items())
+                if port_states
+                else "state: unknown"
+            )
             details.append(f"{dev}: {state_summary}")
     else:
         for dev in devices:
             port_states = _read_sysfs_port_states(sysfs_root, dev)
-            if any("ACTIVE" in state.upper() for state in port_states):
+            port1_state = port_states.get(WORKER_RDMA_PORT, "")
+            if _SYSFS_ACTIVE_RE.search(port1_state):
                 active_any.append(dev)
                 if dev in fabric:
                     active_fabric.append(dev)
             if port_states:
-                details.append(f"{dev}: sysfs_state={'; '.join(port_states)}")
+                summary = "; ".join(f"port {port}: {state}" for port, state in port_states.items())
+                details.append(f"{dev}: sysfs_state={summary}")
 
     return {
         "present": devices,
@@ -227,6 +287,7 @@ def inspect_infiniband_devices(
         "active_fabric": active_fabric,
         "active_any": active_any,
         "ibv_available": ibv_available,
+        "port_probe_skipped": False,
         "details": details,
     }
 
@@ -264,7 +325,9 @@ def run_preflight(
     err_stream = sys.stderr if err is None else err
     soft_memlock, hard_memlock = memlock_reader()
     requires_rdma, rdma_reasons = rdma_requirements(env, gpu_vendor)
-    ib_info = inspect_infiniband_devices(sysfs_root=sysfs_root, run_cmd=run_cmd)
+    ib_info = inspect_infiniband_devices(
+        sysfs_root=sysfs_root, run_cmd=run_cmd, probe_ports=requires_rdma
+    )
     gpu_topo = inspect_gpu_p2p(gpu_vendor=gpu_vendor, run_cmd=run_cmd)
 
     print("=== GPU & RDMA Pre-Flight Diagnostics ===", file=stream)
@@ -277,12 +340,19 @@ def run_preflight(
         f"soft={format_memlock_limit(soft_memlock)}, hard={format_memlock_limit(hard_memlock)}",
         file=stream,
     )
-    print(
-        f"InfiniBand HCAs: present={ib_info['present']} fabric={ib_info['fabric']} "
-        f"non_fabric={ib_info['non_fabric']} active_fabric={ib_info['active_fabric']} "
-        f"ibv_devinfo={ib_info['ibv_available']}",
-        file=stream,
-    )
+    if ib_info["port_probe_skipped"]:
+        print(
+            f"InfiniBand HCAs: present={ib_info['present']} fabric={ib_info['fabric']} "
+            f"non_fabric={ib_info['non_fabric']} (port probe skipped; RDMA not required)",
+            file=stream,
+        )
+    else:
+        print(
+            f"InfiniBand HCAs: present={ib_info['present']} fabric={ib_info['fabric']} "
+            f"non_fabric={ib_info['non_fabric']} active_fabric={ib_info['active_fabric']} "
+            f"ibv_devinfo={ib_info['ibv_available']}",
+            file=stream,
+        )
     for line in ib_info["details"]:
         print(f"  {line}", file=stream)
     print(f"GPU P2P/Topology:\n{gpu_topo}", file=stream)
@@ -312,7 +382,7 @@ def run_preflight(
         failures.append(f"No InfiniBand devices found under {sysfs_root}.")
     elif not active_rdma:
         failures.append(
-            "No ACTIVE RDMA HCA verified "
+            f"No ACTIVE RDMA HCA verified on port {WORKER_RDMA_PORT} "
             f"(present={ib_info['present']}, fabric={ib_info['fabric']}, "
             f"ibv_devinfo={ib_info['ibv_available']})."
         )

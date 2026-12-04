@@ -36,6 +36,7 @@ def clean_transport_env(monkeypatch):
     ):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(worker_module, "get_gpu_vendor", lambda: "nvidia")
+    monkeypatch.setattr(worker_module, "_require_rust_servicer_hook", lambda: None)
     monkeypatch.setattr(
         worker_module, "detect_rdma_fabric_devices", lambda: ["mlx5_0:1", "mlx5_1:1"]
     )

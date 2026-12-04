@@ -329,6 +329,7 @@ jobs:
         env:
           E2E_GPU_VENDOR: ${{ inputs.gpu_vendor }}
           E2E_TEST_DIRS: ${{ inputs.test_dirs }}
+          E2E_TEST_FILTER: ${{ inputs.test_filter }}
         run: python3 scripts/ci_preflight_gpu_env.py --gpu-vendor "${E2E_GPU_VENDOR}"
 
       # Run tests

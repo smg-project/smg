@@ -21,7 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 def _make_ib_sysfs(
     tmp_path: Path,
     mapping: dict[str, str | None],
-    port_states: dict[str, str] | None = None,
+    port_states: dict[str, str | dict[str, str]] | None = None,
 ) -> Path:
     root = tmp_path / "infiniband"
     root.mkdir(parents=True, exist_ok=True)
@@ -32,13 +32,21 @@ def _make_ib_sysfs(
         else:
             (dev_dir / "net" / netdev).mkdir(parents=True)
         if port_states and dev in port_states:
-            port_dir = root / dev / "ports" / "1"
-            port_dir.mkdir(parents=True)
-            (port_dir / "state").write_text(port_states[dev], encoding="utf-8")
+            dev_ports = port_states[dev]
+            if isinstance(dev_ports, str):
+                dev_ports = {"1": dev_ports}
+            for port_num, state_text in dev_ports.items():
+                port_dir = root / dev / "ports" / port_num
+                port_dir.mkdir(parents=True)
+                (port_dir / "state").write_text(state_text, encoding="utf-8")
     return root
 
 
-def _ibv_runner(active: set[str], available: bool = True):
+def _ibv_runner(
+    active: set[str],
+    available: bool = True,
+    per_device_ports: dict[str, dict[str, str]] | None = None,
+):
     def fake_run(cmd, **_kwargs):
         if cmd[0] == "ibv_devinfo":
             if not available:
@@ -47,8 +55,18 @@ def _ibv_runner(active: set[str], available: bool = True):
                 return SimpleNamespace(returncode=0, stdout="1 HCA\n", stderr="")
             assert len(cmd) == 3 and cmd[:2] == ["ibv_devinfo", "-d"], f"unexpected cmd: {cmd!r}"
             dev = cmd[2]
+            if per_device_ports and dev in per_device_ports:
+                lines = [f"hca_id:\t{dev}"]
+                for port_num, state in per_device_ports[dev].items():
+                    lines.append(f"\t\tport:\t{port_num}")
+                    lines.append(f"\t\t\tstate:\t\t{state}")
+                return SimpleNamespace(returncode=0, stdout="\n".join(lines) + "\n", stderr="")
             state = "PORT_ACTIVE (4)" if dev in active else "PORT_DOWN (1)"
-            return SimpleNamespace(returncode=0, stdout=f"\tstate:\t\t{state}\n", stderr="")
+            return SimpleNamespace(
+                returncode=0,
+                stdout=f"hca_id:\t{dev}\n\t\tport:\t1\n\t\t\tstate:\t\t{state}\n",
+                stderr="",
+            )
         return SimpleNamespace(returncode=0, stdout="GPU0\tNV12\n", stderr="")
 
     return fake_run
@@ -169,9 +187,22 @@ def _eval_gha_expr(expr: str, ctx: dict[str, dict[str, Any]]) -> Any:
     return result
 
 
-def test_preflight_decoupled_nvidia_pd_passes_with_64kib_memlock_and_bad_nic(tmp_path):
-    sysfs = _make_ib_sysfs(tmp_path, {"mlx5_0": "rdma0", "mlx5_2": "eth0"})
+def test_preflight_decoupled_nvidia_pd_passes_with_64kib_memlock_and_bad_nic(tmp_path, monkeypatch):
+    sysfs = _make_ib_sysfs(
+        tmp_path,
+        {"mlx5_0": "rdma0", "mlx5_2": "eth0"},
+        port_states={"mlx5_0": "1: DOWN\n"},
+    )
     out, err = io.StringIO(), io.StringIO()
+
+    def forbid_sysfs_port_read(*_args, **_kwargs):
+        raise AssertionError("non-RDMA preflight must not read sysfs ports/*/state")
+
+    def forbid_ibv_run(cmd, **_kwargs):
+        assert cmd[0] != "ibv_devinfo", f"non-RDMA preflight must not run ibv_devinfo: {cmd!r}"
+        return SimpleNamespace(returncode=0, stdout="GPU0\tNV12\n", stderr="")
+
+    monkeypatch.setattr(preflight, "_read_sysfs_port_states", forbid_sysfs_port_read)
     rc = preflight.run_preflight(
         {
             "RUNNER_NAME": "4-gpu-h100-runner",
@@ -181,13 +212,14 @@ def test_preflight_decoupled_nvidia_pd_passes_with_64kib_memlock_and_bad_nic(tmp
         "nvidia",
         sysfs_root=sysfs,
         memlock_reader=lambda: (65536, 65536),
-        run_cmd=_ibv_runner(active=set()),
+        run_cmd=forbid_ibv_run,
         out=out,
         err=err,
     )
 
     assert rc == 0
     assert "64 KiB (65536 bytes)" in out.getvalue()
+    assert "port probe skipped; RDMA not required" in out.getvalue()
     assert "decoupled from RDMA" in out.getvalue()
     assert err.getvalue() == ""
 
@@ -259,6 +291,123 @@ def test_preflight_recognizes_2gpu_pd_router_lane_and_excludes_1gpu_gateway(tmp_
     )
     assert rc_1gpu == 0
     assert err_1gpu.getvalue() == ""
+
+    # 4-GPU gateway lane also targets e2e_test/router, but filters to a non-PD gateway class.
+    out_4gpu_gw, err_4gpu_gw = io.StringIO(), io.StringIO()
+    rc_4gpu_gw = preflight.run_preflight(
+        {
+            "E2E_TEST_DIRS": "e2e_test/router",
+            "E2E_GPU_TIER": "4",
+            "E2E_TEST_FILTER": "-k TestIGWMixedWorkerClassification",
+            "E2E_VLLM_KV_BACKEND": "nixl",
+            "E2E_KV_BACKEND": "",
+            "UCX_TLS": "all",
+        },
+        "nvidia",
+        sysfs_root=sysfs,
+        memlock_reader=lambda: (65536, 65536),
+        run_cmd=_ibv_runner(active={"mlx5_0"}),
+        out=out_4gpu_gw,
+        err=err_4gpu_gw,
+    )
+    assert rc_4gpu_gw == 0
+    assert "RDMA requirement: not required for this lane." in out_4gpu_gw.getvalue()
+    assert "PD transport mode:" not in out_4gpu_gw.getvalue()
+    assert err_4gpu_gw.getvalue() == ""
+
+
+def test_preflight_dual_port_validates_worker_port_1_in_ibv_and_sysfs(tmp_path):
+    # Port 1 DOWN + Port 2 ACTIVE must fail because workers pin UCX_NET_DEVICES to <HCA>:1.
+    sysfs_p1_down = _make_ib_sysfs(
+        tmp_path / "p1_down",
+        {"mlx5_0": "rdma0"},
+        port_states={"mlx5_0": {"1": "1: DOWN\n", "2": "4: ACTIVE\n"}},
+    )
+    out_ibv, err_ibv = io.StringIO(), io.StringIO()
+    rc_ibv = preflight.run_preflight(
+        {
+            "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
+            "E2E_PD_REQUIRE_RDMA": "1",
+        },
+        "nvidia",
+        sysfs_root=sysfs_p1_down,
+        memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+        run_cmd=_ibv_runner(
+            active=set(),
+            per_device_ports={"mlx5_0": {"1": "PORT_DOWN (1)", "2": "PORT_ACTIVE (4)"}},
+        ),
+        out=out_ibv,
+        err=err_ibv,
+    )
+    assert rc_ibv == 1
+    assert "No ACTIVE RDMA HCA verified on port 1" in err_ibv.getvalue()
+    assert "port 1: PORT_DOWN (1); port 2: PORT_ACTIVE (4)" in out_ibv.getvalue()
+
+    out_sysfs, err_sysfs = io.StringIO(), io.StringIO()
+    rc_sysfs = preflight.run_preflight(
+        {
+            "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
+            "E2E_PD_REQUIRE_RDMA": "1",
+        },
+        "nvidia",
+        sysfs_root=sysfs_p1_down,
+        memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+        run_cmd=_ibv_runner(active=set(), available=False),
+        out=out_sysfs,
+        err=err_sysfs,
+    )
+    assert rc_sysfs == 1
+    assert "No ACTIVE RDMA HCA verified on port 1" in err_sysfs.getvalue()
+
+    # Missing port 1 with only port 2 ACTIVE must also fail in sysfs fallback.
+    sysfs_only_p2 = _make_ib_sysfs(
+        tmp_path / "only_p2",
+        {"mlx5_0": "rdma0"},
+        port_states={"mlx5_0": {"2": "4: ACTIVE\n"}},
+    )
+    out_p2, err_p2 = io.StringIO(), io.StringIO()
+    rc_p2 = preflight.run_preflight(
+        {
+            "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
+            "E2E_PD_REQUIRE_RDMA": "1",
+        },
+        "nvidia",
+        sysfs_root=sysfs_only_p2,
+        memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+        run_cmd=_ibv_runner(active=set(), available=False),
+        out=out_p2,
+        err=err_p2,
+    )
+    assert rc_p2 == 1
+    assert "No ACTIVE RDMA HCA verified on port 1" in err_p2.getvalue()
+
+    # Port 1 ACTIVE + Port 2 DOWN must pass in both ibv and sysfs paths.
+    sysfs_p1_up = _make_ib_sysfs(
+        tmp_path / "p1_up",
+        {"mlx5_0": "rdma0"},
+        port_states={"mlx5_0": {"1": "4: ACTIVE\n", "2": "1: DOWN\n"}},
+    )
+    for available in (True, False):
+        out_ok, err_ok = io.StringIO(), io.StringIO()
+        rc_ok = preflight.run_preflight(
+            {
+                "E2E_TEST_DIRS": "e2e_test/router/test_pd_topologies.py",
+                "E2E_PD_REQUIRE_RDMA": "1",
+            },
+            "nvidia",
+            sysfs_root=sysfs_p1_up,
+            memlock_reader=lambda: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+            run_cmd=_ibv_runner(
+                active=set(),
+                available=available,
+                per_device_ports={"mlx5_0": {"1": "PORT_ACTIVE (4)", "2": "PORT_DOWN (1)"}},
+            ),
+            out=out_ok,
+            err=err_ok,
+        )
+        assert rc_ok == 0
+        assert "Pre-flight check passed (active RDMA HCAs: ['mlx5_0'])" in out_ok.getvalue()
+        assert err_ok.getvalue() == ""
 
 
 def test_preflight_rdma_required_fails_fast_when_only_vm_nic_is_active(tmp_path):
@@ -390,7 +539,9 @@ def test_workflows_configure_unlimited_memlock_and_preflight():
     steps_by_name = {step.get("name"): step for step in job["steps"]}
     step_names = [step.get("name") for step in job["steps"]]
     assert "GPU & RDMA pre-flight diagnostics" in steps_by_name
-    assert steps_by_name["GPU & RDMA pre-flight diagnostics"]["timeout-minutes"] == 2
+    preflight_step = steps_by_name["GPU & RDMA pre-flight diagnostics"]
+    assert preflight_step["timeout-minutes"] == 2
+    assert preflight_step["env"]["E2E_TEST_FILTER"] == "${{ inputs.test_filter }}"
     assert step_names.index("GPU & RDMA pre-flight diagnostics") < step_names.index("Run E2E tests")
     assert step_names.index("Validate Mooncake PD startup contract") < step_names.index(
         "GPU & RDMA pre-flight diagnostics"

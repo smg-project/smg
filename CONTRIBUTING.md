@@ -177,17 +177,20 @@ fork already has those.
 
 ### Container-mode GPU runners
 
-The GPU jobs declare their container image through a variable:
+The GPU jobs declare their container image through a variable (passing
+`--ulimit memlock=-1:-1` when set, so RDMA / IB verbs and CUDA memory
+registration are not capped at Docker's 64 KiB default):
 
 ```yaml
-container: ${{ vars.SMG_CI_GPU_CONTAINER_IMAGE }}
+container: ${{ vars.SMG_CI_GPU_CONTAINER_IMAGE != '' && fromJSON(format('{{"image":{0},"options":"--ulimit memlock=-1:-1"}}', toJSON(vars.SMG_CI_GPU_CONTAINER_IMAGE))) || '' }}
 ```
 
 Unset, the expression is the empty string and the job runs directly on the runner
 — what upstream does today. Forks whose GPU runners are container-only (an
 Actions Runner Controller scale set with `containerMode: kubernetes` refuses jobs
-without a `container:`) set it to a CUDA-capable image and the same jobs run
-unchanged.
+without a `container:`) set it to a CUDA-capable image and the same jobs run in
+that image with unlimited `RLIMIT_MEMLOCK` (plus any `container_options` passed
+to `e2e-gpu-job.yml`).
 
 Only the GPU jobs carry it: they are the ones that need a CUDA toolchain, and
 keeping the seam narrow keeps the blast radius small. It can be extended to the
