@@ -163,21 +163,20 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   Over any other catalog the validator refuses it by its path (`bindings[N].routing_key`).
 
 - A routing key or a shadow on a `pd-pair` or an `epd` binding of such a document, in any host.
-  Over a catalog that takes the plan there, the validator refuses each by its path.
+  The validator refuses each by its path.
   No case of this build holds a pair's two decisions to one key read by its own binding's sources, and a pair's sides ask their shadows by the model alone.
   Both reasons hold for an `epd` binding, whose pair is decided as a pair's is.
   The shadow's refusal names the binding's plan, and the key's does under a host that keys a request by its own binding.
-  The stock controller refuses the plan first.
 
 - A target source in a routing key of such a document, in any host.
   A request's number is read by the model alone, ahead of the request's facts, so the validator refuses the source by its path (`bindings[N].routing_key.sources[M].target`).
 
-- A `pd-pair` or an `epd` binding in such a document, in the stock controller.
-  The controller refuses the plan there by its path.
-  A host takes it where the engine runs in its own process.
-  An encode request finds its binding by its own facts there, as a pair does.
-  A binding of either plan stands beside any of the request fields.
+- A `pd-pair` or an `epd` binding in such a document, on the road of an SMG gateway under a controller.
+  No case checks that road yet.
+  The stock controller takes either plan beside any of the four request fields, as a host does where the engine runs in its own process.
+  It keeps each of a pair's two records under the binding its own frame's facts resolve to.
   `match.tenant` and `match.priority` need a host that states the fact, as on a binding of one profile.
+  The stock controller states both.
 
 - `override: allowed` on an `epd` binding of such a document, and on a `pd-pair` binding where a `pd-pair` binding of the document names a canary.
   A side of either plan whose profile reads who holds a prompt is refused there too, the encode side among them.

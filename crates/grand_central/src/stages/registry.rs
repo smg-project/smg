@@ -453,12 +453,6 @@ pub struct StageRegistry {
     /// (`Self::holding_requests`, in a build with the `in-process`
     /// feature).
     holds_requests: bool,
-    /// Whether the host finds a pair's binding by the request it decides.
-    /// The standalone controller does not: what it reads of a pair ahead
-    /// of a frame's facts it asks of the model alone. So a pair's plan
-    /// beside a binding that matches by a fact of the request is in no
-    /// build of that host.
-    pairs_by_request: bool,
     /// Whether the host hands a pair's decode decided again the pair's
     /// first decision ([`Self::following_first_decisions`]).
     follows_first_decisions: bool,
@@ -539,7 +533,6 @@ impl StageRegistry {
             issues_session_ids: false,
             holds_labels: false,
             holds_requests: false,
-            pairs_by_request: true,
             follows_first_decisions: false,
             reads_holders_by_profile: false,
             restates_lines: true,
@@ -950,21 +943,6 @@ impl StageRegistry {
         self.reads_holders_by_profile
     }
 
-    /// The catalog of a host that finds a pair's binding by its model
-    /// alone, as the standalone controller does: the validator refuses
-    /// through it a plan of several sides in a document that matches by a
-    /// fact of the request, by the plan's path.
-    #[cfg(any(test, feature = "controller"))]
-    pub(crate) fn without_pairs_by_request(mut self) -> Self {
-        self.pairs_by_request = false;
-        self
-    }
-
-    /// Whether the host finds a pair's binding by the request it decides.
-    pub(crate) fn finds_pairs_by_request(&self) -> bool {
-        self.pairs_by_request
-    }
-
     /// The catalog of a host that hands a pair's decode decided again the
     /// pair's first decision. The host owes one thing for the word: that
     /// decode is asked with what its first decision held. A host that
@@ -1346,7 +1324,6 @@ impl fmt::Debug for StageRegistry {
             .field("issues_session_ids", &self.issues_session_ids)
             .field("holds_labels", &self.holds_labels)
             .field("holds_requests", &self.holds_requests)
-            .field("pairs_by_request", &self.pairs_by_request)
             .field("follows_first_decisions", &self.follows_first_decisions)
             .field("reads_holders_by_profile", &self.reads_holders_by_profile)
             .field("restates_lines", &self.restates_lines)

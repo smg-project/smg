@@ -472,19 +472,18 @@ impl Shared {
                 .samples
                 .get_or_init(|| (0..deciders).map(|_| Mutex::default()).collect());
             let mut samples = seats[index].lock();
-            // The record names the binding its decision ran under, as the
-            // in-process door's does: a decode call's is its pair's,
-            // whatever phase its frame states. Any other is the one its
-            // request resolved to, by the facts its frame states: they are
-            // read again here, where the decision's own stand no more.
+            // The record names the binding its request resolved to, by the
+            // facts its frame states: they are read again here, where the
+            // decision's own stand no more. A decode call's is its pair's,
+            // whatever phase its frame states: the binding those facts
+            // resolve to at the prefill, as the pair's own record names.
             let request = &taken.request;
+            let mut lists = wire::Lists::default();
+            let read = lists.of(request);
+            let facts = request.facts(&read, 0, 0);
             let binding = match request.decode_of() {
-                Some(_) => engine.pair_position(request.model()),
-                None => {
-                    let mut lists = wire::Lists::default();
-                    let read = lists.of(request);
-                    engine.binding_position_of(&request.facts(&read, 0, 0), request.phase())
-                }
+                Some(_) => engine.pair_position_of(&facts),
+                None => engine.binding_position_of(&facts, request.phase()),
             };
             let asked = (taken.now, taken.gateway, request.id());
             samples.push(answer.0, binding, asked, &answer.1, None, [None; 2]);

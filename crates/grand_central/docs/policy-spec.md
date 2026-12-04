@@ -908,7 +908,8 @@ A `single` binding of such a spec can name a `shadow`.
 
 ### A pair beside a match on the request
 
-A binding under `pd-pair` or `epd` can state any of the four request fields, where the engine runs in its host's own process.
+A binding under `pd-pair` or `epd` can state any of the four request fields.
+A host takes it where the engine runs in its own process, and the standalone service takes it too.
 `match.tenant` and `match.priority` need a host that states the fact, as under `single`.
 
 ```yaml
@@ -960,11 +961,13 @@ Both pick their decode by `decode`.
 - An SMG gateway states an encode request's prompt size, its headers and its caller.
   So a binding under `epd` matches on any of the four fields there.
 
+- In the standalone service a pair's kept record and its later decode's each name the binding their own frame's facts resolve to.
+  A call that states its request again names the pair's own binding.
+
 In this build such a spec is refused where it holds one of these:
 
 | What the spec holds | The refusal names |
 |---|---|
-| A `pd-pair` or `epd` binding, in the standalone service. | `bindings[N].plan` |
 | A side of either plan whose profile holds `prefix-affinity` or `warmup-slice`. | `bindings[N].profiles.prefill`, `bindings[N].profiles.decode` or `bindings[N].profiles.encode` |
 | A side of either plan whose profile holds `consistent-hash`, or such a side of either plan's `canary`. | `bindings[N].profiles.prefill`, `bindings[N].profiles.decode` or `bindings[N].profiles.encode`, or the same side under `bindings[N].canary` |
 | An `epd` binding that says `override: allowed`. | `bindings[N].override` |

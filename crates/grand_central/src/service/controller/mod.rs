@@ -370,12 +370,17 @@ impl Controller {
 
     /// The catalog a controller validates a policy document over: the
     /// stages `catalog` holds, with what the controller says of itself as
-    /// their host. Every controller says the same eight words, over the
-    /// stock build's stages and over a host's own.
+    /// their host. Every controller says the same words, over the stock
+    /// build's stages and over a host's own.
     ///
-    /// It finds a pair's binding by its model alone, so the validator
-    /// refuses through it a pair's plan beside a match on a fact of the
-    /// request.
+    /// It finds a pair's binding by the request it decides, as a host
+    /// that links the library does, and says no word for it. A pair's
+    /// first decision is made of its frame's own facts, and so is the
+    /// pass of an encode request that carries its items: the frame is
+    /// handed to the calls a linking host asks. A decode decided again
+    /// is made of its call's frame. Each runs under the binding its
+    /// request takes. So a plan of several sides stands through it
+    /// beside a match on a fact of the request, as under every host.
     ///
     /// It states each request's tenant and its priority band: a decision's
     /// facts take both off the frame of the client that asks. The
@@ -440,7 +445,6 @@ impl Controller {
     /// it a rule that says `issue_session_id`.
     fn served_catalog(catalog: StageRegistry) -> StageRegistry {
         catalog
-            .without_pairs_by_request()
             .stating_tenants()
             .stating_priorities()
             .holding_labels()

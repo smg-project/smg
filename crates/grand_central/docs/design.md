@@ -314,7 +314,7 @@ A question about who holds a prompt (`affinity_rows_cap`, `warm_up_rule_for`) an
 The validator leaves a model's requests one such profile, or several that are named the same rows.
 Over the catalog of a host that asks by the placing calls it takes two that read rows of their own too: that host keeps a table of holders for each, and these questions answer for the first.
 
-A binding of the `pd-pair` plan or of the `epd` plan may state the prompt's size or a header, in a host's own process.
+A binding of the `pd-pair` plan or of the `epd` plan may state the prompt's size or a header, in a host's own process and through a served controller.
 A pair's first decision finds its binding by the request's facts, as a single request's does.
 So does an encode request's decision, which places its items and its pair under that one binding.
 
@@ -333,7 +333,8 @@ So the first of those bindings answers what is asked of a pair's model alone: wh
 A pair's decode side is labelled by the decode profile of the binding its request takes.
 A decode decided after its prefill finds the binding its request takes, as the pair's first decision does.
 Where none of them takes that request, the first decides: the prefill has run.
-A served controller finds a pair's binding by its model alone, and refuses the plan beside such a field.
+A served controller finds a pair's binding by the request as well, and an encode request's: each frame states the request's facts.
+It keeps a pair's record and its decode call's each under the binding its own frame's facts resolve to.
 
 A `pd-pair` binding's `canary` stands beside such a field.
 Each binding's canary takes its own pairs at their first decision.
@@ -5101,10 +5102,10 @@ It is bounded by the tree's size bound and the time between two eviction passes.
 ### What is missing, part by part
 
 - Bindings by a fact of the request: its prompt size, tenant, priority or a header (`match.prompt_tokens`, `match.tenant`, `match.priority`, `match.header`): built where one profile of the document at most reads a hash ring, and that one by a prompt's heads, no shadow names a profile that reads who holds a prompt, no routing key names a target source, and the profiles that read who holds a prompt for one model's requests are named the same rows, or read rows of their own in a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), which keeps a table of holders for each;
-  built under the `pd-pair` plan and the `epd` plan too, by any of those fields in a host's own process, where the bindings one model's requests can take state one plan, one encode profile, one overload block and one set of labels, under the `epd` plan one decode profile too, and no side of the plan reads who holds a prompt or a hash ring;
+  built under the `pd-pair` plan and the `epd` plan too, by any of those fields in a host's own process and through a served controller, where the bindings one model's requests can take state one plan, one encode profile, one overload block and one set of labels, under the `epd` plan one decode profile too, and no side of the plan reads who holds a prompt or a hash ring;
   two `pd-pair` bindings that name no canary may name a decode profile each, and a `pd-pair` binding may say `override: allowed` in a document whose `pd-pair` bindings name no canary;
   a `pd-pair` binding's `canary` stands there, where those bindings name one decode profile of their own and one for a canary's pairs, a binding that names no canary its own;
-  not built: a plan of several sides beside such a field through a served controller, a routing key or a shadow on a binding of such a plan there, a `canary` or `override: allowed` on an `epd` binding there, `override: allowed` on a `pd-pair` binding beside a pair's canary, an encode profile chosen by the request, and a decode profile chosen by the request under the `epd` plan or beside a canary;
+  not built: a routing key or a shadow on a binding of such a plan there, a `canary` or `override: allowed` on an `epd` binding there, `override: allowed` on a `pd-pair` binding beside a pair's canary, an encode profile chosen by the request, and a decode profile chosen by the request under the `epd` plan or beside a canary;
   a document that states such a field beside one of those is refused as not in this build, by the path of what stands beside it;
   a sessions rule stands beside such a field on a binding of one profile, on one of the `pd-pair` plan and on one of the `epd` plan;
   over a catalog that says its host keys a request by the request's own binding (`StageRegistry::keying_by_binding`) the bindings one request can be taken by may name two keys, and a binding of one profile may state a routing key, where the key is read off the binding that takes the request, and a decode decided after its prefill and an encode request's pass find that binding too;
@@ -5127,7 +5128,7 @@ It is bounded by the tree's size bound and the time between two eviction passes.
   a binding may name a shadow too, asked beside the requests the canary does not decide;
   a request that names another profile (`override: allowed`) is not drawn;
   in a document that matches by a fact of the request a canary decides for its own binding, asked where the decision finds the request's binding, and a share is drawn by the key of a request a routing key or a sessions rule keys there, or by the seed of a request that carries none;
-  under `pd-pair` and `epd`, in the process of a host whose catalog says that a later decode is handed its pair's first decision (`StageRegistry::following_first_decisions`, which an SMG gateway says in the sum of its placing calls) or through a served controller, which says the word of itself, the canary names its profiles by side of the pair (`canary.profiles`) and takes a pair whole, an encode request's pair among them: it is asked at the pair's first decision, and a decode decided again follows what its pair says, whatever the later call states, on every road that holds the pair (a placement's later decode, `PairLists::decide` with the pair's first target, a served controller's decode call by the word its file of leases keeps), in a host's process a `pd-pair` binding's also in a document that matches by a fact of the request;
+  under `pd-pair` and `epd`, in the process of a host whose catalog says that a later decode is handed its pair's first decision (`StageRegistry::following_first_decisions`, which an SMG gateway says in the sum of its placing calls) or through a served controller, which says the word of itself, the canary names its profiles by side of the pair (`canary.profiles`) and takes a pair whole, an encode request's pair among them: it is asked at the pair's first decision, and a decode decided again follows what its pair says, whatever the later call states, on every road that holds the pair (a placement's later decode, `PairLists::decide` with the pair's first target, a served controller's decode call by the word its file of leases keeps), a `pd-pair` binding's also in a document that matches by a fact of the request, in such a host's process and through a served controller;
   under `epd` the canary may name a profile for the encode side too (`canary.profiles.encode`), which decides each item's encoder of a request the canary takes: the encode pass asks the canary ahead of the pair's first decision, by the same facts, and the profile is held to the binding's own encode profile as a side's is to its side's;
   where the canary names none, each item's encoder runs the binding's own encode profile, whichever profile decides the pair;
   such a pair's decode byte says that the canary decided it (`DecodePlacing::under_canary`), and its placement labels each side by the profile that ran it;

@@ -1682,7 +1682,7 @@ impl Engine {
     /// pair with the held `prefill`, on the call's own draw sequence. They
     /// are put to the binding's all-vetoed rule as that call's are, its
     /// liveness tier included ([`Set::ruled`]).
-    /// `at` is the pair binding's position ([`Self::pair_position`]). The
+    /// `at` is the pair binding's position ([`Self::pair_position_of`]). The
     /// run writes the scratch and the shadow profile's stages, and
     /// nothing a commit reads. The shadow is lent the ring its request
     /// lends by the rule of a side's at the pair's decision

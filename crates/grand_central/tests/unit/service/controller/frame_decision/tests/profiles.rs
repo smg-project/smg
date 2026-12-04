@@ -225,3 +225,91 @@ fn a_named_frames_binding_is_found_by_the_fact_its_match_reads() {
     let declined = Some((ShedReason::PolicyDeclined, PROFILE_OVERRIDE));
     assert_eq!(shed_of(&decided(9, &[(0, "gold")], b"nobody")), declined);
 }
+
+/// The spec of [`served_spec`]'s two profiles under two pair bindings told
+/// apart by a prompt's size. The first takes a prompt of 1,024 tokens and
+/// more and lets a request name its profile. The second takes the rest and
+/// is locked. Both run `turns` on both sides.
+fn served_matching_pair_spec() -> AppliedSpec {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{
+          "first":{"filter":["healthy"],"pick":"passthrough"},
+          "turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"phase":["prefill","decode"],"prompt_tokens":{"min":1024}},
+           "plan":"pd-pair","profiles":{"prefill":"turns","decode":"turns"},
+           "override":"allowed"},
+          {"match":{"phase":["prefill","decode"]},"plan":"pd-pair",
+           "profiles":{"prefill":"turns","decode":"turns"}},
+          {"profile":"first"}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    staged(
+        &document,
+        &Controller::served_catalog(StageRegistry::builtin()),
+    )
+}
+
+/// A pair's binding beside a match on the request is found by the facts
+/// its frames state, for a frame that names a profile too: the pair's
+/// first frame, and the decode call that states the size and the name
+/// again. A long prompt is the first binding's: a frame that names `first`
+/// is decided by it on both frames, one decode each time, and a frame that
+/// names none by the binding's own `turns`, over the three decodes. A name
+/// that binding cannot take declines either frame. A short prompt is the
+/// locked binding's, which ignores a name on both frames.
+#[test]
+fn a_named_pairs_binding_is_found_by_the_fact_its_match_reads() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(served_matching_pair_spec())
+        .expect("above the unbound start");
+    let prefill = side_member(&store, &objects, "p0", Role::Prefill, None);
+    for n in 0..3 {
+        side_member(&store, &objects, &format!("d{n}"), Role::Decode, None);
+    }
+    let now = Instant::now();
+    let unread = Arc::new(LoadSnapshot::default());
+    // A frame that states its prompt's size and the name of a profile.
+    let stating = |mut frame: proto::DecideRequest, tokens: u32, name: &[u8]| {
+        let facts = frame.facts.as_mut().expect("the case's frame has facts");
+        facts.prompt_tokens = tokens;
+        frame.named_profile = name.to_vec();
+        frame
+    };
+    // The decode a pair's first frame is given.
+    let pair = |n: u8, tokens: u32, name: &[u8]| {
+        let frame = stating(at_prefill(n, WireModes::NONE, None), tokens, name);
+        served_pair(&store, &objects, frame, GATEWAY, now)
+    };
+    // The decode of the call behind the pair's prefill, which was sent.
+    let call = |n: u8, tokens: u32, name: &[u8]| {
+        let lease = at_call(n, LeaseId(1), WireModes::NONE, None);
+        let frame = stating(lease, tokens, name);
+        let (asked, given) = ((GATEWAY, now), (&unread, None));
+        served_call(&store, &objects, frame, asked, (prefill, None), given)
+    };
+    let decode = |decision: &Decision| pairs_of(decision).first().map(|&(_, decode)| decode);
+    let (mut named, mut own, mut locked) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let (mut called, mut called_own, mut called_locked) =
+        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    for n in 1..=8 {
+        named.extend(decode(&pair(n, 1024, b"first")));
+        own.extend(decode(&pair(n, 1024, b"")));
+        locked.extend(decode(&pair(n, 1023, b"first")));
+        called.extend(decode(&call(n, 1024, b"first")));
+        called_own.extend(decode(&call(n, 1024, b"")));
+        called_locked.extend(decode(&call(n, 1023, b"first")));
+    }
+    assert_eq!(named.len(), 1, "a long pair under the named profile");
+    assert_eq!(own.len(), 3, "a long pair under the binding's own");
+    assert_eq!(locked.len(), 3, "a short pair's name is ignored");
+    assert_eq!(called.len(), 1, "a long call under the named profile");
+    assert_eq!(called_own.len(), 3, "a long call under the binding's own");
+    assert_eq!(called_locked.len(), 3, "a short call's name is ignored");
+    let declined = Some((ShedReason::PolicyDeclined, PROFILE_OVERRIDE));
+    assert_eq!(shed_of(&pair(9, 1024, b"nobody")), declined, "a long pair");
+    assert_eq!(shed_of(&call(9, 1024, b"nobody")), declined, "a long call");
+    assert_eq!(shed_of(&pair(9, 1023, b"nobody")), None, "a short pair");
+    assert_eq!(shed_of(&call(9, 1023, b"nobody")), None, "a short call");
+}
