@@ -2874,6 +2874,17 @@ pub enum Unplaced {
     NoWorkers,
     Refused(DecisionRefused),
 }
+
+impl Unplaced {
+    pub fn refusal(&self) -> Option<Refusal>;   // built: the typed word of a limit's, a full hold's or a closed step's refusal
+    pub fn declined(&self) -> Option<Declined>; // built: a decline by name, read once for a host; `None` for a shed the typed word of a refusal reads
+}
+
+pub enum Declined {
+    Unbound,          // the spec in force binds no plan of the request's kind for its model: no retry changes it
+    Profile,          // the request names a profile its binding cannot take: the request's own fault
+    By(&'static str), // any other decline: the name the engine declined the request under
+}
 ```
 
 Inside `place` the crate derives the routing key, hashes the prompt where a decision reads its hashes, decides, and tries the targets best first: health and circuit breaker are read again, and the route's rule is asked of the picked worker.

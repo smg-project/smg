@@ -1060,13 +1060,13 @@ impl InProcess {
     ) -> &'a [u8] {
         // A document writes a profile's name as text: no name holds this
         // byte.
-        const NO_PROFILE: &[u8] = &[0xFF];
+        const NO_PROFILES_NAME: &[u8] = &[0xFF];
         if !self.takes_profile_names() {
             return &[];
         }
         match headers.header_by(header) {
             None => &[],
-            Some(name) if name.len() > MAX_NAMED_PROFILE => NO_PROFILE,
+            Some(name) if name.len() > MAX_NAMED_PROFILE => NO_PROFILES_NAME,
             Some(name) => name,
         }
     }

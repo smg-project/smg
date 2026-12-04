@@ -139,7 +139,8 @@ use crate::{
     engine::{
         decision::{
             Decision, PairSide, Pick, ShedReason, Target, ADMISSION, ADMISSION_CLOSED,
-            ADMISSION_LIMIT, ADMITS, BUDGET, ENCODE_ITEMS, MAX_TARGETS,
+            ADMISSION_LIMIT, ADMITS, BINDING, BUDGET, ENCODE_ITEMS, MAX_TARGETS, PROFILE_OVERRIDE,
+            TARGET_WORKER,
         },
         decision_engine::{
             AlonePick, DecideOutcome, DecisionRefused, Plain, Request, RequestMaker, TextKey,
@@ -2339,13 +2340,14 @@ pub enum Unplaced {
         /// stage by the list judged, which may be another than the one
         /// that ended a pass
         /// ([`Shed::emptied_by`](crate::engine::decision::Shed::emptied_by)).
-        /// A caller answers by two of these names, each a constant of
-        /// the crate: [`BINDING`](crate::engine::decision::BINDING), and
-        /// [`TARGET_WORKER`](crate::engine::decision::TARGET_WORKER),
-        /// under which a shed is a decline whatever its reason. Three
-        /// names are read as a type instead ([`Unplaced::refusal`]): a
-        /// limit's refusal, a full hold's and a closed step's. A caller's
-        /// refusal line can name it.
+        /// A caller answers by three of these names, each a constant of
+        /// the crate: [`BINDING`], [`PROFILE_OVERRIDE`] for a named
+        /// profile its binding cannot take, and [`TARGET_WORKER`], under
+        /// which a shed is a decline whatever its reason: one method
+        /// reads the three ([`Unplaced::declined`]). Three names are read
+        /// as a type instead ([`Unplaced::refusal`]): a limit's refusal,
+        /// a full hold's and a closed step's. A caller's refusal line can
+        /// name it.
         emptied_by: &'static str,
         /// The seconds after which a retry may find room: a caller's
         /// retry hint. Under the name `admission-limit` the engine
@@ -2480,6 +2482,30 @@ pub enum Refusal {
     },
 }
 
+/// What the engine declined a request by name for ([`Unplaced::declined`]):
+/// the answers a host gives where a decline is no shed of load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Declined {
+    /// The policy spec in force binds no plan of the request's kind for
+    /// its model: the engine's decline under [`BINDING`], for no side. No
+    /// worker's state caused it and no retry changes it: a host answers
+    /// that the model has no such plan, and gives no retry hint.
+    Unbound,
+    /// The request names a profile that its binding cannot take: the
+    /// engine's decline under [`PROFILE_OVERRIDE`], for any side. The
+    /// request's own fault and no state of the fleet: a host answers that
+    /// it cannot take the name, and gives no retry hint.
+    Profile,
+    /// Any other decline, with the name the engine declined the request
+    /// under: a stage, a picker or a rule that picked nobody, a part of
+    /// the request the engine does not place, or the worker the request
+    /// names that cannot take it ([`TARGET_WORKER`]). A host answers as
+    /// it does where a policy of its own declines a request, and its
+    /// refusal can name what declined.
+    By(&'static str),
+}
+
 impl Unplaced {
     /// The engine's typed word of this refusal, where the name the request
     /// was shed under has one: a limit's, a full hold's or a closed step's.
@@ -2501,6 +2527,60 @@ impl Unplaced {
             ADMISSION_LIMIT => Some(Refusal::Limit { retry_after }),
             ADMISSION => Some(Refusal::Full { retry_after }),
             ADMISSION_CLOSED => Some(Refusal::Closed { retry_after }),
+            _ => None,
+        }
+    }
+
+    /// Whether the engine declined the request by name
+    /// ([`ShedReason::PolicyDeclined`]), and under which name: the one
+    /// read of the three names a host answers by ([`BINDING`],
+    /// [`PROFILE_OVERRIDE`], [`TARGET_WORKER`]). `None` for a shed of
+    /// another reason under any other name, and for an answer that is no
+    /// shed.
+    ///
+    /// The engine declines an unbound request under `binding` ahead of
+    /// either side, so that decline names no side ([`Declined::Unbound`]).
+    /// No policy spec that names a stage of that name validates. A stage
+    /// that answers the name all the same, which only a host's own code
+    /// can put in a plan, reads as the engine's own where it declines for
+    /// no side, and as any other decline where it names one. A request
+    /// that names a profile its binding cannot take is declined under
+    /// `profile-override`, whichever side it names
+    /// ([`Declined::Profile`]). A shed under the worker the request names
+    /// (`target-worker`) is a decline whatever its reason
+    /// ([`Declined::By`]): a host's own pass answers a target that its
+    /// policy finds nowhere as that policy's decline.
+    ///
+    /// The two typed reads share no shed. A shed the engine's typed word
+    /// reads ([`Unplaced::refusal`]) is no decline here, whatever its
+    /// reason: a closed admission step's bears this one. So a host asks
+    /// the two in either order.
+    #[must_use]
+    pub fn declined(&self) -> Option<Declined> {
+        if self.refusal().is_some() {
+            return None;
+        }
+        match *self {
+            Self::Shed {
+                reason: ShedReason::PolicyDeclined,
+                emptied_by: BINDING,
+                side: None,
+                ..
+            } => Some(Declined::Unbound),
+            Self::Shed {
+                reason: ShedReason::PolicyDeclined,
+                emptied_by: PROFILE_OVERRIDE,
+                ..
+            } => Some(Declined::Profile),
+            Self::Shed {
+                reason: ShedReason::PolicyDeclined,
+                emptied_by,
+                ..
+            }
+            | Self::Shed {
+                emptied_by: emptied_by @ TARGET_WORKER,
+                ..
+            } => Some(Declined::By(emptied_by)),
             _ => None,
         }
     }
