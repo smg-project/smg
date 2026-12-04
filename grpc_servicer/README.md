@@ -784,9 +784,11 @@ without a spec, forward regardless of `detail`. A hinted request whose fleet
 does not apply hints is preprocessed by the router (`hint_fallback`), or
 refused with `multimodal_hint_unsupported_in_worker_mode` when the router
 cannot preprocess it. `auto` preprocesses every hinted request itself
-(`plan_not_forwardable`), `detail` or not; an unhinted `detail` request
-records `detail_fallback` there only on a fleet that would otherwise forward
-it, and `auto_mixed` or `auto_epd` on any other.
+(`plan_not_forwardable`), `detail` or not; for an unhinted `detail` request,
+an unopted-in model still records `model_not_opted_in` first and a model with
+no workers records `auto_none`, while otherwise it records `detail_fallback` on
+a fleet that would otherwise forward it, and `auto_mixed` or `auto_epd` on any
+other.
 
 The in-flight cap, the saturation refusal, the advertised `mm_processor` /
 `mm_media_ref_schemes` / `mm_processor_source` and the PD prefill side's
