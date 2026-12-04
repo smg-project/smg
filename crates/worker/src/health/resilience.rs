@@ -49,6 +49,18 @@ impl Default for ResolvedResilience {
     }
 }
 
+impl ResolvedResilience {
+    /// Whether `status` is in `retryable_status_codes`.
+    pub(crate) fn is_retryable_status(&self, status: u16) -> bool {
+        self.retryable_status_codes.contains(&status)
+    }
+
+    /// Whether `status` is in `capacity_status_codes`.
+    pub(crate) fn is_capacity_status(&self, status: u16) -> bool {
+        self.capacity_status_codes.contains(&status)
+    }
+}
+
 /// Resolve per-worker resilience config by merging router defaults with worker overrides.
 pub fn resolve_resilience(
     base_retry: &RetryConfig,

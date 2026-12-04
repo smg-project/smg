@@ -5,6 +5,7 @@ use super::{
     *,
 };
 use crate::{
+    health::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig},
     test_support::{assert_metric, gone, held, render_with_recorder, sorted_series},
     worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
 };
@@ -617,6 +618,37 @@ fn kept_worker_outcome_counters_follow_the_workers_registrations() {
         assert_eq!(value("http://w1", "success").as_deref(), Some("1"));
     });
     handles::reset();
+}
+
+/// A breaker record writes its outcome and its two consecutive counts,
+/// with the handles kept or built per call, and renders the same series
+/// either way.
+#[test]
+fn a_breaker_record_renders_the_same_series_kept_and_built() {
+    let record = |keep: bool| {
+        render_with_recorder(|| {
+            handles::force_on_this_thread(Some(keep));
+            let breaker = CircuitBreaker::with_config_and_label(
+                CircuitBreakerConfig::default(),
+                "http://w1".to_string(),
+            );
+            for success in [true, true, false] {
+                breaker.record_outcome(success);
+            }
+            assert!(breaker.record_outcome_while_closed(false));
+            handles::reset();
+        })
+    };
+    let kept = record(true);
+    assert_eq!(sorted_series(&kept), sorted_series(&record(false)));
+    for expected in [
+        "smg_worker_cb_outcomes_total{worker=\"http://w1\",outcome=\"success\"} 2",
+        "smg_worker_cb_outcomes_total{worker=\"http://w1\",outcome=\"failure\"} 2",
+        "smg_worker_cb_consecutive_failures{worker=\"http://w1\"} 2",
+        "smg_worker_cb_consecutive_successes{worker=\"http://w1\"} 0",
+    ] {
+        assert!(kept.contains(expected), "{expected} missing:\n{kept}");
+    }
 }
 
 /// The KV-event set a batch moves, recorded through kept handles, renders
