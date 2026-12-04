@@ -17,7 +17,7 @@ use crate::{
     document::{AppliedSpec, PolicySpec},
     engine::{decision::ShadowKind, view::Role},
     service::controller::{
-        decision_slots::tests::holder,
+        decision_slots::tests::{admitted::admitting, holder},
         metrics::{
             tests::{count_shadows, shadowed},
             LoadTotals, Metrics,
@@ -219,4 +219,38 @@ async fn the_scrape_shows_the_shadow_decisions_the_stores_engine_counted() {
     count_shadows(&store, ShadowKind::Agreed, 3);
     let (_, _, scrape) = get(app, "/metrics").await;
     assert!(scrape.contains(&format!("{agreed} 3\n")), "{scrape}");
+}
+
+/// The page ends with the series the store's engine keeps itself. Under a
+/// document that turns an admission on those are the admission's
+/// families, by the text a gateway's endpoint shows them under, each
+/// count at zero from the first scrape. Under a document that turns none
+/// on the page holds none of them.
+#[tokio::test]
+async fn the_scrape_shows_the_families_of_an_admission_that_is_on() {
+    let (_elector, _phase, _steps, reader) = fenced();
+    let store = Arc::new(MemoryStore::new());
+    let app = router(Admin {
+        readiness: reader,
+        metrics: Arc::new(Metrics::new()),
+        loads: Arc::new(LoadTotals::default),
+        decides: Arc::default(),
+        store: Arc::clone(&store),
+        outside: Arc::new(|| [0; 2]),
+    });
+    let (_, _, scrape) = get(app.clone(), "/metrics").await;
+    assert!(!scrape.contains("smg_policy_admission_"), "{scrape}");
+
+    let line = r#"{ "used": { "sent.requests": 1 }, "capacity": 4 }"#;
+    let spec = admitting(line, r#"{ "profile": "p", "admission": "batch" }"#);
+    store.apply(spec).expect("above the unbound start");
+    let (_, _, scrape) = get(app, "/metrics").await;
+    for row in [
+        "# TYPE smg_policy_admission_requests_total counter",
+        r#"smg_policy_admission_requests_total{admission="batch",band="0",result="passed"} 0"#,
+        r#"smg_policy_admission_requests_total{admission="batch",band="0",result="would-hold"} 0"#,
+        r#"smg_policy_admission_held{admission="batch"} 0"#,
+    ] {
+        assert!(scrape.contains(row), "{row}: {scrape}");
+    }
 }

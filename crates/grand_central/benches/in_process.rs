@@ -72,6 +72,8 @@
 //! that holds their band: each request books its part as under `enforced`.
 //! `--admission shared-unheld` names that one where it holds no band of
 //! theirs.
+//! `--admission elsewhere` names `unheld`'s at a binding of another model,
+//! ahead of the cell's own, which names none: an encode request's cell.
 //! `--limit admission` has the cell's binding name an admission that is on
 //! and states one limit by admission, of amounts no run reaches: each
 //! request is charged in its one counter and placed. `--limit tenant`
@@ -982,6 +984,15 @@ const CELLS: &[Cell] = &[
         document: || preset("passthrough"),
         ..Cell::PLAIN
     },
+    // The `passthrough` cell behind a binding that asks a prompt's size
+    // and takes every turn: each turn's binding is found by its request.
+    // `random_by_size` and `round_robin_by_size` are the same of their
+    // presets. One pick decides each of the three but for that match.
+    Cell {
+        name: "passthrough_by_size",
+        document: || sized("passthrough"),
+        ..Cell::PLAIN
+    },
     Cell {
         name: "power_of_two",
         document: || preset("power_of_two"),
@@ -993,7 +1004,7 @@ const CELLS: &[Cell] = &[
     // request where the decision finds the request's binding.
     Cell {
         name: "power_of_two_by_size",
-        document: drawn_by_size,
+        document: || sized("power_of_two"),
         ..Cell::PLAIN
     },
     // The `power_of_two_by_size` cell beside the document's one profile
@@ -1054,6 +1065,11 @@ const CELLS: &[Cell] = &[
         document: || preset("random"),
         ..Cell::PLAIN
     },
+    Cell {
+        name: "random_by_size",
+        document: || sized("random"),
+        ..Cell::PLAIN
+    },
     // `random` under the rule a gateway's routing settings write for the
     // sticky override, with a request that states no key: the rule places
     // no such request. Counted against `random`, the same request under
@@ -1072,6 +1088,11 @@ const CELLS: &[Cell] = &[
     Cell {
         name: "round_robin",
         document: || preset("round_robin"),
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "round_robin_by_size",
+        document: || sized("round_robin"),
         ..Cell::PLAIN
     },
     Cell {
@@ -1198,15 +1219,17 @@ fn by_profile(document: &PolicySpec) -> AppliedSpec {
     AppliedSpec::validate_in(document, &catalog, &[]).expect("a valid document")
 }
 
-/// The `power_of_two_by_size` cell's document: the `power_of_two` preset
-/// whose binding takes the model's prompts under a million tokens, ahead
-/// of a copy of it that asks nothing. Every turn of the cell is shorter:
-/// the binding that asks takes each.
-fn drawn_by_size() -> PolicySpec {
-    let mut document = preset("power_of_two");
+/// The document of a cell named by a preset and `_by_size`, of the four
+/// presets with one profile and no ring (`power_of_two_by_size` and the
+/// three one pick decides): the preset `name` whose binding takes the
+/// model's prompts under a million tokens, ahead of a copy of it that
+/// asks nothing. Every turn of such a cell is shorter: the binding that
+/// asks takes each.
+fn sized(name: &str) -> PolicySpec {
+    let mut document = preset(name);
     let rest = document.bindings[0].clone();
-    let sized = &mut document.bindings[0];
-    sized.matcher.prompt_tokens = serde_json::from_str(r#"{"max":1000000}"#).ok();
+    let asks = &mut document.bindings[0];
+    asks.matcher.prompt_tokens = serde_json::from_str(r#"{"max":1000000}"#).ok();
     document.bindings.push(rest);
     document
 }
@@ -1217,7 +1240,7 @@ fn drawn_by_size() -> PolicySpec {
 /// preset, which places by a prompt's heads on a hash ring. No turn of the
 /// cell is that long: the binding of `power_of_two_by_size` takes each.
 fn drawn_beside_a_ring() -> PolicySpec {
-    let mut document = drawn_by_size();
+    let mut document = sized("power_of_two");
     let ring = preset("prefix_hash").profiles.into_values().next();
     let ring = ring.expect("the preset's profile");
     document.profiles.insert("ring".to_owned(), ring);
@@ -1675,6 +1698,9 @@ struct Run {
     /// Whether the cell's admission states a `share` under 1, under
     /// `log-only`.
     shared: bool,
+    /// Whether a binding of another model names the cell's admission, and
+    /// the cell's own names none.
+    elsewhere: bool,
     callers: usize,
     /// How many in a hundred of the cell's requests a copy of the cell's
     /// profile decides, as its binding's canary; `0` names none.
@@ -1746,6 +1772,7 @@ fn run() -> Run {
         enforced: false,
         ticketed: admitted::Ticketed::No,
         shared: false,
+        elsewhere: false,
         callers: 1,
         canary: 0,
         cell: Cell::named("round_robin"),
@@ -1784,11 +1811,12 @@ fn run() -> Run {
                 run.enforced = value.starts_with("enforced");
                 run.ticketed = admitted::ticketed(&value);
                 run.shared = value.starts_with("shared");
+                run.elsewhere = value == "elsewhere";
                 run.admission = match value.as_str() {
                     "held" | "enforced" | "enforced-issue" | "enforced-turn" | "shared" => {
                         Some(true)
                     }
-                    "unheld" | "enforced-unheld" | "shared-unheld" => Some(false),
+                    "unheld" | "enforced-unheld" | "shared-unheld" | "elsewhere" => Some(false),
                     other => panic!("no admission {other}"),
                 };
             }

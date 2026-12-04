@@ -501,6 +501,12 @@ impl Limit {
         self
     }
 
+    /// Whether the limit refuses the request it has no room for
+    /// ([`Self::enforcing`]).
+    pub(crate) const fn enforces(&self) -> bool {
+        self.enforces
+    }
+
     /// Whose budget the limit is.
     pub(crate) const fn by(&self) -> LimitBy {
         self.by
@@ -767,14 +773,26 @@ struct Ask {
 /// A request that none refuses is charged in each of them, and then in
 /// each other limit that has room for it ([`Limit::charge`]): those judge
 /// alone, each under its own lock.
-pub(crate) fn judge(limits: &[Limit], tenant: u64, tokens: u32, now: u64) -> Option<u16> {
+///
+/// `enforces` is the list's word: whether a limit of it enforces
+/// ([`Limit::enforces`]), as the engine keeps it beside the list. Where
+/// the word says that none does, no limit can refuse: the walk of the
+/// limits that enforce is skipped, and the request is charged limit by
+/// limit.
+pub(crate) fn judge(
+    limits: &[Limit],
+    enforces: bool,
+    tenant: u64,
+    tokens: u32,
+    now: u64,
+) -> Option<u16> {
     let ask = Ask {
         tenant,
         tokens: f64::from(tokens),
         now,
     };
     let mut longest = Wait::None;
-    let passed = enforced(limits, ask, &mut longest);
+    let passed = !enforces || enforced(limits, ask, &mut longest);
     for limit in limits.iter().filter(|limit| !limit.enforces) {
         if passed {
             limit.charge(tenant, tokens, now);

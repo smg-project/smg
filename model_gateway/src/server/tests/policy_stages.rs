@@ -340,8 +340,9 @@ async fn the_start_takes_a_routing_key_and_a_shadow_beside_a_match() {
 /// long prompt is the ring's binding's: on the model's filled ring it
 /// keeps one worker, placed again and again. A short prompt is the other
 /// binding's, whose random pick
-/// spreads it over the workers. A second profile that reads a ring ends
-/// the start by that profile's path, in the validator's words.
+/// spreads it over the workers. A second profile that reads a ring, one
+/// that no binding of the spec names, ends the start by that profile's
+/// path, in the validator's words.
 #[tokio::test]
 async fn the_start_takes_one_ring_profile_beside_a_match() {
     let ringed = |rings: &[&str]| {

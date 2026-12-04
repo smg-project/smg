@@ -110,6 +110,7 @@ use crate::{
         view::{fingerprint, Identity, Phase, RequestFacts, Role, Session, WorkerId},
         EncodeLists, PairLists,
     },
+    policies::consistent_hashing::LentRing,
     stages::lifecycle::Lifecycle,
     store::{
         memory::HeldPair,
@@ -408,6 +409,7 @@ fn decide_at(
                     let list = WorkerLists::Single(lent);
                     let maker = FrameRequest::new(frame, &read, left, list);
                     let maker = maker.held_to(held.places, held.stalled, held.held);
+                    let maker = maker.lending(lent_ring(frame, objects, generation, spec, phase));
                     let maker = if hands_reports(spec) {
                         maker.reading(loads)
                     } else {
@@ -455,6 +457,52 @@ fn decide_at(
         None => front.decide_without_lease(&over_none(), now)?,
     };
     Ok(booked(decision, said, frame, &read, true))
+}
+
+/// The hash ring the replica lends a decision of a request of `model` at
+/// `phase`: its own lay of its gateways' ring over the workers of
+/// `generation` ([`Objects::ring`]), so a value keeps under a controller
+/// the worker its gateway's own ring gives it. It is lent where the
+/// deciding document's word for such a request is a value's own place
+/// ([`Engine::states_key_place`](crate::engine::Engine::states_key_place)):
+/// the wire contract spells that text's recipe alone. `None` under any
+/// other word, where the stage's own ring places as it did, and no ring
+/// is laid for it.
+///
+/// Out of line: a frame that states no place calls it nowhere, and an
+/// encode request with no key neither.
+#[inline(never)]
+fn ring_under<'a>(
+    objects: &Objects<Members>,
+    generation: &'a Members,
+    spec: &AppliedSpec,
+    (model, phase): (&str, Phase),
+) -> Option<&'a dyn LentRing> {
+    if !spec.engine().states_key_place(model, phase) {
+        return None;
+    }
+    let ring: &dyn LentRing = objects.ring(generation);
+    Some(ring)
+}
+
+/// The ring the replica lends the request of `frame`: its own, where the
+/// frame states a place on its gateway's ring ([`Checked::ring_places`])
+/// and the document reads it ([`ring_under`]). In line: a frame that
+/// states no place pays one test of its list's length, and its maker is
+/// handed `None` ([`FrameRequest::lending`]). Such a decision pays 10 to
+/// 13 instructions in its caller, counted with Callgrind.
+#[inline(always)]
+fn lent_ring<'a>(
+    frame: &Checked,
+    objects: &Objects<Members>,
+    generation: &'a Members,
+    spec: &AppliedSpec,
+    phase: Phase,
+) -> Option<&'a dyn LentRing> {
+    if frame.ring_places().is_empty() {
+        return None;
+    }
+    ring_under(objects, generation, spec, (frame.model(), phase))
 }
 
 /// The generation of the workers a frame's `model` names, read as the
@@ -1018,6 +1066,10 @@ fn decide_sides(
                             None => WorkerLists::Pair(pair),
                         };
                         let maker = FrameRequest::new(frame, &read, left, lists);
+                        // One place is both sides': the document's word
+                        // is asked for the pair at its prefill.
+                        let ring = lent_ring(frame, objects, generation, spec, Phase::Prefill);
+                        let maker = maker.lending(ring);
                         let maker = if hands_reports(spec) {
                             maker.reading(loads)
                         } else {
@@ -1025,6 +1077,15 @@ fn decide_sides(
                         };
                         match items {
                             Some(items) => {
+                                // A key's text is placed on the replica's
+                                // ring where the encode profile's word is a
+                                // value's own place: its frame carries the
+                                // text, and the engine asks the ring for it.
+                                let encode = (model, Phase::Encode);
+                                let ring = keyed
+                                    .then(|| ring_under(objects, generation, spec, encode))
+                                    .flatten();
+                                let items = EncodeItems { ring, ..items };
                                 let room = Some(&mut said);
                                 front
                                     .decide_encode_without_lease(&maker, items, placed, now, room)
@@ -1883,6 +1944,10 @@ pub(crate) fn decide_decode(
                         decode_held: decodes.held,
                     };
                     let maker = FrameRequest::new(frame, &read, left, WorkerLists::Pair(pair));
+                    // The call states its pair's one place again, and the
+                    // word asked is the pair's, at its prefill.
+                    let ring = lent_ring(frame, objects, generation, spec, Phase::Prefill);
+                    let maker = maker.lending(ring);
                     let maker = if hands_reports(spec) {
                         maker.reading(loads)
                     } else {
@@ -2086,7 +2151,12 @@ pub(crate) fn issue_decode(
     };
     let issued = store.issue_decided_decode(taken.gateway, lease, side, taken.now, told);
     let stages = world.spec().engine();
-    if issued.is_ok() && stages.admitted().is_some() {
+    // A count of sends took the side at this issue where its stages hear
+    // of it, and there alone the decodes' part ends behind it. A side its
+    // sessions rule keeps from the profile is counted at its dispatch: its
+    // part books on until the file tells that word. The side's word is
+    // asked last: a document with no admission asks what it asked before.
+    if issued.is_ok() && stages.admitted().is_some() && hears {
         decode_taken(stages, lease);
     }
     let issued = issued.map_err(DecodeUnissued::Lease)?;
@@ -2094,26 +2164,39 @@ pub(crate) fn issue_decode(
     Ok(Some(issued))
 }
 
-/// Behind the issue of a pair's decode side, under a document with an
-/// admission: the booking the pair's lease keeps ends on the decodes'
-/// lines. The issue is where a count of sends takes the decode.
+/// Behind the issue of a pair's decode side that its stages hear of,
+/// under a document with an admission: the booking the pair's lease keeps
+/// ends on the decodes' lines. The issue is where a count of sends takes
+/// the decode.
 ///
 /// A decode issued with its prefill is taken at the pair's filing, behind
 /// the counts ([`issue_pair`]). A pair that sends its decode later books
 /// that part while the decode stands chosen, and its decode call's issue
-/// ends it. A side that its sessions rule keeps from the profile is
-/// counted nowhere, and a decode call ends its part all the same. A lease
-/// that keeps no booking ends nothing.
+/// ends it ([`issue_decode`]). A side that its sessions rule keeps from
+/// the profile is not taken here, at either issue: no count of sends
+/// holds it yet. Its part books on to its dispatch, where the admissions'
+/// own count takes the send and the file's teller ends the part behind
+/// that word ([`lease_words`]). A lease that keeps no booking ends
+/// nothing.
 ///
 /// An issue that is taken back, where its answer does not leave, books
-/// that part no more. The decodes' lines read one decode too few until
-/// the pair's next decode call or its end.
+/// that part no more. The file tells the take-back as the side's release,
+/// which ends what a kept side's issue left booked. A decider that takes
+/// its own issue back tells no word through the file, and ends that part
+/// by this function (`decision_slots::take_back`): the lease may leave
+/// the file at that write. The decodes' lines read one decode too few
+/// from there. Where the side's stages hear its issue, they do so until
+/// the pair's next decode call or its end. A kept side's next issue is
+/// counted nowhere and books nothing again: its lines read one too few
+/// until that side's dispatch, or the pair's end.
+///
+/// [`lease_words`]: super::lease_words
 ///
 /// Out of line and cold: an issue under a document with no admission
 /// holds no part of it.
 #[cold]
 #[inline(never)]
-fn decode_taken(stages: &Engine, lease: LeaseId) {
+pub(super) fn decode_taken(stages: &Engine, lease: LeaseId) {
     if let Some(admitted) = stages.admitted().filter(|admitted| admitted.holds()) {
         admitted.unbook(Key::Lease(lease.0), lease_events::DECODE_POOL);
     }

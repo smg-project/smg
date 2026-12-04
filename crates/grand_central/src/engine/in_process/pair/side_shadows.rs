@@ -18,7 +18,7 @@ use crate::engine::{
     framework::{PairPools, Scratch, ShadowRows},
     in_process::{with_shadow, Loaded},
     records::with_shadow::{left_behind, Lends},
-    view::{Constraints, Phase, PoolFacts, RequestFacts, WorkerId},
+    view::{Constraints, PoolFacts, RequestFacts, WorkerId},
 };
 // `Engine`, `decided` and `InProcess` are named only by doc links of this module.
 #[cfg(doc)]
@@ -82,6 +82,10 @@ pub(super) fn decide_shadowed(
 /// decision. A request refused ahead of the pair's profiles has no shadow,
 /// as a single's has none: no profile decided it
 /// ([`Trace::made_under`](crate::engine::decision::Trace::made_under)).
+/// The binding is the one the pair's decision ran under: the one that
+/// takes its model whole, and its request's own where a fact of the
+/// request chooses among the model's pair bindings
+/// ([`Engine::pair_shadow_of`]).
 ///
 /// A side that is due is decided once more by its shadow profile
 /// ([`Engine::shadow_side`]): over the records the live decision read and
@@ -148,7 +152,7 @@ fn side_shadows<'c>(
 ) -> SidesSaid {
     let engine = own.document.spec.engine();
     let made = live.trace().made_under();
-    let word = made.and_then(|_| engine.shadow_for(facts.model, Phase::Prefill));
+    let word = made.and_then(|_| engine.pair_shadow_of(facts, false));
     let Some((at, ShadowRows::Sides)) = word else {
         return [None; 2];
     };
@@ -330,7 +334,10 @@ pub(super) fn decide_decode_shadowed(
 /// side that is free to run ([`Engine::shadows_side`]) and the call was
 /// decided under the decode profile's name
 /// ([`Trace::made_under`](crate::engine::decision::Trace::made_under)): a
-/// call refused ahead of it has no shadow.
+/// call refused ahead of it has no shadow. The binding is the one the
+/// call ran under: where a fact of the request chooses among the model's
+/// pair bindings, the one the call's own request takes, and the first of
+/// them where none takes it ([`Engine::pair_shadow_of`]).
 ///
 /// A shadow that is due is asked once ([`Engine::shadow_decode_later`]):
 /// over the partners of the held prefill the live call read, under the
@@ -359,7 +366,7 @@ fn later_shadow(
 ) -> Option<Shadowed> {
     let engine = own.document.spec.engine();
     let made = live.trace().made_under();
-    let word = made.and_then(|_| engine.shadow_for(facts.model, Phase::Prefill));
+    let word = made.and_then(|_| engine.pair_shadow_of(facts, true));
     let Some((at, ShadowRows::Sides)) = word else {
         return None;
     };

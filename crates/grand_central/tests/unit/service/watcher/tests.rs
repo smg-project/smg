@@ -16,10 +16,10 @@ use tokio_stream::StreamExt as _;
 
 use super::{WatchPositionLost, Watcher, Wrote};
 use crate::{
-    engine::view::WorkerId,
+    engine::view::{fingerprint, WorkerId},
     service::{
         client::{
-            tests::{poll, Peer},
+            tests::{key_of, poll, Peer},
             Link,
         },
         controller::worker_wire,
@@ -1016,4 +1016,79 @@ async fn a_snapshots_last_page_lifts_the_veto_of_a_worker_it_puts_on_trial() {
     assert_eq!(trial, CircuitState::HalfOpen);
     assert_eq!(said(&mut peer).await, veto_of(refused, 0));
     assert!(silent(&mut peer) && !link.breaker_vetoes().contains(&refused));
+}
+
+/// Behind each lay the link is told the key of the row that entered the
+/// list, by the fingerprint of the key that row states, and the row that
+/// left it: what a keeper's loop does with each event of its watch. A
+/// registration tells its row's key. A replacement tells the new row's,
+/// and the old row keeps its own, as a removed row does: a lease or a pin
+/// can name either still. A status tells nothing. A snapshot tells the
+/// list whole at its last page, and nothing at a page before it.
+#[tokio::test]
+async fn a_lay_tells_the_link_the_key_of_each_row_that_enters_the_list_or_leaves_it() {
+    let (mut told, mut watcher, peer, [first, second]) = lifting(false).await;
+    let link = peer.link.clone();
+    let key = |key: &str| fingerprint(key.as_bytes());
+    let stated = |rows: &[WorkerId]| {
+        rows.iter()
+            .map(|row| key_of(&link, *row))
+            .collect::<Vec<_>>()
+    };
+    let now = Instant::now();
+    let lays = |watcher: &mut Watcher<Members>, event: &proto::WorkerEvent| {
+        let wrote = watcher.lay(event, now).expect("the event lands");
+        watcher.key(&link, event, wrote);
+        wrote
+    };
+    // The snapshot behind `lifting` was laid with no link in hand.
+    assert_eq!(stated(&[first, second]), [0, 0]);
+
+    let third = "grpc://10.0.0.3:8000";
+    let change = told.store.upsert(facts(third, 1));
+    let registered = change.id();
+    lays(&mut watcher, &told.event(change, None));
+    assert_eq!(stated(&[registered, first]), [key(third), 0]);
+
+    let revision = told.row(first).revision;
+    let away = told
+        .store
+        .set_status(first, WorkerStatus::NotReady, revision);
+    lays(
+        &mut watcher,
+        &told.event(away.expect("a status change"), None),
+    );
+    assert_eq!(stated(&[first]), [0], "a status tells no key");
+
+    let old = told.row(registered);
+    let change = told.store.upsert(facts(third, 2));
+    let replaced = change.id();
+    assert!(matches!(change, MembershipChange::Replaced { .. }) && replaced != registered);
+    lays(&mut watcher, &told.event(change, Some(&old)));
+    assert_eq!(stated(&[registered, replaced]), [key(third); 2]);
+
+    let last = told.row(replaced);
+    let change = told.store.remove(replaced, last.revision);
+    lays(
+        &mut watcher,
+        &told.event(change.expect("a removal"), Some(&last)),
+    );
+    assert_eq!(stated(&[registered, replaced]), [key(third); 2]);
+
+    // The watcher loses its place, and the next snapshot comes in two
+    // pages of one row each.
+    let word = worker_wire::start_again(Position::default());
+    assert_eq!(watcher.lay(&word, now), Err(WatchPositionLost::Required));
+    told.seq += 3;
+    assert_eq!(watcher.request().resume_seq, 0);
+    let pages = told.pages(1);
+    let [page, last] = pages.as_slice() else {
+        panic!("two pages of one row each");
+    };
+    assert_eq!(lays(&mut watcher, page), Wrote::Nothing);
+    assert_eq!(stated(&[first, second]), [0, 0], "ahead of the last page");
+    assert_eq!(lays(&mut watcher, last), Wrote::Every);
+    let keys = ["grpc://10.0.0.1:8000", "grpc://10.0.0.2:8000"].map(key);
+    assert_eq!(stated(&[first, second]), keys);
+    assert_eq!(stated(&[registered, replaced]), [key(third); 2]);
 }

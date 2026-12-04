@@ -36,14 +36,14 @@ const SIDE_PICKERS: [(&str, &str); 2] = [
 /// side's shadow picker, the prefill's then the decode's, and the lease
 /// issues every picker heard.
 #[derive(Default)]
-struct Seen {
+pub(super) struct Seen {
     asked: [Arc<AtomicU64>; 2],
     heard: Heard,
 }
 
 impl Seen {
     /// How many decisions asked each side's shadow.
-    fn asks(&self) -> [u64; 2] {
+    pub(super) fn asks(&self) -> [u64; 2] {
         self.asked
             .each_ref()
             .map(|asked| asked.load(Ordering::Relaxed))
@@ -56,7 +56,7 @@ impl Seen {
 /// Each side `next` names is shadowed by a profile of the same stages
 /// under that side's own picker. `edit` has the document before it is
 /// applied.
-fn shadowing(
+pub(super) fn shadowing(
     (prefills, decodes): (usize, usize),
     live: [Rule; 2],
     next: [Option<Rule>; 2],

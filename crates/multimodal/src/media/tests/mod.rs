@@ -3,6 +3,7 @@ mod decode_limit;
 mod exif_orientation;
 mod hop_budget;
 mod ico_png_entry;
+mod jpeg_coefficients;
 mod max_long_side_pixel;
 mod named_containers;
 mod opaque_composite;

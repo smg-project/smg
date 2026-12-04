@@ -80,7 +80,9 @@ use smg_worker::{
     registry::Generation,
 };
 
-use super::{admitted, picked, ready_by, sendable, target, GivenUp, Made, PlaceRequest, Unplaced};
+use super::{
+    admitted, picked, ready_by, sendable, target, GivenUp, Made, PlaceRequest, Ticket, Unplaced,
+};
 use crate::{
     document::spec::AppliedSpec,
     engine::{
@@ -97,7 +99,10 @@ use crate::{
     service::{
         client::{reads_demands, reads_names, wire, DecisionUnavailable, Link},
         proto,
-        protocol::frame_ranges::{MAX_NAMED_PROFILE, MAX_REQUEST_ID},
+        protocol::{
+            frame_ranges::{MAX_NAMED_PROFILE, MAX_REQUEST_ID},
+            TAKES_TICKETS,
+        },
     },
     store::{EncodeHandoff, GatewayId},
     tracking::{
@@ -553,6 +558,19 @@ fn frame<G: Generation>(
     };
     let mut stated = made.make(spec);
     stated.facts.tried = &rows;
+    // A frame states the place of the value a plain ring places the
+    // request by: the contract spells that text's recipe, and no head's.
+    // So the places cross where this document's word for the request is
+    // that value's place. A request's heads and a pair's two lists cross
+    // in no frame: a controller places such a request by its own ring.
+    let places = &mut stated.facts.ring_positions;
+    if !places.is_empty()
+        && !spec
+            .engine()
+            .states_key_place(request.model, request.phase())
+    {
+        *places = &[];
+    }
     let id = if stated.id.is_empty() {
         made.explain_id()
     } else {
@@ -581,7 +599,15 @@ fn frame<G: Generation>(
         Some(lease) => asked.decode_of = Some(lease.0),
         // A pair asks its decode later where the link's frames state the
         // word: the rule is the link's, and a handle's own ask goes by it.
-        None => asked.decode_later = link.states_later(stated.constraints.decode_later),
+        None => {
+            asked.decode_later = link.states_later(stated.constraints.decode_later);
+            asked.ticket = request
+                .ticket
+                .and_then(|ticket| stated_ticket(link, ticket));
+            // The host's word that it keeps a request on a ticket: its
+            // controller issues one to an ask that says so alone.
+            asked.holds_requests = spec.engine().host_holds();
+        }
     }
     // A decode call states the name its pair's placement kept, as the
     // document in force writes the name of that number: a lease keeps none.
@@ -622,6 +648,16 @@ fn read_by_all<'l, G: Generation>(
         all = Some(read);
     }
     all.unwrap_or(HeldRows::AsStated)
+}
+
+/// The number a frame states for `ticket`, which its request hands back:
+/// a ticket a controller issued, over a session whose welcome chose a
+/// protocol that takes tickets. A ticket of the host's own engine crosses
+/// no wire. A controller of an older protocol reads no such field, and
+/// issued no ticket.
+fn stated_ticket(link: &Link, ticket: Ticket) -> Option<u64> {
+    let asked = ticket.id != 0 && ticket.id & LeaseId::OWN == 0;
+    (asked && link.welcome().protocol >= TAKES_TICKETS).then_some(ticket.id)
 }
 
 /// The workers of `lists` among `tried`, each by the id of its record as
@@ -859,12 +895,38 @@ fn open_window_left(worker: &dyn Worker) -> Option<Duration> {
     (!left.is_zero()).then_some(left)
 }
 
+/// The host's own object of the record `row` that an answer names, and
+/// its place in `list`. `None` for a record the holder was not told, and
+/// for one whose object `list` does not hold.
+///
+/// The object is read off the holder's own entry, by one lookup of the
+/// record's id ([`Objects::object_of`]): the holder writes its registry,
+/// so the object its entry holds is the one the registry lists. The
+/// registry is asked only where `list` does not hold that object, by the
+/// id the entry names: a list lent in the instant of a lay still holds the
+/// object the lay replaces, and the registry names that one until the
+/// lay's write of it.
+fn object_in<G: Generation>(
+    objects: &Objects<G>,
+    list: LentList<'_>,
+    row: WorkerId,
+) -> Option<(Arc<dyn Worker>, usize)> {
+    let place = |object: &Arc<dyn Worker>| list.cell.place_of(list.workers, object);
+    let own = objects.object_of(row)?;
+    if let Some(at) = place(&own) {
+        return Some((own, at));
+    }
+    let listed = objects.registry().get(&objects.object(row)?)?;
+    let at = place(&listed)?;
+    Some((listed, at))
+}
+
 /// The first target of `pick` that `request` can be sent to, best first,
 /// with the host's own object of its worker: the object `objects` holds
-/// for the target's record, where it stands in `list`, is ready, is
-/// admitted by the route's own rule ([`sends`]), and is on the runtime
-/// the request is held to ([`on_held_runtime`]). The rule is asked of a
-/// worker of the list that is ready, and of no other. A target whose
+/// for the target's record ([`object_in`]), where it stands in `list`, is
+/// ready, is admitted by the route's own rule ([`sends`]), and is on the
+/// runtime the request is held to ([`on_held_runtime`]). The rule is asked
+/// of a worker of the list that is ready, and of no other. A target whose
 /// record the holder was not told, or whose object the list does not hold,
 /// is passed over, and so is one that names a pair: the request is single.
 fn holds<G: Generation>(
@@ -874,7 +936,6 @@ fn holds<G: Generation>(
     list: LentList<'_>,
     pick: &Pick,
 ) -> Option<Taken> {
-    let registry = objects.registry();
     let found = Found {
         objects,
         link,
@@ -884,8 +945,7 @@ fn holds<G: Generation>(
         if target.pair.is_some() {
             return None;
         }
-        let object = registry.get(&objects.object(target.id)?)?;
-        let place = list.cell.place_of(list.workers, &object)?;
+        let (object, place) = object_in(objects, list, target.id)?;
         let sent = sends(found, request, target.id, object.as_ref())
             && on_held_runtime(request, Role::Single, place);
         sent.then_some((index, object, None))
@@ -956,12 +1016,6 @@ fn pair_holds<G: Generation>(
     lists: &PairLists<'_>,
     pick: &Pick,
 ) -> Option<(Taken, usize)> {
-    let registry = objects.registry();
-    let side = |row: WorkerId, list: LentList<'_>| {
-        let object = registry.get(&objects.object(row)?)?;
-        let place = list.cell.place_of(list.workers, &object)?;
-        Some((object, place))
-    };
     let found = |list| Found {
         objects,
         link,
@@ -969,9 +1023,9 @@ fn pair_holds<G: Generation>(
     };
     let (prefills, decodes) = (found(lists.prefill.workers), found(lists.decode.workers));
     pick.targets.iter().enumerate().find_map(|(index, target)| {
-        let (prefill, at) = side(target.id, lists.prefill)?;
+        let (prefill, at) = object_in(objects, lists.prefill, target.id)?;
         let decode_row = target.pair?.decode_id;
-        let (decode, decode_at) = side(decode_row, lists.decode)?;
+        let (decode, decode_at) = object_in(objects, lists.decode, decode_row)?;
         let both = opens(lists, at, decode_at, false)
             && sends(prefills, request, target.id, prefill.as_ref())
             && sends(decodes, request, decode_row, decode.as_ref())
@@ -1091,7 +1145,6 @@ fn encoders_hold<G: Generation>(
 ) -> Option<Encoders> {
     let mut placed = EncodePlaced::new();
     wire::placed(told, decision, items, &mut placed).ok()?;
-    let registry = objects.registry();
     // The class the prefill names: no encoder hands to one of class 0.
     let class = lists.prefill_classes.get(prefill).copied();
     let class = class.filter(|&class| class != 0);
@@ -1112,14 +1165,13 @@ fn encoders_hold<G: Generation>(
     };
     let mut workers = Vec::with_capacity(placed.encoders().len());
     for encoder in placed.encoders() {
-        let object = registry.get(&objects.object(encoder.id)?)?;
         let list = lists.encoders;
+        let (object, place) = object_in(objects, list, encoder.id)?;
         let found = Found {
             objects,
             link,
             list: list.workers,
         };
-        let place = list.cell.place_of(list.workers, &object)?;
         let open = taken(lists.encoders_places, place)
             && !among(lists.encoders_stalled, place)
             && takes(place)
@@ -1185,7 +1237,8 @@ impl<G: Generation> Asked<'_, G> {
     /// For a host that waits between the two halves, as one that queues a
     /// request at an admission of its own. It reads this first and, where
     /// it says `true`, places at once: [`Self::place`] answers the refusal,
-    /// as [`Unplaced::Shed`] or [`Unplaced::Queued`], and reads no worker
+    /// as [`Unplaced::Shed`], [`Unplaced::Queued`] or a queue's ticket
+    /// ([`Unplaced::Held`]), and reads no worker
     /// of the request's lists for it. So a request its controller refused
     /// takes no place in that wait. One request is answered otherwise
     /// there: an encode request stated again beside a table of another
@@ -1362,11 +1415,31 @@ impl<G: Generation> Asked<'_, G> {
         } = self;
         let (mut held, beside) = match answer {
             Ok(answered) => answered,
-            // The link said no session stood for the ask: nothing is told
-            // of the request, and its link is read no second time.
-            Err(Some(DecisionUnavailable::Ended)) => return own(engine, request, &named),
-            Err(_) => return decided_itself(engine, link, objects, request, &named),
+            Err(cause) => {
+                // Its controller may still hold the ticket the request
+                // states: with no answer it is given up by name.
+                if let Some(stated) = request.ticket {
+                    engine.asked_ended(stated.id, Some(ReleaseReason::Abandoned));
+                }
+                return match cause {
+                    // The link said no session stood for the ask: nothing
+                    // is told of the request, and its link is read no
+                    // second time.
+                    Some(DecisionUnavailable::Ended) => own(engine, request, &named),
+                    _ => decided_itself(engine, link, objects, request, &named),
+                };
+            }
         };
+        // An answer that is no queue ended the ticket the request states,
+        // and the host gives it up by name. Its controller reads a stated
+        // ticket at its hold alone. An answer made ahead of that step, or
+        // on a road that runs none, left the ticket on that file, and the
+        // word ends it there. A ticket on file no more is no error to it.
+        if let Some(stated) = request.ticket {
+            if !matches!(held.decision(), Decision::Queue(_)) {
+                engine.asked_ended(stated.id, Some(ReleaseReason::Abandoned));
+            }
+        }
         // An answer held past its lease's dispatch deadline is not placed:
         // its controller ends such a lease, and a dispatch said from here
         // would meet none. The clock is read under a lease alone, once,
@@ -1386,7 +1459,14 @@ impl<G: Generation> Asked<'_, G> {
             // The host's own engine declines such a request, whatever the
             // answer says: a pick, a shed and a queue are each given up.
             (_, WorkerLists::Encode(lists)) if !columns_fit(lists, request.encode.as_ref()) => None,
-            (Err(unplaced), _) => return Err(unplaced),
+            (Err(unplaced), _) => {
+                return Err(match held.decision() {
+                    // The controller holds the request: a host that holds
+                    // requests keeps it on the ticket.
+                    Decision::Queue(queue) => engine.asked_held(link, request, queue),
+                    _ => unplaced,
+                });
+            }
             (Ok(pick), WorkerLists::Single(list)) => {
                 holds(objects, link, request, *list, pick).map(no_item)
             }
@@ -1404,6 +1484,12 @@ impl<G: Generation> Asked<'_, G> {
             if held.owes() {
                 let now = read.map_or_else(Instant::now, |(_, now)| now);
                 held.released(ReleaseReason::CommitFailed, now);
+            }
+            // A queue is given up here where the host's own engine declines
+            // its request. Its ticket is given up by name, and the ticket
+            // the request stated ends with it: nobody waits on either.
+            if let Decision::Queue(queue) = held.decision() {
+                engine.asked_declined(link, request.ticket, queue);
             }
             *gave_up = picks.then_some(GivenUp::NoTargetHeld);
             return decided_itself(engine, link, objects, request, &named);
@@ -1571,14 +1657,9 @@ fn decode_holds<G: Generation>(
     target: &Target,
 ) -> Option<Arc<dyn Worker>> {
     let row = target.pair?.decode_id;
-    let decode = objects.object(row)?;
-    let decode = objects.registry().get(&decode)?;
-    let place =
-        |list: LentList<'_>, worker: &Arc<dyn Worker>| list.cell.place_of(list.workers, worker);
-    let (prefill, at) = (
-        place(lists.prefill, prefill)?,
-        place(lists.decode, &decode)?,
-    );
+    let (decode, at) = object_in(objects, lists.decode, row)?;
+    let list = lists.prefill;
+    let prefill = list.cell.place_of(list.workers, prefill)?;
     let found = |link| Found {
         objects,
         link,

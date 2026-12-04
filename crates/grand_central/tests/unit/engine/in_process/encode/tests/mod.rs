@@ -41,6 +41,7 @@ use crate::{
     tracking::lease::{EventSet, Lease, LeaseId, Side},
 };
 
+mod admitted;
 mod labels;
 mod prepared_input;
 mod rested;

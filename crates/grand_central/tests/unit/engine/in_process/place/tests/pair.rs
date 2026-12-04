@@ -9,6 +9,7 @@ mod named;
 mod no_block;
 mod overriding;
 mod owed_nothing;
+pub(super) mod ring_by_request;
 mod ring_words;
 pub(super) mod rows;
 mod rule_cell;

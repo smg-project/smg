@@ -40,9 +40,13 @@
 //! led. An id of the leading term that some other door filed stands in a
 //! block no file here claimed: it goes by that block's cleared byte, and
 //! the claim of the block would name it another file. A gateway's replay
-//! brings ids of older terms, so a served controller files none; with one
-//! file nothing can tell, and the door that files a lease holds the law
-//! once the files are several.
+//! brings ids of older terms, and ids of the leading term where a
+//! controller that runs alone leads its term again. Where the files are
+//! several, a served controller's restore claims the blocks up to such an
+//! id's, each for the file its number names (`Blocks::claim_to`): the id
+//! names that file for good, and the files mint past it. With one file
+//! nothing can tell, and the door that files a lease holds the law once
+//! the files are several.
 
 use std::{
     cmp,
@@ -70,6 +74,11 @@ const BLOCKS: u32 = 1 << (u32::BITS - BLOCK_BITS);
 /// The bit of the blocks' word that says a table is kept: a read of the
 /// word tells whether an id of another term has a table to look for.
 const KEPT: u64 = 1 << (u32::BITS - 1);
+
+/// The block the term's mark opens, at three quarters of the counter: a
+/// served leader that hands over an id of it is told to leave its term.
+#[cfg(any(test, feature = "controller"))]
+const MARK: u16 = 3 << (u32::BITS - BLOCK_BITS - 2);
 
 /// The blocks of the leading term's counter that the files claimed, each
 /// block's file, and the tables of the terms that led and still hold a
@@ -160,6 +169,44 @@ impl Blocks {
         named.store(file, Ordering::Release);
         self.claimed.store(word + 1, Ordering::Release);
         Some(block)
+    }
+
+    /// Claims each block of `term`'s counter that no file claimed, up to
+    /// `lease`'s, for the file its number names among `files`, and answers
+    /// the file `lease` names from there. Where the files are several, a
+    /// served controller's restore asks it of an id another run minted
+    /// under the term this one leads again (`MemoryStore::remember`),
+    /// under a file's turn, as a claim is made. Each block's byte is
+    /// written before the count steps past them all, so the id names its
+    /// file for good and the files claim past it: this run mints no id of
+    /// those blocks.
+    ///
+    /// `None`, and nothing claimed, for an id of another term than `term`,
+    /// where `term` does not lead the blocks or the store's term is past
+    /// 31 bits, and for an id at or past the term's mark ([`MARK`]): the
+    /// files' next block then opens at the mark at the latest, and a
+    /// leader meets its mark there as it does under any run.
+    #[cfg(any(test, feature = "controller"))]
+    pub(super) fn claim_to(&self, term: u64, lease: LeaseId, files: usize) -> Option<usize> {
+        let block = Self::block_of(lease);
+        if Self::term_of(lease) != term || block >= MARK {
+            return None;
+        }
+        let _one = self.claims.lock();
+        if self.past.load(Ordering::Acquire) {
+            return None;
+        }
+        let word = self.claimed.load(Ordering::Acquire);
+        let claimed = (word & !KEPT).checked_sub(Self::word(term))?;
+        for open in u16::try_from(claimed).ok()?..=block {
+            let file = u8::try_from(Self::among(open, files)).unwrap_or(0);
+            let named = self.files.get(usize::from(open))?;
+            named.store(file, Ordering::Release);
+        }
+        let reached = word - claimed + u64::from(block) + 1;
+        self.claimed.store(word.max(reached), Ordering::Release);
+        let named = self.files.get(usize::from(block))?;
+        Some(Self::among(named.load(Ordering::Acquire).into(), files))
     }
 
     /// The term rose to `term`, under every file's turn; `on_file` are the

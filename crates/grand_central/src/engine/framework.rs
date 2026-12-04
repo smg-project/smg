@@ -6596,6 +6596,10 @@ pub struct Engine {
     /// What the door needs of a seat, zero on the plain path.
     seat_flags: u8,
     explain_sample: u32,
+    /// Whether the document's host holds requests
+    /// ([`Self::host_holds_requests`]).
+    #[cfg(feature = "follower")]
+    host_holds: bool,
     /// The age limit of load reports a decision by rank checks a report
     /// by: the limit its document's build started under
     /// ([`Engine::built`]), and none for an engine made in code.
@@ -6825,6 +6829,14 @@ pub(crate) const PAIR_CANARIES: u8 = 32;
 /// A binding of the generation names an admission that is on and states a
 /// line ([`Engine::admit`]).
 pub(crate) const ADMISSIONS: u8 = 64;
+/// A pair binding of the generation names a side's shadow, under a
+/// document one of whose bindings asks a fact of the request
+/// ([`Engine::match_requests`]). A pair of the document then asks its
+/// sides' shadows of its request's own binding
+/// ([`Engine::pair_shadow_of`]). Under any other document a pair that is
+/// lent room for its shadows tests this word, and asks them of its model
+/// alone as before.
+pub(crate) const PAIR_SHADOWS_ASKED: u8 = 128;
 
 /// How a send told out of line reaches the tallies of sends
 /// (`Engine::tells`): one byte of two bits, the first for a tally that
@@ -6964,7 +6976,10 @@ impl Order {
 
 /// The positions of the two profiles a request is placed by on a lent
 /// ring ([`Engine::ring_profiles`]): the one that decides it and a pair's
-/// decode profile, each where there is one.
+/// decode profile, each where there is one. For a model whose first
+/// binding asks a fact of the request the first is the model's one
+/// profile that reads a ring, a pair's decode profile where that side
+/// alone names it, and the second is none.
 pub(crate) type RingProfiles = (Option<usize>, Option<usize>);
 
 /// How a profile's scorers place a request by its heads on a lent ring
@@ -7427,6 +7442,13 @@ struct ByModel {
     /// lookup's miss asks the bindings by this list. Empty under every
     /// other document.
     asked: Box<[RequestMatch]>,
+    /// Whether a pair's decode profile reads a ring, under a document
+    /// that states a request field ([`Engine::match_requests`]). What
+    /// answers for a model's place on a lent ring reads a pair's decode
+    /// profile only then ([`Engine::asked_ring`]): under any other such
+    /// document its walk asks each binding's own profile alone, behind
+    /// this one word.
+    decode_rings: bool,
     /// Whether a miss answers the question of a model's decode profile by
     /// the first binding that names the model ([`Self::first_decoding`]):
     /// under a document that states a request field, until the engine is
@@ -7436,6 +7458,13 @@ struct ByModel {
     /// ([`Self::first_named`]).
     #[cfg(feature = "in-process")]
     decode_by_first: bool,
+    /// Whether the engine was told that two pair bindings name a decode
+    /// profile each for one request's pair that a canary took
+    /// ([`Engine::canary_decode_by_request`]): the question of that
+    /// profile is then answered for a model as a question of the model
+    /// alone is ([`Engine::canary_decode`]).
+    #[cfg(feature = "in-process")]
+    canary_decode_by_request: bool,
 }
 
 impl ByModel {
@@ -7471,8 +7500,11 @@ impl ByModel {
             places: ids.iter().map(|&(_, at)| at).collect(),
             patterns: patterns.into_iter().map(|(at, _)| at).collect(),
             asked: Box::default(),
+            decode_rings: false,
             #[cfg(feature = "in-process")]
             decode_by_first: false,
+            #[cfg(feature = "in-process")]
+            canary_decode_by_request: false,
         }
     }
 
@@ -8572,6 +8604,8 @@ impl Engine {
             some_stand: if rows_stand { [false; 2] } else { some_stand },
             seat_flags: u8::from(shadows) * SHADOWS,
             explain_sample: 0,
+            #[cfg(feature = "follower")]
+            host_holds: false,
             max_report_age_ms: None,
             keepers,
             takers,
@@ -9348,6 +9382,21 @@ impl Engine {
         hears
     }
 
+    /// The document's host said that it holds requests
+    /// ([`StageRegistry::holding_requests`](crate::stages::StageRegistry::holding_requests)).
+    /// The call such a host makes under a controller reads the word: a
+    /// ticket its controller issues is kept for that host alone.
+    #[cfg(feature = "follower")]
+    pub(crate) fn host_holds_requests(&mut self) {
+        self.host_holds = true;
+    }
+
+    /// Whether the document's host holds requests.
+    #[cfg(feature = "follower")]
+    pub(crate) fn host_holds(&self) -> bool {
+        self.host_holds
+    }
+
     pub(crate) fn set_explain_sample(&mut self, sample: u32) {
         self.explain_sample = sample;
         self.seat_flags =
@@ -9418,12 +9467,13 @@ impl Engine {
     ///
     /// Where the model's first binding asks a fact of the request, no one
     /// binding answers, and the answer is the model's: the first profile
-    /// that reads a ring among the bindings of one profile its requests
-    /// can take ([`Self::asked_ring`]). The validator leaves such a
-    /// document one profile that reads a ring, by a request's heads or by
-    /// its routing value's text. So a request of the model that another
-    /// profile decides is stated its places by the same word, and reads
-    /// none: the profile named here is not said to decide the request.
+    /// that reads a ring among the bindings its requests can take, on a
+    /// side of a pair too ([`Self::asked_ring`]). The validator leaves
+    /// such a document one profile that reads a ring, by a request's
+    /// heads or by its routing value's text. So a request of the model
+    /// that another profile decides is stated its places by the same
+    /// word, and reads none: the profile named here is not said to decide
+    /// the request.
     pub(crate) fn ring_profiles(&self, model: &str, phase: Phase) -> RingProfiles {
         let Some((entry, own, _)) = self.resolve(model, phase) else {
             return self.asked_ring(model, phase);
@@ -9768,7 +9818,7 @@ impl Engine {
     /// a model does, and only its miss reads the document's word.
     #[cfg(feature = "in-process")]
     pub(crate) fn decode_profile_of(&self, model: &str) -> Option<u16> {
-        let binding = &self.first_decoder(model)?.binding;
+        let binding = &self.first_decoder::<false>(model)?.binding;
         Some(binding.decode_profile.unwrap_or(binding.profile))
     }
 

@@ -38,7 +38,7 @@ use crate::{
     document::{AppliedSpec, PolicySpec},
     engine::{
         in_process::Turned,
-        view::{Role, Session, WireModes, WorkerId},
+        view::{fingerprint, Role, Session, WireModes, WorkerId},
     },
     service::{
         controller::{
@@ -68,7 +68,7 @@ use crate::{
         },
         protocol::{frame_ranges::VETOES_MAX, PAGE_NAMED},
     },
-    store::{LeaseState, LookOutcome, MemoryStore},
+    store::{identity, LeaseState, LookOutcome, MemoryStore},
     tracking::lease::LeaseId,
 };
 
@@ -1430,6 +1430,88 @@ async fn a_new_leader_restores_the_pins_its_gateways_pages_list_behind_the_lease
     assert_eq!(pinned(41), Some([served, WorkerId(0)]));
     assert_eq!(pinned(42), None, "on a worker that is not listed");
     assert_eq!(pinned(43), Some([served, WorkerId(0)]));
+}
+
+/// A controller that starts anew numbers its workers anew: no page of the
+/// run before names a worker it lists by that worker's id. Each row of a
+/// page states the fingerprint of its worker's registration key beside
+/// the id, and the controller reads the row on the worker it registered
+/// under that key. The `Welcome` counts the lease and the pin, the lease
+/// books that worker, and the session's key is pinned on it. A row that
+/// states no key, as a gateway of a build before the field does, names a
+/// worker this controller does not list.
+#[tokio::test]
+async fn a_controller_started_anew_restores_a_lease_and_a_pin_by_their_workers_key() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    bed.store.set_term(1);
+    let running = AppliedSpec::validate(&keyed_document(600, 60)).expect("a valid document");
+    bed.store.apply(running).expect("above the unbound start");
+    let gateway = told(GATEWAY).gateway();
+    let objects = Arc::clone(&bed.shared.objects);
+    let served = ready(
+        &bed.store,
+        &objects,
+        "a",
+        "m",
+        Role::Single,
+        WireModes::HTTP,
+    );
+    // The id the run before gave the worker, and its key's fingerprint.
+    let key = "http://a:8000";
+    let (was, worker_key) = (identity(key, 77), fingerprint(key.as_bytes()));
+    assert!(was != served && !bed.store.holds(was));
+    let Some(Frame::Hello(said)) = hello(GATEWAY).frame else {
+        panic!("a Hello");
+    };
+    let counts = proto::Hello {
+        lease_count: 2,
+        pin_count: 2,
+        ..said
+    };
+    let lease = |id: u64, worker_key: u64| proto::LeaseAssertion {
+        worker_id: was.0,
+        worker_key,
+        dispatched: true,
+        ..single(id)
+    };
+    let pinned = |session: u64, worker_key: u64| proto::Pin {
+        worker_key,
+        ..pin(session, was.0, 30)
+    };
+    let listed = proto::HelloPage {
+        pins: vec![pinned(41, worker_key), pinned(42, 0)],
+        ..page(vec![lease(1, worker_key), lease(2, 0)], true)
+    };
+
+    let mut session = open(bed.addr).await;
+    session.send(frame(0, Some(Frame::Hello(counts)))).await;
+    session.send(frame(0, Some(Frame::HelloPage(listed)))).await;
+    let answer = session.frame().await;
+    let Some(controller_frame::Frame::Welcome(welcome)) = answer.frame else {
+        panic!("a Welcome answers the last page: {answer:?}");
+    };
+    assert_eq!((welcome.leases_restored, welcome.pins_restored), (1, 1));
+    let filed = |id: u64| {
+        let record = MemoryStore::get(&bed.store, gateway, LeaseId(id));
+        record.map(|record| (record.target, record.state))
+    };
+    assert!(
+        matches!(filed(1), Some((target, LeaseState::Dispatched { .. })) if target == served),
+        "{:?}",
+        filed(1)
+    );
+    assert_eq!(filed(2), None, "it states no key");
+    let load = objects.object_of(served).expect("its object").load();
+    assert_eq!(load, 1, "the lease books the worker of its key");
+    let pins = |key: u64| {
+        let key = Session::from_raw(key);
+        MemoryStore::with_snapshot(&bed.store, |world| {
+            world.spec().engine().sessions().pins(key)
+        })
+    };
+    assert_eq!(pins(41), Some([served, WorkerId(0)]));
+    assert_eq!(pins(42), None, "it states no key");
 }
 
 /// A stream that is let go once its pages are restored, ahead of its

@@ -22,7 +22,10 @@
 //! ([`FrameRequest::naming_decode`]). A keyed frame's request says that
 //! its key's requests are counted on each worker, and the maker says under
 //! what name ([`RequestMaker::session_counted_under`]): the session's
-//! number, by the decisions the controller holds on file.
+//! number, by the decisions the controller holds on file. A frame that
+//! states its request's place on its gateway's hash ring is lent the
+//! replica's own lay of that ring, under a document that places the
+//! request by it ([`FrameRequest::lending`]).
 //!
 //! **What the maker does not state.**
 //!
@@ -61,6 +64,7 @@ use crate::{
         in_process::{LendsLists, WorkerLists},
         view::{Constraints, Identity, RequestFacts, SessionCountedUnder, WireModes},
     },
+    policies::consistent_hashing::LentRing,
 };
 
 /// One checked `Decide` frame as a request of the engine over worker
@@ -90,6 +94,10 @@ pub(crate) struct FrameRequest<'a, const UNKEYED: bool = false, const NAMES_DECO
     stalled: &'a [u32],
     /// Those of `stalled` whose veto no rule lifts.
     held: &'a [u32],
+    /// The hash ring the replica lends the request's decision, with the
+    /// places its frame states on it ([`FrameRequest::lending`]); `None`
+    /// where it lends none.
+    ring: Option<&'a dyn LentRing>,
 }
 
 impl<'a> FrameRequest<'a> {
@@ -124,7 +132,28 @@ impl<'a> FrameRequest<'a> {
             places: None,
             stalled: &[],
             held: &[],
+            ring: None,
         }
+    }
+
+    /// The request lent `ring`: the replica's own lay of its gateways'
+    /// hash ring over the workers of the frame's model
+    /// ([`Objects::ring`](crate::worker_host::Objects)), or `None`. Lent
+    /// one, its decision is stated the places the frame states on its
+    /// gateway's ring ([`Checked::ring_places`]), and a ring stage places
+    /// the request where the lent ring's walk reaches from the first: the
+    /// worker the gateway's own ring gives the request.
+    ///
+    /// The maker's caller lends it where the frame states a place and the
+    /// deciding document's word for the request is a value's own place
+    /// ([`Engine::states_key_place`](crate::engine::Engine::states_key_place)).
+    /// The contract's recipe names that text alone: under any other word
+    /// the frame's places are not read, and the stage's own ring places
+    /// the request. A request made with no key states no place
+    /// ([`Self::unkeyed`]).
+    #[must_use]
+    pub(crate) fn lending(self, ring: Option<&'a dyn LentRing>) -> Self {
+        Self { ring, ..self }
     }
 
     /// The request held to what its gateway may take of a single request's
@@ -219,6 +248,7 @@ impl<'a> FrameRequest<'a> {
             places,
             stalled,
             held,
+            ring,
         } = self;
         FrameRequest {
             frame,
@@ -229,6 +259,7 @@ impl<'a> FrameRequest<'a> {
             places,
             stalled,
             held,
+            ring,
         }
     }
 }
@@ -278,12 +309,22 @@ impl<const UNKEYED: bool, const NAMES_DECODE: bool> FrameRequest<'_, UNKEYED, NA
         } else {
             facts
         };
+        // The frame's places go beside the ring its replica lends: the
+        // two together, or neither. A request made with no key states no
+        // place a key stands at. A request lent no ring pays 25 to 28
+        // instructions here for the two, counted with Callgrind.
+        let (ring, ring_positions) = match self.ring {
+            Some(ring) if !UNKEYED => (Some(ring), frame.ring_places()),
+            _ => (None, facts.ring_positions),
+        };
         Request {
             id: frame.id(),
             facts: RequestFacts {
                 // The decisions a controller holds on file count a key's
                 // requests on each worker: a keyed frame's count stands.
                 session_counted: !facts.session_key.is_none(),
+                ring,
+                ring_positions,
                 ..facts
             },
             constraints: Constraints {

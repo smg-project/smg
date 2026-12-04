@@ -14,7 +14,7 @@ use super::{
     *,
 };
 use crate::{
-    document::spec::ShadowSpec,
+    document::spec::{Bounds, ShadowSpec},
     engine::{
         in_process::with_shadow::tests::{Rule, Takes},
         view::Header,
@@ -668,23 +668,26 @@ fn a_pairs_place_reads_what_its_canarys_profiles_read() {
     assert!(spec.engine().needs_for(MODEL, Phase::Decode).loads);
 }
 
+/// Names a twin of each side's profile under the `random` picker as that
+/// side's shadow on the document's first binding.
+fn shaded(document: &mut PolicySpec) {
+    let mut sides = BTreeMap::new();
+    for side in ["prefill", "decode"] {
+        let mut twin = document.profiles[side].clone();
+        twin.pick = "random".into();
+        let name = format!("{side}-shade");
+        document.profiles.insert(name.clone(), twin);
+        sides.insert(side.to_owned(), name);
+    }
+    document.bindings[0].shadow = Some(ShadowSpec::Sides(sides));
+}
+
 /// A pair its binding's canary decides asks no side's shadow, at its first
 /// decision and at its decode decided again: a shadow's kinds answer
 /// against the binding's own profiles. A pair the canary leaves asks both
 /// sides' shadows, and its decode's again at the decode call.
 #[test]
 fn a_pair_its_canary_decides_asks_no_sides_shadow() {
-    let shaded = |document: &mut PolicySpec| {
-        let mut sides = BTreeMap::new();
-        for side in ["prefill", "decode"] {
-            let mut twin = document.profiles[side].clone();
-            twin.pick = "random".into();
-            let name = format!("{side}-shade");
-            document.profiles.insert(name.clone(), twin);
-            sides.insert(side.to_owned(), name);
-        }
-        document.bindings[0].shadow = Some(ShadowSpec::Sides(sides));
-    };
     let (host, _) = canaried([true; 2], BY_HEADER, shaded);
     let classes = every(2, 2);
     let mut carrying = unkeyed(&host, &classes, 1);
@@ -709,4 +712,41 @@ fn a_pair_its_canary_decides_asks_no_sides_shadow() {
     assert_eq!(both_calls(&host, &bare, &carrying), ((LIVE, LIVE), LIVE));
     assert_eq!(sum(again_kinds(&host)), 2, "the decode's own, once more");
     assert_eq!(side_kinds(&host).map(sum), [2, 2]);
+}
+
+/// So it is beside a match on the request, by the binding the pair's
+/// request takes. The long prompts' binding names the canary and a shadow
+/// for each side, and the other binding the canary alone. A long prompt's
+/// pair its canary decides asks no side's shadow at either call. One the
+/// canary leaves asks both sides' shadows, and its decode's again at the
+/// decode call.
+#[test]
+fn a_pair_its_canary_decides_beside_a_match_asks_no_sides_shadow() {
+    const LONG: u32 = 4_096;
+    let (host, _) = canaried([true; 2], BY_HEADER, |document| {
+        shaded(document);
+        let mut rest = document.bindings[0].clone();
+        rest.shadow = None;
+        document.bindings[0].matcher.prompt_tokens = Some(Bounds {
+            min: Some(LONG),
+            max: None,
+        });
+        document.bindings.push(rest);
+    });
+    let classes = every(2, 2);
+    let mut carrying = unkeyed(&host, &classes, 1);
+    carrying.0.facts.headers = &CARRIED;
+    carrying.0.facts.prompt_tokens = LONG;
+    assert_eq!(
+        both_calls(&host, &carrying, &carrying),
+        ((NEXT, NEXT), NEXT)
+    );
+    assert_eq!(side_kinds(&host), [[0; 4]; 2]);
+    assert_eq!(again_kinds(&host), [0; 4]);
+    let mut bare = unkeyed(&host, &classes, 1);
+    bare.0.facts.prompt_tokens = LONG;
+    assert_eq!(both_calls(&host, &bare, &bare), ((LIVE, LIVE), LIVE));
+    let sum = |kinds: [u64; 4]| kinds.iter().sum::<u64>();
+    assert_eq!(side_kinds(&host).map(sum), [1, 1]);
+    assert_eq!(sum(again_kinds(&host)), 1);
 }

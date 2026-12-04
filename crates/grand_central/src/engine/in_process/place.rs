@@ -139,14 +139,15 @@ use crate::{
     engine::{
         decision::{
             Decision, PairSide, Pick, ShedReason, Target, ADMISSION, ADMISSION_CLOSED,
-            ADMISSION_LIMIT, ADMITS, BUDGET, ENCODE_ITEMS, MAX_TARGETS,
+            ADMISSION_LIMIT, ADMITS, BINDING, BUDGET, ENCODE_ITEMS, MAX_TARGETS, PROFILE_OVERRIDE,
+            TARGET_WORKER,
         },
         decision_engine::{
             AlonePick, DecideOutcome, DecisionRefused, Plain, Request, RequestMaker, TextKey,
             TokenKey,
         },
         demands::Demands,
-        framework::EncodeItems,
+        framework::{admission::FIRST, AloneAsks, EncodeItems},
         in_process::lists::LentList,
         prompt_hashes::{
             prompt_bytes_of, prompt_chars_of, prompt_tokens_of, HashSeeds, PromptHashes,
@@ -1067,7 +1068,7 @@ impl<'r, 'a> Made<'r, 'a> {
     /// a whole decision reads where no stage of its profile reads a
     /// request beside its seed and the instant, and its binding asks
     /// nothing beside the profile
-    /// ([`AloneAsks::Bare`](crate::engine::framework::AloneAsks::Bare)).
+    /// ([`AloneAsks::Bare`]).
     /// These are the model and the phase, which name the binding, the seed,
     /// the budget, and what a lease states of a request: the size `plain`
     /// states and the two lengths of its text. The id is the request's own,
@@ -1108,7 +1109,7 @@ impl<'r, 'a> Made<'r, 'a> {
     /// rule may refuse the first target of every decision: both read the
     /// targets behind the first.
     pub(super) fn reads_first_target_alone(&self) -> bool {
-        self.request.admits.is_none() && self.of_call.is_some_and(|call| call.spent == 0)
+        self.request.admits.is_none() && self.of_call.is_some_and(|call| call.spent.get() == 0)
     }
 
     /// [`Self::reads_first_target_alone`], asked where a ring's walk is
@@ -1792,7 +1793,8 @@ impl Places {
 /// beside these ([`Made::matched`]), and a debug build holds its made
 /// facts to the same binding ([`Made::found_alike`]). A draw ahead of a
 /// making reads these alone, under a view that shows no header
-/// ([`drawn_ahead`]).
+/// ([`drawn_ahead`]), and so does a pick ahead of one
+/// ([`picked_by_request`]).
 #[inline]
 fn matched_of<'a>(request: &PlaceRequest<'a>) -> RequestFacts<'a> {
     let prompt = request.prompt;
@@ -2391,13 +2393,14 @@ pub enum Unplaced {
         /// stage by the list judged, which may be another than the one
         /// that ended a pass
         /// ([`Shed::emptied_by`](crate::engine::decision::Shed::emptied_by)).
-        /// A caller answers by two of these names, each a constant of
-        /// the crate: [`BINDING`](crate::engine::decision::BINDING), and
-        /// [`TARGET_WORKER`](crate::engine::decision::TARGET_WORKER),
-        /// under which a shed is a decline whatever its reason. Three
-        /// names are read as a type instead ([`Unplaced::refusal`]): a
-        /// limit's refusal, a full hold's and a closed step's. A caller's
-        /// refusal line can name it.
+        /// A caller answers by three of these names, each a constant of
+        /// the crate: [`BINDING`], [`PROFILE_OVERRIDE`] for a named
+        /// profile its binding cannot take, and [`TARGET_WORKER`], under
+        /// which a shed is a decline whatever its reason: one method
+        /// reads the three ([`Unplaced::declined`]). Three names are read
+        /// as a type instead ([`Unplaced::refusal`]): a limit's refusal,
+        /// a full hold's and a closed step's. A caller's refusal line can
+        /// name it.
         emptied_by: &'static str,
         /// The seconds after which a retry may find room: a caller's
         /// retry hint. Under the name `admission-limit` the engine
@@ -2449,9 +2452,10 @@ pub enum Unplaced {
     /// ([`StageRegistry::holding_requests`](crate::stages::StageRegistry::holding_requests))
     /// keeps the request and its connection, waits for the ticket's turn
     /// ([`InProcess::turn`]) and places the request again with the ticket
-    /// ([`PlaceRequest::ticket`]). The ticket is one this engine's own
-    /// admission issued: a queue that a controller answers reads
-    /// [`Self::Queued`].
+    /// ([`PlaceRequest::ticket`]). The ticket is this engine's own
+    /// admission's, or its controller's where the host asks one
+    /// (`InProcess::place_asked`): the same calls take both. A host that
+    /// holds no request reads a controller's queue as [`Self::Queued`].
     Held(Ticket),
     /// The caller's admission limit alone left a pair's request no prefill
     /// ([`PairAdmission::has_capacity`](crate::engine::PairAdmission::has_capacity)):
@@ -2532,6 +2536,30 @@ pub enum Refusal {
     },
 }
 
+/// What the engine declined a request by name for ([`Unplaced::declined`]):
+/// the answers a host gives where a decline is no shed of load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Declined {
+    /// The policy spec in force binds no plan of the request's kind for
+    /// its model: the engine's decline under [`BINDING`], for no side. No
+    /// worker's state caused it and no retry changes it: a host answers
+    /// that the model has no such plan, and gives no retry hint.
+    Unbound,
+    /// The request names a profile that its binding cannot take: the
+    /// engine's decline under [`PROFILE_OVERRIDE`], for any side. The
+    /// request's own fault and no state of the fleet: a host answers that
+    /// it cannot take the name, and gives no retry hint.
+    Profile,
+    /// Any other decline, with the name the engine declined the request
+    /// under: a stage, a picker or a rule that picked nobody, a part of
+    /// the request the engine does not place, or the worker the request
+    /// names that cannot take it ([`TARGET_WORKER`]). A host answers as
+    /// it does where a policy of its own declines a request, and its
+    /// refusal can name what declined.
+    By(&'static str),
+}
+
 impl Unplaced {
     /// The engine's typed word of this refusal, where the name the request
     /// was shed under has one: a limit's, a full hold's or a closed step's.
@@ -2553,6 +2581,60 @@ impl Unplaced {
             ADMISSION_LIMIT => Some(Refusal::Limit { retry_after }),
             ADMISSION => Some(Refusal::Full { retry_after }),
             ADMISSION_CLOSED => Some(Refusal::Closed { retry_after }),
+            _ => None,
+        }
+    }
+
+    /// Whether the engine declined the request by name
+    /// ([`ShedReason::PolicyDeclined`]), and under which name: the one
+    /// read of the three names a host answers by ([`BINDING`],
+    /// [`PROFILE_OVERRIDE`], [`TARGET_WORKER`]). `None` for a shed of
+    /// another reason under any other name, and for an answer that is no
+    /// shed.
+    ///
+    /// The engine declines an unbound request under `binding` ahead of
+    /// either side, so that decline names no side ([`Declined::Unbound`]).
+    /// No policy spec that names a stage of that name validates. A stage
+    /// that answers the name all the same, which only a host's own code
+    /// can put in a plan, reads as the engine's own where it declines for
+    /// no side, and as any other decline where it names one. A request
+    /// that names a profile its binding cannot take is declined under
+    /// `profile-override`, whichever side it names
+    /// ([`Declined::Profile`]). A shed under the worker the request names
+    /// (`target-worker`) is a decline whatever its reason
+    /// ([`Declined::By`]): a host's own pass answers a target that its
+    /// policy finds nowhere as that policy's decline.
+    ///
+    /// The two typed reads share no shed. A shed the engine's typed word
+    /// reads ([`Unplaced::refusal`]) is no decline here, whatever its
+    /// reason: a closed admission step's bears this one. So a host asks
+    /// the two in either order.
+    #[must_use]
+    pub fn declined(&self) -> Option<Declined> {
+        if self.refusal().is_some() {
+            return None;
+        }
+        match *self {
+            Self::Shed {
+                reason: ShedReason::PolicyDeclined,
+                emptied_by: BINDING,
+                side: None,
+                ..
+            } => Some(Declined::Unbound),
+            Self::Shed {
+                reason: ShedReason::PolicyDeclined,
+                emptied_by: PROFILE_OVERRIDE,
+                ..
+            } => Some(Declined::Profile),
+            Self::Shed {
+                reason: ShedReason::PolicyDeclined,
+                emptied_by,
+                ..
+            }
+            | Self::Shed {
+                emptied_by: emptied_by @ TARGET_WORKER,
+                ..
+            } => Some(Declined::By(emptied_by)),
             _ => None,
         }
     }
@@ -2661,9 +2743,10 @@ fn decide_pass(
 
 /// The pick of a whole decision, or why the decision placed nothing: its
 /// shed, with the reason and the stage that left nobody, or its queue. A
-/// queue is answered as queued whatever number it names: a controller's
-/// answer is read here, and no call of this engine knows a ticket its own
-/// admission did not issue ([`picked_own`]).
+/// queue is answered as queued whatever number it names. A controller's
+/// answer is read here, and the asked call's second half reads its queue
+/// again for a host that holds requests. A decision of this engine's own
+/// is read by [`picked_own`].
 pub(super) fn picked(decision: &Decision) -> Result<&Pick, Unplaced> {
     match decision {
         Decision::Pick(pick) => Ok(pick),
@@ -3163,6 +3246,12 @@ const ASKS: usize = 3;
 /// the whole field clears the word. The two that stand are made ahead of
 /// a call's first ask, for a request that names its worker ([`target`]):
 /// the word is clear there.
+///
+/// A charged pick that kept nobody sets it too ([`behind_pick`],
+/// [`charged_made`]): the decision behind that pick charges nothing more
+/// ([`first_ask`]). So that decision is not read as its call's first, and
+/// it names four targets where a first ask may be named fewer
+/// ([`Made::reads_first_target_alone`]).
 const ASKED_AGAIN: usize = 1 << (usize::BITS - 1);
 
 /// The workers of its pair a call is held to ahead of its first ask: at
@@ -3255,8 +3344,11 @@ pub(super) struct Call {
     /// ([`target`]), and is judged at that one. The word stands in this
     /// field, which a call's start writes already: as a field of its own
     /// it cost every placing call one instruction, counted with
-    /// Callgrind.
-    spent: usize,
+    /// Callgrind. A charged pick that kept nobody sets the word too
+    /// ([`behind_pick`]). The field is a cell for the one that stands
+    /// inside the decision's pass, which holds the call as its request
+    /// lends it ([`charged_made`]).
+    spent: Cell<usize>,
     /// Whether the call's first ask may be named fewer targets than four:
     /// written by that ask's request, where a ring's walk is named its
     /// first target alone and where a rank may leave rows in front, down
@@ -3343,8 +3435,13 @@ pub(super) struct Call {
 /// was judged at the ask before it. The word counts where the request
 /// states no ticket. A ticket handed back is the hold's to take at its
 /// turn, so its request is asked as every ticket's is.
+///
+/// Nor is the decision behind a charged pick that kept nobody, whose road
+/// set the call's word ([`behind_pick`], [`charged_made`]): its request
+/// was charged ahead of that pick, at a place whose admission states no
+/// line to judge it against.
 pub(super) fn first_ask(late: Option<&Made<'_, '_>>) -> bool {
-    let again = |call: &Call| call.spent & ASKED_AGAIN != 0;
+    let again = |call: &Call| call.spent.get() & ASKED_AGAIN != 0;
     let stated = |request: &PlaceRequest<'_>| request.asked_again && request.ticket.is_none();
     !late.is_some_and(|made| stated(made.request) || made.of_call.is_some_and(again))
 }
@@ -3428,12 +3525,13 @@ impl Call {
     ) -> Result<Placement<'a>, Unplaced> {
         // Behind its first ask a call has missed the targets that ask
         // named, and no other worker.
-        if self.spent == 0 && self.missed.len() >= MAX_TARGETS {
+        if self.spent.get() == 0 && self.missed.len() >= MAX_TARGETS {
             self.alone.set(false);
         }
-        self.spent += 1;
-        if (self.spent & !ASKED_AGAIN) < ASKS + usize::from(self.alone.get()) {
-            self.spent |= ASKED_AGAIN;
+        let spent = self.spent.get() + 1;
+        self.spent.set(spent);
+        if (spent & !ASKED_AGAIN) < ASKS + usize::from(self.alone.get()) {
+            self.spent.set(spent | ASKED_AGAIN);
             ask(self)
         } else {
             Err(Unplaced::NoWorkers)
@@ -3509,11 +3607,21 @@ fn worker_picked<'l>(
 /// ([`DecisionRefused::Faulted`]).
 ///
 /// Every other request is asked as under any document. One that is not
-/// plain is asked a decision at once ([`single`]), and so is one that
-/// states a rule: where its rule is asked is its call's asks' to say. One
-/// whose pick keeps nobody is asked its first decision behind the pick
-/// ([`behind_pick`]), which asks no pick again: a rotation hands a request
-/// one turn of its list.
+/// plain is asked a decision at once ([`single`]). One that states a rule
+/// is asked its decision ahead of this ask, by the call's own test
+/// ([`placed_under`]), and never comes here: where its rule is asked is
+/// its call's asks' to say. One whose pick keeps nobody is asked its
+/// first decision behind the pick ([`behind_pick`]), which asks no pick
+/// again: a rotation hands a request one turn of its list. The pick names
+/// no place of a model whose place is a charged one: such a request is
+/// charged and picked behind it ([`charged_ahead`]).
+///
+/// A model whose requests find their bindings by their own facts has no
+/// word of its list, so its request is named no pick here. Under a
+/// document that picks each of its single places but for its binding's
+/// match, such a request is picked under the binding it finds
+/// ([`picked_by_request`]). No place of such a document is a charged
+/// one.
 ///
 /// A request that states a budget has the budget's instant read ahead of
 /// the pick, where its first ask reads it under any document
@@ -3528,8 +3636,8 @@ fn place_ahead<'a>(
     request: &PlaceRequest<'a>,
     list: LentList<'_>,
 ) -> Result<Placement<'a>, Unplaced> {
-    let unruled = request.admits.is_none();
-    let Some(plain) = plain_of(request, &[], None).filter(|_| unruled) else {
+    debug_assert!(request.admits.is_none(), "a rule is asked of a decision");
+    let Some(plain) = plain_of(request, &[], None) else {
         return single(engine, request, Some(list), &mut Call::default());
     };
     let began = (request.budget_micros != 0).then(Instant::now);
@@ -3544,12 +3652,76 @@ fn place_ahead<'a>(
             |_, _, _| true,
         ))
     });
-    let Ahead::Place(pick) = pick.map_err(Unplaced::Refused)? else {
-        return behind_pick(engine, request, list, began);
+    let pick = match pick.map_err(Unplaced::Refused)? {
+        Ahead::Place(pick) => pick,
+        // No pick by the list's word. Under a document that picks each
+        // single place but for its match, the binding the request's own
+        // facts find names the pick. Under any other, and where that
+        // pick keeps nobody too, the request is asked its decision. A
+        // charged place is charged and picked on that road.
+        Ahead::Bare | Ahead::Charged | Ahead::Made => {
+            let found = if engine.document.picked_by_request {
+                picked_by_request(engine, request, list)?
+            } else {
+                None
+            };
+            let Some(pick) = found else {
+                return behind_pick(engine, request, list, began);
+            };
+            pick
+        }
     };
     let worker = worker_picked(engine, Some(list), pick).ok_or(Unplaced::NoWorkers)?;
     let label = engine.label_at(pick.profile);
     Ok(Placement::alone(Arc::clone(worker), label))
+}
+
+/// The pick of a plain single request over `list` whose list's word
+/// named none ([`place_ahead`]), under a document that picks each of its
+/// single places but for its binding's match
+/// ([`InForce::picked_by_request`](super::document::InForce::picked_by_request)).
+/// A model whose requests find their bindings by their own facts has no
+/// word of its list. The binding is found by what a match reads of the
+/// request, with no request made ([`matched_of`]), by the one lookup a
+/// decision of those facts runs, and one pick of that binding's profile
+/// is the request's whole answer, as the pick of a list's word is
+/// ([`Loaded::pick_ahead`]). Its caller places the pick where it places
+/// the word's.
+///
+/// `None` where the list's word stands: the pick it named kept nobody,
+/// and the request is asked its first decision behind that pick
+/// ([`behind_pick`]), as under any document. `None` too for a request no
+/// binding takes, and for one whose pick here keeps nobody: that
+/// decision asks no pick again.
+///
+/// The lookup and the pick run under the engine's catch, as the pick of
+/// a list's word does. Out of line: that pick holds none of this.
+#[inline(never)]
+fn picked_by_request(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'_>,
+    list: LentList<'_>,
+) -> Result<Option<AlonePick>, Unplaced> {
+    let pick = engine.caught(|| {
+        let members = engine.members_of(list);
+        let spec = &engine.document.spec;
+        if members.alone(spec, request.model).is_some() {
+            return Ok(None);
+        }
+        let facts = matched_of(request);
+        let Some(profile) = spec.engine().drawn_profile_of(&facts) else {
+            return Ok(None);
+        };
+        let eligible = |state: RoutingState| state.eligible();
+        let position = engine.pick_ahead(profile, members, eligible);
+        let place = position.and_then(|position| u32::try_from(position).ok());
+        Ok(place.map(|place| AlonePick {
+            place,
+            profile: profile.0,
+            generation: spec.generation(),
+        }))
+    });
+    pick.map_err(Unplaced::Refused)
 }
 
 /// The first decision of a call whose pick ahead of it kept nobody
@@ -3557,6 +3729,14 @@ fn place_ahead<'a>(
 /// `began`, the instant that pick's ask read. The decision is given all of
 /// the budget and asks no pick for the request's place again ([`ask`]).
 /// Out of line: a pick that keeps nobody is no request's first path.
+///
+/// Under a document that names a charged place
+/// ([`InForce::picks_charged`](super::document::InForce::picks_charged))
+/// the pick ahead named no place of such a model, and its charge and its
+/// pick stand here ([`charged_ahead`]): one test of the document's word,
+/// which a request of any other document pays on this road alone. A
+/// request that was charged there and whose pick kept nobody is asked its
+/// decision as no first ask ([`first_ask`]): it is charged once.
 #[cold]
 #[inline(never)]
 fn behind_pick<'a>(
@@ -3569,7 +3749,207 @@ fn behind_pick<'a>(
         began,
         ..Call::default()
     };
+    if engine.document.picks_charged {
+        match charged_ahead(engine, request, list)? {
+            Charged::Picked(pick) => {
+                let worker = worker_picked(engine, Some(list), pick).ok_or(Unplaced::NoWorkers)?;
+                let label = engine.label_at(pick.profile);
+                return Ok(Placement::alone(Arc::clone(worker), label));
+            }
+            Charged::Nobody => call.spent.set(ASKED_AGAIN),
+            Charged::No => {}
+        }
+    }
     ask::<false, true>(engine, request, Some(list), &mut call)
+}
+
+/// [`charged_ahead`] for a request the call made: the charge and the pick
+/// of a plain request at a charged place, inside the decision's pass and
+/// under its catch ([`Loaded::placed_or`]). That road is a spec's that
+/// mixes such a place with a place of another kind. The list's word named
+/// the place, and it is read again here for the profile.
+///
+/// `Some` is the pass's answer: the request's pick, with none made, or no
+/// place behind the shed of a limit in `enforce`, which is written into
+/// `whole` and takes no turn of the list. The charge is the step's own,
+/// under its own rules ([`admitted::charge`](super::admitted::charge)).
+///
+/// `None` leaves the request to its making. Its pick kept nobody, and
+/// its call is marked as one that asked again ([`ASKED_AGAIN`]): the
+/// whole decision charges nothing more. Or it carries a ticket, or no
+/// call made it: nothing was charged.
+///
+/// Out of line and cold: a request of any other place runs none of it.
+#[cold]
+#[inline(never)]
+pub(super) fn charged_made(
+    engine: Loaded<'_, '_>,
+    made: &Made<'_, '_>,
+    members: &super::PoolMembers,
+    whole: &mut Option<(DecideOutcome, bool)>,
+) -> Option<Option<AlonePick>> {
+    let (request, call) = (made.request, made.of_call?);
+    if request.ticket.is_some() {
+        return None;
+    }
+    let word = members.alone(&engine.document.spec, request.model);
+    let Some((profile, AloneAsks::Charged)) = word else {
+        return None;
+    };
+    let (facts, size) = (matched_of(request), request.body_tokens);
+    let now = Instant::now();
+    if let Some(refused) = super::admitted::charge(engine, &facts, size, FIRST, Some(made), now) {
+        // The limit's shed, as a whole decision answers it.
+        super::single::unleased(refused, false, whole);
+        return Some(None);
+    }
+    let pick = super::single::charged(engine, profile, members);
+    if pick.is_none() {
+        call.spent.set(call.spent.get() | ASKED_AGAIN);
+    }
+    pick.map(Some)
+}
+
+/// What [`charged_ahead`] answers of a call's plain request.
+enum Charged {
+    /// The request's place is a charged one: it passed the charge, and
+    /// this is its pick.
+    Picked(AlonePick),
+    /// The request's place is a charged one and the pick kept nobody: the
+    /// charge stands, and the whole decision behind it is the call's
+    /// later ask.
+    Nobody,
+    /// Nothing was charged and nothing picked: the place is no charged
+    /// one, or the request carries a ticket.
+    No,
+}
+
+/// The charge and the pick of a call's plain request at a charged place,
+/// behind the pick ahead that named none ([`behind_pick`]). The request
+/// is charged first, by the step that charges a whole decision
+/// ([`admitted::charge`](super::admitted::charge)), over the facts that
+/// find its binding ([`matched_of`]) and the size it states of its body.
+/// A request that its host says it asks again
+/// is charged nothing ([`PlaceRequest::asked_again`]). One that a limit in
+/// `enforce` refuses is answered that limit's shed here, and takes no
+/// turn of its list. One pick of the place's profile then names the
+/// worker ([`single::charged`](super::single::charged)), and is the
+/// request's whole answer, as [`place_ahead`]'s is: no request is made
+/// and no decision.
+///
+/// Nothing is charged and nothing picked where the place of the
+/// request's model is no charged place, and for a request that carries a
+/// ticket: the call's first decision answers, and charges by its own
+/// rules.
+///
+/// The list's value, its word, the charge and the pick run under the
+/// engine's catch, as a whole decision's do ([`decide`]): a failure in
+/// any of them costs its request alone and is counted
+/// ([`DecisionRefused::Faulted`]).
+#[inline(never)]
+fn charged_ahead(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'_>,
+    list: LentList<'_>,
+) -> Result<Charged, Unplaced> {
+    if request.ticket.is_some() {
+        return Ok(Charged::No);
+    }
+    let charged = engine.caught(|| {
+        let members = engine.members_of(list);
+        let word = members.alone(&engine.document.spec, request.model);
+        let Some((profile, AloneAsks::Charged)) = word else {
+            return Ok(Ok(Charged::No));
+        };
+        if !request.asked_again {
+            let (facts, size) = (matched_of(request), request.body_tokens);
+            let now = Instant::now();
+            if let Some(refused) = super::admitted::charge(engine, &facts, size, FIRST, None, now) {
+                // The limit's shed, as a whole decision answers it.
+                return Ok(picked(&refused).map(|_| Charged::Nobody));
+            }
+        }
+        let pick = super::single::charged(engine, profile, members);
+        Ok(Ok(pick.map_or(Charged::Nobody, Charged::Picked)))
+    });
+    charged.map_err(Unplaced::Refused)?
+}
+
+/// The charge of a call's plain request at a place whose draw is charged,
+/// ahead of that draw ([`drawn_ahead`]): behind a list's bare word that
+/// named no profile, under a document that names such a place
+/// ([`InForce::draws_charged`](super::document::InForce::draws_charged)).
+/// `facts` are the ones that find the request's binding ([`matched_of`]),
+/// and they are given the budget and the seed a draw's facts state. The
+/// request is charged by the step that charges a whole decision
+/// ([`admitted::charge`](super::admitted::charge)), at the draw's own
+/// instant, over those facts and the size it states of its body: a limit
+/// by tenant reads the tenant there. A request that its host says it asks
+/// again is charged nothing ([`PlaceRequest::asked_again`]).
+///
+/// The answer ([`ChargedDraw`]) names the place's profile and the instant
+/// for its caller's draw. For a request that a limit in `enforce` refuses
+/// it is the draw's whole answer, which holds that limit's shed: no row
+/// is drawn for it. Any other request is drawn by its caller over
+/// `facts`, as a request of a place that is charged nothing is
+/// ([`Loaded::place_drawn`]). Where that draw is not asked of the list,
+/// or names no worker, the decision that `facts` are given answers at
+/// that seed and instant. That decision stands behind the step that
+/// charges, so the request is charged once.
+///
+/// The draw is called by the caller alone. A second call of it here stood
+/// the draw out of line in a build, and every drawn request, charged or
+/// not, then paid a call for it: about 29 instructions.
+///
+/// Its caller runs it under the engine's catch, the charge with the draw.
+/// Out of line: a request of a place that is charged nothing runs none of
+/// it.
+#[inline(never)]
+fn charge_ahead_of_draw(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'_>,
+    members: &super::PoolMembers,
+    facts: &mut RequestFacts<'_>,
+) -> ChargedDraw {
+    if request.ticket.is_some() {
+        return ChargedDraw::No;
+    }
+    let word = members.drawn_charged(&engine.document.spec, request.model);
+    let Some(profile) = word else {
+        return ChargedDraw::No;
+    };
+    facts.budget_micros = super::budget::shown(request.budget_micros);
+    facts.seed = fresh_seed();
+    let now = Instant::now();
+    if !request.asked_again {
+        let size = request.body_tokens;
+        if let Some(refused) = super::admitted::charge(engine, facts, size, FIRST, None, now) {
+            // The limit's shed, as a whole decision answers it.
+            if let Err(shed) = picked(&refused) {
+                return ChargedDraw::Refused((Err(shed), profile, now));
+            }
+        }
+    }
+    ChargedDraw::Draw(profile, now)
+}
+
+/// What the draw ahead of a making answers of a request it took
+/// ([`drawn_ahead`]): its place, or what its decision said where it named
+/// no worker, with the place's profile and the draw's instant.
+type Drawn = (Result<Target, Unplaced>, super::AloneProfile, Instant);
+
+/// What [`charge_ahead_of_draw`] answers of a call's plain request.
+enum ChargedDraw {
+    /// Nothing was charged: the place of the request's model is no place
+    /// whose draw is charged, or the request carries a ticket. The call's
+    /// first decision answers, and charges by its own rules.
+    No,
+    /// The request passed the charge, or is charged nothing: its caller
+    /// draws its place under this profile, at this instant.
+    Draw(super::AloneProfile, Instant),
+    /// A limit in `enforce` refused the request. This is the draw's whole
+    /// answer of it, handed as its caller answers it.
+    Refused(Drawn),
 }
 
 /// The first ask of a call for a single request over `list`, under a
@@ -3609,6 +3989,11 @@ fn behind_pick<'a>(
 /// or names no worker, the whole decision finds the same binding by them.
 /// A request no binding takes is asked its decision, as before.
 ///
+/// A model whose place is charged ahead of its draw has no bare word of
+/// its list either: a decision over bare facts charges none. Under a
+/// document that names such a place, its request is charged behind that
+/// word's `None` ([`charge_ahead_of_draw`]) and then drawn here.
+///
 /// Out of line, behind [`first_ahead`]: that test holds no frame of this
 /// ask, so a request that names its worker pays the test alone.
 #[inline(never)]
@@ -3627,7 +4012,8 @@ fn drawn_ahead<'a>(
         // source of a routing value, so a list's word is the bare one
         // wherever it has one ([`PoolMembers::alone`]): a model no binding
         // names has none, and neither has a model whose requests find
-        // their bindings by their own facts.
+        // their bindings by their own facts, nor one whose place is
+        // charged ahead of its draw.
         let word = members.alone(&engine.document.spec, request.model);
         let now;
         let mut facts;
@@ -3642,13 +4028,10 @@ fn drawn_ahead<'a>(
                 ..RequestFacts::default()
             };
             profile
-        } else {
+        } else if engine.document.drawn_by_request {
             // Behind a word that says none, and there alone, the binding
             // the request's own facts find names the profile. A request
             // no binding takes draws no seed and reads no clock here.
-            if !engine.document.drawn_by_request {
-                return Ok(None);
-            }
             facts = matched_of(request);
             let found = engine.document.spec.engine().drawn_profile_of(&facts);
             let Some(profile) = found else {
@@ -3658,6 +4041,22 @@ fn drawn_ahead<'a>(
             facts.seed = fresh_seed();
             now = Instant::now();
             profile
+        } else if engine.document.draws_charged {
+            // Behind a word that says none under a document that names a
+            // place whose draw is charged: the request is charged over
+            // the facts that find its binding, and drawn over them.
+            facts = matched_of(request);
+            match charge_ahead_of_draw(engine, request, members, &mut facts) {
+                ChargedDraw::No => return Ok(None),
+                // The limit's shed: no row is drawn for the request.
+                ChargedDraw::Refused(answer) => return Ok(Some(answer)),
+                ChargedDraw::Draw(profile, at) => {
+                    now = at;
+                    profile
+                }
+            }
+        } else {
+            return Ok(None);
         };
         let first = engine.place_drawn(members, profile, &mut facts, now);
         Ok(Some((first, profile, now)))
@@ -4461,6 +4860,11 @@ impl InProcess {
     /// polls it on a runtime that has one, and arms none of its own. A
     /// ticket that is on file no more has its turn at once: the request
     /// asked again with it is a new arrival.
+    ///
+    /// A ticket a controller issued waits here too. Its controller tells
+    /// the turn on the host's session, and its longest wait runs on the
+    /// host's clock, from the request's first answer. Where that wait
+    /// passes the ticket is given up at its controller by name.
     pub fn turn(&'static self, ticket: Ticket) -> impl Future<Output = Turn> {
         self.turn_of(ticket.id)
     }
@@ -4473,8 +4877,21 @@ impl InProcess {
     /// ([`Self::render_series`]): a ticket holds no lease, and no count
     /// reads the reason. A ticket that is on file no more gives nothing
     /// up: a second call is safe. So is a call behind the close, which
-    /// counted the ticket as `closed`.
+    /// counted the ticket as `closed`. A ticket a controller issued is
+    /// given up at that controller by name (`Released.ticket`): as its
+    /// client's leaving under that reason, and as abandoned under any
+    /// other.
     pub fn give_up(&self, ticket: Ticket, reason: ReleaseReason) {
+        #[cfg(feature = "follower")]
+        {
+            let said = match reason {
+                ReleaseReason::ClientGone => reason,
+                _ => ReleaseReason::Abandoned,
+            };
+            if self.asked_ended(ticket.id, Some(said)) {
+                return;
+            }
+        }
         let _ = reason;
         self.given_up(ticket.id);
     }
@@ -4485,13 +4902,16 @@ impl InProcess {
     /// A ticket whose turn came stands: its host places its request, or
     /// gives it up. It is counted as `closed` all the same, as every
     /// ticket on file is ([`Self::render_series`]). A second close ends
-    /// nothing, and any thread may call it. The tickets are this engine's
-    /// own: one a controller issued is its controller's to end.
+    /// nothing, and any thread may call it. A ticket a controller issued
+    /// ends here too, and is given up at that controller by name. A queue
+    /// a controller answers behind the close is given up at once: the
+    /// asked call sheds its request under the same name.
     /// The close that closes the step writes one line of information to
     /// the log, with the tickets it ended: the requests their host
     /// refuses. It is written under a document that turns an admission
     /// on, and wherever the close ended a ticket. A close that ended none
-    /// under a document with no admission is silent.
+    /// under a document with no admission is silent. The line counts a
+    /// controller's tickets with the engine's own.
     pub fn close_admission(&self) {
         self.close_tickets();
     }
@@ -4557,13 +4977,22 @@ fn placed_under<'a>(
         // its own.
         WorkerLists::Single(list) => match own.document.single_first {
             SingleFirst::Decision => single(own, request, Some(list), &mut Call::default()),
+            // A request that states a rule of its route is asked a decision
+            // under a document that asks a place first too: where its rule
+            // is asked is its call's asks' to say. It pays this test of its
+            // rule, which it paid inside that ask, and no frame of the ask.
+            // The arm names the place's word alone: each ask that stands
+            // out of line tests its own request's rule.
+            SingleFirst::Place if request.admits.is_some() => {
+                single(own, request, Some(list), &mut Call::default())
+            }
             SingleFirst::Place => place_ahead(own, request, list),
             // The three other firsts stand out of line behind one arm: a
             // request that is asked a decision first, or its place, pays
-            // the two tests it paid. The arm names no word: one that names
-            // its three is built as a test of their range ahead of those
-            // two, three instructions more on every request asked a
-            // decision first. `asked_out_of_line` names each of the three.
+            // the two tests of the word it paid. The arm names no word: one
+            // that names its three is built as a test of their range ahead
+            // of those two, three instructions more on every request asked
+            // a decision first. `asked_out_of_line` names each of the three.
             first => first_ahead(own, request, list, first),
         },
         WorkerLists::None => single(own, request, None, &mut Call::default()),

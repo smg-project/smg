@@ -14,9 +14,9 @@
 //! What this build does not run is noted by its path, behind the checks
 //! of the admissions' shape and of what they ask of a host
 //! ([`check_admissions`](super::admission::check_admissions)): an
-//! admission under the plan `epd`, one whose bindings keep two counts of
-//! sends on one side, and one beside a sessions rule that keeps its picks
-//! from the profile.
+//! admission under `enforce` with a line under the plan `epd`, a line of
+//! the `encode` pool, and an admission whose bindings keep two counts of
+//! sends on one side.
 //!
 //! An admission's limits are built here too, each with its budget by the
 //! admission's `share` and in its own mode. The words of a line are asked
@@ -32,7 +32,7 @@ use super::{
 use crate::{
     document::spec::{
         AdmissionLimit, AdmissionMode, BindingAdmission, BindingSpec, PlanName, PolicySpec,
-        RulePlaced, SpecError,
+        SpecError,
     },
     engine::framework::{
         admission::{Admitted, Hold, LineRule},
@@ -43,20 +43,22 @@ use crate::{
     tracking::dispatch_credit::{DispatchCredit, SentSettings},
 };
 
-/// What this build lacks under the plan `epd`: no line reads its pools
-/// yet.
-const ON_UNDER_EPD: &str = "an admission that is on, under the plan `epd`";
+/// What this build lacks under the plan `epd`: an admission that holds
+/// requests. An encode request's road issues no ticket, and no host's
+/// encode route keeps a request on one. Under `log-only` such a binding's
+/// requests are judged and counted, and a limit charges them in either
+/// mode.
+const ON_UNDER_EPD: &str = "an admission under `enforce`, under the plan `epd`";
+
+/// What this build lacks under a line of the `encode` side: no line reads
+/// the encoders' pool, and no count takes an encoder's send. A line of an
+/// `epd` binding reads the pool of its prefills or of its decodes.
+const ENCODE_LINE: &str = "an admission that is on, whose line reads the `encode` pool";
 
 /// What this build lacks where two bindings of one admission keep two
 /// counts of sends on one side: an admission's line reads one count.
 const SECOND_TALLY: &str = "an admission that is on, whose bindings' profiles of one side state \
                             another `sent_ttl_ms` or `sent_report_delay_ms`";
-
-/// What this build lacks beside a sessions rule that keeps its picks from
-/// the profile: no count of sends takes such a pick's send, and an
-/// admission's lines count sends. They would read none of them.
-const ON_BESIDE_UNTOLD: &str =
-    "an admission that is on, beside a `sessions.rule_placed` of `untold`";
 
 /// Whether `binding` names the admission `name`.
 fn names(binding: &BindingSpec, name: &str) -> bool {
@@ -106,23 +108,13 @@ pub(super) fn admitted_of(
         let enforce = admission.mode == AdmissionMode::Enforce;
         for (place, binding) in &named {
             let path = || format!("bindings[{place}].admission");
-            if binding.plan == Some(PlanName::Epd) {
+            // A line under `enforce` holds requests: a limit holds none.
+            if lined && enforce && binding.plan == Some(PlanName::Epd) {
                 deferred.note(path(), ON_UNDER_EPD);
             }
             // A line reads one count of sends a side: the first binding's.
             if lined && !keep_one_tally(first, binding, &spec.profiles) {
                 deferred.note(path(), SECOND_TALLY);
-            }
-        }
-        // No count takes the send of a pick that a sessions rule keeps from
-        // its profile, whichever binding states the rule: its workers may be
-        // a line's, and an admission's lines count sends. A limit counts
-        // no send: an admission with no line stands beside such a rule.
-        for (place, binding) in spec.bindings.iter().enumerate() {
-            let rule = binding.sessions.as_ref();
-            if lined && rule.is_some_and(|rule| rule.rule_placed == RulePlaced::Untold) {
-                let path = format!("bindings[{place}].sessions.rule_placed");
-                deferred.note(path, ON_BESIDE_UNTOLD);
             }
         }
         let mut rules = Vec::with_capacity(admission.lines.len());
@@ -141,6 +133,10 @@ pub(super) fn admitted_of(
             let (capacity, by_signal) = super::profile::capacity_of(&line.capacity, signals, &at)?;
             reads |= !signal_terms.is_empty() || by_signal.is_some();
             let side = line.pool.as_deref().unwrap_or("single");
+            if side == "encode" {
+                deferred.note(at.field("pool"), ENCODE_LINE);
+                continue;
+            }
             // The side's count of sends, under the two settings of the
             // profile the first binding names for the side: whole sends.
             let profile = profile_of(first, side).and_then(|name| spec.profiles.get(name));
@@ -150,13 +146,23 @@ pub(super) fn admitted_of(
                 uncached_floor: None,
             });
             let counts = terms.iter().any(|(term, _)| term.reads_sent());
+            let pool = usize::from(side == "decode");
+            let tally = settings.filter(|_| counts).map(&mut sent);
+            // The admissions' own count beside the side's, under the same
+            // two settings: it takes the send of a pick that a sessions
+            // rule keeps from the profile, which the side's count does not.
+            // It stands whatever the bindings say of such a rule. So a spec
+            // that drops the rule keeps the sends counted under it, and a
+            // pick kept under an earlier spec is counted at its send.
+            let beside = tally.as_ref();
             rules.push(LineRule {
-                pool: usize::from(side == "decode"),
+                pool,
                 loads: terms.iter().any(|(term, _)| term.reads_load()),
                 terms: Coefficients::of(&terms),
                 bound: (1.0 - line.headroom) * capacity,
                 reopen: line.reopen,
-                sent: settings.filter(|_| counts).map(&mut sent),
+                untold: beside.map(|count| admitted.untold_count(pool, count)),
+                sent: tally,
                 signals: signal_terms.into(),
                 capacity: by_signal,
             });

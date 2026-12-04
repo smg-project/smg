@@ -229,6 +229,10 @@ pub enum Error {
     /// queue held are lost with it ([`Link::queue_frame`]). A dial answers
     /// it too, where a veto said ahead of its session's welcome found no
     /// room to spare in that session's queue ([`Link::veto`]).
+    ///
+    /// A session ends under it too where its controller told more turns
+    /// ahead of their answers than the link keeps. The next session is
+    /// told every turn that stands again.
     #[error("the link's report queue was full")]
     FrameQueueFull,
     /// A watch was asked of a link with no session standing.

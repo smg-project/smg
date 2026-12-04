@@ -168,7 +168,7 @@ fn places(decision: &Decision) -> Vec<u32> {
 /// gives up one none of whose targets it can send to.
 fn named(engine: &'static InProcess, request: &PlaceRequest<'_>, spent: usize) -> Vec<u32> {
     let call = Call {
-        spent,
+        spent: Cell::new(spent),
         ..Call::default()
     };
     let made = Made::asked(engine.loaded(), request, &call);

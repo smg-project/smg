@@ -7,6 +7,7 @@
 //! encode request in `encode::sessions`.
 
 use super::*;
+use crate::document::spec::Bounds;
 
 /// The `n`th pair of [`GATEWAY`]'s leased with its decode asked for later,
 /// and its prefill dispatched to the pick's target at `index`: the pair's
@@ -951,4 +952,84 @@ fn a_served_decode_call_under_a_document_that_names_no_shadow_counts_none() {
     assert_eq!(pairs_of(&decision), [(p, d)]);
     assert!(issued.is_some(), "a pick's issue");
     assert_eq!(pair::shadow_kinds(&store), [[0; 4]; 3]);
+}
+
+/// Under a document whose pair bindings ask a fact of the request, a
+/// served pair's sides ask the shadows of the binding its frame takes, and
+/// a decode call's decode asks the shadow of the binding its own frame
+/// takes, as under a host's own process. A frame of the binding that names
+/// no shadow asks none. Where no pair binding takes a call's frame, the
+/// call runs under the first of them and asks that one's shadow. Every
+/// count stands under the place of the binding that names the shadows,
+/// whichever of the two that is. Over one worker a side each shadow agrees
+/// with its live side.
+#[test]
+fn a_served_pair_beside_a_match_asks_the_shadows_of_its_frames_binding() {
+    const LONG: u32 = 2_048;
+    // The second binding takes the short prompts alone: a prompt of a
+    // size between the two is no binding's.
+    let short = Bounds {
+        min: None,
+        max: Some(99),
+    };
+    for (named, at, [own, other]) in [
+        ([true, false], 0, [LONG, 16]),
+        ([false, true], 1, [16, LONG]),
+    ] {
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        let spec = pair::shadowed_by_size(named, LONG, Some(short.clone()));
+        store.apply(spec).expect("above the unbound start");
+        MemoryStore::set_term(&store, 1);
+        side_member(&store, &objects, "p0", Role::Prefill, None);
+        side_member(&store, &objects, "d0", Role::Decode, None);
+        let now = Instant::now();
+        // The `n`th pair's lease: its frame states `tokens` and asks for
+        // its decode later, and its prefill is dispatched.
+        let pair = |n: u8, tokens: u32| {
+            let mut frame = at_prefill(n, WireModes::NONE, None);
+            frame.decode_later = true;
+            let facts = frame.facts.as_mut().expect("the case's frame has facts");
+            facts.prompt_tokens = tokens;
+            let (_, prefill, _) = leased_pair(&store, &objects, frame, now);
+            let sent = Dispatch {
+                side: Side::Prefill,
+                target_index: 0,
+                since_decision_micros: 0,
+            };
+            assert!(MemoryStore::dispatched(
+                &store, GATEWAY, prefill.id, sent, now
+            ));
+            prefill.id
+        };
+        // One call of `lease`, whose own frame states `tokens`.
+        let call = |n: u8, lease: LeaseId, tokens: u32| {
+            let mut frame = at_call(n, lease, WireModes::NONE, None);
+            let facts = frame.facts.as_mut().expect("the case's frame has facts");
+            facts.prompt_tokens = tokens;
+            let (_, issued) = leased_call(&store, &objects, frame, now);
+            assert!(issued.is_some(), "{named:?}: a pick's issue");
+        };
+        let kinds = || pair::shadow_kinds_of(&store, at);
+        let agreed = |n: u64| [n, 0, 0, 0];
+
+        // A pair of the other binding asks none, and one of the binding
+        // that names the shadows asks each side's.
+        let plain = pair(1, other);
+        assert_eq!(kinds(), [[0; 4]; 3], "{named:?}");
+        let shadowed = pair(2, own);
+        assert_eq!(kinds(), [agreed(1), agreed(1), [0; 4]], "{named:?}");
+        // A call asks by its own frame, whichever binding its pair's first
+        // decision ran under.
+        call(3, plain, own);
+        assert_eq!(kinds()[2], agreed(1), "{named:?}");
+        call(4, shadowed, other);
+        assert_eq!(kinds()[2], agreed(1), "{named:?}: the other binding's");
+        // No binding takes the call's frame: it runs under the first.
+        let third = pair(5, own);
+        call(6, third, 1_000);
+        let first = u64::from(named[0]);
+        let pairs = [agreed(2), agreed(2), agreed(1 + first)];
+        assert_eq!(kinds(), pairs, "{named:?}");
+    }
 }

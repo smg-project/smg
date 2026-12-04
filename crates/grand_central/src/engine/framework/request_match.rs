@@ -44,8 +44,8 @@
 use std::cell::Cell;
 
 use super::{
-    profile_index, slot, Binding, ByModel, Engine, Entry, Marks, NamedBy, Plan, Profile, RowTests,
-    PAIR_SIDES, PHASES,
+    paired, profile_index, slot, Binding, ByModel, Engine, Entry, Marks, NamedBy, Plan, Profile,
+    RowTests, PAIR_SIDES, PHASES,
 };
 use crate::{
     document::spec::Needs,
@@ -306,13 +306,26 @@ impl ByModel {
     /// `None` for any other, and under a document that states no request
     /// field: its table held every binding.
     ///
+    /// Under `CANARYS` the question is of the profile a pair a canary took
+    /// runs ([`Engine::canary_decode`]), and the word is that question's
+    /// own ([`Engine::canary_decode_by_request`]).
+    ///
     /// Cold and out of line, as [`Self::unasked`] is. It tests one word
     /// ahead of the walk, as [`Self::first_named`] tests the list.
     #[cold]
     #[inline(never)]
     #[cfg(feature = "in-process")]
-    fn first_decoding(&self, bindings: &[Entry], model: &str) -> Option<usize> {
-        if self.decode_by_first {
+    fn first_decoding<const CANARYS: bool>(
+        &self,
+        bindings: &[Entry],
+        model: &str,
+    ) -> Option<usize> {
+        let by_first = if CANARYS {
+            !self.canary_decode_by_request
+        } else {
+            self.decode_by_first
+        };
+        if by_first {
             return first(bindings, model, Phase::Prefill);
         }
         self.unasked(bindings, model, Phase::Prefill)
@@ -325,8 +338,12 @@ impl ByModel {
     /// ([`Self::first_decoding`]).
     #[inline(never)]
     #[cfg(feature = "in-process")]
-    fn first_decoder<'a>(&self, bindings: &'a [Entry], model: &str) -> Option<&'a Entry> {
-        let miss = || self.first_decoding(bindings, model);
+    fn first_decoder<'a, const CANARYS: bool>(
+        &self,
+        bindings: &'a [Entry],
+        model: &str,
+    ) -> Option<&'a Entry> {
+        let miss = || self.first_decoding::<CANARYS>(bindings, model);
         let at = self.find_or(bindings, model, Phase::Prefill, miss)?;
         bindings.get(at)
     }
@@ -424,19 +441,53 @@ impl<'a> BesideAPair<'a> {
     /// engine is told behind its build ([`Engine::decode_by_request`]).
     #[cfg(feature = "in-process")]
     pub(crate) fn decodes_apart(&self) -> bool {
-        let decode = |at: usize| {
+        let own = |binding: &Binding, _| binding.decode_profile.unwrap_or(binding.profile);
+        self.pairs_apart(own, |one, other| one != other)
+    }
+
+    /// [`Self::decodes_apart`] of the decode profile a pair a canary took
+    /// runs: whether two such bindings name one each, where one of the two
+    /// names a canary. Two that name no canary hold no canary's pair: the
+    /// decode profiles of their own are the other word's. `canarys` says
+    /// of the binding at a place what a built binding does not hold:
+    /// whether it names a canary, and the decode profile a canary's pair
+    /// runs under it, which is its own where it names no canary. Under a
+    /// document where none do, the first binding a model's requests can
+    /// take names that profile for each of them
+    /// ([`Engine::canary_decode`]). The engine is told behind its build
+    /// ([`Engine::canary_decode_by_request`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn canary_decodes_apart<K: PartialEq>(
+        &self,
+        canarys: impl Fn(usize) -> (bool, K),
+    ) -> bool {
+        let apart = |one: &(bool, K), other: &(bool, K)| (one.0 || other.0) && one.1 != other.1;
+        self.pairs_apart(|_, at| canarys(at), apart)
+    }
+
+    /// Whether two bindings of a plan of several sides that one request
+    /// can be taken by ([`Self::share`]) are `apart` in what `named` reads
+    /// of a binding and its place.
+    #[cfg(feature = "in-process")]
+    fn pairs_apart<K>(
+        &self,
+        named: impl Fn(&Binding, usize) -> K,
+        apart: impl Fn(&K, &K) -> bool,
+    ) -> bool {
+        let stated = |at: usize| {
             let binding = &self.bindings[at];
             let pairs = matches!(binding.plan, Plan::PdPair | Plan::Epd { .. });
-            pairs.then(|| binding.decode_profile.unwrap_or(binding.profile))
+            pairs.then(|| named(binding, at))
         };
         (0..self.bindings.len()).any(|first| {
-            let Some(own) = decode(first).filter(|_| self.asks(first)) else {
+            let Some(own) = stated(first).filter(|_| self.asks(first)) else {
                 return false;
             };
             // No binding behind `last` shares a request with this one.
             let last = self.reach(first).min(self.bindings.len() - 1);
             (first + 1..=last).any(|second| {
-                decode(second).is_some_and(|other| other != own) && self.share(first, second)
+                let unlike = stated(second).is_some_and(|other| apart(&own, &other));
+                unlike && self.share(first, second)
             })
         })
     }
@@ -732,7 +783,10 @@ impl Engine {
             self.keyed[slot(phase)] = keyed;
         }
         // A pair's other sides are decided under the binding its prefill
-        // lookup resolves to: each side's slot holds them too.
+        // lookup resolves to: each side's slot holds them too. Whether a
+        // pair's decode profile itself reads a ring is kept for the
+        // question of a lent ring ([`Self::asked_ring`]).
+        let mut decode_rings = false;
         for (entry, asks) in self.bindings.iter().zip(&asked) {
             let binding = &entry.binding;
             let pairs = matches!(binding.plan, Plan::PdPair | Plan::Epd { .. });
@@ -742,15 +796,26 @@ impl Engine {
             for side in PAIR_SIDES {
                 if let Some(index) = profile_index(binding, side) {
                     let (own, _) = self.place_reads(entry, index, side);
+                    let profile = self.profile_needs.get(usize::from(index));
+                    decode_rings |=
+                        side == Phase::Decode && profile.is_some_and(|needs| needs.ring);
                     let needs = &mut self.phase_needs[slot(side)];
                     *needs = needs.or(own).or(asks.needs());
                 }
+            }
+            // A side of it may name a shadow: a pair of this document
+            // then asks its sides' shadows of its request's own binding
+            // ([`Self::pair_shadow_of`]).
+            if binding.shadow.is_some() || binding.decode_shadow.is_some() {
+                self.seat_flags |= super::PAIR_SHADOWS_ASKED;
             }
         }
         self.needs = PHASES.iter().fold(self.needs, |all, &phase| {
             all.or(self.phase_needs[slot(phase)])
         });
-        self.by_model = Some(Box::new(ByModel::asking(asked.into())));
+        let mut by_model = ByModel::asking(asked.into());
+        by_model.decode_rings = decode_rings;
+        self.by_model = Some(Box::new(by_model));
     }
 
     /// Says that two bindings of a plan of several sides that one request
@@ -769,6 +834,21 @@ impl Engine {
         debug_assert!(self.matches_requests(), "told what its bindings ask");
         if let Some(by_model) = self.by_model.as_deref_mut() {
             by_model.decode_by_first = false;
+        }
+    }
+
+    /// Says that two such bindings name a decode profile each for a pair
+    /// a canary took ([`BesideAPair::canary_decodes_apart`]). The
+    /// validator calls it behind [`Self::match_requests`], as it calls
+    /// [`Self::decode_by_request`]. A binding that asks a fact of a
+    /// request then answers no such profile for its model
+    /// ([`Self::canary_decode`]): it is asked of the pair's request
+    /// ([`Self::canary_decode_by`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn canary_decode_by_request(&mut self) {
+        debug_assert!(self.matches_requests(), "told what its bindings ask");
+        if let Some(by_model) = self.by_model.as_deref_mut() {
+            by_model.canary_decode_by_request = true;
         }
     }
 
@@ -922,14 +1002,18 @@ impl Engine {
     /// what [`Self::first_taker`] runs, and so does a miss under any other
     /// document.
     ///
-    /// Out of line: its one caller is a pair's label, whose code a pair's
-    /// call holds. A walk drawn into that call would put the label's code
-    /// out of it.
+    /// Under `CANARYS` the question is of the profile a pair a canary took
+    /// runs ([`Self::canary_decode`]), and the document the engine was told
+    /// of is that question's own ([`Self::canary_decode_by_request`]).
+    ///
+    /// Out of line: each form's one caller is a pair's label, whose code a
+    /// pair's call holds. A walk drawn into that call would put the label's
+    /// code out of it.
     #[inline(never)]
     #[cfg(feature = "in-process")]
-    pub(super) fn first_decoder(&self, model: &str) -> Option<&Entry> {
+    pub(super) fn first_decoder<const CANARYS: bool>(&self, model: &str) -> Option<&Entry> {
         match &self.by_model {
-            Some(by_model) => by_model.first_decoder(&self.bindings, model),
+            Some(by_model) => by_model.first_decoder::<CANARYS>(&self.bindings, model),
             None => {
                 let mut bindings = self.bindings.iter();
                 bindings.find(|entry| entry.binding.matches_as(&entry.glob, model, Phase::Prefill))
@@ -1181,14 +1265,21 @@ impl Engine {
     /// lent ring where no one binding takes the model's every request
     /// ([`Self::ring_profiles`]'s miss): the first profile that reads a
     /// ring among the bindings a request of the model can take
-    /// ([`Self::takers`]). The validator leaves a document that matches by
-    /// a request one profile that reads a ring, and refuses it on a
-    /// pair's side: no decode profile stands beside the answer. It is the
-    /// model's answer and no request's own: a request another of those
+    /// ([`Self::takers`]), a pair's decode profile among them where the
+    /// pair is asked at its prefill. The validator leaves a document that
+    /// matches by a request one profile that reads a ring: whichever side
+    /// names it, it is the one answer, and no decode profile stands
+    /// beside it. One list of places is then both sides' of a pair. It is
+    /// the model's answer and no request's own: a request another of those
     /// bindings takes is stated the same places, and its profile reads
     /// none. Neither profile where none of those bindings reads a ring,
     /// under a document that states no request field, and for a model no
     /// binding names.
+    ///
+    /// A pair's decode profile is read only under a document where one
+    /// reads a ring, by a word of the document's build
+    /// ([`Self::match_requests`]): a request under any other document
+    /// pays one test for it, ahead of the walk.
     #[cold]
     #[inline(never)]
     pub(super) fn asked_ring(&self, model: &str, phase: Phase) -> super::RingProfiles {
@@ -1202,11 +1293,24 @@ impl Engine {
             let needs = self.profile_needs.get(usize::from(*index));
             needs.is_some_and(|needs| needs.ring)
         };
+        let own = |entry: &Entry| profile_index(&entry.binding, phase).filter(reads);
+        // A pair asked at its prefill is placed by its decode profile too,
+        // where the document's build found one that reads a ring. Under
+        // any other document this one test stands ahead of the walk of
+        // the bindings' own profiles.
+        let table = self.by_model.as_deref();
+        let decodes = phase == Phase::Prefill && table.is_some_and(|table| table.decode_rings);
         let mut takers = self.takers(model, phase);
-        let found = takers.find_map(|(entry, _)| {
-            let own = profile_index(&entry.binding, phase);
-            own.filter(reads)
-        });
+        let found = if decodes {
+            takers.find_map(|(entry, _)| {
+                own(entry).or_else(|| {
+                    let pair = paired(entry)?;
+                    profile_index(&pair.binding, Phase::Decode).filter(reads)
+                })
+            })
+        } else {
+            takers.find_map(|(entry, _)| own(entry))
+        };
         (found.map(usize::from), None)
     }
 
@@ -1342,6 +1446,64 @@ impl Engine {
         }
         self.names_by_request(model, phase)
             .then_some(Self::BY_REQUEST)
+    }
+
+    /// The shadow word of the pair binding a request's sides ask their
+    /// shadows of ([`Self::shadow_at`]): the binding each of its pair's
+    /// decisions runs under ([`Self::pair_entry_of`]).
+    ///
+    /// One test says whether a pair binding of the document names a
+    /// side's shadow beside a request field
+    /// ([`super::PAIR_SHADOWS_ASKED`]). Where none does, the lookup of the
+    /// model alone answers, as [`Self::shadow_for`] asks it: so it is
+    /// under every document that states no request field. Where one does,
+    /// the request's own lookup answers ([`Self::asked_pair_shadow`]).
+    ///
+    /// `again` says that the request is a decode call's behind its
+    /// prefill.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn pair_shadow_of(
+        &self,
+        facts: &RequestFacts<'_>,
+        again: bool,
+    ) -> Option<(u32, super::ShadowRows)> {
+        if self.seat_flags & super::PAIR_SHADOWS_ASKED == 0 {
+            return self.shadow_for(facts.model, Phase::Prefill);
+        }
+        self.asked_pair_shadow(facts, again)
+    }
+
+    /// [`Self::pair_shadow_of`] under a document one of whose pair
+    /// bindings names a side's shadow beside a request field: the shadow
+    /// word of the binding the request of `facts` takes at its prefill,
+    /// by one lookup, the request's own ([`Self::binding_position_of`]).
+    /// A decode call behind its prefill (`again`) runs under the first of
+    /// the model's pair bindings where none takes its request
+    /// ([`Self::pair_first_taker`]), and asks that binding's shadow. A
+    /// first decision that no binding takes has no word.
+    ///
+    /// Out of line: a pair of any other document never comes here, and
+    /// its entry holds one test beside the lookup it ran before.
+    #[cfg(feature = "in-process")]
+    #[inline(never)]
+    fn asked_pair_shadow(
+        &self,
+        facts: &RequestFacts<'_>,
+        again: bool,
+    ) -> Option<(u32, super::ShadowRows)> {
+        if let Some(at) = self.binding_position_of(facts, Phase::Prefill) {
+            return self.shadow_at(at);
+        }
+        if !again {
+            return None;
+        }
+        let first = self.taker_places(facts.model, Phase::Prefill).next()?;
+        let first = u32::try_from(first).ok()?;
+        if !self.binding_at(first)?.plan.pairs(Phase::Prefill) {
+            return None;
+        }
+        self.shadow_at(first)
     }
 
     /// Whether a binding of the document asks a fact of the request

@@ -148,10 +148,11 @@ pub(crate) struct Checked {
     /// [`TICKET`]): `0` for a frame that says none, so a decider reads
     /// them by one test.
     rare: u8,
-    /// Whether the frame's gateway takes no ticket. No field of a frame
-    /// says it: the frame's stream does, by the protocol its gateway's
-    /// session speaks ([`Self::say_no_ticket`]). It is no rare word: every
-    /// frame of an older session bears it.
+    /// Whether the frame's host takes no ticket. A frame says so that
+    /// does not state that its host holds requests
+    /// (`DecideRequest.holds_requests`). Its stream says it of every frame
+    /// of an older session ([`Self::say_no_ticket`]). It is no rare word:
+    /// every frame of a host that holds none bears it.
     no_ticket: bool,
     /// The number the frame's request names its worker by
     /// (`DecideRequest.named_worker`), as it came; `None` for a frame that
@@ -210,6 +211,10 @@ impl Checked {
         let phase = if decode_of == 0 { phase } else { Phase::Decode };
         let later = request.decode_later && decode_of == 0;
         let ticket = asked_ticket(request.ticket, decode_of)?;
+        // A frame takes a ticket where it says that its host holds
+        // requests. The ticket of one that does not is held to its range
+        // and not read, as over an older session.
+        let holds = request.holds_requests;
         // An encode request's items are read on a frame of the encode
         // phase, which is its pair's one request: it is read at the
         // prefill phase, where its pair is decided. A frame of another
@@ -244,7 +249,7 @@ impl Checked {
             | (u8::from(decode_of != 0) * DECODE_OF)
             | (u8::from(items.is_some()) * ITEMS)
             | (u8::from(!named_profile.is_empty()) * PROFILE)
-            | (u8::from(ticket != 0) * TICKET);
+            | (u8::from(ticket != 0 && holds) * TICKET);
         Ok(Self {
             id: request.request_id,
             facts,
@@ -253,7 +258,7 @@ impl Checked {
             hash_kind,
             session_key,
             rare,
-            no_ticket: false,
+            no_ticket: !holds,
             // Kept as the frame states it, whatever the frame's phase: the
             // decision of a frame over one list reads it, under a spec
             // whose binding names a target source, and no other does.
@@ -330,15 +335,16 @@ impl Checked {
 
     /// The ticket the frame's request holds (`DecideRequest.ticket`): an
     /// earlier answer queued the request under it, and the frame asks that
-    /// request again. `None` for a frame that states none, and for one of
-    /// a gateway whose session takes no ticket.
+    /// request again. `None` for a frame that states none, and for one
+    /// whose host takes no ticket.
     pub(crate) fn ticket(&self) -> Option<u64> {
         (self.rare & TICKET != 0).then_some(self.ticket)
     }
 
-    /// Whether the frame's gateway holds requests: its session takes a
-    /// ticket ([`Self::say_no_ticket`]). A controller issues no ticket
-    /// over a session that takes none.
+    /// Whether the frame's host holds requests: the frame says so
+    /// (`DecideRequest.holds_requests`), over a session that takes a
+    /// ticket ([`Self::say_no_ticket`]). A controller issues no ticket to
+    /// any other frame.
     pub(crate) const fn takes_tickets(&self) -> bool {
         !self.no_ticket
     }
@@ -405,8 +411,9 @@ impl Checked {
     /// asks nothing. The items' one key is the frame's where it states one
     /// (`EncodeItems.one`), with a form or with none: one with no form
     /// still says that the items are taken as one. The items are lent no
-    /// ring, as no frame carries one: the encode stage's own ring places
-    /// them.
+    /// ring here: their decider lends the replica's own where the encode
+    /// profile places a key by its text, and the encode stage's own ring
+    /// places them under any other.
     pub(crate) fn items<'a>(&'a self, keys: &'a [Identity<'a>]) -> EncodeItems<'a> {
         let Some(items) = self.items.as_deref() else {
             return EncodeItems::default();
@@ -623,8 +630,10 @@ impl Checked {
             // candidates of the program that decides.
             signal_cells: None,
             client_key: facts.client_key,
-            // No frame carries a ring, nor a side's places on one: the
-            // ring stage places by its own, as it learns it from the rows.
+            // No frame carries a ring. The places a frame states are read
+            // beside the ring its deciding program lends
+            // ([`Self::ring_places`]): at rest the ring stage places by
+            // its own, as it learns it from the rows.
             ring: None,
             ring_positions: &[],
             decode_ring_positions: None,
@@ -633,6 +642,16 @@ impl Checked {
             // ring places it by its key, as before the field.
             session_key_from_rid: facts.session_key_from_rid,
         }
+    }
+
+    /// The places the frame states of its request on its host's hash ring
+    /// (`RequestFacts.ring_positions`), the first the one a ring stage
+    /// reads, and none from a host that states none. The frame's check
+    /// held their count to the field's range. A deciding program that
+    /// keeps that ring over its own rows lends it with them
+    /// ([`FrameRequest::lending`](super::frame_request::FrameRequest::lending)).
+    pub(crate) fn ring_places(&self) -> &[u64] {
+        &self.facts.ring_positions
     }
 
     /// The frame's constraints in the engine's form: the workers its

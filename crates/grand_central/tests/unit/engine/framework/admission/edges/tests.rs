@@ -40,6 +40,7 @@ fn admitted() -> (Admitted, Arc<Lines>) {
         bound: 4.0,
         reopen: 0.5,
         sent: None,
+        untold: None,
         signals: Box::default(),
         capacity: None,
     };

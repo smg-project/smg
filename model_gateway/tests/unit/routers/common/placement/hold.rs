@@ -4,6 +4,10 @@
 //! 429, each under its own code, and the close answers the shutdown's 503.
 //! Every ticket here is the engine's own: its spec holds the bands up to
 //! zero behind one line of one send a worker.
+//!
+//! The last case is of an admission under `log-only` at a share. The
+//! gateway's table takes its spec, no request waits, and a request that
+//! passes is booked until its send.
 
 use axum::http::StatusCode;
 use smg_grand_central::{
@@ -296,4 +300,79 @@ fn a_pair_the_hold_refused_is_answered_for_no_side() {
         };
         assert_eq!(read(&answer), (status, code, Some("5")));
     }
+}
+
+/// The policies of a gateway over `registry` whose engine holds nothing
+/// and counts what it would hold. Its admission `batch` writes no mode, so
+/// it is under `log-only`, and it states a share: this host's part is half
+/// of the room of its one line, which takes four sends a worker. The spec
+/// is checked over the gateway's own table, as the gateway's start checks
+/// one, and the engine's task runs on the case's runtime.
+fn logging_at_a_share(registry: &Arc<WorkerRegistry>) -> PolicyRegistry {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+        "admissions":{"batch":{"enabled":true,"share":0.5,
+            "lines":[{"used":{"sent.requests":1},"capacity":4}],
+            "queue_timeout_ms":60000,"queue_size":500,
+            "retry_after_s":{"min":10,"max":30}}},
+        "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
+    let config = RouterConfig::default();
+    let spec = config.hosted_policy(&document, &config.stage_table(None));
+    let spec = spec.expect("the gateway's table takes a share under 1 beside log-only");
+    let members = Arc::clone(registry) as Arc<dyn Members>;
+    let (engine, task) = InProcess::start(spec, WorkerData::of(members, None, None));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "A case's engine: its task ends with the case's runtime"
+    )]
+    let _upkeep = tokio::spawn(task);
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    policies.set_engine(engine);
+    policies
+}
+
+/// What the admission `batch` counted of the band -100 under the engine of
+/// `policies`, as the engine's page of series says it: the requests that
+/// passed, and those it would hold.
+fn logged(policies: &PolicyRegistry) -> [u64; 2] {
+    let mut page = String::new();
+    let engine = policies.engine().expect("the gateway's engine");
+    engine.render_series(&mut page);
+    ["passed", "would-hold"].map(|result| {
+        let row = format!(
+            r#"smg_policy_admission_requests_total{{admission="batch",band="-100",result="{result}"}} "#
+        );
+        let count = page.lines().find_map(|line| line.strip_prefix(&row));
+        count.map_or(0, |count| count.parse().expect("a count"))
+    })
+}
+
+/// The gateway's start takes an admission under `log-only` that states a
+/// share under 1, and the engine books a request that passes until its
+/// send. The one worker's line has room for four sends, and this host's
+/// half is two. Two requests of a held band pass, and nothing of them is
+/// sent yet: the third finds their parts in the line and is counted
+/// `would-hold`. It is placed all the same, since no request waits under
+/// `log-only`. A request given up ahead of its send books its part no
+/// more: with the three given up, the next passes.
+#[tokio::test]
+async fn a_log_only_admission_at_a_share_books_a_request_until_its_send() {
+    let registry = Arc::new(pd_registry(&[("http://w:1", WorkerType::Regular, None)]));
+    let policies = logging_at_a_share(&registry);
+    let place = || ask(&registry, &policies, None).expect("no request waits under log-only");
+    let unsent = [place(), place(), place()];
+    assert_eq!(
+        logged(&policies),
+        [2, 1],
+        "two parts stand in the line ahead of a send"
+    );
+    drop(unsent);
+    let next = place();
+    assert_eq!(
+        logged(&policies),
+        [3, 1],
+        "a request given up books its part no more"
+    );
+    drop(next);
 }

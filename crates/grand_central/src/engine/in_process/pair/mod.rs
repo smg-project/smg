@@ -2104,9 +2104,10 @@ fn issue_decode_caught(
 /// later words are: to the stages that stood under that document. Under a
 /// document one of whose admissions keeps a booking every lease comes
 /// here. The issue behind that document's own lease is told as ever, and
-/// where it issues the side, the pair's booking ends on the decodes'
-/// lines ([`hold::decode_taken`]): a count of sends took the decode at
-/// that issue.
+/// where it issues a side its stages hear of, the pair's booking ends on
+/// the decodes' lines ([`hold::decode_taken`]): a count of sends took
+/// the decode at that issue. A side its sessions rule keeps from the
+/// profile books on to its send ([`hold::decode_kept`]).
 ///
 /// Out of line and cold: a decode call under a document that keeps no
 /// booking, behind that document's lease, runs none of it. The issue is
@@ -2134,7 +2135,15 @@ fn issue_decode_apart(
     let engine = Holding(document.spec.engine());
     let issued = issue_decode_caught(own, engine, facts, decision, lease);
     if issued.is_some() {
-        hold::decode_taken(own, first, lease);
+        // A count of sends took the decode at this issue where its stages
+        // hear of it. One its sessions rule keeps from the profile is
+        // counted at its send, by the admissions' own count: its part
+        // books on to that send.
+        if lease_events::stages_hear(decision, Side::Decode) {
+            hold::decode_taken(own, first, lease);
+        } else {
+            hold::decode_kept(own, first, lease);
+        }
     }
     issued
 }

@@ -542,6 +542,40 @@ fn the_frame_states_no_source_of_its_session_key() {
     assert!(!request.session_key_from_rid);
 }
 
+/// A plugin's frame states no place of its request on a ring, though the
+/// plugin is shown the key the place is hashed from: the list is a host's
+/// to its controller, and a plugin is lent no ring.
+#[test]
+fn the_frame_states_no_place_on_a_ring() {
+    use crate::{
+        document::spec::Needs,
+        engine::view::{Identity, PoolFacts, RequestFacts},
+        plugins::shared::config::{Exposure, Reveal},
+    };
+
+    let places = [0xf73b_ad05_1bc2_1359];
+    let facts = RequestFacts {
+        session_key: Identity::plain("session-a"),
+        ring_positions: &places,
+        ..RequestFacts::default()
+    };
+    let exposure = Exposure {
+        session_key: Reveal::Plain,
+        ..Exposure::default()
+    };
+    let frame = super::decide(
+        1,
+        &facts,
+        &[],
+        &PoolFacts::default(),
+        &exposure,
+        Needs::default(),
+    );
+    let request = frame.request.expect("the frame's request");
+    assert!(request.session_key.is_some(), "the plugin is shown the key");
+    assert!(request.ring_positions.is_empty());
+}
+
 /// The frame carries each candidate's count of the request's session
 /// key, the row's own: a sessions rule's cap reads it there.
 #[test]
