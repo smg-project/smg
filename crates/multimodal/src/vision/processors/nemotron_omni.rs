@@ -742,7 +742,8 @@ impl NemotronOmniProcessor {
     }
 
     /// [`Self::resized`] into the storage of `buf`: its values are dropped and
-    /// its capacity kept.
+    /// its capacity kept. The fallback with no weights allocates its own
+    /// output and drops `buf`.
     fn resized_into(
         raw: &[u8],
         (width, height): (usize, usize),
