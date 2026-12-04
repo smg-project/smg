@@ -255,6 +255,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 
 - A canary profile with a hash ring place of its own, on a side of a `pd-pair` or an `epd` binding or in a document that matches on a fact of the request.
   So is one under a host that lends its ring and makes its own requests: such a host states a request one list of places, by the word of its binding's own profile.
+  So is one under the standalone service: a frame states one list of places too, until a frame can state the canary profile's.
   The validator refuses each by the canary's path.
   A `single` binding's canary takes such a profile under a host that lends no ring, and under one that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), as an SMG gateway does.
   A request the canary takes then stands on the lent ring by the canary profile's place, and every other request by the binding's own.

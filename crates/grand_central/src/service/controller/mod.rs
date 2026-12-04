@@ -456,12 +456,16 @@ impl Controller {
     /// whose frame states its place, and a frame may state none: that
     /// request is placed by the stage's own ring, which counts in blocks.
     /// So the validator holds through it each prefix depth to the view's
-    /// blocks. It takes through it a `single` binding's canary whose
-    /// profile reads a ring by a place of its own, as over a catalog that
-    /// lends no ring. A frame states one list of places, by the word of
-    /// the binding's own profile. A request such a canary takes is decided
-    /// over that list, and by the stage's own ring where the frame states
-    /// none.
+    /// blocks.
+    ///
+    /// It says of itself that its requests are made of frames. A frame
+    /// states one list of ring places, by the word of the binding's own
+    /// profile, and none by a canary profile's. A request that a `single`
+    /// binding's canary takes would be decided over that list, and by the
+    /// stage's own ring where the frame states none. A host's own process
+    /// places it by the canary profile's own word, and may pick another
+    /// worker. So the validator refuses through it a canary whose profile
+    /// reads a ring by a place of its own.
     fn served_catalog(catalog: StageRegistry) -> StageRegistry {
         catalog
             .stating_tenants()
@@ -475,6 +479,7 @@ impl Controller {
             .reading_no_share()
             .reading_no_holders_by_profile()
             .lending_no_rings()
+            .stating_places_by_frames()
     }
 
     /// Validates the configuration, installs the process crypto provider,

@@ -139,6 +139,32 @@ fn a_frames_place_takes_the_worker_its_gateways_ring_gives_it() {
     );
 }
 
+/// Keyed frames that state no place spread over the replica's own ring:
+/// each key keeps one worker at every seed, and 32 keys take more than one
+/// of the three.
+#[test]
+fn keyed_frames_that_state_no_place_spread_over_the_replicas_own_ring() {
+    let (store, objects, singles) = ringed(RING);
+    let now = Instant::now();
+    // Which of the three the frame of `key` is sent to, at `seed`.
+    let sent = |key, seed: u64| {
+        let frame = keyed(frame_for(MODEL, 1, seed), key);
+        let named = first(&served(&store, &objects, frame, GATEWAY, (now, now), None));
+        let named = named.expect("a pick over a free pool");
+        let place = singles.iter().position(|&single| single == named);
+        place.expect("a worker of the three")
+    };
+    let mut owners = BTreeSet::new();
+    for key in 1..=32 {
+        let owner = sent(key, 1);
+        for seed in [2, 3] {
+            assert_eq!(sent(key, seed), owner, "key {key} at seed {seed}");
+        }
+        owners.insert(owner);
+    }
+    assert!(owners.len() > 1, "32 keys on one of three: {owners:?}");
+}
+
 /// The ring is its generation's. Where a place's owner leaves, the next
 /// generation's ring gives the place the next worker of its walk, as a
 /// gateway's own ring does with the owner gone.

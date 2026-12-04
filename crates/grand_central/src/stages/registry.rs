@@ -464,6 +464,10 @@ pub struct StageRegistry {
     /// a lent ring (`Self::stating_canary_places`, in a build with the
     /// `in-process` feature).
     states_canary_places: bool,
+    /// Whether the host's requests are made of frames, which state one
+    /// list of ring places (`Self::stating_places_by_frames`, in a build
+    /// with the `controller` feature).
+    states_places_by_frames: bool,
     /// Whether the host counts an admission's limits. The standalone
     /// controller does not yet: its count is one counter for every
     /// gateway, charged at the ask it decides, and it stands with the
@@ -574,6 +578,7 @@ impl StageRegistry {
             follows_first_decisions: false,
             reads_holders_by_profile: false,
             states_canary_places: false,
+            states_places_by_frames: false,
             counts_limits: true,
             reads_share: true,
             judge: None,
@@ -1076,7 +1081,10 @@ impl StageRegistry {
     /// takes it too over a catalog that lends no ring
     /// ([`Self::lending_rings`]), where each ring stage places by its own
     /// ring. Over a lender that does not say this word it refuses the
-    /// canary as not in this build, by its path.
+    /// canary as not in this build, by its path. So it does over the
+    /// standalone controller's catalog, which lends its ring to some
+    /// requests alone (`Self::stating_places_by_frames`, in a build with
+    /// the `controller` feature).
     #[cfg(feature = "in-process")]
     pub(crate) fn stating_canary_places(mut self) -> Self {
         self.states_canary_places = true;
@@ -1087,6 +1095,33 @@ impl StageRegistry {
     /// a lent ring.
     pub(crate) fn states_canary_places(&self) -> bool {
         self.states_canary_places
+    }
+
+    /// The catalog of a host whose requests are made of frames: the
+    /// standalone controller's, whatever catalog it was handed. A frame
+    /// states one list of ring places, by the word of its binding's own
+    /// profile, and the controller lends its ring to a request whose frame
+    /// states one. A request that the binding's canary takes is decided
+    /// over that list, and by the stage's own ring where the frame states
+    /// none. The placing calls state such a request the canary profile's
+    /// own places ([`Self::stating_canary_places`]), so a host's own
+    /// process may pick another worker for it.
+    ///
+    /// So the validator refuses over this catalog a canary whose profile
+    /// reads a hash ring by a place of its own, on a binding of one
+    /// profile, as not in this build and by its path. The call takes the
+    /// word of a canary's own places off with it: no frame states them.
+    #[cfg(feature = "controller")]
+    pub(crate) fn stating_places_by_frames(mut self) -> Self {
+        self.states_places_by_frames = true;
+        self.states_canary_places = false;
+        self
+    }
+
+    /// Whether the host's requests are made of frames, which state one
+    /// list of ring places.
+    pub(crate) fn states_places_by_frames(&self) -> bool {
+        self.states_places_by_frames
     }
 
     /// The catalog of a host that hands a pair's decode decided again the
@@ -1474,6 +1509,7 @@ impl fmt::Debug for StageRegistry {
             .field("follows_first_decisions", &self.follows_first_decisions)
             .field("reads_holders_by_profile", &self.reads_holders_by_profile)
             .field("states_canary_places", &self.states_canary_places)
+            .field("states_places_by_frames", &self.states_places_by_frames)
             .field("counts_limits", &self.counts_limits)
             .field("reads_share", &self.reads_share)
             .field("judged", &self.judge.is_some())
