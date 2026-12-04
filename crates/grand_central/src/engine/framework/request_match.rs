@@ -44,8 +44,8 @@
 use std::cell::Cell;
 
 use super::{
-    paired, profile_index, slot, Binding, ByModel, Engine, Entry, Marks, NamedBy, Plan, Profile,
-    RowTests, PAIR_SIDES, PHASES,
+    paired, profile_index, slot, Binding, ByModel, Engine, Entry, HeadPlaces, Marks, NamedBy, Plan,
+    Profile, RowTests, PAIR_SIDES, PHASES,
 };
 use crate::{
     document::spec::Needs,
@@ -595,6 +595,151 @@ impl<'a> BesideAPair<'a> {
         }
         sets
     }
+
+    /// The later, in the profiles' order, of two profiles that read a hash
+    /// ring by two rules for one model's requests: the first such profile,
+    /// by its place. `None` where no two stand so. `read` holds each
+    /// profile's word by its place ([`RingRead`]). `counted` holds, for
+    /// each binding, the profiles its requests can be decided or asked by
+    /// beside its canary's ([`CountedRings`]): its own and its shadow's, or
+    /// every profile where a request may name one
+    /// ([`Engine::allow_override`]). `canary` holds the places of each
+    /// binding's canary profiles.
+    ///
+    /// A host states a request's places on a lent ring by what it asks of
+    /// the request's model alone ([`Engine::asked_ring`]): the first
+    /// profile that reads a ring among the bindings the model's requests
+    /// can take. A request that another profile decides or asks is stated
+    /// the same places. So each two profiles that one binding's requests
+    /// reach, or two bindings' that share a request
+    /// ([`Self::share_a_request`]), read the ring alike
+    /// ([`RingRead::alike`]), or the validator refuses the later one.
+    ///
+    /// A binding's canary profile is not held against the binding's own
+    /// here. The canary's own check holds it to the place the binding's
+    /// profile states, by the canary's path ([`Engine::decides_a_share`]).
+    /// It is held against what another binding's requests reach.
+    ///
+    /// A profile that no binding reaches counts for no model. The
+    /// validator refuses a second such profile by its own rule, ahead of
+    /// this one.
+    ///
+    /// The walk asks two bindings at a time, as the checks above do, and
+    /// never two profiles over the bindings. What a binding's requests
+    /// reach is read down to the first two words among it
+    /// ([`TwoWords`]), and a binding that lets a request name its profile
+    /// reads the document's own two, found once. Two bindings are asked
+    /// whether they share a request once at the most: where their words
+    /// differ, and the later of the two profiles would stand ahead of the
+    /// one found so far.
+    pub(crate) fn second_ring(
+        &self,
+        read: &[Option<RingRead>],
+        counted: &[CountedRings],
+        canary: &[Vec<u16>],
+    ) -> Option<u16> {
+        // Each profile that reads a ring, in the profiles' order, with its
+        // word as a number: the place of the first profile that reads the
+        // ring alike, and its own place where none ahead does. `firsts`
+        // holds the document's words, each once.
+        let mut firsts: Vec<(u16, &RingRead)> = Vec::new();
+        let mut ring: Vec<(u16, u16)> = Vec::new();
+        for (at, word) in read.iter().enumerate() {
+            let (Ok(place), Some(word)) = (u16::try_from(at), word) else {
+                continue;
+            };
+            let known = firsts.iter().find(|(_, first)| word.alike(first));
+            let number = known.map_or(place, |&(first, _)| first);
+            if known.is_none() {
+                firsts.push((place, word));
+            }
+            ring.push((place, number));
+        }
+        // The profiles at `places` that read a ring, each with its number.
+        let numbered = |places: &[u16]| -> Vec<(u16, u16)> {
+            let found = |place: &u16| ring.binary_search_by_key(place, |&(at, _)| at).ok();
+            places.iter().filter_map(found).map(|at| ring[at]).collect()
+        };
+        // The document's own two words: what a binding whose request may
+        // name any profile reaches, beside its canary's and with them.
+        let every = TwoWords::in_order(&ring);
+        let words = |at: usize, with_canary: bool| match counted.get(at) {
+            Some(CountedRings::Every) => every,
+            Some(CountedRings::Named(places)) => {
+                let mut reached = numbered(places);
+                let canary = canary.get(at).filter(|_| with_canary);
+                reached.extend(numbered(canary.map_or(&[][..], Vec::as_slice)));
+                TwoWords::of(reached)
+            }
+            None => TwoWords::default(),
+        };
+        let count = self.bindings.len();
+        // Within one binding, beside its canary's: its second word.
+        let own = (0..count).filter_map(|at| words(at, false).second);
+        let mut later = own.map(|(place, _)| place).min();
+        // Over two bindings that share a request, their canaries' among
+        // what each reaches.
+        let all: Vec<TwoWords> = (0..count).map(|at| words(at, true)).collect();
+        let beside = |first: usize, second: usize| all[first].later_beside(&all[second]);
+        for first in 0..count {
+            let last = self.reach_of_a_request(first).min(count - 1);
+            for second in first + 1..=last {
+                let Some(found) = beside(first, second) else {
+                    continue;
+                };
+                let ahead = later.is_none_or(|later| found < later);
+                if ahead && self.share_a_request(first, second) {
+                    later = Some(found);
+                }
+            }
+        }
+        later
+    }
+}
+
+/// The first two words a list of profiles reads a hash ring by, in the
+/// order of the profiles' places: each as the first of its places in the
+/// list, with the word's number ([`BesideAPair::second_ring`]). The two
+/// answer for the whole list: the later of two profiles of two words, in
+/// one list or over two, stands among the first two words of each.
+#[derive(Clone, Copy, Default)]
+struct TwoWords {
+    first: Option<(u16, u16)>,
+    second: Option<(u16, u16)>,
+}
+
+impl TwoWords {
+    /// Over `reached`, each a profile's place with its word's number.
+    fn of(mut reached: Vec<(u16, u16)>) -> Self {
+        reached.sort_unstable();
+        Self::in_order(&reached)
+    }
+
+    /// [`Self::of`] over profiles in the order of their places.
+    fn in_order(reached: &[(u16, u16)]) -> Self {
+        let first = reached.first().copied();
+        let other = |(_, word): (u16, u16)| reached.iter().copied().find(|&(_, own)| own != word);
+        Self {
+            first,
+            second: first.and_then(other),
+        }
+    }
+
+    /// The later of two profiles of two words, one of this list and one of
+    /// `other`: of the pairs that stand so, the one whose later profile
+    /// stands first. `None` where the two lists read by one word, or
+    /// either holds no profile.
+    fn later_beside(&self, other: &Self) -> Option<u16> {
+        let ((own, word), (theirs, their_word)) = (self.first?, other.first?);
+        if word != their_word {
+            return Some(own.max(theirs));
+        }
+        // One first word in both: the second word of either stands beside
+        // the other list's first.
+        let mine = self.second.map(|(place, _)| place.max(theirs));
+        let yours = other.second.map(|(place, _)| place.max(own));
+        mine.into_iter().chain(yours).min()
+    }
 }
 
 /// For each of a document's bindings and each phase, the binding that
@@ -676,6 +821,65 @@ impl HoldersNamed {
             && self.by.held.same_test(other.by.held)
             && self.keyed == other.keyed
     }
+}
+
+/// How a profile reads a hash ring its request's caller lends, said ahead
+/// of the engine's build: by a request's heads cut under one rule, the
+/// engine's own word of it ([`HeadPlaces`]), or by the routing value's own
+/// text ([`Scorer::places_by_key_text`](super::Scorer::places_by_key_text)).
+///
+/// A request states its places on the ring once, where it is made, by
+/// what is asked of its model alone. So the profiles one model's requests
+/// can be decided or asked by read the ring alike ([`Self::alike`]), or
+/// the validator refuses the later of two
+/// ([`BesideAPair::second_ring`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RingRead {
+    /// Every scorer of the profile that reads a ring places by heads cut
+    /// by this one rule: its depth, and the view's boundaries.
+    Heads(u32, Box<[u32]>),
+    /// Every scorer of the profile that reads a ring places by the
+    /// routing value's own text: one place, whichever profile reads it.
+    Key,
+    /// No one statement is the profile's: two rules of heads, a head's
+    /// place beside the text's, or a ring read by another stage.
+    Apart,
+}
+
+impl RingRead {
+    /// The word of `profile`, a profile that reads a ring.
+    pub(crate) fn of(profile: &Profile) -> Self {
+        match HeadPlaces::of(profile) {
+            HeadPlaces::Rule(depth, boundaries) => Self::Heads(depth, boundaries),
+            HeadPlaces::Unread => Self::Apart,
+            HeadPlaces::Apart => {
+                let stages = profile.scorers.iter();
+                let mut rings = stages.filter(|stage| stage.scorer.needs().ring);
+                if rings.all(|stage| stage.scorer.places_by_key_text()) {
+                    Self::Key
+                } else {
+                    Self::Apart
+                }
+            }
+        }
+    }
+
+    /// Whether a request states one list of places for the two profiles:
+    /// both cut its heads by one rule, or both read its key's own text.
+    fn alike(&self, other: &Self) -> bool {
+        *self != Self::Apart && self == other
+    }
+}
+
+/// The profiles that read a ring among those one binding's requests can
+/// be decided or asked by beside its canary's
+/// ([`BesideAPair::second_ring`]).
+pub(crate) enum CountedRings {
+    /// The binding's own and its shadow's, by their places.
+    Named(Vec<u16>),
+    /// Every profile of the document: a request may name the one that
+    /// decides it ([`Engine::allow_override`]).
+    Every,
 }
 
 /// Which two of a document's bindings each take requests of one model
@@ -1245,13 +1449,15 @@ impl Engine {
     /// ([`Self::ring_profiles`]'s miss): the first profile that reads a
     /// ring among the bindings a request of the model can take
     /// ([`Self::takers`]), a pair's decode profile among them where the
-    /// pair is asked at its prefill. The validator leaves a document that
-    /// matches by a request one profile that reads a ring: whichever side
-    /// names it, it is the one answer, and no decode profile stands
-    /// beside it. One list of places is then both sides' of a pair. It is
-    /// the model's answer and no request's own: a request another of those
-    /// bindings takes is stated the same places, and its profile reads
-    /// none. Neither profile where none of those bindings reads a ring,
+    /// pair is asked at its prefill. The validator holds the profiles one
+    /// model's requests can be decided or asked by to read a ring alike
+    /// ([`BesideAPair::second_ring`]), a pair's two sides among them:
+    /// whichever side names the first, it is the one answer, and no decode
+    /// profile stands beside it. One list of places is then both sides' of
+    /// a pair. It is the model's answer and no request's own: a request
+    /// another of those bindings takes is stated the same places, and its
+    /// profile reads them by the same word or reads none. Neither profile
+    /// where none of those bindings reads a ring,
     /// under a document that states no request field, and for a model no
     /// binding names.
     ///

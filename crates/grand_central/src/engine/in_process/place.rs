@@ -1392,10 +1392,11 @@ impl<'r, 'a> Made<'r, 'a> {
     /// that places no head lends no ring, a request that has no head is
     /// lent none, and a request under any other profile lends none: its
     /// stage places by its own. For a model whose first binding asks a
-    /// fact of the request the word is the model's one profile that reads
+    /// fact of the request the word is the model's first profile that reads
     /// a ring ([`Engine::ring_profiles`](crate::engine::Engine::ring_profiles)):
     /// a request another profile decides is stated the same places, and
-    /// reads none of them. The lender is asked at the first making
+    /// reads them by the same word or none of them. The lender is asked
+    /// at the first making
     /// of one ask of the call, and a later making of that ask borrows
     /// what it answered. A call that asks again makes its request anew,
     /// and asks the lender again.

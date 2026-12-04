@@ -28,8 +28,8 @@ use crate::{
     engine::{
         decision::KEPT,
         framework::{
-            BesideAPair, Binding, CanaryBy, Engine, HeaderAsked, HoldersNamed, Plan, RequestMatch,
-            Tenant,
+            BesideAPair, Binding, CanaryBy, CountedRings, Engine, HeaderAsked, HoldersNamed, Plan,
+            RequestMatch, RingRead, Tenant,
         },
         sticky_sessions::{SessionRule, SessionSides},
         view::MAX_LOAD_REPORT_AGE_MS,
@@ -585,10 +585,10 @@ struct BindingContext<'a> {
     /// prompt by, by the profile's place, in a document a binding of which
     /// matches by a fact of the request. No word in every other document.
     holders: &'a [Option<HoldersNamed>],
-    /// The place of the one profile that reads a hash ring, in a document
-    /// a binding of which matches by a fact of the request. None in every
-    /// other document, and in one that holds no such profile.
-    ring: Option<u16>,
+    /// How each profile that reads a hash ring reads it, by the profile's
+    /// place, in a document a binding of which matches by a fact of the
+    /// request. No word in every other document.
+    rings: &'a [Option<RingRead>],
     /// Whether the host hands a pair's decode decided again the pair's
     /// first decision ([`StageRegistry::following_first_decisions`]).
     follows_first_decisions: bool,
@@ -831,6 +831,8 @@ const SHADOW_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
     "a shadow that reads who holds a prompt in a document that matches by a fact of the request";
 const SECOND_RING_BESIDE_A_REQUEST_MATCH: &str =
     "a second profile that reads a hash ring in a document that matches by a fact of the request";
+const SECOND_RING_RULE_BESIDE_A_REQUEST_MATCH: &str =
+    "a second profile that reads a hash ring by a rule of its own for one model's requests in a document that matches by a fact of the request";
 const SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
     "a second profile that reads who holds a prompt by rows of its own for one model's requests in a document that matches by a fact of the request";
 const SIDE_SHADOW_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
@@ -964,9 +966,11 @@ const SESSIONS_KEY_BY_REQUEST: &str = "a sessions key chosen by a fact of the re
 /// context), the binding's own and its canary's: no case of this build
 /// holds a canary's pair to the ring. On a binding that names no canary
 /// such a side is taken: what answers for the model's place on a lent
-/// ring names the document's one such profile on a side too
+/// ring names the model's first such profile on a side too
 /// ([`Engine::ring_profiles`]), and the side walks the ring from the
-/// place its request states. A profile a request names is
+/// place its request states. Two sides that read the ring read it alike,
+/// as any two profiles one model's requests reach
+/// ([`check_rings_alike`]). A profile a request names is
 /// taken on a binding of either plan: the document held for a name
 /// writes it on that one binding's two sides, and the bindings one
 /// model's requests can take may name a decode profile each. Beside a
@@ -1059,11 +1063,11 @@ fn note_beside_request_match(
     let Some(under) = under else {
         return;
     };
-    // Whether the profile of a name is the document's one that reads a
-    // hash ring.
+    // Whether the profile of a name reads a hash ring.
     let rings = |name: &str| {
-        cx.ring
-            .is_some_and(|ring| cx.profiles.get(name) == Some(&ring))
+        let place = cx.profiles.get(name).copied();
+        let read = place.and_then(|place| cx.rings.get(usize::from(place)));
+        read.is_some_and(Option::is_some)
     };
     // A side that reads the ring stands where the binding names no
     // canary.
@@ -1113,6 +1117,113 @@ fn note_beside_request_match(
     if let Some(lacks) = under.canary.filter(|_| b.canary.is_some()) {
         deferred.note(at.field("canary"), lacks);
     }
+}
+
+/// The profiles a request of a document can be decided or asked by, by
+/// name: each binding's own, its shadow's and its canary's
+/// ([`own_names`], [`canary_names`]). Every profile of the document, where
+/// a binding lets a request name the profile that decides it.
+struct Reached<'a> {
+    every: bool,
+    named: BTreeSet<&'a str>,
+}
+
+impl<'a> Reached<'a> {
+    /// What the requests of `bindings` reach.
+    fn by(bindings: &'a [BindingSpec]) -> Self {
+        let names = |binding: &'a BindingSpec| {
+            let mut names = own_names(binding);
+            names.extend(canary_names(binding));
+            names
+        };
+        let names_any = |binding: &BindingSpec| binding.profile_override == Override::Allowed;
+        Self {
+            every: bindings.iter().any(names_any),
+            named: bindings.iter().flat_map(names).collect(),
+        }
+    }
+
+    /// Whether a request can be decided or asked by the profile of `name`.
+    fn takes(&self, name: &str) -> bool {
+        self.every || self.named.contains(name)
+    }
+}
+
+/// The profiles a request of `binding` is decided or asked by beside its
+/// canary's, by name: the binding's own, by one name or by side, and its
+/// shadow's.
+fn own_names(binding: &BindingSpec) -> Vec<&str> {
+    let own = binding.profile.iter().chain(binding.profiles.values());
+    let mut names: Vec<&str> = own.map(String::as_str).collect();
+    match &binding.shadow {
+        Some(ShadowSpec::Profile(name)) => names.push(name),
+        Some(ShadowSpec::Sides(sides)) => names.extend(sides.values().map(String::as_str)),
+        None => {}
+    }
+    names
+}
+
+/// The profiles of `binding`'s canary, by name: its one profile, or its
+/// profiles by side.
+fn canary_names(binding: &BindingSpec) -> Vec<&str> {
+    let named = binding.canary.iter().flat_map(|canary| {
+        let one = Some(&canary.profile).filter(|name| !name.is_empty());
+        one.into_iter().chain(canary.profiles.values())
+    });
+    named.map(String::as_str).collect()
+}
+
+/// Holds the profiles one model's requests can be decided or asked by to
+/// read a hash ring alike ([`BesideAPair::second_ring`]): by a request's
+/// heads cut under one rule, or by the routing key's own text. A host
+/// states a request's places on a lent ring by what it asks of the
+/// request's model alone. A request that a second profile of another rule
+/// decided would read the first one's places. So the later of two such
+/// profiles in the names' order is refused, by its own path.
+///
+/// A binding's requests reach its own profile, its shadow's and its
+/// canary's, and every profile of the document where the binding lets a
+/// request name one. `rings` holds how each profile reads a ring, by its
+/// place, and `positions` each profile's place by its name. A document
+/// that holds no two profiles that read a ring is asked nothing here.
+///
+/// The validator asks it ahead of the other rules behind the bindings'
+/// build ([`check_holders_alike`], [`check_pairs_alike`]). A document that
+/// states this fault and one of theirs is refused for its ring profiles,
+/// as it was when the profiles' walk refused every second one.
+fn check_rings_alike(
+    document: &PolicySpec,
+    positions: &BTreeMap<&str, u16>,
+    beside: &BesideAPair<'_>,
+    rings: &[Option<RingRead>],
+) -> Result<(), SpecError> {
+    let reads = |at: &u16| rings.get(usize::from(*at)).is_some_and(Option::is_some);
+    if positions.values().copied().filter(reads).count() < 2 {
+        return Ok(());
+    }
+    let places = |names: Vec<&str>| -> Vec<u16> {
+        let named = names.into_iter();
+        let placed = named.filter_map(|name| positions.get(name).copied());
+        placed.filter(reads).collect()
+    };
+    let counted = |binding: &BindingSpec| {
+        if binding.profile_override == Override::Allowed {
+            CountedRings::Every
+        } else {
+            CountedRings::Named(places(own_names(binding)))
+        }
+    };
+    let counted: Vec<CountedRings> = document.bindings.iter().map(counted).collect();
+    let canary = |binding: &BindingSpec| places(canary_names(binding));
+    let canary: Vec<Vec<u16>> = document.bindings.iter().map(canary).collect();
+    let Some(later) = beside.second_ring(rings, &counted, &canary) else {
+        return Ok(());
+    };
+    let name = document.profiles.keys().nth(usize::from(later));
+    Err(SpecError::NotInBuild {
+        path: format!("profiles.{}", name.map_or("", String::as_str)),
+        what: SECOND_RING_RULE_BESIDE_A_REQUEST_MATCH,
+    })
 }
 
 /// Holds the bindings one request can be taken by to name one profile that
@@ -2269,10 +2380,17 @@ impl PolicySpec {
         };
         // What a host names the rows of each profile that reads who holds
         // a prompt by, by the profile's place, kept where a binding matches
-        // by a fact of the request. And the place of the one profile that
-        // reads a hash ring there.
+        // by a fact of the request. And how each profile that reads a hash
+        // ring reads it there, by the same place.
         let mut holders = Vec::new();
-        let mut ring = None;
+        let mut rings = Vec::new();
+        // The profiles a request of the document can be decided or asked
+        // by, by name: asked of a profile that reads a ring beside such a
+        // match, and read off the bindings there alone.
+        let reached = matches_requests.then(|| Reached::by(&self.bindings));
+        // Whether a profile that reads a ring stands ahead in the names'
+        // order, and whether one of those is reached by no request.
+        let (mut ring_ahead, mut lone_ahead) = (false, false);
         for (name, profile) in &self.profiles {
             let (built, by_key, asked) =
                 check_profile(name, profile, &self.view, from, &mut depth, |settings| {
@@ -2285,25 +2403,34 @@ impl PolicySpec {
             // whose profile reads a ring, on a pair's side too
             // ([`Engine::ring_profiles`]). So
             // beside a binding that matches by a fact of the request the
-            // document holds one profile that reads a ring: a second in
-            // the names' order is refused, bound or not. The one places
-            // by a request's heads, or by the routing key's own text. A
-            // key is read off the binding that takes the request, or is
-            // the one key the bindings of a request name alike: the place
+            // profiles one model's requests can be decided or asked by
+            // read the ring alike: by a request's heads cut under one
+            // rule, or by the routing key's own text. That check stands
+            // behind the bindings' build ([`check_rings_alike`]). A key
+            // is read off the binding that takes the request, or is the
+            // one key the bindings of a request name alike: the place
             // stated is that key's, whichever profile decides. A profile
-            // that reads who holds a prompt is kept there with the words
-            // the engine names its rows by, the two it is told behind its
-            // build among them: a pair's side names none, and the bindings
-            // one request can be taken by name one, or several that are
-            // named alike.
+            // that no request can be decided or asked by counts for no
+            // model. So a second profile that reads a ring is refused
+            // here, where it or one ahead of it in the names' order is
+            // such a profile. A profile that reads who holds a prompt is
+            // kept there with the words the engine names its rows by, the
+            // two it is told behind its build among them: a pair's side
+            // names none, and the bindings one request can be taken by
+            // name one, or several that are named alike.
             let reads = built.needs();
-            if matches_requests && reads.ring {
-                match ring.and(Some(SECOND_RING_BESIDE_A_REQUEST_MATCH)) {
-                    Some(what) => deferred.note(format!("profiles.{name}"), what),
-                    None => ring = u16::try_from(build.len()).ok(),
+            let read = (matches_requests && reads.ring).then(|| RingRead::of(&built));
+            if read.is_some() {
+                let lone = reached.as_ref().is_some_and(|reached| !reached.takes(name));
+                if ring_ahead && (lone || lone_ahead) {
+                    let path = format!("profiles.{name}");
+                    deferred.note(path, SECOND_RING_BESIDE_A_REQUEST_MATCH);
                 }
+                ring_ahead = true;
+                lone_ahead |= lone;
             }
             if matches_requests {
+                rings.push(read);
                 let named = || HoldersNamed::of(&built, within, by_key);
                 holders.push(reads.affinity.then(named));
             }
@@ -2397,7 +2524,7 @@ impl PolicySpec {
                 issues_session_ids: catalog.issues_session_ids(),
                 holds_labels: catalog.holds_labels(),
                 holders: &holders,
-                ring,
+                rings: &rings,
                 follows_first_decisions: catalog.follows_first_decisions(),
                 admissions: &self.admissions,
             };
@@ -2435,11 +2562,11 @@ impl PolicySpec {
         );
         // Each built binding stands at its place in the document, so each
         // rule reads a binding's fields off the document by that place.
-        // Each asks which two bindings one request can be taken by, the
-        // profiles that read who holds a prompt first. A host that reads
-        // holders by the profile keeps a table for each set of rows: no
-        // second such profile is refused, and the engine is told each
-        // profile's set behind its build.
+        // Each asks which two bindings one request can be taken by: the
+        // profiles that read a hash ring first, then those that read who
+        // holds a prompt. A host that reads holders by the profile keeps a
+        // table for each set of rows: no second such profile is refused,
+        // and the engine is told each profile's set behind its build.
         let mut apart = Vec::new();
         // Whether a fact of the request chooses a pair's decode profile:
         // the engine is told behind its build, and asks a pair's request
@@ -2460,6 +2587,10 @@ impl PolicySpec {
                 };
                 decodes_apart = [beside.decodes_apart(), beside.canary_decodes_apart(canarys)];
             }
+            // The profiles that read a ring are asked first, ahead of the
+            // rules below: a second such profile was refused where the
+            // profiles are walked, ahead of them all.
+            check_rings_alike(self, &positions, &beside, &rings)?;
             if catalog.reads_holders_by_profile() {
                 apart = beside.rows_apart(&holders);
             } else {

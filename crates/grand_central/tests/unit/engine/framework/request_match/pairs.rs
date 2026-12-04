@@ -1526,18 +1526,16 @@ fn a_pairs_shadow_word_is_its_requests_bindings() {
 /// name: seven of the ten, on either side and in any two. The pair is
 /// [`PolicySpec::pair_presets`]'s, its binding stated twice: ahead for the
 /// long prompts, then for every other request. A preset whose ring
-/// places by the routing key or by a prompt's heads is the one profile
-/// that reads a ring such a document holds, and a second is refused by
-/// its own path, whichever way each places. Its pair's binding names a
-/// routing key, which this catalog refuses first, by the key's path: the
-/// side that names the profile is refused behind it, and the case of a
-/// pair's side that reads a ring holds that refusal. The preset that
-/// reads who holds a prompt is refused by the side that names it. The
-/// `manual` preset's profile stands, and so does its sessions rule: the
-/// binding stated twice names one key.
+/// places by the routing key or by a prompt's heads stands on no side
+/// there: its pair's binding names a routing key, which this catalog
+/// refuses by the key's path, whether one side names such a preset or
+/// both. A side names each of the two profiles, so the profiles' walk
+/// refuses neither, and the side itself is taken where its binding names
+/// no canary. The preset that reads who holds a prompt is refused by the
+/// side that names it. The `manual` preset's profile stands, and so does
+/// its sessions rule: the binding stated twice names one key.
 #[test]
 fn seven_stock_presets_stand_on_a_pairs_side_beside_a_match() {
-    const SECOND: &str = "a second profile that reads a hash ring in a document that matches by a fact of the request";
     const KEY: &str = "a routing key in a document that matches by a fact of the request";
     const HELD: &str = "a pair's side whose profile reads who holds a prompt in a document that matches by a fact of the request";
     let stock = StageRegistry::builtin();
@@ -1567,16 +1565,14 @@ fn seven_stock_presets_stand_on_a_pairs_side_beside_a_match() {
             let document = serde_json::to_value(&spec).expect("the spec serializes");
             // The check walks the profiles by their names, the decode
             // side's first, and then the bindings, each by its sides in
-            // the same order. So a second profile that reads a ring is
-            // refused first, by its profile: the prefill side's, behind
-            // the decode side's. A binding's routing key is noted ahead of
-            // its sides, and the pair of either ring names one. Then the
-            // sides: two that read who holds a prompt are refused by the
-            // decode side.
+            // the same order. Two profiles that read a ring are each
+            // named by a side, so the walk refuses neither. A binding's
+            // routing key is noted ahead of its sides, and the pair of
+            // either ring names one: one such side or two, the key's path
+            // is refused first. Then the sides: two that read who holds a
+            // prompt are refused by the decode side.
             let ring = |preset: &str| by_key(preset) || by_heads(preset);
-            let expected = if ring(decode) && ring(prefill) {
-                Some(("profiles.prefill", SECOND))
-            } else if ring(decode) || ring(prefill) {
+            let expected = if ring(decode) || ring(prefill) {
                 Some(("bindings[0].routing_key", KEY))
             } else if holds(decode) {
                 Some(("bindings[0].profiles.decode", HELD))

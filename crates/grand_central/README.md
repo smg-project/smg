@@ -238,7 +238,11 @@ It still calls the policy spec "the policy document".
 
 - An SMG gateway that presents a certificate of its own to a standalone service.
 
-- A match on a prompt size, a header, a tenant or a priority beside a target source in a routing key or a second `consistent-hash` profile.
+- A match on a prompt size, a header, a tenant or a priority beside a target source in a routing key.
+
+- Such a match beside a second `consistent-hash` profile of another rule for one model's requests.
+
+- Such a match beside a second `consistent-hash` profile that no binding names, in a spec where no binding says `override: allowed`.
 
 - Such a match beside a shadow profile with `prefix-affinity` or `warmup-slice`.
 
@@ -256,7 +260,7 @@ It still calls the policy spec "the policy document".
 
 - A shadow on an `epd` binding beside such a match, and a `pd-pair` side's shadow with `consistent-hash` there.
 
-- The `consistent-hash` profile on a side of a `pd-pair` binding that names a canary, beside such a match.
+- A `consistent-hash` profile on a side of a `pd-pair` binding that names a canary, beside such a match.
 
 - An admission's `mode: enforce` and a limit that is on in the standalone service, which runs an admission's lines under `log-only`: [the admission step](docs/admission.md) is the design.
 
