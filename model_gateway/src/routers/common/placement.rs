@@ -1306,6 +1306,19 @@ impl Asking {
             engine, under, model_id, snapshot, pool, wire, inputs, stated,
         )
     }
+
+    /// The gateway's own placer by the engine this asking holds: the
+    /// placer it was made of ([`OwnPlacer::decider`]). The regular HTTP
+    /// routes place their controller's answer by it
+    /// ([`OwnPlacer::select_single_of`], and for a realtime session's
+    /// set-up [`OwnPlacer::select_single_uncounted`]), so the engine that
+    /// places is the one that asked, and the selection built there holds
+    /// no classic arm.
+    /// The gRPC stage reads its placer and its asking in one function, and
+    /// hands that placer to its one selection.
+    pub(crate) fn placer(&self) -> OwnPlacer {
+        OwnPlacer(Some(self.engine))
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -1333,6 +1346,11 @@ impl Asking {
         _: &PlacementInputs<'_>,
         _: Stated,
     ) -> Ask<'_> {
+        match self.0 {}
+    }
+
+    /// Never called: no controller is asked.
+    pub(crate) fn placer(&self) -> OwnPlacer {
         match self.0 {}
     }
 }

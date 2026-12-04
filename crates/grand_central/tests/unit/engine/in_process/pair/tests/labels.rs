@@ -391,6 +391,77 @@ fn a_labelled_pairs_number_counts_the_decodes_its_labels_leave_out() {
     }
 }
 
+/// A labelled pair's number counts the decodes its host states where the
+/// binding's sessions rule places the decode side too. The engine runs
+/// such a side over the single plan's buffers, the decode side's swapped
+/// in for the run, and the places its number counts go with them. A
+/// request with a session key goes to the decode its number reaches where
+/// that decode carries the labels, by the rule's own run, at its first
+/// decision and at its decode decided again. A number that reaches a
+/// decode the labels leave out is shed under the number's name.
+#[test]
+fn a_labelled_pairs_number_counts_its_decodes_where_its_rule_places_the_decode_side() {
+    use crate::document::spec::Assignment;
+
+    let pair = PolicySpec::pair_presets("round_robin", "round_robin");
+    let mut document = pair.expect("the pair presets");
+    let manual = PolicySpec::preset("manual").expect("a built-in preset");
+    document.view.headers.clone_from(&manual.view.headers);
+    let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
+    (rule.assignment, rule.inflight_cap) = (Assignment::Delegate, u16::MAX);
+    rule.sides = Some(vec!["decode".to_owned()]);
+    let rest = document.bindings[0].clone();
+    let mut ruled = rest.clone();
+    ruled.matcher.model = MODEL.into();
+    ruled.matcher.labels = vec!["tier=gold".into()];
+    ruled.sessions = Some(rule);
+    document.bindings = vec![ruled, rest];
+    // Prefill 1 carries the label, and decodes 1 and 2.
+    let carries: [&[bool]; 2] = [&[false, true], &[false, true, true, false]];
+    let host = carrying(applied(document), carries);
+    let held = prefill_alone(worker_id(host.prefills[1].as_ref()));
+    let missed = (
+        (ShedReason::NoEndpoints, "target-worker"),
+        Some(PairSide::Decode),
+    );
+    // The decodes' host lends every decode.
+    let places = [None, Some(&[0, 1, 2, 3][..])];
+    for number in 0..4_u32 {
+        let numbered = Constraints {
+            target_worker: Some(number),
+            ..Constraints::default()
+        };
+        // A key of its own a number: no other number's pin stands for it.
+        let stated = RequestFacts {
+            session_key: Identity {
+                hash: 77 + u64::from(number),
+                plain: None,
+            },
+            ..facts()
+        };
+        let first = host.decide_stated(&OPEN, (stated, None), numbered, places, UNMASKED);
+        let again = host.decide_stated(&OPEN, (stated, Some(&held)), numbered, places, UNMASKED);
+        match number {
+            1 | 2 => {
+                let decode = number as usize;
+                assert_eq!(host.picked(&first), (1, decode), "{number}");
+                assert_eq!(host.picked(&again).1, decode, "{number}, again");
+                // The rule's run placed the side: its verdict rides the pair.
+                for decision in [&first, &again] {
+                    let pick = decision.pick().expect("a pick");
+                    let pair = pick.targets.first().and_then(|first| first.pair);
+                    let verdict = pair.expect("a pair").decode_verdict;
+                    assert_ne!(verdict, DecodeVerdict::NONE, "{number}");
+                }
+            }
+            _ => {
+                assert_eq!(shed_on(&first), missed, "{number}");
+                assert_eq!(shed_on(&again), missed, "{number}, again");
+            }
+        }
+    }
+}
+
 /// What answers ahead of a labelled pair's number. A side its labels leave
 /// nobody sheds the pair under the labels' name, as it sheds a pair that
 /// names no decode. A number beside no places is declined under the

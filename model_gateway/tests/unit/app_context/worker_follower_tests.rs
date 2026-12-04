@@ -1713,9 +1713,8 @@ async fn placing(app: &AppContext) -> Placing {
 async fn placing_stating(app: &AppContext, stated: Stated) -> Option<Placing> {
     let (workers, policies) = (&app.worker_registry, &app.policy_registry);
     let (pool, inputs) = (RoutingPool::HttpRegular, PlacementInputs::default());
-    let own = placement::OwnPlacer(policies.engine());
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-    let placed = match own.decider(policies) {
+    let placed = match placement::OwnPlacer(policies.engine()).decider(policies) {
         placement::Decider::Here(own) => metrics::with_local_recorder(&recorder, || {
             own.select_single(workers, policies, MODEL, pool, None, inputs, move || stated)
         }),
@@ -1725,7 +1724,7 @@ async fn placing_stating(app: &AppContext, stated: Stated) -> Option<Placing> {
             let snapshot = workers.get_routing_snapshot(MODEL);
             let stated = move || stated;
             let place = || {
-                own.select_single_of(
+                asking.placer().select_single_of(
                     workers, policies, MODEL, &snapshot, pool, None, inputs, stated, answer,
                 )
             };
