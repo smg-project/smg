@@ -8,7 +8,7 @@ use std::{cell::Cell, collections::HashMap, fs};
 use serde_json::json;
 use tempfile::TempDir;
 
-use super::super::sanitized::{next_mark, seams_of};
+use super::super::sanitized::{next_mark, seams_of, Found, MarkWalk};
 use crate::{
     chat_template::ChatTemplateParams,
     traits::{Decoder as _, Encoder as _, PromptEncoding, Tokenizer as _},
@@ -375,6 +375,25 @@ fn a_spelling_whole_between_its_marks_reads_as_text_in_a_cut_string() {
     assert_eq!(render(&set_later, SPELLED), read);
 }
 
+/// A template that writes the text of the first message up to its first
+/// `>` and the `>` itself.
+const CUTS_BEHIND_A_TOKEN: &str = "<t>{{ messages[0]['content'].split('>')[0] ~ '>' }}";
+
+/// A template that cuts a string right behind a special token it spells
+/// cuts the close mark of that spelling away: the token reads as text all
+/// the same, and the token the template writes keeps its id. A text that
+/// spells no special token reads as without the switch.
+#[test]
+fn a_spelling_whose_close_mark_is_cut_reads_as_text() {
+    let on = checkpoint_of(CUTS_BEHIND_A_TOKEN, Some(true), false, true);
+    let off = checkpoint_of(CUTS_BEHIND_A_TOKEN, None, false, true);
+    let (text, ids, from_text) = render(&on, "<t>x");
+    assert_eq!(text, "<t><t>");
+    assert!(!from_text);
+    assert_eq!(ids, [&[3][..], &as_text(&on, "<t>")].concat());
+    assert_eq!(render(&on, "<t"), render(&off, "<t"));
+}
+
 /// [`TEMPLATE`] with every turn written by a macro an output calls.
 const WRITES_BY_A_MACRO: &str = "{% macro turn(message) %}{{ ('U' if message['role'] == 'user' else 'A') ~ '<t>' }}{{ message['content'] }}<e>{% endmacro %}{{ bos_token }}{% for message in messages %}{{ turn(message) }}{% endfor %}";
 
@@ -675,4 +694,48 @@ fn a_mark_kind_found_no_more_is_not_sought_again() {
         middle < 8 * small && large < 8 * middle,
         "bytes {small}, {middle} and {large} for 1,000, 4,000 and 16,000 marks"
     );
+}
+
+/// Whether the walk over `found`, the marks of a render in order, reads the
+/// special token `id` at `token` as a spelling of the request, `spelled` the
+/// id of each spelling by its number.
+fn walks(found: &[Found<'_>], spelled: &[u32], token: std::ops::Range<usize>, id: u32) -> bool {
+    MarkWalk::new(found, spelled).spells(&token, id)
+}
+
+fn mark(at: usize, open: bool, number: &str) -> Found<'_> {
+    Found { at, open, number }
+}
+
+/// An open mark whose close mark is lost reads the token of its own
+/// spelling right behind it as text; a close mark whose open mark is lost
+/// reads nothing, nor does a lone mark beside no token of its spelling.
+#[test]
+fn a_lone_open_mark_reads_the_token_of_its_spelling_behind_it_as_text() {
+    // Spelling 0 spelled the token of id 3, spelling 1 the token of id 4.
+    let spelled = [3, 4];
+    assert!(walks(&[mark(2, true, "0000")], &spelled, 2..5, 3));
+    assert!(!walks(&[mark(5, false, "0000")], &spelled, 2..5, 3));
+    assert!(!walks(&[mark(2, true, "0001")], &spelled, 2..5, 3));
+    assert!(!walks(&[mark(1, true, "0000")], &spelled, 2..5, 3));
+    assert!(!walks(
+        &[mark(2, true, "0000"), mark(9, false, "0000")],
+        &spelled,
+        2..5,
+        3
+    ));
+}
+
+/// Where a piece spells a token that overlaps one two pieces glue, the
+/// marks of the two spellings interleave inside the glued token: the open
+/// and the close mark of its number at its two ends read it as text.
+#[test]
+fn the_marks_inside_a_token_leave_the_pair_at_its_ends() {
+    let found = [
+        mark(1, true, "0000"),
+        mark(4, true, "0001"),
+        mark(5, false, "0000"),
+        mark(8, false, "0001"),
+    ];
+    assert!(walks(&found, &[3, 3], 1..5, 3));
 }

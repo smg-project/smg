@@ -18,8 +18,10 @@ use crate::native::AddedTokens;
 const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 /// The length of the drawn part of a mark.
 const DRAWN: usize = 16;
-/// The length of the number of its string that follows the drawn part.
+/// The length of the number of its spelling that follows the drawn part.
 const NUMBER: usize = 4;
+/// How many numbers there are: the count of spellings wraps past them.
+const NUMBERS: usize = 36usize.pow(NUMBER as u32);
 
 /// What a checkpoint whose configuration sets `sanitize_control_tokens`
 /// reads in a prompt (see `EncoderCore::sanitized`).
@@ -93,11 +95,11 @@ impl Sanitized {
 
     /// `value` with each special token a string (a key of a map included)
     /// spells between the two marks of this process, each followed by the
-    /// number of that string (`next`, counted up for every string that
-    /// spells one), and each one neighbouring pieces spell together (see
-    /// [`Self::glued`]) from the open mark in its first piece to the close
-    /// mark in its last, with a number of its own; the id of each such token
-    /// goes to `spelled`.
+    /// number of that spelling (`next`, counted up for every spelling), and
+    /// each one neighbouring pieces spell together (see [`Self::glued`])
+    /// from the open mark in its first piece to the close mark in its last,
+    /// with a number of its own; the id of each such token goes to
+    /// `spelled`, at the index of its number.
     pub(super) fn marked(&self, value: &Value, next: &mut usize, spelled: &mut Vec<u32>) -> Value {
         match value {
             Value::String(text) => Value::String(self.marked_text(text, next, spelled)),
@@ -151,18 +153,17 @@ impl Sanitized {
             return text.to_owned();
         }
         let marks = Marks::of_process();
-        let number = number(*next);
-        *next += 1;
         let mut out = String::with_capacity(text.len() + 4 * (DRAWN + NUMBER));
         let mut at = 0;
         for (range, id) in tokens {
             spelled.push(id);
             out.push_str(&text[at..range.start]);
             out.push_str(&marks.open);
-            out.push_str(&number);
+            push_number(&mut out, *next);
             out.push_str(&text[range.clone()]);
             out.push_str(&marks.close);
-            out.push_str(&number);
+            push_number(&mut out, *next);
+            *next += 1;
             at = range.end;
         }
         out.push_str(&text[at..]);
@@ -276,17 +277,17 @@ impl Sanitized {
     /// prefill from `prefill_at` on: every special token the matcher finds
     /// there but a spelling of the request, which is one inside the prefill
     /// or one that stands in `marked` (the render of the request with its
-    /// strings [`Self::marked`]) right between the two marks of one string,
-    /// whatever else of that string the template cut (a token the template
-    /// writes there reads as text as well). `None` where no spelling of the
-    /// request is left: the flat encode reads every special token as the
+    /// strings [`Self::marked`], `spelled` the id of each spelling by its
+    /// number) as [`MarkWalk::spells`] reads it. `None` where no spelling of
+    /// the request is left: the flat encode reads every special token as the
     /// template's then. [`Parted`] where `marked` without its marks is not
-    /// that render (a mark cut, altered or lost): see
+    /// that render (a mark cut through or altered): see
     /// [`Self::parted_controls`].
     pub(super) fn controls(
         &self,
         text: &str,
         marked: Option<&str>,
+        spelled: &[u32],
         prefill_at: usize,
     ) -> Result<Option<Vec<Range<usize>>>, Parted> {
         let found = match marked {
@@ -299,30 +300,15 @@ impl Sanitized {
             }
             None => Vec::new(),
         };
-        // Whether the two marks of one string stand right at the token.
-        let mut next = 0;
-        let mut marked_at = |range: &Range<usize>| {
-            while found.get(next).is_some_and(|mark| mark.at < range.start) {
-                next += 1;
-            }
-            let mut open = None;
-            while let Some(mark) = found.get(next).filter(|mark| mark.at == range.start) {
-                open = Some(mark);
-                next += 1;
-            }
-            let close = found.get(next);
-            open.zip(close).is_some_and(|(open, close)| {
-                open.open && close.at == range.end && !close.open && close.number == open.number
-            })
-        };
+        let mut walk = MarkWalk::new(&found, spelled);
         let mut spelled_any = false;
         let controls = self
             .specials
-            .ranges(text)
-            .filter(|range| {
-                let request = range.start >= prefill_at || marked_at(range);
+            .tokens(text)
+            .filter_map(|(range, id)| {
+                let request = range.start >= prefill_at || walk.spells(&range, id);
                 spelled_any |= request;
-                !request
+                (!request).then_some(range)
             })
             .collect();
         Ok(spelled_any.then_some(controls))
@@ -399,11 +385,97 @@ fn piece(item: &Value) -> Option<&str> {
 }
 
 /// One mark in a marked render: where it stood in the render with the
-/// marks out, whether it opens, and the number of its string.
-struct Found<'a> {
-    at: usize,
-    open: bool,
-    number: &'a str,
+/// marks out, whether it opens, and the number of its spelling.
+pub(super) struct Found<'a> {
+    pub(super) at: usize,
+    pub(super) open: bool,
+    pub(super) number: &'a str,
+}
+
+/// The walk of `Sanitized::controls` over the marks of a marked render (in
+/// order), token by token in order: each mark is read at most twice.
+pub(super) struct MarkWalk<'a> {
+    found: &'a [Found<'a>],
+    /// The id of each spelling by its number.
+    spelled: &'a [u32],
+    next: usize,
+    /// Whether a close mark of each number stands in the render, read once
+    /// on first need.
+    closed: Option<Vec<bool>>,
+}
+
+impl<'a> MarkWalk<'a> {
+    pub(super) fn new(found: &'a [Found<'a>], spelled: &'a [u32]) -> Self {
+        Self {
+            found,
+            spelled,
+            next: 0,
+            closed: None,
+        }
+    }
+
+    /// Whether the special token `id` at `range`, the next in order, is a
+    /// spelling of the request: an open mark stands right at its start and
+    /// a close mark of its number right at its end, whatever else of that
+    /// string the template cut or wrote between them (a token the template
+    /// writes there reads as text as well); or an open mark whose number has
+    /// no close mark left in the render stands right at its start and that
+    /// number spelled `id` (the template cut the string behind it). A close
+    /// mark whose open is lost reads nothing: a template that writes a token
+    /// of its own right ahead of the rest of a string it cut there leaves
+    /// that render as well.
+    pub(super) fn spells(&mut self, range: &Range<usize>, id: u32) -> bool {
+        let found = self.found;
+        let mut next = self.next;
+        while found.get(next).is_some_and(|mark| mark.at < range.start) {
+            next += 1;
+        }
+        let first = next;
+        while found.get(next).is_some_and(|mark| mark.at == range.start) {
+            next += 1;
+        }
+        let starts = &found[first..next];
+        while found.get(next).is_some_and(|mark| mark.at < range.end) {
+            next += 1;
+        }
+        self.next = next;
+        let ends = &found[next..];
+        let ends = &ends[..ends.partition_point(|mark| mark.at == range.end)];
+        let whole = starts.last().filter(|open| open.open).is_some_and(|open| {
+            ends.iter()
+                .any(|close| !close.open && close.number == open.number)
+        });
+        whole
+            || starts.iter().any(|open| {
+                open.open && !self.closed(open.number) && self.spelled_as(open.number, id)
+            })
+    }
+
+    /// Whether a close mark of `number` stands in the render.
+    fn closed(&mut self, number: &str) -> bool {
+        let found = self.found;
+        let spelled = self.spelled.len();
+        let closed = self.closed.get_or_insert_with(|| {
+            let mut closed = vec![false; spelled.min(NUMBERS)];
+            for mark in found.iter().filter(|mark| !mark.open) {
+                if let Some(closed) = closed.get_mut(index(mark.number)) {
+                    *closed = true;
+                }
+            }
+            closed
+        });
+        closed.get(index(number)).copied().unwrap_or(true)
+    }
+
+    /// Whether a spelling of `number` spelled `id` (more than one where the
+    /// count wrapped past the numbers).
+    fn spelled_as(&self, number: &str, id: u32) -> bool {
+        self.spelled
+            .iter()
+            .skip(index(number))
+            .step_by(NUMBERS)
+            .any(|&spelled| spelled == id)
+    }
 }
 
 /// The two marks of this process: letters and digits drawn once, so that
@@ -477,12 +549,32 @@ fn draw() -> String {
     mark
 }
 
-/// The number of the `index`th string that spells a special token, in four
-/// letters and digits (the count wraps past them: two strings that share a
-/// number read as without the switch where either does).
+/// The number of the `index`th spelling of a special token, in four letters
+/// and digits (the count wraps past them: two spellings that share a number
+/// read as without the switch where either does).
 fn number(index: usize) -> String {
-    (0..NUMBER as u32)
-        .rev()
-        .map(|place| char::from(DIGITS[(index / 36usize.pow(place)) % 36]))
-        .collect()
+    let mut number = String::with_capacity(NUMBER);
+    push_number(&mut number, index);
+    number
+}
+
+/// [`number`] written at the end of `out`.
+fn push_number(out: &mut String, index: usize) {
+    out.extend(
+        (0..NUMBER as u32)
+            .rev()
+            .map(|place| char::from(DIGITS[(index / 36usize.pow(place)) % 36])),
+    );
+}
+
+/// The index below [`NUMBERS`] that `number`, a [`number`], stands for.
+fn index(number: &str) -> usize {
+    number.bytes().fold(0, |index, byte| {
+        let digit = match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'z' => byte - b'a' + 10,
+            _ => 0,
+        };
+        index * 36 + usize::from(digit)
+    })
 }

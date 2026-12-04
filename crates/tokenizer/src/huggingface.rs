@@ -840,8 +840,10 @@ impl EncoderCore {
     /// The ids of a prompt rendered by segments: each control segment as
     /// the id of its spelling, the plain text between two controls through
     /// the pre-tokenizer and the model as one text with no added token cut
-    /// out of it (the family's reference library encodes the plain regions
-    /// of a prompt the same way). A control spelling the vocabulary has no
+    /// out of it but, under `sanitize_control_tokens`, the added tokens that
+    /// are not special ([`Self::encode_plain`]; the family's reference
+    /// library encodes the plain regions of a prompt the same way). A
+    /// control spelling the vocabulary has no
     /// token for is text, joined with the plain text around it so that its
     /// pieces merge with their neighbours as the flat encode merged them.
     fn encode_segments(&self, segments: &[PromptSegment]) -> Result<Vec<u32>> {
@@ -2603,8 +2605,10 @@ impl HuggingFaceTokenizer {
         let controls = match &marked {
             Some(None) => Err(Parted),
             Some(Some((_, continued))) if *continued != continued_final_message => Err(Parted),
-            Some(Some((marked, _))) => sanitized.controls(&text, Some(marked), prefill_at),
-            None if prefill_spells => sanitized.controls(&text, None, prefill_at),
+            Some(Some((marked, _))) => {
+                sanitized.controls(&text, Some(marked), &spelled, prefill_at)
+            }
+            None if prefill_spells => sanitized.controls(&text, None, &spelled, prefill_at),
             None => Ok(None),
         };
         let controls = controls.unwrap_or_else(|Parted| {
