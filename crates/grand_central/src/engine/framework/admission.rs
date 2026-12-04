@@ -136,7 +136,7 @@ use crate::{
 };
 
 pub(crate) mod booked;
-mod edges;
+pub(crate) mod edges;
 
 pub(crate) use booked::{Hold, DECODES, FIRST};
 

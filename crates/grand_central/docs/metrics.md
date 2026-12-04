@@ -421,3 +421,5 @@ It says where a line crosses and where it clears, with the use and the limit.
 A request that finds a line at its limit leaves the telling to the next restate, within a second.
 A crossing that is gone at that restate leaves no line.
 A new spec's engine starts each line anew: it says again a line it finds crossed, and says no clearing of one the spec before left crossed.
+
+Under a spec that turns an admission on, the engine writes the step's close to the log once, with the requests the close refuses.

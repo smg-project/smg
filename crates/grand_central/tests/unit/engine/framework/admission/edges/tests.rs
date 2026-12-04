@@ -217,8 +217,8 @@ impl io::Write for Logged {
 }
 
 /// What `run` writes to the log, read through a subscriber of the case's
-/// own.
-fn logged(run: impl FnOnce()) -> String {
+/// own. The cases of the step's close read their line by it too.
+pub(crate) fn logged(run: impl FnOnce()) -> String {
     let lines = Logged::default();
     let writer = lines.clone();
     let subscriber = tracing_subscriber::fmt()
