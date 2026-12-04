@@ -41,10 +41,11 @@
 //! A pair's canary decides for its own binding alone too, at the pair's
 //! first decision. A decode decided again follows its pair for the
 //! canary's word, and reads the canary of the binding its own request
-//! finds. The document's check holds a model's pair bindings to one
-//! decode profile for such a pair, and a binding that names no canary to
-//! its own. The engine's two entries that hold no pair ask the canary of
-//! the binding their call's request finds.
+//! finds. A model's pair bindings may name a decode profile each, their
+//! canaries' and their own: such a pair runs the canary's of the binding
+//! it finds, and that binding's own where it names none. The engine's two
+//! entries that hold no pair ask the canary of the binding their call's
+//! request finds.
 //!
 //! **What this build decides.** A canary of a binding of one profile whose
 //! canary profile decides over what a decision of the binding's own

@@ -859,7 +859,7 @@ In this build a spec that states one of the four is refused where it also holds 
 |---|---|
 | A binding with a `routing_key`, in a host whose catalog does not say `keying_by_binding`. | `bindings[N].routing_key` |
 | A `routing_key` with a target source, in any host. | `bindings[N].routing_key.sources[M].target` |
-| A binding with `sessions` whose key another binding of the same requests does not name, in a host whose catalog does not say `keying_by_binding`. | `bindings[N].sessions` |
+| Two bindings of the same requests that do not name one key by `sessions`, in a host whose catalog does not say `keying_by_binding`. | `bindings[N].sessions`, the later binding's |
 | A binding whose `shadow` profile has `prefix-affinity` or `warmup-slice`. | `bindings[N].shadow` |
 | A second profile with `consistent-hash` that reads the ring by another rule for one model's requests: another `prefix_tokens`, or the routing key beside a prefix. | `profiles.NAME`, the later name |
 | A second profile with `consistent-hash` that no binding names, in a spec where no binding says `override: allowed`. | `profiles.NAME`, the later name |
@@ -989,8 +989,8 @@ Both pick their decode by `decode`.
 - So such bindings differ in what `match` asks of a request, in their labels, in their profiles and in `sessions`, and `pd-pair` bindings in their canaries.
   No fact of a request chooses an `overload` block yet.
 
-- A fact of a request can choose a pair's decode profile under either plan, between two bindings that name no canary.
-  Two `pd-pair` bindings name the same `profiles.decode` where one of them names a `canary`.
+- A fact of a request can choose a pair's decode profile under either plan, beside a `canary` too.
+  The canaries of two such `pd-pair` bindings may name a decode profile each too: [a canary profile](#a-canary-profile) has the rule.
 
 - A decode picked after its prefill runs the decode profile of the binding its call's request takes, under the spec then in force.
   Where no binding takes that request, the first binding that names the model decides it.
@@ -1025,12 +1025,10 @@ In this build such a spec is refused where it holds one of these:
 |---|---|
 | A side of either plan whose profile holds `prefix-affinity` or `warmup-slice`. | `bindings[N].profiles.prefill`, `bindings[N].profiles.decode` or `bindings[N].profiles.encode` |
 | A side of either plan whose profile holds `consistent-hash`, where its binding names a `canary`, or such a side of that `canary`. | `bindings[N].profiles.prefill`, `bindings[N].profiles.decode` or `bindings[N].profiles.encode`, or the same side under `bindings[N].canary` |
-| A `pd-pair` binding that says `override: allowed`, in a spec whose `pd-pair` bindings name a `canary`. | `bindings[N].override` |
 | A `pd-pair` or `epd` binding with a `routing_key`, in any host. | `bindings[N].routing_key` |
 | An `epd` binding with a `canary`, in any host. | `bindings[N].canary` |
 | A `pd-pair` or an `epd` side's `shadow` whose profile holds `prefix-affinity`, `warmup-slice` or `consistent-hash`, in any host. | `bindings[N].shadow.prefill` or `bindings[N].shadow.decode` |
 | Two bindings that can take one model's requests, under two plans. | `bindings[N].plan`, the later binding's |
-| Two such `pd-pair` bindings with two decode profiles, one of which names a `canary`. | `bindings[N].profiles.decode`, the later binding's |
 | Two such bindings with two `overload` blocks. | `bindings[N].overload`, the later binding's |
 
 Each refusal of two bindings also names the earlier binding, the one the field differs from.
@@ -1381,7 +1379,7 @@ In a host whose catalog says `StageRegistry::keying_by_binding` the bindings one
   For a model whose first binding matches on such a fact, `AppliedSpec::key_sources_for` answers the sources that model's bindings name alike, and none where they differ.
 
 - Over any other catalog such bindings name one key: the same headers in the same order, issuing an id alike, or none.
-  The validator refuses a rule whose key another of them does not name, by its path, `bindings[N].sessions`.
+  The validator refuses two that name two keys by the later one's path, `bindings[N].sessions`, naming the earlier.
   A host that keys by the model then reads that key.
 
 - A binding under `pd-pair` or `epd` states the rule there too, under such a host.
@@ -2038,8 +2036,9 @@ A canary can stand in a spec that [matches on a fact of the request](#what-a-mat
 
 - Such a pair's decode side is labelled by the decode profile of the canary of the binding its request takes.
 
-- Beside a canary two such bindings still name one `profiles.decode` of their own.
-  One that differs is refused at `profiles.decode`, with the binding it differs from.
+- Beside a canary two such bindings may name a `profiles.decode` each of their own too.
+  A canary's pair whose later decode finds a binding with no canary runs that binding's own decode profile.
+  The placement still names the decode profile of its first call.
 
 - The canaries differ freely in their profiles and in what they take.
 
@@ -2344,8 +2343,7 @@ The binding that takes the request says whether its name counts.
   Where one of them says the word, the engine tells its host every profile's needs for that model.
 
 - A `pd-pair` or an `epd` binding of such a spec can say the word: the named profile decides both sides of its pair.
-  A `pd-pair` binding cannot in a spec whose `pd-pair` bindings name a `canary`.
-  Such a spec is refused by `bindings[N].override`.
+  A `pd-pair` binding says it beside a pair's `canary` too: no canary draws a request that names another profile.
 
 **Limits.**
 

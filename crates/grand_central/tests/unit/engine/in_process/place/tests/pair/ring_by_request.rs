@@ -5,7 +5,9 @@
 //! profile for every pair of the model: the side that names the profile
 //! walks the ring its caller lends, and a side under another profile
 //! reads none of the places. A request may name the profile too, under a
-//! binding that lets it: the ring then places both of its sides.
+//! binding that lets it: the ring then places both of its sides. A pair
+//! another binding's canary took walks the ring where its decode is
+//! decided again under the binding that names the profile.
 
 use super::{
     super::{lent_ring_shadows::Walked, overriding::naming},
@@ -244,4 +246,58 @@ fn a_pair_that_names_the_ring_profile_is_placed_by_it_on_both_sides_beside_a_req
         assert_eq!(again, own, "{form}: one request, one pair");
         assert_eq!(walks(&ring), walked, "{form}: the lent ring stays unwalked");
     }
+}
+
+/// A prompt the first binding of [`by_ring`] takes, and one it leaves to
+/// the second.
+const LONG: &[u32] = &[7; 1024];
+const SHORT: &[u32] = &[7; 64];
+
+/// Beside another binding's canary a binding that names none reads the
+/// ring on its decode side: the rule is the binding's own. The short
+/// prompts' canary takes every pair of its binding and decides its decode
+/// by `turns`. Such a pair, decided again by a call that states a long
+/// prompt, runs the long prompts' own decode profile: it walks the lent
+/// ring and takes the ring's owner, though that worker holds two requests,
+/// as the later decode of a pair no canary took does. The placement keeps
+/// the label of its first decision.
+#[test]
+fn a_canarys_pair_decided_again_under_a_ring_binding_walks_the_lent_ring() {
+    let sides = r#""prefill":"turns","decode":"ring""#;
+    let mut document = by_ring("pd-pair", BY_HEADS, [sides, UNREAD], "");
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let canary = r#"{"profiles":{"decode":"turns"},"percent":100}"#;
+    document.bindings[1].canary = serde_json::from_str(canary).ok();
+    assert!(document.bindings[1].canary.is_some(), "{canary}");
+    let catalog = StageRegistry::builtin().following_first_decisions();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let engine = hosted(InProcess::new(spec.expect("a valid document")));
+    let lists = Lists::of(2, 2);
+    let classes = lists.every();
+    let ring = owned_by(&[&lists.decodes[1]]);
+    lists.decodes[1].increment_load();
+    lists.decodes[1].increment_load();
+    let lent: &dyn LentRing = &ring;
+    let sized = |tokens: &'static [u32]| PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(tokens),
+            ..Prompt::NONE
+        },
+        ring: Some(lent),
+        decode_again: true,
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    // The first call's prompt and the decode label it writes: the canary's
+    // for a short prompt, the ring's for a long one.
+    for (first, label) in [(SHORT, "turns"), (LONG, "ring")] {
+        let mut placement = engine.place(&sized(first)).expect("a placement");
+        assert_eq!(placement.decode_profile, Some(label));
+        placement.sent(Side::Prefill);
+        let walked = walks(&ring);
+        assert_eq!(placement.decode_again(&sized(LONG)), Ok(()), "{label}");
+        assert_eq!(lists.places(&placement).1, 1, "{label}: the ring's owner");
+        assert!(walks(&ring) > walked, "{label}: the later walks the ring");
+        assert_eq!(placement.decode_profile, Some(label), "{label}, again");
+    }
+    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }

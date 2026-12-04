@@ -316,9 +316,9 @@ async fn explain_names_the_binding_a_request_resolved_to_by_its_tenant_and_its_b
 /// A controller takes a sessions rule beside a match on a fact of the
 /// request: its catalog says that a request is keyed by its own binding,
 /// by its clients' word. The stock table says no such word: it takes the
-/// two rules of one key, and refuses two rules of two keys at the first
-/// rule's path, which the controller's catalog takes. A decision takes the
-/// key its frame states and
+/// two rules of one key, and refuses two rules of two keys by the later
+/// rule's path, with the place of the first binding. The controller's
+/// catalog takes them. A decision takes the key its frame states and
 /// derives none. So one session's frames under two bindings go to one
 /// worker, each under the binding its prompt's size resolved to, and a
 /// frame that states no key is decided by its binding's profile.
@@ -352,8 +352,9 @@ async fn a_controller_takes_a_sessions_rule_beside_a_match_and_pins_by_the_key_a
         .expect_err("the stock table does not say the word");
     assert_eq!(
         refused.to_string(),
-        "bindings[0].sessions: a sessions key chosen by a fact of the request is not in \
-         this build"
+        "bindings[1].sessions: a sessions key chosen by a fact of the request is not in \
+         this build: it differs from that of bindings[0], which takes requests of the same \
+         model"
     );
     stock
         .shared

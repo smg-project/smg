@@ -144,11 +144,12 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The standalone service refuses it at the later of the two bindings.
   Each refusal names the path of what stands beside the field.
 
-- Two session keys for the bindings one request can be taken by, under a host that reads a key's sources by the model.
+- Two session keys for the bindings one request can be taken by, under a host that reads a key's sources by the model: not planned.
+  `AppliedSpec::key_sources_of` serves such a document, and no host of this repository reads a key's sources by the model.
   The document matches on a fact of the request, and two such bindings state rules of different headers, or one alone issues an id (`issue_session_id`), or one of them states none.
   The engine takes that from a host whose stage catalog says it keys a request by the request's own binding: `StageRegistry::keying_by_binding`.
   Over any other catalog the validator holds such bindings to one key.
-  It refuses a rule whose key another of them does not name, by its path (`bindings[N].sessions`).
+  It refuses two that name two keys by the later binding's path (`bindings[N].sessions`), and names the earlier binding.
   `AppliedSpec::key_sources_for` then answers that one key by the model.
   An SMG gateway says the word, in the sum of the placing calls: `StageRegistry::asking_by_placing_calls`.
   The stock controller says it by its clients' word: a decision takes the key a client's frame states, and the controller derives none.
@@ -186,19 +187,22 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   `match.tenant` and `match.priority` need a host that states the fact, as on a binding of one profile.
   The stock controller states both.
 
-- `override: allowed` on a `pd-pair` binding of such a document where a `pd-pair` binding of the document names a canary.
-  A side of either plan whose profile reads who holds a prompt is refused there too, the encode side among them.
-  So is a side whose profile reads a hash ring where its binding names a canary, the canary's sides among them.
+- A side of a `pd-pair` or an `epd` binding of such a document whose profile reads who holds a prompt, the encode side among them.
+  A side whose profile reads a hash ring is refused there too where its binding names a canary, the canary's sides among them.
   Each refusal names its path.
 
-- A decode profile chosen by a fact of the request beside a canary.
+- A plan chosen by a fact of the request.
   The bindings that can take one model's requests state one plan.
   Under `pd-pair` or `epd` they state one `overload` block.
-  Two `pd-pair` bindings one of which names a canary state one decode profile.
   One that differs is refused by that field's path, with the binding it differs from.
   The canaries of such bindings may name a decode profile each: a later decode of a canary's pair runs the canary's of the binding its own call's request finds.
+  Where that binding names no canary, the pair runs the binding's own decode profile.
   Such bindings can differ in the rest of `match`, in the prefill profile, in the encode profile and in `sessions`.
-  Two bindings of either plan that name no canary may name a decode profile each: each of a pair's decisions runs the decode profile of its request's own binding.
+  Two bindings of either plan may name a decode profile each, beside a canary too: each of a pair's decisions runs the decode profile of its request's own binding.
+
+- An `overload` block chosen by a fact of the request: not planned.
+  A host builds its workers with one default set of thresholds, so a document's bindings say the block's switch once.
+  An SMG gateway's routes read one shed word for the process, and its start refuses a document whose bindings differ on either word.
 
 - A binding that matches on a tenant or a priority band (`match.tenant`, `match.priority`) under a host that states no such fact.
   The engine takes each field from a host whose stage catalog says it states that fact: `StageRegistry::stating_tenants` and `StageRegistry::stating_priorities`.

@@ -263,11 +263,9 @@ fn what_is_not_built_on_an_epd_binding_beside_a_match_is_refused_by_its_path() {
         let plain = rest(profiles, allowed);
         assert!(document(&plain).validate_in(&naming, &[]).is_ok());
 
-        // A pair's canary refuses the word on a pair's binding, where a
-        // model's pair bindings name one decode profile. It refuses none
-        // on an `epd` binding: no request of an `epd` binding can be taken
-        // by a binding that names a canary. Here the canary is another
-        // model's.
+        // A pair's canary refuses the word on no binding of either plan.
+        // No request of an `epd` binding can be taken by a binding that
+        // names a canary: here the canary is another model's.
         let follows = StageRegistry::builtin()
             .naming_profiles()
             .following_first_decisions();
@@ -290,8 +288,8 @@ fn what_is_not_built_on_an_epd_binding_beside_a_match_is_refused_by_its_path() {
 /// binding its request takes. A host that says the sum of the placing
 /// calls says that word, and takes the rule alike. The stock catalog
 /// holds the model's `epd` bindings to one key, as it holds a pair's: it
-/// refuses a rule one of them states alone, by its path, and takes the
-/// rule both state.
+/// refuses a rule one of them states alone, by the later binding's rule
+/// and with the place of the earlier one, and takes the rule both state.
 ///
 /// An `epd` binding's canary stays refused beside a match, by the
 /// canary's path and in words that name the plan: a host
@@ -317,18 +315,13 @@ fn an_epd_bindings_sessions_rule_stands_beside_a_match_and_its_canary_stays_refu
     alike.view.headers = vec!["x-tier".to_owned()];
     let validated = alike.validate_in(&stock, &[]);
     assert!(validated.is_ok(), "{both}: {:?}", validated.err());
-    for (bindings, path) in [
-        (
-            format!(
-                r#"{{{SIZED},{EPD},"sessions":{{"sticky_header":"x-tier"}}}},{}"#,
-                rest(profiles, "")
-            ),
-            "bindings[0].sessions",
+    // The rule on the binding that asks, and on the one behind it.
+    for bindings in [
+        format!(
+            r#"{{{SIZED},{EPD},"sessions":{{"sticky_header":"x-tier"}}}},{}"#,
+            rest(profiles, "")
         ),
-        (
-            format!("{{{SIZED},{EPD}}},{}", rest(profiles, SESSIONS)),
-            "bindings[1].sessions",
-        ),
+        format!("{{{SIZED},{EPD}}},{}", rest(profiles, SESSIONS)),
     ] {
         let headed = || {
             let mut document = document(&bindings);
@@ -338,8 +331,8 @@ fn an_epd_bindings_sessions_rule_stands_beside_a_match_and_its_canary_stays_refu
         let validated = headed().validate_in(&by_binding, &[]);
         assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
         assert_eq!(
-            lacks(refusal(&bindings, &stock)),
-            (path.to_owned(), ONE_KEY),
+            refusal(&bindings, &stock),
+            differs("bindings[1].sessions", ONE_KEY, 0),
             "{bindings}"
         );
         // A host that asks by the placing calls alone says that word in

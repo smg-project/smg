@@ -280,7 +280,7 @@ It looks only under a document a binding of which says the word: under any other
 The decision finds the same binding again under the held document: the two documents differ in that binding's profile alone, and no field of a match reads a word a profile makes.
 A `pd-pair` binding or an `epd` binding of such a document can say the word too.
 A held document writes the name on that one binding's two sides, and the bindings one model's requests can take may name a decode profile each.
-Beside a pair's canary those bindings name one decode profile, so the validator refuses the word on a pair's binding of a document whose pair bindings name a canary.
+Beside a pair's canary the word stands too: a held document writes no canary on its binding, so no canary draws a request that names another profile.
 A sessions rule that says `issue_session_id` has a request that brings no key issued one.
 The id is one more source of the binding's key, read behind its own under a name no request header bears: `ISSUED_SESSION`, a colon and the header the id comes back under, as in `:session:x-session-id`.
 An issued key names that source.
@@ -322,7 +322,7 @@ The document's check holds the bindings one model's requests can take to one pla
 Under a plan of several sides it holds them to one overload block too.
 A binding that differs is refused by the differing field's path, with the binding it differs from.
 
-Under either plan the decode profiles of two bindings that name no canary may differ.
+Under either plan the decode profiles of two bindings may differ, beside a canary too.
 Each of a pair's decisions runs the decode profile of its request's own binding.
 What a host asks of the model's decode side ahead of a request is answered for all of them: the union of what each one's decode profile reads (`Engine::needs_for`).
 So a decode worker's cache events are followed where one of those profiles reads the index, a prompt's overlap is made where one reads it, and the signal cells and the rows of vetoes are kept where one reads them.
@@ -352,7 +352,7 @@ A pair a canary took reads the canary of the binding its own request finds, and 
 The canaries of two such bindings may name a decode profile each: a later decode of such a pair runs the canary's profile of the binding its own call's request finds.
 A call that states the facts its pair's first decision read finds that decision's binding, and so the canary that took the pair.
 Such a pair's decode side is labelled by the decode profile of the canary of the binding its request takes.
-Beside a canary two such bindings still name one decode profile of their own.
+Beside a canary two such bindings may name a decode profile each of their own too.
 The engine's own two decode entries hold no pair: they find their binding by the later call's request and ask its canary again.
 
 A `pd-pair` binding's shadow stands beside such a field, by side, and so does an `epd` binding's.
@@ -368,10 +368,10 @@ Every host refuses these things beside such a field, on a binding of either plan
 They are a side that reads who holds a prompt and a routing key.
 A routing key is refused since no case of this build holds a pair's two decisions to one key read by its own binding's sources.
 An `epd` binding's `canary` is refused there too: no encode request's pair is decided under one beside such a field yet.
-A side whose profile reads the hash ring is refused there on a binding that names a canary, the binding's own side and its canary's: no case of this build holds a canary's pair to the ring.
-On a binding that names no canary such a side is taken: what answers the ring's question for such a model names the model's first such profile on a side too, a pair's decode side among them.
-`override: allowed` is refused there on a `pd-pair` binding of a document whose pair bindings name a canary.
-Elsewhere a binding of either plan takes it: the profile a request names decides both sides of its pair.
+A side whose profile reads the hash ring is refused there on a binding that names a canary, the binding's own side and its canary's: no case of this build holds a ring side on such a binding.
+On a binding that names no canary such a side is taken, beside another binding's canary too: what answers the ring's question for such a model names the model's first such profile on a side too, a pair's decode side among them.
+A pair that other canary took walks the ring where its decode is decided again under such a binding.
+`override: allowed` is taken there on a binding of either plan, beside a pair's canary too: the profile a request names decides both sides of its pair.
 
 A binding of either plan matches by a tenant or a band under a host that states that fact, as a binding of one profile does.
 A sessions rule stands on a binding of either plan: each of a pair's decisions reads the rule of the binding its request takes, and so does an encode request's pass.
@@ -5199,15 +5199,15 @@ It is bounded by the tree's size bound and the time between two eviction passes.
 
 - Bindings by a fact of the request: its prompt size, tenant, priority or a header (`match.prompt_tokens`, `match.tenant`, `match.priority`, `match.header`): built where the profiles one model's requests can be decided or asked by read a hash ring by one rule, a prompt's heads at one depth or the routing key, no second profile that reads a ring stands unnamed by every binding and by every request, no shadow names a profile that reads who holds a prompt, no routing key names a target source, and the profiles that read who holds a prompt for one model's requests are named the same rows, or read rows of their own in a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), which keeps a table of holders for each;
   built under the `pd-pair` plan and the `epd` plan too, by any of those fields in a host's own process and through a served controller, where the bindings one model's requests can take state one plan and one overload block, no side of the plan reads who holds a prompt, and a side reads a hash ring only where its binding names no canary;
-  two bindings of either plan that name no canary may name a decode profile each, two `epd` bindings may name an encode profile each, an `epd` binding may say `override: allowed`, and a `pd-pair` binding may say it in a document whose `pd-pair` bindings name no canary;
+  two bindings of either plan may name a decode profile each, beside a canary too, two `epd` bindings may name an encode profile each, and a binding of either plan may say `override: allowed`, a `pd-pair` binding beside a pair's canary too;
   two bindings of either plan may list labels of their own: each of a pair's decisions holds its sides to the labels of its request's own binding, and an encode request's holds its three lists to them;
-  a `pd-pair` binding's `canary` stands there, where those bindings name one decode profile of their own, and their canaries may name a decode profile each: a later decode of a canary's pair runs the canary's of the binding its own call's request finds;
+  a `pd-pair` binding's `canary` stands there, and the canaries of those bindings may name a decode profile each: a later decode of a canary's pair runs the canary's of the binding its own call's request finds;
   a `pd-pair` binding's shadow and an `epd` binding's stand there by side, in a host's own process and through a served controller, where no side's shadow reads who holds a prompt or a hash ring: each of a pair's decisions, an encode request's too, asks the shadows of its request's own binding;
-  not built: a routing key on a binding of such a plan there, a `canary` on an `epd` binding there, `override: allowed` on a `pd-pair` binding beside a pair's canary, and a decode profile chosen by the request beside a canary;
+  not built: a routing key on a binding of such a plan there, and a `canary` on an `epd` binding there;
   a document that states such a field beside one of those is refused as not in this build, by the path of what stands beside it;
   a sessions rule stands beside such a field on a binding of one profile, on one of the `pd-pair` plan and on one of the `epd` plan;
   over a catalog that says its host keys a request by the request's own binding (`StageRegistry::keying_by_binding`) the bindings one request can be taken by may name two keys, and a binding of one profile may state a routing key, where the key is read off the binding that takes the request, and a decode decided after its prefill and an encode request's pass find that binding too;
-  over any other catalog they name one key, which the read by the model answers (`AppliedSpec::key_sources_for`), a rule whose key another of them does not name is refused by its path, and so is a routing key;
+  over any other catalog they name one key, which the read by the model answers (`AppliedSpec::key_sources_for`), two of them that name two keys are refused by the later binding's `sessions` path, with the earlier binding's place, and a routing key by its own path;
   a shadow stands there on a binding of one profile, under every catalog, and decides behind the binding the request's decision finds;
   the gateway says the word in the sum of the placing calls (`StageRegistry::asking_by_placing_calls`), and the stock controller says it by its clients' word: a decision takes the key a client's frame states, and a client that reads a key's sources by the model states none for a model whose bindings name two keys and whose first binding asks such a fact, so no request of that model is pinned;
   `match.tenant` and `match.priority` are taken over a catalog that says its host states the fact: the stock controller says both, over what each client's frame states, and the gateway says the tenant and the band, with its priority scheduler on or off, of a single request, of a pair and of an encode request
@@ -5240,10 +5240,9 @@ It is bounded by the tree's size bound and the time between two eviction passes.
   `enforce` runs in a host that says it holds requests: a host that links the library, and an SMG gateway that follows no controller, whose routes keep a held request until its turn;
   a gateway under a controller refuses `enforce` at its `mode`, and the standalone service refuses it
 
-- A request that names its profile (`override: allowed`): built under every plan, in a document that matches on a fact of the request too, on a binding of either pair plan there, and on a `pd-pair` binding only where no `pd-pair` binding names a canary, for a host that links the library: it says that it hands names (`StageRegistry::naming_profiles`) and hands the engine one (`InProcess::place_overriding`);
+- A request that names its profile (`override: allowed`): built under every plan, in a document that matches on a fact of the request too, on a binding of either pair plan there, beside a pair's canary too, for a host that links the library: it says that it hands names (`StageRegistry::naming_profiles`) and hands the engine one (`InProcess::place_overriding`);
   one name decides both sides of a pair, the encode side of `epd` stays the binding's, and a decode decided again goes by the name its placement kept;
-  an SMG gateway hands the name its client states in the header `x-smg-policy-profile`, in its own process and where it asks its controller (`InProcess::place_asked_overriding`), and the stock controller decides a frame by the name it states (`DecideRequest.named_profile`, protocol 3);
-  not built: the word on a `pd-pair` binding of a document that matches on a fact of the request and whose `pd-pair` bindings name a canary
+  an SMG gateway hands the name its client states in the header `x-smg-policy-profile`, in its own process and where it asks its controller (`InProcess::place_asked_overriding`), and the stock controller decides a frame by the name it states (`DecideRequest.named_profile`, protocol 3)
 
 - `shadow`, `explain.sample`: the engine runs a single request's shadow, but not one that reads affinity rows of its own;
   it runs a pair's shadows by side at the pair's first decision and at an encode request's, and the decode side's at a decode decided again, in a host's own process and through a served controller;

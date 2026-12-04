@@ -715,27 +715,25 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
     // model's requests can take states none. A host that does not say it
     // keys a request by the request's own binding may key it by its model
     // alone, and is answered no key where a model's bindings name two
-    // things. So the stock catalog refuses the rule, by the path of the
-    // binding that states it, and a catalog that says the word takes it.
-    // The stock catalog takes the rule in a document that states no
-    // request field.
+    // things. So the stock catalog refuses the two, by the later binding's
+    // rule and with the place of the earlier one, whichever of them states
+    // the rule, and a catalog that says the word takes it. The stock
+    // catalog takes the rule in a document that states no request field.
     let sessions = r#"{"profile":"second","sessions":{"sticky_header":"x-session-id"}}"#;
     let asking = concat!(
         r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"first","#,
         r#""sessions":{"sticky_header":"x-session-id"}},{"profile":"second"}"#
     );
     let by_binding = StageRegistry::builtin().keying_by_binding();
-    for (bindings, path) in [
-        (format!("{sized},{sessions}"), "bindings[1].sessions"),
-        (asking.to_owned(), "bindings[0].sessions"),
-    ] {
+    for bindings in [format!("{sized},{sessions}"), asking.to_owned()] {
         let taken = ruled(&bindings).validate_in(&by_binding, &[]);
         assert!(taken.is_ok(), "{bindings}");
         assert_eq!(
             ruled(&bindings).validate().err(),
-            Some(SpecError::NotInBuild {
-                path: path.to_owned(),
+            Some(SpecError::NotAlikeInBuild {
+                path: "bindings[1].sessions".to_owned(),
                 what: "a sessions key chosen by a fact of the request",
+                other: 0,
             }),
             "{bindings}"
         );
@@ -744,8 +742,9 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
     assert_eq!(
         refused.map(|refusal| refusal.to_string()).as_deref(),
         Some(concat!(
-            "bindings[0].sessions: a sessions key chosen by a fact of the request is not in ",
-            "this build"
+            "bindings[1].sessions: a sessions key chosen by a fact of the request is not in ",
+            "this build: it differs from that of bindings[0], which takes requests of the ",
+            "same model"
         ))
     );
     assert!(ruled(sessions).validate().is_ok());
@@ -1037,9 +1036,9 @@ fn one_profile_that_reads_a_ring_stands_beside_a_request_match() {
 /// takes a pair's canary beside such a match, so the canary's side is
 /// refused where the canary itself stands. The rule is the binding's own:
 /// beside another binding's canary a binding that names none reads the
-/// ring on its prefill side. Its decode side cannot: beside a canary the
-/// bindings one model's requests can take name one decode profile, and
-/// the canary's binding names no ring.
+/// ring on its prefill side, and on its decode side too: beside a canary
+/// the bindings one model's requests can take may name a decode profile
+/// each.
 #[test]
 fn a_pairs_side_reads_the_ring_beside_a_request_match_where_no_canary_is_named() {
     const SIDE: &str = "a pair's side whose profile reads a hash ring on a binding that names a canary in a document that matches by a fact of the request";
@@ -1087,14 +1086,10 @@ fn a_pairs_side_reads_the_ring_beside_a_request_match_where_no_canary_is_named()
         };
         let prefill = r#""prefill":"ring","decode":"third""#;
         assert_eq!(lacks(&apart(prefill)), None, "{ring}: {prefill}");
-        // Its decode side differs from the decode profile of the canary's
-        // binding, which is refused as not alike.
-        let document = with_presets(&apart(own), &[("ring", ring)]);
-        let differs = document.validate_in(&says, &[]);
-        assert!(
-            matches!(differs, Err(SpecError::NotAlikeInBuild { other: 0, .. })),
-            "{ring}: {differs:?}"
-        );
+        // Its decode side too: it differs from the decode profile of the
+        // canary's binding, and a decode profile each stands beside a
+        // canary.
+        assert_eq!(lacks(&apart(own)), None, "{ring}: {own}");
     }
 }
 
@@ -1251,8 +1246,9 @@ fn the_lent_ring_places_a_matched_models_one_ring_profile() {
 /// one request can be taken by name one key. The stock catalog says no
 /// word of keying by the binding, so it holds them to that. Two bindings
 /// of a model that state rules of one header are taken. Two that state
-/// rules of two headers are refused at the first rule's path, and so is a
-/// rule the later of the two states alone. Behind a binding that asks
+/// rules of two headers are refused by the later binding's rule, with the
+/// place of the earlier binding, and so is a rule one of the two states
+/// alone: the earlier or the later. Behind a binding that asks
 /// nothing and names the model the two share no request, and the document
 /// stands. A rule on another model's binding is no second key. Two
 /// bindings that state no rule are taken, as before. A catalog that says
@@ -1277,24 +1273,26 @@ fn a_models_bindings_name_one_key_under_a_host_that_keys_by_the_model() {
     };
     let refused = |bindings: &str| match ruled(bindings).validate().err() {
         None => None,
-        Some(SpecError::NotInBuild { path, what }) => Some((path, what)),
+        Some(SpecError::NotAlikeInBuild { path, what, other }) => Some((path, what, other)),
         Some(other) => panic!("{bindings}: refused as {other:?}"),
     };
     let long = |header| binding(LONG, "first", header);
     let rest = |header| binding(REST, "second", header);
     let one = format!("{},{}", long(Some("x-a")), rest(Some("x-a")));
     let two = format!("{},{}", long(Some("x-a")), rest(Some("x-b")));
+    let earlier = format!("{},{}", long(Some("x-a")), rest(None));
     let later = format!("{},{}", long(None), rest(Some("x-b")));
     let behind = format!("{},{two}", binding(REST, "third", None));
     let other = binding(r#""model":"other""#, "third", Some("x-b"));
     let other = format!("{one},{other}");
     let none = format!("{},{}", long(None), rest(None));
-    let first_rule = Some(("bindings[0].sessions".to_owned(), TWO_KEYS));
-    let later_rule = Some(("bindings[1].sessions".to_owned(), TWO_KEYS));
+    // The later binding's rule, and the place of the earlier binding.
+    let apart = || Some(("bindings[1].sessions".to_owned(), TWO_KEYS, 0));
     for (bindings, lacks) in [
         (&one, None),
-        (&two, first_rule),
-        (&later, later_rule),
+        (&two, apart()),
+        (&earlier, apart()),
+        (&later, apart()),
         (&behind, None),
         (&other, None),
         (&none, None),
@@ -1326,9 +1324,10 @@ fn a_models_bindings_name_one_key_under_a_host_that_keys_by_the_model() {
                 issues(REST, "second", rest)
             );
             let refused = ruled(&bindings).validate_in(&issuing, &[]).err();
-            let lacks = (!taken).then(|| SpecError::NotInBuild {
-                path: "bindings[0].sessions".to_owned(),
+            let lacks = (!taken).then(|| SpecError::NotAlikeInBuild {
+                path: "bindings[1].sessions".to_owned(),
                 what: TWO_KEYS,
+                other: 0,
             });
             assert_eq!(refused, lacks, "{bindings}");
         }
