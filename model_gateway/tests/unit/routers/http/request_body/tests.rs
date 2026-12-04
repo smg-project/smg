@@ -375,6 +375,65 @@ fn dp_aware_worker_edits_keep_the_value_pipeline_field_order() {
 }
 
 #[test]
+fn a_dp_rank_alone_is_laid_last_as_the_value_path_lays_it() {
+    let worker = dp_worker();
+    let generate = generate_request(json!({"return_hidden_states": true}));
+    let chat: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": true
+    }))
+    .unwrap();
+
+    for raw_len in [None, Some(4096)] {
+        let body = serialize_request_body(&generate, None, &worker, raw_len).unwrap();
+        assert_eq!(body, value_path_bytes(&generate, None, &worker));
+        let body = serialize_request_body(&chat, None, &worker, raw_len).unwrap();
+        assert_eq!(body, value_path_bytes(&chat, None, &worker));
+        assert!(body.ends_with(b",\"data_parallel_rank\":3}"));
+    }
+}
+
+#[test]
+fn a_body_that_names_the_rank_field_keeps_the_raw_editor() {
+    let worker = dp_worker();
+    let chat: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "what is data_parallel_rank?"}]
+    }))
+    .unwrap();
+
+    let body = serialize_request_body(&chat, None, &worker, None).unwrap();
+
+    assert_eq!(body, value_path_bytes(&chat, None, &worker));
+    let parsed: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed["data_parallel_rank"], 3);
+}
+
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn a_dp_rank_alone_allocates_only_the_direct_bytes() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let worker = dp_worker();
+    let req = generate_request(json!({}));
+    let raw_len = Some(serde_json::to_vec(&req).unwrap().len());
+
+    let direct = bytes_allocated_during(|| {
+        serialize_json_sized(&req, raw_len).unwrap();
+    });
+    let routed = bytes_allocated_during(|| {
+        serialize_request_body(&req, None, &worker, raw_len).unwrap();
+    });
+
+    assert_eq!(routed, direct);
+}
+
+#[test]
 fn canonical_model_already_in_the_body_reuses_the_direct_serialization() {
     let worker = worker();
     let req = generate_request(json!({}));
