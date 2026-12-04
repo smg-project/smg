@@ -628,6 +628,8 @@ def test_preflight_explicit_ucx_net_devices_and_mc_force_hca_port_selection(tmp_
                     "e2e_test/router/test_pd_responses.py::TestPDResponsesGrpc"
                 )
             },
+            {"E2E_TEST_DIRS": "'e2e_test/router/test_pd_topologies.py::TestPDMixedTransport'"},
+            {"E2E_TEST_DIRS": '"./e2e_test/router/test_pd_topologies.py"'},
         ):
             out_case, err_case = io.StringIO(), io.StringIO()
             rc_case = preflight.run_preflight(

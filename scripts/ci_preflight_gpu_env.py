@@ -37,7 +37,6 @@ _UCX_IB_ALIASES: dict[str, frozenset[str]] = {
     "dc": frozenset({"dc_mlx5"}),
     "dc_x": frozenset({"dc_mlx5"}),
 }
-_ROUTER_DIR_RE = re.compile(r"(?:^|\s)e2e_test/router/?(?:\s|$)")
 # Matches the port number emitted by e2e_test/infra/process_utils.py:detect_rdma_fabric_devices()
 # (``f"{name}:1"`` -> ``UCX_NET_DEVICES``).
 WORKER_RDMA_PORT = "1"
@@ -135,6 +134,22 @@ def _parse_gpu_tier(env: Mapping[str, str]) -> int:
         return 0
 
 
+def _split_shell_targets(raw: str) -> list[str]:
+    """Split shell-formatted pytest target strings with ``shlex.split``."""
+    try:
+        return shlex.split(raw)
+    except ValueError:
+        return raw.split()
+
+
+def _normalize_target_path(path_part: str) -> str:
+    """Normalize a pytest target path (strip redundant ``./`` prefix and trailing ``/``)."""
+    normalized = path_part.strip()
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized.rstrip("/")
+
+
 def _is_pd_scope(env: Mapping[str, str]) -> bool:
     """Return True if test targets or env configuration indicate PD disaggregation."""
     explicit = env.get("E2E_PD_SCOPE", "").strip().lower()
@@ -145,7 +160,10 @@ def _is_pd_scope(env: Mapping[str, str]) -> bool:
     test_targets = f"{env.get('E2E_TEST_DIRS', '')} {env.get('E2E_TEST_FILES', '')}".lower()
     if any(token in test_targets for token in ("test_pd_", "test_epd_", "disagg")):
         return True
-    if _ROUTER_DIR_RE.search(test_targets) and _parse_gpu_tier(env) >= 2:
+    target_paths = {
+        _normalize_target_path(tok.partition("::")[0]) for tok in _split_shell_targets(test_targets)
+    }
+    if "e2e_test/router" in target_paths and _parse_gpu_tier(env) >= 2:
         # Conservative default: e2e_test/router at GPU tier >= 2 includes PD tests
         # (including generic -k filters such as '-k streaming'); non-PD gateway lanes
         # on tier >= 2 pass E2E_PD_SCOPE=false.
@@ -449,9 +467,9 @@ def _topology_selects_mixed_transport(
 ) -> bool:
     """Return True if any selected target runs the mixed NIXL+Mooncake topology classes."""
     k_expr = _extract_pytest_k_expr(test_filter)
-    for raw_target in test_targets.split():
+    for raw_target in _split_shell_targets(test_targets):
         path_part, sep, node_part = raw_target.partition("::")
-        normalized_path = path_part.rstrip("/")
+        normalized_path = _normalize_target_path(path_part)
         is_topology_file = normalized_path.endswith("test_pd_topologies.py")
         is_router_dir = normalized_path == "e2e_test/router" and gpu_tier >= 4 and not sep
         if not (is_topology_file or is_router_dir):
