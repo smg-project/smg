@@ -18,6 +18,12 @@
 //! - **A report grows stale** ([`Admitted::swept`]), at the engine's
 //!   upkeep, once a second. That pass reads each worker's health too.
 //!
+//! A line can name a signal, in its sum or as its capacity. A worker's
+//! named values come with its report, made by the crate's one conversion
+//! of a report ([`Held::read`]). So a value lands at its report's
+//! restate, and ends at the upkeep's pass by its signal's own age
+//! ([`LineRule::by_signals`]): no event of its own.
+//!
 //! A request of a band the admission holds is judged against the lines
 //! ([`Lines::judge`]): one read of the latch, then each line's use and
 //! limit, as one restate left the two. No request walks a pool, and a
@@ -128,10 +134,12 @@ use super::{Engine, ADMISSIONS};
 use crate::{
     engine::{
         records::{
-            object_stated, stated_rank, stated_ranks, stated_report, stated_role, DecisionClock,
+            object_stated, stated_rank, stated_ranks, stated_report, stated_role, stated_signals,
+            DecisionClock,
         },
         view::{Candidate, LoadRow, Phase, RequestFacts, Role, WorkerId},
     },
+    load::signals::{SignalCell, SignalCells, SignalColumn, SignalTerm},
     stages::cost_terms::Coefficients,
     tracking::dispatch_credit::DispatchCredit,
 };
@@ -237,6 +245,13 @@ pub(crate) struct LineRule {
     pub(crate) reopen: f64,
     /// The side's count of sends, where a term reads it.
     pub(crate) sent: Option<Arc<DispatchCredit>>,
+    /// The signals the sum names, each with its coefficient, as the rule
+    /// of `has-room` holds them. Such a line counts a worker under a
+    /// fresh value of each alone.
+    pub(crate) signals: Box<[SignalTerm]>,
+    /// The capacity's signal, where the line names one. `bound` is then
+    /// one less the headroom, and a worker's value scales it.
+    pub(crate) capacity: Option<SignalColumn>,
 }
 
 impl LineRule {
@@ -245,11 +260,14 @@ impl LineRule {
     /// lacks a named value or is older than `max_age_micros` at
     /// `now_micros`. `ranks` are the worker's, each a row of the count of
     /// sends: every send to the worker is counted, whichever rank took it.
+    /// `cells` are the worker's named values, as its report states them:
+    /// a line that names a signal reads them ([`Self::by_signals`]).
     fn part(
         &self,
         id: WorkerId,
         ranks: (u16, u16),
         report: Option<&(LoadRow, u64)>,
+        cells: &[SignalCell],
         now_micros: u64,
         max_age_micros: u64,
     ) -> Option<(f64, f64)> {
@@ -279,7 +297,41 @@ impl LineRule {
                 self.terms.add_sent(&mut used, pass.counts(&row));
             }
         }
+        if !self.signals.is_empty() || self.capacity.is_some() {
+            return self.by_signals(used, cells, now_micros);
+        }
         Some((used, self.bound))
+    }
+
+    /// [`Self::part`] of a line that names a signal, in its sum or as its
+    /// capacity: `used` closed by the signals' terms, and the worker's
+    /// bound. `None` where a signal the line names holds no fresh value
+    /// among `cells`. Fresh is the signal's own maximum age, counted from
+    /// the value's own sample: the view's age reaches a report's fields
+    /// alone, as in `has-room`. Under a signal's capacity the bound is
+    /// worked a worker: one less the headroom, times the worker's
+    /// capacity. A capacity that reads zero or less states none, so that
+    /// worker is not counted either: `has-room` says of such a row that
+    /// it has no room, and its work is not what the pool's other workers
+    /// wait for.
+    fn by_signals(
+        &self,
+        mut used: f64,
+        cells: &[SignalCell],
+        now_micros: u64,
+    ) -> Option<(f64, f64)> {
+        let facts = RequestFacts {
+            now_micros,
+            ..RequestFacts::default()
+        };
+        for (signal, coefficient) in &*self.signals {
+            used += signal.among(cells, signal.oldest(&facts))? * coefficient;
+        }
+        let Some(signal) = &self.capacity else {
+            return Some((used, self.bound));
+        };
+        let capacity = signal.among(cells, signal.oldest(&facts))?;
+        (capacity > 0.0).then_some((used, self.bound * capacity))
     }
 
     /// What `part` adds to the line's use.
@@ -703,6 +755,9 @@ struct Held {
     report: Option<(LoadRow, u64)>,
     /// The instant of that report's sample, which tells a new report.
     sampled_at: Option<Instant>,
+    /// That report's named values, one row of them, where a line of the
+    /// document names a signal: empty until a report is read.
+    cells: SignalCells,
     of: Vec<Member>,
 }
 
@@ -717,12 +772,22 @@ impl Held {
             ranks: u16::try_from(stated_ranks(spec)).unwrap_or(u16::MAX),
             report: None,
             sampled_at: None,
+            cells: SignalCells::default(),
             of: Vec::new(),
         }
     }
 
-    /// Takes the worker's report of `loads` where its sample is new.
-    fn read(&mut self, loads: &LoadSnapshot, clock: &DecisionClock) -> bool {
+    /// Takes the worker's report of `loads` where its sample is new, and
+    /// its named values under `columns`: the document's, where a line
+    /// names a signal, and none where no line does. The values are made
+    /// by the crate's one conversion of a report, so a line reads what a
+    /// decision reads of the same report.
+    fn read(
+        &mut self,
+        loads: &LoadSnapshot,
+        clock: &DecisionClock,
+        columns: &[SignalColumn],
+    ) -> bool {
         let Some((report, sampled_at)) = loads.report_or_kept(self.worker.url()) else {
             return false;
         };
@@ -731,6 +796,10 @@ impl Held {
         }
         self.sampled_at = Some(sampled_at);
         self.report = Some(stated_report(report, sampled_at, self.role, clock));
+        if !columns.is_empty() {
+            let (ranks, cells) = (usize::from(self.ranks), &mut self.cells);
+            stated_signals(report, sampled_at, ranks, columns, clock, cells);
+        }
         true
     }
 
@@ -739,6 +808,7 @@ impl Held {
     fn restate(&mut self, (id, first): Key, now_micros: u64, max_age_micros: u64) {
         let ready = object_stated(&*self.worker).0.routable_ignoring_overload();
         let (ranks, report) = ((first, self.ranks), self.report);
+        let cells = self.cells.row(0).unwrap_or_default();
         for member in &mut self.of {
             // The member's sends so far are read by its new part. They
             // leave its pool's sum behind that part, so a request judged
@@ -747,7 +817,16 @@ impl Held {
             let (lines, pool) = (&member.lines, member.pool);
             let rules = lines.rules.iter().zip(&lines.sums).zip(&mut member.parts);
             for ((rule, sums), part) in rules.filter(|((rule, _), _)| rule.pool == pool) {
-                let part_now = || rule.part(id, ranks, report.as_ref(), now_micros, max_age_micros);
+                let part_now = || {
+                    rule.part(
+                        id,
+                        ranks,
+                        report.as_ref(),
+                        cells,
+                        now_micros,
+                        max_age_micros,
+                    )
+                };
                 sums.restated(part, ready.then(part_now).flatten());
             }
             lines.since[pool].less(taken);
@@ -814,6 +893,9 @@ pub(crate) struct Admitted {
     /// The parts that stand booked, by the key of each one's request
     /// ([`Admitted::record`]).
     bookings: booked::Bookings,
+    /// The document's signals, where a line names one
+    /// ([`Self::name_signals`]): none where no line does.
+    columns: Box<[SignalColumn]>,
 }
 
 impl Admitted {
@@ -827,6 +909,7 @@ impl Admitted {
             senders: ArcSwap::default(),
             kept: Mutex::default(),
             bookings: booked::Bookings::default(),
+            columns: Box::default(),
         }
     }
 
@@ -853,6 +936,22 @@ impl Admitted {
             hold,
             counts: ArcSwap::default(),
         });
+    }
+
+    /// Keeps `columns`, the document's signals, for the lines that name
+    /// one: each worker's named values are made under them, at its report
+    /// ([`Held::read`]). They are the document's whole list. A column's
+    /// number is its place in that list, and a row made under a shorter
+    /// one holds no cell for a later signal. A document none of whose
+    /// lines names a signal keeps none, and no cell is made.
+    ///
+    /// The values come with the load reports, and no word here asks for
+    /// them ([`Self::needs`]). The validator holds every admission with
+    /// lines to one line that counts the engine's own sends, and that
+    /// line asks the reports: a line that names signals alone is fed
+    /// beside it.
+    pub(crate) fn name_signals(&mut self, columns: &[SignalColumn]) {
+        self.columns = columns.into();
     }
 
     /// The admission the binding at `at` names, where it is on.
@@ -1108,7 +1207,7 @@ impl Admitted {
             self.senders.store(Arc::new(senders));
         }
         for (key, held) in workers.iter_mut() {
-            let new = loads.is_some_and(|loads| held.read(loads, clock));
+            let new = loads.is_some_and(|loads| held.read(loads, clock, &self.columns));
             if new || whole {
                 held.restate(*key, now_micros, self.max_age_micros);
             }

@@ -33,6 +33,8 @@ use crate::{
     },
 };
 
+mod signals;
+
 const MODEL: &str = "model-a";
 const QUEUED: CostTerm = CostTerm::Load(LoadField::Queued);
 /// The age past which a report is stale in these cases.
@@ -57,6 +59,8 @@ fn line(terms: &[(CostTerm, f64)], capacity: f64, sent: Option<&Arc<DispatchCred
         bound: capacity,
         reopen: 0.5,
         sent: sent.cloned(),
+        signals: Box::default(),
+        capacity: None,
     }
 }
 

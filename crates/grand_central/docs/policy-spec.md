@@ -454,6 +454,8 @@ A limit is a budget for a minute:
 - A line that reads a `load.` name needs `view.max_report_age_ms`.
   One that reads a signal needs that signal's `max_age_ms`.
 
+- A line whose `capacity` is a signal counts no worker whose value reads zero or less, as `has-room` gives such a worker no room.
+
 - An admission states `lines`, `limits` or both.
   One that is on with neither is refused.
 
@@ -497,8 +499,6 @@ An admission that is on is refused as not in this build in these cases:
 - `mode: enforce`, under a host that does not hold requests.
 
 - A `share` under 1, under `mode: log-only`.
-
-- A line that reads a signal, in `used` or as its `capacity`.
 
 - A binding of the `epd` plan that names it.
 
