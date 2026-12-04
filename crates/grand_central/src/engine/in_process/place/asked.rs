@@ -219,6 +219,17 @@ impl InProcess {
     /// zero, or one whose hard demand the session's protocol does not
     /// state: nothing of such a request is sent.
     ///
+    /// A request held to one runtime
+    /// ([`Demands::runtime`](crate::engine::Demands::runtime)) is asked
+    /// under the one number the controller reads the held workers' rows
+    /// by, in every list it reads for the request: a single request's
+    /// list, a pair's two, an encode request's encoders too where its
+    /// frame states an item, and the decode list at a pair's decode call.
+    /// Where those lists state facts and no one number names the held
+    /// workers of them all, the request is not asked. An answer is placed
+    /// only on workers the host states the request's runtime of, on every
+    /// side.
+    ///
     /// While no session stands on the link, nothing of the request is made
     /// here either, and the future answers at once: a host whose
     /// controller is away makes each request once, in its own engine's
@@ -504,14 +515,23 @@ fn frame<G: Generation>(
         };
         return Err((!by_rule).then_some(cause));
     }
-    // A single request held to one runtime is asked by the number its
-    // controller reads the held workers' rows by. Where it reads them by
-    // no one number the call asks nobody: a controller would hold the
-    // request to some of those workers, or to none. A pair's demand and
-    // an encode request's go out as stated.
-    let read_by = match (&request.lists, request.demands.runtime) {
-        (WorkerLists::Single(list), held) if held != 0 => objects.read_by(*list, held),
-        _ => HeldRows::AsStated,
+    // A request held to one runtime is asked by the number its controller
+    // reads the held workers' rows by: one number for every list the
+    // controller reads for the call. Those are a single request's list, a
+    // pair's two, an encode request's three where its frame states an
+    // item, and the decode list alone at a decode call. Where it reads
+    // them by no one number the call asks nobody: a controller would hold
+    // the request to some of those workers, or to none.
+    let read_by = match request.demands.runtime {
+        0 => HeldRows::AsStated,
+        held => {
+            let read = match (decode_of, items) {
+                (Some(_), _) => [None, lists[1], None],
+                (None, Some(_)) => lists,
+                (None, None) => [lists[0], lists[1], None],
+            };
+            read_by_all(objects, read.into_iter().flatten(), held)
+        }
     };
     if read_by == HeldRows::NoNumber {
         return Err(None);
@@ -576,6 +596,29 @@ fn frame<G: Generation>(
         asked.named_profile = name.to_vec();
     }
     Ok((asked, left_out))
+}
+
+/// What a host's controller reads the workers a request is held to by
+/// over every list of `lists`, each by its own read
+/// ([`Objects::read_by`]): the one number all of them answer, or that
+/// none of them states a fact. One field of a frame carries the demand for
+/// every list. So lists that answer two numbers are read by none, and
+/// neither is a list that answers none, or one that states facts beside
+/// one that states nothing.
+fn read_by_all<'l, G: Generation>(
+    objects: &Objects<G>,
+    lists: impl Iterator<Item = LentList<'l>>,
+    held: u32,
+) -> HeldRows {
+    let mut all = None;
+    for list in lists {
+        let read = objects.read_by(list, held);
+        if read == HeldRows::NoNumber || all.is_some_and(|all| all != read) {
+            return HeldRows::NoNumber;
+        }
+        all = Some(read);
+    }
+    all.unwrap_or(HeldRows::AsStated)
 }
 
 /// The workers of `lists` among `tried`, each by the id of its record as
@@ -877,7 +920,8 @@ fn on_held_runtime(request: &PlaceRequest<'_>, list: LentList<'_>, place: usize)
 /// such a target and of no other. A target that names no decode is passed
 /// over: the request is a pair's. The target is answered with its
 /// prefill's place in the prefill list. Each side is read as a single
-/// request's worker is ([`sends`]).
+/// request's worker is ([`sends`]), and is on the runtime the request is
+/// held to, each in its own list ([`on_held_runtime`]).
 fn pair_holds<G: Generation>(
     objects: &Objects<G>,
     link: &Link,
@@ -903,7 +947,9 @@ fn pair_holds<G: Generation>(
         let (decode, decode_at) = side(decode_row, lists.decode)?;
         let both = opens(lists, at, decode_at, false)
             && sends(prefills, request, target.id, prefill.as_ref())
-            && sends(decodes, request, decode_row, decode.as_ref());
+            && sends(decodes, request, decode_row, decode.as_ref())
+            && on_held_runtime(request, lists.prefill, at)
+            && on_held_runtime(request, lists.decode, decode_at);
         both.then_some(((index, prefill, Some(decode)), at))
     })
 }
@@ -923,7 +969,7 @@ fn encode_holds<G: Generation>(
 ) -> Option<(Taken, Encoders)> {
     let (taken, prefill) = pair_holds(objects, link, request, &lists.pair, pick)?;
     let encoders = match request.encode {
-        Some(items) => encoders_hold(objects, link, lists, told, &items, prefill)?,
+        Some(items) => encoders_hold(objects, link, request, lists, told, &items, prefill)?,
         None => Encoders::default(),
     };
     Some((taken, encoders))
@@ -1004,10 +1050,13 @@ fn columns_fit(lists: &EncodeLists<'_>, items: Option<&EncodeItems<'_>>) -> bool
 /// The route's own rule is asked of no encoder. The host's tables are one
 /// entry a row here, for items that state a key ([`columns_fit`]). An
 /// encoder its own circuit breaker refuses has the host's veto said of it,
-/// as a target's worker has ([`stands_ready`]).
+/// as a target's worker has ([`stands_ready`]). Each encoder is on the
+/// runtime `request` is held to, as the encoder list states it
+/// ([`on_held_runtime`]).
 fn encoders_hold<G: Generation>(
     objects: &Objects<G>,
     link: &Link,
+    request: &PlaceRequest<'_>,
     lists: &EncodeLists<'_>,
     (decision, told): (&Decision, Option<&proto::EncodePlaced>),
     items: &EncodeItems<'_>,
@@ -1047,7 +1096,8 @@ fn encoders_hold<G: Generation>(
         let open = taken(lists.encoders_places, place)
             && !among(lists.encoders_stalled, place)
             && takes(place)
-            && stands_ready(found, encoder.id, object.as_ref());
+            && stands_ready(found, encoder.id, object.as_ref())
+            && on_held_runtime(request, list, place);
         if !open {
             return None;
         }
@@ -1481,9 +1531,10 @@ impl<'k, G: Generation> DecodeAsked<'k, G> {
 /// can be sent to it behind `prefill`, the prefill that was sent: the
 /// object stands in the decode list of `lists`, the host's own word pairs
 /// it with that prefill's place ([`opens`]), and it is ready and admitted
-/// by the route's own rule ([`sendable`]). `link` is the link the call
-/// went over: a decode its own circuit breaker refuses has the host's veto
-/// said of it there, as a first ask's target has ([`sends`]).
+/// by the route's own rule ([`sendable`]), and on the runtime the request
+/// is held to ([`on_held_runtime`]). `link` is the link the call went
+/// over: a decode its own circuit breaker refuses has the host's veto said
+/// of it there, as a first ask's target has ([`sends`]).
 fn decode_holds<G: Generation>(
     objects: &Objects<G>,
     link: Option<&Link>,
@@ -1510,7 +1561,8 @@ fn decode_holds<G: Generation>(
         Some(link) => sends(found(link), request, row, decode.as_ref()),
         None => sendable(request, decode.as_ref()),
     };
-    (opens(lists, prefill, at, true) && sent()).then_some(decode)
+    let held = || on_held_runtime(request, lists.decode, at);
+    (opens(lists, prefill, at, true) && sent() && held()).then_some(decode)
 }
 
 impl<G: Generation> DecodeAsked<'_, G> {

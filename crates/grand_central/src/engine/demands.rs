@@ -80,9 +80,10 @@ pub struct Demands {
     /// The runtime the request stays on: a retry states the number its
     /// first attempt's worker registered ([`DemandFacts::runtime`]), and
     /// only a worker that registered the same number takes it. `0` demands
-    /// none. A host under a controller states its own number here too: a
-    /// single request's ask goes out under the number the controller reads
-    /// the rows of those workers by. A host's numbers are below 16,777,216:
+    /// none. A host under a controller states its own number here too: its
+    /// ask goes out under the one number the controller reads the rows of
+    /// those workers by, in every list it reads for the request, a pair's
+    /// two lists among them. A host's numbers are below 16,777,216:
     /// the numbers from there up are a controller's
     /// ([`WorkerFacts::wire_number`](crate::store::WorkerFacts::wire_number)).
     pub runtime: u32,

@@ -622,6 +622,10 @@ The `client` feature turns on `follower` and `controller` together.
 - A pair or an encode request held to one runtime and transport is not asked, and nor is the retry of either.
   The gateway's own engine decides them.
 
+- The client's call takes a held pair or encode request too, for a host that states one.
+  Its frame demands the one number the service reads the held workers by in every list of the request.
+  It asks nobody where two lists are read by two numbers.
+
 - A decode asked again, a pair's or an encode request's, is the one exception.
   Its call states no hold, and the gateway holds the answer to the pair's runtime itself.
 

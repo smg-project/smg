@@ -4725,6 +4725,10 @@ Nothing is asked where the held workers are read by no one number: a held worker
 Nor is anything asked where another worker of the list bears the same registered number, or where the list holds no worker of the request's hold at all.
 The gateway's own engine decides such a request.
 It also decides a pair or an encode request held to one runtime and transport, and the retry of either.
+The crate's asked call takes such a request all the same, for a host that states one.
+Its frame demands the one number the controller reads the held workers by in every list it reads for the request.
+Those lists are a pair's two, an encode request's encoders too where the frame states an item, and the decode list at a decode call.
+The call asks nobody where two of those lists are read by two numbers, and it places an answer only on workers of the hold on every side.
 A decode asked again, a pair's or an encode request's, is the one exception.
 Its call states no such number, so the controller refuses nothing for it, and the route's own rule holds the answer to the pair's runtime.
 
