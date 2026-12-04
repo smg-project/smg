@@ -77,6 +77,24 @@ Everything else reads as under `qwen3`: a `</think>` in the content stays conten
 The structural tags write a turn as under `qwen3` too: the table carries the layout `qwen3` gives
 the checkpoint.
 
+## Step 5 (`step5`)
+
+The markers are Qwen 3.5's under the tagged syntax: a thought between `<think>` and `</think>`
+(opened by the generation prompt), each tool call between `<tool_call>` and `</tool_call>` as
+`<function=NAME>` with `<parameter=KEY>` values on their own lines, everything else content. The
+turn opens with `<|im_start|>assistant`.
+
+What sets the table apart from `qwen3` under the tagged syntax:
+
+- The template writes nothing (`""`) between `</think>` and the content or the first call, so the
+  table carries that empty `after` in its own layout and forced-call / JSON-answer structural tags
+  never inject `\n\n` after `</think>`.
+- A `<tool_call>` inside a thought the model did not close ends the thought and opens the call
+  (matching SGLang's `Step5Detector`), rather than swallowing the call as thought text.
+
+Everything else reads as under `qwen3` with tagged calls: a `</think>` in the content stays
+content, a call with no parameters takes an empty object, and a turn with no thought is content.
+
 ## DeepSeek V4.1 (`deepseek_v4_1`)
 
 What this table says beyond the Qwen ones:
