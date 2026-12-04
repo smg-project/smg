@@ -123,10 +123,14 @@ fn decode_asked(engine: Loaded<'_, '_>, request: &PlaceRequest<'_>) -> Option<u1
 /// ([`Engine::canary_decode`](crate::engine::framework::Engine::canary_decode)).
 /// Where a request's facts choose among the model's pair bindings, their
 /// canaries may name a decode profile each: the label is that of the
-/// canary of the binding `request` takes ([`canary_asked`]). It is looked
+/// canary of the binding `request` takes ([`canary_label`]). It is looked
 /// up under a document two pair bindings of which name one each for one
 /// request, and under no other. An encode request's pair is labelled by it
 /// too.
+///
+/// The lookup of the model is drawn into the caller, and what it leaves
+/// stands out of line: a canary's pair whose model's first binding answers
+/// holds that one lookup and nothing else of the label.
 #[inline(always)]
 pub(super) fn decode_label_under(
     engine: Loaded<'_, '_>,
@@ -134,27 +138,31 @@ pub(super) fn decode_label_under(
     canary: bool,
 ) -> &'static str {
     let spec = engine.document.spec.engine();
-    let named = || spec.canary_decode(request.model);
-    let canary = canary.then(|| named().or_else(|| canary_asked(engine, request)));
-    let canary = canary.flatten();
-    canary.map_or_else(|| decode_label(engine, request), |at| engine.label_at(at))
+    let named = canary.then(|| spec.canary_decode(request.model)).flatten();
+    match named {
+        Some(at) => engine.label_at(at),
+        None if canary => canary_label(engine, request),
+        None => decode_label(engine, request),
+    }
 }
 
-/// The profile that ran the decode side of the pair of `request`, which
-/// its binding's canary decided, by position, where its model's first
+/// The label of the profile that ran the decode side of the pair of
+/// `request`, which its binding's canary decided, where its model's first
 /// binding answers none
 /// ([`Engine::canary_decode`](crate::engine::framework::Engine::canary_decode)):
 /// the canary's decode profile of the binding `request` takes, found as
-/// [`decode_asked`] finds that binding. No request is made for it.
+/// [`decode_asked`] finds that binding. No request is made for it. Where
+/// no pair binding takes the request, the label is [`decode_label`]'s.
 ///
 /// Cold and out of line, as [`decode_asked`] is: a pair whose model's
 /// first binding answers never comes here.
 #[cold]
 #[inline(never)]
-fn canary_asked(engine: Loaded<'_, '_>, request: &PlaceRequest<'_>) -> Option<u16> {
+fn canary_label(engine: Loaded<'_, '_>, request: &PlaceRequest<'_>) -> &'static str {
     let spec = &engine.document.spec;
     let asked = Made::new(engine.object, request, &[]);
-    spec.engine().canary_decode_by(&asked.matched(spec))
+    let at = spec.engine().canary_decode_by(&asked.matched(spec));
+    at.map_or_else(|| decode_label(engine, request), |at| engine.label_at(at))
 }
 
 /// Whether the binding's canary decided the pairs of the decision `first`:

@@ -306,13 +306,26 @@ impl ByModel {
     /// `None` for any other, and under a document that states no request
     /// field: its table held every binding.
     ///
+    /// Under `CANARYS` the question is of the profile a pair a canary took
+    /// runs ([`Engine::canary_decode`]), and the word is that question's
+    /// own ([`Engine::canary_decode_by_request`]).
+    ///
     /// Cold and out of line, as [`Self::unasked`] is. It tests one word
     /// ahead of the walk, as [`Self::first_named`] tests the list.
     #[cold]
     #[inline(never)]
     #[cfg(feature = "in-process")]
-    fn first_decoding(&self, bindings: &[Entry], model: &str) -> Option<usize> {
-        if self.decode_by_first {
+    fn first_decoding<const CANARYS: bool>(
+        &self,
+        bindings: &[Entry],
+        model: &str,
+    ) -> Option<usize> {
+        let by_first = if CANARYS {
+            !self.canary_decode_by_request
+        } else {
+            self.decode_by_first
+        };
+        if by_first {
             return first(bindings, model, Phase::Prefill);
         }
         self.unasked(bindings, model, Phase::Prefill)
@@ -325,8 +338,12 @@ impl ByModel {
     /// ([`Self::first_decoding`]).
     #[inline(never)]
     #[cfg(feature = "in-process")]
-    fn first_decoder<'a>(&self, bindings: &'a [Entry], model: &str) -> Option<&'a Entry> {
-        let miss = || self.first_decoding(bindings, model);
+    fn first_decoder<'a, const CANARYS: bool>(
+        &self,
+        bindings: &'a [Entry],
+        model: &str,
+    ) -> Option<&'a Entry> {
+        let miss = || self.first_decoding::<CANARYS>(bindings, model);
         let at = self.find_or(bindings, model, Phase::Prefill, miss)?;
         bindings.get(at)
     }
@@ -979,14 +996,18 @@ impl Engine {
     /// what [`Self::first_taker`] runs, and so does a miss under any other
     /// document.
     ///
-    /// Out of line: its one caller is a pair's label, whose code a pair's
-    /// call holds. A walk drawn into that call would put the label's code
-    /// out of it.
+    /// Under `CANARYS` the question is of the profile a pair a canary took
+    /// runs ([`Self::canary_decode`]), and the document the engine was told
+    /// of is that question's own ([`Self::canary_decode_by_request`]).
+    ///
+    /// Out of line: each form's one caller is a pair's label, whose code a
+    /// pair's call holds. A walk drawn into that call would put the label's
+    /// code out of it.
     #[inline(never)]
     #[cfg(feature = "in-process")]
-    pub(super) fn first_decoder(&self, model: &str) -> Option<&Entry> {
+    pub(super) fn first_decoder<const CANARYS: bool>(&self, model: &str) -> Option<&Entry> {
         match &self.by_model {
-            Some(by_model) => by_model.first_decoder(&self.bindings, model),
+            Some(by_model) => by_model.first_decoder::<CANARYS>(&self.bindings, model),
             None => {
                 let mut bindings = self.bindings.iter();
                 bindings.find(|entry| entry.binding.matches_as(&entry.glob, model, Phase::Prefill))
