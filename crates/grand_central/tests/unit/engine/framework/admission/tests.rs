@@ -18,7 +18,7 @@ use smg_worker::{
 
 use super::{
     AdmissionCount, AdmissionResult, Admitted, Hold, Judged, LineRule, Lines, Part, Sums,
-    TicketEnd, BETWEEN, ENDS, FIRST,
+    TicketEnd, BETWEEN, DECODES, ENDS, FIRST,
 };
 use crate::{
     engine::{
@@ -172,6 +172,29 @@ fn request(priority: i32) -> RequestFacts<'static> {
     }
 }
 
+/// Whether `part` fits `lines` on both pools, as the step of an admission
+/// that keeps no booking judges it ([`Lines::fits`]).
+fn fits(lines: &Lines, part: Part) -> bool {
+    lines.fits(part, FIRST | DECODES)
+}
+
+/// The judgment of the request `facts` state under an admission that
+/// keeps no booking, as the step makes it over lines that count a worker:
+/// the latch, then the booking's own rule with nothing booked. The answer
+/// is counted. `None` for a request the admission does not hold.
+fn judge(lines: &Lines, facts: &RequestFacts<'_>) -> Option<Judged> {
+    if !lines.holds(facts.priority) || facts.attempt != 0 {
+        return None;
+    }
+    let judged = if lines.open() && fits(lines, Part::of(facts)) {
+        Judged::Passed
+    } else {
+        Judged::WouldHold
+    };
+    lines.count(facts.priority, judged);
+    Some(judged)
+}
+
 #[test]
 fn a_line_sums_its_pool_and_a_report_restates_its_own_workers_part() {
     let room = room(vec![line(&[(QUEUED, 1.0)], 4.0, None)], 2);
@@ -198,10 +221,10 @@ fn a_line_is_crossed_at_its_limit_and_clears_at_its_reopen_mark() {
         let at = start + Duration::from_secs(second);
         room.admitted
             .reported(&room.loads(&[(0, queued)], at), &room.clock, at);
-        room.lines.judge(&request(-100))
+        judge(&room.lines, &request(-100))
     };
     room.staffed(&room.loads(&[(0, 1)], start), start);
-    assert_eq!(room.lines.judge(&request(-100)), Some(Judged::Passed));
+    assert_eq!(judge(&room.lines, &request(-100)), Some(Judged::Passed));
     assert_eq!(judged(4, 1), Some(Judged::WouldHold), "at its limit");
     assert_eq!(
         judged(3, 2),
@@ -245,25 +268,25 @@ fn a_request_of_a_held_band_is_judged_and_any_other_reads_its_band_alone() {
     );
     let start = Instant::now();
     room.staffed(&room.loads(&[(0, 0)], start), start);
-    assert_eq!(room.lines.judge(&request(0)), None, "band 0 is not held");
+    assert_eq!(judge(&room.lines, &request(0)), None, "band 0 is not held");
     let again = RequestFacts {
         attempt: 1,
         ..request(-100)
     };
     assert_eq!(
-        room.lines.judge(&again),
+        judge(&room.lines, &again),
         None,
         "a later attempt passes the step"
     );
-    assert_eq!(room.lines.judge(&request(-100)), Some(Judged::Passed));
+    assert_eq!(judge(&room.lines, &request(-100)), Some(Judged::Passed));
     room.send(&tally, 0, 100, start);
     assert_eq!(
-        room.lines.judge(&request(-50)),
+        judge(&room.lines, &request(-50)),
         Some(Judged::Passed),
         "it fits the limit"
     );
     room.send(&tally, 0, 100, start);
-    assert_eq!(room.lines.judge(&request(-100)), Some(Judged::WouldHold));
+    assert_eq!(judge(&room.lines, &request(-100)), Some(Judged::WouldHold));
     let mut counts = Vec::new();
     room.admitted
         .counts(|count| counts.push((count.band, count.result, count.count)));
@@ -290,12 +313,80 @@ fn a_part_over_a_lines_whole_limit_fits_at_its_reopen_mark() {
         requests: 1,
         tokens,
     };
-    assert!(room.lines.fits(large(5000)), "a quiet line takes it");
+    assert!(fits(&room.lines, large(5000)), "a quiet line takes it");
     room.send(&tally, 0, 500, start);
-    assert!(room.lines.fits(large(5000)), "at the reopen mark");
+    assert!(fits(&room.lines, large(5000)), "at the reopen mark");
     room.send(&tally, 0, 1, start);
-    assert!(!room.lines.fits(large(5000)), "over the reopen mark");
-    assert!(room.lines.fits(large(499)), "a part that fits");
+    assert!(!fits(&room.lines, large(5000)), "over the reopen mark");
+    assert!(fits(&room.lines, large(499)), "a part that fits");
+}
+
+/// One rule judges a part with it booked and with nothing booked
+/// ([`Lines::book`], [`Lines::fits`]). Over lines that nobody books, both
+/// give the same answer, mark the same crossing, leave the same use and
+/// count alike: a request of an admission that keeps no booking is judged
+/// as one that keeps it. The rule's body stands once in the source, and
+/// each of the two hands it its own word.
+#[test]
+fn a_part_is_judged_alike_with_it_booked_and_with_nothing_booked() {
+    // A line of 1000 tokens that clears at 500: what was sent ahead, the
+    // part's tokens, and whether the part holds.
+    let table = [
+        (0, 499, true),
+        (0, 5000, true),
+        (500, 5000, true),
+        (501, 5000, false),
+        (501, 499, true),
+        (501, 500, false),
+        (1000, 1, false),
+    ];
+    for (sent, tokens, holds) in table {
+        let judged = |booking: bool| {
+            let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+            let rule = line(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&tally));
+            let room = room(vec![rule], 1);
+            let start = Instant::now();
+            room.staffed(&room.loads(&[(0, 0)], start), start);
+            if sent != 0 {
+                room.send(&tally, 0, sent, start);
+            }
+            let part = Part {
+                requests: 1,
+                tokens,
+            };
+            let answer = if booking {
+                let booked = room.lines.book(part, FIRST);
+                if booked {
+                    room.lines.unbook(part, FIRST);
+                }
+                booked
+            } else {
+                room.lines.fits(part, FIRST)
+            };
+            let judged = if answer {
+                Judged::Passed
+            } else {
+                Judged::WouldHold
+            };
+            room.lines.count(-100, judged);
+            let mut counts = Vec::new();
+            room.admitted
+                .counts(|count| counts.push((count.band, count.result, count.count)));
+            (answer, room.lines.open(), room.first(), counts)
+        };
+        let (booked, free) = (judged(true), judged(false));
+        assert_eq!(booked, free, "{sent} sent, {tokens} asked");
+        assert_eq!(free.0, holds, "{sent} sent, {tokens} asked");
+    }
+    // One body: no copy of the rule stands beside it.
+    let booking = include_str!("../../../../../src/engine/framework/admission/booked.rs");
+    let lines = include_str!("../../../../../src/engine/framework/admission.rs");
+    let stands = |text: &str| booking.matches(text).count() + lines.matches(text).count();
+    assert_eq!(stands("fn holds_booked("), 1, "one body");
+    assert_eq!(stands("self.holds_booked(part, pools, true)"), 1);
+    assert_eq!(stands("self.holds_booked(part, pools, false)"), 1);
+    assert_eq!(stands("<= rule.reopen * limit"), 1, "one reopen compare");
+    assert_eq!(stands("<= self.hold.share * (limit - held)"), 1);
 }
 
 #[test]
@@ -316,7 +407,7 @@ fn a_stale_report_and_a_worker_that_is_not_ready_leave_both_sums() {
         .swept(&room.clock, start + MAX_AGE + Duration::from_secs(1));
     assert_eq!(room.first(), (0.0, 0.0, 0), "a stale report counts nobody");
     assert_eq!(
-        room.lines.judge(&request(-100)),
+        judge(&room.lines, &request(-100)),
         Some(Judged::WouldHold),
         "the gate is closed"
     );
@@ -422,7 +513,7 @@ fn a_later_engine_goes_on_from_the_counts_of_a_name_that_stands() {
     let standing = room(rules(), 1);
     let start = Instant::now();
     standing.staffed(&standing.loads(&[(0, 0)], start), start);
-    assert_eq!(standing.lines.judge(&request(-100)), Some(Judged::Passed));
+    assert_eq!(judge(&standing.lines, &request(-100)), Some(Judged::Passed));
     let passed = |admitted: &Admitted| {
         let mut told = Vec::new();
         admitted.counts(|count: AdmissionCount<'_>| {
@@ -441,7 +532,7 @@ fn a_later_engine_goes_on_from_the_counts_of_a_name_that_stands() {
     );
     // The two engines count into the same cells: a request judged under
     // the standing one behind the call is in the later one's count.
-    assert_eq!(standing.lines.judge(&request(-100)), Some(Judged::Passed));
+    assert_eq!(judge(&standing.lines, &request(-100)), Some(Judged::Passed));
     assert_eq!(passed(&later.admitted), [("batch".to_owned(), 2)]);
     // A name that left starts at zero where it comes back.
     let mut other = Admitted::new(1, 0);
@@ -734,18 +825,22 @@ fn a_judgment_inside_a_removal_reads_the_sums_that_stood() {
     room.staffed(&room.loads(&[(0, 5), (1, 9)], start), start);
     assert_eq!(room.first(), (14.0, 20.0, 2));
     let held = Some(Judged::WouldHold);
-    assert_eq!(room.lines.judge(&request(-100)), held, "14 and 7, over 20");
+    assert_eq!(
+        judge(&room.lines, &request(-100)),
+        held,
+        "14 and 7, over 20"
+    );
     // The second worker leaves. A request is judged inside each restate of
     // the pass, and at the read that sets its latch.
     room.workers[1].set_status(WorkerStatus::NotReady);
     let judged = Rc::new(RefCell::new(Vec::new()));
     let (lines, inside) = (Arc::clone(&room.lines), Rc::clone(&judged));
-    between(move || inside.borrow_mut().push(lines.judge(&request(-100))));
+    between(move || inside.borrow_mut().push(judge(&lines, &request(-100))));
     room.admitted.swept(&room.clock, start);
     drop(BETWEEN.with(RefCell::take));
     assert_eq!(*judged.borrow(), [held; 3], "no use under another's limit");
     assert_eq!(room.first(), (5.0, 10.0, 1));
-    assert_eq!(room.lines.judge(&request(-100)), held, "5 and 7, over 10");
+    assert_eq!(judge(&room.lines, &request(-100)), held, "5 and 7, over 10");
 }
 
 /// A worker that leaves its pool takes its part and its capacity out of the
@@ -766,7 +861,11 @@ fn a_judgment_inside_a_leaving_reads_the_leavers_sends_under_the_new_limit() {
     room.send(&tally, 1, 100, sent);
     assert_eq!(room.first(), (14.0, 20.0, 2), "5 and 2, and one send");
     let held = Some(Judged::WouldHold);
-    assert_eq!(room.lines.judge(&request(-100)), held, "14 and 7, over 20");
+    assert_eq!(
+        judge(&room.lines, &request(-100)),
+        held,
+        "14 and 7, over 20"
+    );
     // The second worker leaves: the next list holds the first alone, and
     // the list that held both falls. A request is judged inside the
     // leaving, inside the first worker's restate and at the latch's read.
@@ -775,12 +874,12 @@ fn a_judgment_inside_a_leaving_reads_the_leavers_sends_under_the_new_limit() {
     room.ids.truncate(1);
     let judged = Rc::new(RefCell::new(Vec::new()));
     let (lines, inside) = (Arc::clone(&room.lines), Rc::clone(&judged));
-    between(move || inside.borrow_mut().push(lines.judge(&request(-100))));
+    between(move || inside.borrow_mut().push(judge(&lines, &request(-100))));
     room.staffed(&loads, sent);
     drop(BETWEEN.with(RefCell::take));
     assert_eq!(*judged.borrow(), [held; 3], "no use under another's limit");
     assert_eq!(room.first(), (5.0, 10.0, 1));
-    assert_eq!(room.lines.judge(&request(-100)), held, "5 and 7, over 10");
+    assert_eq!(judge(&room.lines, &request(-100)), held, "5 and 7, over 10");
 }
 
 /// A send reads the table of senders and then adds its part, under no lock.
@@ -850,7 +949,7 @@ fn a_judgment_that_a_restate_overtakes_reads_the_sums_again() {
             lines.sums[0].restated(&mut None, Some(part));
         }
     });
-    let judged = room.lines.judge(&request(-100));
+    let judged = judge(&room.lines, &request(-100));
     drop(BETWEEN.with(RefCell::take));
     assert_eq!(judged, Some(Judged::WouldHold), "14 and 7, over 20");
     assert_eq!(room.first(), (14.0, 20.0, 2));
@@ -882,7 +981,11 @@ fn a_judgment_between_two_lines_writes_reads_them_one_restate_apart() {
     let start = Instant::now();
     room.staffed(&report(14, 12, start), start);
     let (passed, held) = (Some(Judged::Passed), Some(Judged::WouldHold));
-    assert_eq!(room.lines.judge(&request(-100)), held, "14 and 7, over 20");
+    assert_eq!(
+        judge(&room.lines, &request(-100)),
+        held,
+        "14 and 7, over 20"
+    );
     // The next report lowers the first line to 7 and raises the second to
     // its limit of 20: the request fits the first then, and not the
     // second. A request is judged inside each line's write, at each
@@ -890,7 +993,7 @@ fn a_judgment_between_two_lines_writes_reads_them_one_restate_apart() {
     // second line, whose crossing the restate says.
     let judged = Rc::new(RefCell::new(Vec::new()));
     let (lines, inside) = (Arc::clone(&room.lines), Rc::clone(&judged));
-    between(move || inside.borrow_mut().push(lines.judge(&request(-100))));
+    between(move || inside.borrow_mut().push(judge(&lines, &request(-100))));
     let next = start + Duration::from_secs(1);
     room.admitted
         .reported(&report(7, 20, next), &room.clock, next);
@@ -898,7 +1001,11 @@ fn a_judgment_between_two_lines_writes_reads_them_one_restate_apart() {
     // Inside the first line's write both lines read as they stood. Inside
     // the second's the first reads 7, and the second reads 12 still.
     assert_eq!(*judged.borrow(), [held, passed, held, held, held]);
-    assert_eq!(room.lines.judge(&request(-100)), held, "the second, at 20");
+    assert_eq!(
+        judge(&room.lines, &request(-100)),
+        held,
+        "the second, at 20"
+    );
 }
 
 /// The pass that sets the latch reads a line's flag and its use, and stores
@@ -917,7 +1024,11 @@ fn a_pass_stores_a_lines_flag_over_no_mark_that_a_request_set_inside_it() {
     let start = Instant::now();
     room.staffed(&room.loads(&[(0, 12)], start), start);
     let (passed, held) = (Some(Judged::Passed), Some(Judged::WouldHold));
-    assert_eq!(room.lines.judge(&request(-100)), passed, "12 and 8, at 20");
+    assert_eq!(
+        judge(&room.lines, &request(-100)),
+        passed,
+        "12 and 8, at 20"
+    );
     // The upkeep's pass runs the step twice: at the line's restate, and at
     // its read as the latch is set, behind the pass's read of its flag.
     // There a send takes the line to its limit, and a request finds it
@@ -931,7 +1042,7 @@ fn a_pass_stores_a_lines_flag_over_no_mark_that_a_request_set_inside_it() {
                 tokens: 0,
             };
             inside.lines.since[0].add(send);
-            assert_eq!(inside.lines.judge(&request(-100)), held, "20 of 20");
+            assert_eq!(judge(&inside.lines, &request(-100)), held, "20 of 20");
         }
     });
     room.admitted.swept(&room.clock, start);
@@ -940,7 +1051,7 @@ fn a_pass_stores_a_lines_flag_over_no_mark_that_a_request_set_inside_it() {
     room.lines.since[0].less((1, 0));
     room.admitted.swept(&room.clock, start);
     assert_eq!(room.first(), (12.0, 20.0, 1));
-    let judged = room.lines.judge(&request(-100));
+    let judged = judge(&room.lines, &request(-100));
     assert_eq!(judged, held, "12, over the reopen mark of 10");
 }
 
@@ -962,7 +1073,11 @@ fn a_pass_opens_the_latch_over_no_mark_that_a_request_set_inside_it() {
     room.staffed(&room.loads(&[(0, 12)], start), start);
     assert_eq!(room.first(), (12.0, 20.0, 1));
     let (passed, held) = (Some(Judged::Passed), Some(Judged::WouldHold));
-    assert_eq!(room.lines.judge(&request(-100)), passed, "12 and 8, at 20");
+    assert_eq!(
+        judge(&room.lines, &request(-100)),
+        passed,
+        "12 and 8, at 20"
+    );
     // The upkeep's pass runs the step four times: at each line's restate,
     // and at each line's read as the latch is set. The fourth is the second
     // line's read: the first line's flag is stored clear, and the latch is
@@ -978,17 +1093,17 @@ fn a_pass_opens_the_latch_over_no_mark_that_a_request_set_inside_it() {
                 tokens: 0,
             };
             inside.lines.since[0].add(send);
-            assert_eq!(inside.lines.judge(&request(-100)), held, "20 of 20");
+            assert_eq!(judge(&inside.lines, &request(-100)), held, "20 of 20");
             inside.lines.since[0].less((1, 0));
         }
     });
     room.admitted.swept(&room.clock, start);
     drop(BETWEEN.with(RefCell::take));
     assert_eq!(room.first(), (12.0, 20.0, 1), "under its limit again");
-    let judged = room.lines.judge(&request(-100));
+    let judged = judge(&room.lines, &request(-100));
     assert_eq!(judged, held, "the latch is closed over the mark");
     room.admitted.swept(&room.clock, start);
-    let judged = room.lines.judge(&request(-100));
+    let judged = judge(&room.lines, &request(-100));
     assert_eq!(judged, held, "12, over the reopen mark of 10");
 }
 
@@ -1002,12 +1117,12 @@ fn a_request_that_finds_a_line_at_its_limit_does_not_fit_it() {
     let room = room(vec![line(&[(QUEUED, 1.0)], 4.0, None)], 1);
     let start = Instant::now();
     room.staffed(&room.loads(&[(0, 1)], start), start);
-    assert_eq!(room.lines.judge(&request(-100)), Some(Judged::Passed));
+    assert_eq!(judge(&room.lines, &request(-100)), Some(Judged::Passed));
     // The worker's part reaches its capacity, as its restate writes it,
     // and no pass has set the latch yet.
     room.lines.sums[0].restated(&mut Some((1.0, 4.0)), Some((4.0, 4.0)));
     assert_eq!(room.lines.latch.load(Relaxed), 0, "the latch is the pass's");
-    assert_eq!(room.lines.judge(&request(-100)), Some(Judged::WouldHold));
+    assert_eq!(judge(&room.lines, &request(-100)), Some(Judged::WouldHold));
     assert_ne!(room.lines.latch.load(Relaxed), 0, "marked for the next");
 }
 
@@ -1022,11 +1137,11 @@ fn a_request_that_finds_its_pool_emptied_has_no_room_ahead_of_the_latch() {
     let room = room(vec![line(&[(QUEUED, 1.0)], 4.0, None)], 1);
     let start = Instant::now();
     room.staffed(&room.loads(&[(0, 1)], start), start);
-    assert_eq!(room.lines.judge(&request(-100)), Some(Judged::Passed));
+    assert_eq!(judge(&room.lines, &request(-100)), Some(Judged::Passed));
     // The worker's part leaves the sums, as its restate writes it, and no
     // pass has set the latch yet.
     room.lines.sums[0].restated(&mut Some((1.0, 4.0)), None);
-    assert_eq!(room.lines.judge(&request(-100)), Some(Judged::WouldHold));
+    assert_eq!(judge(&room.lines, &request(-100)), Some(Judged::WouldHold));
     assert_eq!(room.lines.latch.load(Relaxed), 0, "the latch is the pass's");
 }
 
@@ -1040,7 +1155,7 @@ fn a_pools_first_worker_ends_the_crossing_of_an_empty_pool() {
     // The limit is 4 and the reopen mark 2.
     let room = room(vec![line(&[(QUEUED, 1.0)], 4.0, None)], 1);
     let start = Instant::now();
-    let judged = || room.lines.judge(&request(-100));
+    let judged = || judge(&room.lines, &request(-100));
     assert_eq!(judged(), Some(Judged::WouldHold), "nobody is counted");
     room.staffed(&room.loads(&[(0, 3)], start), start);
     assert_eq!(room.first(), (3.0, 4.0, 1));
@@ -1054,10 +1169,10 @@ fn a_pools_first_worker_ends_the_crossing_of_an_empty_pool() {
     assert_eq!(judged(), Some(Judged::Passed), "under its limit again");
 }
 
-/// A part is booked by the rule the judge of `log-only` fits it by
-/// ([`Lines::fits`]). A request that finds a line at its limit books
-/// nothing, though it adds nothing to that line, and it marks the line
-/// crossed for the requests behind it. No part stays on the lines.
+/// A request that finds a line at its limit books nothing
+/// ([`Lines::book`]), though it adds nothing to that line, and it marks
+/// the line crossed for the requests behind it. No part stays on the
+/// lines.
 #[test]
 fn a_request_that_finds_a_line_at_its_limit_books_nothing() {
     let room = room(vec![line(&[(QUEUED, 1.0)], 4.0, None)], 1);

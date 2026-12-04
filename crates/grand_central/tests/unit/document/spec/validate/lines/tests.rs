@@ -3,7 +3,7 @@
 
 use serde_json::{json, Value};
 
-use super::{ON_BESIDE_UNTOLD, ON_UNDER_EPD, SECOND_TALLY, SHARE_UNDER_ONE};
+use super::{ON_BESIDE_UNTOLD, ON_UNDER_EPD, SECOND_TALLY};
 use crate::{
     document::spec::{
         AcrossRanks, Admission, AdmissionMode, AppliedSpec, BindingAdmission, PolicySpec,
@@ -190,16 +190,21 @@ fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
     );
 
     // A share under 1 is a part of the room between a host's own sends
-    // and what the reports state. The judge of `log-only` reads none, so
-    // the field would be read by nothing there: it is refused.
+    // and what the reports state. The one judge of both modes reads it,
+    // so the document is taken under `log-only`: its admission keeps a
+    // booking, and the engine says so where the document is applied. At
+    // the whole share it keeps none.
     let mut shared = on.clone();
     for admission in shared.admissions.values_mut() {
         admission.share = 0.5;
     }
-    assert_eq!(
-        lacks(&shared),
-        ("admissions.batch.share".to_owned(), SHARE_UNDER_ONE)
-    );
+    let books = |document: &PolicySpec| {
+        let applied = validated(document).expect("in this build");
+        let admitted = applied.engine().admitted();
+        admitted.is_some_and(|admitted| admitted.holds())
+    };
+    assert!(books(&shared), "log-only at a share under 1");
+    assert!(!books(&on), "log-only at the whole share");
 
     // A binding that lists labels keeps its admission: the lines count the
     // workers that the labels keep.

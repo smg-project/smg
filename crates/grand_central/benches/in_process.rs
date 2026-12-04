@@ -68,6 +68,10 @@
 //! a request that takes a ticket and gives it up, and a ticket's turn
 //! taken up. One caller asks the one call (`--entry place`) of a single
 //! request's cell.
+//! `--admission shared` names one under `log-only` at a `share` under 1
+//! that holds their band: each request books its part as under `enforced`.
+//! `--admission shared-unheld` names that one where it holds no band of
+//! theirs.
 //! `--limit admission` has the cell's binding name an admission that is on
 //! and states one limit by admission, of amounts no run reaches: each
 //! request is charged in its one counter and placed. `--limit tenant`
@@ -1643,6 +1647,9 @@ struct Run {
     /// What the run times of a ticket under such an admission: nothing,
     /// its issue or its turn.
     ticketed: admitted::Ticketed,
+    /// Whether the cell's admission states a `share` under 1, under
+    /// `log-only`.
+    shared: bool,
     callers: usize,
     /// How many in a hundred of the cell's requests a copy of the cell's
     /// profile decides, as its binding's canary; `0` names none.
@@ -1713,6 +1720,7 @@ fn run() -> Run {
         admission: None,
         enforced: false,
         ticketed: admitted::Ticketed::No,
+        shared: false,
         callers: 1,
         canary: 0,
         cell: Cell::named("round_robin"),
@@ -1750,9 +1758,12 @@ fn run() -> Run {
             "--admission" => {
                 run.enforced = value.starts_with("enforced");
                 run.ticketed = admitted::ticketed(&value);
+                run.shared = value.starts_with("shared");
                 run.admission = match value.as_str() {
-                    "held" | "enforced" | "enforced-issue" | "enforced-turn" => Some(true),
-                    "unheld" | "enforced-unheld" => Some(false),
+                    "held" | "enforced" | "enforced-issue" | "enforced-turn" | "shared" => {
+                        Some(true)
+                    }
+                    "unheld" | "enforced-unheld" | "shared-unheld" => Some(false),
                     other => panic!("no admission {other}"),
                 };
             }

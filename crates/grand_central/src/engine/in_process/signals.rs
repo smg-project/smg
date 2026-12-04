@@ -177,8 +177,8 @@ impl<M: RequestMaker> Maker for M {}
 /// which decides a request whose binding lists no label as it stands, with
 /// its cells where its profile reads a signal. A request that a limit of
 /// its admission refuses is shed ahead of both, and decided no further
-/// ([`admitted::charge`]). A request that an
-/// admission holds under `enforce` is answered or decided by the hold
+/// ([`admitted::charge`]). A request held by an
+/// admission that keeps a booking is answered or decided by the hold
 /// ([`hold::single`]), behind the judge's answer. So the decision every
 /// other request takes holds no instruction of an admission. A document of
 /// signals alone pays the one test it paid, of the word that says either
@@ -225,7 +225,7 @@ pub(super) fn decide<'a>(
                     return refused;
                 }
             }
-            // An admission that holds requests answers a request of a
+            // An admission that keeps a booking answers a request of a
             // band it holds, and decides one that passes
             // ([`hold::single`]).
             let judged = admitted::judge(own, &request.facts, &[members], loads, now);

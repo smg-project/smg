@@ -262,7 +262,7 @@ It still calls the policy spec "the policy document".
 
 - The `epd` plan under an admission.
 
-- A `share` under 1 with `log-only` and a `rule_placed: untold` sessions rule, each beside an admission's line.
+- A `rule_placed: untold` sessions rule beside an admission's line.
 
 - An admission's rate limit in the standalone service, and a limit that counts a response's tokens: [the rate limit](docs/rate-limit.md) is the design.
 
