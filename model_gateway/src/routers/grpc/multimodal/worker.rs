@@ -2761,6 +2761,7 @@ mod tests {
             anyhow::Error::new(super::super::process::PreprocessingError::new(
                 "Audio preprocessing failed",
                 TransformError::DecodedTooLarge {
+                    stage: "decoded",
                     bytes: 16,
                     limit: 8,
                     knob: "SMG_AUDIO_MAX_DECODED_BYTES",

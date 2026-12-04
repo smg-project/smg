@@ -105,14 +105,14 @@ async fn decode_audio_with_symphonia_blocking(
 /// size refusal, told apart from a decode failure by its code.
 fn audio_decode(error: TransformError) -> MediaConnectorError {
     match error {
-        TransformError::DecodedTooLarge { bytes, limit, knob } => {
-            MediaConnectorError::DecodedTooLarge {
-                media: "audio",
-                bytes,
-                limit,
-                knob,
-            }
-        }
+        TransformError::DecodedTooLarge {
+            bytes, limit, knob, ..
+        } => MediaConnectorError::DecodedTooLarge {
+            media: "audio",
+            bytes,
+            limit,
+            knob,
+        },
         other => MediaConnectorError::AudioDecode(other.to_string()),
     }
 }
@@ -272,7 +272,7 @@ async fn decode_audio_with_ffmpeg(bytes: Bytes) -> Result<DecodedAudio, MediaCon
             String::from_utf8_lossy(&output.stderr)
         )));
     }
-    ensure_decoded_byte_limit(output.stdout.len(), audio_max_decoded_bytes())
+    ensure_decoded_byte_limit("decoded", output.stdout.len(), audio_max_decoded_bytes())
         .map_err(audio_decode)?;
     if output.stdout.len() % 4 != 0 {
         return Err(MediaConnectorError::AudioDecode(format!(
@@ -314,15 +314,17 @@ fn ensure_decoded_sample_limit(
     let decoded_bytes = total_samples.checked_mul(size_of::<f32>()).ok_or_else(|| {
         TransformError::ShapeError("decoded audio byte size overflow".to_string())
     })?;
-    ensure_decoded_byte_limit(decoded_bytes, max_decoded_bytes)
+    ensure_decoded_byte_limit("decoded", decoded_bytes, max_decoded_bytes)
 }
 
 pub(super) fn ensure_decoded_byte_limit(
+    stage: &'static str,
     decoded_bytes: usize,
     max_decoded_bytes: usize,
 ) -> Result<(), TransformError> {
     if decoded_bytes > max_decoded_bytes {
         return Err(TransformError::DecodedTooLarge {
+            stage,
             bytes: decoded_bytes,
             limit: max_decoded_bytes,
             knob: "SMG_AUDIO_MAX_DECODED_BYTES",
