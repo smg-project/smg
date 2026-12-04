@@ -515,8 +515,11 @@ impl RouterConfig {
     /// would be shown the request's id, and no request would follow the pin
     /// under the issued one. A rule that reads that header behind the one
     /// its id comes back under is taken. The validator asks the judge ahead
-    /// of the document's own check, so a document that holds another fault
-    /// too is refused for this rule first.
+    /// of the table's words and of the document's own check, so a document
+    /// that holds a fault of those too is refused for this rule first. Two
+    /// refusals stand ahead of it: one by a judge that the host's own
+    /// table brought, and an admission whose hold this gateway cannot keep
+    /// (`holds_fit`).
     fn issued_ids_return(document: &PolicySpec) -> Result<(), SpecError> {
         let mut issued = document.issued_session_headers();
         match issued.find(|(_, header)| header == "x-request-id") {
@@ -2256,7 +2259,8 @@ mod tests {
     /// refusal is of the kind a host that issues no id refuses the word by.
     /// The rule without the word is taken, and so is the word where that
     /// header stands behind the one the id comes back under. A document
-    /// that holds another fault too is refused for the rule first.
+    /// that holds a fault of the validator's own check too, a wrong
+    /// `apiVersion` here, is refused for the rule first.
     #[test]
     fn a_rule_whose_issued_id_comes_back_under_x_request_id_is_refused_by_the_words_path() {
         let spec = |rule: &str| {

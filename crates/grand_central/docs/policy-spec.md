@@ -1450,7 +1450,7 @@ Its queued answer goes back before the request is placed, and its pin leaves at 
 A gateway refuses the word as not in this build where the id would come back under `x-request-id`, at `bindings[N].sessions.issue_session_id`.
 It states its own id of the request under that header on every response, so the issued id would not reach the client.
 It refuses the spec at its start and where its controller pushes it.
-A spec that holds another fault too is refused for this rule first.
+A spec that holds another fault too is refused for this rule first, behind an `enforce` admission that the gateway cannot hold.
 A rule that names another header ahead of that one is taken.
 
 The standalone controller takes the word by its clients' word: a frame states the issued id as its request's key, and the controller pins it.
