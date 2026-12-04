@@ -123,18 +123,15 @@ fn an_admission_in_enforce_is_built_under_a_host_that_holds_requests() {
     assert!(admitted.is_some_and(|admitted| admitted.holds()));
 }
 
-/// A line that names a signal, in its sum or as its capacity, is built
-/// under a host whose load reports restate the lines, as an SMG gateway's
-/// do. No stage of the document reads a signal, so it asks its host no
+/// A line that names a signal, in its sum or as its capacity, is built.
+/// No stage of the document reads a signal, so it asks its host no
 /// cells beside a decision's rows: a line's values come with the load
 /// reports, which the document asks already. So does a document whose
 /// line names signals alone: the shape check holds every admission with
 /// lines to one line that counts the engine's own sends, and that line
-/// asks the reports. A host whose reports restate no line, as the
-/// standalone service's, answers such a document as it answers one whose
-/// lines name none.
+/// asks the reports.
 #[test]
-fn a_line_that_names_a_signal_is_built_where_the_reports_restate_the_lines() {
+fn a_line_that_names_a_signal_is_built() {
     let declare = |mut document: PolicySpec| {
         let held = SignalSpec {
             unit: "tokens".into(),
@@ -144,15 +141,6 @@ fn a_line_that_names_a_signal_is_built_where_the_reports_restate_the_lines() {
         document.signals.insert("held".into(), held);
         document
     };
-    // What the standalone service is answered: its reports restate no line.
-    let unfed = |document: &PolicySpec| {
-        let catalog = StageRegistry::builtin()
-            .stating_priorities()
-            .without_restated_lines();
-        AppliedSpec::validate_in(document, &catalog, &[]).err()
-    };
-    let plain = unfed(&admitting(single(), sends()));
-    assert!(plain.is_some(), "that host runs no admission");
     let summed = json!([{ "used": { "sent.requests": 1, "signal.held": 1 }, "capacity": 4 }]);
     let bounded = json!([{ "used": { "sent.requests": 1 }, "capacity": "signal.held" }]);
     let alone = json!([
@@ -165,7 +153,6 @@ fn a_line_that_names_a_signal_is_built_where_the_reports_restate_the_lines() {
         assert!(built.engine().admitted().is_some());
         let needs = built.needs();
         assert!(needs.loads && !needs.signal_cells);
-        assert_eq!(unfed(&document), plain);
     }
 }
 

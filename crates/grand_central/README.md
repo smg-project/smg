@@ -258,7 +258,7 @@ It still calls the policy spec "the policy document".
 
 - A routing key, a shadow or the `consistent-hash` profile on a `pd-pair` or an `epd` binding beside such a match.
 
-- An admission that is on in the standalone service: [the admission step](docs/admission.md) is the design.
+- An admission's `mode: enforce` and a limit that is on in the standalone service, which runs an admission's lines under `log-only`: [the admission step](docs/admission.md) is the design.
 
 - An admission's hold in an SMG gateway under a controller.
 

@@ -205,10 +205,9 @@ pub struct BindingSpec {
     pub shadow: Option<ShadowSpec>,          // a second profile run for comparison only
     pub canary: Option<CanarySpec>,          // a second profile that decides a share of the requests
     pub profile_override: Override,          // whether a request may name its profile (`override`)
-    // an admission switched on runs in an SMG gateway and in a host that links the library,
-    // under `enforce` where the host holds requests, as a gateway that follows no controller
-    // does, and is refused
-    // elsewhere; a canary this build does not decide is refused: section 14
+    // an admission switched on runs in an SMG gateway, in the standalone service and in a host
+    // that links the library, under `enforce` where the host holds requests, as a gateway that
+    // follows no controller does; a canary this build does not decide is refused: section 14
 }
 
 pub struct Match {
@@ -5207,11 +5206,10 @@ It is bounded by the tree's size bound and the time between two eviction passes.
   the canary profile of a binding of one profile may read a hash ring by a place of its own, where no ring is lent and in a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`): a request the canary takes is stated that profile's places on the lent ring, in the place of the binding's own;
   such a ring place stays refused by the canary's path on a pair's side, in a document that matches by a fact of the request, and under a lender whose requests a maker of its own makes
 
-- An `admission` switched on: `mode: log-only` runs in an SMG gateway and in a host that links the library: the engine judges and counts, and holds nothing ([the admission step](admission.md));
-  the gateway's metrics page shows the counts;
+- An `admission` switched on: `mode: log-only` runs in an SMG gateway, in the standalone service and in a host that links the library: the engine judges and counts, and holds nothing ([the admission step](admission.md));
+  the gateway's metrics page and the service's show the counts;
   `enforce` runs in a host that says it holds requests: a host that links the library, and an SMG gateway that follows no controller, whose routes keep a held request until its turn;
-  a gateway under a controller refuses `enforce` at its `mode`;
-  the standalone service refuses one that is on
+  a gateway under a controller refuses `enforce` at its `mode`, and the standalone service refuses it
 
 - A request that names its profile (`override: allowed`): built under every plan, in a document that matches on a fact of the request too, on a binding of either pair plan there, and on a `pd-pair` binding only where no `pd-pair` binding names a canary, for a host that links the library: it says that it hands names (`StageRegistry::naming_profiles`) and hands the engine one (`InProcess::place_overriding`);
   one name decides both sides of a pair, the encode side of `epd` stays the binding's, and a decode decided again goes by the name its placement kept;
@@ -5529,9 +5527,9 @@ A canary may name its requests in the place of a share: the tenants whose reques
 Nothing is drawn then.
 A session whose requests differ in the header falls on both sides, and a pinned key keeps its worker whichever profile decides.
 A document that writes any other `canary` is refused: no engine runs it.
-An `admission` switched on runs under `mode: log-only` in an SMG gateway and in a host that links the library.
+An `admission` switched on runs under `mode: log-only` in an SMG gateway, in the standalone service and in a host that links the library.
 Under `enforce` it runs in a host that says it holds requests: such a host that links the library, and an SMG gateway that follows no controller.
-The standalone service refuses one that is on.
+The standalone service refuses that mode.
 
 A `pd-pair` binding names its canary's profiles by side (`canary.profiles`), as it names its own, and a side left out keeps the binding's profile.
 An `epd` binding names its canary the same way, for the two sides of its pair and for its encode side.
