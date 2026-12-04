@@ -30,13 +30,17 @@ use openai_protocol::{
 };
 use reasoning_parser::ParserFactory as ReasoningParserFactory;
 use smg_external_router::header_utils::insert_routed_worker_id;
+use smg_grand_central::tracking::Placed;
 use tool_parser::ParserFactory as ToolParserFactory;
 use tracing::{debug, error};
 
 use super::{
     common::{
         response_formatting::TokenCounts,
-        responses::StreamStartupSender,
+        responses::{
+            streaming::{IssuedHeader, Relayed},
+            StreamStartupSender,
+        },
         stages::{pd_protocol::PdProtocol, *},
     },
     context::*,
@@ -918,16 +922,45 @@ impl RequestPipeline {
                 http::HeaderValue::from_static(parser.name()),
             );
         }
-        if let Some(workers) = ctx.workers.as_ref() {
-            let placed = match workers {
-                WorkerSelection::Single { worker } => worker,
-                WorkerSelection::Disaggregated { decode, .. } => decode,
-            };
+        if let Some(placed) = Self::placed(ctx) {
             insert_routed_worker_id(response.headers_mut(), placed.worker().redacted_url());
-            // The session id the request was issued, where the spec issues one.
-            placement::insert_issued_session(response.headers_mut(), placed);
+            // The session id the request was issued, where the spec issues
+            // one. The response's extensions keep the header too, for the
+            // Responses road: it builds its own answer of this one's parts,
+            // and does not know the name the binding reads.
+            if let Some((name, value)) = placement::issued_session_header(placed) {
+                response.headers_mut().insert(&name, value.clone());
+                response.extensions_mut().insert(IssuedHeader(name, value));
+            }
         }
         response
+    }
+
+    /// The answer a response of `ctx` is attributed to: the worker of a
+    /// single request, and a pair's decode.
+    fn placed(ctx: &DispatchContext) -> Option<&Placed> {
+        Some(match ctx.workers.as_ref()? {
+            WorkerSelection::Single { worker } => worker,
+            WorkerSelection::Disaggregated { decode, .. } => decode,
+        })
+    }
+
+    /// The header of the session id the request of `ctx` was issued, where
+    /// the spec issues one ([`placement::issued_session_header`]).
+    fn issued_session(ctx: &DispatchContext) -> Option<IssuedHeader> {
+        let (name, value) = placement::issued_session_header(Self::placed(ctx)?)?;
+        Some(IssuedHeader(name, value))
+    }
+
+    /// What a Responses answer carries of the chat answer of `ctx`: the
+    /// parser that read it, as the chat route names it, and the header of
+    /// the session id its request was issued.
+    fn relayed(ctx: &DispatchContext) -> Relayed {
+        let named = |parser: ParserChoice| http::HeaderValue::from_static(parser.name());
+        Relayed {
+            parser: ctx.parser.map(named),
+            issued: Self::issued_session(ctx),
+        }
     }
 
     /// One router request under this pipeline's labels, the count the
@@ -1150,17 +1183,14 @@ impl RequestPipeline {
             match outcome {
                 Ok(outcome) => {
                     // The parser that read the answer, as the Responses stream's
-                    // own answer names it: a stream answers early, its header
-                    // set by `routed_response`.
-                    let parser = match &outcome {
-                        RunOutcome::Early(response) => {
-                            response.headers().get(symphony::HEADER).cloned()
-                        }
-                        RunOutcome::Final(dctx, _) => dctx
-                            .parser
-                            .map(|parser| http::HeaderValue::from_static(parser.name())),
+                    // own answer names it, and the session id the request
+                    // was issued: a stream answers early, its headers set
+                    // by `routed_response`.
+                    let relayed = match &outcome {
+                        RunOutcome::Early(response) => Relayed::of(response),
+                        RunOutcome::Final(dctx, _) => Self::relayed(dctx),
                     };
-                    let _ = startup.send(Ok(parser));
+                    let _ = startup.send(Ok(relayed));
                     Ok(outcome)
                 }
                 Err(failure) => {
@@ -1590,8 +1620,10 @@ impl RequestPipeline {
     /// each takes the reservation a chat request takes (reserved at ingress
     /// under a charge id of its own, settled with the engine's counts, closed
     /// unsettled when the iteration fails). Two differences:
-    /// 1. Returns the completion with the parser that read it (what the chat
-    ///    route answers in `x-smg-parser`), as a Result for tool_loop composition
+    /// 1. Returns the completion with what the chat route answers in headers
+    ///    beside it ([`Relayed`]: the parser that read it, in `x-smg-parser`,
+    ///    and the session id the request was issued), as a Result for
+    ///    tool_loop composition
     /// 2. Disallows streaming (responses endpoint uses different SSE format)
     pub async fn execute_chat_for_responses(
         &self,
@@ -1600,7 +1632,7 @@ impl RequestPipeline {
         model_id: String,
         components: Arc<SharedComponents>,
         tenant_request_meta: Option<TenantRequestMeta>,
-    ) -> Result<(ChatCompletionResponse, Option<ParserChoice>), Response> {
+    ) -> Result<(ChatCompletionResponse, Relayed), Response> {
         let rate_limit_cell = Arc::new(RateLimitCell::new());
         let run = {
             let mut ctx = Box::new(RequestContext::for_chat(
@@ -1629,7 +1661,7 @@ impl RequestPipeline {
                     rate_limit_cell
                         .settle(Self::recorded_settlement(&dctx.response))
                         .await;
-                    Ok((response, dctx.parser))
+                    Ok((response, Self::relayed(&dctx)))
                 }
                 Some(_) => {
                     error!(

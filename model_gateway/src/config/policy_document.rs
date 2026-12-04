@@ -63,6 +63,9 @@ const UNDER_CONTROL: &str = "a mode this gateway takes while grand_central_addre
 /// Why an admission's cap is refused where the caps of the admissions under
 /// `enforce` reach the bound on requests in flight.
 const HOLDS_REACH_IN_FLIGHT: &str = "a cap that max_concurrent_requests leaves room for: a held request keeps its place in flight, and with this one the caps of the admissions under `enforce` reach that bound; lower a cap, or raise the bound";
+/// What this gateway does not do under a sessions rule's
+/// `issue_session_id`: hand an id out under `x-request-id`.
+const ISSUED_UNDER_REQUEST_ID: &str = "issuing a session id under `x-request-id` (this gateway states its own id of each request there, over the issued one: name another header ahead of it)";
 
 /// What this gateway says of its requests' callers, under its one
 /// setting ([`RouterConfig::stage_table`]). The crate's validator asks it
@@ -430,9 +433,11 @@ impl RouterConfig {
     /// asked at every check over it: a spec a controller pushes is refused
     /// as a start's is.
     ///
-    /// The table's judge refuses one thing more, and the validator asks it
+    /// The table's judge refuses two things more, and the validator asks it
     /// ahead of both words: an admission under `enforce` that this gateway
-    /// cannot keep the hold of (`holds_fit`). A judge that `own` brought
+    /// cannot keep the hold of (`holds_fit`), and a sessions rule whose
+    /// issued id would come back under `x-request-id`
+    /// (`issued_ids_return`). A judge that `own` brought
     /// stays and is asked first, and the gateway's behind it
     /// ([`StageRegistry::judged_also_by`]). Answers of a caller that `own`
     /// brought do not stay: the gateway's replace them, and a host that
@@ -463,7 +468,8 @@ impl RouterConfig {
             // The controller's reason stands ahead of the scheduler's: a
             // gateway under a controller keeps no hold, whatever its
             // scheduler's setting and whatever word a host's table says.
-            Self::holds_fit(document, led.or(scheduler), in_flight)
+            Self::holds_fit(document, led.or(scheduler), in_flight)?;
+            Self::issued_ids_return(document)
         })
     }
 
@@ -497,6 +503,27 @@ impl RouterConfig {
         let applied = AppliedSpec::validate_in(document, stages, &self.denied_view_headers())?;
         document.shadows_run()?;
         Ok(applied)
+    }
+
+    /// Refuses a sessions rule whose issued id would come back under
+    /// `x-request-id`, by the word's path: the table's judge
+    /// ([`Self::stage_table`]), so a spec a controller pushes is refused as
+    /// a start's is. It is refused as not in this build, the kind a host
+    /// that issues no id refuses the word by. The request-id layer states
+    /// this gateway's own id of a request under that header on every
+    /// response (`middleware::request_id`), over the issued one. The client
+    /// would be shown the request's id, and no request would follow the pin
+    /// under the issued one. A rule that reads that header behind the one
+    /// its id comes back under is taken.
+    fn issued_ids_return(document: &PolicySpec) -> Result<(), SpecError> {
+        let mut issued = document.issued_session_headers();
+        match issued.find(|(_, header)| header == "x-request-id") {
+            Some((index, _)) => Err(SpecError::NotInBuild {
+                path: format!("bindings[{index}].sessions.issue_session_id"),
+                what: ISSUED_UNDER_REQUEST_ID,
+            }),
+            None => Ok(()),
+        }
     }
 
     /// Refuses an admission under `enforce` whose hold this gateway cannot
@@ -2216,6 +2243,48 @@ mod tests {
         let beside: PolicySpec = serde_json::from_str(beside).expect("a policy document");
         let taken = config.hosted_policy(&beside, stock);
         assert!(taken.is_ok(), "{:?}", taken.err());
+    }
+
+    /// A sessions rule that issues ids hands each out under the first of
+    /// its headers. Under `x-request-id` the gateway refuses the word by
+    /// its path: the request-id layer states the gateway's own id of the
+    /// request under that header on every response, over the issued one.
+    /// The start's check says so, and so does the table alone, which a
+    /// controller's push is checked over: the table's judge refuses it. The
+    /// refusal is of the kind a host that issues no id refuses the word by.
+    /// The rule without the word is taken, and so is the word where that
+    /// header stands behind the one the id comes back under.
+    #[test]
+    fn a_rule_whose_issued_id_comes_back_under_x_request_id_is_refused_by_the_words_path() {
+        let spec = |rule: &str| {
+            let text = format!(
+                r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "view":{{"headers":["x-request-id","x-talk"]}},
+                "profiles":{{"turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
+                "bindings":[{{"match":{{"model":"llama"}},"profile":"turns"}},
+                            {{"match":{{"model":"*"}},"profile":"turns","sessions":{{{rule}}}}}]}}"#
+            );
+            serde_json::from_str::<PolicySpec>(&text).expect("a policy document")
+        };
+        let config = RouterConfig::default();
+        let table = &config.stage_table(None);
+        let hosted = |rule: &str| config.hosted_policy(&spec(rule), table).err();
+
+        let under = r#""sticky_header":"x-request-id""#;
+        assert_eq!(hosted(under), None, "the rule without the word");
+        let word = format!(r#"{under},"issue_session_id":true"#);
+        let at = || "bindings[1].sessions.issue_session_id".to_owned();
+        let what = ISSUED_UNDER_REQUEST_ID;
+        let refused = Some(SpecError::NotInBuild { path: at(), what });
+        assert_eq!(hosted(&word), refused, "the start's check");
+        assert_eq!(spec(&word).validate_in(table, &[]).err(), refused);
+        let stock = spec(&word).validate_in(&StageRegistry::builtin(), &[]);
+        let what = "issuing a session id";
+        let unbuilt = Some(SpecError::NotInBuild { path: at(), what });
+        assert_eq!(stock.err(), unbuilt, "a host that issues no id");
+        let behind = r#""sticky_header":"x-talk","headers":["x-talk","x-request-id"],
+            "issue_session_id":true"#;
+        assert_eq!(hosted(behind), None, "that header behind the id's own");
     }
 
     /// One model's single binding with a shadow stands ahead of a pair's

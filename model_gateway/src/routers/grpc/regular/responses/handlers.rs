@@ -121,17 +121,17 @@ pub(crate) async fn route_responses_background_stream(
 // ============================================================================
 
 /// Execute synchronous responses request; the answer names the parser that
-/// read it, as the chat route does.
+/// read it and bears the session id its request was issued, as the chat
+/// route's does.
 async fn route_responses_sync(
     ctx: &ResponsesContext,
     request: Arc<ResponsesRequest>,
     params: ResponsesCallContext,
 ) -> Response {
     match non_streaming::route_responses_internal(ctx, request, params).await {
-        Ok((responses_response, parser)) => naming_parser(
-            json_response(&responses_response),
-            parser.map(|parser| http::HeaderValue::from_static(parser.name())),
-        ),
+        Ok((responses_response, relayed)) => {
+            naming_parser(json_response(&responses_response), relayed)
+        }
         Err(response) => response, // Already a Response with proper status code
     }
 }

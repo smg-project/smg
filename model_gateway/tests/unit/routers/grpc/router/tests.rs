@@ -1766,6 +1766,16 @@ async fn chat(
     model: &str,
     headers: &HeaderMap,
 ) -> (StatusCode, Option<String>, serde_json::Value) {
+    chat_bearing(router, model, headers, "x-smg-parser").await
+}
+
+/// [`chat`], with the response header `named` in the parser header's place.
+async fn chat_bearing(
+    router: &GrpcRouter,
+    model: &str,
+    headers: &HeaderMap,
+    named: &str,
+) -> (StatusCode, Option<String>, serde_json::Value) {
     let tenant_meta = TenantRequestMeta::new(TenantKey::new("test-tenant"));
     let body: ChatCompletionRequest = serde_json::from_value(json!({
         "model": model, "separate_reasoning": true,
@@ -1782,7 +1792,7 @@ async fn chat(
     let status = response.status();
     let parser = response
         .headers()
-        .get("x-smg-parser")
+        .get(named)
         .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
@@ -1802,6 +1812,18 @@ async fn responses(
     headers: &HeaderMap,
     stream: bool,
 ) -> (StatusCode, Option<String>, String) {
+    responses_bearing(router, model, headers, stream, "x-smg-parser").await
+}
+
+/// [`responses`], with the response header `named` in the parser header's
+/// place.
+async fn responses_bearing(
+    router: &GrpcRouter,
+    model: &str,
+    headers: &HeaderMap,
+    stream: bool,
+    named: &str,
+) -> (StatusCode, Option<String>, String) {
     let tenant_meta = TenantRequestMeta::new(TenantKey::new("test-tenant"));
     let body: ResponsesRequest = serde_json::from_value(json!({
         "model": model, "input": "hi", "stream": stream,
@@ -1815,7 +1837,7 @@ async fn responses(
     let status = response.status();
     let parser = response
         .headers()
-        .get("x-smg-parser")
+        .get(named)
         .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
@@ -2062,6 +2084,66 @@ async fn a_responses_answer_names_the_parser_the_chat_route_names() {
                 );
             }
         }
+    }
+}
+
+/// A Responses turn bears the session id its request was issued, under the
+/// header the chat route writes it under, on its JSON answer and on its SSE
+/// answer. The gateway's engine runs a spec whose sessions rule issues ids
+/// under `x-talk`. A request states the gateway's own id of it and brings no
+/// key: its chat answer says the id, and each Responses answer of the same
+/// own id says the same one. A request that brings the id back is issued
+/// none, and its answers bear no such header.
+#[tokio::test]
+async fn a_responses_answer_bears_the_session_id_the_chat_route_bears() {
+    use smg_grand_central::document::PolicySpec;
+
+    use crate::{
+        config::RouterConfig, middleware::request_id::OWN_REQUEST_ID,
+        routers::common::placement::tests::engine_on,
+    };
+
+    let mode = Mode::Regular;
+    let ctx = grpc_ctx_with_parsers(routing_mode(mode), ParserChoice::Symphony, None).await;
+    register_tokenizer_for(
+        &ctx,
+        KNOWN_MODEL,
+        CHAT_TEMPLATE,
+        (TABLE_OUTPUT, TABLE_OUTPUT_ID),
+    )
+    .await;
+    let port = spawn_engine(vec![TABLE_OUTPUT_ID]).await;
+    let url = format!("grpc://127.0.0.1:{port}");
+    register_worker(&ctx, &url, WorkerType::Regular, ModelCard::new(KNOWN_MODEL));
+    let mut document = PolicySpec::preset("round_robin").expect("a preset");
+    document.view.headers = vec!["x-talk".to_owned()];
+    let rule = json!({"sticky_header": "x-talk", "issue_session_id": true});
+    document.bindings[0].sessions = serde_json::from_value(rule).expect("a rule");
+    let settings = RouterConfig::default();
+    let spec = settings.hosted_policy(&document, &settings.stage_table(None));
+    engine_on(
+        &ctx.policy_registry,
+        spec.expect("the gateway's check takes the word"),
+    );
+    let router = GrpcRouter::new(&ctx, mode).expect("router");
+
+    let mut keyless = HeaderMap::new();
+    keyless.insert(&OWN_REQUEST_ID, HeaderValue::from_static("req-1"));
+    let (status, id, answer) = chat_bearing(&router, KNOWN_MODEL, &keyless, "x-talk").await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let id = id.expect("the chat answer bears the issued id");
+    assert_eq!(id.len(), 32, "{id}");
+    let mut keyed = keyless.clone();
+    keyed.insert("x-talk", HeaderValue::from_str(&id).expect("a value"));
+    for stream in [false, true] {
+        let (status, issued, answer) =
+            responses_bearing(&router, KNOWN_MODEL, &keyless, stream, "x-talk").await;
+        assert_eq!(status, StatusCode::OK, "stream {stream}: {answer}");
+        assert_eq!(issued.as_deref(), Some(id.as_str()), "stream {stream}");
+        let (status, issued, answer) =
+            responses_bearing(&router, KNOWN_MODEL, &keyed, stream, "x-talk").await;
+        assert_eq!(status, StatusCode::OK, "stream {stream}, keyed: {answer}");
+        assert_eq!(issued, None, "stream {stream}, keyed");
     }
 }
 

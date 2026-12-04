@@ -1444,6 +1444,11 @@ A gateway with no controller issues ids under the spec it starts with.
 No path of the gateway puts a later spec in force there today.
 A realtime session's set-up is issued none: no response of the gateway bears its answer.
 
+A gateway refuses the word as not in this build where the id would come back under `x-request-id`, at `bindings[N].sessions.issue_session_id`.
+It states its own id of the request under that header on every response, so the issued id would not reach the client.
+It refuses the spec at its start and where its controller pushes it.
+A rule that names another header ahead of that one is taken.
+
 The standalone controller takes the word by its clients' word: a frame states the issued id as its request's key, and the controller pins it.
 [The service page](service.md) says what a client owes for it.
 

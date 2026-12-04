@@ -149,11 +149,18 @@ async fn controller_holding(
 }
 
 /// The name the controller's store files the leases of its one gateway
-/// under: the fingerprint of the gateway's subject. The controller's spec
-/// read call lists that subject on `control`, its control listener, with
-/// the gateway's answer to the pushed spec: the call is asked until one
-/// gateway has answered.
+/// under: the fingerprint of the gateway's subject, as its answer to the
+/// pushed spec names it ([`answer_at`]).
 async fn gateway_at(control: SocketAddr) -> GatewayId {
+    let (subject, ..) = answer_at(control).await;
+    GatewayId(fingerprint(subject.as_bytes()))
+}
+
+/// The answer of the controller's one gateway to the pushed spec: its
+/// subject, whether it took the spec, and the words it refused it in. The
+/// controller's spec read call lists the answer on `control`, its control
+/// listener: the call is asked until one gateway has answered.
+async fn answer_at(control: SocketAddr) -> (String, bool, String) {
     use smg_grand_central::service::proto::{
         grand_central_client::GrandCentralClient, GetPolicySpecRequest,
     };
@@ -170,7 +177,7 @@ async fn gateway_at(control: SocketAddr) -> GatewayId {
             let answer = client.get_policy_spec(read).await;
             let acks = answer.expect("the spec read call").into_inner().acks;
             match acks.as_slice() {
-                [gateway] => break GatewayId(fingerprint(gateway.gateway_id.as_bytes())),
+                [said] => break (said.gateway_id.clone(), said.accepted, said.error.clone()),
                 _ => tokio::time::sleep(Duration::from_millis(20)).await,
             }
         }
@@ -1378,6 +1385,44 @@ async fn a_chat_asked_of_a_controller_is_issued_one_session_id_at_both_halves() 
         moved
             .await
             .expect("the controller's turns reach the other decode");
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+/// A spec whose rule issues session ids under `x-request-id`, held by a
+/// controller and pushed to its gateway. The gateway refuses the push at
+/// the word's path, as its start refuses such a spec: its request-id layer
+/// states its own id of the request under that header on every response,
+/// over the issued one. The refusal is a thing this build does not do, the
+/// kind a host that issues no id refuses the word by. The controller's
+/// spec read call lists the gateway's answer in those words, and the
+/// gateway's engine keeps the spec it started with, which issues no id.
+#[tokio::test]
+async fn a_pushed_rule_whose_issued_id_comes_back_under_x_request_id_is_refused() {
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin");
+    let mut document = presets.expect("the pair presets");
+    document.view.headers = vec!["x-request-id".to_owned()];
+    let rule = json!({"sticky_header": "x-request-id", "issue_session_id": true});
+    document.bindings[0].sessions = serde_json::from_value(rule).expect("a rule");
+    let (controller, [address, control], _file) = controller_holding(&document).await;
+    let mut readiness = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (app, _router) = pair_gateway(Some(address)).await;
+        until("the session with the controller", || stands(&app)).await;
+        let (_, accepted, words) = answer_at(control).await;
+        assert!(!accepted, "the gateway takes no such spec");
+        let refusal = "bindings[0].sessions.issue_session_id: issuing a session id under `x-request-id` (this gateway states its own id of each request there, over the issued one: name another header ahead of it) is not in this build";
+        assert_eq!(words, refusal);
+        let engine = app.policy_registry.engine().expect("the engine runs");
+        assert!(!engine.issues_session_ids(), "the spec it started with");
         stop.send(()).expect("the controller still serves");
     };
     let (served, ()) = tokio::join!(served, gateway);
