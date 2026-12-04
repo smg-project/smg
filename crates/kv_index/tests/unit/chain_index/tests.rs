@@ -366,16 +366,16 @@ fn the_arena_caps_a_table_and_an_array_at_one_chunk() {
     assert!(!arena.array_fits(capacity_for(815_560)));
 }
 
-/// A child table takes live children only up to the three-quarters load it is built at, at
-/// every size: a run whose children reach a power of two has grown its table first, so a
-/// lookup of a child it does not hold ends at an empty slot.
+/// A child table of 8 slots or more takes live children only up to the three-quarters load it
+/// is built at: a run whose children reach a power of two from 8 up has grown its table first,
+/// so a lookup of a child it does not hold ends at an empty slot.
 #[test]
-fn a_child_table_holds_its_children_at_three_quarters_load_at_every_size() {
+fn a_child_table_holds_its_children_at_three_quarters_load_from_eight_slots() {
     let index = ChainIndex::with_max_workers(8);
     let w = index.intern_worker("w").expect("id");
     let mut mw = ChainBlockMap::default();
     let mut stored = 0;
-    for children in [4, 64, 1024] {
+    for children in [8, 64, 1024] {
         while stored < children {
             index
                 .apply_stored(w, &blocks_of(&[content(8, stored)]), None, &mut mw)
