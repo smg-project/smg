@@ -6652,9 +6652,9 @@ fn read_image_header(
         let transform_bytes = orientation_bytes.max(alpha_bytes).max(narrow_bytes);
         // The coefficients a JPEG decode holds for its whole frame stand
         // beside the pixels until it ends. Where the walk read no frame of a
-        // JPEG, eight bytes a pixel stand for them: two for each of at most
-        // four components.
-        let coefficient_bytes = coefficient_bytes.unwrap_or_else(|| pixel_bytes(width, height, 8));
+        // JPEG, the most that any frame of its size holds stands for them.
+        let coefficient_bytes =
+            coefficient_bytes.unwrap_or_else(|| JpegFrame::most_coefficient_bytes(width, height));
         reserve_input_bytes(
             reserve,
             source_bytes.saturating_add(resize_bytes.max(transform_bytes).max(coefficient_bytes)),
@@ -6792,7 +6792,7 @@ struct WalkedJpegHeader {
 /// and so loses the marker behind it: the caller asks the decoder then. The
 /// tag stands only with a size or behind a header parse that succeeded: the
 /// parse refuses segments this walk steps over, and each of them takes the
-/// size away ([`jpeg_segment_parses`]).
+/// size away ([`jpeg_segment_parses`]), not the frame read behind it.
 fn walked_jpeg_header(bytes: &[u8]) -> Option<WalkedJpegHeader> {
     use image::metadata::Orientation;
     let mut exif = None;
@@ -6845,7 +6845,11 @@ fn walked_jpeg_header(bytes: &[u8]) -> Option<WalkedJpegHeader> {
                     }
                 }
             }
-            parses = parses && jpeg_segment_parses(byte, body, &mut frame);
+            // The frame is read behind a segment the parse refuses or leaves
+            // to the decoder too: where the decoder takes the header, its
+            // coefficients are those of that frame.
+            let segment_parses = jpeg_segment_parses(byte, body, &mut frame);
+            parses = parses && segment_parses;
             // The frame header sets grayscale for one component. A later Adobe
             // transform changes the layout that image exposes to RGB.
             if byte == 0xEE && body.starts_with(b"Adobe") {
@@ -6956,6 +6960,17 @@ impl JpegFrame {
                 columns * rows * 128
             })
             .sum()
+    }
+
+    /// The most [`Self::coefficient_bytes`] counts for any frame of `width`
+    /// x `height` that decoder takes: four components, each at the largest
+    /// sampling factors, so every component's blocks are padded to whole
+    /// groups of four across and of three or four down.
+    fn most_coefficient_bytes(width: u32, height: u32) -> usize {
+        let across = (width as usize).div_ceil(8).next_multiple_of(4);
+        let down = (height as usize).div_ceil(8);
+        let down = down.next_multiple_of(3).max(down.next_multiple_of(4));
+        across.saturating_mul(down).saturating_mul(4 * 128)
     }
 
     /// Whether that decoder parses the scan header whose bytes behind the

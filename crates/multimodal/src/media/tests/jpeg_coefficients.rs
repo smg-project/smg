@@ -54,7 +54,7 @@ fn a_jpeg_whose_first_scan_leaves_out_a_component_charges_its_coefficients() {
 /// An `APP0` segment of length 6 leaves the header to the decoder, whose parse
 /// takes the comment segment behind it as part of it; the walk reads no frame.
 #[test]
-fn a_jpeg_the_walk_reads_no_frame_of_charges_eight_bytes_a_pixel_beside_its_pixels() {
+fn a_jpeg_the_walk_reads_no_frame_of_charges_the_most_a_frame_of_its_size_holds() {
     let mut bytes = header(0xC0, 3);
     bytes.splice(
         2..2,
@@ -63,5 +63,42 @@ fn a_jpeg_the_walk_reads_no_frame_of_charges_eight_bytes_a_pixel_beside_its_pixe
         ],
     );
     assert_eq!(walked_jpeg_header(&bytes), None);
-    assert_eq!(charged(&bytes), PIXELS + 64 * 64 * 8);
+    // Four components at the largest factors: 8 by 9 blocks each, the rows
+    // padded to whole groups of three.
+    assert_eq!(charged(&bytes), PIXELS + 4 * 8 * 9 * 128);
+}
+
+/// Where the walk reads no frame of a narrow image, the charge still covers
+/// every block a frame of that size is padded to: here the progressive frame
+/// of [`header`] one pixel wide and 32768 high.
+#[test]
+fn a_narrow_jpeg_the_walk_reads_no_frame_of_charges_its_padded_blocks() {
+    let mut read = header(0xC2, 3);
+    read.splice(7..11, [0x80, 0x00, 0x00, 0x01]);
+    let pixels = 32_768 * 3;
+    // 2 by 4096 blocks of the first component, 1 by 2048 of each other.
+    assert_eq!(charged(&read), pixels + (2 * 4096 + 2 * 2048) * 128);
+    let mut unread = read.clone();
+    unread.splice(
+        2..2,
+        [
+            0xFF, 0xE0, 0x00, 0x06, b'J', b'F', b'I', b'F', 0xFF, 0xFE, 0x00, 0x04, b'x', b'x',
+        ],
+    );
+    assert_eq!(walked_jpeg_header(&unread), None);
+    // Four components at the largest factors: 4 by 4098 blocks each.
+    assert_eq!(charged(&unread), pixels + 4 * 4 * 4098 * 128);
+}
+
+/// A segment the walk leaves to the decoder (an `APP14` body shorter than
+/// the Adobe tag, which the decoder steps over) takes the size from the walk
+/// but not the frame read behind it: its own count stands, none for a
+/// baseline frame whose first scan names every component.
+#[test]
+fn a_segment_left_to_the_decoder_keeps_the_count_of_the_frame_behind_it() {
+    for (sof, coefficients) in [(0xC0, 0), (0xC2, (64 + 16 + 16) * 128)] {
+        let mut bytes = header(sof, 3);
+        bytes.splice(2..2, [0xFF, 0xEE, 0x00, 0x06, b'A', b'd', b'o', b'b']);
+        assert_eq!(charged(&bytes), PIXELS + coefficients);
+    }
 }
