@@ -456,14 +456,17 @@ impl Controller {
     /// is of none, and one that states no band is in band zero. A `single`
     /// binding's canary is served as in a host's own process: the frame
     /// carries the key or the seed its share is drawn by, and the tenant
-    /// a canary by tenants asks. A `pd-pair` binding's canary is served
-    /// too: the pair's first decision asks it of that frame's facts, and
+    /// a canary by tenants asks. A `pd-pair` or an `epd` binding's canary is
+    /// served too: the pair's first decision asks it of that frame's facts, and
     /// the pair's decode call follows the word the file of leases keeps
     /// of it. One a binding of which lists labels is
     /// served too: each of that binding's requests is held to the workers
     /// that carry them. One whose sessions rule stands beside a match on a
     /// fact of the request is served too: a decision pins by the key its
     /// client's frame states, and the controller derives none.
+    /// One whose `pd-pair` binding names a shadow for a side is served as
+    /// well: the pair's first decision asks each such side's shadow, and
+    /// what the two said is counted once the pair's leases are filed.
     pub async fn bind_with(config: Config, catalog: StageRegistry) -> Result<Self, Error> {
         config.validate()?;
         tls::install_crypto_provider();

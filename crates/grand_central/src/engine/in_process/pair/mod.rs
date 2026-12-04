@@ -133,9 +133,13 @@
 //! its side. Its decode decided again comes through this entry: its
 //! decode side is asked as a pair's is and counted under
 //! [`ShadowSide::DecodeAgain`](crate::engine::explain::shadow::ShadowSide::DecodeAgain).
-//! No other entry asks a side's shadow: not the decision alone
-//! ([`decide`]), nor the lists' own decision of an encode request, nor
-//! one made with no lease.
+//! The decision alone ([`decide`]) asks a pair's sides where its caller
+//! lends room for their words: the entry that issues no lease lends it at
+//! a pair's first decision, for a host that files the pair's leases
+//! itself and counts each word behind that filing
+//! ([`Loaded::count_sides`]).
+//! No other entry asks a side's shadow: not the lists' own decision of an
+//! encode request, nor one made with no lease.
 
 use std::{
     cell::{Cell, RefCell},
@@ -2152,15 +2156,19 @@ fn issue_decode_apart(
 /// asked under a document one of whose stages reads that count, and each
 /// side's records then read it under the name of the side's own session.
 ///
-/// No side's shadow is asked here, at either decision: no room is lent
-/// for what one would say, and nobody would count it.
+/// `said` is the room the entry's caller lends for what the sides' shadows
+/// say beside the decision ([`decide_with`]). Nothing is counted here: the
+/// caller counts each word behind its own filing of the pick's leases
+/// ([`Loaded::count_sides`]). Lent none, the decision asks no side's
+/// shadow: nobody would count what one said. The caller of a decode
+/// decided again lends none.
 ///
 /// [`RequestMaker::sends_to`]: crate::engine::RequestMaker::sends_to
 /// [`RequestMaker::session_counted_under`]: crate::engine::RequestMaker::session_counted_under
 #[inline]
 #[expect(
     clippy::too_many_arguments,
-    reason = "a pair's decision as its host takes it, and its maker's two words"
+    reason = "a pair's decision as its host takes it, its maker's two words and its shadows' room"
 )]
 pub(super) fn decide<'p>(
     own: Loaded<'_, '_>,
@@ -2172,6 +2180,7 @@ pub(super) fn decide<'p>(
     token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
+    said: Option<Room<'_, '_>>,
 ) -> Decision {
     // A first decision is judged here where its document turns an
     // admission on: the decision below holds no judge. One it declines
@@ -2185,7 +2194,7 @@ pub(super) fn decide<'p>(
     // decision.
     let held = (target, None);
     decide_with(
-        own, lists, request, held, loads, now, token_key, hashed, sends_to, counted, None, false,
+        own, lists, request, held, loads, now, token_key, hashed, sends_to, counted, said, false,
     )
 }
 
@@ -2334,6 +2343,28 @@ pub(super) fn date_decode_claim(
     });
     let engine = own.document.spec.engine();
     engine.told_under(key, claimed, at, issued_micros, first);
+}
+
+impl Loaded<'_, '_> {
+    /// Counts what each side's shadow said beside a pair's first decision
+    /// of the entry that issues no lease
+    /// ([`Self::decide_without_lease_beside`]), the prefill's word then the
+    /// decode's, each under its side. It is that entry's caller's one call,
+    /// made once its own filing of the pick's leases stands, and behind a
+    /// shed all the same, as it counts a single's word
+    /// ([`Self::count_shadow`]). A caller whose filing fails calls nothing,
+    /// so that decision's shadows count none. A decision that left no word
+    /// counts nothing, behind one test.
+    #[cfg_attr(
+        not(any(test, feature = "controller")),
+        expect(dead_code, reason = "a controller's deciding thread calls it")
+    )]
+    #[inline]
+    pub(crate) fn count_sides(self, said: SidesSaid) {
+        if said != [None; 2] {
+            count_sides(self, said, false);
+        }
+    }
 }
 
 /// The decode `decision` claimed for its key: the decode of its pick's

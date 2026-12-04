@@ -106,6 +106,26 @@ impl InProcess {
         let document = self.in_force();
         self.under(&document).count_shadow(said);
     }
+
+    /// [`Loaded::decide_without_lease_beside`] under the document in force,
+    /// for a case of an engine by itself.
+    pub(crate) fn decide_without_lease_beside(
+        &self,
+        maker: &impl LendsLists,
+        now: Instant,
+        sides: Option<&mut [Option<Shadowed>; 2]>,
+    ) -> Result<(Decision, Option<Shadowed>), DecisionRefused> {
+        let document = self.in_force();
+        self.under(&document)
+            .decide_without_lease_beside(maker, now, sides)
+    }
+
+    /// [`Loaded::count_sides`] under the document in force, for a case of
+    /// an engine by itself.
+    pub(crate) fn count_sides(&self, said: [Option<Shadowed>; 2]) {
+        let document = self.in_force();
+        self.under(&document).count_sides(said);
+    }
 }
 
 impl InForce {
