@@ -606,6 +606,26 @@ fn a_refused_group_name_is_read_no_further_than_its_first_other_character() {
     }
 }
 
+/// A group name holds letters, digits and the underscore: a name with an
+/// underscore is read whole, at its start and inside it.
+#[test]
+fn a_group_name_reads_its_underscores() {
+    for source in ["(?P<first_name>a)", "(?P<_a>a)"] {
+        assert!(Regex::parse(source).is_ok(), "{source:?}");
+    }
+}
+
+/// The first refused name of a pattern is read on to its closing mark and no
+/// further: a character outside ASCII behind the mark does not make it a name
+/// outside ASCII, in a plain pattern and in a verbose one.
+#[test]
+fn a_refused_name_is_read_no_further_than_its_closing_mark() {
+    for source in ["\\g<->\u{e9}", "(?x)\\g<- >\u{e9}", "(?P<a-b>\u{e9})"] {
+        let not_read = matches!(Regex::parse(source), Err(ReadError::NotRead(_)));
+        assert!(!not_read, "{source:?}");
+    }
+}
+
 /// Characters the `regex` module reads as literals where they start nothing
 /// else (`{`, `}`, `]`, and `|` or `^` inside a class), counted repeats, and
 /// escapes of control characters and code points, with what it returns
