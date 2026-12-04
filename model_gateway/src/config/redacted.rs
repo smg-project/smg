@@ -25,8 +25,12 @@ use crate::{
 const PLAIN: &[&str] = &[
     "connection_mode",
     "startup_worker_runtime_type",
+    "engine_count",
     "zmq_engine_count",
     "decode_zmq_engine_count",
+    "prefill_engine_count",
+    "decode_engine_count",
+    "encode_engine_count",
     "policy",
     "cache_boundaries",
     "routing_key_override",

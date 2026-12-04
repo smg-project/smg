@@ -412,13 +412,15 @@ class RouterArgs:
     cors_allowed_origins: list[str] = dataclasses.field(default_factory=list)
     # Send the debug response headers (x-smg-routed-worker-id, x-smg-parser)
     debug_headers: bool = False
+    decode_engine_count: int | None = None
     decode_expected_workers: int | None = None
     decode_min_ready_percent: int | None = None
     decode_min_ready_workers: int | None = None
     decode_policy: str | None = None  # Specific policy for decode nodes in PD mode
     decode_selector: dict[str, str] = dataclasses.field(default_factory=dict)
     decode_urls: list[str] = dataclasses.field(default_factory=list)
-    decode_zmq_engine_count: int | None = None
+    # Legacy count scoped to ZMQ startup decode endpoints.
+    decode_zmq_engine_count: int | None = dataclasses.field(default=None, repr=False)
     disable_circuit_breaker: bool = False
     disable_health_check: bool = False
     # Restore the conditional load-monitor poll gate (default: poll always)
@@ -456,11 +458,13 @@ class RouterArgs:
     enable_trace: bool = False
     # WASM support
     enable_wasm: bool = False
+    encode_engine_count: int | None = None
     encode_policy: str | None = None  # Specific policy for encode nodes in EPD mode
     encode_selector: dict[str, str] = dataclasses.field(default_factory=dict)
     encode_urls: list[tuple] = dataclasses.field(
         default_factory=list
     )  # List of (url, bootstrap_port)
+    engine_count: int | None = None
     # Poll worker loads for the engine gauges even without a load-aware
     # policy (--engine-metrics)
     engine_metrics: bool = False
@@ -625,6 +629,7 @@ class RouterArgs:
     postgres_op_timeout_secs: int = 5
     postgres_pool_max: int = 16
     power_of_two_load_metric: str = "expected_wait"
+    prefill_engine_count: int | None = None
     prefill_expected_workers: int | None = None
     prefill_max_inflight_requests_per_worker: int = -1
     prefill_min_ready_percent: int | None = None
@@ -795,9 +800,8 @@ class RouterArgs:
     worker_warmup_thin_ratio: float = 0.5
     # Liveness: seconds without progress before a loaded worker is wedged
     worker_wedge_secs: int = 3
-    # DP engines per startup ZMQ worker, registered as one worker per engine
-    # (None = one worker, whose engines declare their count)
-    zmq_engine_count: int | None = None
+    # Legacy count scoped to ZMQ startup endpoints.
+    zmq_engine_count: int | None = dataclasses.field(default=None, repr=False)
     # Seconds any one stage of a ZMQ engine's startup handshake may stay silent;
     # it alone covers the engine's init between its HELLO and its READY
     zmq_startup_timeout_secs: int = 3600
@@ -1699,7 +1703,7 @@ class RouterArgs:
                 " engine of a grouped data-parallel worker (a ZMQ worker given no engine"
                 " count, whose socket set as many engines dial as they declare), so a"
                 " conversation keeps one engine's prefix cache. A worker given"
-                " --zmq-engine-count registers as one worker per engine, where the routing"
+                " --engine-count registers as one worker per engine, where the routing"
                 " policy picks the engine and this option does nothing. The key is the first valid"
                 " --routing-key-headers header, or the body rid under --routing-key-override."
                 " hash sends a key's requests to the engine its hash picks; off leaves each"
@@ -2950,24 +2954,27 @@ class RouterArgs:
             ),
         )
         backend_group.add_argument(
-            f"--{prefix}zmq-engine-count",
-            type=int,
-            default=RouterArgs.zmq_engine_count,
+            f"--{prefix}engine-count",
+            type=_positive_int,
             help=(
-                "DP engines per startup ZMQ worker: each ipc:// or tcp:// worker given "
-                "a count above one registers as one worker per engine, which share one "
-                "socket set whose handshake awaits this many engines (vLLM and "
-                "TokenSpeed; default: one worker, whose handshake awaits as many "
-                "engines as the first to dial declares, one for an engine that "
-                "declares none)"
+                "DP engines per registered endpoint unless its worker spec sets dp_size. "
+                "On HTTP and gRPC this fills a missing width only where the worker can route and report each rank. "
+                "A ZMQ count above one waits for that many engines and registers each rank. "
+                "With no count or a count of one, a ZMQ endpoint stays grouped."
             ),
         )
-        backend_group.add_argument(
-            f"--{prefix}decode-zmq-engine-count",
-            type=_positive_int,
-            default=RouterArgs.decode_zmq_engine_count,
-            help="DP engines per startup ZMQ decode endpoint. Overrides --zmq-engine-count for decode.",
-        )
+        for role in ("prefill", "decode", "encode"):
+            backend_group.add_argument(
+                f"--{prefix}{role}-engine-count",
+                type=_positive_int,
+                help=f"DP engines per registered {role} endpoint. Overrides --{prefix}engine-count for {role}.",
+            )
+        for old in ("zmq-engine-count", "decode-zmq-engine-count"):
+            backend_group.add_argument(
+                f"--{prefix}{old}",
+                type=_positive_int,
+                help=argparse.SUPPRESS,
+            )
         backend_group.add_argument(
             f"--{prefix}zmq-startup-timeout-secs",
             type=int,

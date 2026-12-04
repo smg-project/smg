@@ -693,6 +693,40 @@ impl ConfigValidator {
         let invalid = |field: &str, value: &str, reason: &str| {
             ConfigError::invalid_value(field, value, reason)
         };
+        for (field, count) in [
+            ("engine_count", config.engine_count),
+            ("zmq_engine_count", config.zmq_engine_count),
+            ("decode_zmq_engine_count", config.decode_zmq_engine_count),
+            ("prefill_engine_count", config.prefill_engine_count),
+            ("decode_engine_count", config.decode_engine_count),
+            ("encode_engine_count", config.encode_engine_count),
+        ] {
+            if let Some(count) = count {
+                require_positive(field, count)?;
+            }
+        }
+        for (field, count, legacy, old) in [
+            (
+                "engine_count",
+                config.engine_count,
+                "zmq_engine_count",
+                config.zmq_engine_count,
+            ),
+            (
+                "decode_engine_count",
+                config.decode_engine_count,
+                "decode_zmq_engine_count",
+                config.decode_zmq_engine_count,
+            ),
+        ] {
+            if let (Some(value), Some(_)) = (count, old) {
+                return Err(ConfigError::invalid_value(
+                    field,
+                    value,
+                    format!("also set through {legacy}"),
+                ));
+            }
+        }
         for name in config.request_id_headers.iter().flatten() {
             if HeaderName::try_from(name.as_str()).is_err() {
                 return Err(invalid(

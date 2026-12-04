@@ -323,21 +323,37 @@ Called from the router Deployment template.
 - "--grand-central-ca-cert-path"
 - "/etc/smg/grand-central-ca/ca.crt"
 {{- end }}
+{{- with .Values.router.engineCount }}
+- "--engine-count"
+- {{ . | quote }}
+{{- end }}
 {{- with .Values.router.disaggregation }}
 {{- $mode := .mode | default "" }}
 {{- /* The role flags of disaggregated serving, typed: a role given without
      its mode would be ignored by the gateway with a warning, so the chart
      refuses it at render; the encode role exists only under epd. */}}
-{{- if and (not $mode) (or .prefillPolicy .decodePolicy .encodePolicy .prefill .decode .encode) -}}
+{{- if and (not $mode) (or .prefillPolicy .decodePolicy .encodePolicy .prefillEngineCount .decodeEngineCount .encodeEngineCount .prefill .decode .encode) -}}
 {{- fail "router.disaggregation names a role (a policy or workers) without router.disaggregation.mode: set mode to pd or epd" -}}
 {{- end }}
-{{- if and (ne $mode "epd") (or .encodePolicy .encode) -}}
+{{- if and (ne $mode "epd") (or .encodePolicy .encodeEngineCount .encode) -}}
 {{- fail (printf "router.disaggregation.encodePolicy and router.disaggregation.encode need router.disaggregation.mode=epd (mode is %q)" $mode) -}}
 {{- end }}
 {{- if eq $mode "pd" }}
 - "--pd-disaggregation"
 {{- else if eq $mode "epd" }}
 - "--epd-disaggregation"
+{{- end }}
+{{- with .prefillEngineCount }}
+- "--prefill-engine-count"
+- {{ . | quote }}
+{{- end }}
+{{- with .decodeEngineCount }}
+- "--decode-engine-count"
+- {{ . | quote }}
+{{- end }}
+{{- with .encodeEngineCount }}
+- "--encode-engine-count"
+- {{ . | quote }}
 {{- end }}
 {{- if .prefillPolicy }}
 - "--prefill-policy"

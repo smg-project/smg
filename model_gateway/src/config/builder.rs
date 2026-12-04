@@ -161,15 +161,35 @@ impl RouterConfigBuilder {
         self
     }
 
-    /// DP engines per startup ZMQ worker (grouped worker; see
-    /// `RouterConfig::zmq_engine_count`).
+    #[doc(hidden)]
     pub fn zmq_engine_count(mut self, count: Option<usize>) -> Self {
         self.config.zmq_engine_count = count;
         self
     }
 
+    #[doc(hidden)]
     pub fn decode_zmq_engine_count(mut self, count: Option<usize>) -> Self {
         self.config.decode_zmq_engine_count = count;
+        self
+    }
+
+    pub fn engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.engine_count = count;
+        self
+    }
+
+    pub fn prefill_engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.prefill_engine_count = count;
+        self
+    }
+
+    pub fn decode_engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.decode_engine_count = count;
+        self
+    }
+
+    pub fn encode_engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.encode_engine_count = count;
         self
     }
 

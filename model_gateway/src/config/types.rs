@@ -96,15 +96,27 @@ pub struct RouterConfig {
     /// to select its control protocol; other HTTP/gRPC workers auto-detect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_worker_runtime_type: Option<RuntimeType>,
-    /// DP engines per startup ZMQ worker: each `--worker-urls` ZMQ worker
-    /// given a count above one registers as one worker per engine, which
-    /// share one socket set whose handshake awaits that many engines
-    /// (`dp_size` on the worker spec). `None`/1 keeps one worker per URL: a
-    /// one-engine worker, or a grouped worker where its engines declare
-    /// several at the handshake. HTTP/gRPC workers ignore this field.
+    /// DP engines per registered endpoint unless its worker spec sets `dp_size`.
+    /// A reported HTTP or gRPC width takes precedence.
+    /// For ZMQ a count above one expects that many engines on the shared socket set
+    /// and registers each rank separately. Otherwise the handshake uses the engine's
+    /// declaration and registration keeps one worker per endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_count: Option<usize>,
+    /// DP engines per registered prefill endpoint, overriding the shared count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_engine_count: Option<usize>,
+    /// DP engines per registered decode endpoint, overriding the shared count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_engine_count: Option<usize>,
+    /// DP engines per registered encode endpoint, overriding the shared count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encode_engine_count: Option<usize>,
+    // Legacy counts apply only to ZMQ endpoints in a mixed fleet.
+    #[doc(hidden)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zmq_engine_count: Option<usize>,
-    /// Overrides `zmq_engine_count` for startup ZMQ decode workers.
+    #[doc(hidden)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decode_zmq_engine_count: Option<usize>,
     pub policy: PolicyConfig,
@@ -1366,7 +1378,7 @@ impl Default for RoutingKeyOverrideConfig {
 /// How a request with a sticky key is placed on the engines (data-parallel
 /// ranks) of a grouped worker: one worker URL whose socket set several
 /// engines dial, as many as they declare at the handshake. A group given a
-/// count (`--zmq-engine-count` above one, or `dp_size` on its spec) is
+/// count (`--engine-count` above one, or `dp_size` on its spec) is
 /// registered as one worker per engine and is not a grouped worker: there
 /// the routing policy's pick is the rank, and this setting does nothing.
 /// Routing policies see the group as one worker, and its
@@ -2126,6 +2138,10 @@ impl Default for RouterConfig {
             startup_worker_runtime_type: None,
             zmq_engine_count: None,
             decode_zmq_engine_count: None,
+            engine_count: None,
+            prefill_engine_count: None,
+            decode_engine_count: None,
+            encode_engine_count: None,
             model_path: None,
             tokenizer_path: None,
             chat_template: None,

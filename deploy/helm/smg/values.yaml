@@ -60,6 +60,9 @@ router:
     existingSecret: ""
     secretKey: ca.crt
 
+  # -- Expected engine count per registered endpoint when the worker spec omits dp_size.
+  engineCount: null
+
   # -- Disaggregated serving: the roles the gateway's --pd-disaggregation and
   #    --epd-disaggregation take. mode "" (the default) is a regular fleet, "pd"
   #    prefill and decode workers, "epd" encode, prefill and decode workers. The
@@ -73,6 +76,10 @@ router:
   #    mode is refused at render.
   disaggregation:
     mode: ""
+    # Expected engines per registered endpoint of each role; unset inherits router.engineCount.
+    prefillEngineCount: null
+    decodeEngineCount: null
+    encodeEngineCount: null
     prefillPolicy: ""
     decodePolicy: ""
     encodePolicy: ""

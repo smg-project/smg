@@ -1,7 +1,7 @@
 //! The read of a local worker's data-parallel (DP) shape, as a step of its
 //! registration.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use async_trait::async_trait;
 use tracing::{debug, warn};
@@ -15,7 +15,10 @@ use super::{
     runtimes::reports_dp,
 };
 use crate::{
-    identity::{basic::ConnectionMode, endpoint::Endpoint},
+    identity::{
+        basic::{ConnectionMode, RuntimeType},
+        endpoint::{grpc_base_url, Endpoint},
+    },
     load::{
         counts::FetchFailure,
         monitor::{NativeLoads, WorkerMonitor, ENGINE_LOADS_ROUTE},
@@ -92,25 +95,60 @@ fn zmq_dp_info(config: &WorkerSpec, labels: &HashMap<String, String>) -> DpInfo 
     }
 }
 
-/// The DP shape the labels hold for the worker at `url`. Labels that name no
-/// size hold none: an engine that runs one rank, or one that cannot take a
-/// rank pin. A size that cannot be used holds none either, and is logged:
-/// the engine named ranks the registration cannot register.
-fn dp_info_of(labels: &HashMap<String, String>, url: &str) -> Option<DpInfo> {
+/// Use a configured width only when the engine reports none. A reported width
+/// of one is authoritative, and malformed metadata still registers a plain worker.
+fn dp_info_of(
+    labels: &HashMap<String, String>,
+    url: &str,
+    fallback: Option<usize>,
+) -> Option<DpInfo> {
     match dp_info_from_labels(labels) {
         Ok(Some(info)) => Some(info),
-        Ok(None) => {
-            debug!(
-                "No DP size among the labels of {}; registering as a single non-DP worker",
-                Endpoint::redacted_str(url)
-            );
-            None
-        }
+        Ok(None) => fallback.filter(|&n| n > 1).map(|dp_size| DpInfo {
+            dp_size,
+            model_id: model_id_from_labels(labels),
+        }),
         Err(e) => {
             warn!(
                 "Unusable DP info for {} ({e}); registering as a single non-DP worker",
                 Endpoint::redacted_str(url)
             );
+            None
+        }
+    }
+}
+
+/// A vLLM servicer may manage only part of a DP group, including a slice
+/// starting above rank zero. Before creating workers at ranks 0..count from a
+/// configured count, read its own ranks under the registration probe deadline.
+async fn vllm_fallback_width<H: WorkflowHost>(host: &H, url: &str, count: usize) -> Option<usize> {
+    let read = async {
+        let connection = host
+            .engine_connector()
+            .connect_grpc(&grpc_base_url(url), RuntimeType::Vllm)
+            .await?;
+        let loads = connection
+            .get_loads()
+            .await
+            .map_err(|error| error.to_string())?;
+        if loads.loads.len() == count && loads.names_dp_ranks(count) {
+            Ok(())
+        } else {
+            Err(format!(
+                "GetLoads did not report ranks 0 through {}",
+                count - 1
+            ))
+        }
+    };
+    let deadline = Duration::from_secs(host.registration_settings().health_check_timeout_secs);
+    let result = tokio::time::timeout(deadline, read)
+        .await
+        .map_err(|expired| expired.to_string())
+        .and_then(|answer| answer);
+    match result {
+        Ok(()) => Some(count),
+        Err(reason) => {
+            warn!(worker = %Endpoint::redacted_str(url), count, %reason, "Configured engine count could not be confirmed; registering one worker");
             None
         }
     }
@@ -183,10 +221,26 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
 
         let dp_info = match context.data.connection_mode {
             // A gRPC worker reports its DP size in its server info, already
-            // flattened into the discovered labels. A missing label means
-            // the engine cannot honor a rank pin: the worker registers as
-            // one plain worker.
-            Some(ConnectionMode::Grpc) => dp_info_of(labels, &config.url),
+            // flattened into the discovered labels. The vLLM wire accepts rank
+            // pins independently of its width report. Other servicers either
+            // have no pin or advertise a width as their pin capability.
+            Some(ConnectionMode::Grpc) => {
+                let fallback = match (
+                    context.data.detected_runtime_type.as_deref(),
+                    config.dp_size,
+                ) {
+                    (Some("vllm"), Some(count))
+                        if count > 1
+                            && !labels.contains_key("dp_size")
+                            && !labels.contains_key("attn_dp_size") =>
+                    {
+                        let host = require_host(context.data.host.as_ref())?;
+                        vllm_fallback_width(host.as_ref(), &config.url, count).await
+                    }
+                    _ => None,
+                };
+                dp_info_of(labels, &config.url, fallback)
+            }
             // A ZMQ worker has no metadata route to read: its DP shape is
             // the spec's own `dp_size` (N engines dialing one socket set),
             // which the creation expands into rank workers. Engines that
@@ -197,7 +251,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
                 if config.dp_size.is_none() {
                     debug!(
                         "No DP size for ZMQ worker {}: it registers as one worker; give the \
-                         engine count (--zmq-engine-count, or `dp_size` on the worker spec) \
+                         engine count (--engine-count, or `dp_size` on the worker spec) \
                          to register one worker per engine",
                         Endpoint::redacted_str(&config.url)
                     );
@@ -211,7 +265,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
                 // reports it there, and a runtime nobody detected has no row.
                 let runtime = context.data.detected_runtime_type.as_deref();
                 if runtime.is_some_and(reports_dp) {
-                    match dp_info_of(labels, &config.url) {
+                    match dp_info_of(labels, &config.url, config.dp_size) {
                         // Rank workers read their loads rank by rank. One
                         // read says whether the engine's route names them
                         // all: an outcome, never an error. A host that

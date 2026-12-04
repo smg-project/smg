@@ -1450,6 +1450,24 @@ def test_the_encode_role_renders_under_epd():
 
 
 @needs_helm
+def test_engine_count_overrides_reach_the_launcher():
+    _, documents = render(
+        "router.disaggregation.mode=epd",
+        "router.engineCount=2",
+        "router.disaggregation.prefillEngineCount=4",
+        "router.disaggregation.decodeEngineCount=16",
+        "router.disaggregation.encodeEngineCount=1",
+    )
+    parsed = launcher_args(router_container(documents)["args"])
+    assert parsed.engine_count == 2
+    assert (
+        parsed.prefill_engine_count,
+        parsed.decode_engine_count,
+        parsed.encode_engine_count,
+    ) == (4, 16, 1)
+
+
+@needs_helm
 def test_the_role_selectors_reach_the_kubernetes_provider():
     """The README's prefill-decode fleet found by label, from the values alone."""
     _, documents = render(
