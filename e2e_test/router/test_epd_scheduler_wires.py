@@ -18,10 +18,10 @@ media item has a room, and nothing moves.
 
 Each class starts one encode, one prefill and one decode mock worker on its
 wire, each running the mock's engine (so the admin pause has an engine to
-hold), and drives a text turn (prefill and decode alone) and an image turn
-(through the encoder) through the gateway, with the roles read from
-``/workers`` and the encode side from the encode worker's own count of the
-encode requests it served (its admin API).
+hold), and drives three turns through the gateway: a text turn (prefill and
+decode alone), an image turn (through the encoder) and the same image turn
+streamed, with the roles read from ``/workers`` and the encode side from the
+encode worker's own count of the encode requests it served (its admin API).
 
 Usage:
     E2E_RUNTIME=mock E2E_ENGINE=mock pytest e2e_test/router/test_epd_scheduler_wires.py -v
@@ -110,8 +110,9 @@ def _engine_hook(worker, name: str) -> None:
 
 
 class _EncodePrefillDecodeTurns:
-    """The two turns every wire's class drives: a text turn that needs no
-    encoder and an image turn that goes through the encode worker."""
+    """The three turns every wire's class drives: a text turn that needs no
+    encoder, an image turn that goes through the encode worker and the same
+    image turn streamed."""
 
     def test_a_text_turn_runs_on_prefill_and_decode_alone(self, setup_backend, mock_answers):
         """A text turn needs no encoder: the scripted answer comes back with a
