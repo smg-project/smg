@@ -27,7 +27,8 @@ Decision 6 of that design lets a gateway decide by itself when its controller is
 [A request's size](#a-requests-size) proposes a term by which a line sizes a request at the tokens its worker must compute.
 [One fact, three readers](#one-fact-three-readers) makes that estimate a fact of the request, which a match can read.
 [Two labelled pools](#two-labelled-pools) notes what a spec states of two pools today, and [A word for lines](#a-word-for-lines) proposes a word in the place of `lines`.
-No build has any of the six, and this page removes, renames and changes no flag.
+A build has the fact and its match, as far as [Build order](#build-order) says.
+No build has the rest, and this page removes, renames and changes no flag.
 
 ## What the step does
 
@@ -172,6 +173,8 @@ Past the read depth the estimate reads high instead: what lies deeper counts as 
 The request's end is counted by its worker's own numbers, which [a limit](rate-limit.md) reads.
 
 **Where the estimate is taken, and how deep it reads.**
+Built, for a match in a host's own process: the model's index of cache events alone.
+No build takes an estimate from a tree, from the record of sent prefixes or under a controller.
 
 | Road | Who takes it, and from what | Its unit, turned into tokens | How deep it reads |
 |---|---|---|---|
@@ -935,7 +938,10 @@ The reach is the band's first 32 tickets, and no ticket passes a starved one.
 
 ## One fact, three readers
 
-**Proposed: the estimate is one fact of the request, and a line, a match and a limit read it by one rule.**
+**The estimate is one fact of the request, and a line, a match and a limit read it by one rule.**
+Built: the fact, and the match that reads it, as far as [Build order](#build-order) says.
+Proposed and not built: the line's reading and the limit's.
+
 The fact is the request's estimated uncached tokens: its prompt's tokens, less the deepest prefix that the host's record says a worker holds.
 Each reader takes it over the workers that it can send to.
 No rule of a profile reads it, so the fact takes no name of its own in a spec.
@@ -963,13 +969,15 @@ No rule of a profile reads it, so the fact takes no name of its own in a spec.
 
 | The spec writes | A request pays |
 |---|---|
-| Neither the match nor a line that reads the new term | Nothing. |
-| The match, on the index's road, under a profile that reads holders | One lookup more: about 1,500 instructions at 8 workers, for prompts of 1,024 to 2,048 tokens. The prompt's hashes are made once a decision. |
-| The match, under a profile that reads no holders | The hashes too: about 9,200 instructions at that size, on the index's road. |
-| The match, under the record of sent prefixes or a tree that the host lends | One probe or one read-only descent more. A tree's walk is not counted yet: between 4,000 and 10,000. |
-| The line's new term alone | A held band's request: its binding's naming, earlier. Any other request: nothing. |
+| Neither the match nor a line that reads the new term | A single request 7 instructions at the most, a pair 6 to 9, an encode request 20 to 27: each copy of the request's facts moves the new field. |
+| The match, on the index's road, under a profile that reads holders | One lookup more: about 3,180 instructions at 8 workers and about 5,420 at 64, for prompts of 1,024 to 2,048 tokens. |
+| The match, under a profile that reads no holders | The hashes too: about 12,430 instructions at 8 workers and about 14,680 at 64. |
+| The match, under the record of sent prefixes or a tree that the host lends | Proposed. One probe or one read-only descent more. A tree's walk is not counted yet: between 4,000 and 10,000. |
+| The line's new term alone | Proposed. A held band's request: its binding's naming, earlier. Any other request: nothing. |
 
-The numbers are the parts of one run of the crate's bench on main.
+The two rows of a match on the index's road are counted: cells of the crate's bench, by the placing call with one caller.
+By function, the lookup reads 2,757 instructions at 8 workers and 5,026 at 64, and the prompt's hashes 7,349.
+The other numbers are the parts of one run on main.
 A prompt's block hashes cost about five instructions a token, so a naming grows with the read depth.
 
 **Two orders of building were weighed.**
@@ -1526,7 +1534,13 @@ Log lines come at an edge, and none at a request:
 - **A request's size, as proposed.**
   A request of a held band takes its binding's naming of holders ahead of the lines, on a line that reads the new term.
   Any other request pays nothing new.
-  A match by the estimate takes one lookup more for every request of its spec.
+
+- **A match by the estimate, as built.**
+  A spec that states the field builds every request whole, hashes its prompt and looks its deepest holder up, once a call.
+  [One fact, three readers](#one-fact-three-readers) counts what that costs.
+
+- **A spec without the field** pays for the fact's room alone: a single request 7 instructions at the most, a pair 6 to 9, an encode request 20 to 27.
+  A pair's and an encode request's decision copy the request's facts several times, and each copy moves the new field.
 
 - **The price of depth.**
   A prompt's block hashes cost about five instructions a token, by the parts of one run of the crate's bench.
@@ -1824,7 +1838,7 @@ Decisions 46 to 56 are the size's, the fit's and the word's.
 
 Each piece lands alone.
 The crate comes first, log-only before enforce, and the wire late.
-Pieces 8 to 14 are proposed with their sections.
+Pieces 8 to 14 are proposed with their sections, and piece 11 is built in part.
 
 1. **The section's shape.**
    On main: pull request #9834.
@@ -1875,6 +1889,11 @@ Pieces 8 to 14 are proposed with their sections.
 
 11. **The estimate and its match.**
     The fact, the field `match.uncached_tokens` and its lookup of the depth, in a host's own process.
+
+    Built so far: the fact, the field and its lookup of the depth in the model's index of cache events, for a binding of the `single` plan.
+    So is the WARN of a read depth of 256 hashes or fewer.
+    In this build the validator refuses the field under the `pd-pair` and the `epd` plan, beside an `enforce` admission that states a line, and beside `override: allowed`.
+    A controller refuses a spec that states it, until piece 13.
 
 12. **A line's new term**, with a request's part by the estimate and its bench cells.
     A binding's naming moves ahead of the lines for a held band's request.

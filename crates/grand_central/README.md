@@ -77,6 +77,7 @@ A bare name has weight 1, so `least-load` counts for three quarters here.
 A *stage* is one filter, scorer or picker.
 The [stages page](docs/stages.md) has each stage's rules, defaults and limits.
 [Route by load](docs/route-by-load.md) shows the stages that follow a worker's load, with a worked example.
+[Route by cache](docs/route-by-cache.md) shows the three presets that route by a prefix cache, with each one's settings.
 
 ### Filters
 
@@ -179,6 +180,8 @@ target/release/smg-grand-central --controller-id controller-0 --spec-file policy
 - An SMG gateway under the service places its pair router's token count itself.
   [The service page](docs/service.md#a-gateway-that-calls-the-service) says why.
 
+[Run Grand Central as a service](docs/run-as-a-service.md) has the operator's steps, what a gateway under the service still decides by itself, and what the service cannot do yet.
+
 [The controller's wire test](tests/controller_cases/decisions.rs) shows registration and the decision stream end to end.
 The service page lists every [flag](docs/service.md#start-the-service) and every [call](docs/service.md#a-gateway-that-calls-the-service).
 
@@ -227,6 +230,7 @@ A host can add stages of its own in three ways:
 [REFERENCE.md](REFERENCE.md) holds the detail.
 It still calls the policy spec "the policy document".
 [The glossary](docs/glossary.md) lists the words these pages use, each with its meaning.
+[The reference tables](docs/reference-tables.md) list the built-in stages, the controller's flags and limits, the gateway's answers and the refusal names.
 
 - [The policy spec](docs/policy-spec.md): its fields, [bindings](docs/policy-spec.md#bindings) and [plans](docs/policy-spec.md#plans)
 - [Prefill and decode pairs](docs/policy-spec.md#prefill-and-decode) and [encode with a pair](docs/policy-spec.md#encode-with-a-pair)
@@ -235,11 +239,14 @@ It still calls the policy spec "the policy document".
 - [Signals a decision can read](docs/embedding.md#signals-a-decision-can-read)
 - [Decisions and refusals](docs/guarantees.md#decisions-and-refusals) and [updating a policy spec](docs/guarantees.md#updating-a-spec)
 - [Explain and metrics](docs/metrics.md)
+- [Watch it](docs/watch-it.md): the series to watch, what to alert on and how to read one decision
 - [Worker discovery](docs/service.md#worker-discovery) for the standalone service
 - [Benchmarks and regression gates](docs/benchmarks.md)
 - [The design document](docs/design.md)
 
 ## Not built yet
+
+[What works where](docs/what-works-where.md) sets each feature against the four programs that run a policy spec.
 
 - An SMG gateway that asks a standalone service for an encode request with an item that names its worker.
 
@@ -249,7 +256,11 @@ It still calls the policy spec "the policy document".
 
 - An SMG gateway that presents a certificate of its own to a standalone service.
 
-- A match on a prompt size, a header, a tenant or a priority beside a target source in a routing key.
+- A match on a request's estimated uncached tokens (`match.uncached_tokens`) under a standalone service, or on a `pd-pair` or an `epd` binding.
+
+- A match on that estimate beside an admission that holds requests, or beside `override: allowed`.
+
+- A match on a prompt size, estimated uncached tokens, a header, a tenant or a priority beside a target source in a routing key.
 
 - Such a match beside a second `consistent-hash` profile of another rule for one model's requests.
 
@@ -276,7 +287,7 @@ It still calls the policy spec "the policy document".
 
 - A limit that counts a response's tokens: [the rate limit](docs/rate-limit.md) is the design.
 
-- A `canary` under `epd` in a spec that matches on a prompt size, a header, a tenant or a priority.
+- A `canary` under `epd` in a spec that matches on a prompt size, estimated uncached tokens, a header, a tenant or a priority.
 
 - A plugin loaded with no host code.
 

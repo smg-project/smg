@@ -175,6 +175,281 @@ fn a_request_of_text_is_sized_by_its_bytes_over_four() {
     assert_eq!(by_bytes(0), Some(1));
 }
 
+/// The stock catalog of a host that takes the estimate of a request's
+/// uncached tokens: a binding matches by the estimate over it, and over no
+/// catalog that does not say so.
+fn estimating() -> StageRegistry {
+    StageRegistry::builtin().estimating_uncached_tokens()
+}
+
+/// A binding that states `match.uncached_tokens` takes the requests of its
+/// model whose estimated uncached tokens lie in its bounds, both ends
+/// among them, and no other: a request outside them falls to the next
+/// binding that takes it. A bound left out stands at the end of the
+/// range. The estimate is a fact apart from the prompt's size: a long
+/// prompt that a worker holds most of reads as a short one, and a binding
+/// that states both fields takes a request both hold for. The field makes
+/// a host size a request and hash its prompt, of token ids and of text.
+///
+/// The facts state the estimate as what it takes off the prompt's size:
+/// the leading blocks a worker holds, by the size they were counted with.
+/// A request no block of which is held is estimated whole, and one held
+/// past its end at nothing.
+#[test]
+fn a_binding_takes_the_requests_whose_estimate_lies_in_its_bounds() {
+    let by_estimate = |bindings: &str| {
+        let engine = document(bindings).validate_in(&estimating(), &[]);
+        engine.expect("the document validates")
+    };
+    // A worker holds what the estimate leaves of the prompt, in blocks of
+    // one token.
+    let decided = |engine: &Engine, model: &str, size: u32, uncached: u32| {
+        let facts = RequestFacts {
+            model,
+            prompt_tokens: size,
+            block_size: 1,
+            held_blocks: u16::try_from(size - uncached).expect("a count of blocks"),
+            ..RequestFacts::default()
+        };
+        assert_eq!(facts.uncached_tokens(), uncached);
+        profile_of(engine, &facts)
+    };
+    let engine = by_estimate(
+        r#"{"match":{"model":"chat-*","uncached_tokens":{"min":4096}},"profile":"first"},
+           {"match":{"model":"chat-*"},"profile":"second"},
+           {"match":{"model":"*"},"profile":"third"}"#,
+    );
+    for (uncached, profile) in [(0, 1), (4095, 1), (4096, 0), (4097, 0), (8192, 0)] {
+        let by = decided(&engine, "chat-1", 8192, uncached);
+        assert_eq!(by, Some(profile), "{uncached}");
+    }
+    for uncached in [0, 8192] {
+        let by = decided(&engine, "embed-1", 8192, uncached);
+        assert_eq!(by, Some(2), "{uncached}");
+    }
+    let estimate = |size: u32, block_size: u32, held_blocks: u16| {
+        let facts = RequestFacts {
+            prompt_tokens: size,
+            block_size,
+            held_blocks,
+            ..RequestFacts::default()
+        };
+        facts.uncached_tokens()
+    };
+    assert_eq!(estimate(4_000, 64, 60), 160);
+    assert_eq!(estimate(4_000, 64, 0), 4_000);
+    assert_eq!(estimate(4_000, 64, 63), 0);
+    assert_eq!(engine.binding_position("chat-1", Phase::Single), None);
+    let needs = engine.needs();
+    assert!(
+        needs.prompt_size && needs.token_hashes && needs.text_hashes,
+        "{needs:?}"
+    );
+    let unread = engine_of(BY_SIZE).needs();
+    assert!(!unread.token_hashes && !unread.text_hashes, "{unread:?}");
+
+    let both = by_estimate(
+        r#"{"match":{"uncached_tokens":{"min":100,"max":200}},"profile":"first"},
+           {"match":{"uncached_tokens":{"max":0}},"profile":"second"},
+           {"match":{"prompt_tokens":{"min":1000},"uncached_tokens":{"max":50}},
+            "profile":"third"}"#,
+    );
+    for (size, uncached, profile) in [
+        (300, 0, Some(1)),
+        (300, 1, None),
+        (300, 99, None),
+        (300, 100, Some(0)),
+        (300, 200, Some(0)),
+        (300, 201, None),
+        (1000, 50, Some(2)),
+        (999, 50, None),
+        (1000, 51, None),
+    ] {
+        let by = decided(&both, "m", size, uncached);
+        assert_eq!(by, profile, "{size} tokens, {uncached} uncached");
+    }
+}
+
+/// The engine says whether a binding of its document matches by the
+/// estimate: a host in its own process takes one of each request under
+/// such a document, and of none under any other.
+#[cfg(feature = "in-process")]
+#[test]
+fn the_engine_says_whether_a_binding_matches_by_the_estimate() {
+    let estimated = document(
+        r#"{"match":{"uncached_tokens":{"max":512}},"profile":"first"},
+           {"match":{"model":"*"},"profile":"second"}"#,
+    );
+    let engine = estimated.validate_in(&estimating(), &[]);
+    assert!(engine
+        .expect("the document validates")
+        .matches_by_estimate());
+    for bindings in [BY_SIZE, r#"{"match":{"model":"*"},"profile":"first"}"#] {
+        let engine = document(bindings).validate_in(&estimating(), &[]);
+        let engine = engine.expect("the document validates");
+        assert!(!engine.matches_by_estimate(), "{bindings}");
+    }
+}
+
+/// The path of the estimate's field on the binding at `at`.
+fn estimate_field(at: usize) -> String {
+    format!("bindings[{at}].match.uncached_tokens")
+}
+
+/// A match by the estimate is refused by the field's own path where no
+/// estimate is taken: over a catalog that does not say so, the stock one
+/// among them, and on a binding of a plan of several sides, in words that
+/// name the plan. A field so refused makes its document no matching one:
+/// the refusal read is the field's own, ahead of a rule of an earlier
+/// binding that stands beside a match alone. Its bounds are held as a
+/// prompt size's are.
+#[test]
+fn a_match_by_the_estimate_is_refused_where_no_estimate_is_taken() {
+    let estimated = r#"{"match":{"model":"m","uncached_tokens":{"min":1}},"profile":"first"}"#;
+    let stock = StageRegistry::builtin();
+    assert_eq!(
+        lacks_in(&document(estimated), &stock),
+        Some((estimate_field(0), "the uncached-tokens matcher"))
+    );
+    let said = document(estimated).validate().err();
+    assert_eq!(
+        said.map(|refusal| refusal.to_string()).as_deref(),
+        Some("bindings[0].match.uncached_tokens: the uncached-tokens matcher is not in this build")
+    );
+    assert_eq!(lacks_in(&document(estimated), &estimating()), None);
+    // The second binding's field is refused by the second binding's path.
+    let second = format!(r#"{{"match":{{"model":"other"}},"profile":"second"}},{estimated}"#);
+    assert_eq!(
+        lacks_in(&document(&second), &stock),
+        Some((estimate_field(1), "the uncached-tokens matcher"))
+    );
+    for (plan, what) in [
+        (
+            r#""plan":"pd-pair","profiles":{"prefill":"first","decode":"second"}"#,
+            "a match by a request's estimated uncached tokens on a binding of the pd-pair plan",
+        ),
+        (
+            r#""plan":"epd","profiles":{"encode":"first","prefill":"second","decode":"third"}"#,
+            "a match by a request's estimated uncached tokens on a binding of the epd plan",
+        ),
+    ] {
+        let sided = format!(r#"{{"match":{{"model":"m","uncached_tokens":{{"min":1}}}},{plan}}}"#);
+        assert_eq!(
+            lacks_in(&document(&sided), &estimating()),
+            Some((estimate_field(0), what)),
+            "{plan}"
+        );
+    }
+    // The field on a pair's binding is no match of its document. So an
+    // earlier binding's rule that stands beside a match is not asked, and
+    // the refusal read is the field's own. Beside the field where it is
+    // taken, that rule is asked as beside any match.
+    let keyed = r#"{"match":{"model":"other"},"profile":"second",
+        "routing_key":{"sources":[{"header":"x-key"}]}}"#;
+    let pair = r#""plan":"pd-pair","profiles":{"prefill":"first","decode":"second"}"#;
+    let sided =
+        format!(r#"{keyed},{{"match":{{"model":"m","uncached_tokens":{{"min":1}}}},{pair}}}"#);
+    assert_eq!(
+        lacks_in(&document(&sided), &estimating()),
+        Some((
+            estimate_field(1),
+            "a match by a request's estimated uncached tokens on a binding of the pd-pair plan"
+        ))
+    );
+    let taken = format!("{keyed},{estimated}");
+    assert_eq!(
+        lacks_in(&document(&taken), &estimating()),
+        Some((
+            "bindings[0].routing_key".to_owned(),
+            "a routing key in a document that matches by a fact of the request"
+        ))
+    );
+    // Bounds that cross are refused as a prompt size's are, over either
+    // catalog: the field's own check stands ahead of the build's word.
+    let crossed = |field: &str| {
+        let binding = format!(r#"{{"match":{{"{field}":{{"min":2,"max":1}}}},"profile":"first"}}"#);
+        document(&binding).validate_in(&estimating(), &[]).err()
+    };
+    let by_size = crossed("prompt_tokens").map(|refusal| refusal.to_string());
+    let by_estimate = crossed("uncached_tokens").map(|refusal| refusal.to_string());
+    let by_size = by_size.expect("crossed bounds are refused");
+    assert_eq!(
+        by_estimate,
+        Some(by_size.replace("prompt_tokens", "uncached_tokens"))
+    );
+}
+
+/// One estimate stands for a request, taken at its first statement. So a
+/// match by it is refused, by the field's own path, beside whatever finds
+/// the request's binding a second time: an admission that may hold the
+/// request, whose ticket is decided again at its turn, and a binding that
+/// lets the request name its profile, whose name is looked up ahead of
+/// the decision. Each is refused on the estimate's own binding and on any
+/// binding a request of it can take. An admission that holds nothing
+/// stands beside the match, and so does either on a binding of a model
+/// the estimate's binding takes no request of.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_match_by_the_estimate_is_refused_beside_a_second_finding_of_its_binding() {
+    let catalog = estimating()
+        .naming_profiles()
+        .stating_priorities()
+        .holding_requests();
+    let lacks = |mode: &str, bindings: &str| {
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1",
+                "profiles":{{"first":{{"filter":["healthy"],"pick":"random"}},
+                    "second":{{"filter":["healthy"],"pick":"passthrough"}}}},
+                "admissions":{{"batch":{{"enabled":true,{mode}
+                    "lines":[{{"used":{{"sent.requests":1}},"capacity":2}}],
+                    "queue_timeout_ms":1000,"queue_size":8,
+                    "retry_after_s":{{"min":1,"max":2}}}}}},
+                "bindings":[{bindings}]}}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
+        lacks_in(&document, &catalog)
+    };
+    let (enforce, log_only) = (r#""mode":"enforce","#, "");
+    let estimated = r#"{"match":{"model":"m","uncached_tokens":{"min":1}},"profile":"first"}"#;
+    let hold =
+        "a match by a request's estimated uncached tokens beside an admission that holds requests";
+    let named = "a match by a request's estimated uncached tokens beside a binding that lets a request name its profile";
+    let refused = |what: &'static str| Some((estimate_field(0), what));
+
+    // An admission under `enforce`: on a later binding of the model, and
+    // on the estimate's own.
+    let held = format!(
+        r#"{estimated},{{"match":{{"model":"m"}},"profile":"second","admission":"batch"}}"#
+    );
+    assert_eq!(lacks(enforce, &held), refused(hold));
+    let own = r#"{"match":{"model":"m","uncached_tokens":{"min":1}},"profile":"first",
+        "admission":"batch"},{"match":{"model":"m"},"profile":"second"}"#;
+    assert_eq!(lacks(enforce, own), refused(hold));
+    // The same admission under `log-only` holds no request.
+    assert_eq!(lacks(log_only, &held), None);
+    assert_eq!(lacks(log_only, own), None);
+    // Under `enforce` on a binding of another model.
+    let apart = format!(
+        r#"{estimated},{{"match":{{"model":"m"}},"profile":"second"}},
+           {{"match":{{"model":"other"}},"profile":"second","admission":"batch"}}"#
+    );
+    assert_eq!(lacks(enforce, &apart), None);
+
+    // A binding that says `override: allowed`: the same three places.
+    let naming = format!(
+        r#"{estimated},{{"match":{{"model":"m"}},"profile":"second","override":"allowed"}}"#
+    );
+    assert_eq!(lacks(log_only, &naming), refused(named));
+    let own = r#"{"match":{"model":"m","uncached_tokens":{"min":1}},"profile":"first",
+        "override":"allowed"},{"match":{"model":"m"},"profile":"second"}"#;
+    assert_eq!(lacks(log_only, own), refused(named));
+    let apart = format!(
+        r#"{estimated},{{"match":{{"model":"m"}},"profile":"second"}},
+           {{"match":{{"model":"other"}},"profile":"second","override":"allowed"}}"#
+    );
+    assert_eq!(lacks(log_only, &apart), None);
+}
+
 /// A binding that states `match.tenant` takes the requests of that tenant
 /// and no other: by the tenant's text where the request holds it, byte for
 /// byte, and by its fingerprint where the host holds that alone. A request

@@ -850,15 +850,9 @@ impl Link {
     /// states. A replacement says both, a removal the first and a
     /// registration the second. One lock of the keys.
     pub(crate) fn key_row(&self, left: Option<WorkerId>, laid: Option<(WorkerId, u64)>) {
-        let mut keys = self.shared.keys.lock();
-        if let Some(left) = left {
-            if let Some(key) = keys.listed.remove(&left.0) {
-                keys.leaves(left.0, key);
-            }
-        }
-        if let Some((laid, key)) = laid {
-            keys.listed.insert(laid.0, key);
-        }
+        let left = left.map(|left| left.0);
+        let laid = laid.map(|(laid, key)| (laid.0, key));
+        self.shared.keys.lock().row(left, laid);
     }
 
     /// The keeper's word of a snapshot its watch laid ([`Keys`]): `rows`
@@ -868,13 +862,7 @@ impl Link {
     /// lock.
     pub(crate) fn key_rows(&self, rows: Vec<(WorkerId, u64)>) {
         let listed = rows.into_iter().map(|(row, key)| (row.0, key)).collect();
-        let mut keys = self.shared.keys.lock();
-        let before = mem::replace(&mut keys.listed, listed);
-        for (row, key) in before {
-            if !keys.listed.contains_key(&row) {
-                keys.leaves(row, key);
-            }
-        }
+        self.shared.keys.lock().rows(listed);
     }
 
     /// Whether a request of the host waits on the ticket of number `id`:
@@ -1140,6 +1128,32 @@ impl Keys {
         }
         young.insert(worker, key);
     }
+
+    /// One event of the keeper's watch ([`Link::key_row`]): the worker
+    /// `left` stands in the list no more, and the worker `laid` entered it
+    /// with its key. A worker the list did not hold leaves no key behind.
+    fn row(&mut self, left: Option<u64>, laid: Option<(u64, u64)>) {
+        if let Some(left) = left {
+            if let Some(key) = self.listed.remove(&left) {
+                self.leaves(left, key);
+            }
+        }
+        if let Some((laid, key)) = laid {
+            self.listed.insert(laid, key);
+        }
+    }
+
+    /// A snapshot of the keeper's watch ([`Link::key_rows`]): `listed` is
+    /// its list of workers whole. Every worker the keys listed that it
+    /// does not hold left the list.
+    fn rows(&mut self, listed: FxHashMap<u64, u64>) {
+        let before = mem::replace(&mut self.listed, listed);
+        for (worker, key) in before {
+            if !self.listed.contains_key(&worker) {
+                self.leaves(worker, key);
+            }
+        }
+    }
 }
 
 /// A request's id as the link keeps it: the key of its pending ask, its
@@ -1228,9 +1242,8 @@ impl Decode {
     /// that no dispatch named (`DecideRequest.again`): the side stands
     /// chosen again, on the decodes the first decision named.
     fn taken_back(&mut self) {
-        if let Some(named) = self.named.filter(|_| self.side.sent.is_none()) {
-            self.side.targets = named;
-            self.side.chosen = true;
+        if let Some(named) = self.named {
+            self.side.chosen_again(named);
         }
     }
 }
@@ -1344,6 +1357,46 @@ impl Held {
     /// first decision named, that no call issued and no dispatch booked.
     fn stands_chosen(&self) -> bool {
         self.chosen && self.sent.is_none()
+    }
+
+    /// The decodes a chosen side stands on, as its first decision named
+    /// them: `None` for a side that decision did not name so.
+    fn named(&self) -> Option<[(u64, u32); MAX_TARGETS]> {
+        self.chosen.then_some(self.targets)
+    }
+
+    /// The side stands chosen again on `named`, the decodes its first
+    /// decision named ([`Decode::taken_back`]). A side a dispatch was
+    /// reported of stays as it is.
+    fn chosen_again(&mut self, named: [(u64, u32); MAX_TARGETS]) {
+        if self.sent.is_none() {
+            self.targets = named;
+            self.chosen = true;
+        }
+    }
+
+    /// Whether the side is a single's lease.
+    fn single(&self) -> bool {
+        self.lease.side() == Side::Single
+    }
+
+    /// A pair's prefill left ([`State::left`]): its decode counts its span
+    /// from here, where no dispatch of it was reported. A dispatched side
+    /// keeps its date.
+    fn dated_anew(&mut self) {
+        if self.sent.is_none() {
+            self.made = Instant::now();
+        }
+    }
+
+    /// A `Dispatched` names the target at `index` of the side's pick
+    /// ([`Shared::report`]): the side is marked sent there. The answer is
+    /// the session key its lease states, and that target. `None`, and no
+    /// mark, where the pick holds no target at the index.
+    fn dispatched(&mut self, index: u32) -> Option<(u64, (u64, u32))> {
+        let target = self.target(index)?;
+        self.sent = Some(index);
+        Some((self.lease.session_key, target))
     }
 }
 
@@ -1510,7 +1563,7 @@ impl State {
         };
         self.leases.insert(lease, own);
         if let Some(side) = decode {
-            let named = side.chosen.then_some(side.targets);
+            let named = side.named();
             self.decodes.insert(lease, Decode { side, named });
         }
     }
@@ -1537,7 +1590,7 @@ impl State {
             }
             Side::Decode | Side::Encode => {
                 if let Entry::Occupied(own) = self.leases.entry(lease) {
-                    if own.get().lease.side() == Side::Single {
+                    if own.get().single() {
                         own.remove();
                     }
                 }
@@ -1556,8 +1609,8 @@ impl State {
                     let held = &mut decode.get_mut().side;
                     if held.stands_chosen() {
                         decode.remove();
-                    } else if held.sent.is_none() {
-                        held.made = Instant::now();
+                    } else {
+                        held.dated_anew();
                     }
                 }
             }
@@ -1657,6 +1710,12 @@ impl Unanswered {
         if self.ids.remove(id) {
             self.oldest_first.retain(|kept| kept.as_slice() != id);
         }
+    }
+
+    /// Whether a session's end left an ask under `id` with no answer
+    /// read: the next ask under it leaves with the word.
+    fn holds(&self, id: &Id) -> bool {
+        self.ids.contains(id)
     }
 }
 
@@ -2177,11 +2236,7 @@ impl Shared {
                 Side::Encode => None,
                 _ => state.leases.get_mut(&sent.lease_id),
             };
-            let named = held.and_then(|held| {
-                let target = held.target(sent.target_index)?;
-                held.sent = Some(sent.target_index);
-                Some((held.lease.session_key, target))
-            });
+            let named = held.and_then(|held| held.dispatched(sent.target_index));
             if let Some((key, target)) = named.filter(|(key, _)| *key != 0) {
                 state.pins.sent(key, target, Instant::now());
             }
@@ -2261,7 +2316,7 @@ impl Shared {
         // The word of an ask sent again leaves with the frame queued under
         // its id, once. An ask refused above, or by a queue that is gone,
         // keeps the id for the next one.
-        let again = state.unanswered.ids.contains(&id);
+        let again = state.unanswered.holds(&id);
         if again && !request.again {
             request.again = true;
             // The frame was fitted without the word. Its two bytes can take

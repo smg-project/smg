@@ -425,16 +425,17 @@ fn an_audits_base_digests_as_the_file_it_was_composed_over() {
 /// only begins like the prefix is a name like any other.
 #[test]
 fn a_profile_under_the_audits_prefix_is_refused_by_its_name() {
-    kept_names(&read(STANDING)).expect("no kept name");
+    let checked = |document: &str| read(document).writes_no_audit_profile();
+    checked(STANDING).expect("no kept name");
     let near = STANDING
         .replace("  default:\n", "  audit:\n")
         .replace("profile: default", "profile: audit");
-    kept_names(&read(&near)).expect("no kept name");
+    checked(&near).expect("no kept name");
 
     let kept = STANDING
         .replace("  default:\n", "  audit/default:\n")
         .replace("profile: default", "profile: audit/default");
-    let refused = kept_names(&read(&kept)).expect_err("a kept name");
+    let refused = checked(&kept).expect_err("a kept name");
     assert_eq!(refused.field_path(), "profiles.audit/default");
     assert_eq!(
         refused.to_string(),

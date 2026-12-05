@@ -1,5 +1,8 @@
 //! The block hashes of a request's prompt: [`PromptHashes`] and its seeds.
 
+#[cfg(feature = "in-process")]
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use kv_index::{
     salt::{request_content_hashes_with_seed, request_text_hashes_with_seed},
     XXH3_SEED,
@@ -74,6 +77,14 @@ pub struct PromptHashes {
     prompt_chars: u32,
     /// The length of a prompt of text in bytes: `0` for token ids.
     prompt_bytes: u32,
+    /// The leading blocks of this prompt that a worker of the request's
+    /// list holds and one more, where the engine's own placing call took
+    /// the estimate of the request's uncached tokens
+    /// ([`Self::held_blocks`]): zero while none was taken. The value
+    /// serves every decision of the request, so the estimate is taken once
+    /// a call. An atomic keeps the value shareable between threads.
+    #[cfg(feature = "in-process")]
+    held: AtomicU32,
 }
 
 impl PromptHashes {
@@ -98,6 +109,8 @@ impl PromptHashes {
             prompt_tokens: prompt_tokens_of(Some(tokens)),
             prompt_chars: 0,
             prompt_bytes: 0,
+            #[cfg(feature = "in-process")]
+            held: AtomicU32::new(0),
         }
     }
 
@@ -109,6 +122,10 @@ impl PromptHashes {
     /// length in characters is counted where `sized` says a stage of the
     /// document reads a request's size: the one pass over the text is made
     /// for such a document alone.
+    ///
+    /// It is `#[inline]`: each hashing of a prompt holds this pass in its
+    /// own code.
+    #[inline]
     fn of_text(text: &str, window: u32, depth: usize, sized: bool, seeds: HashSeeds) -> Self {
         let bytes = text.as_bytes();
         let size = window as usize;
@@ -125,6 +142,8 @@ impl PromptHashes {
             prompt_tokens: 0,
             prompt_chars: prompt_chars_of(None, Some(text), sized),
             prompt_bytes: prompt_bytes_of(None, Some(text)),
+            #[cfg(feature = "in-process")]
+            held: AtomicU32::new(0),
         }
     }
 
@@ -286,9 +305,37 @@ impl PromptHashes {
     /// list.
     #[cfg(feature = "in-process")]
     pub(crate) fn over<'a>(&'a self, facts: &RequestFacts<'a>) -> RequestFacts<'a> {
-        let mut whole = RequestFacts { ..*facts };
+        // The record is copied as one block. Copied field by field, this
+        // copy cost a decision more with each field the record gained.
+        let mut whole = *facts;
         self.write_to(&mut whole);
         whole
+    }
+
+    /// The leading blocks of this prompt that a worker of the request's
+    /// list holds, as the engine's own placing call took them where it
+    /// estimated the request's uncached tokens
+    /// ([`Self::keep_held_blocks`]), and `None` while it took none.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn held_blocks(&self) -> Option<u16> {
+        let kept = self.held.load(Ordering::Relaxed).checked_sub(1)?;
+        u16::try_from(kept).ok()
+    }
+
+    /// Keeps `blocks` as the leading blocks of this prompt that a worker
+    /// of the request's list holds, for every later statement of the
+    /// request under this value: a call's request is estimated once.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn keep_held_blocks(&self, blocks: u16) {
+        self.held.store(u32::from(blocks) + 1, Ordering::Relaxed);
+    }
+
+    /// The size the prompt's blocks were counted with, as
+    /// [`Self::write_to`] states it: what a count of its blocks is read
+    /// by ([`RequestFacts::uncached_tokens`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) const fn block_size(&self) -> u32 {
+        self.block_size
     }
 
     /// The size in tokens of a prompt whose request states `stated`: the

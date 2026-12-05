@@ -133,6 +133,10 @@ pub struct AppliedSpec {
     /// ([`AppliedSpec::names_key_source`]).
     #[cfg(feature = "in-process")]
     names_key_source: bool,
+    /// The number an engine in a host's own process holds the generation
+    /// in force under ([`AppliedSpec::held_under`]): zero while none does.
+    #[cfg(feature = "in-process")]
+    held_under: u64,
     /// Whether a binding names a target source
     /// ([`AppliedSpec::names_target`]).
     names_target: bool,
@@ -269,6 +273,8 @@ impl AppliedSpec {
             overload_switch: OverloadSwitch::of(&document.bindings),
             #[cfg(feature = "in-process")]
             names_key_source: key_sources.iter().any(Option::is_some),
+            #[cfg(feature = "in-process")]
+            held_under: 0,
             key_sources,
         }
     }
@@ -387,6 +393,8 @@ impl AppliedSpec {
             key_sources: Box::default(),
             #[cfg(feature = "in-process")]
             names_key_source: false,
+            #[cfg(feature = "in-process")]
+            held_under: 0,
             names_target: false,
             limits_tokens: false,
             #[cfg(feature = "in-process")]
@@ -814,6 +822,25 @@ impl AppliedSpec {
     #[cfg(feature = "in-process")]
     pub(crate) const fn names_key_source(&self) -> bool {
         self.names_key_source
+    }
+
+    /// The number an engine in a host's own process holds this generation
+    /// in force under, which no other document of the process has: zero
+    /// while no engine holds it. A list's value is made and read under
+    /// that number. A request's maker is handed its decision's document as
+    /// this value alone, and finds its list's value by the number where it
+    /// takes the estimate of a request's uncached tokens.
+    #[cfg(feature = "in-process")]
+    pub(crate) const fn held_under(&self) -> u64 {
+        self.held_under
+    }
+
+    /// Says the number its engine holds this generation in force under
+    /// ([`Self::held_under`]): the engine's one call, where it takes the
+    /// generation.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn hold_under(&mut self, number: u64) {
+        self.held_under = number;
     }
 
     /// Whether a binding of this generation issues a session id: its

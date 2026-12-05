@@ -14,6 +14,10 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 
 - Validate a `PolicySpec` to get an `Engine`.
 
+- A host that reads a spec file of its own asks `PolicySpec::writes_no_audit_profile` ahead of the validator, which does not ask it.
+  The prefix `audit/` is kept for the profiles an audit adds.
+  A spec that a controller pushes is not asked: an audit's own spec writes such profiles.
+
 - A host with a check of its own hands it to its stage catalog (`StageRegistry::judged_by`).
   The validator asks it first, at every door that validates over the catalog.
   [A host's own check of a spec](extending.md#a-hosts-own-check-of-a-spec) has its rules.

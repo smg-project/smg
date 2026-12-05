@@ -873,6 +873,15 @@ pub struct Match {
     /// four.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_tokens: Option<Bounds<u32>>,
+    /// The request's estimated uncached tokens, as a closed range: its
+    /// prompt size less the deepest prefix of the prompt that a worker of
+    /// the request's list holds by the model's index of cache events. The
+    /// whole prompt where the index names no worker of the list for it.
+    /// The index is read as deep as a request's block hashes
+    /// (`view.max_block_hashes`): what lies deeper counts as uncached. An
+    /// estimate, taken once a call, ahead of the request's binding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uncached_tokens: Option<Bounds<u32>>,
     /// Registration labels the binding is restricted to.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("uniqueItems" = true))]
@@ -888,6 +897,7 @@ impl Default for Match {
             priority: None,
             header: None,
             prompt_tokens: None,
+            uncached_tokens: None,
             labels: Vec::new(),
         }
     }
@@ -908,6 +918,7 @@ impl Match {
             priority,
             header,
             prompt_tokens,
+            uncached_tokens,
             labels: _,
         } = self;
         model == "*"
@@ -915,6 +926,7 @@ impl Match {
             && priority.is_none()
             && header.is_none()
             && prompt_tokens.is_none()
+            && uncached_tokens.is_none()
     }
 }
 
@@ -2429,6 +2441,15 @@ impl HashDepths {
     }
 }
 
+/// What the name of each profile an audit adds begins with: `audit/` and
+/// then the profile's name in the audited spec. No document an operator
+/// hands over writes a profile under it
+/// ([`PolicySpec::writes_no_audit_profile`]).
+pub(crate) const AUDIT_PREFIX: &str = "audit/";
+
+const KEPT_NAME: &str =
+    "a profile name under `audit/` is kept for the profiles an audit adds: write another name";
+
 impl PolicySpec {
     /// A document of this version with the given profiles and nothing else
     /// written: one profile binds to everything, more need bindings.
@@ -2546,6 +2567,35 @@ impl PolicySpec {
             return Err(SpecError::NotInBuild { path, what });
         }
         Ok(())
+    }
+
+    /// Whether this document writes no profile under the prefix an audit
+    /// keeps for the profiles it adds (`audit/`). Every document an
+    /// operator hands over passes here. At the operator's door that is a
+    /// file's, an apply's in each mode and a dry run's. At a host that
+    /// reads a document of its own it is that host's start. A document the
+    /// door composed does not pass here, nor one a record states: a spec
+    /// store's at a start, a rollback's, a followed generation's and a
+    /// pushed one's.
+    ///
+    /// The validator does not ask it: an audit's composed document writes
+    /// such profiles, and it passes the validator as every document does.
+    ///
+    /// # Errors
+    ///
+    /// [`SpecError::Reserved`], by the path of the first such profile.
+    pub fn writes_no_audit_profile(&self) -> Result<(), SpecError> {
+        let kept = self
+            .profiles
+            .keys()
+            .find(|name| name.starts_with(AUDIT_PREFIX));
+        match kept {
+            Some(name) => Err(SpecError::Reserved {
+                path: format!("profiles.{name}"),
+                reason: KEPT_NAME,
+            }),
+            None => Ok(()),
+        }
     }
 
     /// Each binding of this document whose sessions rule issues a session

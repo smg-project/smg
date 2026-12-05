@@ -474,7 +474,10 @@ impl Controller {
     /// stage's own ring where the frame states none. A host's own process
     /// places it by the canary profile's own word, and may pick another
     /// worker. So the validator refuses through it a canary whose profile
-    /// reads a ring by a place of its own.
+    /// reads a ring by a place of its own. A decision made for a frame
+    /// takes no estimate of a request's uncached tokens yet either, so the
+    /// validator refuses through it a binding that matches by that
+    /// estimate (`match.uncached_tokens`).
     ///
     /// It holds requests, for the gateways that say they do. An ask that
     /// says its host holds requests takes a queue ticket where an

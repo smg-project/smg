@@ -213,8 +213,10 @@ pub struct BindingSpec {
 pub struct Match {
     pub model: String,     // an exact id, `prefix*`, `*suffix` or `*`
     pub phase: Vec<Phase>, // single, prefill, decode, encode; empty covers every phase
-    // The four fields that read a fact of the request (section 14):
+    // The five fields that read a fact of the request (section 14):
     pub prompt_tokens: Option<Bounds<u32>>, // the prompt's size, a closed range
+    // its estimated uncached tokens, a closed range, where the host's engine takes the estimate
+    pub uncached_tokens: Option<Bounds<u32>>,
     pub tenant: Option<String>,             // the request's tenant, under a host that states it
     pub priority: Option<Bounds<i32>>,      // its priority band, a closed range, under such a host
     pub header: Option<HeaderMatch>,        // a header of the view: present, or one value of it
@@ -297,8 +299,14 @@ The engine walks the bindings of a document where `WALKED_ID_BINDINGS` of them o
 Of any other it keeps a table of the ids its bindings name: a request's id finds its own bindings there.
 The engine then reads those bindings and the patterns' alone, in document order, up to the first that matches.
 
-A binding may also state a fact of the request: the prompt's size (`prompt_tokens`), the tenant, the priority band or a header.
+A binding may also state a fact of the request: the prompt's size (`prompt_tokens`), its estimated uncached tokens (`uncached_tokens`), the tenant, the priority band or a header.
 It then takes a request where every field it states holds, and the first binding that takes a request decides it.
+The estimate is matched under a host whose engine takes it: the placing calls do, and their sum says so (`StageRegistry::asking_by_placing_calls`).
+The call that places a request takes one estimate, where the request's facts are first stated (`Made::held_blocks`).
+It is the prompt's size less the deepest prefix that a worker of the request's list holds by the model's index of cache events (`overlap::deepest_held`).
+The facts state that prefix as a count of blocks, in the two bytes they had spare, and the match reads the estimate off it (`RequestFacts::uncached_tokens`).
+The count is kept with the call's hashes of the prompt, so a match that found its binding by it finds that binding at every later statement of the request.
+Such a document hashes every prompt whole, and none of its requests is picked or drawn ahead of its making.
 A tenant is compared by its fingerprint, and by its text where the request holds the text.
 A header is found by its place in `view.headers`.
 A tenant and a band are matched under a host whose stage catalog says it states that fact (`StageRegistry::stating_tenants`, `StageRegistry::stating_priorities`).
@@ -5217,7 +5225,7 @@ It is bounded by the tree's size bound and the time between two eviction passes.
 |---|---|---|
 | The policy document: profiles, bindings by model and phase, plans, a binding's shed word and its refusal of an overload number, routing key, sessions | **[built]** | |
 | A binding's overload switch (`overload.enabled`) under worker objects | **[built]** | |
-| Bindings by a fact of the request: its prompt size, tenant, priority or a header (`match.prompt_tokens`, `match.tenant`, `match.priority`, `match.header`) | **[partly]** | [below](#what-is-missing-part-by-part) |
+| Bindings by a fact of the request: its prompt size, its estimated uncached tokens, tenant, priority or a header (`match.prompt_tokens`, `match.uncached_tokens`, `match.tenant`, `match.priority`, `match.header`) | **[partly]** | [below](#what-is-missing-part-by-part) |
 | A binding that holds its workers to labels (`match.labels`) | **[partly]** | [below](#what-is-missing-part-by-part) |
 | A session id issued by the engine (`issue_session_id`) | **[built]** | [below](#what-is-missing-part-by-part) |
 | `canary` | **[partly]** | [below](#what-is-missing-part-by-part) |
@@ -5247,8 +5255,9 @@ It is bounded by the tree's size bound and the time between two eviction passes.
 
 ### What is missing, part by part
 
-- Bindings by a fact of the request: its prompt size, tenant, priority or a header (`match.prompt_tokens`, `match.tenant`, `match.priority`, `match.header`): built where the profiles one model's requests can be decided or asked by read a hash ring by one rule, a prompt's heads at one depth or the routing key, no second profile that reads a ring stands unnamed by every binding and by every request, no shadow names a profile that reads who holds a prompt, no routing key names a target source, and the profiles that read who holds a prompt for one model's requests are named the same rows, or read rows of their own in a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), which keeps a table of holders for each;
-  built under the `pd-pair` plan and the `epd` plan too, by any of those fields in a host's own process and through a served controller, where the bindings one model's requests can take state one plan and one overload block, no side of the plan reads who holds a prompt, and a side reads a hash ring only where its binding names no canary;
+- Bindings by a fact of the request: its prompt size, its estimated uncached tokens, tenant, priority or a header (`match.prompt_tokens`, `match.uncached_tokens`, `match.tenant`, `match.priority`, `match.header`): built where the profiles one model's requests can be decided or asked by read a hash ring by one rule, a prompt's heads at one depth or the routing key, no second profile that reads a ring stands unnamed by every binding and by every request, no shadow names a profile that reads who holds a prompt, no routing key names a target source, and the profiles that read who holds a prompt for one model's requests are named the same rows, or read rows of their own in a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), which keeps a table of holders for each;
+  a match by the estimate (`match.uncached_tokens`) is built on a `single` binding, in a host that asks by the placing calls, off the model's index of cache events alone, and is refused under `pd-pair` and `epd`, beside an admission that holds requests, beside `override: allowed` and through a served controller, whose frames carry no estimate;
+  built under the `pd-pair` plan and the `epd` plan too, by any other of those fields in a host's own process and through a served controller, where the bindings one model's requests can take state one plan and one overload block, no side of the plan reads who holds a prompt, and a side reads a hash ring only where its binding names no canary;
   two bindings of either plan may name a decode profile each, beside a canary too, two `epd` bindings may name an encode profile each, and a binding of either plan may say `override: allowed`, a `pd-pair` binding beside a pair's canary too;
   two bindings of either plan may list labels of their own: each of a pair's decisions holds its sides to the labels of its request's own binding, and an encode request's holds its three lists to them;
   a `pd-pair` binding's `canary` stands there, and the canaries of those bindings may name a decode profile each: a later decode of a canary's pair runs the canary's of the binding its own call's request finds;

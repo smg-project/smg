@@ -301,7 +301,7 @@ fn check_keeping(
         }
         Line::Claim | Line::Next => {
             // An operator's own document: it bears no mark of an audit.
-            audit::kept_names(&spec)?;
+            spec.writes_no_audit_profile()?;
             if spec.generation == 0 {
                 // The mint. At the last number the entry refuses it by
                 // name.

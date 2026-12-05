@@ -6983,6 +6983,10 @@ pub(crate) const PAIR_CANARIES: u8 = 32;
 /// A binding of the generation names an admission that is on and states a
 /// line ([`Engine::admit`]).
 pub(crate) const ADMISSIONS: u8 = 64;
+/// A binding of the generation matches by a request's estimated uncached
+/// tokens ([`Engine::match_requests`]): the engine's own placing call takes
+/// the estimate of each request it makes under the generation.
+pub(crate) const ESTIMATES: u8 = 128;
 
 /// How a send told out of line reaches the tallies of sends
 /// (`Engine::tells`): one byte of two bits, the first for a tally that

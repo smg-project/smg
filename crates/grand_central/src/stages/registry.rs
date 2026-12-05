@@ -464,6 +464,10 @@ pub struct StageRegistry {
     /// a lent ring (`Self::stating_canary_places`, in a build with the
     /// `in-process` feature).
     states_canary_places: bool,
+    /// Whether the engine takes each of the host's requests its estimated
+    /// uncached tokens itself (`Self::estimating_uncached_tokens`, in a
+    /// build with the `in-process` feature).
+    estimates_uncached_tokens: bool,
     /// Whether the host's requests are made of frames, which state one
     /// list of ring places (`Self::stating_places_by_frames`, in a build
     /// with the `controller` feature).
@@ -574,6 +578,7 @@ impl StageRegistry {
             follows_first_decisions: false,
             reads_holders_by_profile: false,
             states_canary_places: false,
+            estimates_uncached_tokens: false,
             states_places_by_frames: false,
             reads_share: true,
             judge: None,
@@ -991,7 +996,7 @@ impl StageRegistry {
     /// (`RequestMaker`).
     ///
     /// The word is a sum. It says each word those calls keep with nothing
-    /// more asked of their host, and today that is four:
+    /// more asked of their host, and today that is five:
     ///
     /// - [`Self::keying_by_binding`]. Each call makes the request itself,
     ///   and reads its key off the binding that takes it.
@@ -1004,6 +1009,9 @@ impl StageRegistry {
     /// - `Self::stating_canary_places`. Each call makes the request itself,
     ///   and states a request its binding's canary takes the canary
     ///   profile's own places on a ring the host lends.
+    /// - `Self::estimating_uncached_tokens`. Each call makes the request
+    ///   itself, and takes its estimated uncached tokens ahead of its
+    ///   binding, once a call.
     ///
     /// A word joins the sum only where the placing calls keep it by
     /// themselves, and a case through `InProcess::place` shows that they
@@ -1024,6 +1032,37 @@ impl StageRegistry {
             .following_first_decisions()
             .reading_holders_by_profile()
             .stating_canary_places()
+            .estimating_uncached_tokens()
+    }
+
+    /// The catalog of a host whose requests the engine takes their
+    /// estimated uncached tokens of itself: a request's size less the
+    /// deepest prefix of its prompt that a worker of its list holds by
+    /// the model's index of cache events. The placing calls make each
+    /// request themselves
+    /// and take the estimate ahead of the request's binding, once a call,
+    /// from the list the request is lent. So their sum says the word
+    /// ([`Self::asking_by_placing_calls`]), and no host says it by itself:
+    /// a host with a maker of its own states no estimate.
+    ///
+    /// The validator takes over this catalog a binding that matches by the
+    /// estimate (`match.uncached_tokens`), on a binding of the `single`
+    /// plan. Over any other it refuses the field as not in this build, by
+    /// its path: under a host that states no estimate such a binding would
+    /// take no request, or every one. So it does over the standalone
+    /// controller's catalog, whose requests are made of frames
+    /// (`Self::stating_places_by_frames`, in a build with the `controller`
+    /// feature).
+    #[cfg(any(test, feature = "in-process"))]
+    pub(crate) fn estimating_uncached_tokens(mut self) -> Self {
+        self.estimates_uncached_tokens = true;
+        self
+    }
+
+    /// Whether the engine takes each of the host's requests its estimated
+    /// uncached tokens itself.
+    pub(crate) fn estimates_uncached_tokens(&self) -> bool {
+        self.estimates_uncached_tokens
     }
 
     /// The catalog of a host that reads who holds a prompt by the rows of
@@ -1103,10 +1142,17 @@ impl StageRegistry {
     /// reads a hash ring by a place of its own, on a binding of one
     /// profile, as not in this build and by its path. The call takes the
     /// word of a canary's own places off with it: no frame states them.
+    ///
+    /// It takes the word of a request's estimated uncached tokens off too
+    /// (`Self::estimating_uncached_tokens`, in a build with the
+    /// `in-process` feature): a decision made for a frame takes no
+    /// estimate yet. So the validator refuses over this catalog a binding
+    /// that matches by the estimate, by the field's path.
     #[cfg(feature = "controller")]
     pub(crate) fn stating_places_by_frames(mut self) -> Self {
         self.states_places_by_frames = true;
         self.states_canary_places = false;
+        self.estimates_uncached_tokens = false;
         self
     }
 
@@ -1489,6 +1535,7 @@ impl fmt::Debug for StageRegistry {
             .field("follows_first_decisions", &self.follows_first_decisions)
             .field("reads_holders_by_profile", &self.reads_holders_by_profile)
             .field("states_canary_places", &self.states_canary_places)
+            .field("estimates_uncached_tokens", &self.estimates_uncached_tokens)
             .field("states_places_by_frames", &self.states_places_by_frames)
             .field("reads_share", &self.reads_share)
             .field("judged", &self.judge.is_some())

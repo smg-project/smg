@@ -973,6 +973,37 @@ fn a_controller_refuses_a_second_holders_profile_by_rows_of_its_own_over_any_cat
     }
 }
 
+/// A controller says no word that a request's estimated uncached tokens
+/// are taken: no frame carries an estimate, and a decision made for one
+/// takes none. So it takes the word off whatever catalog it is handed, and
+/// refuses a match by the estimate by the field's own path, in the words
+/// of a host that takes none.
+#[test]
+fn a_controller_refuses_a_match_by_the_estimate_over_any_catalog() {
+    let spec: PolicySpec = serde_json::from_str(
+        r#"{
+          "apiVersion": "smg.policy/v1",
+          "profiles": { "cold": { "pick": "random" }, "warm": { "pick": "random" } },
+          "bindings": [
+            { "match": { "model": "m", "uncached_tokens": { "min": 4096 } }, "profile": "cold" },
+            { "profile": "warm" }
+          ]
+        }"#,
+    )
+    .expect("a policy document");
+    let says = StageRegistry::builtin().estimating_uncached_tokens();
+    assert!(spec.validate_in(&says, &[]).is_ok());
+    for handed in [StageRegistry::builtin(), says] {
+        let served = Controller::served_catalog(handed);
+        let refused = match spec.validate_in(&served, &[]) {
+            Err(SpecError::NotInBuild { path, what }) => (path, what),
+            other => panic!("not refused as lacking: {:?}", other.err()),
+        };
+        let at = "bindings[0].match.uncached_tokens".to_owned();
+        assert_eq!(refused, (at, "the uncached-tokens matcher"));
+    }
+}
+
 /// A controller lends its ring to a request whose frame states its place,
 /// and a frame may state none. So it says no word that it lends its ring
 /// to every request, and takes that word off whatever catalog it is

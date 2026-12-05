@@ -5,6 +5,8 @@
 //! its match is not made: its cases stand with the draw's
 //! (`drawn::by_request`).
 
+use kv_index::ChainIndex;
+
 use super::*;
 use crate::engine::{framework::InTheWay, view::fingerprint};
 
@@ -73,6 +75,184 @@ fn a_request_is_placed_by_the_binding_its_prompt_size_names() {
     assert_eq!(placed_by(text(&under), "text-31"), ("short", Some(1)));
     assert_eq!(placed_by(text(&at), "text-32"), ("long", Some(0)));
     assert_eq!(placed_by(Prompt::NONE, "none"), ("short", Some(1)));
+}
+
+/// A host that hands its index of cache events and lends nothing else.
+struct Hands(Arc<ChainIndex>);
+
+impl CacheIndexes for Hands {
+    fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {
+        Some(Arc::clone(&self.0) as Arc<dyn CacheIndex>)
+    }
+
+    fn block_size(&self, _: &str) -> Option<u32> {
+        None
+    }
+}
+
+/// Requests of 512 estimated uncached tokens or more under `cold`, every
+/// other request under `warm`, with every decision kept as a sample: the
+/// engine of the document as a host of the placing calls validates it,
+/// over an index of cache events its host hands.
+fn by_estimate() -> (&'static InProcess, Arc<ChainIndex>) {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
+        "profiles":{
+          "cold":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"},
+          "warm":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"model":"*","uncached_tokens":{"min":512}},"profile":"cold"},
+          {"match":{"model":"*"},"profile":"warm"}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    let catalog = StageRegistry::builtin().asking_by_placing_calls();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let engine = InProcess::new(applied.expect("the document validates"));
+    let index = Arc::new(ChainIndex::new());
+    let host = Hands(Arc::clone(&index));
+    engine.affinity.set_indexes(Arc::new(host));
+    (hosted(engine), index)
+}
+
+/// A request is placed by the binding its estimated uncached tokens name:
+/// its prompt's size less the deepest prefix that a worker of its list
+/// holds by the model's index of cache events, in whole blocks. While the
+/// index holds no block a prompt is uncached whole. Once a worker's events
+/// store a prompt, that prompt reads as held, and a longer one that begins
+/// with it is estimated at its tail alone. A prompt of text asks no index
+/// and is estimated whole, at its bytes over four, and a request that
+/// states no prompt at zero. The record kept of a decision names the
+/// binding the request resolved to.
+#[test]
+fn a_request_is_placed_by_the_binding_its_estimate_names() {
+    let (engine, index) = by_estimate();
+    assert_eq!(
+        engine.spec().place_for(MODEL, Phase::Single),
+        Place::NotAlone {
+            profile: "cold",
+            in_the_way: InTheWay::RequestMatch
+        }
+    );
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let placed_by = |prompt: Prompt<'_>, id: &str| {
+        let request = PlaceRequest {
+            prompt,
+            request_id: Some(id),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let profile = engine.place(&request).expect("a placement").profile;
+        let record = engine
+            .explained(id.as_bytes())
+            .expect("the decision is kept");
+        (profile, record.binding)
+    };
+    let tokens = |tokens| Prompt {
+        tokens: Some(tokens),
+        ..Prompt::NONE
+    };
+    let (cold, warm) = (("cold", Some(0)), ("warm", Some(1)));
+    // No worker holds a block: a prompt is uncached whole.
+    let long: Vec<u32> = (0..1_600).collect();
+    assert_eq!(placed_by(tokens(&long), "whole"), cold);
+    assert_eq!(placed_by(tokens(&long[..512]), "at-the-bound"), cold);
+    assert_eq!(placed_by(tokens(&long[..511]), "under-the-bound"), warm);
+    // A worker's events store the long prompt whole: the prompt reads as
+    // held, whichever worker of the list holds it.
+    prompt_entry::stores(engine, &index, list[2].as_ref(), &long);
+    assert_eq!(placed_by(tokens(&long), "held"), warm);
+    // A longer prompt that begins with it is estimated at its tail: 512
+    // tokens past the 1,600 held are the bound, and 496 are under it.
+    let grown: Vec<u32> = (0..2_112).collect();
+    assert_eq!(placed_by(tokens(&grown), "a-tail-at-the-bound"), cold);
+    assert_eq!(placed_by(tokens(&grown[..2_096]), "a-shorter-tail"), warm);
+    // Another prompt of the same length shares no block with it.
+    let other: Vec<u32> = (10_000..11_600).collect();
+    assert_eq!(placed_by(tokens(&other), "another-prompt"), cold);
+    // A prompt of text asks no index: it is estimated whole.
+    let text = |text| Prompt {
+        text: Some(text),
+        ..Prompt::NONE
+    };
+    let (under, at) = ("x".repeat(2_047), "x".repeat(2_048));
+    assert_eq!(placed_by(text(&under), "text-under"), warm);
+    assert_eq!(placed_by(text(&at), "text-at"), cold);
+    assert_eq!(placed_by(Prompt::NONE, "none"), warm);
+}
+
+/// One estimate stands for a call's request, taken at its first statement:
+/// the facts stated with no request made and every making of the call read
+/// that number, whatever the index learns meanwhile. A second call takes
+/// an estimate of its own. A list no worker of which the index holds a
+/// block for is asked the same way: another list's request reads whole.
+#[test]
+fn one_estimate_stands_for_a_calls_request() {
+    let (engine, index) = by_estimate();
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let long: Vec<u32> = (0..1_600).collect();
+    let prompt = Prompt {
+        tokens: Some(&long),
+        ..Prompt::NONE
+    };
+    let request = PlaceRequest {
+        prompt,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    let spec = engine.standing_spec();
+    let call = Call::default();
+    let made = Made::asked(engine.loaded(), &request, &call);
+    assert_eq!(made.matched(spec).uncached_tokens(), 1_600);
+    // The index learns the prompt behind the call's first statement.
+    prompt_entry::stores(engine, &index, list[1].as_ref(), &long);
+    assert_eq!(made.make(spec).facts.uncached_tokens(), 1_600);
+    assert_eq!(made.matched(spec).uncached_tokens(), 1_600);
+    // A later ask of the call makes its request anew, and reads the call's
+    // one number.
+    let again = Made::asked(engine.loaded(), &request, &call);
+    assert_eq!(again.make(spec).facts.uncached_tokens(), 1_600);
+    // A second call takes its own.
+    let next = Call::default();
+    let made = Made::asked(engine.loaded(), &request, &next);
+    assert_eq!(made.make(spec).facts.uncached_tokens(), 0);
+    assert_eq!(made.matched(spec).uncached_tokens(), 0);
+    // The holder is no worker of another list: its request reads whole.
+    let elsewhere: Arc<[Arc<dyn Worker>]> = (0..4)
+        .map(|at| ready_worker(&format!("http://elsewhere-{at}:8000"), MODEL))
+        .collect();
+    let apart = PublishedList::new(elsewhere);
+    let request = PlaceRequest {
+        prompt,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(apart.lent()))
+    };
+    let call = Call::default();
+    let made = Made::asked(engine.loaded(), &request, &call);
+    assert_eq!(made.make(spec).facts.uncached_tokens(), 1_600);
+}
+
+/// Under a document that matches by the estimate no request is picked or
+/// drawn ahead of its making: the estimate is taken of a request's hashed
+/// prompt. The same document that matches by the prompt's size picks each
+/// plain request by its binding with none made.
+#[test]
+fn a_match_by_the_estimate_makes_every_request() {
+    let picked = |field: &str| {
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{{
+                  "long":{{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
+                  "short":{{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}}}},
+                "bindings":[
+                  {{"match":{{"model":"*","{field}":{{"min":8}}}},"profile":"long"}},
+                  {{"match":{{"model":"*"}},"profile":"short"}}]}}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
+        let catalog = StageRegistry::builtin().asking_by_placing_calls();
+        let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+        let engine = hosted(InProcess::new(applied.expect("the document validates")));
+        let document = engine.loaded().document;
+        (document.picked_by_request, document.drawn_by_request)
+    };
+    assert_eq!(picked("prompt_tokens"), (true, false));
+    assert_eq!(picked("uncached_tokens"), (false, false));
 }
 
 /// A request is placed by the binding its tenant, its priority band or a
