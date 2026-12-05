@@ -583,20 +583,25 @@ impl Engine {
     /// engine's byte, and then the send is counted to the admission's
     /// lines ([`Admitted::sent`]), as a dispatch is
     /// ([`Self::credit_admitted`]): by its worker as a tally names it,
-    /// and by the size a tally counts. A placement made under the
-    /// document before may state its send under this one. No word of a
-    /// lease ends such a send, so each count that takes ends keeps it
-    /// among its ended sends in the step that takes it
-    /// ([`DispatchCredit::sent_ended`]): a line reads nothing of it at
-    /// its worker's next restate.
+    /// and by the size a tally counts. The send is of a place that holds
+    /// no lease beside the admission ([`Self::owes_sends_unadmitted`]),
+    /// or of a placement made under the document before. No word ends
+    /// such a send, and no count takes an end of it: each records it
+    /// whole, and a line reads it as a stage does, until its worker's
+    /// next report states it.
     ///
     /// [`Admitted::sent`]: super::admission::Admitted::sent
     #[cfg(feature = "in-process")]
     #[inline(never)]
     fn sent_admitted(&self, sent: RankSend, present: &impl Fn() -> bool) {
-        let holding = self.tells == Tells::LinesHolding;
-        for credit in &self.sent_credits {
-            credit.sent_ended(sent, holding, present);
+        if self.tells == Tells::LinesHolding {
+            for credit in &self.sent_credits {
+                credit.sent_holding(sent, present);
+            }
+        } else {
+            for credit in &self.sent_credits {
+                credit.sent(sent, present);
+            }
         }
         if let Some(admitted) = &self.admitted {
             let ((worker, rank), tokens) = sent.counted();

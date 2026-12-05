@@ -16,7 +16,10 @@ use smg_worker::{
     worker::{WorkerSpec, WorkerStatus, WorkerType},
 };
 
-use super::{admitting, applied, counted, hosted, lines_of, paired, pool, request, side, stock};
+use super::{
+    admitting, applied, beside_a_plain_model, counted, hosted, lines_of, paired, pool, request,
+    side, stock,
+};
 use crate::{
     document::spec::{
         Admission, AppliedSpec, BindingAdmission, FilterSpec, PolicySpec, ScoreSpec, ScoreStage,
@@ -1622,4 +1625,46 @@ fn a_line_reads_the_admissions_own_count_whole_past_a_rows_far_bound() {
         "the own count as it reads, and the profile's send"
     );
     drop(first);
+}
+
+/// A plain model's send beside another binding's admission. Its place
+/// holds no lease, its placement states its send, and no count takes an
+/// end of it. Each count records it whole, as a count records a send
+/// under a document with no line: the line of that admission reads it
+/// across the upkeep's pass and past its request's end, until its
+/// worker's next report states it.
+#[test]
+fn a_send_owed_beside_an_admission_counts_to_its_workers_next_report() {
+    let lined = admitting(stock("round_robin"), 1, sends_alone(100));
+    let engine = hosted(&beside_a_plain_model(lined));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    // A request of the admission's own model staffs the lines.
+    asked(engine, &members);
+    let plain = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("plain", WorkerLists::Single(members.lent()))
+    };
+    let mut placement = engine.place(&plain).expect("a placement");
+    assert!(placement.owes_events(), "a send is owed");
+    placement.sent(Side::Single);
+    swept(engine);
+    assert_eq!(
+        lines_of(engine),
+        [(1.0, 200.0, 2)],
+        "behind the upkeep's pass"
+    );
+    drop(placement);
+    swept(engine);
+    assert_eq!(
+        lines_of(engine),
+        [(1.0, 200.0, 2)],
+        "no count takes its end"
+    );
+    reported(engine, &list, 0);
+    assert_eq!(
+        lines_of(engine),
+        [(0.0, 200.0, 2)],
+        "its worker's report states it"
+    );
 }

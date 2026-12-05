@@ -318,9 +318,9 @@ impl DispatchCredit {
     /// tells a lease's dispatch there: the count in force at the send may
     /// be a later document's than the one that decided.
     ///
-    /// In line at its caller, the road of a document with no admission.
-    /// One that turns an admission on counts such a send out of line
-    /// ([`Self::sent_ended`]).
+    /// In line at its two callers, the road of a document with no
+    /// admission and the road of one that turns an admission on: with one
+    /// caller a build had it in line, and with two it stood out of line.
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn sent_holding(&self, sent: RankSend, present: impl FnOnce() -> bool) {
@@ -339,9 +339,9 @@ impl DispatchCredit {
     /// one of its counts credits a remainder, and never under a document
     /// that writes no such profile.
     ///
-    /// In line at its two callers, the road of a document with no
-    /// admission and the road of one that turns an admission on: with one
-    /// caller a build had it in line, and with two it stood out of line.
+    /// In line at its two callers, as [`Self::sent_holding`] is: the road
+    /// of a document with no admission keeps it in line as it had it with
+    /// one caller.
     #[inline(always)]
     pub(crate) fn dispatched_holding(
         &self,
@@ -492,35 +492,6 @@ impl DispatchCredit {
             present,
             |row, at_micros, size| row.record_ended(at_micros, self.remainder(side, size, held)),
         );
-    }
-
-    /// Counts one send that no lease states ([`Self::sent`]), under a
-    /// document whose admission states a line. Such a document issues
-    /// every request a lease, so the send is of a placement that a
-    /// document with no line made, and no word of a lease ends it. A
-    /// count that takes ends keeps it among its rank's ended sends in
-    /// the step that takes it, as it keeps a leased send decided ahead
-    /// of that push ([`Self::dispatched_ended`]): a line reads nothing
-    /// of it. `holding` says that the count takes the send by the share
-    /// it states ([`Self::sent_holding`]).
-    #[cfg(feature = "in-process")]
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn sent_ended(&self, sent: RankSend, holding: bool, present: impl FnOnce() -> bool) {
-        let held = if holding {
-            sent.share.held_of(sent.size.tokens())
-        } else {
-            0
-        };
-        let ends = self.takes_ends();
-        self.credits().sent(sent, present, |row, at_micros, size| {
-            let size = self.remainder(Side::Single, size, held);
-            if ends {
-                row.record_ended(at_micros, size);
-            } else {
-                row.record(at_micros, size);
-            }
-        });
     }
 
     /// One send to `rank`, a worker and a rank of it, ended: the send of
