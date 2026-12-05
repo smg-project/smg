@@ -133,16 +133,15 @@ impl Qwen3VLVisionSpec {
     /// The per-frame video placeholder body of the Qwen3-VL family: for every
     /// temporal group its `<seconds>` stamp, then `<|vision_start|>`, the
     /// group's pad tokens and `<|vision_end|>`, which is how the family's
-    /// reference processor expands the bare `<|video_pad|>`; the chat
-    /// template's outer `<|vision_start|>`/`<|vision_end|>` pair stays around
-    /// it. Each stamp is encoded on its own, as the reference does, with one
-    /// decimal place; a stamp the tokenizer cannot encode is the request's
-    /// error. Returns `None` when the layout cannot apply (no markers or
-    /// ragged token counts), leaving the caller to fall back to a flat pad
-    /// block.
+    /// reference processor expands `<|video_pad|>`. Each stamp is encoded on
+    /// its own, as the reference does, with one decimal place; a stamp the
+    /// tokenizer cannot encode is the request's error. Returns `None` when
+    /// the layout cannot apply (ragged token counts), leaving the caller to
+    /// fall back to a flat pad block.
     fn per_frame_video_tokens(
         metadata: &ModelMetadata,
         pad_token_id: TokenId,
+        (vision_start, vision_end): (TokenId, TokenId),
         num_tokens: usize,
         timestamps: &[f64],
     ) -> RegistryResult<Option<Vec<TokenId>>> {
@@ -150,12 +149,6 @@ impl Qwen3VLVisionSpec {
         if grid_t == 0 || num_tokens == 0 || !num_tokens.is_multiple_of(grid_t) {
             return Ok(None);
         }
-        let (Some(vision_start), Some(vision_end)) = (
-            Self::vision_start_token_id(metadata),
-            Self::vision_end_token_id(metadata),
-        ) else {
-            return Ok(None);
-        };
         let tokens_per_grid = num_tokens / grid_t;
         let mut tokens = Vec::with_capacity(num_tokens + grid_t * 10);
         for &seconds in timestamps {
@@ -180,6 +173,15 @@ impl Qwen3VLVisionSpec {
         let placeholder_token = self.placeholder_token_for(metadata, Modality::Video)?;
         let temporal_patch_size = Self::temporal_patch_size(metadata, preprocessor_config);
         let sample_fps = Self::sample_fps(preprocessor_config);
+        let markers =
+            Self::vision_start_token_id(metadata).zip(Self::vision_end_token_id(metadata));
+        // The per-frame block takes the place of the chat template's
+        // `<|vision_start|>`/`<|vision_end|>` pair around the pad: the
+        // family's reference processor (Transformers 5.25 and later) collapses
+        // the wrapped pad into the bare one before expanding it, so the
+        // per-frame markers are the only ones left. LFM3-VL keeps the
+        // template's pair: its serving engine expands only the pad token.
+        let replaces_wrapper = metadata.config_model_type() != Some("lfm3_vl");
         preprocessed
             .feature_token_counts
             .iter()
@@ -187,9 +189,9 @@ impl Qwen3VLVisionSpec {
             .map(|(item, &num_tokens)| {
                 // Every model routed to this spec (base VL and the 3.5/3.6
                 // family) takes the per-frame layout; a flat pad block only
-                // when the grid is unknown.
-                let per_frame = match Self::video_grid_t(preprocessed, item) {
-                    Some(grid_t) => {
+                // when the grid or the markers are unknown.
+                let per_frame = match (Self::video_grid_t(preprocessed, item), markers) {
+                    (Some(grid_t), Some(markers)) => {
                         let timestamps = Self::group_timestamps(
                             sampling.get(item).copied().flatten(),
                             grid_t,
@@ -199,18 +201,28 @@ impl Qwen3VLVisionSpec {
                         Self::per_frame_video_tokens(
                             metadata,
                             pad_token_id,
+                            markers,
                             num_tokens,
                             &timestamps,
                         )?
+                        .map(|tokens| (tokens, markers))
                     }
-                    None => None,
+                    _ => None,
                 };
-                let tokens = per_frame.unwrap_or_else(|| vec![pad_token_id; num_tokens]);
-                Ok(PromptReplacement::sequence(
-                    Modality::Video,
-                    &placeholder_token,
-                    tokens,
-                ))
+                let Some((tokens, (start, end))) = per_frame else {
+                    return Ok(PromptReplacement::sequence(
+                        Modality::Video,
+                        &placeholder_token,
+                        vec![pad_token_id; num_tokens],
+                    ));
+                };
+                let replacement =
+                    PromptReplacement::sequence(Modality::Video, &placeholder_token, tokens);
+                Ok(if replaces_wrapper {
+                    replacement.with_wrapper(start, end)
+                } else {
+                    replacement
+                })
             })
             .collect()
     }
@@ -492,6 +504,8 @@ mod tests {
             "model_type": "qwen3_5",
             "image_token_id": 151655,
             "video_token_id": 151656,
+            "vision_start_token_id": VISION_START,
+            "vision_end_token_id": VISION_END,
         });
         let metadata = ModelMetadata {
             model_id: "Qwen3.5-VL-7B",
@@ -511,6 +525,9 @@ mod tests {
         assert_eq!(replacements[0].modality, Modality::Video);
         assert_eq!(replacements[0].tokens.len(), 128);
         assert_eq!(replacements[0].tokens[0], 151656);
+        // Without a grid the block is flat pads with no markers of its own,
+        // so the template's pair stays even though the config names it.
+        assert_eq!(replacements[0].wrapper, None);
     }
 
     fn video_tokenizer() -> TestTokenizer {
@@ -534,10 +551,15 @@ mod tests {
     }
 
     /// Two temporal groups of 80 pads laid out as the reference processor
-    /// expands the bare `<|video_pad|>`: every group stamped and wrapped in its
-    /// own markers, the template's outer pair left in place. Without the
-    /// decoder's timing the stamps assume the 2 fps sampling rate.
-    fn assert_two_groups_at_the_assumed_rate(model_type: &str, model_id: &str) {
+    /// expands `<|video_pad|>`: every group stamped and wrapped in its own
+    /// markers. The replacement consumes the template's outer pair when the
+    /// model's serving engine does (`wrapper`). Without the decoder's timing
+    /// the stamps assume the 2 fps sampling rate.
+    fn assert_two_groups_at_the_assumed_rate(
+        model_type: &str,
+        model_id: &str,
+        wrapper: Option<(TokenId, TokenId)>,
+    ) {
         let tokenizer = video_tokenizer();
         let config = video_config(model_type);
         let metadata = ModelMetadata {
@@ -561,11 +583,16 @@ mod tests {
         expected.extend(group("1.2", 80));
         assert_eq!(replacements[0].tokens, expected);
         assert_eq!(replacements[0].structural_prefix, 0);
+        assert_eq!(replacements[0].wrapper, wrapper);
     }
 
     #[test]
     fn qwen3_5_video_replacement_splits_temporal_grid() {
-        assert_two_groups_at_the_assumed_rate("qwen3_5", "Qwen/Qwen3.5-4B");
+        assert_two_groups_at_the_assumed_rate(
+            "qwen3_5",
+            "Qwen/Qwen3.5-4B",
+            Some((VISION_START, VISION_END)),
+        );
     }
 
     #[test]
@@ -573,7 +600,11 @@ mod tests {
         // Base Qwen3-VL (not the 3.5/3.6 family) takes the same per-frame
         // layout: the engine's position pass expects one marker pair per
         // temporal group.
-        assert_two_groups_at_the_assumed_rate("qwen3_vl", "Qwen/Qwen3-VL-8B-Instruct");
+        assert_two_groups_at_the_assumed_rate(
+            "qwen3_vl",
+            "Qwen/Qwen3-VL-8B-Instruct",
+            Some((VISION_START, VISION_END)),
+        );
     }
 
     #[test]
@@ -895,8 +926,9 @@ mod tests {
     #[test]
     fn lfm3_vl_video_splits_temporal_grid() {
         // The model id names no family: the model type takes the layout of
-        // one stamped marker pair per temporal group.
-        assert_two_groups_at_the_assumed_rate("lfm3_vl", "custom-model");
+        // one stamped marker pair per temporal group. Its serving engine
+        // expands only the pad, so the template's outer pair stays.
+        assert_two_groups_at_the_assumed_rate("lfm3_vl", "custom-model", None);
     }
 
     /// The image section of an LFM3-VL processor config: a 200 x 120 picture
