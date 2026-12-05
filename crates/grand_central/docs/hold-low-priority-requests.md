@@ -61,7 +61,7 @@ bindings:
 | `queue_size` | 500 | The most requests the admission holds at once, from 1 to 65535. |
 | `retry_after_s` | 10 to 30 | The range of seconds that a refusal's `Retry-After` is drawn from; each end is from 1 to 65535. |
 
-The line adds two values for each worker: its queued requests, `load.queued`, and the requests sent to it since its last load report, `sent.requests`.
+The line adds two values for each worker: its queued requests, `load.queued`, and the requests sent to it since its last load report that have not ended, `sent.requests`.
 `view.max_report_age_ms` is the longest age at which a load report still counts.
 A client marks a request as batch work with the header `x-smg-priority: bulk`, which puts it in band -100.
 
@@ -71,7 +71,7 @@ One `bulk` request is then placed at once: with it the use is 8, which fits, and
 The next `bulk` request waits, because the line is crossed.
 
 A request with no such header is placed as before, whatever the line shows.
-When later reports bring the use down to 7 or less, the line clears and the waiting request is placed.
+When later reports or the ends of sent requests bring the use down to 7 or less, the line clears and the waiting request is placed.
 By default a line clears at nine tenths of its limit, here 7.2: [Pressure lines](#pressure-lines) explains `reopen`.
 
 An SMG gateway runs this spec: start it with `--grand-central on --policy-spec FILE`, and leave `--priority-scheduler-enabled` off.
@@ -143,6 +143,7 @@ While a line is crossed, a new request of a band that may wait is held, and no h
 
 - A `load.` name is a figure from each worker's load report, such as `load.queued`.
 - `sent.requests` and `sent.tokens` count what this gateway sent a worker since that worker's last report.
+  A line leaves out each send whose request ended, where its host tells that end and its profile sets no `sent_ttl_ms`.
   A controller counts the sends that it decided, for all its gateways.
 - A `signal.<name>` is a value that the spec declares under `signals`.
 
@@ -315,7 +316,7 @@ The gateway also writes a log entry where a line crosses or clears, and a warnin
 | What | What happens, and what to do |
 |---|---|
 | The load reports stop. | A line that reads a `load.` name then has no room, and under `enforce` each request of a band that may wait waits. Alert on `smg_policy_admission_line_workers` at 0. |
-| Requests end sooner than reports come. | A line counts each send until the next report, so it reads high; read loads more often with `--load-monitor-interval`. |
+| Requests end sooner than reports come. | A line counts a send past its request's end where the host tells no end or the profile sets `sent_ttl_ms`, and reads high; read loads more often with `--load-monitor-interval`. |
 | Higher bands keep arriving, and the lowest never gets its turn. | `queue_timeout_ms` bounds the wait; the counts by band show it. |
 | A proxy ahead of the gateway ends idle requests. | It ends held ones too; keep `queue_timeout_ms` under that proxy's idle time. |
 | One request is larger than a line's whole limit. | By an exception, the line has room for it while its use is at most `reopen` times the limit. Until then it waits, with the requests behind it. |
