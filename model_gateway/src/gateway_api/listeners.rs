@@ -1,0 +1,854 @@
+//! Dynamic SNI TLS certificate resolution and multi-port listener management
+//! for native Kubernetes Gateway API support.
+//!
+//! [`DynamicSniResolver`] swaps compiled certificate tables atomically through
+//! [`ArcSwap`] with zero downtime on active connections, validating every PEM
+//! certificate chain, private key, RFC 1123 hostname pattern, and X.509 SAN
+//! coverage fail-closed before publishing. [`ListenerManager`] reconciles
+//! desired HTTP/HTTPS listener bindings by updating SNI certificates in place
+//! without rebinding sockets, binding new ports resiliently, and concurrently
+//! draining removed or protocol-changed ports.
+
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap, HashSet},
+    fmt, io,
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener},
+    sync::Arc,
+    time::Duration,
+};
+
+use arc_swap::ArcSwap;
+use axum::Router;
+use axum_server::{accept::NoDelayAcceptor, tls_rustls::RustlsConfig, Handle};
+use futures::future::join_all;
+use rustls::{
+    crypto::ring,
+    pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
+    server::{ClientHello, NoServerSessionStorage, ResolvesServerCert},
+    sign::CertifiedKey,
+    ServerConfig,
+};
+use thiserror::Error;
+use tokio::{
+    sync::{watch, Mutex},
+    task::JoinHandle,
+};
+use tracing::{info, warn};
+use x509_parser::prelude::{FromDer, GeneralName, X509Certificate};
+
+use crate::server::{
+    connection_limit::{BoundedListener, ConnectionLimitAcceptor},
+    connection_timeouts::{ConnectionTimeoutAcceptor, ConnectionTimeouts},
+    install_crypto_provider,
+};
+
+/// Errors returned when validating certificates/hostnames or reconciling listeners.
+#[derive(Debug, Error)]
+pub enum ListenerError {
+    #[error("certificate PEM contains no certificates")]
+    EmptyCertificateChain,
+    #[error("invalid certificate PEM: {0}")]
+    InvalidCertificatePem(String),
+    #[error("invalid private key PEM: {0}")]
+    InvalidPrivateKey(String),
+    #[error("certificate public key does not match private key: {0}")]
+    KeyMismatch(String),
+    #[error("certificate SANs do not cover SNI hostname pattern '{0}'")]
+    CertificateHostnameMismatch(String),
+    #[error("invalid SNI hostname pattern '{0}'")]
+    InvalidHostname(String),
+    #[error("duplicate normalized SNI hostname pattern '{0}'")]
+    DuplicateHostname(String),
+    #[error("duplicate listener binding for port {0}")]
+    DuplicatePort(u16),
+    #[error("failed to build rustls ServerConfig: {0}")]
+    TlsConfig(String),
+    #[error("failed to bind listener on {addr}: {source}")]
+    Bind { addr: SocketAddr, source: io::Error },
+    #[error("failed to start listener on {addr}: {source}")]
+    ServerSetup { addr: SocketAddr, source: io::Error },
+    #[error("failed to bind {} listener(s): {}", .0.len(), format_listener_errors(.0))]
+    BindErrors(Vec<ListenerError>),
+}
+
+fn format_listener_errors(errors: &[ListenerError]) -> String {
+    errors
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// PEM-encoded TLS certificate chain and private key pair.
+///
+/// [`fmt::Debug`] redacts private key material so it cannot leak into logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PemKeyPair {
+    pub cert_pem: Vec<u8>,
+    pub key_pem: Vec<u8>,
+}
+
+impl fmt::Debug for PemKeyPair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PemKeyPair")
+            .field("cert_pem_len", &self.cert_pem.len())
+            .field("key_pem", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Desired SNI certificate table for an HTTPS listener.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SniTableConfig {
+    /// Hostname (`api.example.com`) or wildcard (`*.example.com`) entries.
+    pub certificates: BTreeMap<String, PemKeyPair>,
+    /// Optional fallback certificate used when SNI matches no entry.
+    pub default: Option<PemKeyPair>,
+}
+
+#[derive(Debug)]
+struct WildcardEntry {
+    /// Wildcard suffix including the leading dot (e.g. `".example.com"`).
+    suffix: String,
+    cert: Arc<CertifiedKey>,
+    /// Pre-lowercased ASCII DNS SANs extracted from the leaf certificate.
+    dns_sans: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct SniTable {
+    exact: HashMap<String, Arc<CertifiedKey>>,
+    /// Wildcard entries ordered longest-suffix-first so the most specific
+    /// wildcard covering the requested hostname wins.
+    wildcards: Vec<WildcardEntry>,
+    default: Option<Arc<CertifiedKey>>,
+}
+
+impl SniTable {
+    fn compile(config: &SniTableConfig) -> Result<Self, ListenerError> {
+        let mut exact = HashMap::new();
+        let mut wildcard_map: HashMap<String, (Arc<CertifiedKey>, Vec<String>)> = HashMap::new();
+
+        for (raw_pattern, pair) in &config.certificates {
+            let normalized = normalize_pattern(raw_pattern)?;
+            if let Some(suffix) = normalized.strip_prefix('*') {
+                if wildcard_map.contains_key(suffix) {
+                    return Err(ListenerError::DuplicateHostname(normalized));
+                }
+                let certified = Arc::new(parse_certified_key(pair)?);
+                let dns_sans = extract_leaf_dns_sans(&certified)?;
+                verify_dns_sans_cover_pattern(&dns_sans, &normalized)?;
+                wildcard_map.insert(suffix.to_owned(), (certified, dns_sans));
+            } else {
+                if exact.contains_key(&normalized) {
+                    return Err(ListenerError::DuplicateHostname(normalized));
+                }
+                let certified = Arc::new(parse_certified_key(pair)?);
+                let dns_sans = extract_leaf_dns_sans(&certified)?;
+                verify_dns_sans_cover_pattern(&dns_sans, &normalized)?;
+                exact.insert(normalized, certified);
+            }
+        }
+
+        let mut wildcards: Vec<WildcardEntry> = wildcard_map
+            .into_iter()
+            .map(|(suffix, (cert, dns_sans))| WildcardEntry {
+                suffix,
+                cert,
+                dns_sans,
+            })
+            .collect();
+        wildcards.sort_by(|a, b| {
+            b.suffix
+                .len()
+                .cmp(&a.suffix.len())
+                .then_with(|| a.suffix.cmp(&b.suffix))
+        });
+
+        let default = match &config.default {
+            Some(pair) => Some(Arc::new(parse_certified_key(pair)?)),
+            None => None,
+        };
+
+        Ok(Self {
+            exact,
+            wildcards,
+            default,
+        })
+    }
+
+    fn resolve(&self, sni: Option<&str>) -> Option<Arc<CertifiedKey>> {
+        if let Some(raw) = sni {
+            let trimmed = raw.trim().trim_end_matches('.');
+            if !trimmed.is_empty() && !trimmed.starts_with('.') {
+                let host: Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+                    Cow::Owned(trimmed.to_ascii_lowercase())
+                } else {
+                    Cow::Borrowed(trimmed)
+                };
+                if let Some(cert) = self.exact.get(host.as_ref()) {
+                    return Some(Arc::clone(cert));
+                }
+                for entry in &self.wildcards {
+                    if host.len() > entry.suffix.len()
+                        && host.ends_with(entry.suffix.as_str())
+                        && entry
+                            .dns_sans
+                            .iter()
+                            .any(|san| normalized_san_covers_pattern(san, host.as_ref()))
+                    {
+                        return Some(Arc::clone(&entry.cert));
+                    }
+                }
+            }
+        }
+        self.default.as_ref().map(Arc::clone)
+    }
+}
+
+/// Lock-free `ArcSwap`-backed [`ResolvesServerCert`] with Gateway API SNI
+/// precedence (`exact > longest *.wildcard > optional default`) and fail-closed
+/// live certificate rotation.
+#[derive(Debug)]
+pub struct DynamicSniResolver {
+    table: ArcSwap<SniTable>,
+}
+
+impl DynamicSniResolver {
+    /// Compiles and validates `config`, returning a ready resolver.
+    pub fn from_config(config: &SniTableConfig) -> Result<Self, ListenerError> {
+        let compiled = SniTable::compile(config)?;
+        Ok(Self::from_compiled(compiled))
+    }
+
+    fn from_compiled(table: SniTable) -> Self {
+        Self {
+            table: ArcSwap::from_pointee(table),
+        }
+    }
+
+    /// Validates and atomically swaps in `config`. On any validation error,
+    /// the previously active certificates remain intact.
+    pub fn update(&self, config: &SniTableConfig) -> Result<(), ListenerError> {
+        let compiled = SniTable::compile(config)?;
+        self.swap_compiled(compiled);
+        Ok(())
+    }
+
+    fn swap_compiled(&self, table: SniTable) {
+        self.table.store(Arc::new(table));
+    }
+
+    /// Resolves a hostname using Gateway API SNI precedence.
+    pub fn resolve_hostname(&self, sni: Option<&str>) -> Option<Arc<CertifiedKey>> {
+        self.table.load().resolve(sni)
+    }
+
+    /// Builds a rustls [`ServerConfig`] backed by this dynamic SNI resolver.
+    pub fn build_server_config(
+        self: &Arc<Self>,
+        alpn_protocols: Vec<Vec<u8>>,
+    ) -> Result<Arc<ServerConfig>, ListenerError> {
+        install_crypto_provider();
+        let mut config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|err| ListenerError::TlsConfig(err.to_string()))?
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::clone(self) as Arc<dyn ResolvesServerCert>);
+        config.alpn_protocols = alpn_protocols;
+        // Disable TLS 1.2 session-ID and TLS 1.3 ticket resumption so live
+        // certificate rotations via `DynamicSniResolver::update` take effect
+        // immediately on every new connection rather than reusing cached
+        // sessions issued under a revoked or replaced certificate.
+        config.session_storage = Arc::new(NoServerSessionStorage {});
+        config.send_tls13_tickets = 0;
+        Ok(Arc::new(config))
+    }
+}
+
+impl ResolvesServerCert for DynamicSniResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        self.resolve_hostname(client_hello.server_name())
+    }
+}
+
+/// Protocol served by a dynamic Gateway API listener.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListenerProtocol {
+    Http,
+    Https(SniTableConfig),
+}
+
+/// Desired listener binding reconciled by [`ListenerManager`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListenerBinding {
+    /// Port to bind (`0` requests an ephemeral OS-assigned port).
+    pub port: u16,
+    pub protocol: ListenerProtocol,
+}
+
+/// Shared runtime configuration applied to every managed listener.
+#[derive(Clone, Debug)]
+pub struct ListenerSetConfig {
+    /// Local IP address on which dynamic listeners bind.
+    pub bind_ip: IpAddr,
+    /// Graceful drain deadline for removed listeners and shutdown.
+    pub graceful_shutdown_timeout: Duration,
+    /// Connection-level header-read and idle keep-alive bounds.
+    pub connection_timeouts: ConnectionTimeouts,
+    /// Per-listener concurrent connection bound (`0` = unbounded).
+    pub max_connections: usize,
+    /// ALPN protocols advertised on HTTPS listeners.
+    pub alpn_protocols: Vec<Vec<u8>>,
+}
+
+impl Default for ListenerSetConfig {
+    fn default() -> Self {
+        Self {
+            bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            graceful_shutdown_timeout: Duration::from_secs(30),
+            connection_timeouts: ConnectionTimeouts::from_secs(30, 90),
+            max_connections: 0,
+            alpn_protocols: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        }
+    }
+}
+
+enum PreparedProtocol {
+    Http,
+    Https(SniTable),
+}
+
+struct SignalOnDrop(watch::Sender<bool>);
+
+impl Drop for SignalOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
+
+struct ActiveListener {
+    local_addr: SocketAddr,
+    handle: Handle<SocketAddr>,
+    join_handle: Option<JoinHandle<()>>,
+    done_rx: watch::Receiver<bool>,
+    resolver: Option<Arc<DynamicSniResolver>>,
+    /// Once `graceful_shutdown` has been signaled, dropping the handle wrapper
+    /// (for example because a caller cancelled `reconcile` or `shutdown_all`)
+    /// must NOT call immediate `Handle::shutdown()` and abort in-flight work.
+    draining: bool,
+}
+
+impl ActiveListener {
+    fn begin_graceful_drain(&mut self, timeout: Option<Duration>) {
+        self.draining = true;
+        self.handle.graceful_shutdown(timeout);
+    }
+}
+
+impl Drop for ActiveListener {
+    fn drop(&mut self) {
+        if !self.draining {
+            self.handle.shutdown();
+        }
+    }
+}
+
+struct ReconcilePlan {
+    prepared: Vec<(u16, PreparedProtocol)>,
+    seen_ports: HashSet<u16>,
+}
+
+fn prepare_desired(desired: Vec<ListenerBinding>) -> Result<ReconcilePlan, ListenerError> {
+    let mut prepared = Vec::with_capacity(desired.len());
+    let mut seen_ports = HashSet::with_capacity(desired.len());
+    for binding in desired {
+        if !seen_ports.insert(binding.port) {
+            return Err(ListenerError::DuplicatePort(binding.port));
+        }
+        let proto = match binding.protocol {
+            ListenerProtocol::Http => PreparedProtocol::Http,
+            ListenerProtocol::Https(sni) => PreparedProtocol::Https(SniTable::compile(&sni)?),
+        };
+        prepared.push((binding.port, proto));
+    }
+    Ok(ReconcilePlan {
+        prepared,
+        seen_ports,
+    })
+}
+
+/// Manages a dynamic set of HTTP and SNI-aware HTTPS listeners backed by a
+/// shared Axum [`Router`].
+pub struct ListenerManager {
+    router: Router,
+    config: ListenerSetConfig,
+    /// Serializes whole `reconcile` and `shutdown_all` calls so a listener
+    /// rebound after a protocol-change drain cannot outlive a newer
+    /// reconcile or shutdown that ran during the drain.
+    lifecycle: Mutex<()>,
+    active: Mutex<HashMap<u16, ActiveListener>>,
+    /// Completion channels for listeners currently draining so cancelled or
+    /// concurrent `shutdown_all` calls never return while a drain is pending.
+    /// Always acquired after `active` (never before).
+    draining: Mutex<Vec<watch::Receiver<bool>>>,
+}
+
+impl ListenerManager {
+    /// Creates a new manager serving `router` on every dynamically reconciled port.
+    pub fn new(router: Router, config: ListenerSetConfig) -> Self {
+        Self {
+            router,
+            config,
+            lifecycle: Mutex::new(()),
+            active: Mutex::new(HashMap::new()),
+            draining: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Reconciles running listeners to match `desired`:
+    /// - Validates every binding and compiles all TLS certificates (including
+    ///   X.509 SAN hostname coverage) fail-closed before mutating any listener.
+    /// - Applies all infallible in-place HTTPS SNI certificate swaps first so
+    ///   an unbindable port never blocks certificate rotation on healthy ports.
+    /// - Signals graceful shutdown upfront on all removed and protocol-changed
+    ///   ports, releases the internal map lock, and drains them concurrently.
+    /// - Binds brand-new and protocol-changed ports independently, collecting
+    ///   any bind errors into [`ListenerError::BindErrors`] while keeping all
+    ///   valid updates active.
+    ///
+    /// Concurrent `reconcile` and [`ListenerManager::shutdown_all`] calls run
+    /// one at a time, in lock order; [`ListenerManager::active_addr`] stays
+    /// available while a call drains.
+    pub async fn reconcile(&self, desired: Vec<ListenerBinding>) -> Result<(), ListenerError> {
+        let ReconcilePlan {
+            prepared,
+            seen_ports,
+        } = prepare_desired(desired)?;
+        let _lifecycle = self.lifecycle.lock().await;
+
+        let mut removed = Vec::new();
+        let mut protocol_changed = Vec::new();
+        let mut bind_errors = Vec::new();
+
+        {
+            let mut active = self.active.lock().await;
+            let mut unmatched = Vec::new();
+
+            for (port, proto) in prepared {
+                match (active.get(&port).map(|l| l.resolver.as_ref()), proto) {
+                    (Some(None), PreparedProtocol::Http) => {}
+                    (Some(Some(resolver)), PreparedProtocol::Https(table)) => {
+                        resolver.swap_compiled(table);
+                    }
+                    (Some(_), new_proto) => {
+                        if let Some(old) = active.remove(&port) {
+                            protocol_changed.push((port, old, new_proto));
+                        }
+                    }
+                    (None, new_proto) => {
+                        unmatched.push((port, new_proto));
+                    }
+                }
+            }
+
+            let removed_ports: Vec<u16> = active
+                .keys()
+                .copied()
+                .filter(|port| !seen_ports.contains(port))
+                .collect();
+            for port in removed_ports {
+                if let Some(listener) = active.remove(&port) {
+                    removed.push((port, listener));
+                }
+            }
+
+            // If a new explicit port matches the actual OS-assigned port of a
+            // retiring ephemeral (`port == 0`) listener, drain the retiring
+            // listener first before binding the explicit port.
+            let mut brand_new = Vec::with_capacity(unmatched.len());
+            for (port, new_proto) in unmatched {
+                if port != 0 {
+                    if let Some(pos) = removed
+                        .iter()
+                        .position(|(old_port, old)| *old_port == 0 && old.local_addr.port() == port)
+                    {
+                        let (_, old) = removed.swap_remove(pos);
+                        protocol_changed.push((port, old, new_proto));
+                        continue;
+                    }
+                }
+                brand_new.push((port, new_proto));
+            }
+            // Bind explicit ports before ephemeral (`port == 0`) listeners so
+            // the OS cannot hand an explicit port from this reconcile to a
+            // port-0 listener.
+            brand_new.sort_by_key(|(port, _)| *port == 0);
+
+            let timeout = Some(self.config.graceful_shutdown_timeout);
+            {
+                let mut draining = self.draining.lock().await;
+                draining.retain(|rx| !*rx.borrow());
+                for (_, listener) in &mut removed {
+                    listener.begin_graceful_drain(timeout);
+                    draining.push(listener.done_rx.clone());
+                }
+                for (_, old, _) in &mut protocol_changed {
+                    old.begin_graceful_drain(timeout);
+                    draining.push(old.done_rx.clone());
+                }
+            }
+
+            for (port, proto) in brand_new {
+                match self.spawn_listener(port, proto) {
+                    Ok(spawned) => {
+                        active.insert(port, spawned);
+                    }
+                    Err(err) => {
+                        warn!(port, error = %err, "failed to bind new Gateway API listener");
+                        bind_errors.push(err);
+                    }
+                }
+            }
+        }
+
+        let drain_removed = Self::await_drained(removed);
+        // Publish each successful rebind into `active` as soon as its port
+        // finishes draining and rebinding, rather than waiting for unrelated
+        // removed ports to finish draining.
+        let rebind_changed = join_all(protocol_changed.into_iter().map(
+            |(port, old, new_proto)| async move {
+                Self::await_single_drain(port, old).await;
+                match self.spawn_listener(port, new_proto) {
+                    Ok(spawned) => {
+                        self.active.lock().await.insert(port, spawned);
+                        None
+                    }
+                    Err(err) => {
+                        warn!(
+                            port,
+                            error = %err,
+                            "failed to rebind protocol-changed Gateway API listener"
+                        );
+                        Some(err)
+                    }
+                }
+            },
+        ));
+        let ((), rebind_errors) = tokio::join!(drain_removed, rebind_changed);
+        self.draining.lock().await.retain(|rx| !*rx.borrow());
+        bind_errors.extend(rebind_errors.into_iter().flatten());
+
+        if !bind_errors.is_empty() {
+            return Err(ListenerError::BindErrors(bind_errors));
+        }
+
+        Ok(())
+    }
+
+    /// Returns the actual bound socket address for `port`, if currently active.
+    pub async fn active_addr(&self, port: u16) -> Option<SocketAddr> {
+        self.active.lock().await.get(&port).map(|l| l.local_addr)
+    }
+
+    /// Gracefully drains and stops all managed listeners concurrently.
+    pub async fn shutdown_all(&self) {
+        let timeout = Some(self.config.graceful_shutdown_timeout);
+        // Signal already-active listeners before awaiting `lifecycle` so
+        // untouched ports stop accepting immediately, while retaining their
+        // drain completion handles in manager-owned state if this call is
+        // cancelled before draining finishes.
+        self.drain_active_into_pending(timeout).await;
+
+        let _lifecycle = self.lifecycle.lock().await;
+        self.drain_active_into_pending(timeout).await;
+
+        let pending: Vec<watch::Receiver<bool>> = {
+            let mut draining = self.draining.lock().await;
+            draining.retain(|rx| !*rx.borrow());
+            draining.clone()
+        };
+        join_all(pending.into_iter().map(|mut rx| async move {
+            let _ = rx.wait_for(|done| *done).await;
+        }))
+        .await;
+        self.draining.lock().await.retain(|rx| !*rx.borrow());
+    }
+
+    async fn drain_active_into_pending(&self, timeout: Option<Duration>) {
+        let mut active = self.active.lock().await;
+        if active.is_empty() {
+            return;
+        }
+        let mut draining = self.draining.lock().await;
+        draining.retain(|rx| !*rx.borrow());
+        for (_, mut listener) in active.drain() {
+            listener.begin_graceful_drain(timeout);
+            draining.push(listener.done_rx.clone());
+        }
+    }
+
+    fn spawn_listener(
+        &self,
+        port: u16,
+        proto: PreparedProtocol,
+    ) -> Result<ActiveListener, ListenerError> {
+        let requested_addr = SocketAddr::new(self.config.bind_ip, port);
+        let std_listener =
+            StdTcpListener::bind(requested_addr).map_err(|source| ListenerError::Bind {
+                addr: requested_addr,
+                source,
+            })?;
+        std_listener
+            .set_nonblocking(true)
+            .map_err(|source| ListenerError::Bind {
+                addr: requested_addr,
+                source,
+            })?;
+        let local_addr = std_listener
+            .local_addr()
+            .map_err(|source| ListenerError::Bind {
+                addr: requested_addr,
+                source,
+            })?;
+
+        let handle = Handle::new();
+        let (done_tx, done_rx) = watch::channel(false);
+        let make_service = self
+            .router
+            .clone()
+            .into_make_service_with_connect_info::<SocketAddr>();
+        let timeouts = self.config.connection_timeouts;
+        let max_connections = self.config.max_connections;
+
+        let (resolver, join_handle) = match proto {
+            PreparedProtocol::Http => {
+                let server = axum_server::from_tcp(std_listener).map_err(|source| {
+                    ListenerError::ServerSetup {
+                        addr: local_addr,
+                        source,
+                    }
+                })?;
+                let acceptor = ConnectionLimitAcceptor::new(
+                    ConnectionTimeoutAcceptor::new(NoDelayAcceptor::new(), timeouts),
+                    BoundedListener::GatewayApi,
+                    max_connections,
+                );
+                let serve_handle = handle.clone();
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "ListenerManager owns the JoinHandle and drains and awaits every listener on removal or shutdown"
+                )]
+                let task = tokio::spawn(async move {
+                    let _done = SignalOnDrop(done_tx);
+                    if let Err(err) = server
+                        .acceptor(acceptor)
+                        .handle(serve_handle)
+                        .serve(make_service)
+                        .await
+                    {
+                        warn!(%local_addr, error = %err, "dynamic HTTP listener exited with error");
+                    }
+                });
+                (None, task)
+            }
+            PreparedProtocol::Https(table) => {
+                let resolver = Arc::new(DynamicSniResolver::from_compiled(table));
+                let server_cfg =
+                    resolver.build_server_config(self.config.alpn_protocols.clone())?;
+                let rustls_cfg = RustlsConfig::from_config(server_cfg);
+                let server =
+                    axum_server::from_tcp_rustls(std_listener, rustls_cfg).map_err(|source| {
+                        ListenerError::ServerSetup {
+                            addr: local_addr,
+                            source,
+                        }
+                    })?;
+                let serve_handle = handle.clone();
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "ListenerManager owns the JoinHandle and drains and awaits every listener on removal or shutdown"
+                )]
+                let task = tokio::spawn(async move {
+                    let _done = SignalOnDrop(done_tx);
+                    if let Err(err) = server
+                        .map(|acceptor| {
+                            ConnectionLimitAcceptor::new(
+                                ConnectionTimeoutAcceptor::new(
+                                    acceptor.acceptor(NoDelayAcceptor::new()),
+                                    timeouts,
+                                ),
+                                BoundedListener::GatewayApi,
+                                max_connections,
+                            )
+                        })
+                        .handle(serve_handle)
+                        .serve(make_service)
+                        .await
+                    {
+                        warn!(%local_addr, error = %err, "dynamic HTTPS listener exited with error");
+                    }
+                });
+                (Some(resolver), task)
+            }
+        };
+
+        info!(%local_addr, tls = resolver.is_some(), "started dynamic Gateway API listener");
+        Ok(ActiveListener {
+            local_addr,
+            handle,
+            join_handle: Some(join_handle),
+            done_rx,
+            resolver,
+            draining: false,
+        })
+    }
+
+    async fn await_drained(listeners: Vec<(u16, ActiveListener)>) {
+        join_all(
+            listeners
+                .into_iter()
+                .map(|(port, listener)| Self::await_single_drain(port, listener)),
+        )
+        .await;
+    }
+
+    async fn await_single_drain(port: u16, mut listener: ActiveListener) {
+        let local_addr = listener.local_addr;
+        if let Some(join_handle) = listener.join_handle.take() {
+            if let Err(err) = join_handle.await {
+                warn!(port, %local_addr, error = %err, "dynamic listener task panicked during drain");
+            } else {
+                info!(port, %local_addr, "drained dynamic Gateway API listener");
+            }
+        }
+        drop(listener);
+    }
+}
+
+fn normalize_pattern(raw: &str) -> Result<String, ListenerError> {
+    if !raw.is_ascii() {
+        return Err(ListenerError::InvalidHostname(raw.to_owned()));
+    }
+    let candidate = raw.strip_suffix('.').unwrap_or(raw);
+    if candidate.is_empty() || candidate.len() > 253 {
+        return Err(ListenerError::InvalidHostname(raw.to_owned()));
+    }
+    let normalized = candidate.to_ascii_lowercase();
+    let host_part = normalized.strip_prefix("*.").unwrap_or(&normalized);
+    if host_part.is_empty() {
+        return Err(ListenerError::InvalidHostname(raw.to_owned()));
+    }
+    for label in host_part.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(ListenerError::InvalidHostname(raw.to_owned()));
+        }
+    }
+    Ok(normalized)
+}
+
+fn extract_leaf_dns_sans(certified: &CertifiedKey) -> Result<Vec<String>, ListenerError> {
+    let leaf_der = certified
+        .cert
+        .first()
+        .ok_or(ListenerError::EmptyCertificateChain)?;
+    let (_, cert) = X509Certificate::from_der(leaf_der.as_ref())
+        .map_err(|err| ListenerError::InvalidCertificatePem(err.to_string()))?;
+    let san_ext = cert
+        .subject_alternative_name()
+        .map_err(|err| ListenerError::InvalidCertificatePem(err.to_string()))?;
+    let mut dns_sans = Vec::new();
+    if let Some(ext) = san_ext {
+        for name in &ext.value.general_names {
+            if let GeneralName::DNSName(dns) = name {
+                // Keep trailing dots intact: rustls-webpki does not match a
+                // trailing-dot DNS SAN against a non-dotted client SNI name.
+                if dns.is_ascii() && !dns.is_empty() {
+                    dns_sans.push(dns.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    Ok(dns_sans)
+}
+
+fn verify_dns_sans_cover_pattern(
+    dns_sans: &[String],
+    normalized_pattern: &str,
+) -> Result<(), ListenerError> {
+    let covered = dns_sans
+        .iter()
+        .any(|san| normalized_san_covers_pattern(san, normalized_pattern));
+    if !covered {
+        return Err(ListenerError::CertificateHostnameMismatch(
+            normalized_pattern.to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn normalized_san_covers_pattern(san: &str, normalized_pattern: &str) -> bool {
+    if san.is_empty() {
+        return false;
+    }
+    if normalized_pattern.starts_with("*.") {
+        return san == normalized_pattern;
+    }
+    if san == normalized_pattern {
+        return true;
+    }
+    if let Some(san_suffix) = san.strip_prefix("*.") {
+        if san_suffix.contains('.') {
+            if let Some((left_label, rest)) = normalized_pattern.split_once('.') {
+                return !left_label.is_empty() && rest == san_suffix;
+            }
+        }
+    }
+    false
+}
+
+fn parse_certified_key(pair: &PemKeyPair) -> Result<CertifiedKey, ListenerError> {
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&pair.cert_pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| ListenerError::InvalidCertificatePem(err.to_string()))?;
+    if certs.is_empty() {
+        return Err(ListenerError::EmptyCertificateChain);
+    }
+    for (idx, cert) in certs.iter().enumerate() {
+        let (rem, _) = X509Certificate::from_der(cert.as_ref()).map_err(|err| {
+            ListenerError::InvalidCertificatePem(format!("certificate #{idx}: {err}"))
+        })?;
+        if !rem.is_empty() {
+            return Err(ListenerError::InvalidCertificatePem(format!(
+                "certificate #{idx}: trailing {} bytes after DER certificate",
+                rem.len()
+            )));
+        }
+    }
+
+    let key_der = PrivateKeyDer::from_pem_slice(&pair.key_pem)
+        .map_err(|err| ListenerError::InvalidPrivateKey(err.to_string()))?;
+
+    let signing_key = ring::default_provider()
+        .key_provider
+        .load_private_key(key_der)
+        .map_err(|err| ListenerError::InvalidPrivateKey(err.to_string()))?;
+
+    let certified = CertifiedKey::new(certs, signing_key);
+    certified
+        .keys_match()
+        .map_err(|err| ListenerError::KeyMismatch(err.to_string()))?;
+    Ok(certified)
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/gateway_api/listeners/tests.rs"]
+mod tests;
