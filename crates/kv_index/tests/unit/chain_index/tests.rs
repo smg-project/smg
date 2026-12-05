@@ -2108,11 +2108,11 @@ fn a_store_at_the_end_of_the_arena_is_declined_and_counted() {
     assert_eq!(scores(&index, &second), vec![], "nothing claimed");
 }
 
-/// With every run id taken a hole cannot split its tail into a run of its own: the worker
-/// keeps what precedes the hole and gives up the tail with it, so the index holds no block
-/// the worker let go.
+/// With every run id taken a hole cannot split its tail into a run of its own: the index forgets
+/// every block of the worker, as at a clear, so it holds no block the worker let go and the
+/// worker's map names no place the index no longer holds for it.
 #[test]
-fn a_hole_with_no_run_id_left_drops_the_tail_with_it() {
+fn a_hole_with_no_run_id_left_forgets_the_worker() {
     let index = ChainIndex::with_max_workers(8);
     let w = index.intern_worker("w").expect("id");
     let mut map = ChainBlockMap::default();
@@ -2126,17 +2126,102 @@ fn a_hole_with_no_run_id_left_drops_the_tail_with_it() {
         .next
         .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
     index.apply_removed(w, &[blocks[3].seq_hash], &mut map);
-    assert_eq!(scores(&index, &held), vec![(w, 3)]);
-    assert_eq!(index.current_size(), 3);
-    let mut reference = ReferenceIndexer::new();
-    reference.apply_stored(w, &blocks, None).expect("ref");
-    reference.apply_removed(w, &[blocks[3].seq_hash]);
-    assert!(index.debug_blocks().is_subset(&reference.blocks()));
+    assert_eq!(scores(&index, &held), vec![]);
+    assert_eq!(index.current_size(), 0);
+    assert!(map.is_empty());
+}
+
+/// With every run id taken, a store under a block of a forgotten run finds no parent once the
+/// run id is handed out again, where it would otherwise continue the other chain.
+#[test]
+fn a_forgotten_parent_is_not_found_in_a_run_id_handed_out_again() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("id");
+    let mut map = ChainBlockMap::default();
+    let first: Vec<ContentHash> = (0..9).map(|p| content(1, p)).collect();
+    let first_blocks = blocks_of(&first);
+    index
+        .apply_stored(w, &first_blocks[..8], None, &mut map)
+        .expect("store");
+    index
+        .slab
+        .next
+        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    index.apply_removed(w, &[first_blocks[3].seq_hash], &mut map);
+    let front: Vec<SequenceHash> = first_blocks[..3].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(w, &front, &mut map);
+    let second: Vec<ContentHash> = (0..8).map(|p| content(2, p)).collect();
+    index
+        .apply_stored(w, &blocks_of(&second), None, &mut map)
+        .expect("store in the id handed out again");
+    assert!(matches!(
+        index.apply_stored(
+            w,
+            &first_blocks[8..],
+            Some(first_blocks[7].seq_hash),
+            &mut map
+        ),
+        Err(ApplyError::ParentBlockNotFound)
+    ));
+    let mut crossed = second.clone();
+    crossed.push(first[8]);
+    assert_eq!(scores(&index, &crossed), vec![(w, 8)]);
+}
+
+/// A worker that holds nothing of a run and stores a prefix of it needs a partial entry: with
+/// no room left in the arena the store is declined and counted, and the worker holds nothing.
+#[test]
+fn a_prefix_store_with_no_room_for_its_entry_is_declined_and_counted() {
+    let index = ChainIndex::with_max_workers(8);
+    let a = index.intern_worker("a").expect("id");
+    let b = index.intern_worker("b").expect("id");
+    let mut maps = [ChainBlockMap::default(), ChainBlockMap::default()];
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(1, p)).collect();
+    let blocks = blocks_of(&chain);
+    index
+        .apply_stored(a, &blocks, None, &mut maps[0])
+        .expect("store");
+    index
+        .arena
+        .next
+        .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
+    assert!(matches!(
+        index.apply_stored(b, &blocks[..4], None, &mut maps[1]),
+        Err(ApplyError::ArenaCapReached { placed: 0 })
+    ));
+    assert_eq!(index.cap_refusals.load(Ordering::Relaxed), 1);
+    assert_eq!(index.worker_block_count(b), 0);
+    assert_eq!(scores(&index, &chain[..4]), vec![(a, 4)]);
+}
+
+/// A worker that holds a whole run and evicts its tail needs a partial entry for what it keeps:
+/// with no room left in the arena the index forgets the worker, and its count stays with what
+/// the index holds for it.
+#[test]
+fn a_tail_eviction_with_no_room_for_its_entry_forgets_the_worker() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("id");
+    let mut map = ChainBlockMap::default();
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(1, p)).collect();
+    let blocks = blocks_of(&chain);
+    index
+        .apply_stored(w, &blocks, None, &mut map)
+        .expect("store");
+    index
+        .arena
+        .next
+        .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
+    let tail: Vec<SequenceHash> = blocks[5..].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(w, &tail, &mut map);
+    assert_eq!(index.worker_block_count(w), 0);
+    assert_eq!(scores(&index, &chain), vec![]);
+    assert!(map.is_empty());
 }
 
 /// Stores and removals of three workers drawn from a fixed stream, with a few thousand words of
-/// the arena and a few dozen run ids left: once they run out stores are declined and holes drop
-/// their tails, and after every step the index holds no block the plain model does not.
+/// the arena and a few dozen run ids left: once they run out stores are declined and a removal
+/// the index cannot follow forgets the worker, and after every step the index holds no block
+/// the plain model does not and each worker's count is what the index holds for it.
 #[test]
 fn at_the_end_of_the_arena_and_the_slab_the_index_never_claims_more_than_the_model() {
     let index = ChainIndex::with_max_workers(8);
@@ -2182,13 +2267,18 @@ fn at_the_end_of_the_arena_and_the_slab_the_index_never_claims_more_than_the_mod
                 .apply_stored(workers[who], &blocks, None)
                 .expect("model store");
         }
-        assert!(
-            index.debug_blocks().is_subset(&reference.blocks()),
-            "step {step}"
-        );
+        let held = index.debug_blocks();
+        assert!(held.is_subset(&reference.blocks()), "step {step}");
+        for &worker in &workers {
+            assert_eq!(
+                index.worker_block_count(worker),
+                held.iter().filter(|block| block.0 == worker).count(),
+                "step {step}"
+            );
+        }
     }
     assert!(
-        index.stats().cap_refusals > 0,
+        index.cap_refusals.load(Ordering::Relaxed) > 0,
         "the arena or the slab ran out"
     );
 }

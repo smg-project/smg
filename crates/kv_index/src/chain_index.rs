@@ -1021,8 +1021,9 @@ impl ChainIndex {
     /// Make `worker` hold exactly `[0, cutoff)` of the run (the run is locked): the whole run when
     /// `cutoff` reaches its length, nothing when 0. Readers treat the coverage bit as the truth
     /// when both forms are visible, so a worker gains its bit before its partial entry goes and
-    /// gains a partial entry before its bit goes.
-    fn set_holding(&self, run_id: u32, worker: u32, cutoff: usize) {
+    /// gains a partial entry before its bit goes. `false` where a partial entry finds no room in
+    /// the arena: the worker then holds nothing of the run.
+    fn set_holding(&self, run_id: u32, worker: u32, cutoff: usize) -> bool {
         let run = self.slab.run(run_id);
         let coverage = self.slab.coverage(run_id);
         let len = run.len();
@@ -1040,6 +1041,7 @@ impl ChainIndex {
             if let Some((slot, _)) = entry {
                 self.drop_partial(run, table, slot);
             }
+            true
         } else if cutoff == 0 {
             if was_full {
                 clear(coverage, worker);
@@ -1047,12 +1049,14 @@ impl ChainIndex {
             if let Some((slot, _)) = entry {
                 self.drop_partial(run, table, slot);
             }
+            true
         } else {
             match entry {
                 Some((slot, old)) => {
                     if old as usize != cutoff {
                         self.arena.partial_set(table, slot, worker, cutoff as u32);
                     }
+                    true
                 }
                 None if was_full => {
                     // A reader that saw neither the entry nor the bit would score nothing for a
@@ -1060,9 +1064,10 @@ impl ChainIndex {
                     // The bit goes even where no entry can be placed: the index then forgets the
                     // prefix rather than claim the whole run.
                     run.begin_update();
-                    self.add_partial(run, table, worker, cutoff as u32);
+                    let placed = self.add_partial(run, table, worker, cutoff as u32);
                     clear(coverage, worker);
                     run.end_update();
+                    placed
                 }
                 // Where no entry can be placed the worker holds nothing of the run.
                 None => self.add_partial(run, table, worker, cutoff as u32),
@@ -1070,11 +1075,11 @@ impl ChainIndex {
         }
     }
 
-    /// Append a partial entry, growing (and republishing) the table when it is full. Where the
-    /// arena cannot hold a grown table nothing is placed and the table stands as it was.
-    fn add_partial(&self, run: &Run, table: u32, worker: u32, cutoff: u32) {
+    /// Append a partial entry, growing (and republishing) the table when it is full. `false`
+    /// where the arena cannot hold a grown table: nothing is placed and the table stands as it was.
+    fn add_partial(&self, run: &Run, table: u32, worker: u32, cutoff: u32) -> bool {
         if self.arena.partial_put(table, worker, cutoff) {
-            return;
+            return true;
         }
         let grown = if table == NONE {
             self.arena.alloc_partials(MIN_TABLE_SLOTS)
@@ -1082,7 +1087,7 @@ impl ChainIndex {
             self.arena.partials_grown(table, 1)
         };
         let Some(grown) = grown else {
-            return;
+            return false;
         };
         let placed = self.arena.partial_put(grown, worker, cutoff);
         debug_assert!(placed);
@@ -1095,6 +1100,7 @@ impl ChainIndex {
             run.end_update();
         }
         self.arena.free_partials(table);
+        true
     }
 
     /// Tombstone a partial entry; an emptied table goes away.
@@ -1107,11 +1113,6 @@ impl ChainIndex {
         }
     }
 
-    /// Split `run` (locked by the caller, whose guard is `_meta`) at `at`: the run keeps `[0, at)`; a new suffix run takes
-    /// `[at, len)` on the same hash array, with the run's children, its full holders and the
-    /// partial holders reaching past `at`; partial holders reaching `at` become full holders of
-    /// the prefix. A suffix nobody would hold is not created when the run has no children: the
-    /// forwarding record says those blocks are gone. No worker's holdings change in total.
     /// Split the run (locked by the caller) at the median cutoff of its prefix holders when more
     /// than `PARTIAL_CAP` of them hold a prefix of it: the holders at or past the median become
     /// whole holders of the prefix, the rest keep their entries on one side or the other.
@@ -1141,7 +1142,13 @@ impl ChainIndex {
         }
     }
 
-    /// `Err(AtCap)`, with the run as it was, where the arena or the slab is at its end.
+    /// Split `run` (locked by the caller, whose guard is `_meta`) at `at`: the run keeps
+    /// `[0, at)`; a new suffix run takes `[at, len)` on the same hash array, with the run's
+    /// children, its full holders and the partial holders reaching past `at`; partial holders
+    /// reaching `at` become full holders of the prefix. A suffix nobody would hold is not created
+    /// when the run has no children: the forwarding record says those blocks are gone. No
+    /// worker's holdings change in total. `Err(AtCap)`, with the run as it was, where the arena
+    /// or the slab is at its end.
     fn split_locked(&self, run_id: u32, _meta: &mut RunMeta, at: usize) -> Result<u32, AtCap> {
         let run = self.slab.run(run_id);
         let coverage = self.slab.coverage(run_id);
@@ -1428,7 +1435,9 @@ impl ChainIndex {
         if !moved.is_empty() {
             self.moved_hashes.fetch_add(moved.len(), Ordering::Relaxed);
             let work = group_by_run(moved);
-            self.apply_removals(worker, work);
+            if self.apply_removals(worker, work) {
+                self.apply_cleared(worker, map);
+            }
         }
     }
 
@@ -1801,7 +1810,11 @@ impl ChainIndex {
         let diverges = matched < available && matched < remaining.len();
         let before = self.held_len(run_id);
         if reach > held {
-            self.set_holding(run_id, worker, reach);
+            // Only a worker that held nothing of the run can miss here (its partial entry finds
+            // no room): nothing has changed, and the store is declined as at a cap.
+            if !self.set_holding(run_id, worker, reach) {
+                return InRun::AtCap;
+            }
             self.credit(worker, reach - held);
         }
         self.settle_distinct(worker, before, run_id);
@@ -2012,11 +2025,16 @@ impl ChainIndex {
         let mut refs: Vec<BlockRef> = Vec::with_capacity(hashes.len());
         map.remove_all(hashes, |at| refs.push(at));
         let work = group_by_run(refs);
-        self.apply_removals(worker, work);
+        if self.apply_removals(worker, work) {
+            self.apply_cleared(worker, map);
+        }
     }
 
     /// Drop `worker` from the grouped places, one run at a time, forwarding what a split moved.
-    fn apply_removals(&self, worker: u32, mut work: Vec<Removal>) {
+    /// `true` where the index forgot blocks the worker still holds (the arena or the slab is at
+    /// its end): its map then names places the index no longer holds for it, in runs that may be
+    /// freed and handed out again, so the caller forgets every block of the worker.
+    fn apply_removals(&self, worker: u32, mut work: Vec<Removal>) -> bool {
         // The runs' headers are the lines the locked work reads first: ask for all of them now
         // so their misses overlap instead of serialising one run after another.
         for removal in &work {
@@ -2025,22 +2043,25 @@ impl ChainIndex {
             }
         }
         let mut freed = Vec::new();
+        let mut forgot = false;
         while let Some(removal) = work.pop() {
-            self.remove_from_run(worker, removal, &mut work, &mut freed);
+            forgot |= self.remove_from_run(worker, removal, &mut work, &mut freed);
             self.recycle(&mut freed);
         }
+        forgot
     }
 
-    /// Drop `worker` from the offsets of one run, forwarding offsets a split moved on.
+    /// Drop `worker` from the offsets of one run, forwarding offsets a split moved on; `true`
+    /// where the index forgot blocks the worker still holds.
     fn remove_from_run(
         &self,
         worker: u32,
         removal: Removal,
         work: &mut Vec<Removal>,
         freed: &mut Vec<u32>,
-    ) {
+    ) -> bool {
         if removal.run == GONE {
-            return;
+            return false;
         }
         let run = self.slab.run(removal.run);
         let mut meta = self.lock_run(removal.run);
@@ -2049,7 +2070,7 @@ impl ChainIndex {
                 .generation
                 .is_some_and(|generation| generation != run.generation())
         {
-            return;
+            return false;
         }
         let offsets = reforward(
             &self.arena,
@@ -2058,17 +2079,25 @@ impl ChainIndex {
             work,
         );
         if offsets.is_empty() || self.held_by(removal.run, worker) == 0 {
-            return;
+            return false;
         }
-        self.remove_ranges(worker, removal.run, &mut meta, offsets);
+        let forgot = self.remove_ranges(worker, removal.run, &mut meta, offsets);
         if !self.has_holders(removal.run) && run.children.load(Ordering::Relaxed) == NONE {
             self.unlink_locked(removal.run, &mut meta, freed);
         }
+        forgot
     }
 
     /// Drop `worker` from the given offsets of a run it covers, splitting the run so that the
-    /// pieces it still covers keep their offsets.
-    fn remove_ranges(&self, worker: u32, run_id: u32, meta: &mut RunMeta, mut offsets: Vec<u32>) {
+    /// pieces it still covers keep their offsets; `true` where the index forgot blocks the worker
+    /// still holds.
+    fn remove_ranges(
+        &self,
+        worker: u32,
+        run_id: u32,
+        meta: &mut RunMeta,
+        mut offsets: Vec<u32>,
+    ) -> bool {
         offsets.sort_unstable();
         offsets.dedup();
         let mut held = self.held_by(run_id, worker);
@@ -2083,26 +2112,39 @@ impl ChainIndex {
                 _ => ranges.push((offset, offset)),
             }
         }
-        for (low, mut high) in ranges.into_iter().rev() {
+        let mut forgot = false;
+        for (low, high) in ranges.into_iter().rev() {
             // Blocks after the range stay held by this worker too: a hole, so the tail becomes
             // its own run. A range reaching the worker's end only lowers its cutoff. Where the
-            // tail cannot be split off (the arena or the slab is at its end) the worker drops it
-            // with the range: the index forgets blocks, it never claims one the worker let go.
-            if high + 1 < held {
-                if self.split_locked(run_id, meta, high + 1).is_ok() {
+            // tail cannot be split off, or the lower cutoff finds no room for its entry (the
+            // arena or the slab is at its end), the index forgets more than the range: it never
+            // claims a block the worker let go.
+            let mut end = high + 1;
+            if end < held {
+                if self.split_locked(run_id, meta, end).is_ok() {
                     self.count_split(SplitCause::Hole);
                 } else {
-                    high = held - 1;
+                    end = held;
+                    forgot = true;
                 }
             }
             let before = self.held_len(run_id);
-            self.set_holding(run_id, worker, low);
-            self.debit(worker, high + 1 - low);
+            let kept = if self.set_holding(run_id, worker, low) {
+                low
+            } else {
+                forgot = true;
+                0
+            };
+            self.debit(worker, end - kept);
             self.settle_distinct(worker, before, run_id);
-            held = low;
+            held = kept;
+            if held == 0 {
+                break;
+            }
         }
         // Every range is applied: cap the run's prefix holders (a tail eviction adds one).
         self.cap_prefix_holders(run_id, meta);
+        forgot
     }
 
     /// Forget every block of `worker` (the engine cleared its cache); the map is emptied.
