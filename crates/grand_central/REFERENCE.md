@@ -218,7 +218,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The stock controller says both: its clients' frames state the two facts.
   An SMG gateway says both, with its priority scheduler on or off.
 
-- In the standalone service, a new leader that keeps an older leader's order of held requests.
+- Under the plan `epd`, an admission that holds requests, and a limit that counts a response's tokens.
   A document lists its admissions under `admissions`, and a binding names one: `admission: NAME`.
   An admission states pressure lines, rate limits or both.
   An SMG gateway, the standalone service and a host that links the library run one that is on.
@@ -233,7 +233,8 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   With no answer in time a gateway places no request of a band that its own spec holds, and the request gets the gateway's own ticket.
   A request that has a ticket keeps it, and the gateway asks again.
   An ask that cannot leave, now or later, ends its ticket: the gateway gives it up, and its own engine decides.
-  When a session stands, the gateway asks once for each ticket it holds, and a new leader judges such a request as a new arrival.
+  When a session stands, the gateway asks once for each ticket it holds.
+  A new leader files an older leader's tickets by band, then by number, ahead of its own.
   The standalone service says that it holds requests too, for the gateways that say they do.
   An ask that says its host holds requests takes a ticket there, and any other ask is shed where it would be held.
   Under the plan `epd` every build refuses an admission that holds requests and a line of the encoders' pool that names a `sent.` term.

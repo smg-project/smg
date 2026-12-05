@@ -3522,6 +3522,7 @@ impl Router {
             // with its ticket: no borrow of the body stands across a wait.
             let mut hold = placement::RequestHold::default();
             let mut stated = stated;
+            let mut waited = false;
             loop {
                 let inputs = PlacementInputs {
                     hold: Some(&hold),
@@ -3544,13 +3545,25 @@ impl Router {
                     }
                 };
                 let Some(turn) = placement::turn(hold, &self.policy_registry) else {
-                    break selected;
+                    if !waited {
+                        break selected;
+                    }
+                    // A request that waited is judged here where it misses,
+                    // as the typed route judges one. The refusal names the
+                    // model it was placed under: no body is read. The buffered
+                    // path would ask under a new hold, for a second whole wait.
+                    let site = "Router::route_streaming_request";
+                    match self.selected_or_refusal(site, served, served, selected) {
+                        Ok(placed) => break Ok(placed),
+                        Err(refusal) => return Ok(refusal),
+                    }
                 };
                 drop(selected);
                 hold = match turn.await {
                     Ok(hold) => hold,
                     Err(refusal) => return Ok(refusal),
                 };
+                waited = true;
                 // The next ask states the caller again, under the spec in
                 // force behind the wait. A limit of tokens that came in
                 // force during the wait is not read here: the request
@@ -3558,8 +3571,8 @@ impl Router {
                 stated = self.streamed_caller(&req).unwrap_or(stated);
             }
         };
-        // A miss is answered on the buffered path, which asks the placement
-        // again and judges what it says of it.
+        // A miss of a request that did not wait is answered on the buffered
+        // path, which asks the placement again and judges what it says of it.
         let Ok(placed) = selected else {
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_NO_AVAILABLE_WORKER);
             return Err(req);
