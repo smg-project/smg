@@ -790,17 +790,23 @@ impl Config {
         }
         let encode_waits = match cfg.role {
             Some(Role::Encode) => true,
-            Some(Role::Prefill) => matches!(
-                cfg.grpc_wire,
-                SchedulerWire::TokenSpeed | SchedulerWire::Sglang
-            ),
+            // Only a gRPC prefill answer waits: an HTTP worker or a ZMQ rank
+            // answers at once and would drop the cost.
+            Some(Role::Prefill) => {
+                cfg.grpc_count > 0
+                    && cfg.zmq_count == 0
+                    && matches!(
+                        cfg.grpc_wire,
+                        SchedulerWire::TokenSpeed | SchedulerWire::Sglang
+                    )
+            }
             _ => false,
         };
         if cfg.encode_ms_per_item > 0 && !encode_waits {
             return Err(
                 "--encode-ms-per-item prices the media an encode worker takes and the wait of a \
                  prefill worker for it: it needs --worker-type encode, or --worker-type prefill \
-                 on the tokenspeed or sglang wire"
+                 on gRPC workers of the tokenspeed or sglang wire and no ZMQ rank"
                     .to_string(),
             );
         }
@@ -2326,6 +2332,22 @@ mod tests {
         ] {
             let err = parse(&[&grpc[..], role, &priced].concat())
                 .expect_err("no encode role and no wait, no media to price");
+            assert!(err.contains("needs --worker-type encode"), "{err}");
+        }
+        // An HTTP prefill worker and a ZMQ rank answer at once: the cost
+        // would be dropped, so it is refused there, beside gRPC workers too.
+        let http = ["--http-base-port", "18000", "--http-count", "1"];
+        let zmq = [
+            "--zmq-count",
+            "1",
+            "--zmq-handshake",
+            "ipc://unused",
+            "--bootstrap-base-port",
+            "8998",
+        ];
+        for workers in [&http[..], &zmq[..], &[&grpc[..], &zmq].concat()[..]] {
+            let err = parse(&[workers, &prefill, &["--grpc-wire", "tokenspeed"], &priced].concat())
+                .expect_err("a prefill answer that does not wait");
             assert!(err.contains("needs --worker-type encode"), "{err}");
         }
     }
