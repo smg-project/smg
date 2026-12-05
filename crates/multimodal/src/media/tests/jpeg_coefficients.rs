@@ -282,3 +282,42 @@ fn a_segment_left_to_the_decoder_keeps_the_count_of_the_frame_behind_it() {
         assert_eq!(charged(&bytes), PIXELS + coefficients);
     }
 }
+
+#[test]
+fn a_decode_holds_to_its_limit_the_coefficients_the_header_read_charges() {
+    // 8 by 8 blocks of the first component, 4 by 4 of each other, 128 bytes
+    // a block, for a progressive frame and a first scan short of a component;
+    // none for a frame whose first scan names every component.
+    for (bytes, coefficients) in [
+        (header(0xC0, 3), 0),
+        (header(0xC0, 1), (64 + 16 + 16) * 128),
+        (header(0xC2, 3), (64 + 16 + 16) * 128),
+    ] {
+        assert_eq!(decode_coefficients(&bytes), coefficients);
+        assert_eq!(charged(&bytes), PIXELS + coefficients);
+    }
+    assert_eq!(decode_coefficients(b"\x89PNG\r\n\x1a\n"), 0);
+}
+
+/// A progressive frame whose pixels fit the decode's allocation limit, and
+/// whose pixels and coefficients together do not, is refused at the
+/// reservation, before the frame is decoded.
+#[test]
+fn a_decode_refuses_a_frame_whose_coefficients_pass_the_limit_beside_its_pixels() {
+    // 10240 by 10240: 300 MiB of pixels and as much again of coefficients
+    // (1280 by 1280 blocks of the first component, 640 by 640 of each other,
+    // 128 bytes a block) against the limit of 512 MiB. The end marker stands
+    // right behind the first scan header.
+    let mut bytes = header(0xC2, 3);
+    bytes[7..11].copy_from_slice(&[0x28, 0x00, 0x28, 0x00]);
+    bytes.extend_from_slice(&[0xFF, 0xD9]);
+    let decoded = decode_frame_bytes(&bytes, None, TransparencyPolicy::KeepAlpha, None);
+    assert!(
+        matches!(
+            decoded,
+            Err(MediaConnectorError::Image(image::ImageError::Limits(_)))
+        ),
+        "expected the crate's limit error, got {:?}",
+        decoded.map(|image| (image.width(), image.height()))
+    );
+}
