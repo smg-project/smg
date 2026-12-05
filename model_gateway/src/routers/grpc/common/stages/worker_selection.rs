@@ -263,7 +263,8 @@ impl WorkerSelectionStage {
     /// so neither the overload shed nor the admission queue ever answers.
     /// Checked again after the prefill admission wait of a PD or EPD request,
     /// which can outlast the bound, and after a regular request's wait for
-    /// its controller's answer, which can carry it past the bound. An encode
+    /// its controller's answer, which is cut at the bound
+    /// ([`Self::admit_within_budget`]) and can land right at it. An encode
     /// request's wait for its controller's answer, `CONTROLLER_WAIT` at
     /// most, stands inside the prefill admission: under its budget, and
     /// ahead of this second check. An ask that states its controller's
@@ -311,6 +312,9 @@ impl WorkerSelectionStage {
     /// the bound: when the budget runs out the waiter is dropped (its queue
     /// ticket goes with it) and the request is refused as one held past the
     /// queue timeout; without a bound the wait is the prefill queue's own.
+    /// A regular request's ask of its controller is held to the budget the
+    /// same way, the ask at a ticket's turn too: an ask cut there leaves no
+    /// answer, and a lease of a late one is given up.
     ///
     /// Returned as a future rather than awaited in an `async fn`: an async
     /// body keeps the slot of a parameter it has moved on, so the admission
@@ -760,10 +764,13 @@ impl WorkerSelectionStage {
                                 &inputs.placement(None),
                                 caller().limited(context_requirements.output_tokens()),
                             );
-                            let answer = ask.await;
-                            // The wait can carry the request past the queue
-                            // bound: it is refused as one held past it. An
-                            // answer falls here, and its lease is given up.
+                            // The ask runs under the queue bound, as a
+                            // pair's does: a wait that outlasts the bound
+                            // is cut there, and the request is refused as
+                            // one held past it. An answer that lands at the
+                            // bound falls here, and its lease is given up.
+                            let asked = self.admit_within_budget(ctx, accepted, ask.map(Ok));
+                            let answer = asked.await?;
                             let expired = accepted.and_then(|at| self.refuse_if_expired(ctx, at));
                             if let Some(refused) = expired {
                                 return Err(refused);
@@ -807,12 +814,13 @@ impl WorkerSelectionStage {
                         // their own, made at a hold: the stage's future
                         // keeps one pointer to it, and a request that is
                         // not held makes none. A ticket's time is no part
-                        // of the queue bound, which that ask checks: the
-                        // acceptance stamp moves on by it ([`held_turn`]).
-                        // The ask is lent the hold, and its frame states
-                        // the hold's ticket. Its answer falls where the
-                        // request is held past the bound, and its lease is
-                        // given up.
+                        // of the queue bound, which that ask runs under:
+                        // the acceptance stamp moves on by it
+                        // ([`held_turn`]). The ask is lent the hold, and
+                        // its frame states the hold's ticket. It waits as
+                        // long as the ticket has left, and the bound cuts
+                        // that wait. Its answer falls where the request is
+                        // held past the bound, and its lease is given up.
                         let turned = Box::pin(async {
                             let (hold, accepted) = held_turn(turn, accepted).await?;
                             let placement::Decider::Controller(asking) = &decider else {
@@ -829,7 +837,8 @@ impl WorkerSelectionStage {
                                 },
                                 caller().limited(context_requirements.output_tokens()),
                             );
-                            let answer = ask.await;
+                            let asked = self.admit_within_budget(ctx, accepted, ask.map(Ok));
+                            let answer = asked.await?;
                             let expired = accepted.and_then(|at| self.refuse_if_expired(ctx, at));
                             if let Some(refused) = expired {
                                 return Err(refused);
@@ -6084,7 +6093,10 @@ mod tests {
         use smg_grand_central::{
             document::{DecodePick, PolicySpec},
             engine::{Role, WireModes, WorkerId},
-            service::controller::{Controller, Scope, State},
+            service::{
+                client::KEEPALIVE,
+                controller::{Controller, Scope, State},
+            },
             store::{HealthPolicy, MemoryStore, Registrant, WorkerFacts},
             worker_host::{Members, Objects},
         };
@@ -6095,7 +6107,7 @@ mod tests {
             app_context::{
                 worker_follower_tests::{
                     binding_the_tenant_alone, controller_config, gateway_following, link,
-                    tell_over, until, MODEL, PUSHED,
+                    tell_over, until, until_one_waits, Apart, MODEL, PUSHED,
                 },
                 AppContext,
             },
@@ -6748,18 +6760,18 @@ mod tests {
         }
 
         /// The wait for a controller's answer counts against the queue
-        /// bound. The controller here hangs, so a request waits the whole
-        /// wait, and the bound ends half-way through it: the request
-        /// reaches the stage inside the bound and leaves the wait past it.
-        /// The stage refuses it as one held past the bound, 503 under the
-        /// bound's own code, and selects no worker. With no check behind
-        /// the wait the gateway's own engine would place it on the
-        /// followed worker.
+        /// bound. The controller here hangs, so a request would wait the
+        /// whole wait, and the bound ends half-way through it: the request
+        /// reaches the stage inside the bound, and the bound ends on it
+        /// while it waits. The stage cuts the ask there and refuses the
+        /// request as one held past the bound, 503 under the bound's own
+        /// code, and selects no worker. With the wait outside the bound
+        /// the gateway's own engine would place it on the followed worker.
         ///
         /// The controller is served on a thread of its own, which the case
-        /// holds still while it asks. A turn refused in less than the wait
-        /// was refused at the stage's entry, its thread kept from the
-        /// entry for longer than the bound: the case asks again.
+        /// holds still while it asks. A turn refused in less than a quarter
+        /// of the wait was refused at the stage's entry, or with little of
+        /// its bound left: the case asks again.
         #[tokio::test]
         async fn a_request_the_controllers_wait_carries_past_the_queue_bound_is_refused() {
             const URL: &str = "grpc://127.0.0.1:8395";
@@ -6774,8 +6786,8 @@ mod tests {
         /// The wait counts against the queue bound for a first attempt
         /// pinned to a wire too. The controller is told a worker on the
         /// adapter's wire and hangs. A request that names an adapter is
-        /// asked of it as any other: it waits the whole wait, and the
-        /// stage refuses it past the bound, under the bound's own code. A
+        /// asked of it as any other: it waits until the bound ends, and
+        /// the stage refuses it there, under the bound's own code. A
         /// stage that asked nobody for it would place it on the followed
         /// worker at once.
         #[tokio::test]
@@ -6797,52 +6809,14 @@ mod tests {
             tell: impl FnOnce(&Objects<Members>, &Arc<MemoryStore>),
             body: &serde_json::Value,
         ) {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("the controller's runtime");
-            let its_thread = runtime.handle().clone();
-            let (bound, told) = oneshot::channel();
-            let (stop, stopped) = oneshot::channel::<()>();
-            let serving = std::thread::spawn(move || {
-                runtime.block_on(async {
-                    let (controller, _spec) = controller_with_a_spec().await;
-                    let address = controller
-                        .addresses()
-                        .of(Scope::Gateway)
-                        .expect("the gateway scope is mounted");
-                    let parts = (
-                        address,
-                        controller.readiness(),
-                        controller.store(),
-                        controller.workers(),
-                    );
-                    assert!(
-                        bound.send(parts).is_ok(),
-                        "the case waits for the controller"
-                    );
-                    let served = controller.serve(async {
-                        let _ = stopped.await;
-                    });
-                    served.await.expect("the controller stops clean");
-                });
-            });
-            let (address, mut readiness, store, holder) =
-                told.await.expect("the controller is bound");
-            assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
-            tell(&holder, &store);
-            let app = gateway_following(address, url).await;
+            let apart = Apart::serving(PUSHED[1].as_bytes().to_vec()).await;
+            tell(&apart.holder, &apart.store);
+            let app = gateway_following(apart.address, url).await;
             let stage = stage_of(&app).with_queue_timeout(placement::CONTROLLER_WAIT / 2);
 
             // The controller's one thread is held still: its session
             // stands, and it answers nothing until the case lets it go.
-            let (held, holding) = oneshot::channel::<()>();
-            let (let_go, gone) = mpsc::channel::<()>();
-            drop(its_thread.spawn(async move {
-                assert!(held.send(()).is_ok(), "the case waits for the hold");
-                let _ = gone.recv();
-            }));
-            holding.await.expect("the controller's thread is held");
+            let let_go = apart.held().await;
             assert!(link(&app).stands());
 
             let held_past = async {
@@ -6857,7 +6831,7 @@ mod tests {
                         .await
                         .expect_err("a request held past the queue bound is refused");
                     assert!(ctx.state.workers.is_none());
-                    if began.elapsed() >= placement::CONTROLLER_WAIT {
+                    if began.elapsed() >= placement::CONTROLLER_WAIT / 4 {
                         break refused;
                     }
                 }
@@ -6872,12 +6846,68 @@ mod tests {
             );
 
             let_go.send(()).expect("the controller's thread waits");
-            stop.send(()).expect("the controller still serves");
-            // Joined off this thread: the gateway's side of the session's
-            // end runs here.
-            let joined = tokio::task::spawn_blocking(move || serving.join());
-            let ended = joined.await.expect("the join is waited for");
-            ended.expect("the controller's thread ends");
+            apart.stopped().await;
+        }
+
+        /// A request that waits on a ticket is refused at its queue bound
+        /// too, with the ticket's wait still left. The controller here
+        /// hangs under a spec that holds the request's band. So the
+        /// request's first ask gets no answer, the request takes a ticket
+        /// of the gateway's own, and it asks again. That ask states the
+        /// ticket, so it waits as long as the ticket has left: a minute
+        /// here. The bound ends inside that wait, and the stage cuts the
+        /// ask there: 503 under the bound's own code, and no worker.
+        ///
+        /// A stage that read the bound behind the ask's wait would answer
+        /// so where the ask ends. The link ends a session whose controller
+        /// went silent one keepalive and one answer's wait behind its last
+        /// frame, and that ask with it. So the case gives the refusal one
+        /// keepalive: half of that time.
+        ///
+        /// The bound is a second, longer than the watch of
+        /// [`until_one_waits`]: the request still waits when the watch
+        /// ends, on its ticket or in the ask that states it.
+        #[tokio::test]
+        async fn a_held_request_past_its_queue_bound_is_refused_with_its_tickets_wait_left() {
+            const URL: &str = "grpc://127.0.0.1:8398";
+            let spec = placement::hold::holding_spec(60_000, false);
+            let pushed = spec.digest().expect("the spec's digest");
+            // The file's reader takes JSON as it takes YAML.
+            let written = serde_json::to_vec(&spec).expect("the spec's text");
+            let apart = Apart::serving(written).await;
+            let (store, holder) = (&apart.store, &apart.holder);
+            tell_over(store, holder, URL, Role::Single, MODEL, WireModes::GRPC);
+            let app = gateway_following(apart.address, URL).await;
+            let engine = app.policy_registry.engine().expect("the engine runs");
+            let taken = || engine.spec().digest() == Some(pushed);
+            until("the controller's spec in force", taken).await;
+            let stage = stage_of(&app).with_queue_timeout(Duration::from_secs(1));
+            let let_go = apart.held().await;
+            assert!(link(&app).stands());
+
+            let turn = || {
+                Box::pin(async {
+                    let accepted = Some(AcceptedAt::clock_now());
+                    let body = serde_json::json!({"model": MODEL, "text": "Hello"});
+                    let mut ctx = prepared_ctx_of(Arc::clone(&app.worker_registry), accepted, body);
+                    ctx.input.model_id = MODEL.to_string();
+                    let answered = stage.execute(&mut ctx).await;
+                    (answered, ctx.state.workers.is_none())
+                })
+            };
+            let (_refused_ahead, held) = until_one_waits(turn).await;
+            let at_the_bound = tokio::time::timeout(KEEPALIVE, held).await;
+            let (refused, unplaced) = at_the_bound.expect("the bound's refusal, in time");
+            let refused = refused.expect_err("a request held past the queue bound is refused");
+            assert!(unplaced);
+            assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                error::extract_error_code_from_response(&refused),
+                SELECTION_QUEUE_TIMEOUT_ERROR_CODE
+            );
+
+            let_go.send(()).expect("the controller's thread waits");
+            apart.stopped().await;
         }
 
         /// The stock pair spec of two round robins: what the controller of

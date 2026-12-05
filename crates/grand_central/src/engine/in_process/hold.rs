@@ -523,14 +523,12 @@ fn filed<'m>(
         tickets::Admitted::Held {
             id,
             max_wait_micros,
+            filed,
         } => {
-            // The ticket the request states was counted where it was
-            // issued: this one, or one its host minted itself.
-            let counted = match asker.ticket {
-                None => true,
-                Some(stated) => stated != id && !hosts_own(&asked, stated),
-            };
-            if counted {
+            // A held request is counted where the file files its ticket,
+            // under whatever number: its own ticket that waits on was
+            // counted there, and one its host minted itself at that mint.
+            if filed && first_answer(&asked, asker.ticket) {
                 lines.count(facts.priority, Judged::Held);
             }
             Step::Answer(Decision::Queue(Queue {

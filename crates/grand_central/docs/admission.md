@@ -72,7 +72,7 @@ flowchart TD
 | Part | On main | Missing |
 |---|---|---|
 | The third answer | `Decision::Queue` carries a ticket and its longest wait. The engine over worker lists issues one, keeps the order and gives each its turn. An SMG gateway holds the request meanwhile. | Nothing more. |
-| The wire | A decision carries a queue ticket, an ask its request's ticket, and `Released` gives one up. A controller tells each turn. The library's call holds on that ticket. | A new leader that keeps an older leader's order. |
+| The wire | A decision carries a queue ticket, an ask its request's ticket, and `Released` gives one up. A controller tells each turn. The library's call holds on that ticket. | Nothing more. |
 | The spec's block | The `admissions` section lists each admission with its pressure lines, and a binding names one. `log-only` runs in every kind of host. `enforce` runs in a host that holds requests. | Nothing more. |
 | The class | A request states a priority band, and `match.priority` reads it. The standalone service states bands. The SMG gateway states one, with its priority scheduler on or off. | Nothing more. |
 | Pressure | A worker's load report, named signals, a report's longest age and a latched overload verdict. `has-room` judges one worker. A controller's regime frame sums a model's workers. | The reports' feed in a host that does not spawn the engine's task. |
@@ -1086,9 +1086,6 @@ For those bands that changes the design's decision 6, which lets a gateway decid
 
 - The longest wait runs on the gateway's clock, from the request's first decision.
   Requests outside the held bands are placed by the gateway's own engine, as today.
-
-- **Not built yet: a new leader that keeps an older leader's order.**
-  A gateway asks the new leader with its ticket, and that leader judges the request as a new arrival.
 
 **With no controller, each gateway holds alone.**
 A fleet of several gateways that each run the spec pays three things:

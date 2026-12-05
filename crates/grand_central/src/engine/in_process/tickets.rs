@@ -306,6 +306,15 @@ pub(super) const fn unanswered(id: u64) -> bool {
     id & both == both
 }
 
+/// Whether an older leader minted the number `id`, as the leader that
+/// mints under `word` reads it: a term of 1 or more stands over the
+/// number's count, under that leader's own. A host's own word is no
+/// leader's, and a number that bears the bit of a gateway's own ids is
+/// over every term.
+const fn of_an_older_term(id: u64, word: u64) -> bool {
+    word & LeaseId::OWN == 0 && id >> LeaseId::MINTED_UNDER != 0 && id < word
+}
+
 /// What the file answers a request of a held band.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Admitted {
@@ -333,6 +342,12 @@ pub(crate) enum Admitted {
         id: u64,
         /// The longest wait left to it, in microseconds.
         max_wait_micros: u32,
+        /// Whether the file filed the ticket at this ask: a new arrival's,
+        /// under a number of its own or one an older leader minted. The
+        /// hold counts a held request by this word. `false` for the
+        /// request's own ticket, which waits on and was counted where it
+        /// was filed.
+        filed: bool,
     },
     /// The admission holds its `queue_size` tickets.
     Full {
@@ -832,6 +847,16 @@ impl Tickets {
     /// ([`Asked::holds`]) is refused where it would take a ticket, as at
     /// the cap.
     ///
+    /// Under a controller a new arrival may state a ticket that an older
+    /// leader minted ([`of_an_older_term`]), of which this file holds no
+    /// ticket. It keeps that number: where it waits it is filed under
+    /// it, so it stands in its band ahead of every ticket this leader
+    /// mints, and it passes where it fits and no ticket ahead of that
+    /// number waits. A number of this leader's own term, of a later one,
+    /// or of a gateway's own ids is kept by no leader. Neither is a number
+    /// this file holds a ticket under: a ticket that leaves the file at
+    /// the ask gives up its number, and its request takes a new one.
+    ///
     /// A request decided under an earlier document than the file last
     /// heard put in force is that document's alone: it passes with
     /// nothing booked, takes no ticket, and no ticket on file is its own.
@@ -841,7 +866,9 @@ impl Tickets {
     /// host minted itself: that request was counted there. A pass at
     /// the stated ticket's turn is the ticket's, which was counted where
     /// it was issued. So is the pass of an earlier document's request
-    /// that states a ticket.
+    /// that states a ticket. A ticket's answer says whether the file
+    /// filed it at this ask ([`Admitted::Held`]): the hold counts a held
+    /// request there, under a number it kept as under a new one.
     ///
     /// Out of line: a request that fits with no lock runs none of it, and
     /// its step holds none of this body.
@@ -868,12 +895,18 @@ impl Tickets {
             let named = *ticket.admission == *asked.admission;
             theirs.then_some((id, plan, named, ticket.waiter.deadline, ticket.stands))
         });
+        // The number the request keeps as a new arrival: one an older
+        // leader minted, of which this file holds no ticket.
+        let older = |id: &u64| of_an_older_term(*id, asked.minted_under);
+        let kept = asked.ticket.filter(older);
+        let kept = kept.filter(|id| !file.tickets.contains_key(id));
         match stated {
             Some((id, true, true, deadline, Stands::Waiting)) => {
                 let left = deadline.saturating_duration_since(now);
                 return Admitted::Held {
                     id,
                     max_wait_micros: u32::try_from(left.as_micros()).unwrap_or(u32::MAX),
+                    filed: false,
                 };
             }
             // Its own at its turn, or a ticket that is not its own.
@@ -923,7 +956,12 @@ impl Tickets {
             .and_then(|held| held.orders.get(asked.model))
             .and_then(BTreeSet::first)
             .copied();
-        let ahead = first.is_some_and(|(Reverse(band), _)| band >= asked.band);
+        // A kept number stands where its order has it: behind a higher
+        // band, and behind an older number of its own.
+        let ahead = first.is_some_and(|(Reverse(band), id)| match kept {
+            Some(kept) => (Reverse(band), id) < (Reverse(asked.band), kept),
+            None => band >= asked.band,
+        });
         // The word first: a report that opens room behind the test below
         // reads it and wakes the order.
         room.waits(true);
@@ -942,8 +980,10 @@ impl Tickets {
                 Admitted::Full { retry_after_secs }
             };
         }
-        file.issued += 1;
-        let id = number(asked.minted_under, file.issued);
+        let id = kept.unwrap_or_else(|| {
+            file.issued += 1;
+            number(asked.minted_under, file.issued)
+        });
         let admission = match file.held.get_key_value(asked.admission) {
             Some((admission, _)) => Arc::clone(admission),
             None => Arc::from(asked.admission),
@@ -986,6 +1026,7 @@ impl Tickets {
         Admitted::Held {
             id,
             max_wait_micros: u32::try_from(wait.as_micros()).unwrap_or(u32::MAX),
+            filed: true,
         }
     }
 
