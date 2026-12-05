@@ -1023,10 +1023,14 @@ impl MemoryStore {
     /// count. One thing built new does not start empty: a count of sends
     /// under settings that no standing count has. It takes a copy of the
     /// sends that generation's counts hold, before the publication
-    /// ([`Engine::succeed`](crate::engine::Engine::succeed)). A build
-    /// without the `in-process` feature keeps no count: one built new
-    /// takes over the standing generation's count under the same
-    /// settings, or else such a copy. The take-over is a step of the
+    /// ([`Engine::succeed`](crate::engine::Engine::succeed)). One such
+    /// count takes no copy, where both generations state an admission's
+    /// line: a line's count under another report delay goes on with a
+    /// standing count that the generation leaves behind, and reads that
+    /// count's entries by its own delay. A build without the
+    /// `in-process` feature keeps no count: one built new takes over
+    /// the standing generation's count under the same settings, or
+    /// else such a copy. The take-over is a step of the
     /// call that puts the generation in place of the standing one, under
     /// the workers lock and the load lock. A copy takes as long as the
     /// sends it copies, and a taker of the load lock alone waits for it

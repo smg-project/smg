@@ -1365,6 +1365,9 @@ A stage built again under another name is no such stage: the check refuses its d
 A count of sends stands where the standing document holds one under the same settings, whether a profile that reads it is kept or not.
 A profile built new reads that count, and a send is counted once, whichever of the two engines is told it.
 A count under settings that no standing count has is built new, and takes a copy of the sends the standing counts hold (`Engine::succeed`).
+One count is the exception, where both documents state an admission's line: a line's count under another report delay.
+Under no time limit it goes on with a standing count that the push leaves behind, one under no time limit that counts each send whole.
+It reads that count's entries by its own delay (`Engine::keep_from`).
 Profiles whose stages read a count under the same `sent_ttl_ms` and `sent_report_delay_ms` read one count.
 A document that states neither, as the one built from the routing settings does, puts them all under one.
 

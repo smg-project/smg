@@ -976,6 +976,12 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 - It shares none.
   It takes a copy of the sends the standing tallies hold: for each rank of a worker, those of the tally that holds the most.
 
+- One tally is the exception, where both specs state an admission's line: a line's tally under another `sent_report_delay_ms`.
+  Under no `sent_ttl_ms` it goes on with a standing tally that the push leaves behind.
+
+- That standing tally has no time limit and no `spill.uncached_credit`.
+  The line's tally shares its entries and reads them by its own delay ([the admission step](admission.md)).
+
 - So a changed `sent_ttl_ms` applies from the next read.
 
 - A send that every standing tally has released is in no copy.
@@ -1099,6 +1105,7 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
   A profile built new reads that tally, and a send is counted once, whichever of the two specs it is told under.
 
 - A tally under settings that no standing tally has is built new, and takes a copy as [Sends across specs](#sends-across-specs) says.
+  That section names one exception: a line's tally under another `sent_report_delay_ms` can go on with a standing tally.
 
 - Profiles under the same `sent_ttl_ms` and `sent_report_delay_ms` read one tally.
   A spec that states neither puts them all under one.

@@ -8723,12 +8723,13 @@ impl Engine {
     ///
     /// The apply of an engine in its host's process keeps first
     /// (`Engine::keep_from`): a count under the settings of a standing
-    /// count is that count itself, and takes nothing over here. A
-    /// count that takes a copy there takes it once more as the
-    /// apply's last step, under a document whose admission states a
-    /// line: what the standing engine was told between the two is in
-    /// the copy then, and the limits above stand for a word told
-    /// behind that step.
+    /// count is that count itself, and takes nothing over here. So is
+    /// a line's count that went on with a standing count under another
+    /// report delay. A count that takes a copy there takes it once
+    /// more as the apply's last step, under a document whose admission
+    /// states a line: what the standing engine was told between the
+    /// two is in the copy then, and the limits above stand for a word
+    /// told behind that step.
     pub fn succeed(&self, standing: &Engine) {
         self.succeed_counts(standing);
         #[cfg(feature = "in-process")]
