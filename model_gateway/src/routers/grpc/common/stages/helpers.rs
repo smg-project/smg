@@ -377,7 +377,8 @@ impl IdStamp {
 /// before the first worker's defaults are applied. Retry re-application
 /// restores the masked fields from this baseline first, so attempt N's
 /// effective params are exactly (request values) + (worker N's defaults) —
-/// never contaminated by a previous attempt's worker.
+/// never contaminated by a previous attempt's worker. Only the masked
+/// fields are captured; every other entry stays at its default.
 #[derive(Clone)]
 pub(crate) enum SamplingBaseline {
     Sglang(sglang_proto::SamplingParams),
@@ -388,12 +389,32 @@ pub(crate) enum SamplingBaseline {
 
 impl SamplingBaseline {
     fn capture(request: &ProtoGenerateRequest) -> Option<Self> {
+        // The fields `restore_masked` reads and no more: a whole clone would
+        // copy the stop strings, the logit bias and the constraint text.
+        macro_rules! masked_fields {
+            ($params:expr, $proto:ident) => {
+                $params.as_ref().map(|params| $proto::SamplingParams {
+                    temperature: params.temperature,
+                    top_p: params.top_p,
+                    top_k: params.top_k,
+                    min_p: params.min_p,
+                    repetition_penalty: params.repetition_penalty,
+                    ..Default::default()
+                })
+            };
+        }
         match request {
-            ProtoGenerateRequest::Sglang(req) => req.sampling_params.clone().map(Self::Sglang),
-            ProtoGenerateRequest::Vllm(req) => req.sampling_params.clone().map(Self::Vllm),
-            ProtoGenerateRequest::Mlx(req) => req.sampling_params.clone().map(Self::Mlx),
+            ProtoGenerateRequest::Sglang(req) => {
+                masked_fields!(req.sampling_params, sglang_proto).map(Self::Sglang)
+            }
+            ProtoGenerateRequest::Vllm(req) => {
+                masked_fields!(req.sampling_params, vllm_proto).map(Self::Vllm)
+            }
+            ProtoGenerateRequest::Mlx(req) => {
+                masked_fields!(req.sampling_params, mlx_proto).map(Self::Mlx)
+            }
             ProtoGenerateRequest::TokenSpeed(req) => {
-                req.sampling_params.clone().map(Self::TokenSpeed)
+                masked_fields!(req.sampling_params, tokenspeed_proto).map(Self::TokenSpeed)
             }
             ProtoGenerateRequest::Trtllm(_) => None,
         }
