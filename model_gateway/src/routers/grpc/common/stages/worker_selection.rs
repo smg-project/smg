@@ -39,8 +39,9 @@ use crate::{
     middleware::{tenant_resolution::AcceptedAt, SHED_RETRY_AFTER_SECS},
     observability::metrics::{metrics_labels, Metrics},
     policies::{
-        hash_ring::HashRing, policy_reads_hash_ring, CacheNamespace, LoadBalancingPolicy,
-        PolicyRegistry, SelectWorkerInfo, Side, WorkerRole,
+        hash_ring::HashRing, policy_reads_hash_ring, with_prefill_image_prefix, CacheNamespace,
+        LoadBalancingPolicy, PolicyRegistry, PrefillImagePrefix, SelectWorkerInfo, Side,
+        WorkerRole,
     },
     routers::{
         common::{
@@ -609,9 +610,14 @@ impl<'a> SelectionInputs<'a> {
     /// controller ([`WorkerSelectionStage::keeps_the_id_for_a_decode_call`]).
     /// That call is made for a body that states a `rid` no key derives
     /// from, and for no other request.
-    fn snapshot(&self, asked_again: impl FnOnce() -> bool) -> RoutingSnapshot {
+    fn snapshot(
+        &self,
+        asked_again: impl FnOnce() -> bool,
+        prefill_image_prefix: Option<PrefillImagePrefix>,
+    ) -> RoutingSnapshot {
         RoutingSnapshot {
             context_requirements: self.context_requirements,
+            prefill_image_prefix,
             routing_text: self
                 .keep_text
                 .then(|| self.text.map(str::to_string))
@@ -680,8 +686,19 @@ impl WorkerSelectionStage {
             .policy_registry
             .sticky_key(inputs.headers, inputs.rid_key.as_deref())
             .map(str::to_string);
-        ctx.state.routing_snapshot =
-            Some(inputs.snapshot(|| self.keeps_the_id_for_a_decode_call()));
+        ctx.state.routing_snapshot = Some(
+            inputs.snapshot(
+                || self.keeps_the_id_for_a_decode_call(),
+                inputs
+                    .intermediate
+                    .filter(|_| {
+                        self.mode == WorkerSelectionMode::PrefillDecode
+                            && self.policy_registry.engine().is_none()
+                            && self.policy_registry.get_prefill_policy().name() == "cache_aware"
+                    })
+                    .and_then(|media| multimodal::prefill_image_prefix(inputs.ids, media)),
+            ),
+        );
 
         // The mode's pick runs here and not in a future of its own: the
         // regular mode awaits its controller's answer alone, where it asks.
@@ -880,6 +897,10 @@ impl WorkerSelectionStage {
                                 wire,
                                 media,
                                 inputs.demand,
+                                ctx.state
+                                    .routing_snapshot
+                                    .as_ref()
+                                    .and_then(|routing| routing.prefill_image_prefix.as_ref()),
                                 // A first selection states the budget its
                                 // demand holds, and the request's caller.
                                 // The call is lent: the loop keeps the one
@@ -1275,6 +1296,7 @@ impl WorkerSelectionStage {
                         .with_refs_stripped_decode(media.refs_stripped_decode)
                         .with_context(context_requirements)
                         .with_partition(partition),
+                        ctx.routing.prefill_image_prefix.as_ref(),
                         restated,
                     )
                     .await?;
@@ -1601,6 +1623,7 @@ impl WorkerSelectionStage {
         wire: Option<WireConstraint>,
         media: MediaDemands,
         demand: PairDemands,
+        prefill_image_prefix: Option<&PrefillImagePrefix>,
         restated: impl Fn() -> placement::Stated + Send + Copy,
     ) -> Result<(AdmittedPdPair, PrefillAhead), Response> {
         // Who decides is read ahead of the admission and held to its end:
@@ -1634,7 +1657,9 @@ impl WorkerSelectionStage {
                     Some((answer, stated)) => stage.placed_pd_pair_asked(
                         model, inputs, *wire, capacity, *demand, stated, answer,
                     ),
-                    None => stage.placed_pd_pair(model, inputs, *wire, capacity, *demand, restated),
+                    None => with_prefill_image_prefix(prefill_image_prefix, || {
+                        stage.placed_pd_pair(model, inputs, *wire, capacity, *demand, restated)
+                    }),
                 }
             },
             // The prefill's worker goes on behind its load, and what its
@@ -5189,6 +5214,7 @@ mod tests {
                 None,
                 MediaDemands::NONE,
                 PairDemands::default(),
+                None,
                 placement::Stated::nothing,
             )
             .await
@@ -5250,6 +5276,7 @@ mod tests {
                         None,
                         MediaDemands::NONE,
                         PairDemands::default(),
+                        None,
                         placement::Stated::nothing,
                     )
                     .await
@@ -5316,6 +5343,7 @@ mod tests {
                 None,
                 MediaDemands::NONE,
                 PairDemands::default(),
+                None,
                 placement::Stated::nothing,
             )
             .await
@@ -9044,6 +9072,7 @@ mod tests {
             caller: None,
             rate_limit_cell: None,
             routing: RoutingSnapshot {
+                prefill_image_prefix: None,
                 context_requirements: ContextRequirements::default(),
                 routing_text: None,
                 rid: None,
@@ -19050,7 +19079,7 @@ mod tests {
             (
                 inputs.demand.refs_stripped_decode,
                 inputs.media.refs_stripped_decode,
-                inputs.snapshot(|| false).language_model_reads_grids,
+                inputs.snapshot(|| false, None).language_model_reads_grids,
             )
         };
         assert_eq!(gathered(&pd), (true, true, false));
