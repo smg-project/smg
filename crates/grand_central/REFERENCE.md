@@ -136,7 +136,8 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The engine's placing calls take the estimate, so a host that asks by them takes the field on a `single` binding: `StageRegistry::asking_by_placing_calls`.
   Every other host refuses the field, the standalone service among them: no frame carries an estimate.
   A `pd-pair` and an `epd` binding are refused it.
-  So is a binding beside an admission under `enforce` that states a line, and one beside `override: allowed`, where one request can take both.
+  So is a binding beside `override: allowed`, where one request can take both.
+  The field stands beside an admission that holds requests: a ticket keeps the depth its request's estimate read, and the call at the ticket's turn matches by it.
   The estimate reads the model's index of cache events alone.
   It reads no record of sent prefixes and no tree a host lends, and under a lent placement map it reads the whole prompt.
   The policy spec's page has [the field](docs/policy-spec.md#the-estimated-uncached-tokens).

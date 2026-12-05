@@ -16,13 +16,12 @@ use self::{
     profile::{accounting_of, check_own_rings, check_profile},
 };
 use super::{
-    selector, Admission, Assignment, BindingAdmission, BindingSpec, Bounds, CanarySpec, HashDepth,
-    HashDepths, HeaderMatch, IndexKind, IndexSpec, KeySourceSpec, NamedPlugin, Needs, OverloadSpec,
-    Override, PlanName, PluginFailure, PolicySpec, ProfileSpec, RoutingKeySpec, SessionsSpec,
-    ShadowSpec, SignalSpec, SpecError, ViewSpec, API_VERSION, DENIED_HEADERS, DENIED_KEY_HEADERS,
-    KEY_BYTES, MAX_BLOCK_HASHES, MAX_CLIENT_SOURCES, MAX_ENGINES, MAX_HEADERS, MAX_KEY_BYTES,
-    MAX_KEY_SOURCES, MAX_LABELS, MAX_SIGNALS, MAX_SIGNAL_NAME, MAX_SIGNAL_UNIT, MAX_ZONES, SIDES,
-    STOCK,
+    selector, Admission, Assignment, BindingSpec, Bounds, CanarySpec, HashDepth, HashDepths,
+    HeaderMatch, IndexKind, IndexSpec, KeySourceSpec, NamedPlugin, Needs, OverloadSpec, Override,
+    PlanName, PluginFailure, PolicySpec, ProfileSpec, RoutingKeySpec, SessionsSpec, ShadowSpec,
+    SignalSpec, SpecError, ViewSpec, API_VERSION, DENIED_HEADERS, DENIED_KEY_HEADERS, KEY_BYTES,
+    MAX_BLOCK_HASHES, MAX_CLIENT_SOURCES, MAX_ENGINES, MAX_HEADERS, MAX_KEY_BYTES, MAX_KEY_SOURCES,
+    MAX_LABELS, MAX_SIGNALS, MAX_SIGNAL_NAME, MAX_SIGNAL_UNIT, MAX_ZONES, SIDES, STOCK,
 };
 use crate::{
     document::routing_key::{KeySources, ISSUED_BYTES},
@@ -1539,11 +1538,9 @@ fn check_keys_alike(
 }
 
 /// What this build lacks where a binding that matches by a request's
-/// estimated uncached tokens stands beside what brings a request to a
-/// second lookup of its binding ([`check_beside_an_estimate`]), as a
-/// refusal prints it behind the path of the match's field.
-const ESTIMATE_BESIDE_A_HOLD: &str =
-    "a match by a request's estimated uncached tokens beside an admission that holds requests";
+/// estimated uncached tokens stands beside a binding that lets a request
+/// name its profile ([`check_beside_an_estimate`]), as a refusal prints it
+/// behind the path of the match's field.
 const ESTIMATE_BESIDE_A_NAMED_PROFILE: &str =
     "a match by a request's estimated uncached tokens beside a binding that lets a request name its profile";
 
@@ -1551,52 +1548,38 @@ const ESTIMATE_BESIDE_A_NAMED_PROFILE: &str =
 /// (`match.uncached_tokens`) to bindings that find a request once. The
 /// estimate is one number a request, taken where the request's making
 /// first states it, and the request's own first send moves the record it
-/// is read of. Two things bring a request to a second lookup of its
-/// binding, which holds no number of the first yet:
-///
-/// - An admission that holds requests: on, under `enforce`, with a line.
-///   A held request is asked again at its ticket's turn, by a call of its
-///   own.
-/// - A binding that lets a request name its profile (`override: allowed`).
-///   The call that takes a name finds the request's binding ahead of its
-///   placing, by a making of its own.
+/// is read of. A binding that lets a request name its profile
+/// (`override: allowed`) brings a request to a second lookup of its
+/// binding, which holds no number of the first yet: the call that takes a
+/// name finds the request's binding ahead of its placing, by a making of
+/// its own.
 ///
 /// So the field is refused, as not in this build and by its own path,
-/// where its binding states one of the two itself, and where one request
-/// can be taken by it and by a binding that does
+/// where its binding says that word itself, and where one request can be
+/// taken by it and by a binding that does
 /// ([`BesideAPair::share_a_request`]). `specs` are the document's bindings
 /// and `asked` what each asks of a request, place for place.
+///
+/// An admission that holds requests stands beside the field. A held
+/// request is asked again at its ticket's turn, by a call of its own, and
+/// that call states the number its ticket keeps of the first: the engine's
+/// file of tickets holds it from the ticket's issue to its end.
 fn check_beside_an_estimate(
     specs: &[BindingSpec],
     beside: &BesideAPair<'_>,
     asked: &[RequestMatch],
-    admissions: &BTreeMap<String, Admission>,
 ) -> Result<(), SpecError> {
-    let holds = |binding: &BindingSpec| match &binding.admission {
-        Some(BindingAdmission::Named(name)) => admissions
-            .get(name)
-            .is_some_and(|admission| admission.holds() && !admission.lines.is_empty()),
-        _ => false,
-    };
-    let lacks = |binding: &BindingSpec| {
-        if holds(binding) {
-            Some(ESTIMATE_BESIDE_A_HOLD)
-        } else if binding.profile_override == Override::Allowed {
-            Some(ESTIMATE_BESIDE_A_NAMED_PROFILE)
-        } else {
-            None
-        }
-    };
+    let names = |other: usize| specs[other].profile_override == Override::Allowed;
     for (at, asks) in asked.iter().enumerate() {
         if asks.uncached.is_none() {
             continue;
         }
         let shares =
             |other: usize| other == at || beside.share_a_request(other.min(at), other.max(at));
-        let lacking = |other: usize| lacks(&specs[other]).filter(|_| shares(other));
-        if let Some(what) = (0..specs.len()).find_map(lacking) {
+        if (0..specs.len()).any(|other| names(other) && shares(other)) {
             let path = At::new(format!("bindings[{at}]")).sub("match");
             let path = path.field("uncached_tokens");
+            let what = ESTIMATE_BESIDE_A_NAMED_PROFILE;
             return Err(SpecError::NotInBuild { path, what });
         }
     }
@@ -2779,7 +2762,7 @@ impl PolicySpec {
             if !catalog.keys_by_binding() {
                 check_keys_alike(&self.view, &self.bindings, &beside)?;
             }
-            check_beside_an_estimate(&self.bindings, &beside, &asked, &self.admissions)?;
+            check_beside_an_estimate(&self.bindings, &beside, &asked)?;
         }
         check_admissions_alike(
             &self.bindings,

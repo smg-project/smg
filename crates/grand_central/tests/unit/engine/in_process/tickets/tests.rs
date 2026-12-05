@@ -20,6 +20,7 @@ use crate::{
     tracking::lease::{LeaseId, ReleaseReason},
 };
 
+mod estimate;
 mod turned;
 
 const ADMISSION: &str = "batch";
@@ -217,6 +218,7 @@ fn asked(band: i32, seed: u64) -> Asked<'static> {
         minted_under: LeaseId::OWN,
         holds: true,
         gateway: GatewayId::LOCAL,
+        held_blocks: 0,
     }
 }
 

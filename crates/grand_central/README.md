@@ -260,7 +260,7 @@ It still calls the policy spec "the policy document".
 
 - A match on a request's estimated uncached tokens (`match.uncached_tokens`) under a standalone service, or on a `pd-pair` or an `epd` binding.
 
-- A match on that estimate beside an admission that holds requests, or beside `override: allowed`.
+- A match on that estimate beside `override: allowed`.
 
 - A match on a prompt size, estimated uncached tokens, a header, a tenant or a priority beside a target source in a routing key.
 

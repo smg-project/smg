@@ -759,6 +759,13 @@ Every other `chat-` request uses `warm`: a short prompt, and a long one that a w
   Every decision of that call reads the same number.
   A retry is a new call and takes a new estimate.
 
+- A request that an admission holds keeps the depth its estimate read with its ticket: the blocks of its prompt that a worker held.
+  The call that places it at its ticket's turn estimates it from that depth, by the model's block size then, and looks no holder up.
+
+- What the index learned while a held request waited moves it to no other binding.
+  A ticket issued under a spec with no such match keeps the depth zero.
+  Where a spec pushed while it waits states the field, its request's estimate at its turn is the whole prompt.
+
 - The estimate reads no deeper than `view.max_block_hashes` blocks of a prompt: 256 by default.
   What a worker holds past that depth counts as uncached, so a longer warm prompt reads as nearly whole.
 
@@ -779,7 +786,6 @@ The validator refuses it by its own path, `bindings[N].match.uncached_tokens`, b
 | Beside the field | Why |
 |---|---|
 | The `pd-pair` or the `epd` plan, on its own binding. | A pair's later decode is decided in a second call, which holds no number of the first. |
-| An admission under `mode: enforce` that states a line, on its binding or on one the same request can take. | A held request is decided again at its turn. |
 | `override: allowed`, on its binding or on one the same request can take. | The name's lookup finds the request's binding a second time. |
 
 The estimate reads the index of cache events alone in this build.

@@ -627,6 +627,10 @@ fn filed<'m>(
         minted_under: asker.minted_under,
         holds: asker.holds,
         gateway: asker.gateway,
+        // The count of the call's one estimate, which a ticket the request
+        // takes keeps for the ask at its turn: zero under a document that
+        // matches by no estimate, and for a request no placing call made.
+        held_blocks: facts.held_blocks,
     };
     let trace = Trace {
         seed: facts.seed,

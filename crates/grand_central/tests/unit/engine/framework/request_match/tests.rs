@@ -380,17 +380,20 @@ fn a_match_by_the_estimate_is_refused_where_no_estimate_is_taken() {
 }
 
 /// One estimate stands for a request, taken at its first statement. So a
-/// match by it is refused, by the field's own path, beside whatever finds
-/// the request's binding a second time: an admission that may hold the
-/// request, whose ticket is decided again at its turn, and a binding that
-/// lets the request name its profile, whose name is looked up ahead of
-/// the decision. Each is refused on the estimate's own binding and on any
-/// binding a request of it can take. An admission that holds nothing
-/// stands beside the match, and so does either on a binding of a model
-/// the estimate's binding takes no request of.
+/// match by it is refused, by the field's own path, beside a binding that
+/// lets the request name its profile: the name is looked up ahead of the
+/// decision, by a second finding of the request's binding that holds no
+/// number of the first. It is refused on the estimate's own binding and
+/// on any binding a request of it can take, and stands beside such a
+/// binding of a model the estimate's binding takes no request of.
+///
+/// An admission that may hold the request stands beside the match, under
+/// `enforce` as under `log-only`, on the estimate's own binding and on a
+/// later one of its model: the ask at a ticket's turn states the number
+/// its ticket keeps of the first.
 #[cfg(feature = "in-process")]
 #[test]
-fn a_match_by_the_estimate_is_refused_beside_a_second_finding_of_its_binding() {
+fn a_match_by_the_estimate_stands_beside_a_hold_and_not_beside_a_named_profile() {
     let catalog = estimating()
         .naming_profiles()
         .stating_priorities()
@@ -411,31 +414,24 @@ fn a_match_by_the_estimate_is_refused_beside_a_second_finding_of_its_binding() {
     };
     let (enforce, log_only) = (r#""mode":"enforce","#, "");
     let estimated = r#"{"match":{"model":"m","uncached_tokens":{"min":1}},"profile":"first"}"#;
-    let hold =
-        "a match by a request's estimated uncached tokens beside an admission that holds requests";
     let named = "a match by a request's estimated uncached tokens beside a binding that lets a request name its profile";
     let refused = |what: &'static str| Some((estimate_field(0), what));
 
-    // An admission under `enforce`: on a later binding of the model, and
-    // on the estimate's own.
+    // An admission with a line, which holds requests under `enforce` and
+    // none under `log-only`: on a later binding of the model, and on the
+    // estimate's own.
     let held = format!(
         r#"{estimated},{{"match":{{"model":"m"}},"profile":"second","admission":"batch"}}"#
     );
-    assert_eq!(lacks(enforce, &held), refused(hold));
     let own = r#"{"match":{"model":"m","uncached_tokens":{"min":1}},"profile":"first",
         "admission":"batch"},{"match":{"model":"m"},"profile":"second"}"#;
-    assert_eq!(lacks(enforce, own), refused(hold));
-    // The same admission under `log-only` holds no request.
-    assert_eq!(lacks(log_only, &held), None);
-    assert_eq!(lacks(log_only, own), None);
-    // Under `enforce` on a binding of another model.
-    let apart = format!(
-        r#"{estimated},{{"match":{{"model":"m"}},"profile":"second"}},
-           {{"match":{{"model":"other"}},"profile":"second","admission":"batch"}}"#
-    );
-    assert_eq!(lacks(enforce, &apart), None);
+    for mode in [enforce, log_only] {
+        assert_eq!(lacks(mode, &held), None, "{mode}");
+        assert_eq!(lacks(mode, own), None, "{mode}");
+    }
 
-    // A binding that says `override: allowed`: the same three places.
+    // A binding that says `override: allowed`: on a later binding of the
+    // model, on the estimate's own, and on one of another model.
     let naming = format!(
         r#"{estimated},{{"match":{{"model":"m"}},"profile":"second","override":"allowed"}}"#
     );
@@ -448,6 +444,12 @@ fn a_match_by_the_estimate_is_refused_beside_a_second_finding_of_its_binding() {
            {{"match":{{"model":"other"}},"profile":"second","override":"allowed"}}"#
     );
     assert_eq!(lacks(log_only, &apart), None);
+    // The word refuses beside an admission that holds requests too.
+    let both = format!(
+        r#"{estimated},{{"match":{{"model":"m"}},"profile":"second","override":"allowed",
+           "admission":"batch"}}"#
+    );
+    assert_eq!(lacks(enforce, &both), refused(named));
 }
 
 /// A binding that states `match.tenant` takes the requests of that tenant

@@ -1766,7 +1766,8 @@ Pieces 8 to 14 are proposed with their sections, and piece 11 is built in part.
 
     Built so far: the fact, the field and its lookup of the depth in the model's index of cache events, for a binding of the `single` plan.
     So is the WARN of a read depth of 256 hashes or fewer.
-    In this build the validator refuses the field under the `pd-pair` and the `epd` plan, beside an `enforce` admission that states a line, and beside `override: allowed`.
+    The field stands beside an `enforce` admission that states a line: a ticket keeps the depth that its request's lookup read, and the call at its turn matches by it.
+    In this build the validator refuses the field under the `pd-pair` and the `epd` plan, and beside `override: allowed`.
     A controller refuses a spec that states it, until piece 13.
 
 12. **A line's new term**, with a request's part by the estimate and its bench cells.
