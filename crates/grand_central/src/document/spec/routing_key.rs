@@ -680,5 +680,5 @@ fn strip_suffix(key: &str, tag: u8) -> &str {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/document/routing_key/tests.rs"]
+#[path = "../../../tests/unit/document/spec/routing_key/tests.rs"]
 mod tests;
