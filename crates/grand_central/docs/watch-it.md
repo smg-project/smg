@@ -81,7 +81,7 @@ These are new with Grand Central:
 | `smg_policy_admission_*` | What a spec's admissions count: [the metrics page](metrics.md#admissions) has the eight families. |
 
 Most of the gateway's other series keep their names, such as `smg_worker_selection_total{policy}` and `smg_cache_aware_match_ratio`.
-Under a spec of your own, `smg_worker_selection_total` is counted under the profile's name.
+Under a spec of your own, `smg_worker_selection_total` counts a request under its profile's name, or under `controller` where a controller placed it; [the metrics page](metrics.md#the-selections-policy-label) has the other cases.
 `smg_manual_policy_cache_entries` counts the keys in the session table, where `sessions` rules of any kind pin each routing key to a worker.
 The four `smg_*_policy_branch_total` series and `smg_kv_index_lookup_seconds` are not written under Grand Central.
 [Run Grand Central inside the gateway](run-in-the-gateway.md#what-changes-for-your-metrics) lists all eight families that stop.
