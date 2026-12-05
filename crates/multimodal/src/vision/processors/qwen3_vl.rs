@@ -747,6 +747,69 @@ mod tests {
         assert_eq!(processor.inner.video_max_pixels(), 500000);
     }
 
+    /// A video config that caps the frames bounds each frame as the
+    /// reference video processor does: `max_video_tokens` patches or an even
+    /// share of the budget, at least 1.05 times the least area, times the
+    /// frames. At a ceiling of 64 tokens four frames of 640 x 480 and of
+    /// 320 x 240 come to the reference's 12 x 18 patches; five frames of
+    /// 320 x 240 stay as they are, as there. Without the cap nothing moves.
+    #[test]
+    fn a_video_config_that_caps_the_frames_bounds_each_frame_as_the_reference() {
+        let size = HashMap::from([
+            ("shortest_edge".to_string(), 4096),
+            ("longest_edge".to_string(), 25165824),
+        ]);
+        let capped = PreProcessorConfig {
+            size: Some(size.clone()),
+            extra: HashMap::from([
+                ("cap_pixels_per_frame".to_string(), serde_json::json!(true)),
+                ("max_video_tokens".to_string(), serde_json::json!(64)),
+            ]),
+            ..Default::default()
+        };
+        let processor = Qwen3VLProcessor::from_config_for(&capped, Modality::Video);
+        let resize =
+            |frames, height, width| processor.inner.smart_resize_video(frames, height, width);
+        assert_eq!(resize(4, 480, 640).unwrap(), (192, 288));
+        assert_eq!(resize(4, 240, 320).unwrap(), (192, 288));
+        assert_eq!(resize(5, 240, 320).unwrap(), (256, 320));
+
+        let plain = PreProcessorConfig {
+            size: Some(size),
+            ..Default::default()
+        };
+        let processor = Qwen3VLProcessor::from_config_for(&plain, Modality::Video);
+        assert_eq!(
+            processor.inner.smart_resize_video(4, 480, 640).unwrap(),
+            (480, 640)
+        );
+    }
+
+    /// The cap read from the JSON of a config, on frames the default cap
+    /// binds: a ceiling written as an integral float bounds the frames as
+    /// the integer does, and a ceiling that is null or no token count takes
+    /// the default of 768 tokens, as an unset one does.
+    #[test]
+    fn a_frame_cap_read_from_json_takes_an_integral_float_and_defaults_a_bad_value() {
+        let resize_of = |tokens: &str| {
+            let config = PreProcessorConfig::from_json(&format!(
+                r#"{{"size": {{"shortest_edge": 4096, "longest_edge": 25165824}},
+                    "cap_pixels_per_frame": true, "max_video_tokens": {tokens}}}"#
+            ))
+            .unwrap();
+            Qwen3VLProcessor::from_config_for(&config, Modality::Video)
+                .inner
+                .smart_resize_video(4, 1080, 1920)
+                .unwrap()
+        };
+        assert_eq!(resize_of("64.0"), (192, 320));
+        assert_eq!(resize_of("64"), (192, 320));
+        assert_eq!(resize_of("768"), (640, 1152));
+        assert_eq!(resize_of("-1"), (640, 1152));
+        assert_eq!(resize_of("\"many\""), (640, 1152));
+        assert_eq!(resize_of("null"), (640, 1152));
+    }
+
     #[test]
     fn test_qwen3_vl_video_config_uses_size_edges() {
         let config = PreProcessorConfig {
