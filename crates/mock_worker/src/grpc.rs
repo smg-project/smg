@@ -1392,7 +1392,7 @@ impl MockScheduler {
                     .unwrap_or(100 + i)
             })
             .collect();
-        let mut items: Vec<Result<Frame, Status>> = Vec::new();
+        let mut items: Vec<Result<Frame, Status>> = Vec::with_capacity(ids.len() + 1);
         for id in &ids {
             items.push(Ok(Frame::Chunk(Chunk {
                 token_ids: vec![*id],
