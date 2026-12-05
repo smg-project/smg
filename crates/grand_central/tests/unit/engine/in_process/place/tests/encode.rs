@@ -5,6 +5,7 @@ mod budget;
 mod by_request;
 mod canary;
 mod encoders_line;
+mod held;
 mod limit;
 mod named;
 mod overriding;

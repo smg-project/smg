@@ -33,8 +33,13 @@ const LOG_ONLY: Hold = Hold {
 /// One admission, `batch`, with its one line for one model. The line sums
 /// a queue depth, each worker holds 4, and it clears at half its limit.
 fn admitted() -> (Admitted, Arc<Lines>) {
+    admitted_over(0)
+}
+
+/// [`admitted`], with its one line on the pool `pool`.
+fn admitted_over(pool: usize) -> (Admitted, Arc<Lines>) {
     let rule = LineRule {
-        pool: 0,
+        pool,
         terms: Coefficients::of(&[(CostTerm::Load(LoadField::Queued), 1.0)]),
         loads: true,
         bound: 4.0,
@@ -204,6 +209,45 @@ fn a_line_that_counts_a_worker_again_at_its_limit_tells_its_clearing_at_the_mark
     assert_eq!(told(&lines, &mut said), [(0, Edge::Cleared(2.0, 4.0))]);
 }
 
+/// A line of the encoders whose pool holds no list with a worker closes
+/// nothing. That turn is told once, in its own word, and is no crossing:
+/// where a list's worker is counted under the limit, the return alone is
+/// told. At its limit the line then crosses as any line does.
+#[test]
+fn an_encoders_line_with_no_list_is_told_in_its_own_word_and_no_crossing() {
+    let (_, lines) = admitted_over(Lines::ENCODERS);
+    let (mut said, mut worker) = ([Said::default()], None);
+    lines.latched();
+    assert_eq!(told(&lines, &mut said), [(0, Edge::Idle)]);
+    assert_eq!(told(&lines, &mut said), []);
+    // A list with one worker, counted under the limit.
+    lines.members[Lines::ENCODERS].store(2, Relaxed);
+    restated(&lines, &mut worker, Some((1.0, 4.0)));
+    assert_eq!(told(&lines, &mut said), [(0, Edge::Fresh)]);
+    restated(&lines, &mut worker, Some((4.0, 4.0)));
+    assert_eq!(told(&lines, &mut said), [(0, Edge::Crossed(4.0, 4.0))]);
+}
+
+/// A list of the encoders whose workers are not counted keeps the older
+/// warning: the line stands crossed. Where that list goes the line closes
+/// nothing, and its own word is told. The crossing that was told clears
+/// where the next list's worker is counted under the limit.
+#[test]
+fn an_encoders_list_that_counts_no_worker_keeps_the_crossings_warning() {
+    let (_, lines) = admitted_over(Lines::ENCODERS);
+    let (mut said, mut worker) = ([Said::default()], None);
+    lines.members[Lines::ENCODERS].store(2, Relaxed);
+    lines.latched();
+    assert_eq!(told(&lines, &mut said), [(0, Edge::Stale)]);
+    lines.members[Lines::ENCODERS].store(0, Relaxed);
+    lines.latched();
+    assert_eq!(told(&lines, &mut said), [(0, Edge::Idle)]);
+    lines.members[Lines::ENCODERS].store(2, Relaxed);
+    restated(&lines, &mut worker, Some((1.0, 4.0)));
+    let turns = [(0, Edge::Fresh), (0, Edge::Cleared(1.0, 4.0))];
+    assert_eq!(told(&lines, &mut said), turns);
+}
+
 /// The lines a case's own subscriber wrote.
 #[derive(Clone, Default)]
 struct Logged(Arc<Mutex<Vec<u8>>>);
@@ -285,5 +329,24 @@ fn each_turn_is_written_at_its_level_with_its_use_and_its_limit() {
         for word in [level, words, numbers].into_iter().chain(names) {
             assert!(line.contains(word), "{word}: {line}");
         }
+    }
+}
+
+/// A line of the encoders that closes nothing is written as a warning in
+/// its own words, once.
+#[test]
+fn an_encoders_line_that_closes_nothing_is_written_in_its_own_words() {
+    let (_, lines) = admitted_over(Lines::ENCODERS);
+    let mut said = [Said::default()];
+    let text = logged(|| {
+        for _ in 0..2 {
+            lines.latched();
+            lines.say(&mut said, "batch", MODEL);
+        }
+    });
+    assert_eq!(text.lines().count(), 1, "{text}");
+    let words = "an admission's line of the encoders has no list with a worker: it closes nothing";
+    for word in ["WARN", words, "admission=batch", "model=model-a", "line=0"] {
+        assert!(text.contains(word), "{word}: {text}");
     }
 }

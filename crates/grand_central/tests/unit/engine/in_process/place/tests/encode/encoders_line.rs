@@ -27,7 +27,7 @@ const KEYS: [Identity<'static>; 1] = [Identity::hashed(1)];
 
 /// One report an encoder of the rig's third list: the encoder at each
 /// place with that many requests waiting, sampled now.
-fn queued(waiting: &[i32]) -> HashMap<String, WorkerLoadResponse> {
+pub(super) fn queued(waiting: &[i32]) -> HashMap<String, WorkerLoadResponse> {
     let sampled_at = Some(tokio::time::Instant::now().into_std());
     let report = |&waiting| WorkerLoadResponse {
         sampled_at,
@@ -188,15 +188,13 @@ async fn a_request_with_no_item_has_the_encoders_list_asked() {
     task.abort();
 }
 
-/// A model with no encoder at all: its encoders' line counts no worker
-/// and stands crossed. A request with no item needs no encoder, so the
-/// empty pool is off its road: it is placed all the same under `log-only`,
-/// and is counted as one a hold would hold. It states no items, or a list
-/// of none. A request with an item passes its admission, as a request
-/// does at any pool of its road that holds no worker, and is placed
-/// nowhere: its decision finds no encoder.
+/// A model with no encoder at all: its encoders' line counts no worker,
+/// and closes nothing. A request with no item needs no encoder: it is
+/// judged by its pair's lines alone, and passes, whether it states no
+/// items or a list of none. A request with an item passes its admission
+/// too, and is placed nowhere: its decision finds no encoder.
 #[test]
-fn a_model_with_no_encoder_keeps_its_encoders_line_crossed() {
+fn a_model_with_no_encoder_has_its_encoders_line_close_nothing() {
     let engine = gating();
     let three = Three::of([2, 2, 0], |_, _| false);
     let said: Said<'_> = (&[], &[1; 2]);
@@ -204,13 +202,13 @@ fn a_model_with_no_encoder_keeps_its_encoders_line_crossed() {
     assert_eq!(lines_of(engine)[1], (0.0, 0.0, 0), "nobody is counted");
     assert_eq!(
         counted(engine),
-        (0, 1),
-        "a line that counts nobody is crossed"
+        (1, 0),
+        "a line of the encoders that counts nobody closes nothing"
     );
     let empty = Some(EncodeItems::default());
     let listed = sent(engine, &three, said, empty).expect("no item: no encoder");
     assert!(listed.encoders.workers().is_empty(), "nobody encodes");
-    assert_eq!(counted(engine), (0, 2), "a list of no items is no item");
+    assert_eq!(counted(engine), (2, 0), "a list of no items is no item");
     let item = EncodeItems {
         keys: &KEYS,
         ..EncodeItems::default()
@@ -219,8 +217,8 @@ fn a_model_with_no_encoder_keeps_its_encoders_line_crossed() {
     assert!(unplaced.is_err(), "no encoder for its item: {unplaced:?}");
     assert_eq!(
         counted(engine),
-        (1, 2),
-        "the empty pool is of its road: it passes to the decision that sheds it"
+        (3, 0),
+        "it passes to the decision that sheds it"
     );
     drop((bare, listed));
 }
@@ -248,4 +246,27 @@ fn a_request_that_reads_no_line_of_the_encoders_asks_no_list_of_theirs() {
     assert!(!asked(&three), "a new list of the encoders");
     drop(sent(engine, &three, said, None).expect("a placement"));
     assert!(!asked(&three), "no line of the request reads their pool");
+}
+
+/// A host that lends a pair's two lists lends no list of the encoders:
+/// the line's pool was never asked, and the line closes nothing. The pair
+/// is judged by its own lines alone.
+#[test]
+fn a_pair_whose_host_lends_no_encoders_list_is_judged_by_its_own_lines() {
+    let engine = gating();
+    let three = Three::of([2, 2, 1], |_, _| false);
+    let said: Said<'_> = (&[PLAIN; 1], &[1; 2]);
+    let pair = three.lists(said).pair;
+    let request = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
+    };
+    let placed = engine.place(&request).expect("a placement");
+    assert_eq!(lines_of(engine)[1], (0.0, 0.0, 0), "no encoder was listed");
+    assert_eq!(
+        counted(engine),
+        (1, 0),
+        "a line whose pool no list stands for closes nothing"
+    );
+    drop(placed);
 }

@@ -24,7 +24,9 @@ impl InProcess {
     ///   `smg_policy_admission_line_workers{admission,model,line}`, two
     ///   gauges: what [`Self::admission_lines`] tells. `line` is the
     ///   line's place in its admission's list, from zero. A line that
-    ///   counts no worker reads a ratio of 1: its pool has no room.
+    ///   counts no worker reads a ratio of 1: its pool has no room. A
+    ///   line of the encoders whose pool holds no list with a worker
+    ///   reads 0: it closes nothing.
     /// - `smg_policy_admission_tickets_total{admission,band,end}`, a
     ///   counter: the tickets that ended, one end a ticket. `end` is
     ///   `turn` where the ask that followed the ticket's turn took it up,

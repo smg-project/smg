@@ -22,13 +22,13 @@
 //! it does not hold.
 //! The count beside the same run without the switch is what a log-only
 //! admission costs the requests of its binding. A cell whose host adds no
-//! stage takes the switch. An encode request's cell takes `held`,
-//! `unheld` and the two words of `shared`, with a line for its prefills
-//! and one for its decodes. Its admission keeps a third line, for its
-//! encoders: that line reads the requests that wait at each encoder, as
-//! the reports state them, against a capacity no run reaches. Under
-//! `shared` its request's booking ends at its step. It takes no word of
-//! `enforced`: no admission holds a request under the plan `epd`.
+//! stage takes the switch. An encode request's cell takes the four words
+//! and the two of `shared`, with a line for its prefills and one for its
+//! decodes: under the two words of `enforced`, and under `shared`, its
+//! request books its part as its pair does.
+//! Its admission keeps a third line, for its encoders: that line reads the
+//! requests that wait at each encoder, as the reports state them, against
+//! a capacity no run reaches.
 //!
 //! `--admission elsewhere`: the admission is `unheld`'s, and a copy of the
 //! cell's binding under another model's name states it, ahead of the

@@ -96,22 +96,25 @@ impl Lines {
         }
     }
 
-    /// Whether a pool the lines read holds no worker at all: its lists
+    /// Whether a pool the lines book on holds no worker at all: its lists
     /// stand empty, or the last one that stood did. A pool whose workers
     /// stand and are not counted, their reports stale, is staffed. So is
     /// a pool between two lists of its host, by the count its last list
-    /// left ([`Self::unlisted`]).
+    /// left ([`Self::unlisted`]). The file of tickets asks this word, of a
+    /// pair's two pools alone: the encoders' pool gives no ticket its
+    /// turn.
     pub(crate) fn unstaffed(&self) -> bool {
-        self.unstaffed_on(u8::MAX)
+        self.unstaffed_on(FIRST | DECODES)
     }
 
-    /// [`Self::unstaffed`] of the pools of `road` alone, a request's own.
-    /// A request passes at a pool with no worker since its decision sheds
+    /// [`Self::unstaffed`] of the pools of `road`, a request's own. A
+    /// request passes at a pool with no worker since its decision sheds
     /// it there, and a pool off its road sheds it nowhere. A request with
     /// no item needs no encoder: the encoders' pool is of the road of a
     /// request with an item alone ([`ENCODERS`]). So under a model with no
-    /// encoder a line of the encoders stands crossed for a request with no
-    /// item, and passes one with an item to the decision that sheds it.
+    /// encoder a request with an item passes to the decision that sheds
+    /// it. One with no item is judged by its pair's lines: a line of the
+    /// encoders closes nothing there ([`Self::encoders_absent`]).
     pub(crate) fn unstaffed_on(&self, road: u8) -> bool {
         let pools = self.rules.iter().map(|rule| rule.pool);
         pools.into_iter().any(|pool| {
@@ -130,9 +133,17 @@ impl Lines {
     /// list. The word is taken at its read, and the next whole pass of
     /// the lines says it again while it holds: the file of tickets gives
     /// one ticket its turn by it, whose request has the list asked.
+    ///
+    /// The word is a pair's two pools': a request with no item asks no
+    /// list of the encoders, so their pool says it to nobody. Its bit
+    /// stands until its next list, as the pool's state
+    /// ([`Self::encoders_absent`]).
     pub(crate) fn unlisted(&self) -> bool {
         let mut said = false;
         for rule in self.rules.iter() {
+            if rule.pool == Self::ENCODERS {
+                continue;
+            }
             let Some(members) = self.members.get(rule.pool) else {
                 continue;
             };
@@ -264,6 +275,12 @@ impl Lines {
             // The line's use, as the judge reads it: no tried part.
             let used = held + added;
             let full = used >= limit;
+            // A line of the encoders whose pool holds no list with a
+            // worker closes nothing: it counts nobody, so its limit is
+            // zero, and the judge passes over it.
+            if full && rule.pool == Self::ENCODERS && self.encoders_absent() {
+                continue;
+            }
             // The mark is a counted line's: its limit is above zero. A mark
             // stored behind an empty line's first worker would hold that
             // line to its reopen mark: an empty pool's crossing is its

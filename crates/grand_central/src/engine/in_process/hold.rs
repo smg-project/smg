@@ -91,7 +91,7 @@ use crate::{
         decision::{Decision, Queue, Shed, ShedReason, Trace, ADMISSION, ADMISSION_CLOSED},
         decision_engine::{DecideOutcome, Request, RequestMaker},
         explain::shadow::Shadowed,
-        framework::admission::{booked::Key, Judged, Lines, Part, DECODES, FIRST},
+        framework::admission::{booked::Key, Judged, Lines, Part, DECODES, ENCODERS, FIRST},
         lease_events,
         view::RequestFacts,
     },
@@ -287,7 +287,7 @@ impl Booking<'_> {
 /// its decision: `road` are the pools of its road, a single
 /// request's one or a pair's prefills and decodes, with the encoders'
 /// beside those for a request with an item
-/// ([`ENCODERS`](crate::engine::framework::admission::ENCODERS)). Its part
+/// ([`ENCODERS`]). Its part
 /// books on the first two alone: no request books on a line of the
 /// encoders. `late` is the request
 /// as the engine's own call made it, which names the ticket its host
@@ -389,6 +389,14 @@ pub(super) fn step<'m>(
         }
         lines.count(facts.priority, Judged::WouldHold);
         return Step::Go;
+    }
+    // The file of tickets reads the pools a part books, and no pool of
+    // the encoders. A first ask with an item whose encoders' lists hold
+    // no worker passes here with nothing booked, as under `log-only`: its
+    // decision sheds it there. One that comes back with a ticket takes
+    // its turn's booking at the file.
+    if ticket.is_none() && road & ENCODERS != 0 && lines.unstaffed_on(ENCODERS) {
+        return passed(lines, facts, true, None);
     }
     filed(own, lines, facts, (part, booked_on), late, asker, now)
 }

@@ -44,6 +44,7 @@ use crate::{
     worker_host::{Members, Objects},
 };
 
+mod admitted;
 mod canary;
 mod labelled;
 mod sessions;

@@ -1148,6 +1148,11 @@ impl StageRegistry {
     /// `in-process` feature): a decision made for a frame takes no
     /// estimate yet. So the validator refuses over this catalog a binding
     /// that matches by the estimate, by the field's path.
+    ///
+    /// It refuses the same way an admission under `enforce` with a line,
+    /// on a binding of the plan `epd`. A frame with an item is decided at
+    /// the entry that issues no lease, which takes no step: no hold would
+    /// take that request.
     #[cfg(feature = "controller")]
     pub(crate) fn stating_places_by_frames(mut self) -> Self {
         self.states_places_by_frames = true;
