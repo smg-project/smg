@@ -74,21 +74,28 @@ impl Lfm2VlProcessor {
     /// The sizes of `config`, each at the family's default where the config
     /// leaves it out; a size the processor cannot serve is the error.
     pub(crate) fn from_config(config: &PreProcessorConfig) -> Result<Self, String> {
-        let size = |key: &str, default: usize| config.get_extra::<usize>(key).unwrap_or(default);
+        // A size that is no whole number is refused, not read as the default:
+        // a silent default would change the token geometry with no trace.
+        let size = |key: &str, default: usize| {
+            config
+                .extra_usize(key)
+                .map(|value| value.unwrap_or(default))
+                .map_err(|value| format!("{key} must be a non-negative integer, got {value}"))
+        };
         let splitting = config
             .get_extra::<bool>("do_image_splitting")
             .unwrap_or(true);
         let (min_tiles, max_tiles) = if splitting {
-            (size("min_tiles", 2), size("max_tiles", 10))
+            (size("min_tiles", 2)?, size("max_tiles", 10)?)
         } else {
             (1, 1)
         };
         let processor = Self {
-            patch: size("encoder_patch_size", 16),
-            downsample: size("downsample_factor", 2),
-            min_image_tokens: size("min_image_tokens", 64),
-            max_image_tokens: size("max_image_tokens", 256),
-            tile_size: size("tile_size", 512),
+            patch: size("encoder_patch_size", 16)?,
+            downsample: size("downsample_factor", 2)?,
+            min_image_tokens: size("min_image_tokens", 64)?,
+            max_image_tokens: size("max_image_tokens", 256)?,
+            tile_size: size("tile_size", 512)?,
             min_tiles,
             max_tiles,
             splitting,
@@ -199,6 +206,18 @@ impl Lfm2VlProcessor {
             }
         }
         best
+    }
+
+    /// The layout of a `width` x `height` image; a zero side has no pixels to
+    /// resize and is refused ahead of the arithmetic, as the sibling
+    /// processors refuse it (the gateway asks the count of a header's size).
+    fn checked_layout(&self, width: u32, height: u32) -> Result<ImageLayout, TransformError> {
+        if width == 0 || height == 0 {
+            return Err(TransformError::ShapeError(format!(
+                "a {width}x{height} image has no pixels to resize"
+            )));
+        }
+        Ok(self.layout(height as usize, width as usize))
     }
 
     pub(crate) fn layout(&self, height: usize, width: usize) -> ImageLayout {
@@ -331,13 +350,13 @@ impl VisionPreProcessor for Lfm2VlProcessor {
         if images.is_empty() {
             return Err(TransformError::EmptyBatch);
         }
-        let layouts: Vec<ImageLayout> = images
+        let layouts = images
             .iter()
             .map(|image| {
                 let (width, height) = image.dimensions();
-                self.layout(height as usize, width as usize)
+                self.checked_layout(width, height)
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let tiles: usize = layouts.iter().map(Self::tile_count).sum();
         let features = self.patch * self.patch * 3;
         let mut values = Vec::new();
@@ -427,7 +446,7 @@ impl VisionPreProcessor for Lfm2VlProcessor {
     }
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
-        Ok(self.image_tokens(&self.layout(height as usize, width as usize)))
+        Ok(self.image_tokens(&self.checked_layout(width, height)?))
     }
 
     fn model_name(&self) -> &'static str {
@@ -524,5 +543,31 @@ mod tests {
         let config: PreProcessorConfig =
             serde_json::from_value(serde_json::json!({"min_tiles": 4, "max_tiles": 2})).unwrap();
         assert!(Lfm2VlProcessor::from_config(&config).is_err());
+    }
+
+    #[test]
+    fn a_size_that_is_no_whole_number_is_refused_not_read_as_its_default() {
+        let read = |config: serde_json::Value| {
+            Lfm2VlProcessor::from_config(&serde_json::from_value(config).unwrap())
+        };
+        let processor = read(serde_json::json!({"max_image_tokens": 128.0})).unwrap();
+        assert_eq!(processor.max_image_tokens, 128);
+        for config in [
+            serde_json::json!({"encoder_patch_size": -16}),
+            serde_json::json!({"max_image_tokens": 128.5}),
+            serde_json::json!({"tile_size": "512"}),
+        ] {
+            assert!(read(config).is_err());
+        }
+    }
+
+    #[test]
+    fn an_image_with_a_zero_side_is_refused_ahead_of_the_arithmetic() {
+        let processor = processor();
+        for (width, height) in [(10_000, 0), (0, 100), (0, 0)] {
+            assert!(processor.calculate_num_tokens(width, height).is_err());
+        }
+        let empty = DynamicImage::ImageRgb8(RgbImage::new(0, 10));
+        assert!(processor.preprocess(&[&empty]).is_err());
     }
 }
