@@ -500,11 +500,13 @@ Newest first; the status column reads ready, replaying the set, awaiting fixture
 | 2025-12-22 | [glm-4.7](https://github.com/smg-project/bellwether/tree/main/fixtures/glm-4.7) | zai-org/GLM-4.7 |  | `glm` | 1,947 | replaying the set | `glm47_moe`, none |
 | 2025-12-10 | [isaac-0.2-1b](https://github.com/smg-project/bellwether/tree/main/fixtures/isaac-0.2-1b) | PerceptronAI/Isaac-0.2-1B |  | `qwen3` | 583,086 | replaying the set | none |
 | 2025-12-09 | [autoglm-phone-9b-multilingual](https://github.com/smg-project/bellwether/tree/main/fixtures/autoglm-phone-9b-multilingual) | zai-org/AutoGLM-Phone-9B-Multilingual |  | — | 328,661 | pending | `json`, none |
+| 2025-12-09 | [pacore-8b](https://github.com/smg-project/bellwether/tree/main/fixtures/pacore-8b) | stepfun-ai/PaCoRe-8B |  | `qwen3` | 339,548 | replaying the set | none |
 | 2025-12-08 | [autoglm-phone-9b](https://github.com/smg-project/bellwether/tree/main/fixtures/autoglm-phone-9b) | zai-org/AutoGLM-Phone-9B |  | — | 328,661 | pending | `json`, none |
 | 2025-12-08 | [nemotron-cascade-14b-thinking](https://github.com/smg-project/bellwether/tree/main/fixtures/nemotron-cascade-14b-thinking) | nvidia/Nemotron-Cascade-14B-Thinking | Nemotron-Cascade-8B, Nemotron-Cascade-8B-Thinking | `qwen3` | 583,086 | replaying the set | none |
 | 2025-12-07 | [glm-4.6v](https://github.com/smg-project/bellwether/tree/main/fixtures/glm-4.6v) | zai-org/GLM-4.6V |  | `glm4` | 492,389 | replaying the set | `glm45_moe`, none |
 | 2025-12-07 | [glm-4.6v-flash](https://github.com/smg-project/bellwether/tree/main/fixtures/glm-4.6v-flash) | zai-org/GLM-4.6V-Flash |  | `glm4` | 492,389 | replaying the set | `glm45_moe`, none |
 | 2025-12-04 | [nvidia-nemotron-3-nano-30b-a3b-bf16](https://github.com/smg-project/bellwether/tree/main/fixtures/nvidia-nemotron-3-nano-30b-a3b-bf16) | nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16 |  | `qwen3`, tagged calls | 12,829 | replaying the set | `qwen_xml`, `nano_v3` |
+| 2025-12-03 | [qwen3-nemotron-235b-a22b-genrm](https://github.com/smg-project/bellwether/tree/main/fixtures/qwen3-nemotron-235b-a22b-genrm) | nvidia/Qwen3-Nemotron-235B-A22B-GenRM |  | `qwen3` | 437,023 | replaying the set | `qwen`, `qwen3` |
 | 2025-12-01 | [deepseek-v3.2](https://github.com/smg-project/bellwether/tree/main/fixtures/deepseek-v3.2) | deepseek-ai/DeepSeek-V3.2 | DeepSeek-V3.2-Speciale | `deepseek_v3.2` | 19 | replaying the set | `deepseek32`, none |
 | 2025-12-01 | [trinity-mini](https://github.com/smg-project/bellwether/tree/main/fixtures/trinity-mini) | arcee-ai/Trinity-Mini |  | — | — | pending | none |
 | 2025-11-28 | [devstral-2-123b-instruct-2512](https://github.com/smg-project/bellwether/tree/main/fixtures/devstral-2-123b-instruct-2512) | mistralai/Devstral-2-123B-Instruct-2512 |  | `mistral_v13` | 570,202 | replaying the set | none |
@@ -527,6 +529,7 @@ Newest first; the status column reads ready, replaying the set, awaiting fixture
 | 2025-10-28 | [fleming-vl-8b](https://github.com/smg-project/bellwether/tree/main/fixtures/fleming-vl-8b) | IQuestLab/Fleming-VL-8B |  | `qwen2.5` | 576,772 | replaying the set | none |
 | 2025-10-28 | [hermes-4.3-36b-centralized](https://github.com/smg-project/bellwether/tree/main/fixtures/hermes-4.3-36b-centralized) | NousResearch/Hermes-4.3-36B-centralized |  | `qwen2.5` | 576,772 | replaying the set | none |
 | 2025-10-27 | [januscoder-14b](https://github.com/smg-project/bellwether/tree/main/fixtures/januscoder-14b) | internlm/JanusCoder-14B | JanusCoder-8B | `qwen3` | 583,086 | replaying the set | none |
+| 2025-10-25 | [glyph](https://github.com/smg-project/bellwether/tree/main/fixtures/glyph) | zai-org/Glyph |  | `glm4` | 492,389 | replaying the set | none |
 | 2025-10-24 | [audio-flamingo-3-hf](https://github.com/smg-project/bellwether/tree/main/fixtures/audio-flamingo-3-hf) | nvidia/audio-flamingo-3-hf |  | `plain` | 328,662 | replaying the set | none |
 | 2025-10-22 | [lfm2-vl-3b](https://github.com/smg-project/bellwether/tree/main/fixtures/lfm2-vl-3b) | LiquidAI/LFM2-VL-3B |  | `lfm2.5` | 328,662 | replaying the set | none |
 | 2025-10-22 | [minimax-m2](https://github.com/smg-project/bellwether/tree/main/fixtures/minimax-m2) | MiniMaxAI/MiniMax-M2 |  | `minimax_m2` | 12,825 | replaying the set | `minimax_m2`, `minimax` |

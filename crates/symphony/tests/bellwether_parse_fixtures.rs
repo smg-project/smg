@@ -174,6 +174,10 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     ("qwen3-0.6b", GenerationPrompt::ModelWritesTheThought),
     ("qwen3-235b-a22b", GenerationPrompt::ModelWritesTheThought),
     ("qwen3-30b-a3b", GenerationPrompt::ModelWritesTheThought),
+    (
+        "qwen3-nemotron-235b-a22b-genrm",
+        GenerationPrompt::ModelWritesTheThought,
+    ),
     // The 2507 line, Qwen3-Next and Qwen3-VL split into instruct, with no thought, and thinking,
     // whose template always opens the thought in the prompt.
     ("qwen3-4b-instruct-2507", GenerationPrompt::Plain),
@@ -191,6 +195,7 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
         "qwen3-235b-a22b-thinking-2507",
         GenerationPrompt::AlwaysOpensTheThought,
     ),
+    ("pacore-8b", GenerationPrompt::AlwaysOpensTheThought),
     ("qwen3-next-80b-a3b-instruct", GenerationPrompt::Plain),
     (
         "qwen3-next-80b-a3b-thinking",
@@ -790,6 +795,7 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     // GLM 4.5's keyed spelling (a newline after the name, each key and each value); the model
     // writes its own `<think>`, closed in the prompt when thinking is off.
     ("glm-4.5v", GenerationPrompt::ModelWritesTheThought),
+    ("glyph", GenerationPrompt::ModelWritesTheThought),
     ("glm-4.6v", GenerationPrompt::ModelWritesTheThought),
     ("glm-4.6v-flash", GenerationPrompt::ModelWritesTheThought),
     // GLM's compact keyed spelling; the prompt opens the thought, or closes it when the request
@@ -2110,6 +2116,8 @@ const REFUSED_PROBES: &[(&str, &str)] = &[
     ("glm-5", "parse/reasoning-with-marker-text"),
     ("glm-5.1", "parse/reasoning-with-marker-text"),
     ("glm-5.2", "parse/reasoning-with-marker-text"),
+    // The template of glm-4.5v: its recorded set holds the fence probe and not the reasoning probe.
+    ("glyph", "parse/reasoning-with-marker-text"),
     // Its template renders no `reasoning_content`, so bellwether refused the reasoning probe's
     // request (the recorded common set holds the fence probe and ten more, not it).
     (
