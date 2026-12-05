@@ -24,6 +24,7 @@
 
 use std::{
     collections::{hash_map::Entry, BTreeSet, HashMap, VecDeque},
+    hash::{BuildHasherDefault, Hasher},
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering},
@@ -692,7 +693,7 @@ struct EngineShared {
     /// (one bit per group index), so sibling engines and the admin API can
     /// read it without entering the actor: the fleet oracle ("which worker
     /// holds the most of this prompt") is a read over these.
-    cache_mirror: RwLock<HashMap<u64, u8>>,
+    cache_mirror: RwLock<KeyMap<u8>>,
     /// Fault hooks, switched on through the admin API.
     faults: Faults,
     /// Ends every open event stream when its value changes (the cut hook).
@@ -1037,7 +1038,7 @@ const MAX_LOAD_LAG_MS: u64 = 60_000;
 /// prefix hit.
 #[derive(Default)]
 struct GlobalL3 {
-    tick_of: HashMap<u64, u64>,
+    tick_of: KeyMap<u64>,
     lru: BTreeSet<(u64, u64)>,
     tick: u64,
     /// Tokens restored from the tier, process-wide.
@@ -1252,7 +1253,7 @@ impl Engine {
             kv_cache_groups: params.kv_cache_groups.clone(),
             global_l3: params.prefix_cache && params.global_l3_blocks > 0,
             name,
-            cache_mirror: RwLock::new(HashMap::new()),
+            cache_mirror: RwLock::new(KeyMap::default()),
             faults: Faults::default(),
             cut_streams: watch::channel(0).0,
             resume: Notify::new(),
@@ -2306,14 +2307,14 @@ struct Admitted {
 /// counts every physical block: referenced, idle-cached and anonymous.
 #[derive(Default)]
 struct BlockPool {
-    refs: HashMap<u64, u32>,
-    tick_of: HashMap<u64, u64>,
+    refs: KeyMap<u32>,
+    tick_of: KeyMap<u64>,
     free_lru: BTreeSet<(u64, u64)>,
     tick: u64,
     allocated: u64,
     /// The KV cache groups that stored each cached block, one bit per group
     /// index, so an eviction is published once per group as vLLM does.
-    groups: HashMap<u64, u8>,
+    groups: KeyMap<u8>,
 }
 
 impl BlockPool {
@@ -2457,7 +2458,7 @@ struct SchedulerState {
     /// `n` choices of one request share it), by the hash of the id: an abort
     /// of an id this engine holds nothing of reads neither list. Two ids of
     /// one hash share a count, which costs an abort a longer walk alone.
-    held_ids: HashMap<u64, usize>,
+    held_ids: KeyMap<usize>,
     pool: BlockPool,
     kv_seq: u64,
     kv_event_id: u64,
@@ -2529,7 +2530,7 @@ impl SchedulerState {
         Self {
             running: Vec::new(),
             waiting: VecDeque::new(),
-            held_ids: HashMap::new(),
+            held_ids: KeyMap::default(),
             pool: BlockPool::default(),
             kv_seq: 0,
             kv_event_id: 0,
@@ -2582,7 +2583,7 @@ impl SchedulerState {
     }
 
     /// One entry of `request_id` left: it finished or its client went away.
-    fn forget(held_ids: &mut HashMap<u64, usize>, request_id: &str) {
+    fn forget(held_ids: &mut KeyMap<usize>, request_id: &str) {
         if let Entry::Occupied(mut held) = held_ids.entry(fnv_hash_str(request_id)) {
             *held.get_mut() -= 1;
             if *held.get() == 0 {
@@ -3555,6 +3556,35 @@ fn fnv_hash_str(s: &str) -> u64 {
         h = h.wrapping_mul(FNV_PRIME);
     }
     h
+}
+
+/// A map keyed by an FNV digest (a block key, the hash of a request id),
+/// which is hashed already: [`KeyHasher`] takes it as it is.
+type KeyMap<V> = HashMap<u64, V, BuildHasherDefault<KeyHasher>>;
+
+/// The hasher of [`KeyMap`].
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    // Keys are u64 digests and hash via `write_u64`; fold any other input
+    // through the FxHash multiply so the hasher stays total.
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self
+                .0
+                .wrapping_add(u64::from(b))
+                .wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    fn write_u64(&mut self, key: u64) {
+        self.0 = key;
+    }
 }
 
 /// The mask of a cached block without a recorded one: the main-attention
