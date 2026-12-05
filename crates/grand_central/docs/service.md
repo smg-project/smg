@@ -59,7 +59,8 @@ Choose exactly one of `--spec-file` and `--spec-store`.
   Beside a shared lease the start is refused.
 
 - A store with no generation on file is a source too.
-  The controller starts, reads ready and declines every decision until the first apply.
+  The controller starts and reads ready.
+  Until the first apply it answers each request `Busy` with an unspecified reason, and the request's gateway decides it, or holds it and asks again.
 
 ### Listeners
 
