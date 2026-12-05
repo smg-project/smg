@@ -1250,6 +1250,18 @@ impl Admitted {
         Some(of.hold.retry_after_s)
     }
 
+    /// The longest wait of `admission` (`queue_timeout_ms`), where it
+    /// holds requests of the band `priority` under `enforce`: `None` for
+    /// any other band or mode, and for a place that holds no admission.
+    /// Read off the document's own table: no line is made for it, and no
+    /// lock taken ([`Self::lines`]).
+    #[cfg(feature = "follower")]
+    pub(crate) fn held_wait(&self, admission: usize, priority: i32) -> Option<Duration> {
+        let of = self.admissions.get(admission)?;
+        let holds = of.hold.enforce && of.bands.0 <= priority && priority <= of.bands.1;
+        holds.then(|| Duration::from_millis(of.hold.queue_timeout_ms.into()))
+    }
+
     /// The lines of `admission` for `model`, made at the model's first
     /// ask: an admission keeps its lines' sums for each model.
     pub(crate) fn lines(&self, admission: usize, model: &str) -> Option<Arc<Lines>> {

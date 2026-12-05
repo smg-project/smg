@@ -1615,8 +1615,14 @@ let placement = asked.place(&request)?;
 - One more request waits: a first ask with no answer, of a band the host's own spec holds under `enforce`.
   `Asked::place` answers it a ticket of the host's own (`Unplaced::Held`), which waits the admission's longest wait at most.
 
-- Such a request asks again as one that kept its ticket, and its frame states no ticket.
-  The host's engine counts the request and its ticket in the admission's series, and the controller counts the request again.
+- That first frame states the admission's longest wait, and the ticket keeps the ask where no answer came inside the host's wait.
+  The ticket's wait counts from that frame, so the two are one wait.
+
+- The ticket's turn then comes at once, and the ask that states it sends no frame: it waits for the first frame's answer.
+  So an answer behind the host's wait is placed, and the controller's limits charge the request once.
+
+- Where the kept ask ends with nothing decided, the request asks again by a new frame, which states no ticket.
+  The host's engine counts the request and its ticket in the admission's series, and the controller counts the request once a frame.
 
 - `Asked::unavailable` says why no answer came, and is read ahead of `place`.
   It answers the link's own `DecisionUnavailable`, a record that may grow.

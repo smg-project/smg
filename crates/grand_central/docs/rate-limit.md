@@ -492,6 +492,15 @@ A leader's change adds a third in its minute: the new leader's counters start fu
   What a gateway decides alone reaches no controller's count.
   A request whose answer came late or went unused may be charged twice: at the controller and at its gateway.
 
+- A held band's request waits for its controller: a gateway keeps the request's first ask on its own ticket, and sends no second frame while that ask is out.
+
+- So the controller charges such a request twice only for a lost answer: its session ends between the decision and its answer, and the request asks again.
+  A client that leaves keeps its charge.
+
+- A pick that is given up is asked no second time: the gateway's own engine decides that request.
+  That is a pick behind its lease's dispatch deadline, or one with no target to send to.
+  Such a request may be charged at the controller and at its gateway, as above.
+
 ## What a gateway states
 
 **The tenant.**

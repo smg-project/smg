@@ -555,6 +555,12 @@ An answer that comes behind its ask's wait is not taken: a pick's lease is given
 So for a request that states its ticket the asked call waits as long as the ticket has left, where the host's wait is shorter and not zero.
 A pick that comes more than a lease's dispatch deadline behind its ask is not placed all the same.
 
+The first ask of a band that the host's own spec holds under `enforce` is kept behind the host's wait.
+Its frame states the admission's longest wait, and the call still returns at the host's wait, with the host's own ticket.
+That ticket's turn comes at once, and the ask that states it sends no frame: it waits for the first frame's answer.
+So the controller's limits charge such a request once, and a request that leaves gives a later answer back.
+The link's credit and the admission's `queue_size` bound the asks that tickets keep.
+
 A request that passes books its part on the admission's lines until its send is counted.
 The words of its lease end the booking: `Placement::sent`, a release and the placement's drop.
 A retry books no part, and neither does a decision that a placing call makes again behind a pick it gave up.
