@@ -920,6 +920,65 @@ impl<'a> Half<'a> {
         buf.undoubted = rows;
         buf.lifted = lifted;
     }
+
+    /// The side's row that `at` names: an index of the side's rows, as a
+    /// pass leaves them in a buffer ([`Self::usable`]).
+    ///
+    /// In line, as every operation below it: the steps of the pair's
+    /// default call them ([`paired`]), and hold the lines they held.
+    #[inline(always)]
+    fn at(&self, at: u32) -> &'a Candidate {
+        &self.rows[at as usize]
+    }
+
+    /// The side's row at `position`, as a target counts it: none past the
+    /// side's rows.
+    #[inline(always)]
+    fn row(&self, position: u32) -> Option<&'a Candidate> {
+        self.rows.get(position as usize)
+    }
+
+    /// Whether `row`, a prefill, has a decode to pair with anywhere in
+    /// this side's rows, the decode side's, in whatever state and at
+    /// whatever place ([`pairs_in`]).
+    #[inline(always)]
+    fn pairs(&self, row: &Candidate, table: &PairTable<'_>) -> bool {
+        pairs_in(row, table, self.rows)
+    }
+
+    /// Whether the side's hard filters keep `row` as the side's own
+    /// constraints read it, with no veto lifted ([`Self::stands`]).
+    #[inline(always)]
+    fn stands_unlifted(&self, row: &Candidate) -> bool {
+        self.stands(row, self.cx)
+    }
+
+    /// The constraints of the side's pass that lifts a veto
+    /// ([`lifted_cx`]).
+    #[inline(always)]
+    fn lifted(&self, steers: bool, doubt: bool) -> Constraints<'a> {
+        lifted_cx(self.cx, steers, doubt)
+    }
+
+    /// The rule's pick among the side's rows that `buf.kept` holds
+    /// ([`steered`]).
+    #[inline(always)]
+    fn steered(&self, pool: &PoolFacts<'_>, buf: &mut Buffers) -> Decision {
+        steered(self.index, self.facts, pool, self.rows, buf)
+    }
+
+    /// The side's admission limit where it refuses `row` under the side's
+    /// own constraints: the hard filter of that name, where the profile
+    /// lists one. It is asked whether or not the limit is set aside where a
+    /// row is judged: the pair's default asks it of the one prefill it
+    /// takes, behind its pick.
+    #[inline(always)]
+    fn limit_refusing(&self, row: &Candidate) -> Option<&'a dyn Filter> {
+        let mut hard = self.profile.filters.iter().filter(|f| !f.soft());
+        let limit = hard.find(|f| f.name() == HasCapacity.name());
+        let refusing = limit.filter(|limit| !limit.keep(self.facts, row, self.cx));
+        refusing.map(|limit| &**limit)
+    }
 }
 
 /// The pair's default: the pair a refused pool goes to, where every usable
@@ -987,7 +1046,7 @@ pub(super) fn paired(
         return Some(step);
     };
     let first = *taken.targets.first()?;
-    let class = prefill.rows.get(first.position as usize)?.pair_class;
+    let class = prefill.row(first.position)?.pair_class;
     let mut pair = paired_decode::<false>(&decode, table, class, pool, &mut scratch.decode);
     if let Decision::Pick(pick) = &mut pair {
         pick.targets
@@ -1019,18 +1078,17 @@ pub(super) fn paired_prefill<const SHADOW: bool>(
     scratch: &mut Scratch,
 ) -> Option<Decision> {
     let prefill = prefill.limit_aside();
-    let lift = lifted_cx(prefill.cx, steers && weighs, false);
+    let lift = prefill.lifted(steers && weighs, false);
     let open = |row: &&Candidate| classed(&scratch.classes, row.pair_class);
     let mut partnered = prefill.places().filter(open);
     // The pools as the gateway judges them: the prefills at the places that
     // have a decode to pair with, in whatever state and at whatever place,
     // and every decode at the places.
-    let pairs = |row: &&Candidate| pairs_in(row, table, decode.rows);
+    let pairs = |row: &&Candidate| decode.pairs(row, table);
     let mut prefills = prefill.places().filter(pairs);
-    let stands = |side: &Half<'_>, row: &Candidate| side.stands(row, side.cx);
     if partnered.any(|row| prefill.stands(row, &lift))
-        || (prefills.any(|row| stands(&prefill, row))
-            && decode.places().any(|row| stands(&decode, row)))
+        || (prefills.any(|row| prefill.stands_unlifted(row))
+            && decode.places().any(|row| decode.stands_unlifted(row)))
     {
         return None;
     }
@@ -1043,9 +1101,9 @@ pub(super) fn paired_prefill<const SHADOW: bool>(
         // their own counts: they are read off the rows.
         let (prefills, decodes) = (&mut scratch.single.kept, &scratch.decode.kept);
         let loads = |at: &u32| {
-            let row = &prefill.rows[*at as usize];
+            let row = prefill.at(*at);
             let classes = table.of(&row.pair_class);
-            let partners = decodes.iter().map(|&at| &decode.rows[at as usize]);
+            let partners = decodes.iter().map(|&at| decode.at(at));
             let partners = partners.filter(|partner| classed(classes, partner.pair_class));
             let fewest = partners.map(|partner| partner.in_flight).min()?;
             Some((row.in_flight, fewest))
@@ -1056,18 +1114,14 @@ pub(super) fn paired_prefill<const SHADOW: bool>(
         let usable = Survivors::counted(prefills.len() as u32);
         prefills.retain(|at| loads(at) == Some(least));
         let buf = &mut scratch.single;
-        let Decision::Pick(mut taken) =
-            steered(prefill.index, prefill.facts, pool, prefill.rows, buf)
-        else {
+        let Decision::Pick(mut taken) = prefill.steered(pool, buf) else {
             return None;
         };
         // The trace counts the prefills the pass kept, not the least pair's.
         taken.trace.survivors = usable;
         let first = *taken.targets.first()?;
-        let row = prefill.rows.get(first.position as usize)?;
-        let mut hard = prefill.profile.filters.iter().filter(|f| !f.soft());
-        let limit = hard.find(|f| f.name() == HasCapacity.name());
-        if let Some(limit) = limit.filter(|limit| !limit.keep(prefill.facts, row, prefill.cx)) {
+        let row = prefill.row(first.position)?;
+        if let Some(limit) = prefill.limit_refusing(row) {
             let trace = Trace {
                 lifted: LiftedVeto::None,
                 ..taken.trace
@@ -1150,8 +1204,8 @@ pub(super) fn paired_decode<const SHADOW: bool>(
     buf: &mut Buffers,
 ) -> Decision {
     let classes = table.of(&class);
-    buf.retain(|at| classed(classes, decode.rows[at as usize].pair_class));
-    steered(decode.index, decode.facts, pool, decode.rows, buf)
+    buf.retain(|at| classed(classes, decode.at(at).pair_class));
+    decode.steered(pool, buf)
 }
 
 #[cfg(test)]
