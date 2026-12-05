@@ -320,9 +320,10 @@ impl Engine {
         stated: &impl Stated,
     ) {
         // A send of a lease issued ahead of the generation a count takes
-        // ends from is born ended in that count: its end takes nothing,
-        // so the row that takes it keeps it among its ended sends in
-        // the same step ([`DispatchCredit::dispatched_ended`]). One
+        // ends from is born ended in that count: its end takes nothing
+        // there, so the row that takes it keeps it among its ended
+        // sends in the same step, and the standing count beside takes
+        // it as its own ([`DispatchCredit::dispatched_ended`]). One
         // compare a count.
         let since = since_decision_micros;
         if self.tells == Tells::LinesHolding {
@@ -451,10 +452,13 @@ impl Engine {
     /// push's document and its number both stand, and an entry that
     /// read that document speaks to its engine to the entry's end. A
     /// word it tells a count kept reaches the one set of rows, and its
-    /// send's end finds the row that counted it. A copy's lines read
+    /// send's end finds the row that counted it. A copy's rows read
     /// nothing of such a word: a copy takes ends from this engine's own
     /// generation, and keeps no send of an older lease for a line to
-    /// read. Under a count that starts taking ends, a send told there
+    /// read. The standing count took the word, and a line reads it
+    /// there where that count stands beside the copy
+    /// ([`DispatchCredit::stand_beside`]). Under a count that starts
+    /// taking ends, a send told there
     /// behind this step counts on, to its worker's next report, and
     /// with no report to that worker's next membership change.
     ///

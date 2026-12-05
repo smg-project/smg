@@ -173,18 +173,31 @@
 //!   The count reads each send as ended, and takes the ends of the next
 //!   document's leases alone ([`DispatchCredit::ends_from`]). A send
 //!   decided ahead of the push and sent behind it joins the ended sends
-//!   at its dispatch. So a line starts empty at such a push and reads
-//!   the sends decided from it on: the use reads low by each earlier
-//!   send, until that send ends or a release through its worker's next
-//!   report. That release starts the row's ended sends anew: it runs
-//!   where a report is sampled at least the count's report delay
-//!   behind the oldest send the row holds. An earlier send that it
-//!   leaves in the row counts again from there, past its own end,
-//!   until a later report states it: the use reads high. Under a
-//!   worker with no report nothing starts anew. Under `enforce` such a
-//!   line may pass up to its limit beside the earlier sends until
-//!   then. A count under a time limit takes no end and reads none of
-//!   its sends as ended: its line starts with the sends it holds.
+//!   at its dispatch.
+//!   Where both documents state a line, a copy that takes ends stands
+//!   beside the standing count its push leaves behind, one that no
+//!   count of the next engine stands under the settings of
+//!   ([`DispatchCredit::stand_beside`]). The line reads the two as one
+//!   sum. That count holds each earlier send as its own line read it,
+//!   and hears the dispatch and the end of an earlier lease and each
+//!   membership change: the line reads each earlier send until it
+//!   ends, and under a time limit of that count to the limit.
+//!   No count is left behind at a first line, where another profile of
+//!   the next document keeps the settings before, and for a second
+//!   copy where one count is left. There a line starts empty at the
+//!   push and reads the sends decided from it on: the use reads low by
+//!   each earlier send, until that send ends or a release through its
+//!   worker's next report. Under `enforce` such a line may pass up to
+//!   its limit beside the earlier sends until then.
+//!   That release starts the row's ended sends anew, with a count
+//!   beside or with none: it runs where a report is sampled at least
+//!   the count's report delay behind the oldest send the row holds. An
+//!   earlier send that it leaves in the row counts again from there,
+//!   past its own end, until a later report states it: the use reads
+//!   high, and by a send in flight twice while the count beside holds
+//!   it too. Under a worker with no report nothing starts anew. A
+//!   count under a time limit takes no end and reads none of its sends
+//!   as ended: its line starts with the sends it holds.
 //! - *A word that races the store of a push.* A thread may enter under
 //!   the document that stood until the push's document and its number
 //!   both stand, and an entry that read that document speaks to its
@@ -197,7 +210,9 @@
 //!   that puts its document in force ([`Engine::succeed_again`]). A
 //!   send told to the engine that stood behind that step counts on:
 //!   one part high, to its worker's next report or its next
-//!   membership change. A copy's lines read nothing of such a word.
+//!   membership change. A copy's rows read nothing of such a word: its
+//!   line reads the word on the count that stood, where that count
+//!   stands beside the copy.
 //!
 //! **An admission's limits.** An admission that states limits has them
 //! kept here too, apart from its lines ([`Limited`]): one that states no
@@ -387,7 +402,9 @@ impl LineRule {
     /// The side's count, where it takes ends, is read as each rank's
     /// sends less its ended ones, the sends in flight
     /// ([`DispatchCreditPass::flying`]): the count holds an ended send
-    /// until the worker's next report. A term never reads under zero.
+    /// until the worker's next report. The standing counts beside it are
+    /// read with it, each by its own settings
+    /// ([`DispatchCredit::stand_beside`]). A term never reads under zero.
     ///
     /// [`DispatchCreditPass::flying`]: crate::tracking::dispatch_credit::DispatchCreditPass::flying
     fn part(
@@ -410,10 +427,15 @@ impl LineRule {
         // The side's count and the admission's own, one sum: a send is in
         // one of the two, by whether its pick's stages heard of it. No
         // end is told to the admission's own: it is read whole.
-        for (sent, told) in [(&self.sent, true), (&self.untold, false)] {
-            let Some(sent) = sent else {
-                continue;
-            };
+        let own = [(&self.sent, true), (&self.untold, false)];
+        let own = own
+            .into_iter()
+            .filter_map(|(sent, told)| Some((&**sent.as_ref()?, told)));
+        // The side's count is read with the standing counts beside it:
+        // each holds the sends of earlier documents' leases, and is read
+        // as its own line read it ([`DispatchCredit::stand_beside`]).
+        let beside = self.sent.iter().flat_map(|sent| sent.beside());
+        for (sent, told) in own.chain(beside.map(|sent| (&**sent, true))) {
             let facts = RequestFacts {
                 now_micros,
                 ..RequestFacts::default()

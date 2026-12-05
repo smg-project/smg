@@ -8724,11 +8724,61 @@ impl Engine {
                 // A count this engine kept is the standing one itself.
                 Some(stood) if Arc::ptr_eq(credit, stood) => {}
                 Some(stood) => credit.succeed(stood),
-                None => credit.copy_fullest(prior),
+                None => {
+                    credit.copy_fullest(prior);
+                    #[cfg(feature = "in-process")]
+                    if let Some(left) = self.left_behind(standing, credit) {
+                        credit.stand_beside(left);
+                    }
+                }
             }
             #[cfg(feature = "in-process")]
             self.ends_behind(standing, credit, stood.map(|stood| stood.ends_since()));
         }
+    }
+
+    /// The standing count that `credit` stands beside where a push lays
+    /// its rows as a copy ([`Self::succeed_counts`]): one that this
+    /// engine's document leaves behind, under a document that states a
+    /// line as the standing one did. Both count each send whole, as a
+    /// line's count does: a count that credits a send's remainder is
+    /// read by no line, and stands beside none. No count of this engine
+    /// stands under its settings: this engine tells it no send of its
+    /// own leases, so what it holds is the earlier sends alone
+    /// ([`DispatchCredit::stand_beside`]). `credit` takes ends: a count
+    /// under a time limit reads its copy whole, and stands beside none.
+    ///
+    /// A standing count has one taker. Of this engine's counts that find
+    /// none under their settings, the first takes the first count left,
+    /// the second the next, at either run of a push. `None` where none
+    /// is left: the copy's line starts with no send. So it is where
+    /// another profile of the document keeps the count before. This
+    /// engine goes on telling that count, whose rows take each new send
+    /// too, and no read tells those from the earlier ones.
+    #[cfg(feature = "in-process")]
+    fn left_behind<'s>(
+        &self,
+        standing: &'s Engine,
+        credit: &Arc<DispatchCredit>,
+    ) -> Option<&'s Arc<DispatchCredit>> {
+        let whole = |count: &Arc<DispatchCredit>| !count.credits_remainder();
+        let lined = self.ends_sends() && standing.ends_sends();
+        if !(lined && credit.takes_ends() && whole(credit)) {
+            return None;
+        }
+        let among = |counts: &[Arc<DispatchCredit>], count: &Arc<DispatchCredit>| {
+            counts.iter().any(|other| other.settings == count.settings)
+        };
+        // One taker a count: each count ahead of this one that found no
+        // standing count under its settings took the one at its turn.
+        let lacks = |own: &&Arc<DispatchCredit>| {
+            own.takes_ends() && whole(own) && !among(&standing.sent_credits, own)
+        };
+        let ahead = self.sent_credits.iter();
+        let ahead = ahead.take_while(|own| !Arc::ptr_eq(own, credit));
+        let ahead = ahead.filter(lacks).count();
+        let left = |count: &&Arc<DispatchCredit>| whole(count) && !among(&self.sent_credits, count);
+        standing.sent_credits.iter().filter(left).nth(ahead)
     }
 
     /// What `credit`, a count of this engine, takes of ends behind a
@@ -8748,9 +8798,11 @@ impl Engine {
     /// ([`DispatchCredit::ends_from`]): under a document that turns the
     /// first line on, where no count stood, and behind a copy. A copy's
     /// rows are its own, and a word told to the standing engine behind
-    /// the copy's read reaches none of them. So a copy keeps no send of
-    /// an older lease for a line to read, and no end of one can be
-    /// missed: its line starts with no send at the push.
+    /// the copy's read reaches none of them. So a copy's rows keep no
+    /// send of an older lease for a line to read, and no end of one can
+    /// be missed there. Its line reads those sends on the standing
+    /// count the push leaves behind, and starts with no send where none
+    /// is left ([`Self::left_behind`]).
     #[cfg(feature = "in-process")]
     fn ends_behind(&self, standing: &Engine, credit: &DispatchCredit, stood: Option<u64>) {
         if !self.ends_sends() {
