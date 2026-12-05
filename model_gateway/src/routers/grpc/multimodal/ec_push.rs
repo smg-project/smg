@@ -203,16 +203,39 @@ fn consumer_address(addrs: &[String], rank: Option<usize>) -> Option<&str> {
 /// KV transfer, the encoder's DP rank, one token of sampling, and the transfer
 /// params (a push destination reserves one gateway-minted transfer id per
 /// media item; a pull connector gets an empty object and returns its handles).
+/// The prompt's ids and media move into the copy: the encoder's answer
+/// replaces them on `original` (see [`apply_completion`]) and a failed encode
+/// drops the request. The sampling and KV transfer params the copy replaces
+/// stay on `original`, uncopied.
 fn encoder_request(
-    original: &vllm::GenerateRequest,
+    original: &mut vllm::GenerateRequest,
     worker: &dyn Worker,
     destination: Option<&str>,
 ) -> (vllm::GenerateRequest, serde_json::Value) {
+    let sampling_params = original.sampling_params.take();
+    let kv_transfer_params = original.kv_transfer_params.take();
+    let kv_transfer_params_json = original.kv_transfer_params_json.take();
+    let media_refs = original.media_refs.take();
+    let mm_inputs = original.mm_inputs.take();
+    let extra_mm_inputs = std::mem::take(&mut original.extra_mm_inputs);
+    let input_ids = match original.input.as_mut() {
+        Some(vllm::generate_request::Input::Tokenized(prompt)) => {
+            std::mem::take(&mut prompt.input_ids)
+        }
+        _ => Vec::new(),
+    };
     let mut encoder = original.clone();
+    original.sampling_params = sampling_params;
+    original.kv_transfer_params = kv_transfer_params;
+    original.kv_transfer_params_json = kv_transfer_params_json;
+    if let Some(vllm::generate_request::Input::Tokenized(prompt)) = encoder.input.as_mut() {
+        prompt.input_ids = input_ids;
+    }
+    encoder.media_refs = media_refs;
+    encoder.mm_inputs = mm_inputs;
+    encoder.extra_mm_inputs = extra_mm_inputs;
     encoder.request_id = format!("{}-encode-{}", encoder.request_id, Uuid::now_v7());
     encoder.stream = false;
-    encoder.kv_transfer_params = None;
-    encoder.kv_transfer_params_json = None;
     encoder.data_parallel_rank = worker.dp_rank().map(|rank| rank as i32);
     encoder.sampling_params = Some(vllm::SamplingParams {
         max_tokens: Some(1),
