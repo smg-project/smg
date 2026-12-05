@@ -8,6 +8,11 @@
 //! binding that lets it: the ring then places both of its sides. A pair
 //! another binding's canary took walks the ring where its decode is
 //! decided again under the binding that names the profile.
+//!
+//! The last cases hold a second such profile. A pair's two sides may name
+//! two of one rule: one list of places is both sides'. Two pair bindings
+//! may read the ring by two rules: what makes a pair's request asks the
+//! request's own binding, and states the places of that binding's sides.
 
 use super::{
     super::{lent_ring_shadows::Walked, overriding::naming},
@@ -300,4 +305,84 @@ fn a_canarys_pair_decided_again_under_a_ring_binding_walks_the_lent_ring() {
         assert_eq!(placement.decode_profile, Some(label), "{label}, again");
     }
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+}
+
+/// A pair's two sides may name two profiles that read the ring by one
+/// rule, beside a match on the request. Here the prefill side is `ring`'s
+/// and the decode side is `zone`'s, the same profile under another name.
+/// One list of places is both sides', whichever profile states it, and
+/// each side takes the first worker of its own list that the ring's walk
+/// reaches, though those two hold a request each. A short prompt's pair
+/// reads none of the places.
+#[test]
+fn a_pairs_two_sides_of_two_profiles_of_one_rule_walk_the_lent_ring() {
+    let sides = r#""prefill":"ring","decode":"zone""#;
+    let mut document = by_ring("pd-pair", BY_HEADS, [sides, UNREAD], "");
+    let twin = document.profiles.get("ring").cloned();
+    let twin = twin.expect("the ring's profile");
+    document.profiles.insert("zone".to_owned(), twin);
+    let engine = hosted(engine_of(&document));
+    let lists = Lists::of(2, 2);
+    let ring = owned_by(&[&lists.prefills[1], &lists.decodes[1]]);
+    lists.prefills[1].increment_load();
+    lists.decodes[1].increment_load();
+    let long = asked(engine, &lists, Some(&ring), 1024, &(), None);
+    assert_eq!(long, ((1, 1), ("ring", Some("zone"))));
+    let walked = walks(&ring);
+    assert!(walked > 0, "the two sides walk the ring");
+    let (_, labels) = asked(engine, &lists, Some(&ring), 64, &(), None);
+    assert_eq!(labels, ("turns", Some("idle")));
+    assert_eq!(walks(&ring), walked, "a short prompt's pair walks none");
+}
+
+/// Two pair bindings of one model read the lent ring by two rules, each
+/// pair by its own binding's decode profile. A long prompt's decode side
+/// is `ring`'s, which cuts a prompt at 256 tokens, and every other pair's
+/// is `zone`'s, which cuts at 16. The lent ring places a head at its
+/// length in tokens, and its walk reaches the first decode from the place
+/// of a head of sixteen tokens and the second from every other place. So
+/// a prompt of 300 tokens pairs with the first decode, stated its head of
+/// sixteen, and one of 1,024 tokens with the second, stated its head of
+/// 256. Each answer holds whichever of the two was asked last, for eight
+/// prompts of each length that hold other tokens each: lent no ring, a
+/// decode stage would spread them by its own.
+#[test]
+fn two_pair_bindings_each_read_the_lent_ring_by_their_own_decode_rule() {
+    let long = r#""prefill":"turns","decode":"ring""#;
+    let short = r#""prefill":"turns","decode":"zone""#;
+    let mut document = by_ring("pd-pair", BY_HEADS, [long, short], "");
+    let zone = r#"{"score":[{"consistent-hash":{"prefix_tokens":16}}],"pick":"best"}"#;
+    let zone = serde_json::from_str(zone).expect("a well-formed profile");
+    document.profiles.insert("zone".to_owned(), zone);
+    let engine = hosted(engine_of(&document));
+    let lists = Lists::of(2, 2);
+    let classes = lists.every();
+    let ring = ByDepth {
+        shallowest: lists.decodes[0].url().to_owned(),
+        deeper: lists.decodes[1].url().to_owned(),
+    };
+    let placed = |from: u32, tokens: u32| {
+        let ids: Vec<u32> = (from..from + tokens).collect();
+        let request = PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids),
+                ..Prompt::NONE
+            },
+            ring: Some(&ring),
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        };
+        let placement = engine.place(&request).expect("a placement");
+        (lists.places(&placement).1, placement.decode_profile)
+    };
+    // Eight prompts of each length, of other tokens each: on the lent ring
+    // a head stands at its length, whatever it holds. A decode stage's own
+    // ring would spread them.
+    for turn in 0..8 {
+        let from = turn * 2_000;
+        let short = placed(from, 300);
+        assert_eq!(short, (0, Some("zone")), "turn {turn}: a head of sixteen");
+        let long = placed(from, 1024);
+        assert_eq!(long, (1, Some("ring")), "turn {turn}: a head of 256");
+    }
+    assert_eq!(engine.faults(), 0, "no fault");
 }

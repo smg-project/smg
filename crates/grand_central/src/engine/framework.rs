@@ -6747,6 +6747,18 @@ pub struct Engine {
     /// ([`Self::host_holds_requests`]).
     #[cfg(feature = "follower")]
     host_holds: bool,
+    /// Whether the engine was told that the profiles of two bindings one
+    /// model's requests can take read a hash ring by two rules
+    /// ([`Self::rings_by_request`]). What answers for a request's place
+    /// on a lent ring is then asked of the request's own binding
+    /// ([`Self::asked_ring_of`]). A question of the model alone is still
+    /// answered by the model's first such profile
+    /// ([`Self::asked_ring`]). The word stands on the engine, and not
+    /// with the other words of a document that matches requests: what
+    /// makes a request reads it on the miss of the model's lookup
+    /// ([`Self::ring_profiles_by`]), in one test and no load ahead of it.
+    #[cfg(feature = "in-process")]
+    asks_ring_by_request: bool,
     /// The age limit of load reports a decision by rank checks a report
     /// by: the limit its document's build started under
     /// ([`Engine::built`]), and none for an engine made in code.
@@ -8764,6 +8776,8 @@ impl Engine {
             explain_sample: 0,
             #[cfg(feature = "follower")]
             host_holds: false,
+            #[cfg(feature = "in-process")]
+            asks_ring_by_request: false,
             max_report_age_ms: None,
             keepers,
             takers,
@@ -9627,15 +9641,43 @@ impl Engine {
     /// ([`KeySources::derive_keys`](crate::document::KeySources::derive_keys)).
     /// For a model whose first binding asks a fact of the request the
     /// answer is the model's: that of the first profile that reads a ring
-    /// among the bindings its requests can take. The validator holds the
+    /// among the bindings its requests can take. Under a host that states
+    /// a request's places by this answer, the validator holds the
     /// profiles those requests can be decided or asked by to read the ring
     /// alike, so the answer is each one's. Where they place by the routing
     /// value's text, every request of the model is stated its own key's
     /// place, and a request that a profile with no ring decides reads
-    /// none.
+    /// none. Under a host whose requests state the deciding profile's
+    /// places, two bindings of the model may read the ring by two rules:
+    /// the answer here stays the model's first profile's, and what makes
+    /// that host's requests asks by the request. A caller that states a
+    /// place by this answer there states it by the first profile's word,
+    /// whichever binding takes the request: a controller reads a frame's
+    /// places by the word of the frame's own binding.
     #[must_use]
     pub fn states_key_place(&self, model: &str, phase: Phase) -> bool {
         self.key_place_of(self.ring_profiles(model, phase))
+    }
+
+    /// [`Self::ring_profiles`] for one request, whose match facts
+    /// `matched` states: the profiles the request is placed by on a lent
+    /// ring. They are the model's under every document but one whose
+    /// bindings read a ring by two rules for one model, where the
+    /// request's own binding answers ([`Self::ring_profiles_by`]). Both
+    /// ends of a frame ask it, and read both words off the one answer
+    /// ([`Self::key_place_of`], [`Self::head_rule_of`]): a gateway that
+    /// states a list of places, and the controller that lends its ring
+    /// beside that list. No other build holds it. `matched` is called
+    /// under that one document alone.
+    #[cfg(any(feature = "follower", feature = "controller"))]
+    pub(crate) fn ring_profiles_of<'f>(
+        &self,
+        model: &str,
+        phase: Phase,
+        matched: impl FnOnce() -> RequestFacts<'f>,
+    ) -> RingProfiles {
+        let asked = move || self.asked_ring_of(&matched(), phase);
+        self.ring_profiles_by(model, phase, asked)
     }
 
     /// The profiles a request of `phase` for `model` is placed by on a
@@ -9649,15 +9691,62 @@ impl Engine {
     /// Where the model's first binding asks a fact of the request, no one
     /// binding answers, and the answer is the model's: the first profile
     /// that reads a ring among the bindings its requests can take, on a
-    /// side of a pair too ([`Self::asked_ring`]). The validator holds the
+    /// side of a pair too ([`Self::asked_ring`]). Under a host that states
+    /// a request's places by this answer, the validator holds the
     /// profiles one model's requests can be decided or asked by to read a
     /// ring alike: by a request's heads cut under one rule, or by its
     /// routing value's text. So a request of the model that another
     /// profile decides is stated its places by the same word. It reads
     /// them where its profile reads a ring, and none where it does not:
-    /// the profile named here is not said to decide the request.
+    /// the profile named here is not said to decide the request. What
+    /// makes a host's requests asks by the request
+    /// (`Self::ring_profiles_by`, in a build with the engine over worker
+    /// lists).
     pub(crate) fn ring_profiles(&self, model: &str, phase: Phase) -> RingProfiles {
         let Some((entry, own, _)) = self.resolve(model, phase) else {
+            return self.asked_ring(model, phase);
+        };
+        let decode = (phase == Phase::Prefill)
+            .then(|| paired(entry))
+            .flatten()
+            .and_then(|pair| profile_index(&pair.binding, Phase::Decode));
+        (Some(usize::from(own)), decode.map(usize::from))
+    }
+
+    /// [`Self::ring_profiles`] for what asks by the request: what makes a
+    /// host's requests, and the two ends of a frame. A model one binding
+    /// takes whole is answered by that binding, as there. Where the
+    /// model's first binding asks a fact of the request, the answer is the
+    /// model's under every document but one whose bindings read a ring by
+    /// two rules for one model ([`Self::rings_by_request`]). Under that
+    /// one `asked` answers: the caller states what a binding's match reads
+    /// of its request and asks the request's own binding
+    /// ([`Self::asked_ring_of`]). No decode profile stands beside that
+    /// answer, as none stands beside the model's.
+    ///
+    /// A request of any other document pays one test of that word, on the
+    /// lookup's miss alone, and no find of its binding ahead of its
+    /// making. The lookup and what follows it are [`Self::ring_profiles`]'s
+    /// line for line, and that function is left as it stood. Two other
+    /// shapes were counted with Callgrind, for a request one binding
+    /// takes whole under the prefix form. One body of the lookup built
+    /// into both callers cost ten instructions. The miss answered as the
+    /// two profiles whole cost seventeen: the profiles were copied
+    /// through the frame of what makes a request. So `asked` answers one
+    /// profile's index, which comes back in registers, and the model's
+    /// answer stays the one call that writes the two profiles where the
+    /// caller keeps them.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn ring_profiles_by(
+        &self,
+        model: &str,
+        phase: Phase,
+        asked: impl FnOnce() -> Option<usize>,
+    ) -> RingProfiles {
+        let Some((entry, own, _)) = self.resolve(model, phase) else {
+            if self.asks_ring_by_request {
+                return (asked(), None);
+            }
             return self.asked_ring(model, phase);
         };
         let decode = (phase == Phase::Prefill)
@@ -9838,11 +9927,14 @@ impl Engine {
     ///
     /// For a model whose first binding asks a fact of the request the rule
     /// is the model's: that of the first profile that reads a ring among
-    /// the bindings its requests can take. The validator holds every other
+    /// the bindings its requests can take. Under a host that states a
+    /// request's places by this answer, the validator holds every other
     /// profile those requests can be decided or asked by to the same rule.
     /// Every request of the model is stated its heads' places by that
     /// rule, and a request that a profile with no ring decides reads none
-    /// of them.
+    /// of them. Under a host whose requests state the deciding profile's
+    /// places, two bindings of the model may cut by two rules: the answer
+    /// here stays the model's first profile's.
     #[must_use]
     pub fn states_head_places(&self, model: &str, phase: Phase) -> Option<HeadRule<'_>> {
         self.head_rule_of(self.ring_profiles(model, phase))

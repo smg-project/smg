@@ -1053,6 +1053,17 @@ const CELLS: &[Cell] = &[
         document: drawn_beside_a_ring,
         ..Cell::PLAIN
     },
+    // That cell beside a second profile that reads the ring, by another
+    // rule, bound to prompts no turn is as long as either. The model's
+    // bindings then read the ring by two rules: each turn's binding is
+    // found ahead of its making, and the turn, whose own profile reads no
+    // ring, is stated no place. Counted against
+    // `power_of_two_by_size_beside_a_ring`, the same turn under one rule.
+    Cell {
+        name: "power_of_two_by_size_beside_two_rings",
+        document: drawn_beside_two_rings,
+        ..Cell::PLAIN
+    },
     // The `power_of_two_by_size` document under the callers and the host
     // of `cache_aware_held`, then the same with the estimate asked in the
     // size's place. A turn's binding is found by its request in both. By
@@ -1336,6 +1347,25 @@ fn drawn_beside_a_ring() -> PolicySpec {
     long.profile = Some("ring".to_owned());
     long.matcher.prompt_tokens = serde_json::from_str(r#"{"min":1000000}"#).ok();
     document.bindings.insert(0, long);
+    document
+}
+
+/// The `power_of_two_by_size_beside_two_rings` cell's document: that of
+/// `power_of_two_by_size_beside_a_ring` behind a binding that takes the
+/// model's prompts of two million tokens and more for a second profile of
+/// the prefix form, which cuts a prompt at 512 tokens where the preset's
+/// cuts at 256. No turn of the cell is as long as either binding asks: the
+/// binding of `power_of_two_by_size` takes each.
+fn drawn_beside_two_rings() -> PolicySpec {
+    let mut document = drawn_beside_a_ring();
+    let mut deep = document.profiles["ring"].clone();
+    let by_depth = r#"[{"consistent-hash":{"prefix_tokens":512}}]"#;
+    deep.score = serde_json::from_str(by_depth).expect("a scorer");
+    document.profiles.insert("deep".to_owned(), deep);
+    let mut longest = document.bindings[0].clone();
+    longest.profile = Some("deep".to_owned());
+    longest.matcher.prompt_tokens = serde_json::from_str(r#"{"min":2000000}"#).ok();
+    document.bindings.insert(0, longest);
     document
 }
 
