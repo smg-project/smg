@@ -12,10 +12,16 @@
 //! read by the tenant rate limiter's own reader ([`usage_from_body`]). A
 //! `/generate` stream states the counts of each sample's last frame
 //! ([`SseUsageTracker::generate_frame`]).
+//!
+//! Under a spec that limits tokens the worker of a chat or completions
+//! stream is asked for its usage frame ([`asks_frame`]): its request's end
+//! states the stream's tokens by it. A client that did not ask for the
+//! frame reads the stream without it ([`StreamUsageObserver::read`]).
 
 use std::sync::Arc;
 
 use axum::response::Response;
+use bytes::Bytes;
 use openai_protocol::event_types::ResponseEvent;
 use serde::Deserialize;
 use serde_json::{value::RawValue, Map, Value};
@@ -30,6 +36,15 @@ use crate::{
 struct UsageOnly<'a> {
     #[serde(borrow)]
     usage: Option<&'a RawValue>,
+}
+
+/// A chunk of a chat or completions stream, read for its usage and for
+/// whether it holds a choice.
+#[derive(Deserialize)]
+struct StreamChunk<'a> {
+    #[serde(borrow)]
+    usage: Option<&'a RawValue>,
+    choices: Option<Vec<serde::de::IgnoredAny>>,
 }
 
 pub(crate) const CHAT_COMPLETIONS_ROUTE: &str = "/v1/chat/completions";
@@ -78,6 +93,17 @@ fn reads_usage(route: &str) -> bool {
 #[inline(always)]
 pub(crate) fn end_takes(end: &RequestEnd, callers: &Callers) -> bool {
     !end.is_empty() && callers.limits_tokens()
+}
+
+/// Whether the worker of a stream to `route` is asked for its usage frame:
+/// a chat or completions stream under a spec that limits tokens. Such a
+/// stream states its tokens in that frame alone, where its request asks. A
+/// route tests this for a request that streams, where it writes the body.
+/// The callers' word is asked first: a spec that limits no tokens pays one
+/// load and no compare of the route.
+#[inline]
+pub(crate) fn asks_frame(route: &str, callers: &Callers) -> bool {
+    callers.limits_tokens() && matches!(route, CHAT_COMPLETIONS_ROUTE | COMPLETIONS_ROUTE)
 }
 
 /// Whether the request's `end` takes the tokens of an answer to `route`,
@@ -449,6 +475,13 @@ impl SseUsageTracker {
     /// an event of one `data:` line that ends in the same chunk: only a line
     /// or an event that a chunk end cuts is copied into a buffer.
     pub(crate) fn feed(&mut self, chunk: &[u8]) {
+        self.scan(chunk, |_, _| {});
+    }
+
+    /// [`Self::feed`], telling `ended` each event that ends in `chunk`: how
+    /// many of the chunk's bytes stand ahead of the end of its blank line,
+    /// and whether it is a frame of usage alone ([`Self::process_event`]).
+    fn scan(&mut self, chunk: &[u8], mut ended: impl FnMut(usize, bool)) {
         let mut rest = chunk;
         if self.after_cr && !rest.is_empty() {
             self.after_cr = false;
@@ -458,17 +491,18 @@ impl SseUsageTracker {
         let mut pending: Option<&[u8]> = None;
         while let Some(end) = memchr::memchr2(b'\n', b'\r', rest) {
             let line = &rest[..end];
-            if self.skip_line || !self.line_buf.is_empty() {
+            let event = if self.skip_line || !self.line_buf.is_empty() {
                 // The line began in an earlier chunk.
                 self.push_line_bytes(line);
-                self.finish_line();
+                self.finish_line()
             } else if line.len() > MAX_SSE_USAGE_EVENT_BYTES {
                 pending = None;
                 self.skip_event = true;
                 self.event_data.clear();
+                None
             } else {
-                self.finish_whole_line(line, &mut pending);
-            }
+                self.finish_whole_line(line, &mut pending)
+            };
             let is_cr = rest[end] == b'\r';
             rest = &rest[end + 1..];
             if is_cr {
@@ -477,6 +511,9 @@ impl SseUsageTracker {
                 } else {
                     rest = rest.strip_prefix(b"\n").unwrap_or(rest);
                 }
+            }
+            if let Some(alone) = event {
+                ended(chunk.len() - rest.len(), alone);
             }
         }
         if let Some(payload) = pending {
@@ -515,17 +552,19 @@ impl SseUsageTracker {
         self.line_buf.extend_from_slice(bytes);
     }
 
-    /// The end of a line that began in an earlier chunk.
-    fn finish_line(&mut self) {
+    /// The end of a line that began in an earlier chunk. `Some` where the
+    /// line is blank and ends an event: [`Self::flush_event`]'s word of it.
+    fn finish_line(&mut self) -> Option<bool> {
         if self.skip_line {
             self.skip_line = false;
             self.skip_event = true;
             self.event_data.clear();
-            return;
+            return None;
         }
         let line = self.line_buf.as_slice();
+        let mut event = None;
         if line.is_empty() {
-            self.flush_event(None);
+            event = Some(self.flush_event(None));
         } else if !self.skip_event {
             if let Some(after_colon) = line.strip_prefix(b"data:") {
                 let payload = after_colon.strip_prefix(b" ").unwrap_or(after_colon);
@@ -533,22 +572,29 @@ impl SseUsageTracker {
             }
         }
         self.line_buf.clear();
+        event
     }
 
     /// The end of a line that lies whole in the chunk. `pending` is the
     /// payload of the open event's only `data:` line while the chunk still
-    /// lends it: an event that ends there is read in place.
-    fn finish_whole_line<'a>(&mut self, line: &'a [u8], pending: &mut Option<&'a [u8]>) {
+    /// lends it: an event that ends there is read in place. `Some` where the
+    /// line is blank and ends an event, as [`Self::finish_line`] answers.
+    fn finish_whole_line<'a>(
+        &mut self,
+        line: &'a [u8],
+        pending: &mut Option<&'a [u8]>,
+    ) -> Option<bool> {
         if line.is_empty() {
-            self.flush_event(pending.take());
-        } else if !self.skip_event {
+            return Some(self.flush_event(pending.take()));
+        }
+        if !self.skip_event {
             if let Some(after_colon) = line.strip_prefix(b"data:") {
                 let payload = after_colon.strip_prefix(b" ").unwrap_or(after_colon);
                 if pending.is_none() && self.event_data.is_empty() {
                     if !payload.is_empty() {
                         *pending = Some(payload);
                     }
-                    return;
+                    return None;
                 }
                 if let Some(first) = pending.take() {
                     self.event_data.extend_from_slice(first);
@@ -556,6 +602,7 @@ impl SseUsageTracker {
                 Self::join_data(&mut self.event_data, &mut self.skip_event, payload);
             }
         }
+        None
     }
 
     /// Append one `data:` payload to the open event, its lines joined by LF.
@@ -574,26 +621,40 @@ impl SseUsageTracker {
 
     /// The blank line that ends an event. Its data is `lent` where the
     /// event was one `data:` line its chunk still lends, else the buffer.
-    fn flush_event(&mut self, lent: Option<&[u8]>) {
+    /// Answers whether the event is a frame of usage alone
+    /// ([`Self::process_event`]): an event that is not read is none.
+    fn flush_event(&mut self, lent: Option<&[u8]>) -> bool {
         if self.skip_event {
             self.skip_event = false;
             self.event_data.clear();
-            return;
+            return false;
         }
         let data = lent.unwrap_or(&self.event_data);
         if data.is_empty() {
-            return;
+            return false;
         }
-        Self::process_event(self.route, &mut self.latest, &mut self.messages, data);
+        let mut alone = false;
+        Self::process_event(
+            self.route,
+            &mut self.latest,
+            &mut self.messages,
+            data,
+            &mut alone,
+        );
         self.event_data.clear();
+        alone
     }
 
     /// Read one event's data, wherever it lies, into the fields it reports to.
+    /// `alone` is set where the event is a frame of usage alone: a chunk of a
+    /// chat or completions stream that states a usage object and holds no
+    /// choice, which is the frame a worker writes where its request asks.
     fn process_event(
         route: &'static str,
         latest: &mut Option<ReportedUsage>,
         messages: &mut MessagesStreamState,
         data: &[u8],
+        alone: &mut bool,
     ) {
         if data == b"[DONE]" {
             return;
@@ -605,7 +666,7 @@ impl SseUsageTracker {
                 if !has_usage {
                     return;
                 }
-                let Ok(frame) = serde_json::from_slice::<UsageOnly<'_>>(data) else {
+                let Ok(frame) = serde_json::from_slice::<StreamChunk<'_>>(data) else {
                     return;
                 };
                 let Some(raw_usage) = frame.usage else {
@@ -615,6 +676,7 @@ impl SseUsageTracker {
                     if let Some(parsed) = parse_route_usage(CHAT_COMPLETIONS_ROUTE, &usage) {
                         *latest = Some(parsed);
                     }
+                    *alone = usage.is_object() && frame.choices.is_none_or(|held| held.is_empty());
                 }
             }
             RESPONSES_ROUTE => {
@@ -761,6 +823,10 @@ pub(crate) struct StreamUsageObserver {
     tracker: SseUsageTracker,
     /// Whether the request's end takes the stream's tokens ([`end_reads`]).
     states: bool,
+    /// `Some` where the gateway asked the stream's worker for its usage
+    /// frame, which is then kept from the client ([`Self::read`]): the bytes
+    /// of the event the stream has open, which wait for its end.
+    held: Option<Vec<u8>>,
 }
 
 impl StreamUsageObserver {
@@ -770,6 +836,7 @@ impl StreamUsageObserver {
             target: Some(target),
             tracker,
             states: false,
+            held: None,
         }
     }
 
@@ -810,12 +877,107 @@ impl StreamUsageObserver {
                 target: None,
                 tracker: SseUsageTracker::new(route),
                 states,
+                held: None,
             },
         }
     }
 
+    /// [`Self::for_readers`], for a route that may have asked the stream's
+    /// worker for its usage frame ([`asks_frame`]). `asked` says that it
+    /// wrote the ask. The observer of such a stream stands whoever reads,
+    /// and keeps the frame from the client ([`Self::read`]).
+    #[inline(always)]
+    pub(crate) fn for_stream(
+        target: Option<TenantUsageTarget>,
+        route: &'static str,
+        end: &RequestEnd,
+        callers: &Callers,
+        asked: bool,
+    ) -> Option<Self> {
+        if !asked {
+            return Self::for_readers(target, route, end, callers);
+        }
+        let mut observer = Self::reading(target, route, end_reads(route, end, callers));
+        observer.held = Some(Vec::new());
+        Some(observer)
+    }
+
     pub(crate) fn feed(&mut self, chunk: &[u8]) {
         self.tracker.feed(chunk);
+    }
+
+    /// Reads `chunk` as [`Self::feed`] does, and answers what of it the
+    /// client reads: all of it, but on a stream whose usage frame the
+    /// gateway asked for ([`Self::for_stream`]). `None` where the client
+    /// reads none of it yet, which only such a stream answers.
+    #[inline]
+    pub(crate) fn read(&mut self, chunk: Bytes) -> Option<Bytes> {
+        if self.held.is_none() {
+            self.feed(&chunk);
+            return Some(chunk);
+        }
+        Some(self.keep(chunk)).filter(|read| !read.is_empty())
+    }
+
+    /// [`Self::read`] on a stream whose usage frame the gateway asked for.
+    /// The client reads every event but a frame of usage alone
+    /// ([`SseUsageTracker::process_event`]). An event goes on at its blank
+    /// line, where it is known: the bytes of an event `chunk` leaves open
+    /// wait for its end. An event that outgrows the scan's bound is not
+    /// read: from there its bytes go on as they come. A chunk of whole
+    /// events with no such frame goes on as it is. A line feed that a chunk
+    /// end parts from its carriage return goes on with the next event,
+    /// behind a kept frame too.
+    #[inline(never)]
+    fn keep(&mut self, mut chunk: Bytes) -> Bytes {
+        let (tracker, Some(held)) = (&mut self.tracker, self.held.as_mut()) else {
+            return chunk;
+        };
+        // What the client reads, once it is not the chunk's own first bytes.
+        let mut out = (!held.is_empty()).then(|| std::mem::take(held));
+        let mut start = 0;
+        tracker.scan(&chunk, |end, alone| {
+            match &mut out {
+                Some(out) if !alone => out.extend_from_slice(&chunk[start..end]),
+                // What waited is the frame's own first bytes.
+                Some(out) if start == 0 => out.clear(),
+                Some(_) => {}
+                None if alone => out = Some(chunk[..start].to_vec()),
+                None => {}
+            }
+            start = end;
+        });
+        // No event ended in the chunk: what waited waits on.
+        if start == 0 {
+            *held = out.take().unwrap_or_default();
+        }
+        held.extend_from_slice(&chunk[start..]);
+        if held.len() > MAX_SSE_USAGE_EVENT_BYTES || tracker.skip_event {
+            tracker.skip_event = true;
+            tracker.event_data.clear();
+            let mut all = out.unwrap_or_else(|| chunk[..start].to_vec());
+            all.append(held);
+            return all.into();
+        }
+        match out {
+            Some(out) => out.into(),
+            None => {
+                chunk.truncate(start);
+                chunk
+            }
+        }
+    }
+
+    /// `tail`, and behind it the bytes of an event the stream left open
+    /// ([`Self::keep`]): what the client is owed where its worker's stream
+    /// ends. It read such bytes before the gateway asked for the frame.
+    pub(crate) fn behind(&mut self, tail: Bytes) -> Bytes {
+        let Some(held) = self.held.as_mut().filter(|held| !held.is_empty()) else {
+            return tail;
+        };
+        let mut owed = tail.to_vec();
+        owed.append(held);
+        owed.into()
     }
 
     /// States the tokens the stream's events reported on its request's

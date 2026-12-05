@@ -540,8 +540,9 @@ fn last_heard(heard: &Heard) -> String {
     heard.last().cloned().unwrap_or_default()
 }
 
-/// A registry whose callers' word says the spec in force limits tokens. No
-/// spec that validates states such a limit yet, so the word is set by hand.
+/// A registry whose callers' word says the spec in force limits tokens. A
+/// spec sets that word by an admission that is on and states such a limit;
+/// here it is set by hand.
 fn limiting_tokens() -> PolicyRegistry {
     let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
     limiting_tokens_on(&policies);
@@ -1013,5 +1014,284 @@ fn a_generate_stream_states_its_tokens_on_a_heard_end() {
         scan.finish_clean();
         drop((end, guard));
         assert_eq!(last_heard(&heard), word, "{frames:?}");
+    }
+}
+
+/// The frame of usage a worker writes where its request asks for it: the
+/// stream's counts, and no choice.
+const USAGE_FRAME: &str = "data: {\"id\":\"c\",\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":9,\"total_tokens\":16}}\n\n";
+/// A worker's chat stream of two chunks, its frame of usage and its end, as
+/// an engine that writes no `usage` member on its other chunks writes it.
+const KEYLESS_STREAM: [&str; 4] = [
+    "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n",
+    "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+    USAGE_FRAME,
+    "data: [DONE]\n\n",
+];
+/// The same stream as an engine that writes the member as `null` on every
+/// other chunk writes it, asked for the frame or not.
+const NULL_STREAM: [&str; 4] = [
+    "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}],\"usage\":null}\n\n",
+    "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":null}\n\n",
+    USAGE_FRAME,
+    "data: [DONE]\n\n",
+];
+
+/// The observer of a stream whose usage frame the gateway asked for, where
+/// nobody else reads the stream: no tenant, an empty handle and a spec
+/// with no limit of tokens.
+fn keeping(route: &'static str) -> StreamUsageObserver {
+    let unlimited = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let empty = RequestEnd::default();
+    StreamUsageObserver::for_stream(None, route, &empty, unlimited.callers(), true)
+        .expect("an asked stream is scanned whoever reads")
+}
+
+/// What the client reads of `chunks` through `observer`, and of what the
+/// observer still holds where the stream ends.
+fn read_through<C: AsRef<[u8]>>(
+    observer: &mut StreamUsageObserver,
+    chunks: impl IntoIterator<Item = C>,
+) -> Vec<u8> {
+    let mut read = Vec::new();
+    for chunk in chunks {
+        if let Some(part) = observer.read(Bytes::copy_from_slice(chunk.as_ref())) {
+            assert!(!part.is_empty(), "no empty chunk is handed on");
+            read.extend_from_slice(&part);
+        }
+    }
+    read.extend_from_slice(&observer.behind(Bytes::new()));
+    read
+}
+
+/// The gateway asked the worker for the stream's usage frame, and the
+/// client did not. The client reads every chunk as the worker wrote it, the
+/// worker's own bytes, but that frame, and the frame's counts are stated on
+/// the request's end. One shape of worker a round: one that writes no
+/// `usage` member on its other chunks, and one that writes it as `null` on
+/// every chunk.
+#[test]
+fn a_client_that_asked_no_usage_frame_reads_its_stream_without_it() {
+    let limited = limiting_tokens();
+    for stream in [KEYLESS_STREAM, NULL_STREAM] {
+        let (heard, guard, end) = heard_request();
+        let route = CHAT_COMPLETIONS_ROUTE;
+        let mut observer =
+            StreamUsageObserver::for_stream(None, route, &end, limited.callers(), true)
+                .expect("an asked stream is scanned");
+        for chunk in stream {
+            let sent = Bytes::from_static(chunk.as_bytes());
+            let read = observer.read(sent.clone());
+            if chunk == USAGE_FRAME {
+                assert!(read.is_none(), "the frame is kept");
+            } else {
+                let read = read.expect("the client's chunk");
+                assert_eq!(&read[..], chunk.as_bytes());
+                assert_eq!(read.as_ptr(), sent.as_ptr(), "{chunk}: the worker's bytes");
+            }
+        }
+        assert!(observer.behind(Bytes::new()).is_empty());
+        observer.state(&end);
+        end.report(200, || true);
+        observer.finish_clean();
+        drop((end, guard));
+        assert_eq!(last_heard(&heard), "completed Ok 200 in 7 out 9");
+    }
+}
+
+/// A chunk end may fall anywhere. An event goes on at its blank line, and
+/// the frame is kept whole wherever its bytes were parted: the stream's
+/// other bytes reach the client as they were written, in two parts at
+/// every place and byte by byte.
+#[test]
+fn a_usage_frame_is_kept_wherever_a_chunk_end_falls() {
+    for stream in [KEYLESS_STREAM, NULL_STREAM] {
+        let whole = stream.concat();
+        let wanted = whole.replace(USAGE_FRAME, "");
+        let bytes = whole.as_bytes();
+        for cut in 0..=bytes.len() {
+            let parts = [&bytes[..cut], &bytes[cut..]];
+            let read = read_through(&mut keeping(CHAT_COMPLETIONS_ROUTE), parts);
+            assert_eq!(String::from_utf8_lossy(&read), wanted, "cut at {cut}");
+        }
+        let bytewise = read_through(&mut keeping(COMPLETIONS_ROUTE), bytes.chunks(1));
+        assert_eq!(String::from_utf8_lossy(&bytewise), wanted);
+    }
+}
+
+/// A stream whose lines end in a carriage return and a line feed is read
+/// alike. Where a chunk end parts the two beside the kept frame one line
+/// feed moves, and the client reads the same events: the line feed ahead
+/// of the frame goes with it, and the frame's own last one goes on with
+/// the next event.
+#[test]
+fn a_chunk_end_inside_a_line_end_beside_the_kept_frame_moves_one_line_feed() {
+    let whole = KEYLESS_STREAM.concat().replace('\n', "\r\n");
+    let frame = USAGE_FRAME.replace('\n', "\r\n");
+    let at = whole.find(&frame).expect("the frame");
+    let behind = at + frame.len();
+    let bytes = whole.as_bytes();
+    for cut in 0..=bytes.len() {
+        let parts = [&bytes[..cut], &bytes[cut..]];
+        let read = read_through(&mut keeping(CHAT_COMPLETIONS_ROUTE), parts);
+        let wanted = if cut == at - 1 {
+            [&whole[..at - 1], &whole[behind..]].concat()
+        } else if cut == behind - 1 {
+            [&whole[..at], &whole[behind - 1..]].concat()
+        } else {
+            [&whole[..at], &whole[behind..]].concat()
+        };
+        assert_eq!(String::from_utf8_lossy(&read), wanted, "cut at {cut}");
+    }
+}
+
+/// A chunk may hold several events. The frame is kept from among them,
+/// first, between or last, and a second such frame too.
+#[test]
+fn a_usage_frame_is_kept_from_among_a_chunks_events() {
+    let [first, second, frame, done] = KEYLESS_STREAM;
+    let cases: [(&[&str], &[&str]); 5] = [
+        (&[frame, first, done], &[first, done]),
+        (&[first, frame, done], &[first, done]),
+        (&[first, second, frame], &[first, second]),
+        (&[frame], &[]),
+        (&[first, frame, second, frame, done], &[first, second, done]),
+    ];
+    for (sent, wanted) in cases {
+        let read = read_through(&mut keeping(CHAT_COMPLETIONS_ROUTE), [sent.concat()]);
+        assert_eq!(String::from_utf8_lossy(&read), wanted.concat(), "{sent:?}");
+    }
+}
+
+/// The frame that is kept states a usage object and holds no choice: an
+/// empty list of them, none, or no such member. A chunk that states usage
+/// beside a choice is the client's, and so is every event that states no
+/// usage object.
+#[test]
+fn only_an_event_of_usage_alone_is_kept() {
+    let kept = [
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n\n",
+        "data: {\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n\n",
+        "data: {\"choices\":null,\"usage\":{}}\n\n",
+    ];
+    let passed = [
+        "data: {\"choices\":[{\"index\":0,\"delta\":{}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n\n",
+        "data: {\"choices\":[],\"usage\":null}\n\n",
+        "data: {\"choices\":[],\"usage\":7}\n\n",
+        "data: {\"choices\":[]}\n\n",
+        "data: [DONE]\n\n",
+        ": usage\n\n",
+        "data: usage that is no object\n\n",
+    ];
+    for route in [CHAT_COMPLETIONS_ROUTE, COMPLETIONS_ROUTE] {
+        for event in kept {
+            let read = read_through(&mut keeping(route), [event]);
+            assert!(read.is_empty(), "{route} {event}");
+        }
+        for event in passed {
+            let read = read_through(&mut keeping(route), [event]);
+            assert_eq!(String::from_utf8_lossy(&read), event, "{route}");
+        }
+    }
+}
+
+/// An event the worker leaves open where its stream ends is the client's,
+/// as it was before the gateway asked for the frame. Its bytes wait for
+/// their blank line, and go on behind the stream's tail where none comes.
+/// They are handed once.
+#[test]
+fn an_event_left_open_goes_on_where_the_stream_ends() {
+    let mut observer = keeping(CHAT_COMPLETIONS_ROUTE);
+    let first = KEYLESS_STREAM[0].as_bytes();
+    assert_eq!(
+        observer.read(Bytes::from_static(first)).as_deref(),
+        Some(first)
+    );
+    assert!(observer.read(Bytes::from_static(b"data: [DO")).is_none());
+    assert!(observer.read(Bytes::from_static(b"NE]\n")).is_none());
+    let owed = observer.behind(Bytes::from_static(b"tail "));
+    assert_eq!(&owed[..], b"tail data: [DONE]\n");
+    assert!(observer.behind(Bytes::new()).is_empty());
+}
+
+/// An event that outgrows the scan's bound is never read. Its bytes wait
+/// up to the bound, and from there go on as they come, a frame of usage
+/// inside it too. Its counts are not taken: the client reads what its
+/// worker wrote.
+#[test]
+fn an_event_over_the_scans_bound_goes_on_unread() {
+    let mut event = Vec::new();
+    for _ in 0..3 {
+        event.extend_from_slice(b": ");
+        event.resize(event.len() + MAX_SSE_USAGE_EVENT_BYTES / 2, b'x');
+        event.push(b'\n');
+    }
+    event.extend_from_slice(USAGE_FRAME.as_bytes());
+    let mut observer = keeping(CHAT_COMPLETIONS_ROUTE);
+    let (mut sent, mut read) = (0, Vec::new());
+    for chunk in event.chunks(64 * 1024) {
+        sent += chunk.len();
+        if let Some(part) = observer.read(Bytes::copy_from_slice(chunk)) {
+            read.extend_from_slice(&part);
+        }
+        let wanted = if sent > MAX_SSE_USAGE_EVENT_BYTES {
+            sent
+        } else {
+            0
+        };
+        assert_eq!(read.len(), wanted, "{sent} bytes in");
+    }
+    assert!(read == event, "every byte, in its order");
+    assert!(observer.behind(Bytes::new()).is_empty());
+    assert_eq!(observer.tracker.reported(), None);
+}
+
+/// A route that asked no frame gets the observer its readers get, or none.
+/// Such an observer answers each chunk as it came, a frame of usage too,
+/// and holds nothing back.
+#[test]
+fn an_observer_of_an_unasked_stream_answers_each_chunk_as_it_came() {
+    let limited = limiting_tokens();
+    let unlimited = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let empty = RequestEnd::default();
+    let route = CHAT_COMPLETIONS_ROUTE;
+    let unread = StreamUsageObserver::for_stream(None, route, &empty, unlimited.callers(), false);
+    assert!(unread.is_none());
+
+    let (_heard, _guard, end) = heard_request();
+    let mut observer = StreamUsageObserver::for_stream(None, route, &end, limited.callers(), false)
+        .expect("a heard end under a limit of tokens");
+    for chunk in KEYLESS_STREAM {
+        let sent = Bytes::from_static(chunk.as_bytes());
+        let read = observer
+            .read(sent.clone())
+            .expect("each chunk is the client's");
+        assert_eq!(
+            (read.as_ptr(), read.len()),
+            (sent.as_ptr(), sent.len()),
+            "{chunk}"
+        );
+    }
+    assert_eq!(&observer.behind(Bytes::from_static(b"tail"))[..], b"tail");
+}
+
+/// The worker of a chat or completions stream is asked for its usage frame
+/// under a spec that limits tokens, and under no other. No other route's
+/// worker is asked.
+#[test]
+fn a_chat_or_completions_streams_worker_is_asked_under_a_limit_of_tokens_alone() {
+    let limited = limiting_tokens();
+    let unlimited = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    for route in [CHAT_COMPLETIONS_ROUTE, COMPLETIONS_ROUTE] {
+        assert!(asks_frame(route, limited.callers()), "{route}");
+        assert!(!asks_frame(route, unlimited.callers()), "{route}");
+    }
+    for route in [
+        RESPONSES_ROUTE,
+        MESSAGES_ROUTE,
+        GENERATE_ROUTE,
+        "/v1/embeddings",
+    ] {
+        assert!(!asks_frame(route, limited.callers()), "{route}");
     }
 }

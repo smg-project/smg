@@ -55,7 +55,7 @@ No flag is new.
 | 24 | A third count on a request's end, the cached part of its input: a field `tokens_cached` of the crate's `Outcome`, and the calls `RequestEnd::add_cached_tokens` and `SharedEnd::add_cached_tokens`. | Yes. No name of main moves. An end that states none counts its input as uncached. A batch's readers state their parts through the second call. |
 | 25 | A field on the wire for that count, in the contract's `Completed` message. No frame or protocol number is new. | Yes. A plugin's record of a completed lease does not carry it yet: decision 37. |
 | 26 | The engine's estimate of a request's cached part at its first decision, where its profile names the workers that hold its prefix: the one fact of [the admission step](admission.md#one-fact-three-readers). | Yes. A limit charges two budgets by it: decision 30. |
-| 27 | A changed request to a worker: under a limit that counts tokens, the gateway asks a chat or completions stream for its usage frame. | Yes. The gateway keeps the frame from a client that did not ask for it: decision 35. |
+| 27 | A changed request to a worker: where an admission that is on states `tokens_per_minute`, the gateway asks every chat or completions stream over HTTP for its usage frame. | Yes. The gateway keeps the frame from a client that did not ask for it: decision 35. |
 | 28 | The refusal names the amount with no room: a read of the crate beside its typed refusal, a field of the wire's shed, and a word of the gateway's message. | Yes. |
 | 29 | One series of tokens by kind, and one label on the first series: the amount that refused. | As [listed](#log-only-and-what-an-operator-sees). |
 
@@ -472,9 +472,19 @@ On main it states the first and the last, and drops the cached part that most ro
 
 A cached part that an answer does not state is zero, and the input that it states then counts as uncached.
 
-**Proposed: the usage frame.**
+**The usage frame.**
 A chat or completions stream over HTTP states its counts by its usage frame alone.
-Under a limit that counts tokens the gateway asks the worker for that frame, and keeps it from a client that did not ask.
+Where an admission that is on states `tokens_per_minute`, the gateway asks the worker for that frame, and keeps it from a client that did not ask.
+Both are built, since build piece 13: to one worker, and to the decode side of a pair.
+
+The ask is as wide as the spec: every chat or completions stream over HTTP is asked, whichever its binding.
+A stream is asked where no binding names that admission too.
+
+The gateway asks for the frame alone, and passes every other chunk on as its worker wrote it.
+Behind a worker that then writes a `null` `usage` member on each chunk, a client that did not ask reads that member.
+It still reads no usage frame at the end.
+Where such a client states `continuous_usage_stats`, the gateway does not send that member on: beside the frame it would put usage on every chunk (`the_ask_keeps_a_clients_other_stream_options`).
+
 No other road needs the ask: gRPC states the counts on every frame, and the responses, messages and `/generate` streams state theirs unasked.
 An HTTP stream whose client leaves states nothing, so an output budget charges nothing for it.
 
@@ -526,7 +536,7 @@ The request still charges every other limit that has room, so a limit under tria
 | No estimate is to be had. | The whole body is charged as uncached, so that budget carries the cached part of each request in flight. The end gives it back. |
 | An answer runs long on a spent output budget. | The end takes that budget under zero. The refill pays the debt first, and the caller's next requests are refused until it has. |
 | Many answers end on one output budget at once. | Output is charged at the end alone, so the debt is bounded by the requests in flight, not by the budget. Decision 31 counts an example. |
-| A worker sends no usage frame when asked. | Proposed: under a limit that counts tokens the gateway asks a chat or completions stream for that frame. A worker that sends none leaves the decision's charge standing. |
+| A worker sends no usage frame when asked. | Where an admission that is on states `tokens_per_minute`, the gateway asks each HTTP chat or completions stream for that frame. A worker that sends none leaves the decision's charge standing. |
 | A client leaves its stream before the end. | The end states no count, so an output budget charges nothing for that answer. The request's other amounts still bound its caller. |
 | A limit of tokens ends the unread road. | A gateway then reads, parses and holds each body that main passes unread, up to the payload limit. One it cannot parse gets the gateway's 400. |
 | A new leader has none of the old one's counters. | A tenant can spend two budgets in the minute of a change. Not answered: no counter is replicated. |
@@ -678,7 +688,9 @@ The decisions of [Three kinds of tokens](#three-kinds-of-tokens):
     The other road: a piece that reads the prefill's answer on HTTP.
 
 35. A client that did not ask for the usage frame.
-    Recommended: the gateway keeps the frame from it, so the client reads what it read before.
+    Recommended: the gateway keeps the frame from it, so the client reads no frame that it did not ask for.
+
+    Behind a worker that writes a `null` `usage` member on each chunk once it is asked, that client reads the member too: the gateway takes none out.
     The other roads: pass the frame on to every client, or ask for none and count no output on such a stream.
 
 36. A counter's size.
@@ -746,6 +758,9 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
 12. **Three budgets under a controller**, on piece 8.
 
 13. **The usage frame**, asked of a worker under a limit that counts tokens.
+    Built: the ask in the body of a chat or completions stream over HTTP, and the frame kept from a client that did not ask.
+
+    Built as wide as the spec: every such stream is asked where an admission that is on states `tokens_per_minute`, whichever its binding.
 
 14. **The estimate at the decision**, on piece 12 of [the admission step's build order](admission.md#build-order).
     That piece moves a binding's naming ahead of the lines, for a held band's request alone.
