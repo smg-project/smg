@@ -1427,7 +1427,8 @@ A spec lists at most 16, so no label is folded.
   The gauge counts it while it waits, beside the engine's own tickets.
   `queue_size` bounds each of the two counts, so the gauge can read up to twice that.
 
-- Its controller counts the request once a frame: the ticket keeps the first ask, and a new frame leaves only where that ask ended with nothing decided.
+- Its controller counts the request once a frame.
+  The ticket keeps an ask that is still out, and a new frame leaves where none left or that ask ended with nothing decided.
   So one request can show on two metrics pages.
 
 - A spec that turns the admission to `log-only` while such a ticket waits counts its request by its own mode, where the gateway's own engine decides it.
@@ -1468,7 +1469,7 @@ Log lines come at an edge, and none at a request:
 | One request is larger than a line's whole limit. | It fits under the limit, at or under the `reopen` mark. So it waits for a quiet pool at the head of the order, and the tickets behind it wait. |
 | A request waits twice: for its turn, then for a prefill slot. | Each wait has its own bound. A line that closes before the slots fill keeps the second wait short. |
 | A long request that was just placed still runs when pressure rises. | By design: the step puts no placed request out. The wire's `Preempt` stays reserved. |
-| The controller is late, gone or replaced. | Only the controller places a held band. The gateway holds such a request and asks again. Other bands are placed as today. |
+| The controller is late, gone or replaced. | With no answer the gateway holds a held band's request, keeps an ask that is out, and asks again where none is. Other bands are placed as today. |
 | A turn is never taken up. | Its bound is a lease's dispatch deadline. Then the ticket ends and its booking is freed. |
 | A spec is pushed while tickets wait. | [A ticket's life](#a-tickets-life) says each case. A push that ends a hold releases what it held, at once. |
 | A push states a line behind a spec with none, or lifts `sent_ttl_ms`. | The line can start with no send. Under `enforce` it can then admit up to its limit beside those sends, until they end or their worker reports. |

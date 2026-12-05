@@ -4761,7 +4761,7 @@ gateway                                           controller (leader)
 - When no answer comes in time (no credit on the stream, a change of leader, the controller gone), the gateway decides by itself with the same engine, under the document the controller pushed, over the worker list it follows (decision 6).
   That list stops changing while the controller is gone.
   A request that holds a ticket of its controller's admission keeps the ticket there, and asks again.
-  A first ask of a band that the document in force holds under `enforce` waits on a ticket of the gateway's own, and asks again too.
+  A first ask of a band that the document in force holds under `enforce` waits on a ticket of the gateway's own: the ticket keeps an ask that is still out, and a new frame leaves where none is.
 
 - A controller that starts again holds no record of its run before.
   Its discovery registers its workers again, each ready at its registration's end (section 10.3).
@@ -4792,7 +4792,7 @@ An ask that states its controller's ticket waits as long as that ticket has left
 It takes the first of the answer's targets it can send to, and the request's dispatch and its end then go to the controller on `Session`, as the reports of the answer's lease.
 Where no session stands, where no answer comes in time, or where none of the targets holds, the gateway's own engine decides the request over the followed list, under the document in force on that engine (the last one its controller pushed, else its start's).
 A request that states its controller's ticket is an exception: with no answer it keeps the ticket, waits on it and asks again.
-A first ask of a band that this document holds under `enforce` is another: it waits on a ticket of the gateway's own, and asks again.
+A first ask of a band that this document holds under `enforce` is another: it waits on a ticket of the gateway's own, which keeps an ask that is still out, and asks again where none is.
 Decided so under a session that stands, the request tells the controller its end as above, and no dispatch.
 With no session it tells nothing.
 Every answer is placed by the route's own selection, handed the answer (`placement::OwnPlacer::select_single_of`), over the model's list as it stands behind the wait.

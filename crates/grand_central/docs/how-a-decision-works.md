@@ -161,7 +161,7 @@ Under a standalone service, the service makes most decisions, by the same steps.
 The gateway waits 5 ms for its answer: the wait is fixed, and no flag changes it.
 An ask that states a ticket waits as long as the ticket has left.
 With no answer in time, the gateway decides by itself, under the spec the service sent it.
-A request in a band that an enforced hold covers is not placed that way: it waits on a ticket, and the gateway asks again.
+A request in a band that an enforced hold covers waits on a ticket instead: the ticket keeps an ask still out, and the gateway asks again where none is.
 
 ## Terms on this page
 
