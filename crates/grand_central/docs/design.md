@@ -180,8 +180,9 @@ pub struct PolicySpec {
     pub profiles: BTreeMap<String, ProfileSpec>, // the profiles (required, as `apiVersion` is)
     pub plans: PlansSpec,                        // rules of the prefill-decode plan
     pub bindings: Vec<BindingSpec>,              // in order; the first match wins; an empty
-                                                 // list binds a lone profile to everything
-                                                 // and is refused beside several profiles
+                                                 // list binds a lone profile under the `single`
+                                                 // plan alone, and is refused beside several
+                                                 // profiles
     pub explain: ExplainSpec,                    // which decisions are kept to be explained:
                                                  // every Nth
 }

@@ -1160,7 +1160,7 @@ The validator refuses these, among others.
 - A binding that names no profile or an unknown one, or states its single profile both as `profile` and under `profiles`, and a plan's side left unnamed.
 
 - No bindings at all in a spec of more than one profile.
-  A spec of one profile and no binding binds it to everything.
+  A spec of one profile and no binding binds it to every request that takes one worker, and to no other.
   Two bindings may match one request: the first then wins.
 
 - Unsafe headers, unknown stages, unsupported active fields and stage factory errors.
