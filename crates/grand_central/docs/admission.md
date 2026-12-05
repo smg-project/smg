@@ -375,6 +375,14 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
 - **Those profiles' stages lose what they hold**, and read a copy of the earlier sends whole.
   A line that a later push states on that copy reads low by each of those sends, until it ends or to its worker's next report.
 
+- **Five stock stages hold something of their own.**
+  `bucket` loses its split of sizes and its bookings, `round-robin` its turns among the workers that pass, and `warmup-slice` its counts.
+  `resident-work` loses its own count of sends, and `consistent-hash` forgets which workers left a moment ago.
+
+- **Each learns again as requests come.**
+  `bucket` learns its sizes again within one `adjust_interval_s`, and `resident-work` reads a worker low until that worker's next report.
+  Who holds a prompt, the record of sent prompts and the session pins are the engine's, and stand.
+
 - **A push can still start a line with no send.**
   The spec before stated no line: a first line, or a line stated again behind a spec with none.
   Or the push lifts the tally's `sent_ttl_ms`.
@@ -382,6 +390,13 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
 - **So can a push that changes the delay**, in two places.
   Another profile of the next spec keeps the old settings, and a line reads its tally too.
   Or two lines of the next spec read two new tallies and the push leaves one behind: the second line's starts so.
+
+- **A line that a push states anew beside lines that stood** reads a tally that stood, with its sends.
+  It is new under another admission's name, on another pool, or with its first `sent.` term.
+
+- **Such a line can start with no send too.**
+  It does where no tally of the spec before stands under its `sent_ttl_ms` and `sent_report_delay_ms`, and the push leaves none with no time limit behind.
+  A profile's second count, under `spill.uncached_credit`, is no such tally.
 
 - **Such a line reads low by each send made ahead of the push**, until that send ends or to its worker's next report.
   The report is one sampled at least `sent_report_delay_ms` behind the oldest of them.
@@ -1416,6 +1431,7 @@ Log lines come at an edge, and none at a request:
 | A turn is never taken up. | Its bound is a lease's dispatch deadline. Then the ticket ends and its booking is freed. |
 | A spec is pushed while tickets wait. | [A ticket's life](#a-tickets-life) says each case. A push that ends a hold releases what it held, at once. |
 | A push states a line behind a spec with none, lifts `sent_ttl_ms`, or changes a line's delay beside a second line's tally. | The line can start with no send. Under `enforce` it can then admit up to its limit beside those sends, until they end or their worker reports. |
+| A push states a line anew, under settings that no tally of the spec before has. | It can start with no send too, where the push leaves no tally with no time limit behind. Until those sends end, an `enforce` line admits beside them. |
 | A push changes a line's delay beside a tally that keeps the old one and that no line reads. | The line's tally goes on with its sends. Each profile that reads the other tally is built anew, though nothing of it changed: its stages lose what they hold. |
 | A push raises a tally's `sent_report_delay_ms` in place. | The tally that goes on keeps none of the sends that the old delay let go. The line reads low by them until they end or a later report. |
 | A proxy ahead of the gateway ends an idle request. | It ends a held one too: no byte moves while a ticket waits. Keep `queue_timeout_ms` under that proxy's idle time. |
