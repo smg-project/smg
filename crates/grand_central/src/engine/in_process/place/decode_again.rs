@@ -12,6 +12,15 @@
 //! request states it at this call. A decision that keeps where the prompt
 //! went asks that of its decodes itself ([`Made`]), and the walk takes its
 //! answers.
+//!
+//! The pair's prefill is held by its worker object, the one the placement
+//! names ([`Placement::worker`](crate::tracking::Placement::worker)). A
+//! worker registered again at its address is another object, with pairing
+//! facts of its own, and the engine's entry would find it under the held
+//! prefill's id. So a call whose prefill list lends that object no more,
+//! and another under its id, is answered as the engine answers a held
+//! prefill that left its list, and no decode is picked among that list's
+//! partners ([`InProcess::prefill_replaced`]).
 
 use std::{num::NonZeroU16, panic::resume_unwind, sync::Arc, time::Instant};
 
@@ -20,15 +29,31 @@ use smg_worker::identity::basic::Worker;
 use super::{picked, sendable, Made, PlaceRequest, Unplaced};
 use crate::{
     engine::{
-        decision::{Target, PROFILE_OVERRIDE},
+        decision::{PairSide, ShedReason, Target, PREFILL_GONE, PROFILE_OVERRIDE},
         decision_engine::{DecideOutcome, DecisionRefused, DecodeRefused, HeldDecision},
         framework::admission::booked::Key,
-        in_process::{encode::EncodeLists, hold, single, InProcess, LendsLists, WorkerLists},
+        in_process::{
+            encode::EncodeLists, hold, lists::LentList, single, InProcess, LendsLists, WorkerLists,
+        },
         lease_events,
         records::worker_id,
     },
     tracking::DecisionGuard,
 };
+
+/// Whether `list`, the prefill list a decode call hands, holds `object` at
+/// `place`: the worker object the pair's placement holds as its prefill,
+/// where the pair's first pick read it. One read of the list and one
+/// compare, with no id made: a call over a list that stands as the first
+/// pick read it asks nothing more of its prefill.
+///
+/// The test stands on that place alone. A list that holds the object there
+/// and its id at an earlier row too is not looked for: the decode's
+/// decision reads the earlier row of such a list.
+fn stands_at(list: LentList<'_>, place: u32, object: &Arc<dyn Worker>) -> bool {
+    let held = |lent: &Arc<dyn Worker>| Arc::ptr_eq(lent, object);
+    list.workers.get(place as usize).is_some_and(held)
+}
 
 impl InProcess {
     /// A pair's decode decided again for the placement whose guard, `held`,
@@ -54,6 +79,13 @@ impl InProcess {
     /// another. With `None` it goes by the key the pair's first decision
     /// read: a host that drives the placement itself states no other.
     ///
+    /// `prefill` is the worker object the placement holds as the pair's
+    /// prefill, as its first pick placed it. The call is in its turn
+    /// first. Then, where the request's prefill list lends that object no
+    /// more, and another under the held prefill's id, the engine's entry
+    /// is not asked: the call is shed as one whose held prefill left its
+    /// list ([`Self::prefill_replaced`]).
+    ///
     /// # Errors
     ///
     /// The decision's shed or its queue, by its own name. A decision none
@@ -64,6 +96,7 @@ impl InProcess {
     pub(crate) fn decode_placed<'a>(
         held: &mut DecisionGuard<&'static Self>,
         request: &PlaceRequest<'a>,
+        prefill: &Arc<dyn Worker>,
         named: Option<NonZeroU16>,
         counted: Option<u64>,
     ) -> Result<(Arc<dyn Worker>, Option<&'a str>), Unplaced> {
@@ -80,15 +113,27 @@ impl InProcess {
         // A request that hands no pair's lists is decided over no worker.
         // An encode request's three lists are its pair's two for a decode
         // decided again, as they are for the engine's decode entry.
-        let decodes = match request.lists {
+        let (prefills, decodes) = match request.lists {
             WorkerLists::Pair(lists) | WorkerLists::Encode(EncodeLists { pair: lists, .. }) => {
-                Some(lists.decode)
+                (Some(lists.prefill), Some(lists.decode))
             }
-            WorkerLists::None | WorkerLists::Single(_) => None,
+            WorkerLists::None | WorkerLists::Single(_) => (None, None),
         };
         let mut taken = None;
         let now = Instant::now();
         let decide = |door: &Self, _, lease: &HeldDecision<'_>| {
+            // The held prefill is the object the placement holds. A list
+            // whose row under its id holds another object lends another
+            // registration of that worker, whose partners are not the
+            // sent prefill's. The list is asked for that row only where
+            // the place the first pick read holds another worker.
+            let (first, sent) = (lease.target, prefill);
+            let moved = prefills.filter(|&list| !stands_at(list, first.position, sent));
+            if let Some(list) = moved {
+                if let Some(gone) = door.prefill_replaced(list, (first, sent), &made, now)? {
+                    return Ok(gone);
+                }
+            }
             let held = (lease, counted);
             match named {
                 None => door.decode_decided(&door.in_force(), &made, held, now),
@@ -150,6 +195,58 @@ impl InProcess {
     fn decode_stands_again(&self, key: Key) {
         let document = self.in_force();
         hold::decode_stands_again(self.under(&document), key);
+    }
+
+    /// The answer of a placement's decode call over a prefill list whose
+    /// row under the id of `first`, the pair's first target, holds another
+    /// worker object than `sent`, the object the placement holds as its
+    /// prefill: the engine's answer for a held prefill that left its list.
+    /// A shed with no endpoint under `prefill-gone`, of the prefill side,
+    /// made by the document in force with no stage asked, as a controller
+    /// answers a decode call whose prefill's row was written again. It
+    /// issues nothing, so the guard stands as it stood before the call and
+    /// the pair keeps the decode its first decision chose.
+    ///
+    /// `None` where the engine's entry is to be asked: that row holds
+    /// `sent`, at another place than the first pick read, or the list
+    /// holds no worker under the id, and the entry names a prefill that
+    /// left.
+    ///
+    /// The row is the one the entry reads as the held prefill. That is
+    /// the id's place, read off the list's records by one search and no
+    /// walk ([`PoolRecords::place_of`](crate::engine::records::PoolRecords::place_of)).
+    /// A list that holds an id twice names no id's place: the entry then
+    /// takes the first row that carries the id, and the test finds that
+    /// row by one walk of the list's ids
+    /// ([`PoolRecords::ids`](crate::engine::records::PoolRecords::ids)).
+    /// The list's value may be made by this read, so it stands under the
+    /// engine's catch, as inside a decision. Out of line and cold: a call
+    /// whose list holds its prefill where the first pick read it runs none
+    /// of this.
+    #[cold]
+    #[inline(never)]
+    fn prefill_replaced(
+        &self,
+        list: LentList<'_>,
+        (first, sent): (&Target, &Arc<dyn Worker>),
+        maker: &Made<'_, '_>,
+        now: Instant,
+    ) -> Result<Option<DecideOutcome>, DecisionRefused> {
+        let document = self.in_force();
+        let own = self.under(&document);
+        self.caught(|| {
+            let records = own.members_of(list).records(&own.document.spec, &own.clock);
+            let named = records.place_of(first.id).map(|place| place as usize);
+            let place = named.or_else(|| records.ids().iter().position(|&id| id == first.id));
+            let lent = place.and_then(|place| list.workers.get(place));
+            if lent.is_none_or(|lent| Arc::ptr_eq(lent, sent)) {
+                return Ok(None);
+            }
+            let request = own.made(maker);
+            let gone = single::shed(own, &request, ShedReason::NoEndpoints, PREFILL_GONE);
+            let gone = gone.of_side(PairSide::Prefill);
+            Ok(Some(single::issued(own, gone, &request, now)))
+        })
     }
 
     /// The engine's decode entry

@@ -4414,7 +4414,9 @@ So a pairing fact patched between the two can pair the held prefill with a decod
 A controller's lease keeps the revision of its prefill's row, as the pair's first decision read it, and a decode call that finds another takes no worker.
 A gateway's page states no revision, so a lease that a new leader restores from one keeps none, and its decode call takes no worker either.
 Either call is shed under `prefill-gone` with no stage asked, and the pair keeps its first decode.
-A defect still, its cure owed, on one road: a host's own second pick keeps no such word.
+A host's placement keeps the worker object that its first pick placed the prefill on.
+Its decode call over a list that lends that object no more takes no worker either, and is shed the same way.
+A host that asks a decode through a guard of its own hands no object, and that call finds the prefill by its id.
 The controller's door lays no descriptor, since its log holds none, so a controller's workers pair by their labels; its reading of a worker's spec lays the pairing protocol and the KV connector the spec holds among those labels.
 The controller's registration calls decide a write over a whole record read back (step 1 below).
 Of the 26 facts a worker's record holds:

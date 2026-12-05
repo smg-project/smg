@@ -141,7 +141,7 @@ Grand Central refuses under these names of its own, which no built-in stage has:
 | `admission-closed` | The request would wait in a hold, but its host is shutting down. |
 | `partners` | A prefill worker was picked, and no decode worker can [pair with it](prefill-decode-and-encode.md#how-a-pair-is-picked). |
 | `partnered` | In a pair, the workers that passed one side's filters have no partner left on the other side: no worker they can pair with. |
-| `prefill-gone` | The decode is [picked again after the prefill](prefill-decode-and-encode.md#pick-the-decode-after-the-prefill), and that prefill worker left the worker list, or a controller no longer holds its registration as the first pick read it. |
+| `prefill-gone` | The decode is [picked again after the prefill](prefill-decode-and-encode.md#pick-the-decode-after-the-prefill), and since the first pick its prefill worker left the worker list, its registration changed, or a new leader took over. |
 | `decode-later` | The decode would be picked again after the prefill, and that pick cannot keep a requirement of the request, such as a decode worker that accepts images. |
 | `encoders` | No encoder is available to the request now, or none is registered; a retry may find one. |
 | `encode-media` | No registered encoder accepts the request's kind of media. |

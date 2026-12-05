@@ -157,6 +157,25 @@ fn the_decode_asked_again_reads_the_hosts_lists_of_its_own_instant() {
     }
 }
 
+/// The lists' own entry is handed a target alone, and holds no worker
+/// object of its pair. So it finds its held prefill by the id, whatever
+/// object its list lends there: a prefill registered again at its address
+/// is found, and the decode is picked among that one's partners. A
+/// placement holds the object its first pick placed, and its decode call
+/// takes no worker there.
+#[test]
+fn the_decode_asked_again_by_a_target_alone_finds_a_prefill_registered_again() {
+    let first = Host::of(1, 2);
+    let held = worker_id(first.prefills[0].as_ref());
+    // The host's lists once the prefill was registered again: another
+    // object at its address.
+    let again = worker(first.prefills[0].url().to_owned(), WorkerType::Prefill);
+    assert!(!Arc::ptr_eq(&again, &first.prefills[0]));
+    let host = Host::over(hearing(), [again].into(), Arc::clone(&first.decodes));
+    let picked = host.decide(&OPEN, 4, Some(held));
+    assert_eq!(host.picked(&picked).0, 0);
+}
+
 /// The decode asked again reads one prefill, the held one: its host's
 /// prefill limit is asked of that prefill's place alone.
 #[test]

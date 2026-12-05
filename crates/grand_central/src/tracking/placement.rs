@@ -1050,6 +1050,20 @@ impl Placement<'_> {
     /// decode this call took, the prefill's end is said when the prefill
     /// answers and the decode's send at its own later instant.
     ///
+    /// **The prefill.** The call is held to the worker object this
+    /// placement names as its prefill ([`Self::worker`]). A worker
+    /// registered again at its address is another object, with pairing
+    /// facts of its own: its partners are not the sent prefill's. So where
+    /// `request`'s prefill list lends this object no more, and another
+    /// under the prefill's id, the call takes no decode and asks no stage.
+    /// It is shed with no endpoint under `prefill-gone`, of the prefill
+    /// side, as a call whose prefill left its list is. A host hands this
+    /// call lists that hold the worker objects its first call was handed,
+    /// for the workers that stand, and no id twice. Over a list that holds
+    /// the prefill's id twice, a call that finds this object at the place
+    /// the first decision read goes on, and its decision reads the first
+    /// row that carries the id.
+    ///
     /// **A panic.** A route's own rule ([`PlaceRequest::admits`]) that
     /// panics as it is asked of a decode passes its panic to this call's
     /// caller. The decode side the call issued is given up by name first,
@@ -1071,7 +1085,10 @@ impl Placement<'_> {
     /// the call.
     ///
     /// - [`Unplaced::Shed`]: the decode's own decision placed nobody, under
-    ///   the reason and the stage it names. [`Unplaced::Queued`]: it queued
+    ///   the reason and the stage it names. Under `prefill-gone` the row
+    ///   the decision reads under the prefill's id is not this placement's
+    ///   prefill: no worker stands under the id, or another object does.
+    ///   [`Unplaced::Queued`]: it queued
     ///   the request. The first decision's decode still stands chosen, and
     ///   no stage holds it booked: the caller may send it, or answer its
     ///   client.
@@ -1147,7 +1164,10 @@ impl Placement<'_> {
         // The pair's decode session ahead of the call: a call that leaves
         // another read another key than the pair's first decision read.
         let first = held.decode_session();
-        let (decode, key) = InProcess::decode_placed(held, request, self.named, counted)?;
+        // The call is held to the prefill this placement names: the object
+        // its first decision placed.
+        let prefill = &self.worker;
+        let (decode, key) = InProcess::decode_placed(held, request, prefill, self.named, counted)?;
         let key = key.filter(|_| held.decode_session() != first);
         // The tell read the first decode's row, and nothing here reads the
         // row of the decode taken: its end is told nobody, unless the
