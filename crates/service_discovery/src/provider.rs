@@ -145,7 +145,9 @@ pub(super) struct DiscoveredWorker {
     /// there, which the reconciler removes and re-registers. The same instance
     /// republished with a different [`Self::fingerprint`] is updated in place.
     ///
-    /// Kubernetes uses `{pod_uid}:{port}`: one Pod can serve several ports, and
+    /// Kubernetes uses `{pod_uid}:{port}`, and an `InferencePool` projection
+    /// `{namespace}/{name}:{pod_uid}:{port}` so a backend that moves to
+    /// another pool is a new instance. One Pod can serve several ports, and
     /// a Pod *recreated* at the same address — a rescheduled StatefulSet Pod,
     /// say — gets a new UID. A container restart inside one Pod (a crash, an
     /// OOM kill, a failed liveness probe) keeps the UID and the IP, so it is
@@ -167,10 +169,14 @@ pub(super) struct DiscoveredWorker {
     /// The reconciler puts it on the worker spec, where it outranks the
     /// protocol an engine reports about itself.
     pub(super) pairing_protocol: Option<String>,
-    /// Labels a provider keeps writing for compatibility with what it wrote
-    /// before discovery became provider-neutral — Kubernetes' Pod name and UID.
-    /// The reconciler writes them verbatim and never interprets them. They are
-    /// not configuration, so they do not move the fingerprint.
+    /// Labels a provider writes verbatim on the worker: Kubernetes' Pod name
+    /// and UID, kept for compatibility with what it wrote before discovery
+    /// became provider-neutral, and an `InferencePool` projection's
+    /// `smg.ai/inference-pool` label, which request routing scopes by. The
+    /// reconciler never interprets them, and they do not move the
+    /// fingerprint, so a label whose value can change for the same instance
+    /// must be derived from [`Self::discovery_id`] (as the pool label is) or
+    /// become a typed field.
     pub(super) compat_labels: BTreeMap<String, String>,
 }
 
