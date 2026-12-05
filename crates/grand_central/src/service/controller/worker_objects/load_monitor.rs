@@ -22,7 +22,7 @@ use crate::{
 };
 
 /// The load reports of the replica's workers while it leads: the worker
-/// crate's own load monitor over the holder's registry, one for the
+/// crate's own load monitor over the holder's registry. It is one for the
 /// replica's life, started at each take of the lead and stopped at each
 /// loss of it.
 ///
@@ -37,7 +37,7 @@ use crate::{
 /// for its load records.
 ///
 /// The serve runs this task, and every deciding thread holds the monitor's
-/// channel from the bind: a single request's decision is given the newest
+/// channel from the bind. A single request's decision is given the newest
 /// snapshot on it, where its document reads reports and keeps none.
 pub(crate) struct LoadMonitor {
     monitor: Arc<WorkerMonitor<Members>>,
@@ -52,15 +52,12 @@ pub(crate) struct LoadMonitor {
 /// Where the load records on the workers' streams go: the replica's load
 /// monitor while this replica leads, and nowhere while it leads none.
 ///
-/// The streams stand on every replica: a worker's cache-event stream for
-/// the events it carries, and the stream of a gRPC worker that is not
-/// indexed for its load records alone, so that a take finds it open. The
-/// worker crate's monitor takes a pushed record whether it runs or not. So
-/// the replica's word is kept here. A record that comes while the monitor
-/// runs is handed on, and the monitor takes it as a poll: a worker whose
-/// records are fresh is polled no more. A record that comes while it is
-/// stopped is dropped: a standby files no report, writes no verdict and
-/// starts no task of the monitor's for it.
+/// The streams stand on every replica, and the worker crate's monitor takes
+/// a pushed record whether it runs or not. So the replica's word is kept
+/// here. A record that comes while the monitor runs is handed on, and the
+/// monitor takes it as a poll. A record that comes while it is stopped is
+/// dropped: a standby files no report, writes no verdict and starts no task
+/// of the monitor's for it.
 ///
 /// A stream's task hands a record on under a shared hold of the word.
 /// [`LoadMonitor::run`] turns the word under the exclusive hold: it sets
@@ -133,8 +130,8 @@ impl LoadMonitor {
     }
 
     /// The reader of what the monitor's polls did and of how often an
-    /// overload verdict of a worker changed, for the metrics render: the
-    /// worker crate's own counts, read at each call. The counts are the
+    /// overload verdict of a worker changed, for the metrics render. It
+    /// reads the worker crate's own counts at each call. The counts are the
     /// replica's: they stand through every stop and start of the monitor,
     /// and a lead's end, which takes every verdict off, counts each one it
     /// takes. The probes' count is the prober's, and the serve joins it.
@@ -161,20 +158,21 @@ impl LoadMonitor {
     /// that stands has ended then, a poll in flight with its task. The
     /// snapshot is published empty and every overload verdict is off the
     /// objects. The monitor keeps nothing that a stream's records filed,
-    /// no rank of a report and no publish that waited for its window, and
-    /// no object stays marked as a worker whose stream pushes: the
-    /// next lead starts each worker from no report. So a replica that does
-    /// not lead polls no engine for its load, and the next lead's start
-    /// comes behind the last poll. This task alone starts and stops the
-    /// monitor, each in its turn.
+    /// no rank of a report and no publish that waited for its window. No
+    /// object stays marked as a worker whose stream pushes. The next lead
+    /// starts each worker from no report. So a replica that does not lead
+    /// polls no engine for its load, and the next lead's start comes behind
+    /// the last poll. This task alone starts and stops the monitor, each in
+    /// its turn.
     ///
     /// One loop is not awaited: that of a group which a registration, a
     /// removal or a change of its interval ended just ahead of the stop. A
     /// tick of it that is past its fetch can still publish a report and
     /// write a verdict behind the stop. They stand until the next start,
     /// which clears the snapshot and takes every verdict off ahead of its
-    /// first poll: a lead starts from no report, and a decision reads one of
-    /// the lead before only in the instant between a take and that start.
+    /// first poll. So a lead starts from no report, and a decision reads
+    /// one of the lead before only in the instant between a take and that
+    /// start.
     ///
     /// A word that goes from one term to the next leaves the monitor
     /// running. It writes nothing under a term, so a term's end needs no
