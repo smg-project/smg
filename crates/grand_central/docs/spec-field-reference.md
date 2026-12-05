@@ -164,7 +164,7 @@ The `least-cost` weight is at most 1e15.
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
 | `pool` | string | A side of the plan of each binding that names the admission | The one side of `single` | The side whose pool the line reads. |
-| `used` | map of value name to coefficient | At least one; no coefficient of 0 | Required | The pool's used amount, summed as `has-room` sums it. |
+| `used` | map of value name to coefficient | At least one; no coefficient of 0 | Required | The pool's used amount, summed as `has-room` sums it. A `sent.` term leaves out each send whose request ended. |
 | `capacity` | number, or `signal.<name>` | A number above 0 | Required | One worker's capacity, in the units of `used`. |
 | `headroom` | number | 0 to under 1 | `0` | The share of the capacity kept free. |
 | `reopen` | number | Above 0, at most 1 | `0.9` | The share of the limit at which a crossed line clears. |
