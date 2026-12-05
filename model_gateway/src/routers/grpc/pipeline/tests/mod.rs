@@ -165,6 +165,10 @@ struct GatedScheduler {
     started: Arc<AtomicUsize>,
     fail_constraint: bool,
     fail_engine_report: bool,
+    /// Every call is refused as a gRPC server refuses a request above its
+    /// receive limit (`grpc.max_receive_message_length`), in gRPC core's
+    /// words: `RESOURCE_EXHAUSTED` before the handler runs.
+    fail_receive_limit: bool,
     /// Send the first frame, then hold the stream open with nothing on
     /// it: an engine whose generation wedged after its first token.
     hold_after_first: bool,
@@ -338,6 +342,11 @@ impl TokenSpeedScheduler for GatedScheduler {
         }
         if self.fail_internal {
             return Err(Status::internal("release-test induced engine failure"));
+        }
+        if self.fail_receive_limit {
+            return Err(Status::resource_exhausted(
+                "SERVER: Received message larger than max (268435516 vs. 268435456)",
+            ));
         }
         if self.fail_constraint {
             // The engine admitted the request and could not continue it
@@ -2042,6 +2051,42 @@ async fn an_internal_engine_error_is_not_replayed_on_its_worker() {
     );
     assert!(!is_retryable_response(&response));
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+}
+
+/// A worker whose gRPC server refuses the request as larger than the
+/// messages it receives answers for the request's own size: a 400
+/// `media_too_large` in the worker's words, one call and no replay (every
+/// worker of the kind caps its messages alike, and each replay sends the
+/// whole request again), terminal for the retry layer, no breaker sample.
+#[tokio::test]
+async fn a_request_above_the_workers_receive_limit_is_answered_once_and_never_replayed() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let port = spawn_stub(GatedScheduler {
+        fail_receive_limit: true,
+        seen_request_ids: Arc::clone(&seen),
+        ..Default::default()
+    })
+    .await;
+
+    let worker_registry = Arc::new(WorkerRegistry::new());
+    let worker = register_worker_with_breaker(&worker_registry, port, 1);
+    let pipeline = completion_pipeline(&worker_registry, Mode::Regular);
+    let components = components(worker_registry).await;
+
+    let response = run_completion(pipeline, components, &fast_retry_config(5)).await;
+
+    assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error::extract_error_code_from_response(&response),
+        "media_too_large"
+    );
+    assert_eq!(calls_seen(&seen), 1, "the answer is final for this request");
+    assert!(!is_retryable_response(&response));
+    assert_eq!(
+        worker.circuit_breaker_state(),
+        CircuitState::Closed,
+        "a healthy worker takes no sample"
+    );
 }
 
 /// A worker's report that the engine could not continue the request under
