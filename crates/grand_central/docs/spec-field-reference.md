@@ -45,8 +45,8 @@ In the tables, "Unset" means that the field has no default and is read as absent
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
 | `kind` | string | `tree` or `hash` | `tree` | Radix trees over the prefixes seen, or the record of sent prefixes keyed at `view.boundaries`. |
-| `ttl_s` | integer | 1 or above | `180` | Under `hash`, how many seconds an entry lives. |
-| `max_size` | integer | 1 or above | `67108864` | The size bound of a tree: tokens, or characters for a tree of text. |
+| `ttl_s` | integer | 1 or above | `180` | Under `hash`, how many seconds a placement lives in a map that a host lends; the crate's own record never expires one. |
+| `max_size` | integer | 1 or above | `67108864` | A tree's size bound, summed over its workers: tokens, or for text the characters plus 1024 a node. For the record of sent prefixes, divide it by the block size. |
 | `sweep_s` | integer | 1 or above | `120` | The seconds between sweeps; `4294967295` starts no sweep. |
 
 ## `signals.<name>`
@@ -110,7 +110,7 @@ Every scorer has a `weight` setting: a number above 0, `1` by default.
 | `prefix-affinity` | `threshold` | number | 0 to 1 | `0.3` | A match from the record of sent prefixes must cover more than this share of the request. |
 | `prefix-affinity` | `decay` | number | 0 or above | `0`: off | How much a holder's waiting backlog lowers its match. |
 | `prefix-affinity` | `temperature` | number | 0 or above | `0`: off | The temperature of the random pick among the workers that hold part of the prefix. |
-| `prefix-affinity` | `source` | string | `index`, `predictor` or `merged` | `merged` | Where placements come from. |
+| `prefix-affinity` | `source` | string | `index`, `predictor` or `merged` | `merged` | Which record the stage reads: cache events (`index`), sent prefixes (`predictor`), or both (`merged`). [Route by cache](route-by-cache.md#where-prefix-affinity-learns-what-a-worker-has-cached) says what each request reads. |
 | `prefix-affinity` | `accounting_ttl_ms` | integer | 0 or above | `0`: off | A sent prefix counts for its worker for this many milliseconds, before the worker reports it. |
 | `prefix-affinity` | `spill.abs` | integer | 0 or above | `64` | The cap of the second spill bound's margin, in requests. |
 | `prefix-affinity` | `spill.rel` | number | 1 or above | `1.5` | The first spill bound: this multiple of the workers' mean of requests in flight. |
@@ -118,11 +118,11 @@ Every scorer has a `weight` setting: a number above 0, `1` by default.
 | `prefix-affinity` | `spill.uncached_credit` | boolean | | `false` | Whether a request sent to a holder adds only the part of its prompt outside the match to the sent tokens. |
 | `kv-pressure` | `spread` | number | Above 0; 1 or above is off | `1` | The KV-use spread above which load wins over affinity. |
 | `kv-pressure` | `ceiling` | number | Above 0; 1 or above is off | `1` | The KV use of the hottest worker at which load wins over affinity. |
-| `warmup-slice` | `secs` | integer | 0 or above; 0 is off | `60` | How long after it joins a worker counts as warming, in seconds. |
-| `warmup-slice` | `share` | number | 0 to 1 | `0.25` | The share of misses offered to warming workers. |
-| `warmup-slice` | `blocks` | integer | 0 or above | `1024` | The index growth after which a worker is warm, in blocks. |
+| `warmup-slice` | `secs` | integer | 0 or above; 0 is off | `60` | How long after it joins a worker counts as young, in seconds, unless its index grows by `blocks` blocks first. |
+| `warmup-slice` | `share` | number | 0 to 1 | `0.25` | The share of misses offered to young or thin workers. |
+| `warmup-slice` | `blocks` | integer | 0 or above | `1024` | The index growth that ends a worker's youth, and the median index size from which the thin-cache rule applies, in blocks. |
 | `warmup-slice` | `thin_ratio` | number | 0 to 1; 0 leaves only the age rule | `0.5` | The share of the median index under which a worker is thin. |
-| `warmup-slice` | `divert_every` | integer | 0 or above; 0 is off | `8` | One hit in this many goes to a thin worker. |
+| `warmup-slice` | `divert_every` | integer | 0 or above; 0 is off | `8` | At most one hit in this many goes to a thin worker. |
 | `warmup-slice` | `miss_share` | number | 0 to 1 | `0.3` | The overlap share at or under which a hit counts as a miss. |
 | `bucket` | `abs_threshold` | integer | 0 or above | `64` | The first spread threshold, in booked tokens; the scorer moves to the least booked worker when both are crossed. |
 | `bucket` | `rel_threshold` | number | 1 or above | `1.5` | The second spread threshold, as a ratio. |
@@ -212,7 +212,7 @@ The `least-cost` weight is at most 1e15.
 | `header.name` | string | Lower case; listed in `view.headers` | Required in `header` | A request header. |
 | `header.values` | list of strings | Unique | `[]`: the header being present is enough | The values that match. |
 | `prompt_tokens` | map of `min` and `max` | 0 to 4294967295 | Unset | The request's prompt size, as a closed range. |
-| `uncached_tokens` | map of `min` and `max` | 0 to 4294967295; a `single` binding only | Unset | The request's estimated uncached tokens, as a closed range: its prompt size less the longest prefix that a worker holds. |
+| `uncached_tokens` | map of `min` and `max` | 0 to 4294967295; a `single` binding only; where the engine estimates it: an SMG gateway, not the standalone controller; refused with `override: allowed` | Unset | The request's estimated uncached tokens, as a closed range: its prompt size less the deepest prefix that the index of cache events holds for a worker. |
 | `labels` | list of strings | Unique | `[]`: no restriction | Worker labels: the binding's requests go only to workers that carry them. |
 
 ### `bindings[].overload`
