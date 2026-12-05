@@ -228,9 +228,20 @@ impl StopSequenceDecoder {
         config: StopSequenceConfig,
         skip_special_tokens: bool,
     ) -> Self {
+        Self::for_stop_matching_with_rules(tokenizer, StopRules::new(config), skip_special_tokens)
+    }
+
+    /// [`Self::for_stop_matching`] over `rules` built once for the request: a
+    /// choice's matcher beside another choice's, with a decode state of its own
+    /// and the request's automaton and stop ids copied, not rebuilt.
+    pub fn for_stop_matching_with_rules(
+        tokenizer: Arc<dyn traits::Tokenizer>,
+        rules: StopRules,
+        skip_special_tokens: bool,
+    ) -> Self {
         Self::with_sequence(
             Sequence::for_stop_matching(tokenizer, skip_special_tokens),
-            StopRules::new(config),
+            rules,
         )
     }
 
