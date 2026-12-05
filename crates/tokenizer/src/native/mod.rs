@@ -1681,6 +1681,58 @@ impl AddedTokens {
             .map(|(range, index)| (range, self.ids[index]))
     }
 
+    /// Every added token in `text`, overlapping ones included, each as its
+    /// byte range (not widened over whitespace, see [`Self::stripped`]) and
+    /// its id: the offsets where one starts in order, at each the longest one
+    /// there first and then each shorter one.
+    pub(crate) fn overlapping(&self, text: &str) -> Vec<(Range<usize>, u32)> {
+        let mut overlapping = Vec::new();
+        let mut at = 0;
+        let mut sought = Sought::default();
+        while let Some(longest) = self.next_longest(text, at, &mut sought) {
+            let start = longest.start();
+            let mut found = Some(longest);
+            while let Some(token) = found {
+                overlapping.push((token.range(), self.ids[token.pattern().as_usize()]));
+                found = self.longest_at(text, start, token.end() - 1);
+            }
+            at = start + 1;
+        }
+        overlapping
+    }
+
+    /// The longest token at the first offset at or after `at` where one
+    /// starts.
+    fn next_longest(
+        &self,
+        text: &str,
+        mut at: usize,
+        sought: &mut Sought,
+    ) -> Option<aho_corasick::Match> {
+        let Some(prefixes) = &self.prefixes else {
+            return self.automaton.find(Input::new(text).range(at..));
+        };
+        loop {
+            let start = prefixes.next(text, at, sought)?;
+            if let Some(found) = self.longest_at(text, start, text.len()) {
+                return Some(found);
+            }
+            at = start + 1;
+        }
+    }
+
+    /// The longest token that starts at `start` and ends at or before `end`.
+    fn longest_at(&self, text: &str, start: usize, end: usize) -> Option<aho_corasick::Match> {
+        let input = Input::new(text).range(start..end);
+        if self.prefixes.is_some() {
+            self.automaton.find(input.anchored(Anchored::Yes))
+        } else {
+            self.automaton
+                .find(input)
+                .filter(|found| found.start() == start)
+        }
+    }
+
     /// Calls `f` with each segment in order: an added token's id, or a text
     /// span between added tokens.
     fn split<'t>(&self, text: &'t str, mut f: impl FnMut(Segment<'t>)) {
@@ -1696,6 +1748,18 @@ impl AddedTokens {
             f(Segment::Text(&text[cursor..]));
         }
     }
+}
+
+/// Which added tokens an encode cuts out of its text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    /// Those matched on the raw text and those matched after normalization.
+    All,
+    /// Those matched after normalization alone: a spelling matched on the
+    /// raw text is text.
+    Normalized,
+    /// None: every spelling is text.
+    None,
 }
 
 #[derive(Clone, Copy)]
@@ -3165,7 +3229,28 @@ impl NativeEncoder {
             model,
             text,
             Self::worth_the_pool(text),
+            Cut::None,
             false,
+            at_start,
+        )
+    }
+
+    /// [`Self::encode_plain`] with the added tokens matched after
+    /// normalization still cut out: a spelling matched on the raw text
+    /// alone is text. `tokenizers` reads a text so with its special tokens
+    /// encoded as text, where the tokens matched on the raw text are the
+    /// special ones.
+    pub(crate) fn encode_plain_keeping_normalized(
+        &self,
+        model: Option<&ModelWrapper>,
+        text: &str,
+        at_start: bool,
+    ) -> Result<Vec<u32>, Fallback> {
+        self.encode_units(
+            model,
+            text,
+            Self::worth_the_pool(text),
+            Cut::Normalized,
             false,
             at_start,
         )
@@ -3181,11 +3266,11 @@ impl NativeEncoder {
         parallel: bool,
         add_special_tokens: bool,
     ) -> Result<Vec<u32>, Fallback> {
-        self.encode_units(model, text, parallel, true, add_special_tokens, true)
+        self.encode_units(model, text, parallel, Cut::All, add_special_tokens, true)
     }
 
     /// The encode behind [`Self::encode_with`] and [`Self::encode_plain`]:
-    /// `added` says whether the added tokens are cut out of the text first,
+    /// `cut` says which added tokens are cut out of the text first,
     /// `framed` whether the post-processor's frame goes around the ids,
     /// `at_start` whether the text starts the input (see
     /// [`Self::marker_before`]).
@@ -3194,7 +3279,7 @@ impl NativeEncoder {
         model: Option<&ModelWrapper>,
         text: &str,
         parallel: bool,
-        added: bool,
+        cut: Cut,
         framed: bool,
         at_start: bool,
     ) -> Result<Vec<u32>, Fallback> {
@@ -3207,10 +3292,15 @@ impl NativeEncoder {
         // every normalization read here) is normalized gap by gap first;
         // the units then borrow from those gaps.
         let gaps = (self.normalizer != Normalizer::None && !self.in_form(text))
-            .then(|| self.normalized_gaps(text, added));
+            .then(|| self.normalized_gaps(text, cut == Cut::All));
         let units = match &gaps {
-            Some(gaps) => self.units_of(gaps, parallel, added),
-            None => self.units(text, parallel, added),
+            Some(gaps) => self.units_of(gaps, parallel, cut != Cut::None),
+            None if cut == Cut::Normalized => {
+                let mut units = Units::new();
+                self.push_normalized(text, parallel, &mut units);
+                units
+            }
+            None => self.units(text, parallel, cut == Cut::All),
         };
         let units = units.as_slice();
         let (before, after): (&[u32], &[u32]) = if framed {
