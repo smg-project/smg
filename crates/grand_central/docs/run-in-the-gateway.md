@@ -14,6 +14,8 @@ The gateway prints that spec with `--print-policy-spec`, and starts nothing:
 ./target/debug/smg launch --worker-urls http://127.0.0.1:39411 http://127.0.0.1:39412 --policy round_robin --print-policy-spec
 ```
 
+The commands on this page run the debug build that [the try-it page](try-it.md#before-you-start) makes.
+
 The same line with other `--policy` values prints these profiles:
 
 | `--policy` | Scorer | Picker | Anything more |
@@ -95,7 +97,7 @@ Some facts about the file:
 - A file with the extension `json`, in any letter case, is read as JSON, and any other name as YAML.
 - The start prints `Policy: document policy.yaml` as soon as it has read the command line.
   A start that refuses the file prints that line too, then an `Error:` line that holds `Grand Central:` and the reason.
-  Under `--enable-igw` the start prints no `Policy:` line.
+- Under `--enable-igw`, or a discovery flag that turns IGW mode on, the start prints no `Policy:` line.
 
 ## What the start refuses
 

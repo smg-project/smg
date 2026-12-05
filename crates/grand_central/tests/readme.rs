@@ -14,7 +14,11 @@
 //! `docs/how-a-decision-works.md` is the page of one decision's steps and
 //! its answers, held as the try-it page is.
 //! `docs/run-in-the-gateway.md` is the page of the gateway's three flags
-//! and its start, held as the try-it page is.
+//! and its start, held as the try-it page is. Each page `docs/` gains beside
+//! these is held the same way with no row of its own here: a walk of the
+//! folder finds it, the design's three pages aside, and its own mark states
+//! the documents it shows running. A refused document on such a page still
+//! raises the one count of refusals here.
 //! `REFERENCE.md` holds the rest of the detail. Seventeen things are read:
 //!
 //! - every fenced `yaml` block of a page is a whole policy document: it
@@ -70,8 +74,9 @@
 //!   paragraph, an item, a cell or a heading. Each fenced block names its
 //!   language and is closed by a
 //!   bare fence: behind an open one the walk would read the page's prose
-//!   as code. The try-it page, the page of how a decision works and the
-//!   page of running in the gateway are held to the same bounds;
+//!   as code. The try-it page, the page of how a decision works, the page
+//!   of running in the gateway and each page the folder gained are held to
+//!   the same bounds;
 //! - the walk that holds those bounds refuses a short text over each of
 //!   them and passes one that stands at a bound, and the reading of a
 //!   page's blocks, headings and links is held to short texts the same
@@ -80,8 +85,9 @@
 //!   too, holds one sentence a source row in its paragraphs and its list
 //!   items. A renderer joins the rows, and two changes to a paragraph meet
 //!   only in a sentence both turn;
-//! - every link of the fifteen pages to a path of the checkout resolves, and
-//!   a link that names a heading names one its page holds;
+//! - every link of a short page or of the reference to a path of the
+//!   checkout resolves, and a link that names a heading names one its page
+//!   holds;
 //! - each command the README shows names what the checkout holds: this
 //!   package, features and an example of its manifest, a unit test of the
 //!   library, and flags the standalone binary's command line
@@ -173,6 +179,14 @@ const DECISION_DOCUMENTS: usize = 0;
 /// Its two commands are fenced as `sh` and its refusal as text.
 const IN_GATEWAY_DOCUMENTS: usize = 0;
 
+/// The design's pages under `docs/`: each is held to one sentence a row,
+/// and no other walk of this file reads it.
+const DESIGN: [&str; 3] = ["admission.md", "design.md", "rate-limit.md"];
+
+/// The mark by which a page the folder gained states the documents it
+/// shows running, up to the count. A page without the mark shows none.
+const SHOWS: &str = "<!-- documents: ";
+
 /// The commands the README shows, counted as its documents are.
 const README_COMMANDS: usize = 4;
 
@@ -201,9 +215,9 @@ const FEATURES: usize = 9;
 
 /// The most words a sentence of a short page holds: the README, the ten
 /// pages cut out of the reference, the try-it page, the page of how a
-/// decision works and the page of running in the gateway are the short
-/// pages. Nothing but a sentence's end splits one, so a chain joined by
-/// semicolons is one sentence.
+/// decision works, the page of running in the gateway and each page the
+/// folder gained are the short pages. Nothing but a sentence's end splits
+/// one, so a chain joined by semicolons is one sentence.
 const SENTENCE_WORDS: usize = 30;
 
 /// The most sentences a paragraph of a short page holds.
@@ -321,6 +335,89 @@ fn in_gateway() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/run-in-the-gateway.md")
 }
 
+/// The pages this file names, each with the name a failure gives it and
+/// the documents it shows running.
+fn named() -> Vec<(String, PathBuf, usize)> {
+    [
+        ("README", readme(), README_DOCUMENTS),
+        ("policy spec's page", policy_spec(), PAGE_DOCUMENTS),
+        ("stages' page", stages(), STAGES_DOCUMENTS),
+        ("service's page", service(), SERVICE_DOCUMENTS),
+        ("embedding page", embedding(), EMBEDDING_DOCUMENTS),
+        ("worker rows' page", worker_rows(), WORKER_ROWS_DOCUMENTS),
+        ("extending page", extending(), EXTENDING_DOCUMENTS),
+        ("guarantees page", guarantees(), GUARANTEES_DOCUMENTS),
+        ("metrics page", metrics(), METRICS_DOCUMENTS),
+        ("presets' page", presets(), PRESETS_DOCUMENTS),
+        ("benchmarks page", benchmarks(), BENCHMARKS_DOCUMENTS),
+        ("try-it page", try_it(), TRY_IT_DOCUMENTS),
+        (
+            "page of how a decision works",
+            how_a_decision_works(),
+            DECISION_DOCUMENTS,
+        ),
+        (
+            "page of running in the gateway",
+            in_gateway(),
+            IN_GATEWAY_DOCUMENTS,
+        ),
+        ("reference", reference(), DOCUMENTS),
+    ]
+    .map(|(name, path, shown)| (name.to_owned(), path, shown))
+    .into()
+}
+
+/// The documents a page the folder gained says it shows running: the count
+/// its mark states, and none for a page with no mark.
+fn stated(page: &str) -> usize {
+    page.lines()
+        .find_map(|line| line.strip_prefix(SHOWS)?.strip_suffix(" -->")?.parse().ok())
+        .unwrap_or(0)
+}
+
+/// The pages `docs/` gained beside the named ones and the design's, in the
+/// order of their names: a new page is read with no row of its own here.
+/// Its file's name is the name a failure gives it, and its own mark states
+/// the documents it shows running. A folder that is not readable gives no
+/// page, and the case of the gained pages refuses that. A page that is not
+/// readable states none here, and each walk that reads it says so.
+fn gained() -> Vec<(String, PathBuf, usize)> {
+    let named = named();
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
+    let Ok(entries) = fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let mut gained = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|kind| kind != "md") {
+            continue;
+        }
+        if named.iter().any(|(_, held, _)| *held == path) {
+            continue;
+        }
+        if DESIGN.iter().any(|name| path.ends_with(name)) {
+            continue;
+        }
+        let shown = fs::read_to_string(&path).map_or(0, |page| stated(&page));
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        gained.push((name, path, shown));
+    }
+    gained.sort();
+    gained
+}
+
+/// The pages the walks of documents, of refusals and of links read.
+fn pages() -> Vec<(String, PathBuf, usize)> {
+    let mut pages = named();
+    pages.extend(gained());
+    pages
+}
+
 /// One fenced block of the page.
 struct Block<'a> {
     /// The fence's language: `yaml`, `text`, `rust` or `sh`.
@@ -394,31 +491,7 @@ fn listed<'a>(page: &'a str, kind: &str) -> Vec<&'a str> {
 
 #[test]
 fn every_document_of_the_page_runs_over_the_stock_catalog() {
-    for (name, path, shown) in [
-        ("README", readme(), README_DOCUMENTS),
-        ("policy spec's page", policy_spec(), PAGE_DOCUMENTS),
-        ("stages' page", stages(), STAGES_DOCUMENTS),
-        ("service's page", service(), SERVICE_DOCUMENTS),
-        ("embedding page", embedding(), EMBEDDING_DOCUMENTS),
-        ("worker rows' page", worker_rows(), WORKER_ROWS_DOCUMENTS),
-        ("extending page", extending(), EXTENDING_DOCUMENTS),
-        ("guarantees page", guarantees(), GUARANTEES_DOCUMENTS),
-        ("metrics page", metrics(), METRICS_DOCUMENTS),
-        ("presets' page", presets(), PRESETS_DOCUMENTS),
-        ("benchmarks page", benchmarks(), BENCHMARKS_DOCUMENTS),
-        ("try-it page", try_it(), TRY_IT_DOCUMENTS),
-        (
-            "page of how a decision works",
-            how_a_decision_works(),
-            DECISION_DOCUMENTS,
-        ),
-        (
-            "page of running in the gateway",
-            in_gateway(),
-            IN_GATEWAY_DOCUMENTS,
-        ),
-        ("reference", reference(), DOCUMENTS),
-    ] {
+    for (name, path, shown) in pages() {
         let page = fs::read_to_string(path).expect("the page is readable");
         let blocks = blocks(&page);
         let documents: Vec<&Block<'_>> = blocks
@@ -439,7 +512,7 @@ fn every_document_of_the_page_runs_over_the_stock_catalog() {
         assert_eq!(
             documents.len(),
             shown,
-            "the {name} shows {shown} documents that run: a fence was lost, or a new document raises the count"
+            "the {name} shows {shown} documents that run: a fence was lost, or a new document raises the count; a page the folder gained states its count by a row `{SHOWS}N -->`"
         );
     }
     // The reading itself, on a short text: a block under a list item is a
@@ -459,28 +532,17 @@ fn every_document_of_the_page_runs_over_the_stock_catalog() {
         ],
         "an indented block"
     );
+    // The mark's reading, on short texts: the first mark's count, and none
+    // for a page with no mark or under a mark that states no number.
+    assert_eq!(stated("# A page\n\n<!-- documents: 3 -->\n"), 3, "a mark");
+    assert_eq!(stated("# A page\n\n<!-- documents: -->\n"), 0, "no number");
+    assert_eq!(stated("# A page\n"), 0, "no mark");
 }
 
 #[test]
 fn a_refused_document_is_refused_in_the_words_the_page_shows() {
     let mut shown = 0;
-    for (name, path) in [
-        ("README", readme()),
-        ("policy spec's page", policy_spec()),
-        ("stages' page", stages()),
-        ("service's page", service()),
-        ("embedding page", embedding()),
-        ("worker rows' page", worker_rows()),
-        ("extending page", extending()),
-        ("guarantees page", guarantees()),
-        ("metrics page", metrics()),
-        ("presets' page", presets()),
-        ("benchmarks page", benchmarks()),
-        ("try-it page", try_it()),
-        ("page of how a decision works", how_a_decision_works()),
-        ("page of running in the gateway", in_gateway()),
-        ("reference", reference()),
-    ] {
+    for (name, path, _) in pages() {
         let page = fs::read_to_string(path).expect("the page is readable");
         let blocks = blocks(&page);
         for (at, block) in blocks.iter().enumerate() {
@@ -1648,6 +1710,27 @@ fn the_in_gateway_pages_prose_stays_inside_the_same_bounds() {
     );
 }
 
+/// Each page the folder gained stays inside the README's bounds. The walk
+/// finds one such page at the least: a walk that finds none has lost the
+/// folder.
+#[test]
+fn each_gained_pages_prose_stays_inside_the_same_bounds() {
+    let gained = gained();
+    assert!(
+        !gained.is_empty(),
+        "the walk of the docs folder finds no page beside the named ones"
+    );
+    for (name, path, _) in gained {
+        let page = fs::read_to_string(path).expect("a gained page is readable");
+        let over = over_bounds(&page);
+        assert!(
+            over.is_empty(),
+            "the page {name} is held to the README's bounds, and it is over them:\n{}",
+            over.join("\n")
+        );
+    }
+}
+
 /// A sentence of `words` words: a capital first and a full stop last.
 fn sentence(words: usize) -> String {
     let mut sentence = String::from("One");
@@ -1927,23 +2010,7 @@ fn dead_links(path: &Path) -> Vec<String> {
 
 #[test]
 fn every_link_of_a_page_resolves_heading_and_all() {
-    for (name, path) in [
-        ("README", readme()),
-        ("policy spec's page", policy_spec()),
-        ("stages' page", stages()),
-        ("service's page", service()),
-        ("embedding page", embedding()),
-        ("worker rows' page", worker_rows()),
-        ("extending page", extending()),
-        ("guarantees page", guarantees()),
-        ("metrics page", metrics()),
-        ("presets' page", presets()),
-        ("benchmarks page", benchmarks()),
-        ("try-it page", try_it()),
-        ("page of how a decision works", how_a_decision_works()),
-        ("page of running in the gateway", in_gateway()),
-        ("reference", reference()),
-    ] {
+    for (name, path, _) in pages() {
         let dead = dead_links(&path);
         assert!(
             dead.is_empty(),
