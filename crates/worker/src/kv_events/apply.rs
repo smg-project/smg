@@ -763,10 +763,10 @@ pub struct WorkerIndexCounters {
     pub parentless_stores: u64,
     /// Blocks placed in chains started over without their parent.
     pub parentless_blocks: u64,
-    /// Stores the index declined because a run's child table or hash array would outgrow
-    /// an arena chunk, and the blocks they left out (the leading blocks a declined store
-    /// placed are not among them); `smg_kv_index_cap_refusals` counts the stores over the
-    /// index, these are per worker.
+    /// Stores the index declined because a run's child table or hash array would outgrow an arena
+    /// chunk or the arena or the run slab is at its end, and the blocks they left out (the leading
+    /// blocks a declined store placed are not among them); `smg_kv_index_cap_refusals` counts the
+    /// stores over the index, these are per worker.
     pub cap_refused_stores: u64,
     /// Blocks left out of a store that reached an arena cap.
     pub cap_refused_blocks: u64,

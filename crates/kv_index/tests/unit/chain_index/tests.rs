@@ -926,11 +926,11 @@ fn a_staircase_of_prefix_holders_is_a_few_runs() {
 #[test]
 fn stale_table_headers_are_read_without_panicking() {
     let arena = WordArena::new();
-    let child_table = arena.alloc_table(MIN_TABLE_SLOTS);
+    let child_table = arena.alloc_table(MIN_TABLE_SLOTS).expect("room");
     arena.table_put(child_table, 0xabcd, 7, 1);
-    let partial_table = arena.alloc_partials(MIN_TABLE_SLOTS);
+    let partial_table = arena.alloc_partials(MIN_TABLE_SLOTS).expect("room");
     arena.partial_put(partial_table, 3, 5);
-    let forwards_table = arena.alloc_forwards(MIN_TABLE_SLOTS);
+    let forwards_table = arena.alloc_forwards(MIN_TABLE_SLOTS).expect("room");
     arena.forwards_push(forwards_table, 4, 9, 2);
     // Garbage of every shape a recycled header might show: zero, not a power of two, huge.
     for garbage in [
@@ -1225,7 +1225,10 @@ fn the_engine_twin_is_as_large_as_a_recycled_content_array() {
     let mut mw = ChainBlockMap::default();
     // One freed array two classes above what 140 blocks ask for: the content array takes
     // it, the twin must not come out smaller.
-    let big = index.arena.alloc_array([0; 200].into_iter(), 200);
+    let big = index
+        .arena
+        .alloc_array([0; 200].into_iter(), 200)
+        .expect("room");
     index.arena.array_release(big);
     let chain: Vec<ContentHash> = (0..200).map(|p| content(9, p)).collect();
     let blocks = blocks_of(&chain);
@@ -1246,7 +1249,10 @@ fn the_engine_twin_is_as_large_as_a_recycled_content_array() {
         index.arena.array_capacity(block)
     );
     // Words bumped right behind the twin: an overflowing append would land here.
-    let guard = index.arena.alloc_array([7; 8].into_iter(), 8);
+    let guard = index
+        .arena
+        .alloc_array([7; 8].into_iter(), 8)
+        .expect("room");
     index
         .apply_stored(w, &blocks[140..], Some(blocks[139].seq_hash), &mut mw)
         .expect("append");
@@ -1433,23 +1439,28 @@ fn a_child_insert_planned_before_a_split_gives_up() {
     let contents = [content(3, 0).0, content(3, 1).0];
     let block = index
         .arena
-        .alloc_array(contents.iter().copied(), capacity_for(2));
+        .alloc_array(contents.iter().copied(), capacity_for(2))
+        .expect("room");
     let engine = index
         .arena
-        .alloc_array([30, 31].into_iter(), index.arena.array_capacity(block));
-    let child = index.slab.alloc(
-        0,
-        parent,
-        Window {
-            block,
-            base: 0,
-            engine,
-            len: 2,
-            children: NONE,
-            partials: NONE,
-            forwards: NONE,
-        },
-    );
+        .alloc_array([30, 31].into_iter(), index.arena.array_capacity(block))
+        .expect("room");
+    let child = index
+        .slab
+        .alloc(
+            0,
+            parent,
+            Window {
+                block,
+                base: 0,
+                engine,
+                len: 2,
+                children: NONE,
+                partials: NONE,
+                forwards: NONE,
+            },
+        )
+        .expect("room");
     set(index.slab.coverage(child), w);
     assert!(matches!(
         index.insert_child(parent, child, 10, contents[0], planned),
@@ -2070,4 +2081,114 @@ fn two_stores_that_meet_at_the_first_bit_of_a_word_both_land() {
 #[test]
 fn a_directory_entry_is_no_larger_for_the_further_words() {
     assert_eq!(size_of::<OnceLock<RunChunk>>(), 5 * size_of::<usize>());
+}
+
+/// A few words short of the end of the arena no hash array of a new run fits: the store is
+/// declined and counted, and what stood answers as before.
+#[test]
+fn a_store_at_the_end_of_the_arena_is_declined_and_counted() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("id");
+    let mut map = ChainBlockMap::default();
+    let first: Vec<ContentHash> = (0..4).map(|p| content(1, p)).collect();
+    index
+        .apply_stored(w, &blocks_of(&first), None, &mut map)
+        .expect("store");
+    index
+        .arena
+        .next
+        .store((WORD_DIR * WORD_CHUNK - 4) as u64, Ordering::Relaxed);
+    let second: Vec<ContentHash> = (0..4).map(|p| content(2, p)).collect();
+    assert!(matches!(
+        index.apply_stored(w, &blocks_of(&second), None, &mut map),
+        Err(ApplyError::ArenaCapReached { .. })
+    ));
+    assert_eq!(index.stats().cap_refusals, 1);
+    assert_eq!(scores(&index, &first), vec![(w, 4)], "what stood stays");
+    assert_eq!(scores(&index, &second), vec![], "nothing claimed");
+}
+
+/// With every run id taken a hole cannot split its tail into a run of its own: the worker
+/// keeps what precedes the hole and gives up the tail with it, so the index holds no block
+/// the worker let go.
+#[test]
+fn a_hole_with_no_run_id_left_drops_the_tail_with_it() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("id");
+    let mut map = ChainBlockMap::default();
+    let held: Vec<ContentHash> = (0..8).map(|p| content(1, p)).collect();
+    let blocks = blocks_of(&held);
+    index
+        .apply_stored(w, &blocks, None, &mut map)
+        .expect("store");
+    index
+        .slab
+        .next
+        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    index.apply_removed(w, &[blocks[3].seq_hash], &mut map);
+    assert_eq!(scores(&index, &held), vec![(w, 3)]);
+    assert_eq!(index.current_size(), 3);
+    let mut reference = ReferenceIndexer::new();
+    reference.apply_stored(w, &blocks, None).expect("ref");
+    reference.apply_removed(w, &[blocks[3].seq_hash]);
+    assert!(index.debug_blocks().is_subset(&reference.blocks()));
+}
+
+/// Stores and removals of three workers drawn from a fixed stream, with a few thousand words of
+/// the arena and a few dozen run ids left: once they run out stores are declined and holes drop
+/// their tails, and after every step the index holds no block the plain model does not.
+#[test]
+fn at_the_end_of_the_arena_and_the_slab_the_index_never_claims_more_than_the_model() {
+    let index = ChainIndex::with_max_workers(8);
+    let workers: Vec<u32> = ["a", "b", "c"]
+        .iter()
+        .map(|name| index.intern_worker(name).expect("id"))
+        .collect();
+    let mut maps: Vec<ChainBlockMap> = workers.iter().map(|_| ChainBlockMap::default()).collect();
+    let mut reference = ReferenceIndexer::new();
+    index
+        .arena
+        .next
+        .store((WORD_DIR * WORD_CHUNK - 4096) as u64, Ordering::Relaxed);
+    index
+        .slab
+        .next
+        .store((RUN_DIR * RUN_CHUNK - 48) as u32, Ordering::Relaxed);
+    let mut state = 0x5eed_u64;
+    let mut draw = |under: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % under
+    };
+    for step in 0..600 {
+        let who = draw(3) as usize;
+        let stream = draw(8);
+        let chain: Vec<ContentHash> = (0..2 + draw(15) as usize)
+            .map(|p| content(stream, p))
+            .collect();
+        let blocks = blocks_of(&chain);
+        if draw(3) == 0 {
+            let gone: Vec<SequenceHash> = blocks
+                .iter()
+                .filter(|_| draw(4) == 0)
+                .map(|block| block.seq_hash)
+                .collect();
+            index.apply_removed(workers[who], &gone, &mut maps[who]);
+            reference.apply_removed(workers[who], &gone);
+        } else {
+            let _ = index.apply_stored(workers[who], &blocks, None, &mut maps[who]);
+            reference
+                .apply_stored(workers[who], &blocks, None)
+                .expect("model store");
+        }
+        assert!(
+            index.debug_blocks().is_subset(&reference.blocks()),
+            "step {step}"
+        );
+    }
+    assert!(
+        index.stats().cap_refusals > 0,
+        "the arena or the slab ran out"
+    );
 }

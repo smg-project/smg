@@ -704,7 +704,8 @@ pub fn describe_series() {
     describe_gauge!(
         "smg_kv_index_cap_refusals",
         "Stores the chain index declined because a run's child table or hash array would \
-         outgrow an arena chunk (the fan-out and run-length caps; cumulative), by model"
+         outgrow an arena chunk (the fan-out and run-length caps) or the arena or the run slab \
+         is at its end (cumulative), by model"
     );
     describe_gauge!(
         "smg_kv_index_blocks",

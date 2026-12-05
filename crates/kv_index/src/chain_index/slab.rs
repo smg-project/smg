@@ -318,21 +318,22 @@ impl RunSlab {
     }
 
     /// A run that is not yet reachable from the tree: a dead header given its next life, or a
-    /// fresh one.
-    pub(super) fn alloc(&self, start: usize, parent: u32, window: Window) -> u32 {
+    /// fresh one; `None`, with no id taken, where every one of the 2^26 runs is live.
+    pub(super) fn alloc(&self, start: usize, parent: u32, window: Window) -> Option<u32> {
         if let Some(id) = self.free.pop() {
             let run = self.run(id);
             let mut meta = run.meta.lock();
             debug_assert!(meta.dead && coverage_is_empty(self.coverage(id), self.words));
             meta.dead = false;
             run.reincarnate(start, parent, window);
-            return id;
+            return Some(id);
         }
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        assert!(
-            (id as usize) < RUN_DIR * RUN_CHUNK,
-            "chain index slab exhausted: more than 2^26 runs"
-        );
+        let id = self
+            .next
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+                ((id as usize) < RUN_DIR * RUN_CHUNK).then_some(id + 1)
+            })
+            .ok()?;
         let run = self.run(id);
         run.start.store(start as u32, Ordering::Relaxed);
         run.parent.store(parent, Ordering::Relaxed);
@@ -343,7 +344,7 @@ impl RunSlab {
         run.children.store(window.children, Ordering::Relaxed);
         run.partials.store(window.partials, Ordering::Relaxed);
         run.forwards.store(window.forwards, Ordering::Relaxed);
-        id
+        Some(id)
     }
 
     pub(super) fn allocated(&self) -> usize {

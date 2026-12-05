@@ -77,7 +77,8 @@
 //! every table is rebuilt at and is rebuilt at its size once an eighth of it is tombstones: a
 //! run holds at most 196,608 children, and a probe for an absent one still ends at an empty
 //! slot. A run holds at most 815,559 blocks (a 917,504-word array). A store that would pass
-//! either cap is declined from the block that would pass it, with `ApplyError::ArenaCapReached`
+//! either cap, or that meets the end of the arena or of the run slab, is declined from the block
+//! that would pass it, with `ApplyError::ArenaCapReached`
 //! carrying the leading blocks placed before it (held as any store's), and counted
 //! (`cap_refusals`): the engine keeps the rest, the index does not route by them.
 
@@ -205,8 +206,8 @@ pub struct ChainIndexStats {
     /// keyed by the worker's own hash in its lane map.
     pub engine_conflicts: usize,
     /// Stores declined because a run's child table or hash array would outgrow the arena's
-    /// chunk (the fan-out and run-length caps in the module doc): the engine keeps the blocks,
-    /// the index does not route by them.
+    /// chunk (the fan-out and run-length caps in the module doc), or the arena or the run slab
+    /// is at its end: the engine keeps the blocks, the index does not route by them.
     pub cap_refusals: usize,
     /// Stores whose blocks carried the engine hashes the index holds for other content: what
     /// the relay's hash check refuses at the engine, seen from the index. Such a store is
@@ -357,6 +358,9 @@ enum InRun<'b> {
     ContinueAt(&'b [StoredBlock], usize),
     /// Carry on in this run (id, generation) from its first block.
     MoveTo(u32, u32),
+    /// The run cannot split where the blocks part from it (the arena or the slab is at its
+    /// end): the store is declined from there.
+    AtCap,
 }
 
 /// Blocks a store walk placed: `count` blocks from `start` in the event sit in `run` from
@@ -410,19 +414,22 @@ impl ChainIndex {
         let words = max_workers.div_ceil(64);
         let slab = RunSlab::new(words);
         // The root is run 0: position 0's parent, no blocks, no coverage.
-        let root = slab.alloc(
-            0,
-            ROOT,
-            Window {
-                block: NONE,
-                base: 0,
-                engine: NONE,
-                len: 0,
-                children: NONE,
-                partials: NONE,
-                forwards: NONE,
-            },
-        );
+        #[expect(clippy::expect_used, reason = "a fresh slab has room for its root")]
+        let root = slab
+            .alloc(
+                0,
+                ROOT,
+                Window {
+                    block: NONE,
+                    base: 0,
+                    engine: NONE,
+                    len: 0,
+                    children: NONE,
+                    partials: NONE,
+                    forwards: NONE,
+                },
+            )
+            .expect("a fresh slab has room for its root");
         debug_assert_eq!(root, ROOT);
         let child_keys = RandomState::new();
         Self {
@@ -785,18 +792,21 @@ impl ChainIndex {
             run.wait_inflight();
             let table = run.children.load(Ordering::Relaxed);
             let grown = if table == NONE {
-                Some(self.arena.alloc_table(MIN_TABLE_SLOTS))
+                self.arena.alloc_table(MIN_TABLE_SLOTS)
             } else {
                 self.arena.table_grown(table)
             };
             let Some(grown) = grown else {
-                // The run is at its fan-out cap: the store is declined. The largest table is
-                // rebuilt at its size once an eighth of it is tombstones (the growth that would
-                // have taken them never comes), so a probe for an absent child keeps ending at
-                // an empty slot, at one rebuild per eighth of the table in stores, not one per
-                // store.
-                if self.arena.table_dead(table) * 8 >= self.arena.table_slots(table) {
-                    let compacted = self.arena.table_compacted(table);
+                // The run is at its fan-out cap, or the arena at its end: the store is declined.
+                // The largest table is rebuilt at its size once an eighth of it is tombstones
+                // (the growth that would have taken them never comes), so a probe for an absent
+                // child keeps ending at an empty slot, at one rebuild per eighth of the table in
+                // stores, not one per store; with no words left for the rebuild it waits.
+                let compacted = (table != NONE
+                    && self.arena.table_dead(table) * 8 >= self.arena.table_slots(table))
+                .then(|| self.arena.table_compacted(table))
+                .flatten();
+                if let Some(compacted) = compacted {
                     run.children.store(compacted, Ordering::Relaxed);
                     run.end_update();
                     self.arena.free_table(table);
@@ -838,13 +848,17 @@ impl ChainIndex {
         } else if self.arena.table_dead(table) > self.arena.table_slots(table) / 2 {
             // Children come and go at every offset of a long-lived run (a decode tail per prompt
             // end): a table more than half tombstones is rebuilt from its live entries, so a
-            // probe never walks the dead keys of a thousand finished requests.
+            // probe never walks the dead keys of a thousand finished requests. With no words
+            // left in the arena the table stands as it is: an unlink is never declined.
             run.begin_update();
             run.wait_inflight();
-            let fresh = self.arena.table_from(&self.arena.table_entries(table));
-            run.children.store(fresh, Ordering::Relaxed);
-            run.end_update();
-            self.arena.free_table(table);
+            if let Some(fresh) = self.arena.table_from(&self.arena.table_entries(table)) {
+                run.children.store(fresh, Ordering::Relaxed);
+                run.end_update();
+                self.arena.free_table(table);
+            } else {
+                run.end_update();
+            }
         }
     }
 
@@ -1043,17 +1057,21 @@ impl ChainIndex {
                 None if was_full => {
                     // A reader that saw neither the entry nor the bit would score nothing for a
                     // worker that holds a prefix: keep the two writes inside one version step.
+                    // The bit goes even where no entry can be placed: the index then forgets the
+                    // prefix rather than claim the whole run.
                     run.begin_update();
                     self.add_partial(run, table, worker, cutoff as u32);
                     clear(coverage, worker);
                     run.end_update();
                 }
+                // Where no entry can be placed the worker holds nothing of the run.
                 None => self.add_partial(run, table, worker, cutoff as u32),
             }
         }
     }
 
-    /// Append a partial entry, growing (and republishing) the table when it is full.
+    /// Append a partial entry, growing (and republishing) the table when it is full. Where the
+    /// arena cannot hold a grown table nothing is placed and the table stands as it was.
     fn add_partial(&self, run: &Run, table: u32, worker: u32, cutoff: u32) {
         if self.arena.partial_put(table, worker, cutoff) {
             return;
@@ -1062,6 +1080,9 @@ impl ChainIndex {
             self.arena.alloc_partials(MIN_TABLE_SLOTS)
         } else {
             self.arena.partials_grown(table, 1)
+        };
+        let Some(grown) = grown else {
+            return;
         };
         let placed = self.arena.partial_put(grown, worker, cutoff);
         debug_assert!(placed);
@@ -1114,11 +1135,14 @@ impl ChainIndex {
         if at == 0 || at >= run.len() {
             return;
         }
-        self.splits_prefix_holders.fetch_add(1, Ordering::Relaxed);
-        self.split_locked(run_id, meta, at);
+        // At the end of the arena the run keeps its prefix holders until a later call splits it.
+        if self.split_locked(run_id, meta, at).is_ok() {
+            self.splits_prefix_holders.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
-    fn split_locked(&self, run_id: u32, _meta: &mut RunMeta, at: usize) -> u32 {
+    /// `Err(AtCap)`, with the run as it was, where the arena or the slab is at its end.
+    fn split_locked(&self, run_id: u32, _meta: &mut RunMeta, at: usize) -> Result<u32, AtCap> {
         let run = self.slab.run(run_id);
         let coverage = self.slab.coverage(run_id);
         let len = run.len();
@@ -1137,6 +1161,9 @@ impl ChainIndex {
             .collect();
         let words = self.coverage_words();
         let suffix_held = !coverage_is_empty(coverage, words) || !beyond.is_empty();
+        // The forwarding record is how a removal past `at` reaches the suffix: its room is taken
+        // before anything changes, so a split that could not be recorded is not made.
+        let grown_forwards = self.forwards_room(run).ok_or(AtCap)?;
         // Children hang off any offset of the run: those past `at` move to the suffix, keyed by
         // their offset within it; the rest stay. Decided under the version step, after
         // the inserts in flight have landed, so none is missed.
@@ -1164,23 +1191,38 @@ impl ChainIndex {
             run.end_update();
             GONE
         } else {
+            // Everything the split takes is taken before anything is published, the prefix's
+            // table empty with room for the suffix entry: where one cannot be had, all taken goes
+            // back and the run stands as it was.
+            let suffix_partials = self.arena.partials_from(&beyond);
+            let suffix_children = suffix_partials.and_then(|_| self.arena.table_from(&moved));
+            let table = suffix_children.and_then(|_| self.arena.table_for(kept.len() + 1));
+            let suffix_id = match (suffix_partials, suffix_children, table) {
+                (Some(partials), Some(children), Some(_)) => self.slab.alloc(
+                    start + at,
+                    run_id,
+                    Window {
+                        block,
+                        base: base + at as u32,
+                        engine,
+                        len: (len - at) as u32,
+                        children,
+                        partials,
+                        forwards: NONE,
+                    },
+                ),
+                _ => None,
+            };
+            let (Some(suffix_id), Some(table)) = (suffix_id, table) else {
+                self.arena.free_partials(suffix_partials.unwrap_or(NONE));
+                self.arena.free_table(suffix_children.unwrap_or(NONE));
+                self.arena.free_table(table.unwrap_or(NONE));
+                self.arena.free_table(grown_forwards);
+                run.end_update();
+                return Err(AtCap);
+            };
             self.arena.array_retain(block);
             self.arena.array_retain(engine);
-            let suffix_partials = self.arena.partials_from(&beyond);
-            let suffix_children = self.arena.table_from(&moved);
-            let suffix_id = self.slab.alloc(
-                start + at,
-                run_id,
-                Window {
-                    block,
-                    base: base + at as u32,
-                    engine,
-                    len: (len - at) as u32,
-                    children: suffix_children,
-                    partials: suffix_partials,
-                    forwards: NONE,
-                },
-            );
             let suffix = self.slab.run(suffix_id);
             coverage.copy_into(self.slab.coverage(suffix_id), words);
             for &(_, child, _) in &moved {
@@ -1194,7 +1236,9 @@ impl ChainIndex {
                 suffix_id,
                 suffix.generation(),
             ));
-            let table = self.arena.table_from(&kept);
+            for &(key, child, generation) in &kept {
+                self.arena.table_put(table, key, child, generation);
+            }
             run.len.store(at as u32, Ordering::Relaxed);
             run.children.store(table, Ordering::Relaxed);
             run.end_update();
@@ -1213,22 +1257,35 @@ impl ChainIndex {
         } else {
             self.slab.run(suffix_id).generation()
         };
-        self.add_forward(run, at as u32, suffix_id, generation);
-        suffix_id
+        self.add_forward(run, grown_forwards, at as u32, suffix_id, generation);
+        Ok(suffix_id)
     }
 
-    /// Record a split on the run (locked by the caller); a full table is replaced under a version
-    /// step so a lock-free reader never follows a recycled one.
-    fn add_forward(&self, run: &Run, at: u32, suffix: u32, generation: u32) {
+    /// Room for one more forwarding record on the run (locked by the caller): `NONE` where its
+    /// table has a free slot, else a grown copy of it for [`Self::add_forward`] to publish;
+    /// `None` where the arena is at its end.
+    fn forwards_room(&self, run: &Run) -> Option<u32> {
         let table = run.forwards.load(Ordering::Relaxed);
-        if self.arena.forwards_push(table, at, suffix, generation) {
+        if table == NONE {
+            return self.arena.alloc_forwards(MIN_TABLE_SLOTS);
+        }
+        let (slots, count) = self.arena.forwards_shape(table);
+        if count < slots {
+            return Some(NONE);
+        }
+        self.arena.forwards_grown(table)
+    }
+
+    /// Record a split on the run (locked by the caller), in `grown` from
+    /// [`Self::forwards_room`] where that is a table: it replaces the full one under a version
+    /// step so a lock-free reader never follows a recycled one.
+    fn add_forward(&self, run: &Run, grown: u32, at: u32, suffix: u32, generation: u32) {
+        let table = run.forwards.load(Ordering::Relaxed);
+        if grown == NONE {
+            let placed = self.arena.forwards_push(table, at, suffix, generation);
+            debug_assert!(placed);
             return;
         }
-        let grown = if table == NONE {
-            self.arena.alloc_forwards(MIN_TABLE_SLOTS)
-        } else {
-            self.arena.forwards_grown(table)
-        };
         let placed = self.arena.forwards_push(grown, at, suffix, generation);
         debug_assert!(placed);
         run.begin_update();
@@ -1452,15 +1509,22 @@ impl ChainIndex {
                         return Walk::AtCap(0);
                     }
                     let head = remaining[0].content_hash.0;
-                    let block = self.arena.alloc_array(
+                    // Nothing is published before all three are taken: at the end of the arena
+                    // or the slab the store is declined as at a cap, with what it took given back.
+                    let Some(block) = self.arena.alloc_array(
                         remaining.iter().map(|stored| stored.content_hash.0),
                         capacity_for(remaining.len()),
-                    );
-                    let engine = self.arena.alloc_array(
+                    ) else {
+                        return Walk::AtCap(0);
+                    };
+                    let Some(engine) = self.arena.alloc_array(
                         remaining.iter().map(|stored| stored.seq_hash.0),
                         self.arena.array_capacity(block),
-                    );
-                    let new_id = self.slab.alloc(
+                    ) else {
+                        self.arena.array_release(block);
+                        return Walk::AtCap(0);
+                    };
+                    let Some(new_id) = self.slab.alloc(
                         0,
                         run_id,
                         Window {
@@ -1472,7 +1536,11 @@ impl ChainIndex {
                             partials: NONE,
                             forwards: NONE,
                         },
-                    );
+                    ) else {
+                        self.arena.array_release(block);
+                        self.arena.array_release(engine);
+                        return Walk::AtCap(0);
+                    };
                     set(self.slab.coverage(new_id), worker);
                     match self.insert_child(run_id, new_id, at, head, version) {
                         Claim::Inserted => {
@@ -1569,6 +1637,7 @@ impl ChainIndex {
                             )
                         }
                         InRun::MoveTo(child, generation) => Ok(Some((child, generation))),
+                        InRun::AtCap => Err(AtCap),
                     };
                     drop(meta);
                     match next {
@@ -1709,8 +1778,10 @@ impl ChainIndex {
             // and join the suffix; when nobody holds anything past the cut and no child hangs
             // there, the split leaves nothing to join (`GONE`) and the run simply ends at the
             // cut: the blocks go after it, like any store past a run's end.
+            let Ok(suffix) = self.split_locked(run_id, meta, offset) else {
+                return InRun::AtCap;
+            };
             self.count_split(SplitCause::MidRunStore);
-            let suffix = self.split_locked(run_id, meta, offset);
             if suffix == GONE {
                 return InRun::Continue(remaining);
             }
@@ -1796,15 +1867,21 @@ impl ChainIndex {
             if !self.arena.array_fits(capacity_for(remaining.len())) {
                 return Err(AtCap);
             }
-            let block = self.arena.alloc_array(
-                remaining.iter().map(|stored| stored.content_hash.0),
-                capacity_for(remaining.len()),
-            );
-            let engine = self.arena.alloc_array(
+            let block = self
+                .arena
+                .alloc_array(
+                    remaining.iter().map(|stored| stored.content_hash.0),
+                    capacity_for(remaining.len()),
+                )
+                .ok_or(AtCap)?;
+            let Some(engine) = self.arena.alloc_array(
                 remaining.iter().map(|stored| stored.seq_hash.0),
                 self.arena.array_capacity(block),
-            );
-            let new_id = self.slab.alloc(
+            ) else {
+                self.arena.array_release(block);
+                return Err(AtCap);
+            };
+            let Some(new_id) = self.slab.alloc(
                 run.start() + offset,
                 run_id,
                 Window {
@@ -1816,7 +1893,11 @@ impl ChainIndex {
                     partials: NONE,
                     forwards: NONE,
                 },
-            );
+            ) else {
+                self.arena.array_release(block);
+                self.arena.array_release(engine);
+                return Err(AtCap);
+            };
             set(self.slab.coverage(new_id), worker);
             match self.link_child(run, offset, head, new_id) {
                 Ok(None) => {}
@@ -1892,23 +1973,29 @@ impl ChainIndex {
         // the run moves with no list built on the way.
         let grown = len + blocks.len();
         let standing = self.arena.words(block + base as u32, len);
-        let new_block = self.arena.alloc_array(
-            (0..grown).map(|at| match standing.get(at) {
-                Some(slot) => slot.load(Ordering::Relaxed),
-                None => blocks[at - len].content_hash.0,
-            }),
-            capacity_for(grown),
-        );
+        let new_block = self
+            .arena
+            .alloc_array(
+                (0..grown).map(|at| match standing.get(at) {
+                    Some(slot) => slot.load(Ordering::Relaxed),
+                    None => blocks[at - len].content_hash.0,
+                }),
+                capacity_for(grown),
+            )
+            .ok_or(AtCap)?;
         // The engine array must hold at least what the content array can: an in-place append
         // claims room from the content array's header and writes both.
         let standing = self.arena.words(engine + base as u32, len);
-        let new_engine = self.arena.alloc_array(
+        let Some(new_engine) = self.arena.alloc_array(
             (0..grown).map(|at| match standing.get(at) {
                 Some(slot) => slot.load(Ordering::Relaxed),
                 None => blocks[at - len].seq_hash.0,
             }),
             self.arena.array_capacity(new_block),
-        );
+        ) else {
+            self.arena.array_release(new_block);
+            return Err(AtCap);
+        };
         run.begin_update();
         run.block.store(new_block, Ordering::Relaxed);
         run.base.store(0, Ordering::Relaxed);
@@ -1996,12 +2083,17 @@ impl ChainIndex {
                 _ => ranges.push((offset, offset)),
             }
         }
-        for (low, high) in ranges.into_iter().rev() {
+        for (low, mut high) in ranges.into_iter().rev() {
             // Blocks after the range stay held by this worker too: a hole, so the tail becomes
-            // its own run. A range reaching the worker's end only lowers its cutoff.
+            // its own run. A range reaching the worker's end only lowers its cutoff. Where the
+            // tail cannot be split off (the arena or the slab is at its end) the worker drops it
+            // with the range: the index forgets blocks, it never claims one the worker let go.
             if high + 1 < held {
-                self.count_split(SplitCause::Hole);
-                self.split_locked(run_id, meta, high + 1);
+                if self.split_locked(run_id, meta, high + 1).is_ok() {
+                    self.count_split(SplitCause::Hole);
+                } else {
+                    high = held - 1;
+                }
             }
             let before = self.held_len(run_id);
             self.set_holding(run_id, worker, low);
