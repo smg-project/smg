@@ -176,10 +176,11 @@ pub struct Config {
     /// in milliseconds (`--encode-ms-per-item`): an admitted request's answer
     /// waits that long for each reference it takes, on every wire of the
     /// encode role, so a bench of media processing holds a known engine-side
-    /// cost per item. A prefill worker on the TokenSpeed or SGLang wire,
-    /// whose engine waits on the embeddings an encode worker sends it, holds
-    /// its answer that long for each media item an encode worker encodes for
-    /// the request. Zero, the default, answers once the request is admitted.
+    /// cost per item. A prefill served by gRPC workers of the TokenSpeed or
+    /// SGLang wire with no ZMQ rank, whose engine waits on the embeddings an
+    /// encode worker sends it, holds its answer that long for each media item
+    /// an encode worker encodes for the request. Zero, the default, answers
+    /// once the request is admitted.
     pub encode_ms_per_item: u64,
     /// First bootstrap port of the prefill or encode workers
     /// (`--bootstrap-base-port`): worker `i` binds `base + i` (a ZMQ rank `I`
@@ -1417,7 +1418,8 @@ pub fn usage() -> String {
                                 long for each reference it takes, and a prefill worker on the\n\
                                 tokenspeed or sglang wire holds its answer that long for each\n\
                                 media item an encode worker encodes for it; a nonzero value\n\
-                                needs --worker-type encode, or prefill on those wires\n\
+                                needs --worker-type encode, or prefill on gRPC workers of\n\
+                                those wires with no ZMQ rank\n\
        --bootstrap-base-port <port>  first bootstrap port of the prefill or encode workers: worker\n\
                                 i binds base+i (a ZMQ rank I binds base+grpc_count+I, after the\n\
                                 gRPC workers), accepts and closes each connection (the gateway's\n\

@@ -1175,6 +1175,18 @@ mod tests {
     /// at once.
     #[tokio::test]
     async fn a_prefill_answers_behind_the_encode_of_its_room() {
+        prefill_behind_the_encode_of_its_room(false, 65_477, "ts-enc-wait").await;
+    }
+
+    /// The same on a prefill worker that runs its engine: the request waits
+    /// after its admission and before its engine takes it, counted once on
+    /// its rank.
+    #[tokio::test]
+    async fn a_prefill_on_its_engine_answers_behind_the_encode_of_its_room() {
+        prefill_behind_the_encode_of_its_room(true, 65_479, "ts-enc-wait-engine").await;
+    }
+
+    async fn prefill_behind_the_encode_of_its_room(prefill_engine: bool, port: u16, id: &str) {
         use std::{sync::atomic::Ordering, time::Duration};
 
         let (prefill, _stop) = MockScheduler::for_tests(
@@ -1185,13 +1197,14 @@ mod tests {
                 grpc_wire: SchedulerWire::TokenSpeed,
                 bootstrap_base_port: Some(8998),
                 encode_ms_per_item: 60_000,
+                prefill_engine,
                 engine: crate::engine::EngineParams {
                     timing: crate::engine::TimingModel::linear(),
                     ..Default::default()
                 },
                 ..Config::default()
             },
-            65_477,
+            port,
         );
         let held = |service: &MockScheduler| -> usize {
             service
@@ -1208,10 +1221,7 @@ mod tests {
             });
             req
         };
-        let mut roomed = disaggregated(with_items(
-            request("ts-enc-wait", &PROMPT),
-            vec![image_item(1, 2)],
-        ));
+        let mut roomed = disaggregated(with_items(request(id, &PROMPT), vec![image_item(1, 2)]));
         roomed.encode_bootstrap_info = Some(ts::EncodeBootstrapInfo {
             items: vec![ts::EncodeItemBootstrapInfo {
                 item_index: 0,
@@ -1228,6 +1238,12 @@ mod tests {
             "the room holds the answer one encode long"
         );
         assert_eq!(held(&prefill), 1, "the held request counts on its rank");
+        assert!(
+            !crate::engine::records_since(0, usize::MAX)
+                .iter()
+                .any(|record| record.request_id == id),
+            "the engine takes the request only behind its encode"
+        );
         let plain = disaggregated(request("ts-enc-none", &PROMPT));
         tokio::time::timeout(
             Duration::from_secs(10),
