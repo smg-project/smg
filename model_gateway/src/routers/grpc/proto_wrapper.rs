@@ -751,11 +751,11 @@ impl ProtoGenerateComplete {
         }
     }
 
-    /// The media identity a prefill side returned for its processed
+    /// Take the media identity a prefill side returned for its processed
     /// references (vLLM only; absent from older servicers).
-    pub fn media_identity(&self) -> Option<&vllm::MediaIdentity> {
+    pub fn take_media_identity(&mut self) -> Option<vllm::MediaIdentity> {
         match self {
-            Self::Vllm(c) => c.media_identity.as_ref(),
+            Self::Vllm(c) => c.media_identity.take(),
             Self::Sglang(_) | Self::Trtllm(_) | Self::Mlx(_) | Self::TokenSpeed(_) => None,
         }
     }

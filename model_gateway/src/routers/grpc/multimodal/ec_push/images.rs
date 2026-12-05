@@ -237,7 +237,7 @@ pub(super) fn merge(
         );
     }
     let mut merged = request.clone();
-    if !merged.apply_media_identity(&vllm::MediaIdentity {
+    if !merged.apply_media_identity(vllm::MediaIdentity {
         prompt_token_ids: expanded,
         mm_inputs: Some(mm),
         extra_mm_inputs: Vec::new(),
