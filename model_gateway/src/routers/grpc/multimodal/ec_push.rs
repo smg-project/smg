@@ -322,7 +322,7 @@ pub(crate) fn apply_completion(
         // A hash-keyed response collapses duplicates; retain every push ID.
         handles["ec_items"] = json!(items);
     }
-    if !request.apply_media_identity(&identity) {
+    if !request.apply_media_identity(identity) {
         return Err(error::bad_gateway(
             "ec_metadata_invalid",
             "Encoder returned an invalid media identity",
