@@ -5,7 +5,7 @@
 //! it. The cases behind them run an engine under a limit of a spec. They
 //! read what a pair that waits for a prefill's slot is charged, what a
 //! request over a limit in `enforce` is answered (the limit's 429, whose
-//! message says the amount that had no room), and that a limit leaves a
+//! message says the amount that had no room), and where a limit leaves a
 //! plain request to one pick.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -449,13 +449,15 @@ fn took_turns<'a>(urls: impl Iterator<Item = &'a str>) {
     assert_eq!(turns[..2], turns[2..], "the rotation's turns: {turns:?}");
 }
 
-/// A limit beside a pick leaves a plain single request to the pick. The
-/// stock document's one profile takes turns, and its binding's admission
-/// states a limit in `enforce` and no line: four tokens a minute. The
-/// requests the limit passes take the rotation's turns over the two
-/// workers, as the same requests do through a gateway under no admission,
-/// and unlike those their placements tell the engine their end, which trues
-/// the limit up.
+/// A limit of tokens beside a pick keeps a plain single request its turn
+/// of the rotation. The stock document's one profile takes turns, and its
+/// binding's admission states a limit in `enforce` and no line: four
+/// tokens a minute. Such a limit is trued up at a request's end, so no
+/// pick is charged ahead of it: the engine makes each request and charges
+/// it at its whole decision. The requests the limit passes take the
+/// rotation's turns over the two workers, as the same requests do through
+/// a gateway under no admission, and unlike those their placements tell
+/// the engine their end, which trues the limit up.
 ///
 /// A body over the whole budget is refused for good, and a body over what
 /// is left is refused with a hint. Neither takes a turn of the list: the
@@ -541,6 +543,31 @@ fn turns_beside(
     (registry, policies)
 }
 
+/// What a single route makes of one request of a gateway of
+/// [`turns_beside`] that states its own id and `stated`: its placement's
+/// worker, whether it keeps the engine's side, and what its guard counts
+/// under the request's own id and under the route's own key.
+fn asked_beside(
+    gateway: &(WorkerRegistry, PolicyRegistry),
+    stated: impl FnOnce() -> Stated,
+) -> Result<(String, bool, (usize, usize)), Box<PlacementFailure>> {
+    let (registry, policies) = gateway;
+    let pool = RoutingPool::GrpcPipelineRegular;
+    let inputs = PlacementInputs {
+        rid: Some(OWN_ID),
+        ..Default::default()
+    };
+    select_single(registry, policies, MODEL, pool, None, inputs, stated)
+        .map(|placed| {
+            let guard = placed.guard(Some(ROUTES_KEY));
+            let under = |key: &str| placed.worker().routing_key_inflight(key);
+            let counts = (under(OWN_ID), under(ROUTES_KEY));
+            drop(guard);
+            (placed.worker().url().to_owned(), placed.tells_end(), counts)
+        })
+        .map_err(|miss| Box::new(single_failure(registry, MODEL, pool, None, miss)))
+}
+
 /// What the two cases below read of the gateways of [`turns_beside`] whose
 /// other place stands under the stock profile `beside`. The model's own
 /// binding states a limit in `enforce` and no line: four requests a minute.
@@ -561,33 +588,7 @@ fn turns_beside(
 fn picked_beside(beside: &str) {
     let limited = turns_beside(beside, Some(enforced("requests_per_minute", 4)));
     let free = turns_beside(beside, None);
-    // A placement's worker, whether it keeps the engine's side, and what
-    // its guard counts under the request's own id and the route's own key.
-    let asked = |gateway: &(WorkerRegistry, PolicyRegistry)| {
-        let (registry, policies) = gateway;
-        let pool = RoutingPool::GrpcPipelineRegular;
-        let inputs = PlacementInputs {
-            rid: Some(OWN_ID),
-            ..Default::default()
-        };
-        select_single(
-            registry,
-            policies,
-            MODEL,
-            pool,
-            None,
-            inputs,
-            Stated::nothing,
-        )
-        .map(|placed| {
-            let guard = placed.guard(Some(ROUTES_KEY));
-            let under = |key: &str| placed.worker().routing_key_inflight(key);
-            let counts = (under(OWN_ID), under(ROUTES_KEY));
-            drop(guard);
-            (placed.worker().url().to_owned(), placed.tells_end(), counts)
-        })
-        .map_err(|miss| Box::new(single_failure(registry, MODEL, pool, None, miss)))
-    };
+    let asked = |gateway| asked_beside(gateway, Stated::nothing);
     for gateway in [&limited, &free] {
         let placed = (0..4).map(|_| asked(gateway).expect("room for four requests"));
         let placed: Vec<_> = placed.collect();
@@ -629,6 +630,64 @@ fn a_limit_beside_a_stage_that_hears_leases_places_a_request_by_one_pick() {
 #[test]
 fn a_limit_beside_a_count_of_sends_places_a_request_by_one_pick() {
     picked_beside("least_load");
+}
+
+/// What the two cases below read of the gateways of [`turns_beside`] whose
+/// other place stands under the stock profile `beside`. The model's own
+/// binding states a limit in `enforce` and no line: four tokens a minute.
+/// Such a limit is trued up at a request's end, so no pick is charged
+/// ahead of it: the engine makes each request and charges it at its whole
+/// decision.
+///
+/// The four bodies of one token that the limit passes take the rotation's
+/// turns, and each placement keeps the engine's side of its request. A
+/// whole decision names the id the binding's routing key reads, so the
+/// route's guard counts each request under that id and not under the
+/// route's own key. Under no admission the same bodies go by one pick,
+/// which names no routing value.
+///
+/// A fifth body is over what is left, and is refused with a hint. The
+/// limit counts each request it passed once, and the refusal once.
+fn whole_beside(beside: &str) {
+    let limited = turns_beside(beside, Some(enforced("tokens_per_minute", 4)));
+    let free = turns_beside(beside, None);
+    let asked = |gateway| asked_beside(gateway, || Stated::nothing().sized(1));
+    for (gateway, counts) in [(&limited, (1, 0)), (&free, (0, 1))] {
+        let placed = (0..4).map(|_| asked(gateway).expect("room for four bodies"));
+        let placed: Vec<_> = placed.collect();
+        took_turns(placed.iter().map(|(url, ..)| url.as_str()));
+        for (_, keeps_side, under) in &placed {
+            assert!(*keeps_side, "the engine is owed a word of the request");
+            assert_eq!(*under, counts, "its own id, then the route's key");
+        }
+    }
+    let Err(verdict) = asked(&limited) else {
+        panic!("the budget is spent");
+    };
+    let answer = refusal(*verdict);
+    assert!(
+        hint(&answer).is_some(),
+        "the seconds until the limit has room"
+    );
+    let counted = counted_as(&limited.1, "refused");
+    assert_eq!(counted, [4, 1], "one count a request passed and a refusal");
+}
+
+/// A limit of tokens beside a stage that hears leases leaves a plain
+/// single request no pick: the request takes its whole decision. Another
+/// model's place stands under the stock `bucket`, whose stage hears each
+/// lease's issue and its dispatch ([`whole_beside`]).
+#[test]
+fn a_limit_of_tokens_beside_a_stage_that_hears_leases_takes_a_whole_decision() {
+    whole_beside("bucket");
+}
+
+/// And so does a limit of tokens beside a count of sends. Another model's
+/// place stands under the stock `least_load`, whose count of sends the
+/// engine feeds at each dispatch ([`whole_beside`]).
+#[test]
+fn a_limit_of_tokens_beside_a_count_of_sends_takes_a_whole_decision() {
+    whole_beside("least_load");
 }
 
 /// Under a limit in `enforce` a pair that waits for a prefill's slot is
