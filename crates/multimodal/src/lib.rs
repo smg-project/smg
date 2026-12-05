@@ -25,7 +25,7 @@ mod wire_bytes;
 
 pub use audio::AudioPreProcessor;
 pub use encoder_inputs::{
-    f32_to_bf16_bits, f32_to_f16_bits, EncoderDtype, EncoderInput, EncoderInputView,
+    f32_to_bf16_bits, f32_to_f16_bits, EncoderDtype, EncoderInput, EncoderInputView, FirstDimSpan,
     ModelSpecificValue, PixelNorm, PreprocessedEncoderInputs,
 };
 pub use error::{
