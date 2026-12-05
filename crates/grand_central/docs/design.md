@@ -3322,7 +3322,7 @@ Where no prefill is counted, the pair is placed as one that names no worker, and
 A pair held to the two workers it names books its decode with its prefill under every document, as classic picks a decode once, with its prefill: a decode asked again behind the prefill is refused as one that never stood chosen (`DecodeRefused::NotChosen`).
 Classic's side of every clause is `pair_pass`, and the cases name its lines (`place/tests/pair/named.rs`).
 
-**[built]** Where the decode's side alone is the plain hash ring, the prefill is its own profile's pick, known inside a decision alone, and classic counts the decode's number behind that pick (`pair_pass`; its case `an_explicit_target_under_consistent_hashing_keeps_its_full_decode_partner` in `placement.rs`).
+**[built]** Where the decode's side alone is the plain hash ring, the prefill is its own profile's pick, known inside a decision alone, and classic counts the decode's number behind that pick (`pair_pass`; its case `an_explicit_target_under_consistent_hashing_keeps_its_full_decode_partner` in `model_gateway/tests/unit/routers/common/placement/tests.rs`).
 
 The call lends the places of the decodes that can be sent to, counted as a pair named on both sides counts them (a hard demand a decode is held to, a place its host masks), and states the number to each of its decisions (`Constraints::target_worker`).
 A decision counts it among the partners at those places of the prefill it picks, its first partners where the pair is made among those, and its decode side keeps that one decode through every pass.
@@ -5162,7 +5162,7 @@ Five things follow, and they are the first work of section 16.
    A single binding's shadow beside a live profile that reads no ring is lent it, and stated its own place.
    So is a pair side's shadow where neither live side reads a ring: two that cut a request by two head rules are each stated the places of their own heads.
 
-   Classic's key recipe and its ring lookup are functions that classic and the lender both call (`PrefixHashPolicy::ring_key` and `HashRing::walk_from` in `model_gateway/src/policies/`), and gateway tests place the policy's own requests through classic and through the engine, worker for worker (`model_gateway/src/routers/common/placement.rs`) **[built]**.
+   Classic's key recipe and its ring lookup are functions that classic and the lender both call (`PrefixHashPolicy::ring_key` and `HashRing::walk_from` in `model_gateway/src/policies/`), and gateway tests place the policy's own requests through classic and through the engine, worker for worker (`model_gateway/tests/unit/routers/common/placement/tests.rs`) **[built]**.
    A gateway test that puts all 47 lines through both is not written **[planned]**.
 
 Hosted CI's first test line of the crate enables the feature `client`.
