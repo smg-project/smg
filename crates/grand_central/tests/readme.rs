@@ -62,6 +62,11 @@
 //! - the extending page's table of the engine's own refusal names lists
 //!   each name the engine keeps and no other, in a file of its own
 //!   (`readme_cases/kept_names.rs`);
+//! - the page of reference tables lists the catalog's stages in its three
+//!   stage tables, as the README does. Its flag table names each flag the
+//!   standalone binary's own command line declares and no other, and its
+//!   refusal names are the ones the engine keeps, in a file of its own
+//!   (`readme_cases/reference_tables.rs`);
 //! - the guarantees page's table of limits shows the rows its case holds,
 //!   in a file of its own (`readme_cases/limits.rs`), and each row's
 //!   constants stand in the crate's source as written there;
@@ -120,6 +125,9 @@ mod kept_names;
 
 #[path = "readme_cases/presets.rs"]
 mod preset_tables;
+
+#[path = "readme_cases/reference_tables.rs"]
+mod reference_cases;
 
 /// The mark on the line before a document the validator refuses.
 const REFUSED: &str = "<!-- refused -->";
@@ -281,6 +289,13 @@ fn policy_spec() -> PathBuf {
 /// The stages' page: each stock filter, scorer and picker with its rules.
 fn stages() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/stages.md")
+}
+
+/// The page of reference tables: the stages, the standalone binary's own
+/// flags, the gateway's answers, the refusal names and the service's limits,
+/// each in a short table.
+fn reference_tables() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/reference-tables.md")
 }
 
 /// The service's page: the standalone binary's flags, its worker discovery
@@ -645,9 +660,14 @@ fn the_stage_tables_name_the_catalogs_stages_and_no_other() {
         ("scorers", catalog.scorers().collect()),
         ("pickers", catalog.pickers().collect()),
     ];
-    // The README's rows are short and the stages' page holds each stage's
-    // rules: both list the same stages.
-    for (name, path) in [("README", readme()), ("stages' page", stages())] {
+    // The README's rows are short, the stages' page holds each stage's
+    // rules and the reference tables name each stage's settings: all three
+    // list the same stages.
+    for (name, path) in [
+        ("README", readme()),
+        ("stages' page", stages()),
+        ("page of reference tables", reference_tables()),
+    ] {
         let page = fs::read_to_string(path).expect("the page is readable");
         for (kind, held) in &kinds {
             let listed = listed(&page, kind);
@@ -733,28 +753,35 @@ fn field(line: &str) -> Option<&str> {
     (!name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')).then_some(name)
 }
 
+/// The declaration of the standalone binary's own command line: every flag
+/// but the discovery build's.
+const COMMAND_LINE: &str = include_str!("../src/service/controller/run.rs");
+
 /// The standalone binary's flags, off the declaration of its command line
-/// and of the discovery build's flags: the field under an `arg` attribute
-/// is one flag, spelled with dashes.
+/// and of the discovery build's flags.
 fn flags() -> Vec<String> {
     [
-        include_str!("../src/service/controller/run.rs"),
+        COMMAND_LINE,
         include_str!("../src/service/controller/discovery/flags.rs"),
     ]
     .into_iter()
-    .flat_map(|declaration| {
-        let mut under_arg = false;
-        declaration.lines().map(str::trim).filter_map(move |line| {
-            if line.starts_with("#[arg(") {
-                under_arg = true;
-                return None;
-            }
-            let name = field(line).filter(|_| under_arg)?;
-            under_arg = false;
-            Some(format!("--{}", name.replace('_', "-")))
-        })
-    })
+    .flat_map(declared)
     .collect()
+}
+
+/// The flags one declaration holds: the field under an `arg` attribute is
+/// one flag, spelled with dashes.
+fn declared(declaration: &str) -> impl Iterator<Item = String> + '_ {
+    let mut under_arg = false;
+    declaration.lines().map(str::trim).filter_map(move |line| {
+        if line.starts_with("#[arg(") {
+            under_arg = true;
+            return None;
+        }
+        let name = field(line).filter(|_| under_arg)?;
+        under_arg = false;
+        Some(format!("--{}", name.replace('_', "-")))
+    })
 }
 
 /// The calls of the controller's contract: each `rpc` of its service.
