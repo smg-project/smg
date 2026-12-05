@@ -84,7 +84,9 @@ realistic engine's admission hooks, counts in the admin API's `encodes` and
 answers accepted; it reports health under the encoder service's name, as the
 engine does in that role; its `Generate` is refused as the wrong pool, and a
 prefill worker on that wire refuses a request whose `encode_bootstrap_info`
-does not name a rendezvous for each media item once. A request reaches that
+does not name a rendezvous for each media item once, and waits on each
+media item's `bootstrap_room` on the encode worker's bootstrap port until the
+encode worker completes it (or the prefill worker stops). A request reaches that
 `Encode` only when the gateway processes the media itself, which it does for
 a model whose family it has a media spec for, matched by a model id that
 names the family (`llava` in it) or by the `model_type` in the model
