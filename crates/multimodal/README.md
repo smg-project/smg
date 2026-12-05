@@ -55,6 +55,7 @@ the name its `name()` returns, with the processors it builds:
 | `dots_ocr` | `Qwen2VLProcessor` (image) | |
 | `gemma4` | `Gemma4Processor` (image, video) | |
 | `glm53_flash` | `Glm53FlashProcessor` (image, video) | |
+| `hunyuan_vl` | `HunyuanVlProcessor` (image) | |
 | `inkling2` | `Inkling2ImageProcessor` (image) | |
 | `inkling` | `InklingImageProcessor` (image) | `InklingAudioProcessor` |
 | `kimi_k3` | `KimiK3Processor` (image) | |
