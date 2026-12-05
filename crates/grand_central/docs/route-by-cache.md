@@ -1,0 +1,318 @@
+# Route by cache
+
+<!-- documents: 4 -->
+
+This page is for an operator whose workers keep a prefix cache: each worker keeps, in its KV cache, what it computed for the prompts it served.
+A later prompt that starts the same way skips that part on the same worker, so it pays to send the request there.
+
+Grand Central reads a prompt in blocks of tokens, 16 tokens to a block by default, and the head of a prompt is its first blocks.
+On this page a worker that has part of a prompt's head cached is a holder of it, and that part is its match.
+Read [How a decision works](how-a-decision-works.md) first, and [the policy spec's page](policy-spec.md) for the shape of a spec.
+
+## Three ways to route by cache
+
+Grand Central has three presets for it:
+
+| Preset | How it places a request | What it needs |
+|---|---|---|
+| `cache_aware` | On a holder with the longest match, unless that worker is too busy. | A record of what each worker has cached. |
+| `prefix_hash` | On the worker that owns the prompt's first 256 tokens on a hash ring. | No record of the workers' caches. |
+| `consistent_hashing` | On the worker that owns the request's routing key on a hash ring. | A key on the request. |
+
+`cache_aware` is the gateway's default policy.
+`prefix_hash` and `consistent_hashing` keep a prompt or a key on one worker, with no record of what that worker has cached.
+A hash ring gives each key one owner among the workers, and the next worker on the ring when the owner cannot serve.
+[Presets](presets.md) has every preset's rules.
+
+## `cache_aware`
+
+This is the preset's spec:
+
+<!-- preset: cache_aware -->
+```yaml
+apiVersion: smg.policy/v1
+profiles:
+  cache_aware:
+    filter: [healthy, not-overloaded, not-tried]
+    score:
+      - warmup-slice: { weight: 8 }
+      - prefix-affinity: { weight: 4 }
+      - kv-pressure
+      - least-load
+    pick:
+      best: { sample: 16 }
+bindings:
+  - match: { model: "*" }
+    profile: cache_aware
+```
+
+Each scorer has one task:
+
+| Scorer | What it does here |
+|---|---|
+| `prefix-affinity` | Favors the holders with the longest match. |
+| `warmup-slice` | Sends a share of the requests that no worker has cached to new workers, or to workers whose cache is small. |
+| `kv-pressure` | Sets limits on KV usage that the two stages above obey; written with no settings, the limits are off. |
+| `least-load` | Orders the workers by their estimated wait. |
+
+With a sample of 16, the picker `best` scores a random sample of the pool rather than every worker, once the pool has more than 32 [worker rows](worker-rows.md).
+A holder of the prompt's head joins the sample, and so does a warming worker: a new one, or one whose cache is small.
+[`best` with a sample](stages.md#best-with-a-sample) has the rules.
+
+### Where `prefix-affinity` learns what a worker has cached
+
+The stage reads two records of what the workers have cached.
+Cache events are a worker's own reports of the blocks it has cached, and Grand Central keeps them in an index for each model.
+The record of sent prefixes is Grand Central's own note of the prefixes that a profile sent to each worker.
+The stage's `source` setting chooses between them:
+
+| `source` | What the stage reads |
+|---|---|
+| `index` | The cache events alone. |
+| `predictor` | The record of sent prefixes alone. |
+| `merged` (the default) | Both; the next table says which one a request reads. |
+
+Under `merged` and a `tree` index, a request that is not one side of a [prefill-decode pair](policy-spec.md#prefill-and-decode) reads one of the two:
+
+| The request | The model's index of cache events | What the stage reads |
+|---|---|---|
+| Has token ids | Holds at least one block | The cache events alone: a worker with no block in the index matches nothing. |
+| Has token ids | Holds no block | The record of sent prefixes. |
+| Has only its text | Either | The record of sent prefixes. |
+
+Cache events are blocks of tokens, so a request that has only its text is never matched against them.
+For the last two rows, an SMG gateway under this preset matches a request in its own trees of the prompts it sent, in place of Grand Central's record.
+A standalone service does the same in a tree of its own: for the second row, and for the third only while the index holds no block.
+[The `index` block](#the-index-block) bounds those trees.
+
+For one side of such a pair, the first row applies to each worker separately.
+A worker with blocks in the index is matched by its cache events, and any other worker by the record of prefixes sent to it.
+
+Under a `hash` index and this preset, an SMG gateway finds the holders of a request outside a pair in its own map of where earlier prompts were sent.
+It reads no cache events for such a request, and [Index](policy-spec.md#index) has the map's rules.
+
+With an `accounting_ttl_ms` above zero, a request of the table's first row reads the record too: a sent prefix counts for its worker before the worker reports the blocks.
+The setting has no effect under a `hash` index, or under another `source`.
+
+Only gRPC workers send cache events.
+An SMG gateway asks its gRPC workers for them where the running spec reads cache events.
+A standalone service follows the same rule for a worker that it discovered itself, and asks a registered worker where its registration asks for them.
+[`prefix-affinity`](stages.md#prefix-affinity) has the stage's full rules.
+
+### `prefix-affinity`'s settings
+
+| Setting | Default | What it does |
+|---|---|---|
+| `threshold` | 0.3 | A match from the record of sent prefixes must cover more than this share of the request; a match from cache events counts at any length. |
+| `decay` | 0: off | The tokens waiting in a holder's queue lower its match, so a busy holder is preferred less. |
+| `temperature` | 0: off | The stage picks at random which match comes first, favoring the longest. |
+| `source` | `merged` | As in the table above. |
+| `accounting_ttl_ms` | 0: off | A sent prefix counts for its worker for this many milliseconds, before the worker reports it. |
+| `spill.rel` | 1.5 | The first spill bound: this multiple of the workers' mean of requests in flight. |
+| `spill.abs` | 64 requests | The cap of the second bound's margin, which is twice the mean's square root and 4 at the least. |
+| `spill.prefix_margin_tokens` | 0 | Raises a holder's margin to one request for every N tokens of its match, N being this setting, under the same cap; at 0 the match is not counted. |
+| `spill.uncached_credit` | `false` | With `true`, a request sent to a holder adds only the part of its prompt outside the match to the sent tokens that `least-load` reads. |
+
+A holder stops being preferred where its requests in flight pass both spill bounds: `spill.rel` times the mean, and the mean plus the margin.
+At a mean of 16 requests in flight both bounds are 24: 1.5 times 16, and 16 plus a margin of 8.
+Load then decides where the request goes.
+
+`spill.uncached_credit` changes no spill bound: it changes what a sent request adds to [the count of sent tokens](route-by-load.md#requests-sent-since-the-last-report).
+The part that it counts is never less than `least-load`'s `mean_prefill_tokens`, 1024 by default, nor more than the whole prompt.
+So a prompt of 5,000 tokens with 4,500 of them matched counts as 1,024 tokens, not 500.
+
+The random pick under `temperature` uses the worker's id and the decision's seed, a number that an SMG gateway draws anew for each decision.
+So the same request sent again can get another pick.
+Only a decision that is run again with its own seed, over the same workers, repeats its pick.
+`decay` leaves a holder with no load report alone.
+Each request sent starts the `accounting_ttl_ms` time again.
+
+### The KV limits
+
+`kv-pressure` sets two limits on active KV usage, the share of a worker's KV cache that its running requests use:
+
+| Setting | Default | What it bounds |
+|---|---|---|
+| `spread` | 1 | The gap in KV usage between the fullest worker and the emptiest. |
+| `ceiling` | 1 | The KV usage of the fullest worker. |
+
+Past either limit, `prefix-affinity` and `warmup-slice` stop preferring any worker, and load decides.
+A limit at 1 or above is off, so the stage written with no settings leaves both off.
+A profile has one pair of limits: two `kv-pressure` entries in one profile must write the same limits, or the spec is refused.
+
+### `warmup-slice`'s settings
+
+A miss is a request whose cached share is at or under `miss_share`, or whose longest match is 4 blocks or fewer and under half the prompt.
+A hit is any other request.
+A worker is warming while it is young or its cache is thin, and the settings say when:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `secs` | 60 | A worker is young until this many seconds have passed since it joined or its index has grown by `blocks` blocks, whichever comes first; 0 turns the age rule off. |
+| `blocks` | 1024 | The index growth that ends a worker's youth, in blocks, and the median index size from which the thin-cache rule applies. |
+| `thin_ratio` | 0.5 | A cache is thin while its index is empty or under this share of the median index size; 0 turns the thin-cache rule off. |
+| `share` | 0.25 | The share of the misses that go to a warming worker: one in four at 0.25. |
+| `divert_every` | 8 | At most one hit in this many goes to a thin worker; 0 turns this off. |
+| `miss_share` | 0.3 | The cached share of a prompt at or under which a request is a miss. |
+
+A warming worker gets a miss only while its load is under the spill bounds of the profile's `prefix-affinity`.
+While the model's index of cache events is empty, a request that is not one side of a [prefill-decode pair](policy-spec.md#prefill-and-decode) warms nobody.
+
+## `prefix_hash`
+
+This is the preset's spec:
+
+<!-- preset: prefix_hash -->
+```yaml
+apiVersion: smg.policy/v1
+profiles:
+  prefix_hash:
+    filter: [healthy, not-overloaded, not-tried]
+    score:
+      - consistent-hash:
+          weight: 8
+          prefix_tokens: 256
+          bounded_load: { factor: 1.25, abs_margin: 10 }
+      - least-requests
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: prefix_hash
+    routing_key:
+      sources:
+        - header: x-smg-routing-key
+```
+
+A request with an `x-smg-routing-key` header is placed by that key.
+A request with none is keyed by its prompt's first `prefix_tokens` tokens.
+Two prompts that differ anywhere in that prefix usually get different keys, so they spread over the workers.
+
+An SMG gateway keys a prompt by exactly its first `prefix_tokens` tokens, or by all of them where the prompt is shorter.
+Where it has only a prompt's text, it counts four characters to a token.
+A standalone service's own ring keys a prompt through the last whole block in those tokens instead.
+On that ring a prompt shorter than one whole block has no key, and `least-requests` places it.
+[In remote mode](#in-remote-mode) says which of the two rings places a prompt there.
+
+`bounded_load` skips a key's owner whose requests in flight exceed both `factor` times the workers' mean and that mean plus `abs_margin`.
+Its `factor` defaults to 1.25 and its `abs_margin` to 10, once `bounded_load` is written.
+`least-requests` places a request that is left with no owner.
+The ring's next worker gets the key of an owner that is down or was already tried.
+
+In a standalone service's spec, `prefix_tokens` must cover at least one whole block, and at most `view.max_block_hashes` blocks, 256 by default.
+An SMG gateway applies neither bound to the preset's `prefix_tokens`.
+[`consistent-hash`](stages.md#consistent-hash) has the bounds.
+
+`view.boundaries` lists further token positions at which a prompt is keyed.
+With it set, a prompt usually has a key at each boundary it reaches.
+The ring tries the longest key first, and the next shorter one where the load bound skips an owner.
+
+## `consistent_hashing`
+
+This is the preset's spec:
+
+<!-- preset: consistent_hashing -->
+```yaml
+apiVersion: smg.policy/v1
+profiles:
+  consistent_hashing:
+    filter: [healthy, not-overloaded, not-tried]
+    score: [consistent-hash]
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: consistent_hashing
+    routing_key:
+      sources:
+        - header: x-smg-routing-key
+        - header: x-forwarded-for
+          client: true
+        - header: cookie
+          client: true
+        - header: x-smg-target-worker
+          target: true
+```
+
+A request with a value in `x-smg-target-worker` goes to one worker only: the worker at that position among the workers that can take the request, counted from 0.
+Where the value is not a number, or is past the last such worker, the request is refused under `target-worker`.
+
+A request with no such header is placed by its `x-smg-routing-key` header.
+With no routing key, the ring uses the client's key: `x-forwarded-for`, or `cookie` where that is absent.
+With neither, every worker scores the same, and `best` picks one at random.
+[The request's key](policy-spec.md#the-requests-key) has the rules of each source.
+
+## The `index` block
+
+A model's prefix index records which worker has which prefixes.
+`index` sets it for each model, by a model pattern:
+
+```yaml
+apiVersion: smg.policy/v1
+index:
+  "*": { kind: tree }
+  "chat-*": { kind: tree, max_size: 33554432 }
+profiles:
+  default:
+    filter: [healthy, not-overloaded, not-tried]
+    score: [prefix-affinity, least-load]
+    pick: best
+```
+
+| Field | Meaning | Default |
+|---|---|---|
+| `kind` | `tree` or `hash`. | `tree` |
+| `max_size` | The size bound of a tree: tokens, or characters for a tree of text. | 67108864 |
+| `sweep_s` | The seconds between two sweeps, which trim the index. | 120 |
+| `ttl_s` | Under `hash`, the seconds an entry lives. | 180 |
+
+A pattern is an exact id, `prefix*`, `*suffix` or `*`, and the most specific one wins.
+A spec with a `prefix*` and a `*suffix` pattern of the same length is refused.
+A `hash` entry needs at least one `view.boundaries` value.
+
+The gateway trims each of its own trees toward `max_size` at each sweep, and a tree can grow past it between two sweeps.
+Grand Central bounds its own record of sent prefixes at `max_size` divided by the block size: at the defaults, 4,194,304 entries for a model, about 230 MB.
+[Index](policy-spec.md#index) has the full rules.
+
+## From the gateway's cache flags
+
+The gateway's flags write the spec for you.
+The table lists seven of them, in nine rows:
+
+| Gateway flag | What it writes |
+|---|---|
+| `--policy cache_aware` | The `cache_aware` preset. |
+| `--policy prefix_hash` | The `prefix_hash` preset. |
+| `--policy consistent_hashing` | The `consistent_hashing` preset. |
+| `--cache-index tree` or `hash` | The `kind` of the `index` block. |
+| `--overlap-decay` | `decay` on `prefix-affinity`, under a `tree` index only. |
+| `--selection-temperature` | `temperature` on `prefix-affinity`; the picker stays `best` with its sample. |
+| `--selection-accounting-ttl-ms` | `accounting_ttl_ms` on `prefix-affinity`. |
+| `--balance-uncached-credit` | `spill.uncached_credit` on `prefix-affinity`. |
+| `--prefix-token-count` | `prefix_tokens` on the ring of `prefix_hash`. |
+
+For any other flag, run the gateway with `--print-policy-spec`, and read the spec that its flags produce.
+
+## In remote mode
+
+In remote mode the gateway asks a standalone service for most decisions.
+Under a `tree` index, that service keeps its own tree of the prompts it sent, one for each model.
+It bounds each tree at `max_size` divided by the spec's `block_size`, counted in blocks.
+A prompt shorter than one block is not recorded there.
+
+A gateway that has no token ids for a request hashes its text instead, in windows of a fixed number of bytes.
+The service records such a request by its windows, and a window counts as a block.
+Under the `cache_aware` preset, the service stops using its tree for such a request once the model's index of cache events holds a block.
+The request then has no holder, since Grand Central's own record is not read for it either.
+[A request hashed by its text](stages.md#a-request-hashed-by-its-text) has the rules.
+
+Under `consistent_hashing`, a routing key keeps the worker that the gateway's own ring gives it.
+Under `prefix_hash`, a prompt keeps the worker of the gateway's ring too.
+The exception is [a request that names its profile](policy-spec.md#a-request-that-names-its-profile): the service's own ring places its prompt.
+[Run the service](service.md) has the rest of remote mode.
+
+## Differences from the gateway's built-in `cache_aware`
+
+| What | The built-in policy | Grand Central |
+|---|---|---|
+| The random pick under `temperature` | Uses a generator of its own thread, so a decision cannot be repeated. | Uses the decision's seed, so a decision that is run again with that seed repeats its pick. |
+| `--overlap-decay` under `--cache-index hash` | The policy ignores the flag. | The flag writes no `decay`, so both leave it off. |
+| The record of sent prefixes | Keyed at the first block, at each doubling and at the end. | Keyed at every block, so it can find a longer match. |
