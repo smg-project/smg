@@ -977,30 +977,59 @@ fn a_controller_refuses_a_second_holders_profile_by_rows_of_its_own_over_any_cat
 /// are taken: no frame carries an estimate, and a decision made for one
 /// takes none. So it takes the word off whatever catalog it is handed, and
 /// refuses a match by the estimate by the field's own path, in the words
-/// of a host that takes none.
+/// of a host that takes none. It refuses the field so in every shape of
+/// its binding: alone, beside an admission that holds requests, beside
+/// `override: allowed`, and under a plan of several sides.
 #[test]
 fn a_controller_refuses_a_match_by_the_estimate_over_any_catalog() {
-    let spec: PolicySpec = serde_json::from_str(
-        r#"{
-          "apiVersion": "smg.policy/v1",
-          "profiles": { "cold": { "pick": "random" }, "warm": { "pick": "random" } },
-          "bindings": [
-            { "match": { "model": "m", "uncached_tokens": { "min": 4096 } }, "profile": "cold" },
-            { "profile": "warm" }
-          ]
-        }"#,
-    )
-    .expect("a policy document");
-    let says = StageRegistry::builtin().estimating_uncached_tokens();
-    assert!(spec.validate_in(&says, &[]).is_ok());
-    for handed in [StageRegistry::builtin(), says] {
-        let served = Controller::served_catalog(handed);
-        let refused = match spec.validate_in(&served, &[]) {
-            Err(SpecError::NotInBuild { path, what }) => (path, what),
-            other => panic!("not refused as lacking: {:?}", other.err()),
-        };
-        let at = "bindings[0].match.uncached_tokens".to_owned();
-        assert_eq!(refused, (at, "the uncached-tokens matcher"));
+    // A document whose first binding matches by the estimate and states
+    // `rest` beside its match, with the admission `batch` where `held`.
+    let shaped = |held: bool, rest: &str| {
+        let admissions = r#""admissions": { "batch": { "enabled": true, "mode": "enforce",
+            "lines": [{ "used": { "sent.requests": 1 }, "capacity": 2 }],
+            "queue_timeout_ms": 1000, "queue_size": 8,
+            "retry_after_s": { "min": 1, "max": 2 } } },"#;
+        let admissions = if held { admissions } else { "" };
+        let text = format!(
+            r#"{{
+              "apiVersion": "smg.policy/v1",
+              "profiles": {{ "cold": {{ "pick": "random" }}, "warm": {{ "pick": "random" }} }},
+              {admissions}
+              "bindings": [
+                {{ "match": {{ "model": "m", "uncached_tokens": {{ "min": 4096 }} }}, {rest} }},
+                {{ "profile": "warm" }}
+              ]
+            }}"#
+        );
+        serde_json::from_str::<PolicySpec>(&text).expect("a policy document")
+    };
+    let says = || StageRegistry::builtin().estimating_uncached_tokens();
+    let alone = r#""profile": "cold""#;
+    assert!(shaped(false, alone).validate_in(&says(), &[]).is_ok());
+    let shapes = [
+        (false, alone),
+        (true, r#""profile": "cold", "admission": "batch""#),
+        (false, r#""profile": "cold", "override": "allowed""#),
+        (
+            false,
+            r#""plan": "pd-pair", "profiles": { "prefill": "cold", "decode": "warm" }"#,
+        ),
+        (
+            false,
+            r#""plan": "epd",
+               "profiles": { "encode": "cold", "prefill": "warm", "decode": "warm" }"#,
+        ),
+    ];
+    for (held, rest) in shapes {
+        for handed in [StageRegistry::builtin(), says()] {
+            let served = Controller::served_catalog(handed);
+            let refused = match shaped(held, rest).validate_in(&served, &[]) {
+                Err(SpecError::NotInBuild { path, what }) => (path, what),
+                other => panic!("{rest}: not refused as lacking: {:?}", other.err()),
+            };
+            let at = "bindings[0].match.uncached_tokens".to_owned();
+            assert_eq!(refused, (at, "the uncached-tokens matcher"), "{rest}");
+        }
     }
 }
 

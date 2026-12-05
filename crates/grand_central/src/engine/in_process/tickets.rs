@@ -275,6 +275,12 @@ pub(crate) struct Asked<'a> {
     /// its gateway's: no other gateway's request passes on it, and no
     /// other gives it up.
     pub gateway: GatewayId,
+    /// The leading blocks of its prompt that a worker held where its call
+    /// took the estimate of its uncached tokens, as its facts state them
+    /// ([`RequestFacts::held_blocks`](crate::engine::view::RequestFacts::held_blocks)):
+    /// the count that a ticket it takes keeps for the ask at its turn
+    /// ([`Tickets::held_blocks`]). Zero where its call took no estimate.
+    pub held_blocks: u16,
 }
 
 /// The number of a ticket minted under `word`, the `issued`-th its file
@@ -579,6 +585,10 @@ struct Ticket {
     /// Its end was counted while it stayed on file: at the close, or where
     /// a later document held it no more. No later end of it counts.
     counted: bool,
+    /// The count its request stated at its issue ([`Asked::held_blocks`]).
+    /// The ask that hands the ticket back reads it
+    /// ([`Tickets::held_blocks`]), and it leaves the file with the ticket.
+    held_blocks: u16,
     waiter: Arc<Waiter>,
 }
 
@@ -1024,6 +1034,7 @@ impl Tickets {
                 issued: now,
                 under: rooms.number(),
                 counted: false,
+                held_blocks: asked.held_blocks,
                 waiter,
             },
         );
@@ -1110,6 +1121,27 @@ impl Tickets {
             };
             ticket.gateway == gateway && plan && stands
         })
+    }
+
+    /// The count that ticket `id` keeps of its request's first call
+    /// ([`Asked::held_blocks`]), for the ask that hands the ticket back.
+    /// That ask states the count in the place of an estimate of its own,
+    /// so its match finds the binding that the first call found. The count
+    /// is read ahead of the request's binding, with nothing taken, where
+    /// the ticket is the request's word as [`Self::admit`] reads one:
+    /// `gateway` holds it, the close did not end it, and it is of the
+    /// request's `model`. Its pools and its admission are a binding's to
+    /// say, and the ask has found none yet.
+    ///
+    /// A ticket whose own call took no estimate keeps zero: its request
+    /// reads as uncached whole at its turn, where a document put in force
+    /// since matches by the estimate. `None` for any other ticket and for
+    /// one on file no more: the ask then takes an estimate of its own.
+    pub(crate) fn held_blocks(&self, id: u64, gateway: GatewayId, model: &str) -> Option<u16> {
+        let file = self.file.lock();
+        let ticket = file.tickets.get(&id)?;
+        let theirs = ticket.gateway == gateway && ticket.stands != Stands::Closed;
+        (theirs && *ticket.model == *model).then_some(ticket.held_blocks)
     }
 
     /// The host gives ticket `id` up, whatever its state: its client left,

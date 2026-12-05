@@ -10,6 +10,7 @@ use kv_index::ChainIndex;
 use super::*;
 use crate::engine::{framework::InTheWay, view::fingerprint};
 
+mod held;
 mod keys;
 mod rings;
 mod second_ring;

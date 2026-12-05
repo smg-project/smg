@@ -877,7 +877,7 @@ No rule of a profile reads it, so the fact takes no name of its own in a spec.
 
 | The spec writes | A request pays |
 |---|---|
-| Neither the match nor a line that reads the new term | A single request 7 instructions at the most, a pair 6 to 9, an encode request 20 to 27: each copy of the request's facts moves the new field. |
+| Neither the match nor a line that reads the new term | A single request 5.4 instructions at the most, a pair 4.1, an encode request 14.8 to 15.7: each copy of the request's facts moves the new field. |
 | The match, on the index's road, under a profile that reads holders | One lookup more: about 3,180 instructions at 8 workers and about 5,420 at 64, for prompts of 1,024 to 2,048 tokens. |
 | The match, under a profile that reads no holders | The hashes too: about 12,430 instructions at 8 workers and about 14,680 at 64. |
 | The match, under the record of sent prefixes or a tree that the host lends | Proposed. One probe or one read-only descent more. A tree's walk is not counted yet: between 4,000 and 10,000. |
@@ -1425,8 +1425,8 @@ Log lines come at an edge, and none at a request:
   A spec that states the field builds every request whole, hashes its prompt and looks its deepest holder up, once a call.
   [One fact, three readers](#one-fact-three-readers) counts what that costs.
 
-- **A spec without the field** pays for the fact's room alone: a single request 7 instructions at the most, a pair 6 to 9, an encode request 20 to 27.
-  A pair's and an encode request's decision copy the request's facts several times, and each copy moves the new field.
+- **A spec without the field** pays for the fact's room alone: a single request 5.4 instructions at the most, a pair 4.1, an encode request 14.8 to 15.7.
+  Each copy of the request's facts moves the new field, and a pair that its draw decides reads level.
 
 - **The price of depth.**
   A prompt's block hashes cost about five instructions a token, by the parts of one run of the crate's bench.
@@ -1766,7 +1766,8 @@ Pieces 8 to 14 are proposed with their sections, and piece 11 is built in part.
 
     Built so far: the fact, the field and its lookup of the depth in the model's index of cache events, for a binding of the `single` plan.
     So is the WARN of a read depth of 256 hashes or fewer.
-    In this build the validator refuses the field under the `pd-pair` and the `epd` plan, beside an `enforce` admission that states a line, and beside `override: allowed`.
+    The field stands beside an `enforce` admission that states a line: a ticket keeps the depth that its request's lookup read, and the call at its turn matches by it.
+    In this build the validator refuses the field under the `pd-pair` and the `epd` plan, and beside `override: allowed`.
     A controller refuses a spec that states it, until piece 13.
 
 12. **A line's new term**, with a request's part by the estimate and its bench cells.

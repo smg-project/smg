@@ -32,13 +32,14 @@ Any other cell says in a few words what the program does in that case.
 ## Spec features
 
 A binding has one of three [plans](policy-spec.md#plans): `single`, `pd-pair` for a prefill-decode pair, or `epd` for an encode request.
-A *match on the request* is a binding's match on a prompt size, a header, a tenant or a priority.
+A *match on the request* is a binding's match on a prompt size, an estimate of the prompt's uncached tokens, a header, a tenant or a priority.
 
 | Feature | Gateway alone | Gateway under a controller | Controller | Library |
 |---|---|---|---|---|
 | [Profiles](policy-spec.md#profiles), [bindings](policy-spec.md#bindings), [presets](presets.md), [`view`](policy-spec.md#the-view), [`index`](policy-spec.md#index) | Yes | Yes | Yes | Yes |
 | [`match.tenant`](policy-spec.md#the-tenant-and-the-priority-band) | Yes | Yes | Yes | `stating_tenants` |
 | `match.priority` | Yes | Not yet proved | Yes | `stating_priorities` |
+| [`match.uncached_tokens`](policy-spec.md#the-estimated-uncached-tokens) | Yes, on a `single` binding. Not beside `override: allowed` | No | No | `asking_by_placing_calls`, on a `single` binding. Not beside `override: allowed` |
 | [`match.labels`](policy-spec.md#the-workers-labels) | Yes | Yes | Yes | `holding_labels` |
 | [`override: allowed`](policy-spec.md#a-request-that-names-its-profile) | Yes | Yes | Yes | `naming_profiles` |
 | [`issue_session_id`](policy-spec.md#a-session-id-the-engine-issues) | Yes | Yes | Yes: it uses the id that a gateway issued | `issuing_session_ids` |

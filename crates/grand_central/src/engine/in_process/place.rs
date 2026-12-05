@@ -1398,6 +1398,15 @@ impl<'r, 'a> Made<'r, 'a> {
     /// made, the making, and a later ask of the call. A match that found
     /// its binding by the number finds it again.
     ///
+    /// A request that hands back a ticket of its own is asked no list: it
+    /// states the count its ticket keeps ([`Self::held_blocks_of_ticket`]),
+    /// the one its first call took and zero where that call took none,
+    /// whatever the index learned while the ticket waited. So the ask at a
+    /// ticket's turn finds the binding whose admission issued the ticket.
+    /// The count is of blocks, read by the size this call counts its own
+    /// with: the first call's size, but where the model's workers taught
+    /// its host another between the two.
+    ///
     /// The lookup is dated here, on the engine's clock: the list's table
     /// stands by that instant, as it does by a decision's.
     ///
@@ -1408,6 +1417,10 @@ impl<'r, 'a> Made<'r, 'a> {
     fn held_blocks(&self, spec: &AppliedSpec, hashes: &PromptHashes) -> u16 {
         if let Some(taken) = hashes.held_blocks() {
             return taken;
+        }
+        if let Some(kept) = self.held_blocks_of_ticket() {
+            hashes.keep_held_blocks(kept);
+            return kept;
         }
         let members = match &self.request.lists {
             WorkerLists::Single(lent) => self.engine.members_under(spec, *lent),
@@ -1429,6 +1442,18 @@ impl<'r, 'a> Made<'r, 'a> {
         });
         hashes.keep_held_blocks(held);
         held
+    }
+
+    /// The count that the request's ticket keeps of the call that took it
+    /// ([`Tickets::held_blocks`](super::tickets::Tickets::held_blocks)):
+    /// none for a request that hands no ticket back, and where the file
+    /// of tickets holds no ticket of the request's own under that number.
+    /// A placing call's request is its host's own, as its word of the
+    /// hold says ([`Asker::own`](super::hold::Asker::own)).
+    fn held_blocks_of_ticket(&self) -> Option<u16> {
+        let ticket = self.request.ticket?;
+        let (own, model) = (GatewayId::LOCAL, self.request.model);
+        self.engine.tickets.held_blocks(ticket.id, own, model)
     }
 
     /// The headers of `spec`'s view that the request carries, each read

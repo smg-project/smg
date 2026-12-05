@@ -307,6 +307,8 @@ The call that places a request takes one estimate, where the request's facts are
 It is the prompt's size less the deepest prefix that a worker of the request's list holds by the model's index of cache events (`overlap::deepest_held`).
 The facts state that prefix as a count of blocks, in the two bytes they had spare, and the match reads the estimate off it (`RequestFacts::uncached_tokens`).
 The count is kept with the call's hashes of the prompt, so a match that found its binding by it finds that binding at every later statement of the request.
+A ticket that an admission holds the request on keeps the count too, in the engine's file of tickets, from its issue to its end (`Tickets::held_blocks`).
+The call that places the request again with its ticket states that count and asks no list, so it finds the binding whose admission issued the ticket.
 Such a document hashes every prompt whole, and none of its requests is picked or drawn ahead of its making.
 A tenant is compared by its fingerprint, and by its text where the request holds the text.
 A header is found by its place in `view.headers`.
@@ -1989,6 +1991,7 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    A request that names its profile (`InProcess::place_overriding`) is asked what the document that decides it asks.
 
    A document a binding of which asks a fact of the request in its `match` is asked that pick too, where one pick decides every single place but for its match.
+   A match by the estimated uncached tokens is the exception: each request of such a document is built (section 3.1).
    The document's `view` lists no header, and no binding names a source of a routing value: the placement of a request that is built names the request's key, and a pick's names none.
    The call asks the list's word first, as under any document that asks a pick: a model one binding takes whole is picked by it.
    Behind a word that names no pick, the call states what a match reads of a plain request with no request built (step 3), and the binding those facts find names the profile that picks.
@@ -2033,6 +2036,7 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    The worker is read once: one that leaves ready between that read and the call's answer is handed, as under a pick, and no alternate stands behind it.
 
    A document a binding of which asks a fact of the request in its `match` is asked that draw too, where every single place is such a place but for its match and the document's `view` lists no header.
+   A match by the estimated uncached tokens is the exception here too: no request of such a document is drawn ahead of its making.
    The binding of each single place states no sessions rule and names no shadow, no canary, no label and no admission that is on.
    No single decision of the document reads who holds a prompt: under a binding that says `override: allowed`, that counts every profile.
    The call states what a match reads of a plain request with no request built: its model, its phase, its tenant, its priority band and its prompt's size.
@@ -5261,7 +5265,7 @@ It is bounded by the tree's size bound and the time between two eviction passes.
   what makes such a request asks its places on a lent ring of the request's own binding, a gateway keeps a frame's places and a controller reads them by that binding too, and a shadow of another rule than its live profile is lent no ring;
   a frame states the one list its own binding's word reads, the routing key's own place or the places of the prompt's heads;
   under a host that lends its ring and makes its own requests the profiles one model's requests can be decided or asked by read a hash ring by one rule, and in every host so do the two sides of one `pd-pair` or `epd` binding and a canary beside its binding's own profile;
-  a match by the estimate (`match.uncached_tokens`) is built on a `single` binding, in a host that asks by the placing calls, off the model's index of cache events alone, and is refused under `pd-pair` and `epd`, beside an admission that holds requests, beside `override: allowed` and through a served controller, whose frames carry no estimate;
+  a match by the estimate (`match.uncached_tokens`) is built on a `single` binding, in a host that asks by the placing calls, off the model's index of cache events alone, beside an admission that holds requests too, whose ticket keeps the depth a request's estimate read to its turn, and is refused under `pd-pair` and `epd`, beside `override: allowed` and through a served controller, whose frames carry no estimate;
   built under the `pd-pair` plan and the `epd` plan too, by any other of those fields in a host's own process and through a served controller, where the bindings one model's requests can take state one plan and one overload block, no side of the plan reads who holds a prompt, and a side reads a hash ring only where its binding names no canary;
   two bindings of either plan may name a decode profile each, beside a canary too, two `epd` bindings may name an encode profile each, and a binding of either plan may say `override: allowed`, a `pd-pair` binding beside a pair's canary too;
   two bindings of either plan may list labels of their own: each of a pair's decisions holds its sides to the labels of its request's own binding, and an encode request's holds its three lists to them;
