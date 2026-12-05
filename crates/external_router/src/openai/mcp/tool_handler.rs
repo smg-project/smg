@@ -618,13 +618,20 @@ impl StreamingToolHandler {
         ) else {
             return;
         };
-        let Some(parts) = self
+        let Some(item) = self
             .open_items
             .get_mut(output_index)
             .and_then(Value::as_object_mut)
-            .map(|item| item.entry(list).or_insert_with(|| Value::Array(Vec::new())))
-            .and_then(Value::as_array_mut)
         else {
+            return;
+        };
+        // Look the list up by name first: `Map::entry` takes an owned key, so
+        // it would copy `list` on every delta.
+        let parts = match item.get_mut(list) {
+            Some(parts) => parts,
+            None => item.entry(list).or_insert_with(|| Value::Array(Vec::new())),
+        };
+        let Some(parts) = parts.as_array_mut() else {
             return;
         };
         let part_index = parsed
@@ -789,7 +796,7 @@ impl StreamingToolHandler {
             if let Some(call) = self.find_call_mut(output_index) {
                 call.arguments_buffer.push_str(delta);
                 if let Some(obfuscation) = parsed.get("obfuscation").and_then(|v| v.as_str()) {
-                    call.last_obfuscation = Some(obfuscation.to_string());
+                    keep_obfuscation(&mut call.last_obfuscation, obfuscation);
                 }
                 if call.assigned_output_index.is_none() {
                     call.assigned_output_index = Some(assigned_index);
@@ -915,7 +922,7 @@ impl StreamingToolHandler {
             }
 
             if let Some(obfuscation) = delta.get("obfuscation").and_then(|v| v.as_str()) {
-                call.last_obfuscation = Some(obfuscation.to_string());
+                keep_obfuscation(&mut call.last_obfuscation, obfuscation);
             }
 
             return StreamAction::Buffer;
@@ -945,7 +952,7 @@ impl StreamingToolHandler {
 
         let mut call = FunctionCallInProgress::new(call_id, output_index);
         if let Some(obfuscation) = delta.get("obfuscation").and_then(|v| v.as_str()) {
-            call.last_obfuscation = Some(obfuscation.to_string());
+            keep_obfuscation(&mut call.last_obfuscation, obfuscation);
         }
 
         self.pending_calls.push(call);
@@ -1051,6 +1058,15 @@ impl StreamingToolHandler {
         self.dispatched_tool_call_indices
             .extend(self.pending_calls.iter().map(|call| call.output_index));
         std::mem::take(&mut self.pending_calls)
+    }
+}
+
+/// Writes `text` as the last obfuscation text of a call into the buffer the
+/// former text left, so a run of deltas copies no new string for it.
+fn keep_obfuscation(kept: &mut Option<String>, text: &str) {
+    match kept.as_mut() {
+        Some(buffer) => text.clone_into(buffer),
+        None => *kept = Some(text.to_owned()),
     }
 }
 
