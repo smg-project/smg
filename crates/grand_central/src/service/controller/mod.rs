@@ -475,8 +475,16 @@ impl Controller {
     /// places it by the canary profile's own word, and may pick another
     /// worker. So the validator refuses through it a canary whose profile
     /// reads a ring by a place of its own.
+    ///
+    /// It holds requests, for the gateways that say they do. An ask that
+    /// says its host holds requests takes a queue ticket where an
+    /// admission under `enforce` holds it, and its turn is told on that
+    /// gateway's session. Any other ask is shed where it would be held,
+    /// as at the admission's cap. So the validator takes an admission
+    /// under `enforce` through it, over whatever catalog it is handed.
     fn served_catalog(catalog: StageRegistry) -> StageRegistry {
         catalog
+            .holding_requests()
             .stating_tenants()
             .stating_priorities()
             .holding_labels()

@@ -4,8 +4,8 @@
 //! body. A limit in `enforce` refuses a frame over its budget: a single
 //! request's, a pair's and an encode request's. The controller builds each
 //! budget with the limit's whole amount, and its catalog takes limits
-//! beside a line under `log-only`. A frame that names its worker is charged
-//! the same on each road its number takes.
+//! beside a line under either mode. A frame that names its worker is
+//! charged the same on each road its number takes.
 
 use serde_json::{json, Value};
 
@@ -271,13 +271,13 @@ fn a_pairs_frame_is_charged_and_refused_at_its_controller() {
 }
 
 /// The catalog a controller serves takes an admission's limits, alone and
-/// beside a line under `log-only`. It refuses the admission's `enforce`,
-/// limits and all, by the mode's path: a controller holds no request. It
-/// refuses a limit in `enforce` whose amount times `share` is under 1 as a
-/// gateway's does, by the limit's path: the document is one for the fleet,
-/// and each gateway would refuse it.
+/// beside a line under either mode. It takes the admission's `enforce`,
+/// limits and all: a controller holds requests, for the gateways that say
+/// they do. It refuses a limit in `enforce` whose amount times `share` is
+/// under 1 as a gateway's does, by the limit's path: the document is one
+/// for the fleet, and each gateway would refuse it.
 #[test]
-fn a_controllers_catalog_takes_limits_and_keeps_two_refusals() {
+fn a_controllers_catalog_takes_limits_and_keeps_one_refusal() {
     let lacks = |path: &str, what| SpecError::NotInBuild {
         path: path.to_owned(),
         what,
@@ -299,12 +299,9 @@ fn a_controllers_catalog_takes_limits_and_keeps_two_refusals() {
     };
     let counted = judged(&admitting(false, 1, &lined("log-only")));
     assert!(counted.is_ok(), "limits beside a line under log-only");
-    // A controller holds no request: the hold's `enforce` stays refused.
-    let told = lacks(
-        "admissions.batch.mode",
-        "an admission in `enforce`, under a host that holds no request",
-    );
-    assert_eq!(refused(&admitting(false, 1, &lined("enforce"))), told);
+    // A controller holds requests: the hold's `enforce` is taken too.
+    let held = judged(&admitting(false, 1, &lined("enforce")));
+    assert!(held.is_ok(), "limits beside a line under enforce");
     // Nine tokens at a share of a tenth are under one token at a gateway.
     let starved = json!([{ "by": "admission", "tokens_per_minute": 9, "mode": "enforce" }]);
     let told = lacks(

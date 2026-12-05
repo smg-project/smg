@@ -14,7 +14,8 @@
 //! whoever decides it. A set-up states its caller, at the ask and where
 //! its answer is placed. It is issued no session id at either.
 //! A set-up that an admission holds waits in its route under a
-//! controller's address too.
+//! controller's address too, and one that its controller's admission
+//! holds waits for the turn it tells.
 //!
 //! The cases stand on the two targets that build the controller's client.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
@@ -39,13 +40,16 @@ use tokio::sync::Notify;
 use super::*;
 use crate::{
     app_context::worker_follower_tests::{
-        binding_the_tenant_alone, controller_config, gateway_no_controller_answers, link, until,
-        MODEL, PUSHED,
+        binding_the_tenant_alone, controller_config, gateway_no_controller_answers,
+        kept_by_the_controller, link, until, until_one_waits, MODEL, PUSHED,
     },
     config::types::RouterConfig,
     middleware::request_id::OWN_REQUEST_ID,
     observability::cache_trace,
-    routers::{common::placement::hold::holding_spec_by, grpc::backend_client::BasicWorkerBuilder},
+    routers::{
+        common::placement::hold::{holding_spec, holding_spec_by},
+        grpc::backend_client::BasicWorkerBuilder,
+    },
     tenant::TenantKey,
 };
 
@@ -669,4 +673,43 @@ async fn a_set_up_asked_of_a_controller_is_issued_no_session_id() {
         until("every lease to leave the controller's file", left).await;
     };
     under_a_controller(TURNS_ISSUING, case).await;
+}
+
+/// A set-up its controller's admission holds waits in its route, ahead of
+/// the upgrade's answer, and is asked of the controller again at the turn
+/// the controller tells. The controller's catalog says that it holds
+/// requests, and its spec holds a request behind one send on a worker
+/// ([`holding_spec`]). A placement ahead keeps that send, unsent: its
+/// lease books the line's one place. The first set-up is answered the
+/// controller's ticket and waits on it. Once the placement ahead is let go
+/// the controller tells the turn, and the set-up that waited is placed.
+///
+/// The placement ahead is no set-up, which is sent where it is placed: the
+/// case holds the route's wait and its turn, and no rule of a send's end.
+/// It asks behind the controller's spec in force at the gateway: a set-up
+/// whose ask got no answer in time then waits on a ticket of the gateway's
+/// own, where a spec that holds nothing would place it.
+#[tokio::test]
+async fn a_set_up_its_controller_holds_waits_for_its_turn_and_is_placed() {
+    let spec = holding_spec(60_000, false);
+    let pushed = spec.digest().expect("the spec's digest");
+    let spec = serde_json::to_string(&spec).expect("the spec's text");
+    let case = |served: Served| async move {
+        let _told = tell(&served, LABELLED, true);
+        let (app, router) = gateway(served.address, 1).await;
+        let engine = app.policy_registry.engine().expect("the engine runs");
+        until("the controller's spec in force", || {
+            engine.spec().digest() == Some(pushed)
+        })
+        .await;
+        let ahead = kept_by_the_controller(&app).await;
+        let set_up = || Box::pin(router.select_realtime_worker(MODEL, None, || None));
+        let (placed_ahead, held) = until_one_waits(set_up).await;
+        assert!(placed_ahead.is_empty(), "the first set-up waits");
+        drop(ahead);
+        let placed = tokio::time::timeout(WITHIN, held).await;
+        let placed = placed.expect("the controller tells the turn");
+        assert!(placed.is_ok(), "the set-up is placed at its turn");
+    };
+    under_a_controller(&spec, case).await;
 }

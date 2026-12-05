@@ -209,7 +209,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The stock controller says both: its clients' frames state the two facts.
   An SMG gateway says both, with its priority scheduler on or off.
 
-- `mode: enforce` in the standalone service, and an admission's hold in an SMG gateway under a controller.
+- In the standalone service, a new leader that keeps an older leader's order of held requests.
   A document lists its admissions under `admissions`, and a binding names one: `admission: NAME`.
   An admission states pressure lines, rate limits or both.
   An SMG gateway, the standalone service and a host that links the library run one that is on.
@@ -218,10 +218,15 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   At a `share` under 1 a request that passes keeps its part booked until its send.
   The standalone service judges at the whole `share`, whatever the spec states.
   Under `enforce` it holds a request, where the host says it holds requests.
-  An SMG gateway says so where it follows no controller: its routes keep a held request, with no byte sent, until its turn.
-  Under a controller it refuses `enforce` by the mode's path, at its start and in a pushed spec.
-  No load report reaches such a gateway, and no gateway reads a controller's turn yet.
-  The standalone service refuses `enforce`, since it holds no request yet.
+  An SMG gateway says so where its priority scheduler is off: its routes keep a held request, with no byte sent, until its turn.
+  Beside its priority scheduler it refuses `enforce` by the mode's path, at its start and in a pushed spec.
+  Under a controller its route asks the controller again with the ticket, at the turn the controller tells.
+  With no answer in time a gateway places no request of a band that its own spec holds, and the request gets the gateway's own ticket.
+  A request that has a ticket keeps it, and the gateway asks again.
+  An ask that cannot leave, now or later, ends its ticket: the gateway gives it up, and its own engine decides.
+  When a session stands, the gateway asks once for each ticket it holds, and a new leader judges such a request as a new arrival.
+  The standalone service says that it holds requests too, for the gateways that say they do.
+  An ask that says its host holds requests takes a ticket there, and any other ask is shed where it would be held.
   Under the plan `epd` every build refuses an admission that holds requests and a line of the encoders' pool that names a `sent.` term.
   Every host runs a limit of one that is on, each request once at its first decision: a limit in `enforce` refuses a request over its budget, and one in `log-only` counts it.
   The standalone service charges a request at the ask it decides, by the size the ask states of the request's body.

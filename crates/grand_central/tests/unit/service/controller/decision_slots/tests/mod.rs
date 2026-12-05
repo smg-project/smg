@@ -276,8 +276,7 @@ pub(crate) fn holding_with(
 /// its first binding names, over the stages of `catalog`. The admission
 /// has the lines `lines`, the share `share` of their room, a wait of a
 /// second and eight tickets at most. It is validated for a host that
-/// states bands and holds requests: the standalone service's own catalog
-/// refuses an admission under `enforce`.
+/// states bands and holds requests.
 pub(crate) fn holding_at(
     share: f64,
     mut document: PolicySpec,

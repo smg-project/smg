@@ -33,7 +33,7 @@ use openai_protocol::{
 };
 use smg_grand_central::{
     document::{DecodePick, PolicySpec},
-    engine::WorkerId,
+    engine::{Role, WireModes, WorkerId},
     service::controller::{Controller, Scope, State},
     store::{MemoryStore, Registrant},
     worker_host::{self, Members, Objects},
@@ -46,7 +46,9 @@ use super::{
 };
 use crate::{
     app_context::{
-        worker_follower_tests::{controller_config, gateway_no_controller_answers},
+        worker_follower_tests::{
+            controller_config, gateway_no_controller_answers, tell_over, until_one_waits,
+        },
         AppContext,
     },
     config::{RouterConfig, RoutingMode},
@@ -1863,4 +1865,117 @@ async fn a_single_request_no_controller_answers_waits_past_the_queue_bound() {
     let code = error::extract_error_code_from_response(&late);
     assert_eq!(code, HOLD_TIMEOUT_CODE);
     assert!(held.state.workers.is_none());
+}
+
+/// One turn of `stage` for a generate request of [`MODEL`] that carries no
+/// item, accepted now: its context behind the turn, and whether the stage
+/// placed it. A context that is kept keeps its placement's send.
+async fn one_turn(stage: &WorkerSelectionStage, app: &AppContext) -> (RequestContext, bool) {
+    let mut ctx = accepted_now(app);
+    let placed = stage.execute(&mut ctx).await.is_ok();
+    (ctx, placed)
+}
+
+/// A request its controller's admission holds waits in a stage of `mode`,
+/// and is asked of the controller again at the turn the controller tells.
+/// The controller's catalog says that it holds requests, and its spec
+/// holds a request behind one send on a worker ([`holding_spec`]): a
+/// single request's worker, or a pair's prefill. The requests placed ahead
+/// keep that send. The next request is answered the controller's ticket
+/// and waits on it two seconds, past the stage's queue bound of one. The
+/// stage moves the request's acceptance on by the wait, so a ticket's time
+/// is no part of the bound: in the single mode too, behind the answer of
+/// the ask at its turn. Once the requests ahead are let go the controller
+/// tells the turn, and the request that waited is placed.
+async fn a_request_its_controller_holds_waits_past_the_bound(mode: WorkerSelectionMode) {
+    const FIRST: &str = "grpc://127.0.0.1:8431";
+    const DECODE: &str = "grpc://127.0.0.1:8432";
+    let pair = !matches!(mode, WorkerSelectionMode::Regular);
+    let spec = holding_spec(60_000, pair);
+    let pushed = spec.digest().expect("the spec's digest");
+    // The file's reader takes JSON as it takes YAML.
+    let written = serde_json::to_vec(&spec).expect("the spec's text");
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    std::fs::write(file.path(), written).expect("the spec is written");
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("a listener of the configuration");
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("the controller takes the file's spec");
+    let address = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let tell = |url, role| tell_over(&store, &holder, url, role, MODEL, WireModes::GRPC);
+        if pair {
+            tell(FIRST, Role::Prefill);
+            tell(DECODE, Role::Decode);
+        } else {
+            tell(FIRST, Role::Single);
+        }
+        let told = if pair { 2 } else { 1 };
+        let config = RouterConfig {
+            grand_central: true,
+            grand_central_address: Some(address.to_string()),
+            ..RouterConfig::default()
+        };
+        let app = AppContext::from_config(config, 60, None, None).await;
+        let app = app.expect("the gateway starts");
+        let followed = || {
+            let workers = app.worker_registry.get_all();
+            workers.len() == told && workers.iter().all(|worker| worker.is_healthy())
+        };
+        until("the workers the controller told", followed).await;
+        until("the session with the controller", || stands(&app)).await;
+        let engine = app.policy_registry.engine().expect("the engine runs");
+        let taken = || engine.spec().digest() == Some(pushed);
+        until("the controller's spec in force", taken).await;
+        let (workers, policies) = (&app.worker_registry, &app.policy_registry);
+        let stage =
+            WorkerSelectionStage::new(Arc::clone(workers), Arc::clone(policies), mode, None);
+        let stage = stage.with_queue_timeout(Duration::from_secs(1));
+        let turn = || Box::pin(one_turn(&stage, &app));
+        let (ahead, held) = until_one_waits(turn).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        drop(ahead);
+        let turned = tokio::time::timeout(WITHIN, held).await;
+        let (ctx, placed) = turned.expect("the controller tells the turn");
+        assert!(placed, "the request is placed at its turn");
+        assert!(ctx.state.workers.is_some(), "the stage placed it");
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+#[tokio::test]
+async fn a_single_request_its_controller_holds_waits_past_the_queue_bound() {
+    let mode = WorkerSelectionMode::Regular;
+    Box::pin(a_request_its_controller_holds_waits_past_the_bound(mode)).await;
+}
+
+#[tokio::test]
+async fn a_pair_its_controller_holds_waits_past_the_queue_bound() {
+    let mode = WorkerSelectionMode::PrefillDecode;
+    Box::pin(a_request_its_controller_holds_waits_past_the_bound(mode)).await;
+}
+
+#[tokio::test]
+async fn a_pair_of_the_encode_mode_its_controller_holds_waits_past_the_queue_bound() {
+    let mode = WorkerSelectionMode::EncodePrefillDecode;
+    Box::pin(a_request_its_controller_holds_waits_past_the_bound(mode)).await;
 }

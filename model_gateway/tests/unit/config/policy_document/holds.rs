@@ -108,17 +108,19 @@ fn the_caps_under_enforce_stay_under_the_bound_on_requests_in_flight() {
     assert_eq!(RouterConfig::holds_fit(&wide, None, None), Ok(()));
 }
 
-/// A gateway under a controller keeps no hold: no load report reaches it,
-/// and no gateway reads a controller's turn yet. Its table does not
-/// say that it holds requests, and its judge refuses `enforce` at its
-/// `mode`, in the gateway's own words. The first row is a host's own table
-/// that says the word itself: it keeps the word, so the judge alone stands
-/// between its spec and a hold. The refusal is the same beside the
-/// priority scheduler, and at a cap that reaches the bound on requests in
-/// flight. An admission that only logs passes there, and with no
-/// controller the same spec passes under `enforce`.
+/// A gateway under a controller keeps a hold as one under none does: its
+/// table says that it holds requests, and a spec under `enforce` is taken
+/// there. Beside the priority scheduler the table does not say the word,
+/// and the judge refuses `enforce` at its `mode` in the scheduler's words,
+/// with a controller's address and with none. The first of those rows is
+/// a host's own table that says the word itself: it keeps the word, so the
+/// judge alone stands between its spec and a hold. Under a controller a
+/// cap is the whole fleet's, so one that reaches this gateway's bound on
+/// requests in flight is taken: the same spec is refused at its
+/// `queue_size` under no controller. An admission that only logs passes
+/// beside the scheduler.
 #[test]
-fn an_admission_under_enforce_is_refused_under_a_controllers_address() {
+fn an_admission_under_enforce_is_taken_under_a_controllers_address() {
     let spec = |mode: &str| -> PolicySpec {
         let text = format!(
             r#"{{"apiVersion":"smg.policy/v1","generation":1,
@@ -141,13 +143,38 @@ fn an_admission_under_enforce_is_refused_under_a_controllers_address() {
         let stages = config.stage_table(own);
         config.hosted_policy(spec, &stages).map(|_| ())
     };
-    let refusal = refused("batch", "mode", "enforce", UNDER_CONTROL);
     let enforce = spec("enforce");
+    assert_eq!(under(false, 0, None, &enforce), Ok(()));
+    let refusal = refused("batch", "mode", "enforce", BESIDE_SCHEDULER);
     let says = StageRegistry::builtin().holding_requests();
-    assert_eq!(under(false, 0, Some(says), &enforce), refusal);
-    assert_eq!(under(false, 0, None, &enforce), refusal);
+    assert_eq!(under(true, 0, Some(says), &enforce), refusal);
     assert_eq!(under(true, 0, None, &enforce), refusal);
-    assert_eq!(under(false, 1, None, &enforce), refusal);
-    assert_eq!(under(false, 0, None, &spec("log-only")), Ok(()));
-    assert_eq!(hosted(false, 0, &enforce), Ok(()));
+    assert_eq!(hosted(true, 0, &enforce), refusal);
+    assert_eq!(under(false, 1, None, &enforce), Ok(()));
+    let reaches = refused("batch", "queue_size", "1", HOLDS_REACH_IN_FLIGHT);
+    assert_eq!(hosted(false, 1, &enforce), reaches);
+    assert_eq!(under(true, 0, None, &spec("log-only")), Ok(()));
+}
+
+/// The room a gateway under a controller keeps for the requests that wait
+/// on a ticket: one fewer than its bound on requests in flight, and none
+/// beside the priority scheduler. Nothing is counted against with the
+/// bound off, and with no controller, where the judge holds the caps.
+#[test]
+fn a_gateway_under_a_controller_keeps_room_for_fewer_waits_than_its_bound() {
+    let room = |address: bool, scheduler: bool, in_flight: i32| {
+        let config = RouterConfig {
+            grand_central_address: address.then(|| "127.0.0.1:9".to_owned()),
+            priority_scheduler_enabled: scheduler,
+            max_concurrent_requests: in_flight,
+            ..RouterConfig::default()
+        };
+        config.hold_room()
+    };
+    assert_eq!(room(true, false, 256), Some(255));
+    assert_eq!(room(true, false, 1), Some(0));
+    assert_eq!(room(true, true, 256), Some(0));
+    assert_eq!(room(true, false, 0), None);
+    assert_eq!(room(false, false, 256), None);
+    assert_eq!(room(false, true, 256), None);
 }

@@ -12,7 +12,9 @@
 //! refresh-on-miss that the provider and realtime paths use; this is the
 //! policy-registry path over the self-hosted routing pools.
 
-use std::{fmt, future::Future, num::NonZeroU16, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    borrow::Borrow, fmt, future::Future, num::NonZeroU16, pin::Pin, sync::Arc, time::Duration,
+};
 
 use axum::{
     http::{header::RETRY_AFTER, HeaderMap, HeaderName, HeaderValue},
@@ -24,15 +26,14 @@ use smg_grand_central::engine::DecodeAsked;
 // What the cases below and beside this file read of an answer.
 #[cfg(test)]
 use smg_grand_central::engine::{ShedReason, BINDING, PROFILE_OVERRIDE, TARGET_WORKER};
-pub(crate) use smg_grand_central::{
-    engine::RequestHold,
-    tracking::{Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent},
+pub(crate) use smg_grand_central::tracking::{
+    Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent,
 };
 use smg_grand_central::{
     engine::{
         Asked, Declined, EncodeItems, EncodeLists, InProcess, IssuedSession, LentList, MediaCounts,
         OverlapSource, PairAdmission, PairLists, PairSide, Phase, PlaceRequest, References,
-        Refusal as EngineRefusal, Turn, Unplaced, WorkerLists,
+        Refusal as EngineRefusal, RequestHold as EngineHold, Ticket, Turn, Unplaced, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
     tracking::{Placement, PlacementSide},
@@ -1332,6 +1333,14 @@ fn classic_single(
 /// decode asked again behind its prefill. The round trip of one ask reads
 /// in tenths of a millisecond, so a controller that answers is heard, and
 /// one that hangs costs a request this much. One constant, and no option.
+///
+/// Two requests are exceptions, by the crate's asking call
+/// ([`InProcess::place_asked_overriding`]). The ask of a request that
+/// states its controller's ticket waits as long as the ticket has left,
+/// and with no answer the request keeps the ticket. A first ask of a band
+/// that the gateway's own spec holds takes a ticket of the gateway's own
+/// where no answer comes. The route of either waits on its ticket and
+/// asks again ([`turn`]).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) const CONTROLLER_WAIT: Duration = Duration::from_millis(5);
 
@@ -1365,7 +1374,10 @@ pub(crate) enum Decider {
 /// request's, a pair's, or a pair's decode again. It holds
 /// the gateway's own engine, which makes the request and decides it where
 /// no answer comes, and the gateway's side of the controller. The route
-/// keeps it until the answer is placed: the ask borrows it. The registry's
+/// keeps it until the answer is placed: the ask borrows it. A request
+/// that waits on a ticket is not decided by that engine: with no answer
+/// it keeps its ticket, or takes one of the gateway's own
+/// ([`CONTROLLER_WAIT`]). The registry's
 /// cell is emptied at the gateway's leave
 /// ([`PolicyRegistry::controller`]), and a request that asks then
 /// still asks and reports over the link it holds here.
@@ -2175,16 +2187,75 @@ pub(crate) fn shed_under(name: &str, side: Option<&str>) -> String {
     }
 }
 
+/// One request's hold as its route keeps it between two asks: the one way
+/// a gateway route holds a request on an admission's ticket. It keeps the
+/// engine's hold of the request ([`EngineHold`]) and, under a controller's
+/// address, the request's place among the requests this gateway holds
+/// ([`PolicyRegistry::wait_place`]). A route that can wait makes an empty
+/// one, lends it with the request's inputs ([`PlacementInputs::hold`]) and
+/// hands it to [`turn`] behind each ask.
+///
+/// Both parts stand in one box, made where an admission first holds the
+/// request ([`Self::keep`]) and kept from one hold of the request to the
+/// next. A request that never waits makes none: it costs its route two
+/// words. The place lives as long as the box does: from the request's
+/// first wait, through each ask again, to the read that finds the request
+/// placed or refused, to a wait that ends with no turn, or to the drop of
+/// its route's frame.
+#[derive(Default)]
+pub(crate) struct RequestHold {
+    /// The hold's parts, boxed where an admission first holds the request:
+    /// nothing for a request no admission held.
+    held: std::sync::OnceLock<Box<Held>>,
+}
+
+/// What a route's hold keeps for a request an admission held.
+#[derive(Default)]
+struct Held {
+    /// The engine's hold: the ticket the last ask left, and the ticket the
+    /// next ask states.
+    hold: EngineHold,
+    /// The request's place among the requests this gateway holds, taken at
+    /// its first wait ([`turning`]). `None` ahead of that wait, and where
+    /// nothing bounds those requests here.
+    place: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl RequestHold {
+    /// The ticket as the next ask states it ([`EngineHold::stated`]):
+    /// `None` for a request whose turn has not come.
+    #[inline]
+    pub(crate) fn stated(&self) -> Option<Ticket> {
+        self.held.get()?.hold.stated()
+    }
+
+    /// Reads `unplaced`, the engine's answer for a request it placed
+    /// nowhere, at an ask that `lent` was lent to ([`EngineHold::keep`]).
+    /// The box is made for a ticket alone: any other answer makes none.
+    /// With no hold lent the engine's own read gives a ticket up at once.
+    #[cold]
+    pub(crate) fn keep(lent: Option<&Self>, engine: &'static InProcess, unplaced: &Unplaced) {
+        let lent = lent.filter(|_| matches!(unplaced, Unplaced::Held(_)));
+        let lent = lent.map(|lent| &lent.held.get_or_init(Box::default).hold);
+        EngineHold::keep(lent, engine, unplaced);
+    }
+
+    /// Whether the admission step holds the request of the ask this hold
+    /// was lent to ([`EngineHold::waits`]).
+    #[inline]
+    pub(crate) fn waits(&self) -> bool {
+        self.held.get().is_some_and(|held| held.hold.waits())
+    }
+}
+
 /// A held request's wait as its route awaits it ([`turn`]): the hold of
 /// the request's next ask, or the refusal the route answers.
 pub(crate) type Turning = Pin<Box<dyn Future<Output = Result<RequestHold, Response>> + Send>>;
 
 /// What a route does behind an ask it lent `hold` to, its request's hold
-/// for an admission of the policy spec ([`RequestHold`]): the one way a
-/// gateway route holds a request on an admission's ticket. A route that
-/// can wait makes an empty hold, lends it with the request's inputs
-/// ([`PlacementInputs::hold`]) under an engine, whoever decides, and
-/// asks here behind each ask whether the request waits.
+/// for an admission of the policy spec ([`RequestHold`]). A route asks
+/// here behind each ask whether the request waits, under an engine,
+/// whoever decides.
 ///
 /// `None` where the admission step held nothing: the route goes on with
 /// the ask's own answer. Else the wait for the ticket's turn, which the
@@ -2192,7 +2263,13 @@ pub(crate) type Turning = Pin<Box<dyn Future<Output = Result<RequestHold, Respon
 /// alone. At the turn it answers the hold of the next ask, which states
 /// the ticket. With no turn it answers the route's refusal
 /// ([`hold_ended`]). Dropped ahead of its end, as a route's frame is whose
-/// client left, the engine's wait gives the ticket up.
+/// client left, the engine's wait gives the ticket up. A request that
+/// would be one held request too many under a controller's address
+/// answers a full hold's refusal at once ([`turning`]).
+///
+/// The hold ends here, each time: the route's `hold` is taken by value.
+/// So a request that was held lets its place go at the ask that places or
+/// refuses it, however long its route's frame lives on behind that ask.
 ///
 /// The hold is the ticket's own road to the route. A single placement's
 /// miss is two words and a pair's failure names a side and a pool's
@@ -2201,23 +2278,56 @@ pub(crate) type Turning = Pin<Box<dyn Future<Output = Result<RequestHold, Respon
 /// typed word says them, and every route answers them as it answers a
 /// limit ([`refusal_answer`]).
 ///
-/// In line at each route: one test of the hold where no admission held
-/// the request, and no call. The wait is built out of line ([`turning`]).
+/// In line at each route this reads whether the hold kept a box, and no
+/// more: a request no admission held kept none. The rest is out of line
+/// ([`turning`]), and `policies`, the gateway's registry as the route
+/// keeps it, is read there alone.
 #[inline]
-pub(crate) fn turn(hold: RequestHold) -> Option<Turning> {
-    if !hold.waits() {
-        return None;
-    }
-    turning(hold)
+pub(crate) fn turn(hold: RequestHold, policies: &impl Borrow<PolicyRegistry>) -> Option<Turning> {
+    turning(hold.held.into_inner()?, policies.borrow())
 }
 
-/// [`turn`] for a hold that keeps a ticket: its wait, boxed. Out of line
-/// and cold: a request no admission held builds none of it.
+/// [`turn`] for a hold that kept a box: the wait of a request the
+/// admission step holds, boxed, and `None` for one that waits no more.
+/// Out of line and cold: a request no admission held builds none of it.
+///
+/// Under a controller's address a gateway keeps fewer held requests at one
+/// time than its bound on requests in flight
+/// ([`PolicyRegistry::wait_place`]). A held request keeps its place in
+/// flight, and a pushed spec's `queue_size` is the whole fleet's, which no
+/// check holds under this gateway's bound. A request takes one place, at
+/// its first wait, on a controller's ticket or on one of the gateway's
+/// own. Its wait keeps the box and answers it inside the next hold, so
+/// the place stands across the ask again, and a later wait reads the room
+/// no more. The place is let go with the box: here, where the engine's
+/// hold does not wait, in a wait that ends with no turn, and where the
+/// route's frame is dropped.
+///
+/// The request that would be one too many does not wait: its hold is
+/// dropped here, which gives its ticket up, a controller's by name, and
+/// its route answers a full hold's 429 ([`hold_full`]). The hint is one
+/// second: no call reads the admission's own range for a ticket.
 #[cold]
 #[inline(never)]
-fn turning(hold: RequestHold) -> Option<Turning> {
-    let wait = hold.turn()?;
-    Some(Box::pin(async move { wait.await.map_err(hold_ended) }))
+fn turning(mut held: Box<Held>, policies: &PolicyRegistry) -> Option<Turning> {
+    if !held.hold.waits() {
+        return None;
+    }
+    if held.place.is_none() {
+        let Ok(place) = policies.wait_place() else {
+            drop(held);
+            let full: Result<RequestHold, Response> = Err(hold_full(NonZeroU16::new(1)));
+            return Some(Box::pin(std::future::ready(full)));
+        };
+        held.place = place;
+    }
+    let wait = std::mem::take(&mut held.hold).turn()?;
+    Some(Box::pin(async move {
+        held.hold = wait.await.map_err(hold_ended)?;
+        Ok(RequestHold {
+            held: std::sync::OnceLock::from(held),
+        })
+    }))
 }
 
 /// The answer for a held request whose wait ended with no turn, by the
@@ -2858,8 +2968,10 @@ pub(crate) type AskPair<'k> = Pin<Box<dyn Future<Output = AskedPair<'k>> + Send 
 /// the controller gave no answer in time, or no target holds, the
 /// gateway's own engine decides over the same lists, inside the crate's
 /// one placing call ([`InProcess::place_by`]): no second fallback stands
-/// here. A controller's pair is counted under the profile `controller`
-/// on both sides.
+/// here. A pair that waits on a ticket is not decided so: with no answer
+/// it keeps its ticket, or takes one of the gateway's own
+/// ([`CONTROLLER_WAIT`]). A controller's pair is counted under the profile
+/// `controller` on both sides.
 ///
 /// Under a document that picks the decode with its prefill, the decode
 /// of a controller's pair does not stand chosen, and a route's ask behind
@@ -2872,8 +2984,9 @@ pub(crate) type AskPair<'k> = Pin<Box<dyn Future<Output = AskedPair<'k>> + Send 
 /// placement a controller's answer made: the decode the answer named
 /// stands, and its send books it.
 ///
-/// A controller's shed or its queue is the pair's answer, whatever the
-/// admission reads. A pick holds only where the admission says its prefill
+/// A controller's shed is the pair's answer, whatever the admission reads.
+/// Its queue holds the pair: the route waits on the ticket and asks again
+/// ([`turn`]). A pick holds only where the admission says its prefill
 /// has capacity. An admission hides its capacity from a pair that arrives
 /// while another waits: no target holds then, the answer's lease is given
 /// up as a commit that failed, and the pair is the gateway's own from
@@ -2904,7 +3017,8 @@ impl Asking {
     /// the request ([`InProcess::place_asked_overriding`]). The frame states
     /// the profile the request names, where it names one
     /// ([`named_profile`]). The route waits, [`CONTROLLER_WAIT`] at most,
-    /// and hands the answer to its own selection ([`select_pair`]).
+    /// and hands the answer to its own selection ([`select_pair`]). A pair
+    /// that states its ticket waits as long as the ticket has left.
     ///
     /// It answers `None`, and nothing of the request is stated, for a pair
     /// the index cannot pair at all: the route's own placement refuses it

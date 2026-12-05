@@ -32,10 +32,15 @@ use super::{
     *,
 };
 use crate::{
-    app_context::worker_follower_tests::{controller_config, gateway_no_controller_answers},
+    app_context::worker_follower_tests::{
+        controller_config, gateway_no_controller_answers, until_one_waits,
+    },
     config::{RouterConfig, RoutingMode},
     middleware::request_id::OWN_REQUEST_ID,
-    routers::{common::placement::hold::holding_spec_by, grpc::backend_client::BasicWorkerBuilder},
+    routers::{
+        common::placement::hold::{holding_spec, holding_spec_by},
+        grpc::backend_client::BasicWorkerBuilder,
+    },
     tenant::TenantKey,
 };
 
@@ -1423,6 +1428,49 @@ async fn a_pushed_rule_whose_issued_id_comes_back_under_x_request_id_is_refused(
         assert_eq!(words, refusal);
         let engine = app.policy_registry.engine().expect("the engine runs");
         assert!(!engine.issues_session_ids(), "the spec it started with");
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+/// A pair its controller's admission holds waits in the pair route, and is
+/// asked of the controller again at the turn the controller tells. The
+/// controller's catalog says that it holds requests, and its spec holds a
+/// pair behind one send on a prefill ([`holding_spec`]). The pairs placed
+/// ahead keep that send. The next pair is answered the controller's ticket
+/// and waits on it. Its route is dropped there, as a client that leaves
+/// drops it: the hold gives the ticket up by name, so the controller's one
+/// ticket is free for a later pair, which waits in its turn. Once the
+/// pairs ahead are let go the controller tells that turn, and the pair
+/// that waited is placed.
+#[tokio::test]
+async fn a_pair_its_controller_holds_waits_for_its_turn_and_is_placed() {
+    let spec = holding_spec(60_000, true);
+    let (controller, [address, _], _file) = controller_holding(&spec).await;
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        tell_worker(&holder, &store, "http://held-prefill:8000", Role::Prefill);
+        tell_worker(&holder, &store, "http://held-decode:8000", Role::Decode);
+        let (_app, router) = gateway_following(address).await;
+        let select = || {
+            let (inputs, stated) = (PlacementInputs::default(), placement::Stated::nothing);
+            Box::pin(router.select_pd_pair_with_admission(MODEL, inputs, None, stated, || None))
+        };
+        let (ahead, left) = until_one_waits(select).await;
+        drop(left);
+        let (later, held) = until_one_waits(select).await;
+        drop((ahead, later));
+        let placed = tokio::time::timeout(WITHIN, held).await;
+        let placed = placed.expect("the controller tells the turn");
+        assert!(placed.is_ok(), "the pair is placed at its turn");
         stop.send(()).expect("the controller still serves");
     };
     let (served, ()) = tokio::join!(served, gateway);
