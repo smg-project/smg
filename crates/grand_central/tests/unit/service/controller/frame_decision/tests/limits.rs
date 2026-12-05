@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use super::*;
 use crate::{
     document::spec::SpecError,
+    engine::decision::LimitAmount,
     service::controller::{
         decision_slots::tests::encode::{frame_of, member_of, ENCODED, PUSHING},
         Controller,
@@ -87,13 +88,18 @@ fn series_of(store: &MemoryStore) -> String {
 }
 
 /// The count `page` states under `result` for the limit at `place` of the
-/// admission `batch`.
+/// admission `batch`: its one row, or the sum of its rows by amount, which
+/// a refusal's two results are told by.
 fn counted(page: &str, place: usize, result: &str) -> u64 {
     let name = "smg_policy_admission_limit_requests_total";
-    let row = format!(r#"{name}{{admission="batch",limit="{place}",result="{result}"}} "#);
-    let line = page.lines().find(|line| line.starts_with(&row));
-    let line = line.unwrap_or_else(|| panic!("no row {row} on the page:\n{page}"));
-    line[row.len()..].parse().expect("a count")
+    let row = format!(r#"{name}{{admission="batch",limit="{place}",result="{result}""#);
+    let rows: Vec<&str> = page.lines().filter(|line| line.starts_with(&row)).collect();
+    assert!(!rows.is_empty(), "no row {row} on the page:\n{page}");
+    let count = |line: &&str| -> u64 {
+        let (_, count) = line.rsplit_once(' ').expect("a row's count");
+        count.parse().expect("a count")
+    };
+    rows.iter().map(count).sum()
 }
 
 /// `frame` with `size` for its body's tokens, at the decision `attempt` of
@@ -114,6 +120,15 @@ fn limited(decision: &Decision) -> Option<u16> {
             (named && !shed.wait_allowed && shed.side.is_none()).then_some(shed.retry_after_secs)
         }
         Decision::Pick(_) | Decision::Queue(_) => None,
+    }
+}
+
+/// The amount that a shed under the limits' name says had no room, as the
+/// controller's engine decides it; `None` for any other answer.
+fn lacking(decision: &Decision) -> Option<LimitAmount> {
+    match decision {
+        Decision::Shed(shed) if shed.emptied_by == "admission-limit" => shed.amount,
+        Decision::Shed(_) | Decision::Pick(_) | Decision::Queue(_) => None,
     }
 }
 
@@ -191,7 +206,8 @@ fn a_frame_is_charged_at_its_controller_by_the_size_it_states() {
 /// the budget has room. The budget is the limit's whole amount, whatever
 /// `share` the admission states: a controller counts for every gateway. A
 /// frame that asks more tokens than a whole budget is told that no retry
-/// helps, by a hint of zero.
+/// helps, by a hint of zero. The engine's shed names the amount that had
+/// no room.
 #[test]
 fn a_frame_over_a_limit_in_enforce_is_refused_at_its_controller() {
     let store = Arc::new(MemoryStore::new());
@@ -214,12 +230,16 @@ fn a_frame_over_a_limit_in_enforce_is_refused_at_its_controller() {
         served(&store, &objects, frame, GATEWAY, (now, now), None)
     };
     // Eleven tokens never fit the ten: no retry helps.
-    assert_eq!(limited(&decided(1, 11)), Some(0), "no retry helps");
+    let over = decided(1, 11);
+    assert_eq!(limited(&over), Some(0), "no retry helps");
+    assert_eq!(lacking(&over), Some(LimitAmount::Tokens));
     // Six tokens are over a gateway's five, and within the controller's ten.
     assert!(decided(2, 6).pick().is_some());
     assert!(decided(3, 4).pick().is_some());
     // The next frame is over the two requests a minute.
-    let hint = limited(&decided(4, 0)).expect("the frame is over the whole budget");
+    let fourth = decided(4, 0);
+    assert_eq!(lacking(&fourth), Some(LimitAmount::Requests));
+    let hint = limited(&fourth).expect("the frame is over the whole budget");
     assert!((1..=30).contains(&hint), "{hint} seconds");
     // A refused frame charges no limit, and a limit with room counts
     // nothing for a frame that the other refused.

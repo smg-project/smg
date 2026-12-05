@@ -82,6 +82,7 @@ fn shed() -> Decision {
         emptied_by: "healthy",
         retry_after_secs: 2,
         wait_allowed: true,
+        amount: None,
         side: None,
         trace: Trace {
             survivors: Survivors::NOT_COUNTED,

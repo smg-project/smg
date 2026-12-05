@@ -4,8 +4,9 @@
 //! judge the engine's answer as given and reads what the judge makes of
 //! it. The cases behind them run an engine under a limit of a spec. They
 //! read what a pair that waits for a prefill's slot is charged, what a
-//! request over a limit in `enforce` is answered, and that a limit leaves
-//! a plain request to one pick.
+//! request over a limit in `enforce` is answered (the limit's 429, whose
+//! message says the amount that had no room), and that a limit leaves a
+//! plain request to one pick.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -22,6 +23,7 @@ use super::{
 };
 use crate::{
     config::types::PolicyConfig,
+    middleware::test_support::json_of,
     routers::common::{
         prefill_admission::{acquire_prefill, PrefillAdmission},
         retry::is_retryable_response,
@@ -131,7 +133,7 @@ fn a_pair_a_limit_refused_is_answered_429_for_no_side() {
     let inputs = PlacementInputs::default();
     let refused = limited(3);
     let PairFailure { role, verdict } = *pair_unplaced(
-        &registry, &policies, MODEL, &pairs, None, &inputs, &refused, None, None,
+        &registry, &policies, MODEL, &pairs, None, &inputs, &refused, None, None, None,
     );
     assert_eq!(role, WorkerRole::Single);
     let answer = answer(verdict);
@@ -147,17 +149,23 @@ fn a_pair_a_limit_refused_is_answered_429_for_no_side() {
 /// of `policies`, as the engine's page of series says it: the requests
 /// it passed, and those over it. The page counts the second under `over`:
 /// `would-refuse` for a limit that does not enforce, `refused` for one in
-/// `enforce`.
+/// `enforce`. The page tells each of those two by the amount that had no
+/// room, a row an amount the limit states: the count is their sum.
 fn counted_as(policies: &PolicyRegistry, over: &str) -> [u64; 2] {
     let mut page = String::new();
     let engine = policies.engine().expect("the gateway's engine");
     engine.render_series(&mut page);
     ["passed", over].map(|result| {
         let row = format!(
-            r#"smg_policy_admission_limit_requests_total{{admission="batch",limit="0",result="{result}"}} "#
+            r#"smg_policy_admission_limit_requests_total{{admission="batch",limit="0",result="{result}""#
         );
-        let count = page.lines().find_map(|line| line.strip_prefix(&row));
-        count.expect("the limit's row").parse().expect("a count")
+        let rows: Vec<&str> = page.lines().filter(|line| line.starts_with(&row)).collect();
+        assert!(!rows.is_empty(), "the limit's row of {result}: {page}");
+        let count = |line: &&str| -> u64 {
+            let (_, count) = line.rsplit_once(' ').expect("a row's count");
+            count.parse().expect("a count")
+        };
+        rows.iter().map(count).sum()
     })
 }
 
@@ -364,6 +372,55 @@ fn a_request_larger_than_a_whole_budget_is_answered_429_with_no_hint() {
     assert_eq!(hint(&refusal(*verdict)), None);
     let fits = single_asked(&gateway, || Stated::nothing().sized(4));
     assert!(fits.is_ok(), "a body of the whole budget passes");
+}
+
+/// A limit's 429 says the amount that the request's refusal names: the
+/// first that had no room, by the word a limit's series labels it by. The
+/// status, the code and the end of the retries stand as they were. The
+/// engine names the amount for a single request and for a pair. An answer
+/// made of a refusal that names no amount keeps the message it had.
+#[tokio::test]
+async fn a_limits_429_says_the_amount_that_had_no_room() {
+    let said = "A rate limit of the policy spec in force refused this request";
+    let message = |answer: Response| async {
+        let body = json_of(answer).await;
+        body["error"]["message"].as_str().map(str::to_owned)
+    };
+    // One request a minute: the second request finds no room in the requests.
+    let gateway = single_under(enforced("requests_per_minute", 1));
+    assert!(single_asked(&gateway, Stated::nothing).is_ok());
+    let Err(verdict) = single_asked(&gateway, Stated::nothing) else {
+        panic!("the second request is over the budget");
+    };
+    let of_requests = format!("{said}: no room in its requests");
+    assert_eq!(message(refusal(*verdict)).await, Some(of_requests.clone()));
+
+    // Four tokens a minute: a body of five finds no room in the tokens.
+    let gateway = single_under(enforced("tokens_per_minute", 4));
+    let Err(verdict) = single_asked(&gateway, || Stated::nothing().sized(5)) else {
+        panic!("the body asks more than the whole budget");
+    };
+    let of_tokens = format!("{said}: no room in its tokens");
+    assert_eq!(message(refusal(*verdict)).await, Some(of_tokens));
+
+    // A pair over its admission's one request a minute.
+    let (registry, policies) = pair_under(enforced("requests_per_minute", 1));
+    let pairs = pairs_of(&registry, &policies);
+    let asked = || {
+        let (inputs, stated) = (PlacementInputs::default(), Stated::nothing);
+        select_pair(
+            &registry, &policies, MODEL, &pairs, None, None, inputs, stated, None,
+        )
+    };
+    assert!(asked().is_ok(), "the budget has room for one pair");
+    let Err(failure) = asked() else {
+        panic!("the second pair is over the budget");
+    };
+    assert_eq!(message(refusal(failure.verdict)).await, Some(of_requests));
+
+    // The engine's answer alone names no amount: the message stands.
+    let unnamed = answer(single(&limited(7)));
+    assert_eq!(message(unnamed).await, Some(said.to_owned()));
 }
 
 /// A gateway of two regular workers whose engine runs the stock single

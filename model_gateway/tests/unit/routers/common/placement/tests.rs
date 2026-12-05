@@ -5780,7 +5780,7 @@ fn a_decline_by_name_takes_the_engines_side_and_the_pairs_whole_where_it_names_n
         };
         let inputs = PlacementInputs::default();
         let failure = pair_unplaced(
-            &registry, &policies, MODEL, &pairs, None, &inputs, &refusal, None, None,
+            &registry, &policies, MODEL, &pairs, None, &inputs, &refusal, None, None, None,
         );
         let by = matches!(
             failure.verdict,

@@ -1,7 +1,8 @@
 # A rate limit in a policy spec: a design
 
-**Status: pieces 1 to 10 and 13 of the [build order](#build-order) are built, and pieces 11, 12, 14 and 15 are not.
+**Status: pieces 1 to 10 and 13 of the [build order](#build-order) are built, piece 11 is built in part, and pieces 12, 14 and 15 are not.
 Built: a limit counts and refuses in a host's own process and under a controller, and trues up in a host's own process alone.
+Of piece 11 a refusal names the amount with no room, for requests and tokens.
 Proposed and not built: three kinds of tokens with a budget each, the estimate at the decision, and a controller's true-up.**
 
 A named admission of [the admission step](admission.md) states its `limits`, and this page proposes what a limit there does.
@@ -71,7 +72,7 @@ No flag is new.
 | What it guards | What a pool can take now. | What a tenant, or an admission, may send in a minute. |
 | Whose number | The pool's: one worker's capacity times its workers, against what they report. | The operator's. No report moves it. |
 | A request over it | Waits for its turn, where its band may wait. | Is refused, with the time to try again. |
-| What frees it | Work that ends, once a report says so. | Time alone: the whole budget in a minute. |
+| What frees it | Work that ends, once a report says so. | Time: the whole budget refills in a minute. In a host's own process a good end that states its counts can give a limit of tokens some back. |
 | Counted over | One model's pool. | Every model that the admission's bindings take. |
 
 **One count of requests serves both.**
@@ -84,7 +85,7 @@ Both are counted where the engine decides, so hosts split one `share`, and a con
 
 **Proposed: a token is one of three kinds, and each kind may have a budget of its own.**
 The three cost a fleet differently, so one number for all of them fits none.
-Rows 23 to 29 of [What is new](#what-is-new) are this section's: rows 24, 25 and 27 are built, and no build has the rest.
+Rows 23 to 29 of [What is new](#what-is-new) are this section's: rows 24, 25 and 27 are built, rows 28 and 29 in part, and no build has the rest.
 
 | Kind | What it is |
 |---|---|
@@ -412,10 +413,17 @@ A route reads a limit's refusal and its hint through one typed read of the crate
 The gateway's own retries leave the answer alone: they try a worker's 429 again, and this one is the spec's word.
 Every other shed is answered as before.
 
-**Proposed: the refusal names the amount that had no room.**
+**The refusal names the amount that had no room.**
 It is requests, tokens, output tokens, uncached tokens or cached tokens, and the first in that order where several had none.
 The gateway's message carries the word, under the same code.
 A budget in debt has room again once the refill has paid it, and the hint counts to then.
+The amount named and the hint can differ: with no request left and more tokens than a whole budget, the refusal names `requests` and its hint is zero.
+
+That is built in a host's own process, for the two amounts that a limit states today: requests and tokens.
+The engine's shed carries the amount, as `Shed::amount`.
+Where a host lends a cell on its request, `PlaceRequest::refusal_amount_kept`, a placing call writes the amount there, and the host reads it beside the typed refusal: `PlaceRequest::refusal_amount`.
+The gateway's 429 then ends `: no room in its requests`, or `tokens`.
+A refusal that a controller makes names no amount at its gateway yet: the wire's field is proposed.
 
 That order is the order of the test: the last two amounts need the estimate, and a request that an earlier one refuses takes none.
 So the hint counts the amounts that were tested, and a retry behind it may still meet one of the last two.
@@ -576,7 +584,7 @@ The request still charges every other limit that has room, so a limit under tria
 
 | Series | What it shows |
 |---|---|
-| `smg_policy_admission_limit_requests_total{admission,limit,result}` | Requests at their first decision, by a limit's answer: `passed`, `refused`, `would-refuse` under log-only, `no-tenant` where none is stated, or `past-bound` past the bound of tenants. |
+| `smg_policy_admission_limit_requests_total{admission,limit,result,amount}` | Requests at their first decision, by a limit's answer: `passed`, `refused`, `would-refuse` under log-only, `no-tenant` where none is stated, or `past-bound` past the bound of tenants. |
 | `smg_policy_admission_limit_counters{admission,limit}` | The counters that a limit holds now. |
 
 - `limit` is the limit's place in its list, from 0.
@@ -584,8 +592,14 @@ The request still charges every other limit that has room, so a limit under tria
   A limit with room counts no result for a request that another limit refuses.
   A `no-tenant` or `past-bound` request passed that limit, as a `passed` one did.
 
-- **Proposed: a label `amount` on that series**, and a series of tokens by kind.
-  `amount` names the first amount with no room, in the refusal's order, under `refused` and `would-refuse`, and is empty under every other result.
+- **The label `amount`** names the first amount with no room, in the refusal's order, under `refused` and `would-refuse`.
+  Each of those two results has a row for each amount that the limit states: `requests`, `tokens` or both.
+
+- **Behind a pushed spec a limit keeps the row of an amount that it states no more**, where it took over a count under that amount.
+  A limit of another `by` takes nothing over and counts from zero.
+
+- **The label is empty under every other result**: those rows are written without it.
+  A query that reads `refused` or `would-refuse` with no sum sees a row for each amount.
 
 - Proposed: `smg_policy_admission_limit_tokens_total{admission,limit,kind}` counts a charged request's tokens at its end.
   `kind` is `uncached`, `cached` or `output`, and an end that states no count adds nothing.
@@ -894,7 +908,8 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
     A plugin's record of a completed lease does not carry the count yet.
 
 11. **Three budgets**, in a host's own process, on pieces 9 and 10.
-    The three words, the counter's slot, the charge and its correction, the answer's amount and the series.
+    Built: the answer's amount and the label `amount`, for the two amounts that a limit states today.
+    Not built: the three words, the counter's slot, the charge and its correction, and the series of tokens.
 
 12. **Three budgets under a controller**, on piece 8.
 

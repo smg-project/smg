@@ -1857,17 +1857,14 @@ impl Admitted {
     }
 
     /// Tells `each` every limit of each admission that states one: the
-    /// admission's name, the limit's place in its list, its counts in the
-    /// order of [`limits::RESULTS`], a count of zero too, and the counters
-    /// it holds now.
-    pub(crate) fn limit_counts(
-        &self,
-        mut each: impl FnMut(&str, usize, [u64; limits::RESULTS.len()], usize),
-    ) {
+    /// admission's name, the limit's place in its list, and what it has
+    /// counted ([`limits::Counts`]): its counts in the order of
+    /// [`limits::RESULTS`], a count of zero too, a refusal's two by the
+    /// first amount with no room, and the counters it holds now.
+    pub(crate) fn limit_counts(&self, mut each: impl FnMut(&str, usize, &limits::Counts)) {
         for limited in &self.limited {
             for (place, limit) in limited.limits.iter().enumerate() {
-                let (counts, counters) = limit.read();
-                each(&limited.name, place, counts, counters);
+                each(&limited.name, place, &limit.read());
             }
         }
     }

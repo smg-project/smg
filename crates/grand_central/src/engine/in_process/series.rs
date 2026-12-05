@@ -78,7 +78,7 @@ impl InProcess {
     /// A limit's two, under a document whose admission that is on states
     /// a limit:
     ///
-    /// - `smg_policy_admission_limit_requests_total{admission,limit,result}`,
+    /// - `smg_policy_admission_limit_requests_total{admission,limit,result,amount}`,
     ///   a counter: the requests at their first decision by the limit's
     ///   answer, a count of zero too. `limit` is the limit's place in its
     ///   admission's list, from zero. `result` is `passed`, `refused`,
@@ -86,6 +86,12 @@ impl InProcess {
     ///   request under `log-only`, so `refused` reads zero. A count goes
     ///   on across an applied document where the limit at that place of
     ///   the admission's list counts by the same key.
+    ///
+    ///   `amount` names the first amount that had no room for the
+    ///   request, `requests` or `tokens`, under `refused` and
+    ///   `would-refuse`: a row for each amount the limit states, and for
+    ///   one that it counted under a document before. Their sum is the
+    ///   result's count. A row of another result bears no such label.
     /// - `smg_policy_admission_limit_counters{admission,limit}`, a gauge:
     ///   the counters the limit holds now. A limit by admission holds
     ///   one, and a limit by tenant one for each tenant whose budget is

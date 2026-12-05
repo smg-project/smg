@@ -368,7 +368,9 @@ pub(crate) fn decided_asking(
             emptied_by: emptied_by(&shed.emptied_by),
             retry_after_secs: narrow(shed.retry_after_secs, "shed.retry_after_secs")?,
             wait_allowed: shed.wait_allowed,
-            // The message has no field for the side of a pair.
+            // The message has no field for the amount a limit's refusal
+            // names, and none for the side of a pair.
+            amount: None,
             side: None,
             trace,
         }),

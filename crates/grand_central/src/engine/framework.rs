@@ -3358,6 +3358,7 @@ fn shed(reason: ShedReason, emptied_by: &'static str, trace: Trace) -> Decision 
         emptied_by,
         retry_after_secs: 1,
         wait_allowed: false,
+        amount: None,
         side: None,
         trace,
     })

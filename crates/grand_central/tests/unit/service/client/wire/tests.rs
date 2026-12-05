@@ -712,6 +712,7 @@ fn a_shed_keeps_its_reason_and_pacing_and_a_queue_keeps_its_ticket() {
         emptied_by: "not-overloaded",
         retry_after_secs: 3,
         wait_allowed: true,
+        amount: None,
         side: None,
         trace: trace(Survivors::counted(0)),
     };
@@ -761,6 +762,7 @@ fn a_shed_keeps_a_demands_stage_and_reads_a_documents_stage_as_the_controllers()
         emptied_by: "",
         retry_after_secs: 0,
         wait_allowed: false,
+        amount: None,
         side: None,
         trace: trace(Survivors::counted(0)),
     };
@@ -814,6 +816,7 @@ fn a_shed_keeps_the_engines_decline_of_an_unbound_request() {
         emptied_by: decision::BINDING,
         retry_after_secs: 0,
         wait_allowed: false,
+        amount: None,
         side: None,
         trace: trace(Survivors::counted(0)),
     };
@@ -842,6 +845,7 @@ fn a_shed_keeps_the_name_a_named_worker_is_shed_under() {
             emptied_by: decision::TARGET_WORKER,
             retry_after_secs: 0,
             wait_allowed: false,
+            amount: None,
             side: None,
             trace: trace(Survivors::counted(0)),
         };
@@ -869,6 +873,7 @@ fn a_shed_keeps_the_name_a_named_profile_is_declined_under() {
         emptied_by: decision::PROFILE_OVERRIDE,
         retry_after_secs: 0,
         wait_allowed: false,
+        amount: None,
         side: None,
         trace: trace(Survivors::counted(0)),
     };
@@ -887,7 +892,8 @@ fn a_shed_keeps_the_name_a_named_profile_is_declined_under() {
 /// admission refuses it ([`decision::ADMISSION_LIMIT`]), with the reason
 /// and the retry hint its controller's engine gave. A host answers that
 /// its caller is over a rate limit, as it does in process, and no stage
-/// of a document bears the name.
+/// of a document bears the name. The amount that the controller's engine
+/// named does not cross: the message has no field for it.
 #[test]
 fn a_shed_keeps_the_name_a_limit_refuses_a_request_under() {
     let limited = Shed {
@@ -895,6 +901,7 @@ fn a_shed_keeps_the_name_a_limit_refuses_a_request_under() {
         emptied_by: decision::ADMISSION_LIMIT,
         retry_after_secs: 7,
         wait_allowed: false,
+        amount: Some(decision::LimitAmount::Tokens),
         side: None,
         trace: trace(Survivors::counted(0)),
     };
@@ -907,6 +914,7 @@ fn a_shed_keeps_the_name_a_limit_refuses_a_request_under() {
         (read.reason, read.emptied_by, read.retry_after_secs),
         (ShedReason::FlowLimit, decision::ADMISSION_LIMIT, 7)
     );
+    assert_eq!(read.amount, None, "the wire has no field for the amount");
 }
 
 /// A shed made ahead of every profile goes out with the mark over a
@@ -928,6 +936,7 @@ fn a_shed_made_ahead_of_every_profile_names_none_over_a_link() {
         emptied_by: "not-overloaded",
         retry_after_secs: 3,
         wait_allowed: true,
+        amount: None,
         side: None,
         trace: Trace {
             profile: 0,
@@ -1171,6 +1180,7 @@ fn an_answers_encoders_are_read_in_the_keys_order() {
         emptied_by: "controller",
         retry_after_secs: 0,
         wait_allowed: false,
+        amount: None,
         side: None,
         trace: trace(Survivors::counted(0)),
     });

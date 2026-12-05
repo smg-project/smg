@@ -42,6 +42,7 @@ use crate::{
     tracking::lease::Side,
 };
 
+mod amount;
 mod drawn;
 mod enforced;
 mod trued;
@@ -119,9 +120,9 @@ fn limits_of(engine: &InProcess) -> Vec<([u64; 5], usize)> {
     let mut limits = Vec::new();
     admitted
         .expect("an admission is on")
-        .limit_counts(|admission, place, counts, counters| {
+        .limit_counts(|admission, place, counts| {
             assert_eq!((admission, place), ("batch", limits.len()));
-            limits.push((counts, counters));
+            limits.push((counts.results, counts.counters));
         });
     limits
 }
@@ -934,8 +935,8 @@ fn capped_of(engine: &InProcess) -> Vec<(String, usize, [u64; 5], usize)> {
     let mut charged = Vec::new();
     admitted
         .expect("an admission is on")
-        .limit_counts(|admission, place, counts, counters| {
-            charged.push((admission.to_owned(), place, counts, counters));
+        .limit_counts(|admission, place, counts| {
+            charged.push((admission.to_owned(), place, counts.results, counts.counters));
         });
     charged
 }
@@ -1123,8 +1124,12 @@ fn a_page_shows_what_each_limit_counted() {
     let counters = "smg_policy_admission_limit_counters";
     for row in [
         format!(r#"{requests}{{admission="batch",limit="0",result="passed"}} 1"#),
-        format!(r#"{requests}{{admission="batch",limit="0",result="refused"}} 0"#),
-        format!(r#"{requests}{{admission="batch",limit="0",result="would-refuse"}} 2"#),
+        format!(
+            r#"{requests}{{admission="batch",limit="0",result="refused",amount="requests"}} 0"#
+        ),
+        format!(
+            r#"{requests}{{admission="batch",limit="0",result="would-refuse",amount="requests"}} 2"#
+        ),
         format!(r#"{requests}{{admission="batch",limit="1",result="passed"}} 2"#),
         format!(r#"{requests}{{admission="batch",limit="1",result="no-tenant"}} 1"#),
         format!(r#"{requests}{{admission="batch",limit="1",result="past-bound"}} 0"#),

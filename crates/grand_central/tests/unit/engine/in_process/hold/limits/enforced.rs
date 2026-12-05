@@ -32,7 +32,7 @@ fn judged(engine: &InProcess) -> (u64, u64) {
     let mut counts = (0, 0);
     admitted
         .expect("an admission is on")
-        .limit_counts(|_, _, by, _| counts = (by[0], by[1]));
+        .limit_counts(|_, _, by| counts = (by.results[0], by.results[1]));
     counts
 }
 

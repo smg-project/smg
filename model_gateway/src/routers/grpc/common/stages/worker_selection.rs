@@ -20155,7 +20155,7 @@ mod tests {
         let secs = std::num::NonZeroU16::new(5);
         let refused = || PairFailure {
             role: WorkerRole::Single,
-            verdict: PlacementFailure::Refused(placement::rate_limited(secs)),
+            verdict: PlacementFailure::Refused(placement::rate_limited(secs, None)),
         };
         assert!(placement_answers(&refused()));
         assert!(!refused().is_at_capacity());

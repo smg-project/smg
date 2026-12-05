@@ -1755,6 +1755,7 @@ pub struct Shed {           // the request is refused
                                   // pair name it by the list they judged (section 8.2)
     pub retry_after_secs: u16,
     pub wait_allowed: bool,       // the host may hold the request (scale from zero)
+    pub amount: Option<LimitAmount>, // the first amount with no room, under a limit's refusal
     pub side: Option<PairSide>,   // the side of a pair the refusal is for
     pub trace: Trace,
 }

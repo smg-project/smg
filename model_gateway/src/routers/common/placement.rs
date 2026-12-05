@@ -31,9 +31,10 @@ pub(crate) use smg_grand_central::tracking::{
 };
 use smg_grand_central::{
     engine::{
-        Asked, Declined, EncodeItems, EncodeLists, InProcess, IssuedSession, LentList, MediaCounts,
-        OverlapSource, PairAdmission, PairLists, PairSide, Phase, PlaceRequest, References,
-        Refusal as EngineRefusal, RequestHold as EngineHold, Ticket, Turn, Unplaced, WorkerLists,
+        Asked, Declined, EncodeItems, EncodeLists, InProcess, IssuedSession, LentList, LimitAmount,
+        MediaCounts, OverlapSource, PairAdmission, PairLists, PairSide, Phase, PlaceRequest,
+        References, Refusal as EngineRefusal, RequestHold as EngineHold, Ticket, Turn, Unplaced,
+        WorkerLists,
     },
     policies::consistent_hashing::LentRing,
     tracking::{Placement, PlacementSide},
@@ -617,8 +618,9 @@ pub(crate) enum Unnamed {
     /// Grand Central refused the request by a typed word of its own
     /// ([`Unplaced::refusal`]), which the miss keeps whole: a limit of the
     /// policy spec in force, a full hold or a closed step, with its retry
-    /// hint.
-    Typed(EngineRefusal),
+    /// hint. Beside it stands the amount that a limit's refusal names,
+    /// which the request bears ([`SingleMiss::naming`]).
+    Typed(EngineRefusal, Option<LimitAmount>),
 }
 
 impl SingleMiss {
@@ -632,7 +634,7 @@ impl SingleMiss {
     /// miss ([`turn`]).
     fn of(unplaced: &Unplaced) -> Self {
         if let Some(refusal) = unplaced.refusal() {
-            return Self::Unnamed(Unnamed::Typed(refusal));
+            return Self::Unnamed(Unnamed::Typed(refusal, None));
         }
         match *unplaced {
             Unplaced::Refused(_) => Self::Unnamed(Unnamed::Refused),
@@ -642,6 +644,19 @@ impl SingleMiss {
                 _ => Self::Shed(emptied_by),
             },
             _ => Self::UNSAID,
+        }
+    }
+
+    /// This miss with `amount`, the amount that a limit's refusal of the
+    /// request names ([`PlaceRequest::refusal_amount`]): the engine's
+    /// answer has no field for it, so it is read off the request. A miss
+    /// that holds no typed word of the engine's stands as it is.
+    fn naming(self, amount: Option<LimitAmount>) -> Self {
+        match self {
+            Self::Unnamed(Unnamed::Typed(refusal, _)) => {
+                Self::Unnamed(Unnamed::Typed(refusal, amount))
+            }
+            miss => miss,
         }
     }
 }
@@ -829,7 +844,10 @@ fn placed_by_engine<'k, const COUNTED: bool>(
             place_named(engine, request, inputs.headers)
         };
         let placed = placed.inspect_err(|miss| RequestHold::keep(inputs.hold, engine, miss));
+        // A limit's refusal names its amount in the cell the request
+        // lends: the miss takes it while the request is at hand.
         placed_of::<COUNTED>(policies, model_id, seen, placed)
+            .map_err(|miss| miss.naming(request.refusal_amount()))
     };
     // The answer says the session id the call was issued, off the value the
     // request was lent ([`Placed::issuing`]): the route writes both on its
@@ -912,6 +930,9 @@ fn with_single_request<const REALTIME: bool, R>(
     if !inputs.tried.is_empty() {
         tried_ids(lent.workers, inputs.tried, &mut tried);
     }
+    // The cell the request lends for the amount that a limit's refusal
+    // names: the call that places the request reads it off the request.
+    let lacking = std::cell::Cell::new(None);
     let mut request = place_request(
         model_id,
         WorkerLists::Single(lent),
@@ -924,6 +945,7 @@ fn with_single_request<const REALTIME: bool, R>(
         request.demands.realtime = true;
     }
     request.ring = ring;
+    request.refusal_amount_kept = Some(&lacking);
     // The turn the request holds, where its route waited for one.
     request.ticket = inputs.hold.and_then(RequestHold::stated);
     // The value lives in the arm that lends it, and that arm hands it on
@@ -1933,8 +1955,8 @@ pub(crate) fn miss_failure(
         }
         // A typed word this gateway has no answer for is judged by the
         // pool's state below, as a miss that says nothing.
-        SingleMiss::Unnamed(Unnamed::Typed(refusal)) => {
-            if let Some(answer) = refusal_answer(refusal) {
+        SingleMiss::Unnamed(Unnamed::Typed(refusal, amount)) => {
+            if let Some(answer) = refusal_answer(refusal, amount) {
                 return PlacementFailure::Refused(answer);
             }
         }
@@ -2085,12 +2107,26 @@ pub(crate) const POLICY_RATE_LIMIT_CODE: &str = "policy_rate_limit_exceeded";
 /// marked terminal for the retry layer, which retries a 429: a limit judges
 /// a request's first decision alone, so a retry inside the gateway would
 /// pass unjudged.
-pub(crate) fn rate_limited(retry_after: Option<NonZeroU16>) -> Response {
+///
+/// `amount` is the amount that the refusal names, where the engine named
+/// one: the first that had no room for the request
+/// ([`PlaceRequest::refusal_amount`]). The message says it by the word that
+/// a limit's series labels it by, under the same status and code. A
+/// refusal that names none keeps the message as it was: one that the
+/// gateway's controller made.
+pub(crate) fn rate_limited(
+    retry_after: Option<NonZeroU16>,
+    amount: Option<LimitAmount>,
+) -> Response {
     let limited = "A rate limit of the policy spec in force refused this request";
-    spec_refusal(
-        error::too_many_requests(POLICY_RATE_LIMIT_CODE, limited),
-        retry_after,
-    )
+    let refusal = match amount {
+        Some(amount) => {
+            let said = format!("{limited}: no room in its {}", amount.as_str());
+            error::too_many_requests(POLICY_RATE_LIMIT_CODE, said)
+        }
+        None => error::too_many_requests(POLICY_RATE_LIMIT_CODE, limited),
+    };
+    spec_refusal(refusal, retry_after)
 }
 
 /// A refusal of the policy spec in force as a route sends it: `refusal`
@@ -2128,9 +2164,11 @@ pub(crate) fn hold_full(retry_after: Option<NonZeroU16>) -> Response {
 /// 429, a full hold's 429, and the shutdown's 503 where the admission step
 /// is closed. `None` for a word this gateway answers by no status of its
 /// own: its judge reads the pool's state, as for a shed it has no word of.
-fn refusal_answer(refusal: EngineRefusal) -> Option<Response> {
+/// `amount` is the amount that a limit's refusal names, as the request
+/// bears it: a limit's 429 says it ([`rate_limited`]).
+fn refusal_answer(refusal: EngineRefusal, amount: Option<LimitAmount>) -> Option<Response> {
     match refusal {
-        EngineRefusal::Limit { retry_after } => Some(rate_limited(retry_after)),
+        EngineRefusal::Limit { retry_after } => Some(rate_limited(retry_after, amount)),
         EngineRefusal::Full { retry_after } => Some(hold_full(retry_after)),
         EngineRefusal::Closed { retry_after } => Some(spec_refusal(shutting_down(), retry_after)),
         _ => None,
@@ -3423,6 +3461,9 @@ fn with_pair_request<'e, R>(
     tried_ids(decode.workers, inputs.tried, &mut decodes_tried);
     tried.append(&mut decodes_tried);
     let ring;
+    // The cell of a limit's refusal, as a single request lends one
+    // ([`with_single_request`]).
+    let lacking = std::cell::Cell::new(None);
     let mut request = match encode {
         None => {
             // A pair alone is decided in its prefill and decode phases.
@@ -3462,6 +3503,7 @@ fn with_pair_request<'e, R>(
         }
     };
     request.ring = ring.lent();
+    request.refusal_amount_kept = Some(&lacking);
     request.attempt = u8::try_from(inputs.tried.len().div_ceil(2)).unwrap_or(u8::MAX);
     request.decode_again = true;
     // An ask made again at this attempt says so: the engine then judges
@@ -3657,6 +3699,9 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
         .as_ref()
         .and_then(|_| cache_trace::observe(&pairs.decode_pool));
     let headers = inputs.headers;
+    // The amount that a limit's refusal of the request names: the ask
+    // below reads it off the request, which the refusal's answer outlives.
+    let mut lacking = None;
     let placed = with_pair_request(
         engine,
         registry,
@@ -3685,8 +3730,10 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                 Some(asked) => engine.place_by(request, Some(*asked.0)).0,
                 None => place_named(engine, request, headers),
             };
-            let answered =
-                answered.inspect_err(|miss| RequestHold::keep(inputs.hold, engine, miss));
+            let answered = answered.inspect_err(|miss| {
+                RequestHold::keep(inputs.hold, engine, miss);
+                lacking = request.refusal_amount();
+            });
             let placement = answered?;
             Ok({
                 let labels = (
@@ -3746,7 +3793,8 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
             }
             // A refusal by the engine's typed word, a limit of the spec:
             // no side's either, and judged from no pool.
-            if let Some(answer) = refused.refusal().and_then(refusal_answer) {
+            let typed = refused.refusal();
+            if let Some(answer) = typed.and_then(|refusal| refusal_answer(refusal, lacking)) {
                 return Err(fail(WorkerRole::Single, PlacementFailure::Refused(answer)));
             }
             // The spec's own verdict, judged from no pool: the pair's
@@ -3775,6 +3823,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                 wire,
                 &inputs,
                 &unplaced,
+                lacking,
                 prefill_seen,
                 decode_seen,
             ));
@@ -3829,12 +3878,14 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
 /// prefills all at their admission limit: what [`pair_by_engine`] answers
 /// behind the engine's refusal, with the one row the refusal leaves in a
 /// traced request's decision record. A function of its own, cold and never
-/// inlined: a placed pair's path holds none of its values.
+/// inlined: a placed pair's path holds none of its values. `lacking` is the
+/// amount that a limit's refusal of the pair names, as its request bears
+/// it: the limit's 429 says it.
 #[cold]
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "the pair placement's own arguments, the engine's refusal and the two lists as they stood"
+    reason = "the pair placement's own arguments, the engine's refusal with its amount and the two lists as they stood"
 )]
 fn pair_unplaced(
     registry: &WorkerRegistry,
@@ -3844,6 +3895,7 @@ fn pair_unplaced(
     wire: Option<WireConstraint>,
     inputs: &PlacementInputs<'_>,
     unplaced: &Unplaced,
+    lacking: Option<LimitAmount>,
     prefill_seen: Option<cache_trace::Observed>,
     decode_seen: Option<cache_trace::Observed>,
 ) -> Box<PairFailure> {
@@ -3871,7 +3923,8 @@ fn pair_unplaced(
     };
     // A refusal by the engine's typed word names no side: the spec's
     // verdict on the pair's whole, judged from no pool.
-    if let Some(answer) = unplaced.refusal().and_then(refusal_answer) {
+    let typed = unplaced.refusal();
+    if let Some(answer) = typed.and_then(|refusal| refusal_answer(refusal, lacking)) {
         return fail(WorkerRole::Single, PlacementFailure::Refused(answer));
     }
     match unplaced.declined() {

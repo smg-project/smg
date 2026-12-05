@@ -2,6 +2,7 @@ use std::{mem::size_of, thread};
 
 use super::*;
 
+mod amounts;
 mod enforced;
 mod trued;
 
@@ -32,15 +33,22 @@ fn slots_of(capacity: usize) -> usize {
 }
 
 impl Limit {
+    /// What the limit counted by the series' five results, and the
+    /// counters it holds.
+    fn tally(&self) -> ([u64; 5], usize) {
+        let counts = self.read();
+        (counts.results, counts.counters)
+    }
+
     /// What the limit counted under the series' word `result`.
     fn counted(&self, result: &str) -> u64 {
         let at = RESULTS.iter().position(|word| *word == result);
-        self.read().0[at.expect("a word the series names")]
+        self.read().results[at.expect("a word the series names")]
     }
 
     /// How many counters the limit holds.
     fn held(&self) -> usize {
-        self.read().1
+        self.read().counters
     }
 
     /// How many of `asks` requests of no token the limit charges at `now`,
@@ -84,7 +92,7 @@ fn a_counter_starts_full_and_a_charge_takes_from_it() {
         "the fourth finds no room"
     );
     assert_eq!(
-        limit.read(),
+        limit.tally(),
         ([3, 0, 1, 0, 0], 1),
         "three passed, one would be refused, in one counter"
     );
@@ -321,7 +329,7 @@ fn many_threads_never_take_more_than_the_budget_of_a_limit_by_admission() {
             });
         }
     });
-    assert_eq!(limit.read().0, [500, 0, 7_500, 0, 0]);
+    assert_eq!(limit.tally().0, [500, 0, 7_500, 0, 0]);
 }
 
 #[test]
