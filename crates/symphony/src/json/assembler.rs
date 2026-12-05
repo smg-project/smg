@@ -30,6 +30,12 @@ use crate::{
 /// at most as long as the larger of this and what the object then holds ([`Assembler::feed`]).
 const FIRST_PIECE: usize = 1024;
 
+/// The room an object's text takes once the first short delta that holds bytes leaves it open (an
+/// empty one takes none): a call object of a usual length then grows in place, where doubling
+/// from eight bytes copied it up to five times on the way. A delta that holds the whole object
+/// takes its own length, as before.
+const FIRST_ROOM: usize = 256;
+
 /// The events of one tool call, from the bytes of its object.
 #[derive(Clone, Debug)]
 pub struct Assembler {
@@ -156,8 +162,15 @@ impl Assembler {
         let before = self.text.len();
         let mut fed = bytes.len();
         if bytes.len() <= FIRST_PIECE {
+            let first = self.text.capacity() == 0 && !bytes.is_empty();
             self.text.push_str(bytes);
             self.scanner.advance(&self.text);
+            if first && self.scanner.found().close.is_none() {
+                // The first delta that holds bytes left the object open: the rest of a usual
+                // object then fits.
+                self.text
+                    .reserve(FIRST_ROOM.saturating_sub(self.text.len()));
+            }
         } else {
             // A long delta goes in a piece at a time, each at most as long as the larger of
             // `FIRST_PIECE` and what the object holds, until the object closes: what stands
@@ -1274,6 +1287,66 @@ mod tests {
             );
             assert_eq!(sources(&events), text, "{text:?}");
         }
+    }
+
+    /// The first short delta takes room for an object of a usual length at once, so the pieces of
+    /// such an object take no new room and its text is never copied to a larger one.
+    #[test]
+    fn the_first_short_delta_takes_room_for_a_usual_object_at_once() {
+        assert!(CALL.len() <= FIRST_ROOM);
+        let mut assembler = Assembler::new(0, "call_0");
+        let mut out = Events::new();
+        let mut room = None;
+        for piece in CALL.as_bytes().chunks(8) {
+            let piece = std::str::from_utf8(piece).expect("the call is ASCII");
+            assert_eq!(assembler.feed(piece, &mut out), piece.len());
+            let now = assembler.text.capacity();
+            assert!(now >= FIRST_ROOM, "{now} bytes of room after {piece:?}");
+            let first = *room.get_or_insert(now);
+            assert_eq!(first, now, "the text took new room at {piece:?}");
+        }
+        assert!(assembler.done());
+        assert_eq!(sources(out.as_slice()), CALL);
+        let mut whole = Assembler::new(0, "call_0");
+        assert_eq!(whole.feed(CALL, &mut Events::new()), CALL.len());
+        assert!(
+            whole.text.capacity() < FIRST_ROOM,
+            "a whole object took more than its length"
+        );
+    }
+
+    /// An empty first piece (where the marker of a named call ends a delta) takes no room: an
+    /// object whole in the next delta takes its own length, and one in short pieces the first room.
+    #[test]
+    fn an_empty_first_piece_takes_no_room() {
+        let long = format!(
+            r#"{{"name": "f", "arguments": {{"q": "{}"}}}}"#,
+            "x".repeat(FIRST_ROOM)
+        );
+        let mut whole = Assembler::new(0, "call_0");
+        assert_eq!(whole.feed("", &mut Events::new()), 0);
+        assert_eq!(whole.text.capacity(), 0, "an empty piece took room");
+        assert_eq!(whole.feed(&long, &mut Events::new()), long.len());
+        assert!(whole.done());
+        assert_eq!(
+            whole.text.capacity(),
+            long.len(),
+            "a whole object took more than its length"
+        );
+        let mut pieces = Assembler::new(0, "call_0");
+        assert_eq!(pieces.feed("", &mut Events::new()), 0);
+        let mut out = Events::new();
+        for piece in CALL.as_bytes().chunks(8) {
+            let piece = std::str::from_utf8(piece).expect("the call is ASCII");
+            assert_eq!(pieces.feed(piece, &mut out), piece.len());
+            assert_eq!(
+                pieces.text.capacity(),
+                FIRST_ROOM,
+                "the room after {piece:?}"
+            );
+        }
+        assert!(pieces.done());
+        assert_eq!(sources(out.as_slice()), CALL);
     }
 
     #[test]
