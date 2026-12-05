@@ -70,23 +70,29 @@ The stage's `source` setting chooses between them:
 |---|---|
 | `index` | The cache events alone. |
 | `predictor` | The record of sent prefixes alone. |
-| `merged` (the default) | Both; the next table says which one a request reads. |
+| `merged` (the default) | Both; the next table says what a request reads. |
 
-Under `merged` and a `tree` index, a request that is not one side of a [prefill-decode pair](policy-spec.md#prefill-and-decode) reads one of the two:
+Under `merged` and a `tree` index, a request that is not one side of a [prefill-decode pair](policy-spec.md#prefill-and-decode) reads what this table says:
 
 | The request | The model's index of cache events | What the stage reads |
 |---|---|---|
 | Has token ids | Holds at least one block | The cache events alone: a worker with no block in the index matches nothing. |
-| Has token ids | Holds no block | The record of sent prefixes. |
-| Has only its text | Either | The record of sent prefixes. |
+| Has token ids | Holds no block | A tree of the prompts sent, kept by the program that runs Grand Central; with no such tree, no holder. |
+| Has only its text | Either | A tree of the prompts sent, kept the same way; with no such tree, no holder. |
 
 Cache events are blocks of tokens, so a request that has only its text is never matched against them.
-For the last two rows, an SMG gateway under this preset matches a request in its own trees of the prompts it sent, in place of Grand Central's record.
-A standalone service does the same in a tree of its own: for the second row, and for the third only while the index holds no block.
+Under this preset an SMG gateway keeps two such trees, one of token ids and one of text.
+A standalone service keeps one tree for both kinds of request, and the stage reads it only while the index holds no block.
+While the index holds a block, a request with only its text has no holder at such a service.
 [The `index` block](#the-index-block) bounds those trees.
 
-For one side of such a pair, the first row applies to each worker separately.
+The exception is a profile with a [plugin](policy-spec.md#plugins)'s stage: it reads no such tree, and for the last two rows it reads the record of sent prefixes.
+
+For one side of such a pair, the stage decides worker by worker.
 A worker with blocks in the index is matched by its cache events, and any other worker by the record of prefixes sent to it.
+A side's request with only its text is matched by that record for every worker.
+An SMG gateway also keeps a tree of the prompts sent to each side's workers, and a standalone service keeps none.
+While the index holds no block, the gateway matches a side's request that has token ids in that tree alone, and the service by the record.
 
 Under a `hash` index and this preset, an SMG gateway finds the holders of a request outside a pair in its own map of where earlier prompts were sent.
 It reads no cache events for such a request, and [Index](policy-spec.md#index) has the map's rules.
@@ -95,8 +101,8 @@ With an `accounting_ttl_ms` above zero, a request of the table's first row reads
 The setting has no effect under a `hash` index, or under another `source`.
 
 Only gRPC workers send cache events.
-An SMG gateway asks its gRPC workers for them where the running spec reads cache events.
-A standalone service follows the same rule for a worker that it discovered itself, and asks a registered worker where its registration asks for them.
+An SMG gateway asks a gRPC worker for them where the running spec reads cache events for requests of that worker's model and role.
+A standalone service follows the same rule for a worker that it discovered itself, and asks a registered worker where its [`RegisterWorker`](service.md#the-calls) call sets `WorkerSpec.signals.events`.
 [`prefix-affinity`](stages.md#prefix-affinity) has the stage's full rules.
 
 ### `prefix-affinity`'s settings
@@ -109,9 +115,9 @@ A standalone service follows the same rule for a worker that it discovered itsel
 | `source` | `merged` | As in the table above. |
 | `accounting_ttl_ms` | 0: off | A sent prefix counts for its worker for this many milliseconds, before the worker reports it. |
 | `spill.rel` | 1.5 | The first spill bound: this multiple of the workers' mean of requests in flight. |
-| `spill.abs` | 64 requests | The cap of the second bound's margin, which is twice the mean's square root and 4 at the least. |
+| `spill.abs` | 64 requests | The cap of the second bound's margin, which is twice the mean's square root, rounded up, and 4 at the least. |
 | `spill.prefix_margin_tokens` | 0 | Raises a holder's margin to one request for every N tokens of its match, N being this setting, under the same cap; at 0 the match is not counted. |
-| `spill.uncached_credit` | `false` | With `true`, a request sent to a holder adds only the part of its prompt outside the match to the sent tokens that `least-load` reads. |
+| `spill.uncached_credit` | `false` | With `true`, a send to a holder counts only its prompt's part outside the match, for `least-load`, the `sent.` terms of `least-cost` and `has-room`, and a stage its host [registers](extending.md#register-a-rust-stage). |
 
 A holder stops being preferred where its requests in flight pass both spill bounds: `spill.rel` times the mean, and the mean plus the margin.
 At a mean of 16 requests in flight both bounds are 24: 1.5 times 16, and 16 plus a margin of 8.
@@ -123,7 +129,7 @@ So a prompt of 5,000 tokens with 4,500 of them matched counts as 1,024 tokens, n
 
 The random pick under `temperature` uses the worker's id and the decision's seed, a number that an SMG gateway draws anew for each decision.
 So the same request sent again can get another pick.
-Only a decision that is run again with its own seed, over the same workers, repeats its pick.
+A kept [decision record](watch-it.md#read-one-decision) states the seed as `decision.trace.seed`: a program that calls Grand Central itself with that seed, over the same workers, gets the same pick.
 `decay` leaves a holder with no load report alone.
 Each request sent starts the `accounting_ttl_ms` time again.
 
@@ -234,6 +240,8 @@ bindings:
 
 A request with a value in `x-smg-target-worker` goes to one worker only: the worker at that position among the workers that can take the request, counted from 0.
 Where the value is not a number, or is past the last such worker, the request is refused under `target-worker`.
+Where no worker at all can take the request, it is placed as one that names no worker and carries no key.
+A value with a byte other than a tab or printable ASCII names no worker, and its request is placed as one with no such header.
 
 A request with no such header is placed by its `x-smg-routing-key` header.
 With no routing key, the ring uses the client's key: `x-forwarded-for`, or `cookie` where that is absent.
@@ -260,7 +268,7 @@ profiles:
 | Field | Meaning | Default |
 |---|---|---|
 | `kind` | `tree` or `hash`. | `tree` |
-| `max_size` | The size bound of a tree: tokens, or characters for a tree of text. | 67108864 |
+| `max_size` | The size bound of a tree, summed over its workers: tokens, or for text the characters plus 1024 a node. | 67108864 |
 | `sweep_s` | The seconds between two sweeps, which trim the index. | 120 |
 | `ttl_s` | Under `hash`, the seconds an entry lives. | 180 |
 
