@@ -182,6 +182,14 @@
 //!   and hears the dispatch and the end of an earlier lease and each
 //!   membership change: the line reads each earlier send until it
 //!   ends, and under a time limit of that count to the limit.
+//!   A count that the left one stood beside comes along while a rank
+//!   of it holds a send in flight, and stays behind where none does. A
+//!   send decided two such pushes back and sent behind the second then
+//!   counts in no row a line reads: the use reads low by it until that
+//!   send ends. Both pushes fall inside one lease's wait for its send
+//!   there: the five seconds a lease has for its dispatch, and at the
+//!   most the two minutes a host gives a prepared input's handoff. A
+//!   waiting ticket holds no lease, and its wait spans none.
 //!   No count is left behind at a first line, where another profile of
 //!   the next document keeps the settings before, and for a second
 //!   copy where one count is left. There a line starts empty at the

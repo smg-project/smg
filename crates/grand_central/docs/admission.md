@@ -344,14 +344,30 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
   One is decided ahead of the report's sample and sent behind it.
   The other is sent behind it and ends ahead of the report's first read.
 
-- **A push can start a line with no send** where the spec before stated no line, or kept its tally under another `sent_ttl_ms` or `sent_report_delay_ms`.
-  The line then reads no send decided ahead of the push: it reads low.
+- **A push that changes a tally's `sent_report_delay_ms`, or lifts its `sent_ttl_ms`, keeps a line's earlier sends.**
+  Where both specs state a line, the line reads each on the tally before, until that send ends.
+  Under a lifted `sent_ttl_ms` it reads each to that limit.
 
-- **That lasts until those sends end, or to their worker's next report.**
+- **The tally before takes what belongs to those sends.**
+  A send decided ahead of the push and sent behind it counts there, as the earlier sends do.
+  A send told across the push's end is read there too.
+  A membership change takes a worker's earlier sends out of it.
+
+- **Two such pushes between one request's decision and its send can lose that send.**
+  It counts on no tally, where the first tally held no send in flight at the second push.
+  The line reads low by that request until its end.
+
+- **A push can still start a line with no send**, in three places.
+  The spec before stated no line.
+  Another profile of the next spec keeps the tally's settings.
+  Or the next spec has two new tallies and the push leaves one behind: the second starts so.
+
+- **Such a line reads low by each send decided ahead of the push**, until that send ends or to its worker's next report.
   The report is one sampled at least `sent_report_delay_ms` behind the oldest of them.
   Until then an `enforce` line can admit up to its limit beside them.
 
-- **From that report on**, each of those sends that it does not state counts again, past its own end, until a later report states it.
+- **From that report on**, each earlier send that it does not state counts again, past its own end, until a later report states it.
+  A line that kept its earlier sends reads high so too, and a send in flight then counts twice.
 
 - **Under `sent_ttl_ms` a push leaves a line's sends as they stand.**
   Such a tally takes no end, and reads none of its sends as ended at a push.
@@ -1323,7 +1339,7 @@ Log lines come at an edge, and none at a request:
 | The controller is late, gone or replaced. | Only the controller places a held band. The gateway holds such a request and asks again. Other bands are placed as today. |
 | A turn is never taken up. | Its bound is a lease's dispatch deadline. Then the ticket ends and its booking is freed. |
 | A spec is pushed while tickets wait. | [A ticket's life](#a-tickets-life) says each case. A push that ends a hold releases what it held, at once. |
-| A push states the first line, or changes its tally's `sent_ttl_ms` or `sent_report_delay_ms`, while sends run. | The line can start with no send. Under `enforce` it can then admit up to its limit beside those sends, until they end or their worker reports. |
+| A push states the first line while sends run, or changes a tally's settings where another profile keeps them or two new tallies follow one. | The line can start with no send. Under `enforce` it can then admit up to its limit beside those sends, until they end or their worker reports. |
 | A proxy ahead of the gateway ends an idle request. | It ends a held one too: no byte moves while a ticket waits. Keep `queue_timeout_ms` under that proxy's idle time. |
 | The estimate reads low: the pick holds less than the deepest holder. | The send counts by what the picked worker holds. A burst can pass by the difference, the whole prompts at most. |
 | A warm long turn lies past the read depth. | It reads as nearly whole. A line holds it longer than it must, and a match sends it to the pool for cold work. Raise `view.max_block_hashes`. |
