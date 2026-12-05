@@ -768,8 +768,8 @@ impl L1Cache {
                 }
             };
         // Each segment is encoded by itself, so the order they are encoded in
-        // changes no id: where the plain encoder would take the pool for the
-        // text (its rule: the size, and a pool of more than one thread) the
+        // changes no id: where the text is long enough for the pool
+        // (`worth_the_pool`: the size, and a pool of more than one thread) the
         // segments are encoded on the pool and joined in order. One after
         // the other a miss encodes a long conversation on one thread,
         // whatever the pool.
@@ -781,13 +781,15 @@ impl L1Cache {
             // Gathered in order first, so that the first segment that fails
             // is the error returned, as in the loop. Every segment is encoded
             // before an error is looked at: unlike the loop, a failure saves
-            // none of the work on the segments behind it.
+            // none of the work on the segments behind it. The segments are
+            // one caller's texts (`NativeEncoder::as_one_call`): a long one
+            // has the pool as a text alone has it, whatever its neighbours.
             let segments = seeds
                 .par_iter()
                 .enumerate()
                 .map(|(at, seed)| {
                     let mut ids = Vec::new();
-                    segment_into(at, seed, &mut ids).map(|()| ids)
+                    NativeEncoder::as_one_call(|| segment_into(at, seed, &mut ids)).map(|()| ids)
                 })
                 .collect::<Vec<_>>()
                 .into_iter()
@@ -1009,7 +1011,7 @@ pub struct L1CacheStats {
 mod tests {
     use super::{
         super::test_encoders::{SplittingEncoder, Tail},
-        SpecialTokenBoundaries, SpecialTokenFrame, ENTRY_OVERHEAD,
+        NativeEncoder, SpecialTokenBoundaries, SpecialTokenFrame, ENTRY_OVERHEAD,
     };
     use crate::*;
 
@@ -2028,6 +2030,86 @@ mod tests {
                 "opposite flag must not collide with populated entries"
             );
         }
+    }
+
+    /// An encoder that notes, of every text it is handed, the length and
+    /// whether its thread encodes it as one of the texts of one call
+    /// (`NativeEncoder::as_one_call`); the ids are [`bos_tokenizer`]'s.
+    struct MarkNoting {
+        ids: SplittingEncoder,
+        noted: std::sync::Mutex<Vec<(usize, bool)>>,
+    }
+
+    impl Encoder for MarkNoting {
+        fn encode(&self, input: &str, add_special_tokens: bool) -> Result<Encoding> {
+            self.noted
+                .lock()
+                .unwrap()
+                .push((input.len(), NativeEncoder::one_of_a_call()));
+            self.ids.encode(input, add_special_tokens)
+        }
+
+        fn encode_batch(&self, inputs: &[&str], add_special_tokens: bool) -> Result<Vec<Encoding>> {
+            inputs
+                .iter()
+                .map(|i| self.encode(i, add_special_tokens))
+                .collect()
+        }
+    }
+
+    /// A miss whose segments the pool takes hands each of them to the
+    /// encoder as one of the texts of one call
+    /// (`NativeEncoder::as_one_call`): the encoder finds the mark set in
+    /// every segment, whichever thread of the pool encodes it. The rest
+    /// behind the last boundary is encoded behind them by the calling
+    /// thread, a thread of the same pool: it finds the mark clear, and so
+    /// does the caller once the miss is back.
+    #[test]
+    fn a_miss_on_the_pool_encodes_every_segment_as_a_text_of_one_call() {
+        const END: &str = "<|im_end|>";
+        let tokenizer = MarkNoting {
+            ids: bos_tokenizer(),
+            noted: std::sync::Mutex::new(Vec::new()),
+        };
+        // Two boundaries with 70 KiB in front of the last, which the pool
+        // may take (`NativeEncoder::worth_the_pool`); three lengths, so that
+        // the notes tell the texts apart.
+        let first = "a".repeat(40 << 10);
+        let second = "b".repeat(30 << 10);
+        let rest = "c".repeat(1 << 10);
+        let input = format!("{first}{END}{second}{END}{rest}");
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .expect("pool");
+        pool.install(|| {
+            L1Cache::new(1 << 20)
+                .populate_and_encode(&input, &tokenizer, &[END], false)
+                .unwrap();
+            assert!(
+                !NativeEncoder::one_of_a_call(),
+                "the caller behind the miss"
+            );
+        });
+        let noted = tokenizer.noted.into_inner().unwrap();
+        let marks_at = |length: usize| -> Vec<bool> {
+            noted
+                .iter()
+                .filter(|&&(noted_length, _)| noted_length == length)
+                .map(|&(_, mark)| mark)
+                .collect()
+        };
+        assert_eq!(
+            marks_at(first.len() + END.len()),
+            [true],
+            "the first segment"
+        );
+        assert_eq!(
+            marks_at(END.len() + second.len() + END.len()),
+            [true],
+            "the second segment, behind the token that ends the first"
+        );
+        assert_eq!(marks_at(END.len() + rest.len()), [false], "the rest");
     }
 
     /// Cold admission copies a linear token payload without relying on eviction.
