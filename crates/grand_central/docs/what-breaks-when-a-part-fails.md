@@ -9,14 +9,14 @@ Read [Run the service](service.md) first for the controller's parts.
 | What fails | What happens to requests | What to do |
 |---|---|---|
 | The controller does not answer in 5 ms | Each gateway decides by itself, under the spec the controller last sent it. | Nothing at once; on each gateway watch the share of `smg_worker_selection_total` under `policy="controller"`, and alarm on the controller's `/readiness`. |
-| The controller does not answer a low-priority request that waits for busy workers | The request keeps waiting at its gateway, which asks the controller again while the wait lasts; for workers reached over gRPC, an unanswered wait ends after `--queue-timeout-secs`. | For those workers, keep `queue_timeout_ms` under `--queue-timeout-secs`, 60 seconds by default: [A held request](#a-held-request) has the rules. |
+| The controller does not answer a low-priority request that waits for busy workers | The request keeps waiting at its gateway, which asks the controller again while the wait lasts; for workers reached over gRPC, an unanswered ask ends the request after `--queue-timeout-secs`. | For those workers, keep `queue_timeout_ms` under `--queue-timeout-secs`, 60 seconds by default: [A held request](#a-held-request) has the rules. |
 | The controller restarts | Gateways decide most requests by themselves for up to 120 seconds, while it relearns its workers; the first to reach it can get 503. | Register again each worker that a call registered; discovered workers return by themselves. |
 | The leader changes | A standby controller takes over, and restores the requests in flight and sticky sessions that each gateway tells it. | Run a second controller as a standby on the same lease (`--lease-file` or `--lease-name`). Have it copy the leader's worker list: [The leader changes](#the-leader-changes) has the rules. |
 | A gateway's stream of decisions ends | The gateway decides each unanswered request by itself; a held request asks again. | Nothing: a pick that the gateway never read leaves its worker after 5 seconds. |
 | A gateway stops | After 5 seconds the controller frees each worker chosen for a request never sent; a crashed gateway's requests in flight stay counted for 10 to 20 seconds. | Shut gateways down gracefully, so that requests in flight finish first. |
 | A worker fails | The controller's circuit breaker for that worker opens, and the `healthy` filter keeps it out. | Fix the worker; the controller tries it again after 30 seconds. |
 | Every worker is filtered out | A `single` binding tries again, and lets in workers that are over their load thresholds. | Set the binding's `overload.shed_when_all_vetoed` to refuse instead. |
-| The load reports stop | With `view.max_report_age_ms` set, load scorers fall back to counts of requests in flight; without it, the last report counts at any age. | Set `view.max_report_age_ms`. |
+| The load reports stop | With `view.max_report_age_ms` set, each load stage treats a worker whose report is older as unreported ([Old reports](route-by-load.md#old-reports)); without it, the last report counts at any age. | Set `view.max_report_age_ms`. |
 | The load reports stop, under an admission | An admission in `enforce` makes its low-priority requests wait once no worker has a fresh report. | Alarm when `smg_policy_admission_line_workers` reads 0. |
 | A plugin fails | Its stage keeps its workers, or refuses the request, as the plugin's `failure` setting says. | Choose `open` or `closed` for each plugin. |
 | A new spec is refused | The old spec keeps running; a gateway that is starting does not start. | Read the refusal's field path, and fix it. |
@@ -126,10 +126,10 @@ The controller tells the gateway when a request's turn has come, and the gateway
 
 | What happens | What the gateway does |
 |---|---|
-| The controller does not answer in time for a request that has a ticket | The request keeps its ticket, and the gateway asks again while the ticket's wait lasts. |
-| The controller does not answer in time for a new request in a band that the gateway's own spec covers by a hold | The request waits on a ticket of the gateway's own, and the gateway asks again. |
+| The controller does not answer in time, or is not connected, for a request that has a ticket | The request keeps its ticket, and the gateway asks again while the ticket's wait lasts. |
+| The controller does not answer in time, or is not connected, for a new request in a band that the gateway's own spec covers by a hold | The request waits on a ticket of the gateway's own, and the gateway asks again. |
 | The controller answers `Busy` | The gateway keeps a held request waiting, and asks again. |
-| The gateway cannot ask the controller, at this try or the next | It drops the ticket, and decides the request by itself. |
+| Asking again would not help: for example, the controller's version cannot read a part of the request, or the gateway cannot read the controller's answer | It drops the ticket, and decides the request by itself. |
 | The ticket's wait runs out | The request gets 429 with the code `policy_hold_timeout`, and a `Retry-After` header. |
 | The hold is full | The next request that would wait gets 429 with the code `policy_hold_full`. |
 
