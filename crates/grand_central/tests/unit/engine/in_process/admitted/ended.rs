@@ -18,7 +18,9 @@ use smg_worker::{
 
 use super::{admitting, applied, counted, hosted, lines_of, paired, pool, request, side, stock};
 use crate::{
-    document::spec::{Admission, AppliedSpec, BindingAdmission, FilterSpec, PolicySpec},
+    document::spec::{
+        Admission, AppliedSpec, BindingAdmission, FilterSpec, PolicySpec, ScoreSpec, ScoreStage,
+    },
     engine::{
         decision::Target,
         in_process::{
@@ -648,21 +650,25 @@ fn an_end_of_a_send_to_a_worker_that_left_takes_nothing_where_it_stands_again() 
 /// profile sets the time limit and the report delay given, with one
 /// line of this host's sends alone.
 fn counting(number: u64, ttl_ms: Option<u32>, delay_ms: Option<u32>) -> PolicySpec {
+    admitting(under(ttl_ms, delay_ms), number, sends_alone(100))
+}
+
+/// The stock `least_load` whose profile sets the time limit and the
+/// report delay given on its count of sends, with no admission.
+fn under(ttl_ms: Option<u32>, delay_ms: Option<u32>) -> PolicySpec {
     let mut document = stock("least_load");
     let profile = document.profiles.get_mut("least_load");
     let profile = profile.expect("the preset's profile");
     (profile.sent_ttl_ms, profile.sent_report_delay_ms) = (ttl_ms, delay_ms);
-    admitting(document, number, sends_alone(100))
+    document
 }
 
-/// A push under other settings of the count copies each row, and the
-/// copy takes ends from the next document's leases alone: it reads each
-/// send it holds as ended. The line goes on reading the earlier sends on
-/// the count that stood, which the push leaves behind. So a send in
-/// flight at the push counts until its end, and one that had ended
-/// counts no more.
+/// A push under another report delay of a line's count, under no time
+/// limit: the count that stood goes on, and the count built for the next
+/// document reads its rows by the next delay. So a send in flight at the
+/// push counts until its end, and one that had ended counts no more.
 #[test]
-fn a_push_under_other_settings_reads_each_earlier_send_until_its_end() {
+fn a_push_under_another_report_delay_reads_each_earlier_send_until_its_end() {
     let engine = hosted(&counting(1, None, None));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -690,12 +696,11 @@ fn a_push_under_other_settings_reads_each_earlier_send_until_its_end() {
     assert_eq!(lines_of(engine), [(0.0, 200.0, 2)]);
 }
 
-/// Two such pushes, each under other settings again. The first count
-/// stood beside the second, and comes along beside the third while it
-/// holds a send in flight: the line reads a send of each earlier
-/// document until that send ends, on the count that took it.
+/// Two such pushes, each under another delay again: the one count goes
+/// on across both, and the line reads a send of each earlier document
+/// until that send ends.
 #[test]
-fn a_second_push_under_other_settings_reads_each_earlier_documents_sends() {
+fn a_second_push_under_another_report_delay_reads_each_earlier_documents_sends() {
     let engine = hosted(&counting(1, None, None));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -715,12 +720,11 @@ fn a_second_push_under_other_settings_reads_each_earlier_documents_sends() {
     assert_eq!(lines_of(engine), [(0.0, 200.0, 2)], "the second one's end");
 }
 
-/// A send decided two such pushes back and sent behind the second. Of
-/// the counts beside the third, the one that took ends under the send's
-/// own document takes it: the first, which a send in flight kept in the
-/// list. The send counts there, and its end takes it out there.
+/// A send decided two such pushes back and sent behind the second: the
+/// one count takes it as it takes a send of the document in force, and
+/// its end takes it out.
 #[test]
-fn a_send_decided_two_pushes_back_counts_and_ends_on_its_own_documents_count() {
+fn a_send_decided_two_pushes_back_counts_and_ends_on_the_one_count() {
     let engine = hosted(&counting(1, None, None));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -734,7 +738,7 @@ fn a_send_decided_two_pushes_back_counts_and_ends_on_its_own_documents_count() {
     asked(engine, &members);
     early.sent(Side::Single);
     swept(engine);
-    assert_eq!(lines_of(engine), [(3.0, 200.0, 2)], "it counts beside two");
+    assert_eq!(lines_of(engine), [(3.0, 200.0, 2)], "it counts, with two");
     drop(early);
     swept(engine);
     assert_eq!(
@@ -747,18 +751,18 @@ fn a_send_decided_two_pushes_back_counts_and_ends_on_its_own_documents_count() {
     assert_eq!(
         lines_of(engine),
         [(1.0, 200.0, 2)],
-        "of its own count alone"
+        "the first document's send ended"
     );
     drop(second);
     swept(engine);
     assert_eq!(lines_of(engine), [(0.0, 200.0, 2)]);
 }
 
-/// A membership change reaches the count that stood. A worker's send is
-/// in flight at a push under other settings, and the worker leaves and
-/// returns. Its row leaves the count that stood too, and takes the send
-/// with it: the line reads nothing of the worker behind its return, and
-/// the send's end takes nothing.
+/// A membership change reaches the count that goes on. A worker's send
+/// is in flight at a push under another delay, and the worker leaves and
+/// returns. Its row leaves the count, and takes the send with it: the
+/// line reads nothing of the worker behind its return, and the send's
+/// end takes nothing.
 #[test]
 fn a_worker_that_leaves_behind_such_a_push_takes_its_earlier_sends_with_it() {
     let engine = hosted(&counting(1, None, None));
@@ -781,9 +785,9 @@ fn a_worker_that_leaves_behind_such_a_push_takes_its_earlier_sends_with_it() {
 }
 
 /// Where another profile of the next document keeps the settings the
-/// count stood under, the push leaves no count behind: the next engine
-/// goes on telling that count each new send. The copy stands beside
-/// none, and its line starts with no send, as it did.
+/// count stood under, the push leaves no count behind: that profile
+/// reads the standing count on. The line's count takes a copy and reads
+/// it as ended, so its line starts with no send.
 #[test]
 fn a_push_that_keeps_the_count_for_another_profile_starts_the_line_with_no_send() {
     let engine = hosted(&counting(1, None, None));
@@ -803,13 +807,250 @@ fn a_push_that_keeps_the_count_for_another_profile_starts_the_line_with_no_send(
     assert_eq!(lines_of(engine), [(0.0, 200.0, 2)]);
 }
 
-/// A push that lifts a count's time limit copies the sends of a count
-/// that took no end: which of them ended is known to nobody. The line
-/// goes on reading them on the count that stood, each to that count's
-/// time limit as it read them ahead of the push, and reads the sends
-/// since by their ends.
+/// A line stated again behind a document that states none. No end
+/// reaches a count under that document, so the line's return reads each
+/// send the count holds as ended: a send that ended meanwhile is read by
+/// no line, on no count.
 #[test]
-fn a_push_that_lifts_a_time_limit_reads_each_earlier_send_to_that_limit() {
+fn a_line_stated_again_behind_a_document_with_none_reads_no_send_that_ended_meanwhile() {
+    let engine = hosted(&counting(1, None, None));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let early = sent(engine, &members, 0);
+    let next = applied(&counting(2, None, Some(60_000)));
+    engine.apply(next).expect("a number above the standing one");
+    asked(engine, &members);
+    assert_eq!(lines_of(engine), [(1.0, 200.0, 2)], "the send in flight");
+    let mut plain = under(None, Some(60_000));
+    plain.generation = 3;
+    let next = applied(&plain);
+    engine.apply(next).expect("a number above the standing one");
+    drop(early);
+    let next = applied(&counting(4, None, Some(60_000)));
+    engine.apply(next).expect("a number above the standing one");
+    asked(engine, &members);
+    assert_eq!(
+        lines_of(engine),
+        [(0.0, 200.0, 2)],
+        "its end reached no count, and no line reads it"
+    );
+}
+
+/// Two counts of the next document find no standing count under their
+/// settings, and the push leaves one behind: the line's count goes on
+/// with it, whatever the order of the two. The other profile's name
+/// sorts ahead of the line's, and its count stands first.
+#[test]
+fn a_lines_count_goes_on_with_the_count_left_whatever_its_place() {
+    let engine = hosted(&counting(1, None, None));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let early = sent(engine, &members, 0);
+    let mut next = counting(2, None, Some(60_000));
+    let other = stock("least_load").profiles.get("least_load").cloned();
+    let mut other = other.expect("the preset's profile");
+    other.sent_report_delay_ms = Some(30_000);
+    next.profiles.insert("a_other".to_owned(), other);
+    let next = applied(&next);
+    engine.apply(next).expect("a number above the standing one");
+    asked(engine, &members);
+    assert_eq!(lines_of(engine), [(1.0, 200.0, 2)], "the send in flight");
+    drop(early);
+    swept(engine);
+    assert_eq!(
+        lines_of(engine),
+        [(0.0, 200.0, 2)],
+        "and its end takes it out"
+    );
+}
+
+/// The count that goes on is read by the next document's delay. A send
+/// is in flight at a push that raises the delay, and its worker's
+/// report is sampled behind the send and sooner than the next delay:
+/// the report leaves the send counted, where the delay before would
+/// have let it go.
+#[test]
+fn a_count_that_goes_on_is_read_by_a_raised_delay() {
+    let engine = hosted(&counting(1, None, None));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let early = sent(engine, &members, 0);
+    let next = applied(&counting(2, None, Some(60_000)));
+    engine.apply(next).expect("a number above the standing one");
+    asked(engine, &members);
+    reported(engine, &list, 0);
+    assert_eq!(
+        lines_of(engine),
+        [(1.0, 200.0, 2)],
+        "a report sooner than the delay behind the send"
+    );
+    drop(early);
+    swept(engine);
+    assert_eq!(lines_of(engine), [(0.0, 200.0, 2)], "its end");
+}
+
+/// And by a lowered one: the report that the delay before kept from
+/// letting the send go lets it go under the next document, and the
+/// send's end takes nothing more.
+#[test]
+fn a_count_that_goes_on_is_read_by_a_lowered_delay() {
+    let engine = hosted(&counting(1, None, Some(60_000)));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    asked(engine, &members);
+    let early = sent(engine, &members, 0);
+    reported(engine, &list, 0);
+    assert_eq!(lines_of(engine), [(1.0, 200.0, 2)], "kept by the delay");
+    let next = applied(&counting(2, None, None));
+    engine.apply(next).expect("a number above the standing one");
+    asked(engine, &members);
+    reported(engine, &list, 0);
+    assert_eq!(
+        lines_of(engine),
+        [(0.0, 200.0, 2)],
+        "the next report states it"
+    );
+    drop(early);
+    swept(engine);
+    assert_eq!(lines_of(engine), [(0.0, 200.0, 2)]);
+}
+
+/// A count that went on under another delay is found under the settings
+/// its document reads it under, and not under those it was made under.
+/// The next document adds a profile under the settings the count was
+/// made under, whose name sorts ahead of the line's: that profile takes
+/// a count of its own, and each send is counted once. So it is across a
+/// push that changes nothing, where each count is the standing one.
+#[test]
+fn a_count_that_went_on_is_found_under_the_settings_it_is_read_under() {
+    let engine = hosted(&counting(1, None, None));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let early = sent(engine, &members, 0);
+    let next = applied(&counting(2, None, Some(60_000)));
+    engine.apply(next).expect("a number above the standing one");
+    let beside = |number: u64| {
+        let mut next = counting(number, None, Some(60_000));
+        let plain = stock("least_load").profiles.get("least_load").cloned();
+        let plain = plain.expect("the preset's profile");
+        next.profiles.insert("a_plain".to_owned(), plain);
+        applied(&next)
+    };
+    let next = beside(3);
+    engine.apply(next).expect("a number above the standing one");
+    asked(engine, &members);
+    let late = sent(engine, &members, 0);
+    swept(engine);
+    assert_eq!(lines_of(engine), [(2.0, 200.0, 2)], "each send once");
+    let next = beside(4);
+    engine.apply(next).expect("a number above the standing one");
+    asked(engine, &members);
+    assert_eq!(
+        lines_of(engine),
+        [(2.0, 200.0, 2)],
+        "and behind a push that changes nothing"
+    );
+    drop(early);
+    drop(late);
+    swept(engine);
+    assert_eq!(lines_of(engine), [(0.0, 200.0, 2)]);
+}
+
+/// The stock `cache_aware` under the generation `number`, whose profile
+/// credits a send's remainder and sets the report delay given, with one
+/// line of this host's sends alone. The profile's stages read a count of
+/// their own, by that remainder, and the line reads a second one, which
+/// counts each send whole.
+fn crediting(number: u64, delay_ms: Option<u32>) -> PolicySpec {
+    let mut document = stock("cache_aware");
+    let profile = document.profiles.get_mut("cache_aware");
+    let profile = profile.expect("the preset's profile");
+    profile.sent_report_delay_ms = delay_ms;
+    for stage in &mut profile.score {
+        if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+            let spill = prefix.spill.get_or_insert_with(Default::default);
+            spill.uncached_credit = Some(true);
+        }
+    }
+    admitting(document, number, sends_alone(100))
+}
+
+/// A push that changes the report delay of a profile that credits a
+/// send's remainder leaves two counts behind: the profile's own, which
+/// stands first, and the line's, which counts each send whole. The
+/// line's count goes on with the whole one, and reads a send in flight
+/// as it stood: one request, whatever the profile's count holds of it.
+#[test]
+fn a_lines_count_goes_on_with_the_whole_count_a_push_leaves() {
+    let engine = hosted(&crediting(1, None));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let early = sent(engine, &members, 0);
+    let next = applied(&crediting(2, Some(60_000)));
+    engine.apply(next).expect("a number above the standing one");
+    asked(engine, &members);
+    assert_eq!(lines_of(engine), [(1.0, 200.0, 2)], "the send in flight");
+    drop(early);
+    swept(engine);
+    assert_eq!(
+        lines_of(engine),
+        [(0.0, 200.0, 2)],
+        "and its end takes it out"
+    );
+}
+
+/// Pushes one after another, each with a send in flight that ends under
+/// the next document: the report delay changed twice, a time limit set,
+/// the limit lifted, the delay changed again. Each document is asked
+/// under a list of its own: a list keeps what a document made of it for
+/// the list's life. Once the thread has let the last document replaced
+/// go, no count of an earlier engine stands but the one the engine goes
+/// on with.
+#[test]
+fn the_counts_of_the_documents_replaced_go_with_them() {
+    let engine = hosted(&counting(1, None, None));
+    let list = pool(2);
+    let count = || {
+        let document = engine.document.load_full();
+        Arc::downgrade(&document.spec.engine().sent_credits[0])
+    };
+    let mut made = vec![count()];
+    let settings = [
+        (None, Some(2_000)),
+        (None, Some(3_000)),
+        (Some(60_000), Some(3_000)),
+        (None, Some(3_000)),
+        (None, Some(6_000)),
+    ];
+    for (number, (ttl_ms, delay_ms)) in (2..).zip(settings) {
+        let members = PublishedList::new(Arc::clone(&list));
+        let early = sent(engine, &members, 0);
+        let next = applied(&counting(number, ttl_ms, delay_ms));
+        engine.apply(next).expect("a number above the standing one");
+        drop(early);
+        made.push(count());
+    }
+    // The thread keeps the document it read last: its next entry lets
+    // the last one replaced go.
+    let members = PublishedList::new(Arc::clone(&list));
+    asked(engine, &members);
+    swept(engine);
+    let stands = made.iter().filter_map(std::sync::Weak::upgrade);
+    let stands: Vec<_> = stands.collect();
+    let first = stands.first().expect("the engine's count stands");
+    assert!(
+        stands.iter().all(|count| Arc::ptr_eq(count, first)),
+        "one count stands, of {} handles",
+        stands.len()
+    );
+}
+
+/// A push that lifts a count's time limit copies the sends of a count
+/// that took no end: which of them ended is known to nobody. The copy
+/// reads each as ended, so the lines read the sends from the push on.
+/// A send in flight at the push is not read, and its end takes nothing.
+#[test]
+fn a_push_that_lifts_a_time_limit_reads_the_sends_from_the_push_on() {
     let engine = hosted(&counting(1, Some(60_000), None));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -826,25 +1067,21 @@ fn a_push_that_lifts_a_time_limit_reads_each_earlier_send_to_that_limit() {
     let next = applied(&counting(2, None, None));
     engine.apply(next).expect("a number above the standing one");
     asked(engine, &members);
-    assert_eq!(
-        lines_of(engine),
-        [(7.0, 200.0, 2)],
-        "each earlier send, to its limit"
-    );
+    assert_eq!(lines_of(engine), [(0.0, 200.0, 2)], "none of the copy");
     thread::sleep(Duration::from_millis(2));
     let late = [sent(engine, &members, 0), sent(engine, &members, 0)];
     swept(engine);
-    assert_eq!(lines_of(engine), [(9.0, 200.0, 2)], "and the sends since");
+    assert_eq!(lines_of(engine), [(2.0, 200.0, 2)], "the sends since");
     drop(early);
     swept(engine);
     assert_eq!(
         lines_of(engine),
-        [(9.0, 200.0, 2)],
-        "a count under a time limit takes no end"
+        [(2.0, 200.0, 2)],
+        "the end of a copied send takes nothing"
     );
     drop(late);
     swept(engine);
-    assert_eq!(lines_of(engine), [(7.0, 200.0, 2)], "the sends since ended");
+    assert_eq!(lines_of(engine), [(0.0, 200.0, 2)]);
 }
 
 /// A push that turns the first line on takes over a count whose sends
@@ -958,12 +1195,12 @@ fn a_send_decided_ahead_of_the_first_line_and_sent_behind_it_reads_as_nothing() 
     assert_eq!(lines_of(engine), [(0.0, 200.0, 2)]);
 }
 
-/// At a push that lifts a count's time limit the next count's rows are
-/// a copy, which stands beside the count that stood. A send decided
-/// ahead of the push and sent behind it is counted on that count, as
-/// its document counted a send: to the time limit, past its end.
+/// The same at a push that lifts a count's time limit, where the next
+/// count's rows are a copy: a send decided ahead of the push and sent
+/// behind it reads as nothing on the line, ahead of its end and behind
+/// it.
 #[test]
-fn a_send_decided_ahead_of_a_lifted_time_limit_and_sent_behind_it_counts_to_that_limit() {
+fn a_send_decided_ahead_of_a_lifted_time_limit_and_sent_behind_it_reads_as_nothing() {
     let engine = hosted(&counting(1, Some(60_000), None));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -973,26 +1210,25 @@ fn a_send_decided_ahead_of_a_lifted_time_limit_and_sent_behind_it_counts_to_that
     asked(engine, &members);
     early.sent(Side::Single);
     swept(engine);
-    assert_eq!(lines_of(engine), [(1.0, 200.0, 2)], "ahead of its end");
+    assert_eq!(lines_of(engine), [(0.0, 200.0, 2)], "ahead of its end");
     let late = sent(engine, &members, 0);
     drop(early);
     swept(engine);
     assert_eq!(
         lines_of(engine),
-        [(2.0, 200.0, 2)],
-        "behind it too, and the send since"
+        [(1.0, 200.0, 2)],
+        "behind it: the send since"
     );
     drop(late);
     swept(engine);
-    assert_eq!(lines_of(engine), [(1.0, 200.0, 2)], "to its time limit");
+    assert_eq!(lines_of(engine), [(0.0, 200.0, 2)]);
 }
 
-/// The same between two documents whose counts both take ends, under
-/// other settings: a send decided under the first and sent under the
-/// second is counted on the count that stood, and its end takes it out
-/// there.
+/// Between two documents that state a line under two report delays, a
+/// send decided under the first and sent under the second counts on the
+/// count that goes on, and its end takes it out.
 #[test]
-fn a_send_decided_under_other_settings_and_sent_behind_the_push_counts_and_ends() {
+fn a_send_decided_under_another_report_delay_and_sent_behind_the_push_counts_and_ends() {
     let engine = hosted(&counting(1, None, None));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -1133,22 +1369,22 @@ fn held_at(spec: &AppliedSpec, at: usize) -> u32 {
     count.read(&RequestFacts::default(), &row).requests
 }
 
-/// A push under other settings of the count copies each row where the
+/// A push that lifts the count's time limit copies each row where the
 /// next engine takes over, and once more as its last step: the second
 /// copy holds each send the standing count took, for the stages that
 /// read the count whole. The copy takes ends from the next document's
-/// leases alone, so its own rows read none of the sends it holds as in
-/// flight, whatever the engine that stood is told around that step: an
-/// end and two sends ahead of it, and an end behind it and ahead of the
-/// store. A line reads those sends on the count that stood.
+/// leases alone, so its lines read none of the sends it holds, whatever
+/// the engine that stood is told around that step: an end and two sends
+/// ahead of it, and an end behind it and ahead of the store.
 #[test]
 fn a_copy_reads_no_word_told_around_a_pushs_last_step() {
-    let engine = hosted(&counting(1, None, None));
+    let engine = hosted(&counting(1, Some(60_000), None));
     let list = pool(1);
     let members = PublishedList::new(Arc::clone(&list));
     let [ended, flies] = [sent(engine, &members, 0), sent(engine, &members, 0)];
-    let next = applied(&counting(2, None, Some(60_000)));
+    let mut next = applied(&counting(2, None, None));
     let standing = engine.document.load_full();
+    next.keep_from(&standing.spec);
     next.engine().succeed(standing.spec.engine());
     // Told to the engine that still stands: an end and two sends.
     drop(ended);
@@ -1205,9 +1441,9 @@ fn a_row_under_an_id_that_stands_no_more_is_dropped_at_a_pushs_last_step() {
     late.sent(Side::Single);
     let standing = engine.document.load_full();
     assert_eq!(flying_at(&standing.spec, gone), 1, "the rank is entered");
-    // The later document's count stands under another report delay: it
-    // is built new, and takes a copy.
-    let later = applied(&counting(2, None, Some(60_000)));
+    // The later document's count stands under a time limit: it is built
+    // new, and takes a copy.
+    let later = applied(&counting(2, Some(60_000), None));
     let pushed = engine.apply(later);
     pushed.expect("a number above the standing one");
     let document = engine.document.load_full();

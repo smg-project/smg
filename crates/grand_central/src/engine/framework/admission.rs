@@ -161,66 +161,68 @@
 //!   leave and a return or a resize, is counted on the row that stands
 //!   again, and its end takes nothing there: the use reads one part
 //!   high, to the worker's next report or its next membership change.
-//! - *A push whose count reads its sends as ended*: one that turns the
-//!   first line on, and one that lays a count's rows as a copy, under
-//!   another time limit or another report delay. A line's count holds
-//!   whole sends under those two settings alone: the least a send to a
-//!   holder counts is a setting of a profile's own count, and a push
-//!   that turns it lays no copy of a line's. Which of a first line's
-//!   sends ended is known to nobody. A copy's rows are its own: a word
-//!   told to the engine that stood behind the copy's read reaches none
-//!   of them.
+//! - *A push whose count reads its sends as ended.* Five pushes lay a
+//!   line's count so. One that turns the first line on, and one that
+//!   states a line again behind a document with none: no end reached
+//!   the count meanwhile, and which of its sends ended is known to
+//!   nobody. One that lifts the time limit of a line's count: a count
+//!   under a time limit took no end. One that changes the report delay
+//!   of a line's count where another profile of the next document
+//!   keeps the settings before: that profile reads the standing count
+//!   on, and two counts of a document share no rows under two delays.
+//!   And one that lays two lines' counts anew where one standing count
+//!   is left: the second finds none. In the last three the count's
+//!   rows are a copy: a word told to the engine that stood behind the
+//!   copy's read reaches none of them. A line's count holds whole
+//!   sends under its time limit and its report delay alone: the least
+//!   a send to a holder counts is a setting of a profile's own count,
+//!   and a push that turns it moves no line's.
 //!   The count reads each send as ended, and takes the ends of the next
 //!   document's leases alone ([`DispatchCredit::ends_from`]). A send
 //!   decided ahead of the push and sent behind it joins the ended sends
-//!   at its dispatch.
-//!   Where both documents state a line, a copy that takes ends stands
-//!   beside the standing count its push leaves behind, one that no
-//!   count of the next engine stands under the settings of
-//!   ([`DispatchCredit::stand_beside`]). The line reads the two as one
-//!   sum. That count holds each earlier send as its own line read it,
-//!   and hears the dispatch and the end of an earlier lease and each
-//!   membership change: the line reads each earlier send until it
-//!   ends, and under a time limit of that count to the limit.
-//!   A count that the left one stood beside comes along while a rank
-//!   of it holds a send in flight, and stays behind where none does. A
-//!   send decided two such pushes back and sent behind the second then
-//!   counts in no row a line reads: the use reads low by it until that
-//!   send ends. Both pushes fall inside one lease's wait for its send
-//!   there: the five seconds a lease has for its dispatch, and at the
-//!   most the two minutes a host gives a prepared input's handoff. A
-//!   waiting ticket holds no lease, and its wait spans none.
-//!   No count is left behind at a first line, where another profile of
-//!   the next document keeps the settings before, and for a second
-//!   copy where one count is left. There a line starts empty at the
-//!   push and reads the sends decided from it on: the use reads low by
-//!   each earlier send, until that send ends or a release through its
-//!   worker's next report. Under `enforce` such a line may pass up to
-//!   its limit beside the earlier sends until then.
-//!   That release starts the row's ended sends anew, with a count
-//!   beside or with none: it runs where a report is sampled at least
-//!   the count's report delay behind the oldest send the row holds. An
-//!   earlier send that it leaves in the row counts again from there,
-//!   past its own end, until a later report states it: the use reads
-//!   high, and by a send in flight twice while the count beside holds
-//!   it too. Under a worker with no report nothing starts anew. A
-//!   count under a time limit takes no end and reads none of its sends
-//!   as ended: its line starts with the sends it holds.
+//!   at its dispatch. So a line starts empty at such a push and reads
+//!   the sends decided from it on: the use reads low by each earlier
+//!   send, until that send ends or a release through its worker's next
+//!   report. Under `enforce` such a line may pass up to its limit
+//!   beside the earlier sends until then. The other read, each send
+//!   the count holds until a report states it, would keep a send whose
+//!   end the count never takes: one that ended ahead of the line, or
+//!   whose end a copy missed. Under a worker that reports nothing that
+//!   send would stand until the worker leaves, and a line of sends
+//!   alone would hold its requests by it. The low read ends with the
+//!   last earlier send.
+//!   A release through a report starts the row's ended sends anew: it
+//!   runs where the report is sampled at least the count's report
+//!   delay behind the oldest send the row holds. An earlier send that
+//!   it leaves in the row counts again from there, past its own end,
+//!   until a later report states it: the use reads high. Under a
+//!   worker with no report nothing starts anew. A count under a time
+//!   limit takes no end and reads none of its sends as ended: its line
+//!   starts with the sends it holds.
+//! - *A push that changes the report delay of a line's count alone*,
+//!   where both documents state a line and the count stands under no
+//!   time limit: the count goes on ([`Engine::keep_from`]), and the
+//!   line reads each earlier send until its end, by the next delay. A
+//!   raised delay reads low by the sends that a read under the delay
+//!   before let go: those made between a report's sample less the next
+//!   delay and that sample less the delay before. The count let them
+//!   go ahead of the push, and a decision still running under the
+//!   document before lets go by its own delay once more. The end of
+//!   such a send takes nothing, and a report sampled the difference
+//!   later states it. A lowered delay opens nothing.
 //! - *A word that races the store of a push.* A thread may enter under
 //!   the document that stood until the push's document and its number
 //!   both stand, and an entry that read that document speaks to its
-//!   engine to the entry's end. A count under settings that the
-//!   standing engine holds a count under is that count itself
-//!   ([`Engine::keep_from`]): a word told to either engine reaches the
-//!   one set of rows, and a send's end finds the row that counted it.
+//!   engine to the entry's end. A count that goes on with a standing
+//!   count is that count itself ([`Engine::keep_from`]): a word told
+//!   to either engine reaches the one set of rows, and a send's end
+//!   finds the row that counted it.
 //!   Under a line the push has a count that starts taking ends read
 //!   its sends as ended once more as its last step, ahead of the store
 //!   that puts its document in force ([`Engine::succeed_again`]). A
 //!   send told to the engine that stood behind that step counts on:
 //!   one part high, to its worker's next report or its next
-//!   membership change. A copy's rows read nothing of such a word: its
-//!   line reads the word on the count that stood, where that count
-//!   stands beside the copy.
+//!   membership change. A copy's lines read nothing of such a word.
 //!
 //! **An admission's limits.** An admission that states limits has them
 //! kept here too, apart from its lines ([`Limited`]): one that states no
@@ -410,9 +412,7 @@ impl LineRule {
     /// The side's count, where it takes ends, is read as each rank's
     /// sends less its ended ones, the sends in flight
     /// ([`DispatchCreditPass::flying`]): the count holds an ended send
-    /// until the worker's next report. The standing counts beside it are
-    /// read with it, each by its own settings
-    /// ([`DispatchCredit::stand_beside`]). A term never reads under zero.
+    /// until the worker's next report. A term never reads under zero.
     ///
     /// [`DispatchCreditPass::flying`]: crate::tracking::dispatch_credit::DispatchCreditPass::flying
     fn part(
@@ -435,15 +435,10 @@ impl LineRule {
         // The side's count and the admission's own, one sum: a send is in
         // one of the two, by whether its pick's stages heard of it. No
         // end is told to the admission's own: it is read whole.
-        let own = [(&self.sent, true), (&self.untold, false)];
-        let own = own
-            .into_iter()
-            .filter_map(|(sent, told)| Some((&**sent.as_ref()?, told)));
-        // The side's count is read with the standing counts beside it:
-        // each holds the sends of earlier documents' leases, and is read
-        // as its own line read it ([`DispatchCredit::stand_beside`]).
-        let beside = self.sent.iter().flat_map(|sent| sent.beside());
-        for (sent, told) in own.chain(beside.map(|sent| (&**sent, true))) {
+        for (sent, told) in [(&self.sent, true), (&self.untold, false)] {
+            let Some(sent) = sent else {
+                continue;
+            };
             let facts = RequestFacts {
                 now_micros,
                 ..RequestFacts::default()
@@ -1198,6 +1193,14 @@ impl Admitted {
     /// Whether an admission states a line: the lines read each send.
     pub(crate) fn has_lines(&self) -> bool {
         !self.admissions.is_empty()
+    }
+
+    /// Whether a line of an admission reads `count`, a count of sends
+    /// that its document's build made.
+    pub(crate) fn reads(&self, count: &Arc<DispatchCredit>) -> bool {
+        let mut rules = self.admissions.iter().flat_map(|of| &*of.rules);
+        let reads = |sent: &Arc<DispatchCredit>| Arc::ptr_eq(sent, count);
+        rules.any(|rule| rule.sent.as_ref().is_some_and(reads))
     }
 
     /// Whether an admission states a limit: a request is then charged
