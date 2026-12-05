@@ -176,11 +176,7 @@ impl PromptHashes {
     /// is hashed nowhere. Of token ids that is their count. Of a text
     /// it is the length in bytes, and the length in characters where a
     /// stage of the document reads a request's size.
-    ///
-    /// It is `#[inline]`: a request's making holds it in its own code,
-    /// beside the placing call's estimate, which states the same call.
     #[cfg(feature = "in-process")]
-    #[inline]
     pub(crate) fn unhashed(
         spec: &AppliedSpec,
         block_size_of_record: Option<u32>,

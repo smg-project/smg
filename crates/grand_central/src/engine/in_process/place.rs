@@ -1320,8 +1320,8 @@ impl<'r, 'a> Made<'r, 'a> {
     /// list registered under, and with no block hashed where the lookup
     /// alone reads the list ([`Self::leaves_hashes`]) or the request's
     /// caller's ring places it (`placed`, [`Self::keyed_by_no_block`]).
-    /// In line at its two callers: the making's cell holds the code it
-    /// held.
+    /// In line at its one caller, the cell's maker
+    /// ([`Self::hashes_of_call`]).
     #[inline(always)]
     fn hashed(
         &self,
@@ -1348,6 +1348,24 @@ impl<'r, 'a> Made<'r, 'a> {
         } else {
             PromptHashes::under_document(spec, size, tokens, text, seeds)
         }
+    }
+
+    /// The call's one value of the prompt's block hashes, out of its cell:
+    /// the call's own cell where the maker stands in a placing call, else
+    /// this maker's. The cell's first reader makes the value
+    /// ([`Self::hashed`]) and every later one borrows it. The request's
+    /// making and the estimate stated ahead of it ([`Self::estimated`])
+    /// both read the cell here, so its maker stands once in the program:
+    /// the making's cell holds the code it held.
+    #[inline(always)]
+    fn hashes_of_call(
+        &self,
+        spec: &AppliedSpec,
+        prompt: (Option<&[u32]>, Option<&str>),
+        placed: bool,
+    ) -> &PromptHashes {
+        let cell = self.of_call.map_or(&self.hashes, |call| &call.hashes);
+        cell.get_or_init(|| self.hashed(spec, prompt, placed))
     }
 
     /// States in `facts`, the facts stated with no request made
@@ -1377,8 +1395,7 @@ impl<'r, 'a> Made<'r, 'a> {
         if !single || (prompt.tokens.is_none() && prompt.text.is_none()) {
             return;
         }
-        let cell = self.of_call.map_or(&self.hashes, |call| &call.hashes);
-        let hashes = cell.get_or_init(|| self.hashed(spec, (prompt.tokens, prompt.text), false));
+        let hashes = self.hashes_of_call(spec, (prompt.tokens, prompt.text), false);
         facts.block_size = hashes.block_size();
         facts.held_blocks = self.held_blocks(spec, hashes);
     }
@@ -2165,8 +2182,7 @@ impl RequestMaker for Made<'_, '_> {
                 && !places.is_empty()
                 && decode_places.is_none_or(|places| !places.is_empty());
             // Under the decision's own document, as the keys are.
-            let cell = self.of_call.map_or(&self.hashes, |call| &call.hashes);
-            let hashes = cell.get_or_init(|| self.hashed(spec, (tokens, text), placed));
+            let hashes = self.hashes_of_call(spec, (tokens, text), placed);
             hashes.write_to(&mut facts);
             // Under a document a binding of which matches by a request's
             // estimated uncached tokens, what a worker holds of the hashes
