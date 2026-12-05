@@ -34,7 +34,7 @@ Every word here is one the crate's own pages use.
 | `--grand-central on` | The gateway flag that lets Grand Central choose the workers, in place of the built-in policies. | |
 | `--policy-spec` | The gateway flag that names a policy spec file to run, in place of the spec that the routing flags, such as `--policy`, amount to. | |
 | decision record | What Grand Central kept of one decision, read at `/policy/explain/{id}`. | |
-| explain | Keeping a sample of picks and sheds to read later; the spec's `explain.sample` sets how many. | |
+| explain | Keeping a sample of picks and sheds to read later. Under `explain.sample: N`, each deciding thread keeps every Nth, so a larger N keeps fewer. Zero, the default, keeps none. | |
 | routing key | A value in the request, such as a header, that keeps related requests on one worker. | |
 
 ## How a decision works
@@ -51,7 +51,7 @@ Every word here is one the crate's own pages use.
 | pick | A decision's answer when a worker is found: the chosen worker and up to three alternates, best first. | In a profile, the field `pick`, which names the picker. |
 | `best` | The picker that chooses the highest combined score; a seeded draw breaks a tie. | |
 | target | One worker that a pick names, or the two workers of a pair. | A target entry: see its own row under Sessions. |
-| lease | A pick's booking of its worker while the request is on its way; a completion or a release ends it. | The leader election's lease, which the leading replica of the service holds. |
+| lease | A pick's booking of its worker for the request. A completion or a release ends it; so does the service's dispatch deadline, or a repeat marked `again`. | The leader election's lease, which the leading replica of the service holds. |
 | issue | The moment a decision gives out a pick; the pick's lease books its worker from then. | Issuing a session id: see `issue_session_id`. |
 | dispatch | The sending of a picked request to its worker, and the gateway's report of it; a send enters the tally of sends at its dispatch. | |
 | completion | The report that a request ended, with its status; it ends the request's lease. | |
@@ -215,7 +215,7 @@ Every word here is one the crate's own pages use.
 | pair | A prefill worker and a decode worker that serve one request together; the pages also call such a request a pair. | |
 | KV handoff | In a pair, the passing of a request's KV cache from the prefill worker to the decode worker; `pairing` sets how strictly the two workers' facts for it must agree. | |
 | pairing | How strictly a prefill pairs with a decode, set by `plans.pd-pair.pairing`: `off`, `lenient`, the default, or `strict`. | |
-| `after-prefill` | The value of `plans.pd-pair.decode` under which a pair's decode can be decided again once its prefill went out; the default is `with-prefill`. | |
+| `after-prefill` | The value of `plans.pd-pair.decode` under which a pair's decode can be decided again once its prefill has answered; the default is `with-prefill`. | |
 
 ## When a part fails
 
@@ -227,7 +227,7 @@ Every word here is one the crate's own pages use.
 | circuit breaker | A switch that repeated failures open on a worker; `healthy` then keeps that worker out. The service's breaker opens for 30 seconds after five failures in a row. | Each gateway's own breaker, with its own settings. |
 | veto | Something that keeps a worker out of a decision: the overload veto, a liveness veto, or the veto a gateway sends the service while its own breaker is open. | |
 | unproven worker list | A leader's worker list that began empty. Until workers register and it stops changing, at most 120 seconds, gateways that kept an older list get `Busy` and decide requests themselves. | |
-| `again` | The mark on a request that a gateway sends again because its stream ended before the answer came. | |
+| `again` | The mark on a request that a gateway sends again because its stream ended before the answer came. It ends the earlier lease where that still waits for dispatch. | |
 
 ## What a host supports
 

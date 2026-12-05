@@ -2282,8 +2282,10 @@ A count that credits a send's remainder (`spill.uncached_credit`) reads one thin
 A send owed under no lease states that share too, so a request the call built holds no lease under such a count either, and a count of a later document that credits a remainder counts what is left of it.
 Under an admission whose lines take the sends, the counts and those lines may be all that take a lease event, in a document that keeps no sample.
 There the place one pick decides for a single request the one call places has none either, and neither has a decision of that call with no request made.
-No binding that names an admission has such a place, and the placement owes its send, which the lines take by its worker.
-A request the call built keeps its lease there, as a request whose binding names an admission does.
+The binding of the place one pick decides names no admission, or one that states limits alone, whose charge the pick is made behind.
+No binding that names an admission has a decision with no request made.
+The placement owes its send, which the lines take by its worker.
+A request the call built keeps its lease there, as a request whose binding names an admission with a line does.
 Every other pick of a document whose counts alone take a lease event has a lease: a pair's, a request decided beside a shadow profile, and the pick of a host that takes its own decisions.
 Where the session table alone takes one, a pick the table is told nothing of has none, a request with no session key among them.
 The short path's pick is one of them (section 5.6).

@@ -69,7 +69,7 @@ These are its fields:
 A few rules of the format:
 
 - YAML and JSON use the same types.
-- In YAML, quote a string that looks like a number or a boolean.
+- In YAML, quote a string that looks like a number, a boolean or a null.
 - A key with no value is null: write `[]` or `{}` for an empty list or map.
 - The crate's [JSON schema](../policyspec.schema.json) describes the file, but it does not cover every rule.
   A spec the schema accepts can still be refused.
@@ -91,7 +91,7 @@ score:
 A profile's name is any text of one character or more.
 Names that begin with `audit/` are reserved, so write no such name.
 The controller writes them itself when it runs a new spec as an audit: a trial next to the running spec that serves no request.
-The controller refuses a spec that writes one.
+The controller refuses a spec that writes one, and so does a gateway that reads its own spec file.
 
 ## Bindings
 
@@ -109,7 +109,8 @@ All but `match.labels` match a request, and a request must meet every one that t
 | `match.priority` | A priority band from `min` to `max`. | Every band |
 
 `match.labels` matches no request: it limits the workers, as [By worker labels](#by-worker-labels) says.
-A spec with one profile and no bindings sends every model to that profile.
+A spec with one profile and no bindings sends every request that takes one worker to that profile, whatever its model.
+A spec with more than one profile and no bindings is refused.
 
 ### By prompt size
 
@@ -156,6 +157,9 @@ The gateway names each caller's tenant in one of four forms:
 | `header:<value>` | The value of the tenant header, `x-smg-tenant-id` by default, where the gateway runs with `--trust-tenant-header`. |
 | `ip:<address>` | A caller known by its address alone. |
 | `anonymous` | A caller the gateway knows nothing of. |
+
+Write `match.tenant` in one of these forms.
+A gateway refuses any other, and a `header:` form while it does not trust the tenant header.
 
 A request's priority band comes from the class that its `x-smg-priority` header names.
 The gateway first caps that class at the tenant's highest allowed class.

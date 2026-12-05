@@ -683,7 +683,8 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   It runs with a process-local lease.
 
 - Startup loads the newest file, or starts with no spec in an empty store.
-  An empty store can report ready and shed requests until the first apply.
+  An empty store can report ready.
+  Until the first apply its controller answers each request `Busy` with no reason, and the request's gateway decides it, or asks again where the request holds a ticket.
 
 - Enforce persists before publishing, and retains the newest eight files normally.
 
