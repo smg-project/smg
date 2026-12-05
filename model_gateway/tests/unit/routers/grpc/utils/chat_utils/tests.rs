@@ -2717,8 +2717,8 @@ fn a_batch_encodes_in_place_up_to_the_bound_and_the_rest_on_the_pool() {
     // offloaded one somewhere else.
     let (tokenizer, ran_on) = thread_recording_tokenizer();
     let here = thread::current().id();
-    let batch = |texts: Vec<String>| {
-        block_on(encode_texts_blocking(tokenizer.clone(), &texts, false)).unwrap();
+    let batch = |mut texts: Vec<String>| {
+        block_on(encode_texts_blocking(tokenizer.clone(), &mut texts, false)).unwrap();
         std::mem::take(&mut *ran_on.lock().unwrap())
     };
 
@@ -2774,7 +2774,7 @@ fn short_inputs_after_a_spent_share_stay_in_place_and_yield_instead() {
     let here = thread::current().id();
     let spends_the_share = "word ".repeat((ENCODE_OFFLOAD_MIN_BYTES - 512) / 5);
     let short = "word ".repeat(20); // 100 bytes, under the break-even size
-    let texts = vec![short; 2_000]; // 200 KB in all: twelve shares and a bit
+    let mut texts = vec![short; 2_000]; // 200 KB in all: twelve shares and a bit
 
     // One by one, as the tokenize loop awaits them.
     let mut budget = InPlaceBudget::default();
@@ -2798,7 +2798,7 @@ fn short_inputs_after_a_spent_share_stay_in_place_and_yield_instead() {
     // As one call's batch, placed in one pass.
     let ((), polls) = block_on(Polls(
         Box::pin(async {
-            encode_texts_blocking(tokenizer.clone(), &texts, false)
+            encode_texts_blocking(tokenizer.clone(), &mut texts, false)
                 .await
                 .unwrap();
         }),
@@ -2814,6 +2814,35 @@ fn short_inputs_after_a_spent_share_stay_in_place_and_yield_instead() {
     assert!(
         (12..=16).contains(&polls),
         "the batch runs about one share of short inputs per pass and yields between passes: {polls} passes"
+    );
+}
+
+/// A batch lends each text it places on the pool to its job and takes it
+/// back: the calling thread allocates no copy of a text, and every text comes
+/// back whole.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn a_batch_lends_its_pooled_texts_and_takes_them_back() {
+    use crate::routers::grpc::testing::{bytes_allocated_during, thread_recording_tokenizer};
+
+    let (tokenizer, ran_on) = thread_recording_tokenizer();
+    // Sixteen prompts of a quarter mebibyte, each over the bound: all go to
+    // the pool.
+    let sent = vec!["word ".repeat(256 * 1024 / 5); 16];
+    let mut texts = sent.clone();
+    let allocated = bytes_allocated_during(|| {
+        block_on(encode_texts_blocking(tokenizer.clone(), &mut texts, false)).unwrap();
+    });
+    assert_eq!(ran_on.lock().unwrap().len(), 16, "every text is encoded");
+    assert_eq!(texts, sent, "every text comes back whole");
+    let total: usize = sent.iter().map(String::len).sum();
+    assert!(
+        allocated < total as u64 / 16,
+        "{allocated} bytes allocated for a batch of {total} bytes of text"
     );
 }
 
