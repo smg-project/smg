@@ -35,8 +35,9 @@ impl InProcess {
     ///   bound. A band keeps its rows behind a
     ///   spec whose range leaves it out, where a ticket of it ended.
     /// - `smg_policy_admission_held{admission}`, a gauge: the tickets
-    ///   that wait now, the count the admission's `queue_size` bounds. A
-    ///   ticket whose turn came is not in it, taken up or not.
+    ///   that wait now, the count the admission's `queue_size` bounds, or
+    ///   two such counts in a host under a controller (below). A ticket
+    ///   whose turn came is not in it, taken up or not.
     /// - `smg_policy_admission_wait_seconds{admission}`, a histogram: one
     ///   wait a ticket, told at its end, from its issue to the instant
     ///   its waiting ended. Its bounds are 0.01, 0.05, 0.1, 0.5, 1, 5,
@@ -48,6 +49,29 @@ impl InProcess {
     ///   a request. A spec that turns an admission from `enforce` to
     ///   `log-only` keeps what the name counted, and each ticket it frees
     ///   counts as a `turn`.
+    ///
+    ///   A host under a controller holds a request whose first ask got no
+    ///   answer on a ticket of its own (`Asked::place`, under the feature
+    ///   `follower`), and counts it whole. Among the requests it is
+    ///   `held` at the ticket's issue, or `full` or `closed` where it is
+    ///   shed there. The ticket has one end with its wait, and the gauge
+    ///   counts it while it waits, beside the engine's own: `queue_size`
+    ///   bounds each of the two counts, so the gauge can read up to twice
+    ///   that. Its end is `turn` where its controller's answer takes its
+    ///   place, a pick, a shed and a ticket alike, and where its host's
+    ///   engine decides the request for an ask that no later one mends.
+    ///   That engine's answer counts nothing more among the requests
+    ///   under `enforce`, and a ticket it then issues counts as a ticket
+    ///   alone. So it is where the engine decides the request later,
+    ///   behind a ticket of its controller's that took the own ticket's
+    ///   place, or one that follows that ticket. A controller's ticket
+    ///   that takes the place of a ticket the engine issued keeps
+    ///   nothing: the engine counts that request again where it later
+    ///   decides it. A spec that turns the admission to `log-only` while
+    ///   the own ticket waits counts the request by its own mode, as it
+    ///   counts one on the engine's own ticket. The own ticket is never
+    ///   `abandoned`. Its controller counts the request again, as the
+    ///   new arrival it is there.
     ///
     /// A limit's two, under a document whose admission that is on states
     /// a limit:
@@ -80,7 +104,12 @@ impl InProcess {
         if engine.admitted().is_none() {
             return;
         }
-        engine.render_series(&self.tickets.waiting(), out);
+        let waiting = self.tickets.waiting();
+        // A host under a controller files the tickets it minted itself
+        // beside the engine's own: the gauge reads both.
+        #[cfg(feature = "follower")]
+        let waiting = self.asked_waiting(waiting);
+        engine.render_series(&waiting, out);
     }
 }
 

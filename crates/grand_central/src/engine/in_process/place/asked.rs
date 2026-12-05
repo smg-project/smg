@@ -563,6 +563,55 @@ fn decided_itself<'a, G: Generation>(
     answer
 }
 
+/// What the host's own engine answers a request whose stated ticket
+/// followed one the host minted itself ([`InProcess::asked_decided`]):
+/// [`decided_itself`] where `tells`, else that engine's call alone
+/// ([`own`]), for an ask that found no session. The request states
+/// `minted` in the place of its ticket, a number of that mint. The engine
+/// judges and books the request as it stands, and counts no second answer
+/// of it: the mint counted it `held`. Out of line and cold: no other
+/// request holds any of it.
+#[cold]
+#[inline(never)]
+fn decided_counted<'a, G: Generation>(
+    engine: &'static InProcess,
+    link: &Link,
+    objects: &Objects<G>,
+    request: &PlaceRequest<'a>,
+    named: &[u8],
+    minted: Ticket,
+    tells: bool,
+) -> Result<Placement<'a>, Unplaced> {
+    let request = PlaceRequest {
+        ticket: Some(minted),
+        ..*request
+    };
+    if tells {
+        decided_itself(engine, link, objects, &request, named)
+    } else {
+        own(engine, &request, named)
+    }
+}
+
+/// What the host's own engine answers a request whose controller's answer
+/// is given up ([`decided_itself`]). `counted` is the ticket that the
+/// request states to that engine where its own followed one the host
+/// minted itself ([`decided_counted`]).
+#[inline(always)]
+fn decided_behind<'a, G: Generation>(
+    engine: &'static InProcess,
+    link: &Link,
+    objects: &Objects<G>,
+    request: &PlaceRequest<'a>,
+    named: &[u8],
+    counted: Option<Ticket>,
+) -> Result<Placement<'a>, Unplaced> {
+    match counted {
+        Some(minted) => decided_counted(engine, link, objects, request, named, minted, true),
+        None => decided_itself(engine, link, objects, request, named),
+    }
+}
+
 /// The frame `request` is asked by over `link`, with the block hashes left
 /// out of it ([`wire::request`]). A request that is not asked has none
 /// ([`InProcess::place_asked`]): the error is why, where a controller was
@@ -1469,10 +1518,12 @@ impl<G: Generation> Asked<'_, G> {
     /// admission's retry hint, or at the host's close
     /// ([`InProcess::turn`]). The admission's cap bounds those tickets in
     /// one host, and a request over it is shed under the admission's
-    /// name. No series of the admission counts such a request. A request
-    /// the call asks no controller of by its own rule is decided here as
-    /// before. So is one that no later ask would mend, and one asked
-    /// again behind a send that failed.
+    /// name. The host's engine counts such a request and its ticket in
+    /// the admission's series ([`InProcess::render_series`]), and its
+    /// controller counts the request again, as the new arrival it is
+    /// there. A request the call asks no controller of by its own rule is
+    /// decided here as before. So is one that no later ask would mend,
+    /// and one asked again behind a send that failed.
     ///
     /// The deadline is the one the client keeps
     /// ([`Leased::due`](crate::engine::Leased::due)): the span the answer
@@ -1593,13 +1644,23 @@ impl<G: Generation> Asked<'_, G> {
                         return Err(Unplaced::Held(kept));
                     }
                     // A ticket that no later ask would mend is given up
-                    // by name, and so is one behind the close.
-                    engine.asked_ended(stated.id, Some(ReleaseReason::Abandoned));
-                } else if let Some(pause) = again {
+                    // by name, and so is one behind the close. One of the
+                    // host's own is counted as a turn: its request goes
+                    // on to the host's engine. So does the request of a
+                    // controller's ticket that followed one, under a
+                    // number of that mint.
+                    if let Some(minted) = engine.asked_decided(stated) {
+                        let tells = !matches!(cause, Some(DecisionUnavailable::Ended));
+                        return decided_counted(
+                            engine, link, objects, request, &named, minted, tells,
+                        );
+                    }
+                } else if let Some(pause) = again.filter(|_| engine.holds_own()) {
                     // Only a controller places a request of a band this
                     // host's own document holds: with no answer the
                     // request waits on a ticket of the host's own, and
-                    // asks again as one that kept its ticket.
+                    // asks again as one that kept its ticket. A host
+                    // whose document holds no band so reads one word.
                     if let Some(held) = engine.asked_own(link, request, pause) {
                         return Err(held);
                     }
@@ -1618,9 +1679,14 @@ impl<G: Generation> Asked<'_, G> {
         // ticket at its hold alone. An answer made ahead of that step, or
         // on a road that runs none, left the ticket on that file, and the
         // word ends it there. A ticket on file no more is no error to it.
+        // One of the host's own is counted as a turn: the answer took its
+        // place. A controller's ticket that followed one gives way to a
+        // number of that mint, which the request states to the host's own
+        // engine where the answer is given up.
+        let mut counted = None;
         if let Some(stated) = request.ticket {
             if !matches!(held.decision(), Decision::Queue(_)) {
-                engine.asked_ended(stated.id, Some(ReleaseReason::Abandoned));
+                counted = engine.asked_decided(stated);
             }
         }
         // An answer held past its lease's dispatch deadline is not placed:
@@ -1631,7 +1697,7 @@ impl<G: Generation> Asked<'_, G> {
         if let Some((_, now)) = read.filter(|(due, now)| due <= now) {
             held.released(ReleaseReason::Abandoned, now);
             *gave_up = Some(GivenUp::PastDeadline);
-            return decided_itself(engine, link, objects, request, &named);
+            return decided_behind(engine, link, objects, request, &named, counted);
         }
         let no_item = |taken| (taken, Encoders::default());
         let pick = picked(held.decision());
@@ -1686,14 +1752,14 @@ impl<G: Generation> Asked<'_, G> {
                 engine.asked_declined(link, request.ticket, queue);
             }
             *gave_up = picks.then_some(GivenUp::NoTargetHeld);
-            return decided_itself(engine, link, objects, request, &named);
+            return decided_behind(engine, link, objects, request, &named, counted);
         };
         held.hosted_by(engine);
         let Some(mut placement) = Placement::linked(held, index, worker, decode) else {
             // The pick held no target at the place its own read found a
             // line above: no target of it was taken.
             *gave_up = Some(GivenUp::NoTargetHeld);
-            return decided_itself(engine, link, objects, request, &named);
+            return decided_behind(engine, link, objects, request, &named, counted);
         };
         placement.encoders = encoders;
         // The items of an encode request go out from here, ahead of its

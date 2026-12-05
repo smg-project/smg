@@ -291,6 +291,21 @@ const fn number(word: u64, issued: u64) -> u64 {
     }
 }
 
+/// The bit, under the bit of a host's own ids, of a number that a host
+/// under a controller mints itself: the ticket of a request whose first
+/// ask got no answer. The engine's own file counts its numbers below it.
+pub(super) const UNANSWERED: u64 = 1 << 62;
+
+/// Whether `id` is a number a host minted so: one of a host's own ids
+/// that bears [`UNANSWERED`]. The engine's own file never issued it, and
+/// its host counted the request `held` at that mint. A request whose
+/// controller's ticket followed such a ticket states a number of the
+/// kind that names no ticket, and that mint counted it too.
+pub(super) const fn unanswered(id: u64) -> bool {
+    let both = LeaseId::OWN | UNANSWERED;
+    id & both == both
+}
+
 /// What the file answers a request of a held band.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Admitted {
@@ -306,7 +321,8 @@ pub(crate) enum Admitted {
     /// The profile decides a new arrival: a request that states no ticket,
     /// or one that is not its own here. `booked` is the request's own part
     /// and the pools it stands on, and its caller ends that booking. The
-    /// hold counts this pass, whatever ticket the request stated.
+    /// hold counts this pass, whatever ticket the request stated but one
+    /// its host minted itself ([`unanswered`]).
     Arrived {
         /// The part booked and its pools: `None` at a pool with no worker.
         booked: Option<(Part, u8)>,
@@ -821,7 +837,8 @@ impl Tickets {
     /// nothing booked, takes no ticket, and no ticket on file is its own.
     ///
     /// A new arrival's pass is answered apart ([`Admitted::Arrived`]), and
-    /// the hold counts it, whatever ticket the request stated. A pass at
+    /// the hold counts it, whatever ticket the request stated but one its
+    /// host minted itself: that request was counted there. A pass at
     /// the stated ticket's turn is the ticket's, which was counted where
     /// it was issued. So is the pass of an earlier document's request
     /// that states a ticket.

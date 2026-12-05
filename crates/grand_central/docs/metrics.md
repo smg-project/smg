@@ -415,7 +415,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 
 - A ticket that a later spec holds no more gets its turn at once, and counts as `turn` there, under its admission's name.
 
-- `smg_policy_admission_held{admission}` is the tickets that wait now: the count that `queue_size` bounds.
+- `smg_policy_admission_held{admission}` is the tickets that wait now: the count that `queue_size` bounds, or two such counts in a gateway under a controller, as below.
   A ticket whose turn came is not in it, taken up or not.
 
 - The histogram `smg_policy_admission_wait_seconds{admission}` holds one wait a ticket, from its issue to the instant its waiting ended.
@@ -426,8 +426,32 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 - Under `log-only` no ticket is issued, so the three families count nothing more there.
   They read zero where the admission never held a request.
 
-- A gateway under a controller counts no request that it holds on a ticket of its own, in any admission family.
-  Its first ask got no answer, and its shed names the admission.
+- A gateway under a controller counts a request that it holds on a ticket of its own: one whose first ask got no answer.
+  The request counts as `held` when the ticket is issued, and as `full` or `closed` where it is shed there.
+
+- Such a ticket has one end, by its wait from its issue.
+  The end is `turn` where its controller's answer takes its place: a pick, a shed, or a ticket of the controller's.
+
+- It is `turn` too where the gateway's own engine decides the request, because no later ask would reach the controller.
+  Else it is `waited`, `closed` or `client` as above, and never `abandoned`.
+
+- Under `enforce` the gateway's own engine counts no second answer of that request: where it decides it there, and behind a controller's answer that the gateway gives up.
+  A ticket that the engine then issues counts as a ticket alone: its end, its wait and the gauge.
+
+- A spec that turns the admission to `log-only` while such a ticket waits counts its request by its own mode, where the gateway's own engine decides it.
+  It counts a request on the engine's own ticket so.
+
+- A controller's ticket that takes the own ticket's place keeps the request counted.
+  Under `enforce` the gateway's own engine counts nothing more among the requests where it later decides that request, behind that ticket or one that follows it.
+
+- A controller's ticket that takes the place of a ticket that the gateway's own engine issued keeps nothing.
+  The engine counts that request again where it later decides it.
+
+- `smg_policy_admission_held` counts such a ticket while it waits, with the tickets that the gateway's own engine issued.
+  `queue_size` bounds each of the two counts, so the gauge can read up to twice that.
+
+- The controller counts that request again, as the new arrival it is there.
+  So one request may show on two pages: `held` on its gateway's, and by its controller's answer on the controller's.
 
 - `smg_policy_admission_limit_requests_total{admission,limit,result}` counts the requests at their first decision by a limit's answer.
   `result` is `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`.

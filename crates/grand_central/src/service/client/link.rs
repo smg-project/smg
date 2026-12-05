@@ -834,6 +834,16 @@ impl Link {
         self.shared.lets_go(id);
     }
 
+    /// The ticket of number `id` ended at its host, and no controller
+    /// minted that number: the waiter filed under it goes, and the link
+    /// remembers nothing of the ticket. No controller tells a turn of
+    /// such a ticket, so no turn crosses its end. The tickets the link
+    /// remembers as let go are those of its controller
+    /// ([`Self::lets_go`]), and this one takes no place among them.
+    pub(crate) fn forgets(&self, id: u64) {
+        self.shared.state.lock().tickets.remove(&id);
+    }
+
     /// The keeper's word of one event its watch laid ([`Keys`]): the row
     /// `left` stands in its list of workers no more, and the row `laid`
     /// entered it, with the fingerprint of the registration key that row

@@ -37,7 +37,16 @@
 //! where the host's own document holds its band: only a controller places
 //! such a request. It waits on a ticket of the host's own
 //! ([`InProcess::asked_own`]), filed here. No controller tells its
-//! turn: the request asks again as one that kept its ticket.
+//! turn: the request asks again as one that kept its ticket. At its end
+//! its link forgets it ([`Link::forgets`]): the tickets a link remembers
+//! as let go are its controller's. The host's own engine counts that
+//! ticket whole, by the calls that count its own file's tickets: held at
+//! its mint, one end with its wait, and in the gauge while it waits.
+//! Where that engine then decides the request under `enforce`, it counts
+//! no second answer of it. Neither does it behind a controller's ticket
+//! that took the minted ticket's place: the file keeps that word of the
+//! ticket, and of each one that takes its place in turn. A ticket of the
+//! engine's own file in between hands on no such word.
 //!
 //! No number of a controller bears the bit of a host's own ids
 //! ([`LeaseId::OWN`]), and the engine's own file counts its numbers under
@@ -56,10 +65,14 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use tokio::sync::Notify;
 
-use super::{Room, Terms, Wait, Waiter, CLOSED};
+use super::{unanswered, Room, Terms, Wait, Waiter, CLOSED, UNANSWERED};
 use crate::{
     engine::{
         decision::{Queue, ShedReason, ADMISSION, ADMISSION_CLOSED},
+        framework::{
+            admission::{Judged, TicketEnd},
+            Engine,
+        },
         in_process::{
             place::{PlaceRequest, Ticket, Turn, Unplaced},
             InProcess, WorkerLists,
@@ -85,9 +98,41 @@ struct Held {
     waiter: Arc<Waiter>,
     link: Link,
     until: Instant,
-    /// The admission whose cap bounds the ticket, where the file minted
-    /// it itself.
-    own: Option<Arc<str>>,
+    /// What the file keeps of a ticket it minted itself, until the
+    /// ticket's one end is counted ([`Own`]).
+    own: Option<Own>,
+    /// Whether the ticket, a controller's, follows one the file minted
+    /// itself: it took that ticket's place, or the place of a ticket that
+    /// followed it. That mint counted its request `held`
+    /// ([`InProcess::asked_decided`]).
+    follows_own: bool,
+}
+
+/// What the file keeps of a ticket it minted itself: the admission whose
+/// cap bounds the ticket and whose counts take its one end, the band of
+/// its request, and the instant of its mint, which its wait is counted
+/// from. The host's own engine counts such a ticket whole, by the calls
+/// that count its own file's tickets: held at its mint
+/// ([`InProcess::asked_own`]), and one end ([`ended`]).
+#[derive(Debug)]
+struct Own {
+    admission: Arc<str>,
+    band: i32,
+    minted: Instant,
+}
+
+/// Counts the one end of a ticket the file minted itself, behind the wait
+/// from its mint to `now`: on the counts of its admission's name, as the
+/// engine's own file counts a ticket whose lines are gone. The end is
+/// `turn` where its controller's answer took its place, `waited` behind
+/// its longest wait, `closed` at the host's close, and `client` where its
+/// host gave it up. No turn of the engine's own is ever its, so it is
+/// never `abandoned`.
+fn ended(engine: &Engine, own: &Own, end: TicketEnd, now: Instant) {
+    if let Some(admitted) = engine.admitted() {
+        let waited = now.saturating_duration_since(own.minted);
+        admitted.ticket_ended(&own.admission, own.band, end, waited);
+    }
 }
 
 /// A waiter whose wait ends at `deadline` at the latest, for a ticket
@@ -117,8 +162,9 @@ struct File {
     /// How many tickets the file minted itself
     /// ([`InProcess::asked_own`]).
     minted: u64,
-    /// How many of them it holds, by the admission whose cap bounds
-    /// them.
+    /// How many of them wait, by the admission whose cap bounds them:
+    /// the count its gauge reads beside the engine's own file's
+    /// ([`InProcess::asked_waiting`]).
     own: FxHashMap<Arc<str>, u32>,
 }
 
@@ -132,22 +178,18 @@ impl File {
 }
 
 /// Takes `ticket` off the count of its admission's tickets that the file
-/// minted itself, where it is one of them.
+/// minted itself, where it is one of them whose end is not counted yet.
 fn uncount(own: &mut FxHashMap<Arc<str>, u32>, ticket: &Held) {
-    let Some(name) = &ticket.own else {
+    let Some(minted) = &ticket.own else {
         return;
     };
-    if let Some(count) = own.get_mut(name) {
+    if let Some(count) = own.get_mut(&minted.admission) {
         *count -= 1;
         if *count == 0 {
-            own.remove(name);
+            own.remove(&minted.admission);
         }
     }
 }
-
-/// The bit, under the bit of a host's own ids, of a number this file mints
-/// itself. The engine's own file counts its numbers below it.
-const UNANSWERED: u64 = 1 << 62;
 
 /// Whether `id` is a number of this file: one a controller minted, or one
 /// the file minted itself.
@@ -171,6 +213,33 @@ fn gone(link: &Link, id: u64) {
     link.queue_frame(wire::ticket_released(id, ReleaseReason::Abandoned));
 }
 
+/// Lets the ticket of number `id` go at `link`, which files no waiter
+/// under it from here. The link remembers a controller's ticket as let
+/// go, since a turn can cross the word that ends it ([`Link::lets_go`]).
+/// It forgets one the file minted itself ([`Link::forgets`]): no
+/// controller tells that ticket's turn, so its number takes no place
+/// among the tickets the link remembers.
+fn let_go(link: &Link, id: u64) {
+    if wired(id) {
+        link.lets_go(id);
+    } else {
+        link.forgets(id);
+    }
+}
+
+/// The ticket a request states to its host's own engine in the place of
+/// `stated`, a controller's ticket that followed one the file minted
+/// itself ([`Held::follows_own`]). It bears a number of that mint which
+/// names no ticket, and the wait `stated` states. The mint counted the
+/// request `held`: by the number that engine counts no second answer of
+/// it under `enforce`, as of a request that states the minted ticket.
+const fn counted_at_mint(stated: Ticket) -> Ticket {
+    Ticket {
+        id: LeaseId::OWN | UNANSWERED,
+        max_wait_micros: stated.max_wait_micros,
+    }
+}
+
 impl InProcess {
     /// What the host reads of `queue`, the ticket its controller answered
     /// `request` over `link`.
@@ -180,7 +249,9 @@ impl InProcess {
     /// The ticket waits what the queue states is left, from this call. A
     /// number that takes the place of the ticket the request stated waits
     /// no longer than that one had left: a request's wait runs from its
-    /// first answer.
+    /// first answer. Where the stated ticket is one the file minted
+    /// itself, or followed one, the file keeps that word of the number
+    /// ([`Held::follows_own`]).
     ///
     /// A ticket answered again keeps its file and its longest wait, and
     /// waits again: its host is handed a new waiter where the one on file
@@ -237,9 +308,21 @@ impl InProcess {
         // The ticket the request stated, where the answer names another:
         // its controller's file left it at the ask.
         let stated = request.ticket.filter(|stated| stated.id != id);
+        // The queue's ticket follows one the file minted itself where
+        // the stated ticket is one by its number, or followed one. A
+        // stated ticket of the engine's own file hands on no word: its
+        // request counts as any request on that file's tickets.
+        let mut follows_own = stated.is_some_and(|stated| unanswered(stated.id));
         let first = stated.and_then(|stated| {
             let held = file.leave(stated.id)?;
-            held.link.lets_go(stated.id);
+            let_go(&held.link, stated.id);
+            // A ticket of the host's own ends here as at a turn: its
+            // controller's ticket takes its place, and the host's own
+            // hold is over.
+            if let Some(own) = &held.own {
+                ended(engine, own, TicketEnd::Turn, Instant::now());
+            }
+            follows_own |= held.follows_own;
             Some(held.until)
         });
         match file.held.entry(id) {
@@ -247,6 +330,7 @@ impl InProcess {
             // the clock, gives way to a new one, to the same deadline.
             Entry::Occupied(mut on_file) => {
                 let held = on_file.get_mut();
+                held.follows_own |= follows_own;
                 if held.waiter.read().is_some() || held.waiter.deadline < held.until {
                     held.waiter = waiter_until(held.until, seed, terms);
                     held.link.holds(id, &held.waiter);
@@ -263,6 +347,7 @@ impl InProcess {
                     link,
                     until,
                     own: None,
+                    follows_own,
                 });
             }
         }
@@ -337,8 +422,15 @@ impl InProcess {
     /// asks again as a request that kept its ticket does, behind `pause`
     /// ([`Self::asked_kept`]), and its frame states no ticket. The
     /// admission's cap bounds how many of the admission's requests wait
-    /// so, and no series of the admission counts them. Behind the host's
-    /// close the request reads the close's shed.
+    /// so. Behind the host's close the request reads the close's shed.
+    ///
+    /// The host's own engine counts the ticket whole, by the calls that
+    /// count its own file's tickets. Among the requests it is `held` at
+    /// this mint, and `full` or `closed` where the request is shed here.
+    /// Among the tickets it has one end, with its wait from this mint
+    /// ([`ended`]). The gauge reads the count the cap bounds
+    /// ([`Self::asked_waiting`]). The request is counted again at its
+    /// controller, as the new arrival it is there.
     ///
     /// A host that holds no request decides by itself. So does one whose
     /// document names no such admission for the model, or names it by
@@ -373,13 +465,15 @@ impl InProcess {
         let seed = file.minted;
         let waiting = file.own.get(lines.name()).copied().unwrap_or(0);
         let refused = if file.closed {
-            Some((ShedReason::PolicyDeclined, ADMISSION_CLOSED))
+            Some((Judged::Closed, ShedReason::PolicyDeclined, ADMISSION_CLOSED))
         } else if waiting >= u32::from(terms.queue_size) {
-            Some((ShedReason::FlowLimit, ADMISSION))
+            Some((Judged::Full, ShedReason::FlowLimit, ADMISSION))
         } else {
             None
         };
-        if let Some((reason, emptied_by)) = refused {
+        if let Some((judged, reason, emptied_by)) = refused {
+            drop(file);
+            lines.count(request.priority, judged);
             return Some(Unplaced::Shed {
                 reason,
                 emptied_by,
@@ -388,17 +482,24 @@ impl InProcess {
             });
         }
         let id = LeaseId::OWN | UNANSWERED | seed;
-        let until = Instant::now() + terms.queue_timeout;
+        let minted = Instant::now();
+        let until = minted + terms.queue_timeout;
         let name: Arc<str> = Arc::from(lines.name());
         *file.own.entry(Arc::clone(&name)).or_default() += 1;
         let held = Held {
             waiter: waiter_until(until, seed, terms),
             link: link.clone(),
             until,
-            own: Some(name),
+            own: Some(Own {
+                admission: name,
+                band: request.priority,
+                minted,
+            }),
+            follows_own: false,
         };
         file.held.insert(id, held);
         drop(file);
+        lines.count(request.priority, Judged::Held);
         let wait = terms.queue_timeout.as_micros();
         let ticket = Ticket {
             id,
@@ -419,23 +520,70 @@ impl InProcess {
     /// one the file minted itself is said to no controller. The answer
     /// is whether the number is this file's: a ticket of the engine's
     /// own file is none of this file's.
+    ///
+    /// One the file minted itself is counted here, once: as `client`
+    /// under `said`, since its host gave it up, and as `turn` with none,
+    /// since its controller's queue took its place. One the close ended
+    /// was counted there, and one that ends with its request's decision
+    /// is counted as `turn` under its word ([`Self::asked_decided`]).
     pub(in crate::engine::in_process) fn asked_ended(
         &self,
         id: u64,
         said: Option<ReleaseReason>,
     ) -> bool {
+        let end = if said.is_some() {
+            TicketEnd::Client
+        } else {
+            TicketEnd::Turn
+        };
+        self.asked_ended_as(id, said, end).is_some()
+    }
+
+    /// [`Self::asked_ended`] for a ticket that ends with its request's
+    /// decision: an answer that is no queue took its place, or no later
+    /// ask mends its ask and its host's own engine decides. It is given
+    /// up by name, as abandoned. One the file minted itself is counted as
+    /// `turn`: its hold is over and its request goes on, and no client
+    /// left. The request states the ticket still, and by its number the
+    /// host's engine counts no second answer of it under `enforce`.
+    ///
+    /// A controller's ticket that followed one the file minted itself
+    /// bears no such number. The answer is the ticket its request states
+    /// to the host's engine in the place of `stated` ([`counted_at_mint`]).
+    /// `None` for any other ticket: its request states it as it is.
+    pub(in crate::engine::in_process) fn asked_decided(&self, stated: Ticket) -> Option<Ticket> {
+        let said = Some(ReleaseReason::Abandoned);
+        let follows_own = self.asked_ended_as(stated.id, said, TicketEnd::Turn)?;
+        follows_own.then(|| counted_at_mint(stated))
+    }
+
+    /// [`Self::asked_ended`], where a ticket the file minted itself is
+    /// counted by `end`. Its wait runs from its mint to this call, and to
+    /// its longest wait where that wait ended it. `None` for a number that
+    /// is not this file's. Else the answer is whether the ticket left the
+    /// file here as one that followed a ticket the file minted itself.
+    fn asked_ended_as(&self, id: u64, said: Option<ReleaseReason>, end: TicketEnd) -> Option<bool> {
         if !asked(id) {
-            return false;
+            return None;
         }
         let held = self.tickets.asked.file.lock().leave(id);
+        let follows_own = held.as_ref().is_some_and(|held| held.follows_own);
         if let Some(held) = held {
-            held.link.lets_go(id);
+            let_go(&held.link, id);
             let closed = matches!(held.waiter.read(), Some(Wait::Closed { .. }));
             if let Some(reason) = said.filter(|_| !closed && wired(id)) {
                 held.link.queue_frame(wire::ticket_released(id, reason));
             }
+            if let Some(mine) = &held.own {
+                let at = if end == TicketEnd::Waited {
+                    held.until
+                } else {
+                    Instant::now()
+                };
+                ended(self.in_force().spec.engine(), mine, end, at);
+            }
         }
-        true
+        Some(follows_own)
     }
 
     /// The host's own engine declines the request that its controller
@@ -445,6 +593,13 @@ impl InProcess {
     /// The ticket `stated` in the ask leaves the file with it: that word
     /// names it, or the queue took its place at the controller. A number
     /// no controller mints names no ticket, and nothing is said of it.
+    ///
+    /// The request states that ticket to the host's engine as it is,
+    /// whatever ticket it followed. An encode request with items takes no
+    /// step of an admission under `enforce` there
+    /// ([`unleased`](crate::engine::in_process::admitted::unleased)), so
+    /// that engine counts no answer of it. One with no item is not
+    /// declined so.
     #[cold]
     pub(in crate::engine::in_process) fn asked_declined(
         &self,
@@ -458,6 +613,25 @@ impl InProcess {
         if wired(queue.ticket) {
             gone(link, queue.ticket);
         }
+    }
+
+    /// `waiting`, the engine's own file's tickets that wait now by
+    /// admission, with the ones this file minted itself added: an
+    /// admission's two counts are one gauge. Each is the count the
+    /// admission's cap is held against in its file. A scrape's read, under
+    /// the file's lock.
+    pub(in crate::engine::in_process) fn asked_waiting(
+        &self,
+        mut waiting: Vec<(Arc<str>, u32)>,
+    ) -> Vec<(Arc<str>, u32)> {
+        let file = self.tickets.asked.file.lock();
+        for (name, count) in &file.own {
+            match waiting.iter_mut().find(|(known, _)| **known == **name) {
+                Some((_, sum)) => *sum += count,
+                None => waiting.push((Arc::clone(name), *count)),
+            }
+        }
+        waiting
     }
 
     /// The wait the ticket of number `id` has left on this host's clock,
@@ -512,7 +686,8 @@ impl InProcess {
                     waiter.turned();
                     return Some(Turn::Now);
                 }
-                self.asked_ended(id, Some(ReleaseReason::Abandoned));
+                // One the file minted itself is counted as `waited` here.
+                self.asked_ended_as(id, Some(ReleaseReason::Abandoned), TicketEnd::Waited);
                 Turn::Waited {
                     retry_after_secs: waiter.hint(),
                 }
@@ -529,22 +704,40 @@ impl InProcess {
     /// or gives it up. A queue a controller answers from here on is given
     /// up at once ([`Self::asked_held`]). The answer is how many tickets
     /// this call ended.
+    ///
+    /// The close is the one end of every ticket the file minted itself,
+    /// one that waits and one between two waits: each is counted as
+    /// `closed` here, once, and the gauge lets it go. What ends it on
+    /// the file later counts nothing more.
     pub(super) fn asked_closed(&self) -> usize {
-        let ended: Vec<(u64, Arc<Waiter>, Link)> = {
+        let now = Instant::now();
+        let mut minted = Vec::new();
+        let closed: Vec<(u64, Arc<Waiter>, Link)> = {
             let mut file = self.tickets.asked.file.lock();
             file.closed = true;
+            let File { held, own, .. } = &mut *file;
+            for ticket in held.values_mut() {
+                uncount(own, ticket);
+                minted.extend(ticket.own.take());
+            }
             let waits = |(id, held): (&u64, &Held)| {
                 let waiting = held.waiter.read().is_none();
                 waiting.then(|| (*id, Arc::clone(&held.waiter), held.link.clone()))
             };
-            file.held.iter().filter_map(waits).collect()
+            held.iter().filter_map(waits).collect()
         };
-        let count = ended.len();
-        for (id, waiter, link) in ended {
-            link.lets_go(id);
+        let count = closed.len();
+        for (id, waiter, link) in closed {
+            let_go(&link, id);
             waiter.end(CLOSED | u32::from(waiter.hint()) << 8);
             if wired(id) {
                 link.queue_frame(wire::ticket_released(id, ReleaseReason::Abandoned));
+            }
+        }
+        if !minted.is_empty() {
+            let document = self.in_force();
+            for mine in &minted {
+                ended(document.spec.engine(), mine, TicketEnd::Closed, now);
             }
         }
         count
@@ -554,17 +747,29 @@ impl InProcess {
     /// on leaves the file a lease's dispatch deadline behind its longest
     /// wait, whatever its waiter's own deadline. Its controller's own
     /// pass ends it by the same bound, so no word is said of it. One the
-    /// file minted itself leaves by the same bound.
+    /// file minted itself leaves by the same bound, and is counted as
+    /// `waited`, behind its longest wait: nobody gave it up.
     pub(in crate::engine::in_process) fn asked_swept(&self, now: Instant) {
-        let mut file = self.tickets.asked.file.lock();
-        let File { held, own, .. } = &mut *file;
-        held.retain(|&id, ticket| {
-            let stale = now.saturating_duration_since(ticket.until) >= DISPATCH_TTL;
-            if stale {
-                ticket.link.lets_go(id);
-                uncount(own, ticket);
+        let mut minted = Vec::new();
+        {
+            let mut file = self.tickets.asked.file.lock();
+            let File { held, own, .. } = &mut *file;
+            held.retain(|&id, ticket| {
+                let stale = now.saturating_duration_since(ticket.until) >= DISPATCH_TTL;
+                if stale {
+                    let_go(&ticket.link, id);
+                    uncount(own, ticket);
+                    let until = ticket.until;
+                    minted.extend(ticket.own.take().map(|mine| (mine, until)));
+                }
+                !stale
+            });
+        }
+        if !minted.is_empty() {
+            let document = self.in_force();
+            for (mine, until) in &minted {
+                ended(document.spec.engine(), mine, TicketEnd::Waited, *until);
             }
-            !stale
-        });
+        }
     }
 }

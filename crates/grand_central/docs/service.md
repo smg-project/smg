@@ -1598,7 +1598,7 @@ let placement = asked.place(&request)?;
   `Asked::place` answers it a ticket of the host's own (`Unplaced::Held`), which waits the admission's longest wait at most.
 
 - Such a request asks again as one that kept its ticket, and its frame states no ticket.
-  No admission series counts it.
+  The host's engine counts the request and its ticket in the admission's series, and the controller counts the request again.
 
 - `Asked::unavailable` says why no answer came, and is read ahead of `place`.
   It answers the link's own `DecisionUnavailable`, a record that may grow.
