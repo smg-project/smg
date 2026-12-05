@@ -871,6 +871,41 @@ mod tests {
     }
 
     #[test]
+    fn past_its_frames_a_short_clip_reads_as_silence() {
+        // Past its frames a clip reads as silence: the floor of its own scale, eight decades of
+        // power below its loudest value, so two below it once scaled by a quarter. The short clip
+        // has a tenth of the amplitude of the long one, so the floor of the louder clip of the
+        // batch lies two decades above its own.
+        let tone = |samples: usize, amplitude: f32| DecodedAudio {
+            samples: (0..samples)
+                .map(|index| (index as f32 * 0.07).sin() * amplitude)
+                .collect(),
+            sample_rate: 16_000,
+        };
+        let processor = Qwen3AudioProcessor::new();
+        let short = tone(11_680, 0.05);
+        let batch = processor
+            .preprocess_decoded_clips(&[&tone(32_000, 0.5), &short])
+            .unwrap()
+            .encoder_input;
+        let batch = batch.as_f32();
+        let alone = processor
+            .preprocess_decoded_clips(&[&short])
+            .unwrap()
+            .encoder_input;
+        let alone = alone.as_f32();
+        let silence = alone.iter().copied().fold(f32::NEG_INFINITY, f32::max) - 2.0;
+        let past = batch.slice(ndarray::s![1, .., alone.shape()[2]..]);
+        assert!(!past.is_empty());
+        for value in past {
+            assert!(
+                (value - silence).abs() < 1e-5,
+                "past its frames the clip reads {value}, its silence {silence}"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_sub_hop_clip_in_mixed_batch() {
         let error = Qwen3AudioProcessor::new()
             .preprocess_decoded_clips(&[&decoded(320), &decoded(159)])
