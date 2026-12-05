@@ -15,8 +15,8 @@
 //! of the admissions' shape and of what they ask of a host
 //! ([`check_admissions`](super::admission::check_admissions)): an
 //! admission under `enforce` with a line under the plan `epd`, a line of
-//! the `encode` pool, and an admission whose bindings keep two counts of
-//! sends on one side.
+//! the `encode` pool whose sum names a `sent.` term, and an admission
+//! whose bindings keep two counts of sends on one side.
 //!
 //! An admission's limits are built here too, each with its budget by the
 //! admission's `share` and in its own mode. The words of a line are asked
@@ -50,10 +50,11 @@ use crate::{
 /// mode.
 const ON_UNDER_EPD: &str = "an admission under `enforce`, under the plan `epd`";
 
-/// What this build lacks under a line of the `encode` side: no line reads
-/// the encoders' pool, and no count takes an encoder's send. A line of an
-/// `epd` binding reads the pool of its prefills or of its decodes.
-const ENCODE_LINE: &str = "an admission that is on, whose line reads the `encode` pool";
+/// What this build lacks under a line of the `encode` side whose sum
+/// names a `sent.` term: no count takes an encoder's send. A line of the
+/// encoders reads what they report, and only gates.
+const ENCODE_LINE_COUNTS_SENDS: &str =
+    "an admission that is on, whose line of the `encode` pool names a `sent.` term";
 
 /// What this build lacks where two bindings of one admission keep two
 /// counts of sends on one side: an admission's line reads one count.
@@ -76,8 +77,9 @@ fn names(binding: &BindingSpec, name: &str) -> bool {
 /// signal, in its sum or as its capacity, has the engine keep the
 /// document's signals ([`Admitted::name_signals`]).
 /// `reads_share` is the host's word of an admission's `share`: for a
-/// host that reads none each hold is built at the whole share, whatever
-/// the document states.
+/// host that reads none each hold is built at the whole share, and each
+/// limit's budget with the limit's whole amount, whatever the document
+/// states. Such a host counts for every gateway at once.
 ///
 /// # Errors
 ///
@@ -133,8 +135,9 @@ pub(super) fn admitted_of(
             let (capacity, by_signal) = super::profile::capacity_of(&line.capacity, signals, &at)?;
             reads |= !signal_terms.is_empty() || by_signal.is_some();
             let side = line.pool.as_deref().unwrap_or("single");
-            if side == "encode" {
-                deferred.note(at.field("pool"), ENCODE_LINE);
+            let counts = terms.iter().any(|(term, _)| term.reads_sent());
+            if side == "encode" && counts {
+                deferred.note(at.field("used"), ENCODE_LINE_COUNTS_SENDS);
                 continue;
             }
             // The side's count of sends, under the two settings of the
@@ -145,8 +148,7 @@ pub(super) fn admitted_of(
                 report_delay_ms: profile.sent_report_delay_ms,
                 uncached_floor: None,
             });
-            let counts = terms.iter().any(|(term, _)| term.reads_sent());
-            let pool = usize::from(side == "decode");
+            let pool = LineRule::pool_of(side);
             let tally = settings.filter(|_| counts).map(&mut sent);
             // The admissions' own count beside the side's, under the same
             // two settings: it takes the send of a pick that a sessions
@@ -169,10 +171,13 @@ pub(super) fn admitted_of(
         }
         let places = || named.iter().map(|(place, _)| *place);
         if !admission.limits.is_empty() {
+            // A host that counts for every gateway at once reads no share:
+            // each budget there is the limit's whole amount.
+            let share = if reads_share { admission.share } else { 1.0 };
             let built = |limit: &AdmissionLimit| {
                 let (requests, tokens) = (limit.requests_per_minute, limit.tokens_per_minute);
                 let enforces = limit.mode == AdmissionMode::Enforce;
-                Limit::new(limit.by, requests, tokens, admission.share).enforcing(enforces)
+                Limit::new(limit.by, requests, tokens, share).enforcing(enforces)
             };
             admitted.limit(name, admission.limits.iter().map(built).collect(), places());
         }

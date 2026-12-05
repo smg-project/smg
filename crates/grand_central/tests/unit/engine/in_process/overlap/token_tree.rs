@@ -138,6 +138,47 @@ fn an_entry_whose_ids_do_not_fill_their_last_page_counts_its_whole_pages() {
     assert_eq!(whole.tree, Some(TreeMatch::new(7 * BLOCK, 7 * BLOCK)));
 }
 
+/// A host that holds no text names a request hashed by its text by the
+/// hashes of its windows, a page a window, and its key states the tokens a
+/// window stands for: the window's bytes at the crate's bytes a token.
+/// The engine states that match in bytes again, both counts, and it ends
+/// where a window ends. The request's blocks are its windows. A request
+/// hashed by its token ids under the same key states tokens, as before.
+#[test]
+fn a_text_request_under_a_unit_states_its_match_in_bytes() {
+    const PAGE: u32 = 2;
+    const WINDOW: u32 = BLOCK * crate::engine::TEXT_BYTES_PER_TOKEN;
+    let (affinity, _tree) = lending_by(PAGE as usize, false);
+    let bed = Bed::new(affinity, preset("cache_aware"), 4);
+    // Eight windows behind one page of a partition, a page a window.
+    let ids: Vec<u32> = (100..100 + PAGE).chain(7_000..7_000 + 8 * PAGE).collect();
+    let facts = |hash_kind, block_size| RequestFacts {
+        model: MODEL,
+        seed: 7,
+        now_micros: NOW,
+        prompt_tokens: 8 * BLOCK,
+        hash_kind,
+        block_size,
+        ..RequestFacts::default()
+    };
+    let named = |facts: &RequestFacts<'_>, pages: usize, target: Option<u32>| {
+        let ids = &ids[..(1 + pages) * PAGE as usize];
+        let mut key = TokenKey::of(Cow::Borrowed(ids), PAGE as usize);
+        key.page_tokens = BLOCK;
+        bed.decide_keyed(facts, Some(key), target)
+            .expect("rows named")
+    };
+    let text = facts(HashKind::Text, WINDOW);
+    assert!(named(&text, 5, Some(1)).holders.is_empty());
+    let partly = named(&text, 8, Some(1));
+    assert_eq!(partly.holders, [(1, 0, 5)]);
+    assert_eq!(partly.tree, Some(TreeMatch::new(5 * WINDOW, 8 * WINDOW)));
+    // The entry that ask wrote, for a request hashed by its token ids.
+    let tokens = named(&facts(HashKind::Token, BLOCK), 8, None);
+    assert_eq!(tokens.holders, [(1, 0, 8)]);
+    assert_eq!(tokens.tree, Some(TreeMatch::new(8 * BLOCK, 8 * BLOCK)));
+}
+
 /// Two conversations that begin alike for longer than a host hashes are each
 /// named their own worker, by every block they were sent: the tree matches
 /// the whole prompt. The record of hashed prefixes holds the first 256

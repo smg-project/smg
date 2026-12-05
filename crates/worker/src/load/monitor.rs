@@ -2530,6 +2530,7 @@ impl<G: Generation> WorkerMonitor<G> {
         // JSON response is not mistaken for an authoritative empty snapshot.
         #[derive(serde::Deserialize)]
         struct NativeResponse {
+            #[serde(deserialize_with = "value_bounds::rows")]
             loads: Vec<SchedulerLoadSnapshot>,
             #[serde(flatten)]
             response: WorkerLoadResponse,
@@ -4422,6 +4423,29 @@ mod native_loads_tests {
             memo.get(worker.url()).and_then(|hit| hit.memo.answered()),
             Some(NativeLoadsPath::Engine)
         );
+    }
+
+    /// The report a worker keeps until its next poll holds room for the
+    /// rows it read: one row for one rank, and for more ranks the room of
+    /// a list grown row by row.
+    #[tokio::test]
+    async fn a_report_of_one_rank_holds_room_for_one_row() {
+        for (body, ranks) in [(NATIVE_BODY, 1), (NATIVE_DP_BODY, 2)] {
+            let stub = spawn_engine(StatusCode::OK, body).await;
+            let worker = gauge_worker(&stub.url);
+
+            let resp = WorkerMonitor::fetch_http_load(&worker, None, NativeLoadsFile::next_round())
+                .await
+                .expect("load response");
+
+            assert_eq!(resp.loads.len(), ranks);
+            let mut grown = Vec::new();
+            for row in &resp.loads {
+                grown.push(row.clone());
+            }
+            let room = if ranks == 1 { 1 } else { grown.capacity() };
+            assert_eq!(resp.loads.capacity(), room, "{ranks} ranks");
+        }
     }
 
     /// Seventy named values for rank 0, and for rank 1 a `values` key of

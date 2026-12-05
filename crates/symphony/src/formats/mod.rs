@@ -13,6 +13,7 @@
 
 use crate::shape::{Layout, Message};
 
+pub mod beam;
 pub mod command;
 pub mod deepseek_v3;
 pub mod deepseek_v3_1;
@@ -60,6 +61,7 @@ pub mod steptml;
 pub mod xlam;
 pub mod zaya;
 
+pub use beam::beam;
 pub use command::command;
 pub use deepseek_v3::deepseek_v3;
 pub use deepseek_v3_1::deepseek_v3_1;
@@ -83,7 +85,7 @@ pub use json::json;
 pub use k2_horizon::k2_horizon;
 pub use kimi_k2::{kimi, kimi_k2};
 pub use kimi_k3::kimi_k3;
-pub use lfm2_5::{lfm2_5, lfm2_5_quoted};
+pub use lfm2_5::{lfm2_5, lfm2_5_quoted, lfm2_5_single_quoted};
 pub use ling::ling;
 pub use llama4::llama4;
 pub use llama_nemotron::llama_nemotron;

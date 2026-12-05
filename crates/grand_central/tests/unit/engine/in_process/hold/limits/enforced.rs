@@ -473,3 +473,48 @@ fn a_held_request_a_controller_asks_for_again_with_its_ticket_is_charged_once() 
     );
     assert_eq!(judged(engine), (3, 0), "its turn charges nothing");
 }
+
+/// A ticket is its own gateway's alone at the limits' step. A second
+/// gateway that states the first one's ticket beside a request of its own
+/// is charged as a new arrival, while that ticket waits and behind its
+/// turn, and is never passed on it. The ticket stands for the gateway that
+/// took it: its ask at the turn is picked, and charged nothing.
+#[test]
+fn another_gateways_ticket_leaves_a_request_a_new_arrival_at_the_limits() {
+    // Two workers of one send each: the line's limit is two. The budget is
+    // six requests a minute, so a charge shows as one more passed.
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let engine = hosted(&enforcing(stock("round_robin"), lines, 4, 6));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = || {
+        let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    let fitted: Vec<_> = (0..2).map(|_| place().expect("room")).collect();
+    let own = |ticket: Option<u64>| single_asked_by_a_controller(engine, &members, 1, ticket);
+    let other = |ticket: Option<u64>| single_asked_by(GatewayId(8), engine, &members, 2, ticket);
+    let waits = own(None);
+    let Decision::Queue(queue) = waits else {
+        panic!("a ticket: {waits:?}");
+    };
+    assert_eq!(judged(engine), (3, 0), "two placed, and one that waits");
+
+    // The ticket waits: the other gateway's request is a new arrival.
+    let stranger = other(Some(queue.ticket));
+    assert_eq!(judged(engine), (4, 0), "charged as a new arrival");
+    let Decision::Queue(behind) = stranger else {
+        panic!("a ticket of its own: {stranger:?}");
+    };
+    assert_ne!(behind.ticket, queue.ticket, "a ticket of its own");
+
+    drop(fitted);
+    engine.sweep(Instant::now());
+    // The ticket has turned: it is still not the other gateway's.
+    let stranger = other(Some(queue.ticket));
+    assert_eq!(judged(engine), (5, 0), "charged behind the turn too");
+    assert!(stranger.pick().is_none(), "not passed on it: {stranger:?}");
+    let turned = own(Some(queue.ticket));
+    assert!(turned.pick().is_some(), "its own turn: {turned:?}");
+    assert_eq!(judged(engine), (5, 0), "its own turn charges nothing");
+}

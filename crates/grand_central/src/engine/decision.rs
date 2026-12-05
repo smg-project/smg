@@ -639,7 +639,8 @@ pub enum OverlapSource {
     /// The match of a tree the host lends: the match's size of the
     /// request's, in the tree's own unit and not in blocks. The unit is
     /// tokens for a request hashed by its token ids and characters for one
-    /// hashed by its text, a host's marker in neither.
+    /// hashed by its text, a host's marker in neither. It is bytes for a
+    /// request of text that a token tree matched by its hashed windows.
     Tree,
     /// The head of the request a placement map its host lends holds for
     /// the worker, under a hash index: the head's tokens of the request's

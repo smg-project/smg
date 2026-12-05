@@ -129,8 +129,8 @@ use crate::{
         lease_events,
         prompt_hashes::PromptHashes,
         view::{
-            blocks_within, fingerprint, AffinityFacts, AffinityHolder, AffinityRows, HashKind,
-            Phase, RequestFacts, TreeMatch, WorkerId,
+            blocks_within, fingerprint, units_within, AffinityFacts, AffinityHolder, AffinityRows,
+            HashKind, Phase, RequestFacts, TreeMatch, WorkerId,
         },
         warm_up::WarmUpState,
     },
@@ -1511,6 +1511,28 @@ fn tokens_behind(
                 behind(found.input_token_count),
             )
         }
+    }
+}
+
+/// The match of a lent token tree as a decision's rows state it
+/// ([`TreeMatch`]), of the two counts [`tokens_behind`] answers. A key of
+/// token ids states them as they are. Under a unit, a request hashed by
+/// its text was named by its windows, a page each, and a page stood for
+/// the window's bytes at the crate's bytes a token: its counts are stated
+/// in bytes again ([`units_within`]), in whole windows. The kind is read
+/// under a unit alone, which no key of token ids states.
+///
+/// The unit is asked first, as [`tokens_behind`] asks it, and each arm
+/// narrows its own counts: a key that states none is answered on that one
+/// test.
+#[inline]
+fn stated_by(key: &TokenKey<'_>, kind: HashKind, matched: usize, of: usize) -> TreeMatch {
+    match key.page_tokens {
+        0 => TreeMatch::new(count(matched), count(of)),
+        _ => TreeMatch::new(
+            units_within(count(matched), kind),
+            units_within(count(of), kind),
+        ),
     }
 }
 
@@ -3710,18 +3732,19 @@ fn in_table<T>(
     clippy::too_many_arguments,
     reason = "what `decide_by_columns` takes, the request's entry in a tree, and its hashes where its making left them out"
 )]
-pub(super) fn decide_in_trees<'a, 'p, 'h>(
+pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
     affinity: &Affinity,
     spec: &AppliedSpec,
     facts: &RequestFacts<'_>,
     prefill: Option<impl Fn() -> SideList<'a>>,
     decode: impl Fn() -> SideList<'a>,
     columns: &mut [Column; 2],
+    scratch: &mut S,
     token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
-    mut decide: impl FnMut(&[AffinityFacts], &[AffinityFacts]) -> Decision,
-    mut turn: impl FnMut(&mut Decision, &[AffinityFacts]),
+    mut decide: impl FnMut(&mut S, &[AffinityFacts], &[AffinityFacts]) -> Decision,
+    mut turn: impl FnMut(&mut S, &mut Decision, &[AffinityFacts], &[AffinityFacts]),
 ) -> Decision {
     let reads = |phase| spec.engine().needs_for_phase(phase).affinity;
     let [prefill_column, decode_column] = columns;
@@ -3783,9 +3806,11 @@ pub(super) fn decide_in_trees<'a, 'p, 'h>(
             let at = sent_for(decision, Side::Decode)?.pair?.decode_position as usize;
             Some(decode_workers.get(at)?.url())
         };
+        // The decision's scratch goes to the decision and then to what its
+        // caller turns behind it, as on the other road.
         let mut decide_over = |prefills: &[AffinityFacts], decodes: &[AffinityFacts]| {
-            let mut decision = decide(prefills, decodes);
-            turn(&mut decision, prefills);
+            let mut decision = decide(scratch, prefills, decodes);
+            turn(scratch, &mut decision, prefills, decodes);
             decision
         };
         let mut decided = None;
@@ -3879,14 +3904,22 @@ pub(super) fn no_list<'h>() -> Option<&'h PromptHashes> {
 /// read at the side's phase and by the side's own profile's word of the
 /// record ([`column()`]), which the list's table read. A side whose phase
 /// reads none pays one test and is shown an empty column ([`Column::rest`]).
-/// `decide` is the decision over the two columns.
+/// `decide` is the decision over the two columns. It is written into
+/// `room`, which the caller lends: the decision is read here, and by its
+/// caller, where it was written. Answered as a value, it was copied out of
+/// this function and out of each one that handed it on.
 ///
 /// `turn` is what the caller turns in the decision where it stands, by
-/// the prefills' column and ahead of each side's word and write: a pair
+/// the two columns and ahead of each side's word and write: a pair
 /// states what its prefill holds and names a held decode again. It is
 /// handed beside the decision so that the decision is built where it is
 /// read here: turned inside the closure that made it, a pair's decision
 /// was copied once more on its way out.
+///
+/// `scratch` is the decision's own, handed to `decide` and then to
+/// `turn`: what a caller does right behind its decision, on the scratch
+/// as that decision left it, it does in `turn`. A pair asks its sides'
+/// shadows there, where the decision stands and is read by reference.
 ///
 /// Behind its pick each side's record keeps where the prompt went
 /// ([`record_by_column`]), where that side's profile is told of the side
@@ -3910,19 +3943,21 @@ pub(super) fn no_list<'h>() -> Option<&'h PromptHashes> {
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "what is kept, the request's facts, the two lists and their columns, the target its caller takes, the decision and what its caller turns in it"
+    reason = "what is kept, the request's facts, the two lists and their columns, the decision's scratch, the target its caller takes, the decision, what its caller turns in it and its room"
 )]
-pub(super) fn decide_by_columns<'a>(
+pub(super) fn decide_by_columns<'a, S>(
     affinity: &Affinity,
     spec: &AppliedSpec,
     facts: &RequestFacts<'_>,
     prefill: Option<impl Fn() -> SideList<'a>>,
     decode: impl Fn() -> SideList<'a>,
     columns: &mut [Column; 2],
+    scratch: &mut S,
     sends_to: impl Fn(&Target) -> bool,
-    decide: impl FnOnce(&[AffinityFacts], &[AffinityFacts]) -> Decision,
-    turn: impl FnOnce(&mut Decision, &[AffinityFacts]),
-) -> Decision {
+    decide: impl FnOnce(&mut S, &[AffinityFacts], &[AffinityFacts]) -> Decision,
+    turn: impl FnOnce(&mut S, &mut Decision, &[AffinityFacts], &[AffinityFacts]),
+    room: &mut Decision,
+) {
     let reads = |phase| spec.engine().needs_for_phase(phase).affinity;
     let fill = |list: SideList<'_>, phase, column_of: &mut Column| {
         let SideList { pool, workers, ids } = list;
@@ -3942,16 +3977,17 @@ pub(super) fn decide_by_columns<'a>(
         None
     };
     let (prefill_column, decode_column) = (prefill_column.rows(), decode_column.rows());
-    let mut decision = decide(prefill_column, decode_column);
-    turn(&mut decision, prefill_column);
-    let told = |side| lease_events::stages_hear(&decision, side);
+    *room = decide(scratch, prefill_column, decode_column);
+    turn(scratch, room, prefill_column, decode_column);
+    let decision = &*room;
+    let told = |side| lease_events::stages_hear(decision, side);
     let prefill_read = prefill_read.filter(|_| told(Side::Prefill));
     let decode_read = decode_read.filter(|_| told(Side::Decode));
     if prefill_read.is_none() && decode_read.is_none() {
-        return decision;
+        return;
     }
-    let Some(sent) = sent_to(&decision, sends_to) else {
-        return decision;
+    let Some(sent) = sent_to(decision, sends_to) else {
+        return;
     };
     if let (Some(read), Some(list)) = (prefill_read, &prefill) {
         let (pool, id) = (list().pool, sent.id);
@@ -3961,7 +3997,6 @@ pub(super) fn decide_by_columns<'a>(
         let (pool, id) = (decode().pool, pair.decode_id);
         record_by_column(pool, Phase::Decode, facts, read, decode_column, id);
     }
-    decision
 }
 
 /// States in a decision's pick what its first target holds of the request
@@ -4402,7 +4437,7 @@ impl Table {
                 sent.match_and_insert_with(&key.tokens, |found| {
                     // The marker is no part of the prompt, nor of its size.
                     let (matched, of) = tokens_behind(sent, &key, found);
-                    let tree = TreeMatch::new(count(matched), count(of));
+                    let tree = stated_by(&key, facts.hash_kind, matched, of);
                     over(&found.matched_tenants, tree, self.blocks_of(matched, facts))
                 });
             };

@@ -603,6 +603,7 @@ fn a_controllers_ask_states_its_ticket_its_term_and_whether_its_gateway_holds() 
             minted_under: term,
             holds,
             gateway: GatewayId(7),
+            body_tokens: 0,
         };
         let mut asks = Asks::of(stated(), Some(&members));
         asks.request.facts.priority = -100;
@@ -831,6 +832,7 @@ fn asked(engine: &InProcess, lists: WorkerLists<'_>, seed: u64) -> Decision {
         minted_under: 3 << LeaseId::MINTED_UNDER,
         holds: true,
         gateway: GatewayId(7),
+        body_tokens: 0,
     };
     let mut request = stated();
     request.facts.priority = -100;
@@ -1004,6 +1006,7 @@ fn a_kept_decode_that_a_call_issues_books_on_to_its_send() {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     };
     kept.ended(Side::Prefill, end);
     assert_eq!(
@@ -1083,6 +1086,7 @@ fn a_kept_decode_issued_with_its_prefill_books_on_past_its_prefills_end() {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     };
     kept.ended(Side::Prefill, end);
     assert_eq!(
@@ -1165,6 +1169,7 @@ fn a_kept_side_books_on_to_its_send_under_log_only_at_a_share_under_one() {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     };
     kept.ended(Side::Prefill, end);
     assert_eq!(

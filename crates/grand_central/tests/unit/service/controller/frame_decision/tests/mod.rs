@@ -12,6 +12,7 @@
 //! - `demands`: a frame that states its request's hard demands;
 //! - `encode`: an encode request's frame;
 //! - `found`: a frame over workers a provider found;
+//! - `limits`: a frame under the limits of an admission that is on;
 //! - `named`: a frame whose request names its worker;
 //! - `profiles`: a frame whose request names its profile;
 //! - `ring`: a frame that states its request's place on its gateway's
@@ -92,6 +93,7 @@ mod found;
 mod held;
 mod labelled;
 mod leaving;
+mod limits;
 mod named;
 mod pair;
 mod profiles;

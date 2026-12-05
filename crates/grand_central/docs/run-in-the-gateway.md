@@ -1,0 +1,167 @@
+# Run Grand Central inside the gateway
+
+This page is for an operator who runs one SMG gateway today and wants Grand Central to choose its workers.
+It covers the three flags, what runs when you write no spec, and what changes when you supply one.
+Here Grand Central runs *in process*: inside the gateway's own program.
+Remote mode, where gateways ask a standalone service, has [its own page](service.md).
+
+## What your flags already mean
+
+Every `--policy` value the gateway takes today has a policy spec behind it.
+The gateway prints that spec with `--print-policy-spec`, and starts nothing:
+
+```sh
+./target/debug/smg launch --worker-urls http://127.0.0.1:39411 http://127.0.0.1:39412 --policy round_robin --print-policy-spec
+```
+
+The commands on this page run the debug build that [the try-it page](try-it.md#before-you-start) makes.
+
+The same line with other `--policy` values prints these profiles:
+
+| `--policy` | Scorer | Picker | Anything more |
+|---|---|---|---|
+| `round_robin` | none | `round-robin` | |
+| `random` | none | `random` | |
+| `passthrough` | none | `passthrough` | |
+| `least_load` | `least-load` | `best` | |
+| `power_of_two` | `least-load` | `power-of-two` | |
+| `bucket` | `bucket` | `best` | |
+| `consistent_hashing` | `consistent-hash` | `best` | The binding gains a `routing_key` block of four header sources. |
+
+Each profile keeps the same three filters: `healthy`, `not-overloaded` and `not-tried`.
+Each spec has one binding, which sends every model to its one profile.
+The other three values are `cache_aware`, which is the default, `prefix_hash` and `manual`.
+Print each to read its spec.
+
+This shows the rule of the whole page.
+A gateway that Grand Central chooses workers for always runs a spec.
+Either you supply the file, or the gateway builds the spec from its routing flags.
+`--print-policy-spec` shows you the spec it would build, so you can start from it.
+
+## The three flags
+
+| Flag | What it does | Default |
+|---|---|---|
+| `--grand-central on` or `off` | Whether Grand Central chooses the workers, for the whole gateway. | `off` |
+| `--policy-spec FILE` | Runs this spec in place of the one the routing flags mean. | none |
+| `--print-policy-spec` | Prints the spec the routing flags mean, then exits. | off |
+
+With `--grand-central off`, the gateway's built-in policies choose, as before.
+The start then refuses `--policy-spec`: a spec runs under `on` alone.
+The print needs neither `--grand-central on` nor the listener flags.
+The command line refuses the print beside `--policy-spec`.
+
+A gateway whose every router is a third-party provider's starts no Grand Central even with `on`, and says so in one log line.
+Beside `--policy-spec`, such a gateway refuses to start.
+
+## Turn it on with no spec
+
+Add `--grand-central on` to your current start line, and keep your routing flags.
+The gateway builds the spec those flags mean, the same one `--print-policy-spec` shows.
+Grand Central then places the gateway's requests.
+
+A worker that registers with a `policy` label can name its model's policy, as with the built-in policies.
+With no spec file, the gateway follows that label: the model's single requests get a profile of their own.
+
+## Turn it on with your own spec
+
+Save a spec to a file, for example by the print above.
+Start the gateway with `--grand-central on --policy-spec FILE`, and take your routing flags out:
+
+```sh
+./target/debug/smg launch --host 127.0.0.1 --port 39410 --prometheus-port 39419 \
+  --worker-urls http://127.0.0.1:39411 http://127.0.0.1:39412 \
+  --grand-central on --policy-spec policy.yaml
+```
+
+The spec replaces the routing flags, so the gateway refuses each of them by name.
+That covers:
+
+- a policy name and a policy's own settings;
+- the overload switch and the shed flag;
+- the warm-up and pairing settings;
+- `--routing-key-override`, `--grouped-dp-sticky` and `--dp-minimum-tokens-scheduler`.
+
+The two overload thresholds are not replaced: `--worker-overload-waiting-requests` and `--worker-overload-token-usage` stay on the line.
+The command line refuses a replaced flag once you type it, even at its default value.
+For example, `--policy round_robin` with `--policy-spec` stops the start with exit 2:
+
+```text
+error: the argument '--policy <POLICY>' cannot be used with '--policy-spec <FILE>'
+```
+
+Some facts about the file:
+
+- The gateway reads it once, at the start; an edit needs a restart, and a restart empties the kept decisions.
+- A relative path is read from the folder you start the gateway in.
+- A file with the extension `json`, in any letter case, is read as JSON, and any other name as YAML.
+- The start prints `Policy: document policy.yaml` as soon as it has read the command line.
+  A start that refuses the file prints that line too, then an `Error:` line that holds `Grand Central:` and the reason.
+- Under `--enable-igw`, or a discovery flag that turns IGW mode on, the start prints no `Policy:` line.
+
+## What the start refuses
+
+The gateway checks the spec before it serves a request.
+It refuses to start on any of these, and names the field:
+
+| What the spec holds | Why the start refuses |
+|---|---|
+| Bindings that differ on `overload.enabled` or `overload.shed_when_all_vetoed` | One gateway builds its workers with one set of overload thresholds, and its routes read one shed word. |
+| A `match.tenant` that is not of the form `auth:`, `header:`, `ip:` or `anonymous` | No request can have another form. |
+| A `header:` tenant while the trusted tenant header is off | No request has that form then. |
+| A `match.priority` range that holds none of the bands 200, 100, 0 and -100 | No request is in such a range. |
+| A spec that reads a priority band, where the gateway cannot read its priority scheduler's settings | The gateway cannot tell a request's band. |
+| An admission in `enforce` together with the gateway's priority scheduler | Only one of the two may hold requests. |
+
+The table is not the whole list.
+For a field's own rules, see [the policy spec's page](policy-spec.md).
+
+A spec with no binding for single requests starts, and says so in one warning.
+It refuses every single request: the answer is a 501 with the code `no_policy_plan_for_model`.
+In a prefill-decode gateway over HTTP, the token-count request is such a request, and it is refused too.
+
+## What changes for your metrics
+
+Most of the gateway's metrics keep their names, and the shipped dashboard reads those names.
+The request, HTTP, worker health, cache-event and prefill-decode families are unchanged.
+`smg_worker_selection_total{policy}` stays.
+Under your own spec its `policy` label holds the profile's name, for a single request and for each side of a pair.
+
+Some families are new with Grand Central:
+
+| Family | What it counts |
+|---|---|
+| `smg_policy_shadow_decisions_total` | Shadow decisions next to live ones. |
+| `smg_policy_faults_total` | Panics that Grand Central held and counted. |
+| `smg_policy_admission_*` | What a spec's admissions count. |
+
+Eight families stop, since the built-in policies alone write them.
+Four are the per-policy branch counters of `cache_aware`, `manual`, `consistent_hashing` and `prefix_hash`.
+`smg_routing_key_source_total` stops with them.
+So do three more that `cache_aware` alone writes: `smg_kv_index_lookup_seconds`, `smg_cache_aware_prefix_margin_held_total` and `smg_policy_inflight_reconciled_total`.
+The shipped dashboard's panel `Cache-aware decisions by branch` reads one of them, and stays empty.
+
+## Your cache flags, as spec words
+
+With no spec file, the gateway writes four `cache_aware` flags into the `prefix-affinity` scorer:
+
+| Gateway flag | `prefix-affinity` parameter |
+|---|---|
+| `--overlap-decay` | `decay` |
+| `--selection-temperature` | `temperature` |
+| `--selection-accounting-ttl-ms` | `accounting_ttl_ms` |
+| `--balance-uncached-credit` | `spill.uncached_credit` |
+
+Under `--cache-index hash` it leaves `decay` out, as the built-in policy reads no decay there.
+Beside your own spec the four flags are refused, so write these parameters on the scorer yourself.
+
+## Reading a decision
+
+Set `explain: { sample: 1 }` in the spec, and the gateway keeps a record of every decision.
+The records stand in a ring: an older one leaves as new ones arrive.
+Read one at `/policy/explain/{id}`, where the id is the one the response's `x-request-id` header shows.
+A request whose body states an id of its own, on a route that reads it, is kept under that id.
+[The try-it page](try-it.md) walks through it.
+
+With no key of any kind configured, this route answers anyone who can reach the port that serves it.
+With keys for tenants alone and no shared key, it answers nobody.

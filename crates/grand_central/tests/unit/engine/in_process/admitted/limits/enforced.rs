@@ -138,12 +138,14 @@ fn a_request_over_a_whole_budget_is_shed_with_no_retry_under_each_stock_profile(
 ///
 /// So it is beside a place of another kind, where the charge stands
 /// inside the decision's pass: the limit's shed is that decision's answer.
+/// And so it is beside a place whose stage takes a word on a lease.
 #[test]
 fn a_request_that_a_limit_refuses_ahead_of_its_pick_takes_no_turn() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]);
     let alone = limiting(stock("round_robin"), 1, limits.clone());
     refused_ahead(&alone, SingleFirst::Place);
-    refused_ahead(&mixed(limits), SingleFirst::Decision);
+    refused_ahead(&mixed(limits.clone()), SingleFirst::Decision);
+    refused_ahead(&heard(limits), SingleFirst::Decision);
 }
 
 /// The requests of that case under `document`, whose call asks `first`.

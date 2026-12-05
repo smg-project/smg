@@ -57,6 +57,10 @@ fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
     };
     assert_eq!(on_file(uncapped), None, "a rule that tells its stages");
     assert_eq!(on_file(untold), None, "a rule that keeps what it places");
+    // Such a rule is taken under a cap too, in the build of either host.
+    let untold_cap = r#"{"sticky_header":"x-session-id","inflight_cap":4,"rule_placed":"untold"}"#;
+    assert_eq!(under("pd-pair", pair, untold_cap), None);
+    assert_eq!(on_file(untold_cap), None, "it keeps under a cap");
     // The single plan takes each of the three, under either host.
     for rule in [uncapped, untold, r#"{"sticky_header":"x-session-id"}"#] {
         let single = spec_with_binding(&format!(r#"{{"profile":"q","sessions":{rule}}}"#));

@@ -330,6 +330,14 @@ pub(super) fn alone_by(
 /// where the place of `model` is no such place, and where the request is
 /// made for another cause, named below.
 ///
+/// It picks a place whose request is charged nothing: a place under a
+/// limit answers `None`, since the list keeps that place's word apart
+/// ([`PoolMembers::labelled_charged`]). That place is picked by the same
+/// body ([`labelled_by`]), for a caller that read its word and charged
+/// the request ahead of the pick ([`labelled_charged`]). The body stands
+/// in line in both: the pick that is charged nothing tests nothing of the
+/// other's, and the charged one reads its word once.
+///
 /// The decision's pass asks it behind the short path ([`alone`]), where
 /// that path answered that the request is made ([`Ahead::Made`]), under a
 /// document that names such a place
@@ -396,14 +404,45 @@ pub(super) fn labelled(
     if !plain.wires.is_empty() && !plain.wires.contains(members.wires()) {
         return None;
     }
+    let word = members.labelled(&own.document.spec, model);
+    labelled_by(own, members, word, |state| state.eligible())
+}
+
+/// [`labelled`] at a labelled place under a limit, by `word`, the list's
+/// word of that place ([`PoolMembers::labelled_charged`]). Its caller
+/// read the word, tested the request's wires and charged the request
+/// ahead of this pick ([`labelled_made`](super::place::labelled_made)):
+/// the word is read once a request, and nothing is tested twice.
+pub(super) fn labelled_charged(
+    own: Loaded<'_, '_>,
+    word: super::LabelledWord,
+    members: &PoolMembers,
+) -> Option<AlonePick> {
+    debug_assert!(
+        own.document.charges_labelled && !own.document.leases_or_samples,
+        "asked under a document that charges a labelled place ahead of its pick"
+    );
+    labelled_by(own, members, Some(word), |state| state.eligible())
+}
+
+/// The one body of [`labelled`] and [`labelled_charged`]: the pick by the
+/// list's word of a labelled place, and `None` under no word. `admits` is
+/// each caller's own test of a worker's state, so each holds its own copy
+/// of the rotation's turn ([`Loaded::pick_cut`]). In line in both.
+#[inline(always)]
+fn labelled_by(
+    own: Loaded<'_, '_>,
+    members: &PoolMembers,
+    word: Option<super::LabelledWord>,
+    admits: impl Fn(RoutingState) -> bool + Copy,
+) -> Option<AlonePick> {
     let spec = &own.document.spec;
-    let word = members.labelled(spec, model);
     let Some((profile, at, super::OwnPicker::Turns)) = word else {
         let (profile, at, _) = word?;
         return labelled_alone(own, members, profile, at);
     };
     let (cut, key) = members.records(spec, &own.clock).cut_at(at)?;
-    let position = own.pick_cut(profile, members, cut, key, |state| state.eligible())?;
+    let position = own.pick_cut(profile, members, cut, key, admits)?;
     Some(AlonePick {
         place: u32::try_from(position).ok()?,
         profile: profile.0,
@@ -446,16 +485,18 @@ fn labelled_alone(
 /// decision names its shed. The turn a rotation took of the list is then
 /// handed back, as the short path hands it back ([`Loaded::pick_ahead`]).
 ///
-/// A pick leaves no record, so under a document that keeps a sample or
-/// takes a word on a lease the request is made, as before: the document's
-/// word is no, and this is not asked.
+/// A pick leaves no record. Under a document that takes a word on a lease
+/// and keeps no sample its caller's pass answers it as it answers a pick
+/// of no limit there, noted where a stage takes that word ([`noted`]).
+/// Under a document that keeps a sample the request is made, as before:
+/// both of the document's words are no, and this is not asked.
 pub(super) fn charged(
     own: Loaded<'_, '_>,
     profile: super::AloneProfile,
     members: &PoolMembers,
 ) -> Option<AlonePick> {
     debug_assert!(
-        own.document.picks_charged && !own.document.leases_or_samples,
+        own.document.picks_charged || own.document.notes_charged,
         "asked under a document one pick decides a charged place of"
     );
     let position = own.pick_ahead(profile, members, |state| state.eligible())?;
@@ -1466,22 +1507,25 @@ fn leased(
 /// ([`Loaded::decide_bare_at`]), which the engine's own call for a request
 /// alone asks: its answer goes into a placement and nowhere else.
 ///
-/// Under a document where a count of sends is all that takes a word of a
-/// lease, and that keeps no sample ([`InForce::owes_sends_alone`]), the
-/// pick is issued no lease: no id is taken, and nothing of the pick is
+/// Under a document where the counts of sends, with the lines of an
+/// admission where a binding turns one on, are all that take a word of a
+/// lease, and that keeps no sample ([`InForce::owes_sends_unadmitted`]),
+/// the pick is issued no lease: no id is taken, and nothing of the pick is
 /// told. A count reads of a single request's lease its dispatch alone, and
 /// of that the rank, the instant and the size. The placement states the
 /// three itself at its send
 /// ([`Placement::sent`](crate::tracking::Placement::sent)), by what the
 /// call that placed the request states of it (`place::owing`). Such a
 /// place's binding states no sessions rule, so the pick is the profile's
-/// own and its session table has no word for it.
+/// own and its session table has no word for it. It names no admission
+/// either: a request of it books nothing a line would end, and the lines
+/// take its send by its worker.
 ///
 /// Under any other document the decision is issued as every whole
 /// decision is. Either way it is written into `whole`, the room its
 /// caller keeps, once and with no later decode ([`issued_into`]).
 ///
-/// [`InForce::owes_sends_alone`]: super::document::InForce
+/// [`InForce::owes_sends_unadmitted`]: super::document::InForce
 #[inline(always)]
 pub(super) fn issued_bare(
     own: Loaded<'_, '_>,
@@ -1490,7 +1534,7 @@ pub(super) fn issued_bare(
     now: Instant,
     whole: &mut Option<(DecideOutcome, bool)>,
 ) {
-    if !own.document.owes_sends_alone {
+    if !own.document.owes_sends_unadmitted {
         return issued_into(own, decision, request, now, false, whole);
     }
     unleased(decision, false, whole);
@@ -1498,9 +1542,10 @@ pub(super) fn issued_bare(
 
 /// A decision written into `whole` beside `later` with no lease, where
 /// the placement it goes into owes its send: the one over a request's
-/// bare facts ([`issued_bare`]), and the one over the single request the
-/// engine's own call made ([`Loaded::placed_or`]), under a document where
-/// a count of sends is all that takes a word of a lease
+/// bare facts ([`issued_bare`]), beside the lines of an admission too, and
+/// the one over the single request the engine's own call made
+/// ([`Loaded::placed_or`]), under a document where a count of sends is
+/// all that takes a word of a lease
 /// ([`InForce::owes_sends_alone`]). A limit's shed ahead of a charged pick
 /// is written here under any document (`place::charged_made`): a shed is
 /// issued no lease. A request made states in its facts the

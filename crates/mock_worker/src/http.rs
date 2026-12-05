@@ -22,7 +22,7 @@ use std::{
 
 use axum::{
     body::Bytes,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::StatusCode,
     response::{
         sse::{Event, Sse},
@@ -74,13 +74,24 @@ struct AppState {
 
 /// Build the router serving the mock HTTP worker contract.
 fn router(state: Arc<AppState>) -> Router {
-    Router::new()
-        .route("/health", get(health))
-        .route("/v1/models", get(models))
+    let generate_routes = Router::new()
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
         .route("/generate", post(generate))
-        .route("/v1/messages", post(messages))
+        .route("/v1/messages", post(messages));
+    // Where media parts count, the generate routes take a body of any size:
+    // a chat with inline media passes the 2 MiB of axum's `Bytes` extractor,
+    // which the other routes that read a body keep, as the gRPC wires take a
+    // message of any size. Unset, they keep that bound and add no layer.
+    let generate_routes = if state.cfg.media_tokens_per_item > 0 {
+        generate_routes.layer(DefaultBodyLimit::disable())
+    } else {
+        generate_routes
+    };
+    Router::new()
+        .route("/health", get(health))
+        .route("/v1/models", get(models))
+        .merge(generate_routes)
         .route("/v1/loads", get(loads))
         .route("/server_info", get(server_info))
         .route("/get_server_info", get(server_info))
@@ -529,16 +540,18 @@ fn incoming(state: &AppState, body: &[u8]) -> Result<Incoming, Response> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     // The prompt as this wire knows it: its text, and synthetic ids, one per
-    // whitespace word, the realistic engine's prompt and the script's key
+    // whitespace word and `media_tokens_per_item` for each media part where
+    // the part stands, the realistic engine's prompt and the script's key
     // alike (and the prompt side's count). The canned path does without them
     // until something is scripted.
-    let prompt_text =
+    let (prompt_text, prompt_ids) =
         if script::active() || state.engine.is_some() || state.cfg.role == Some(Role::Prefill) {
-            extract_prompt_text(&parsed)
+            let text = extract_prompt_text(&parsed);
+            let ids = prompt_token_ids(&parsed, &text, state.cfg.media_tokens_per_item);
+            (text, ids)
         } else {
-            String::new()
+            (String::new(), Vec::new())
         };
-    let prompt_ids = synth_token_ids(&prompt_text);
     Ok(Incoming {
         parsed,
         stream_requested,
@@ -1257,9 +1270,9 @@ fn scripted_logprobs(
     answer: &Answer,
     pieces: &[String],
     logprobs: &[f32],
-    top: usize,
+    top: &mut script::TopTable<String>,
 ) -> Value {
-    let mut alternatives = answer.top_pieces(pieces, logprobs, top).into_iter();
+    let mut alternatives = answer.top_pieces_in(top, pieces, logprobs).into_iter();
     match endpoint {
         Endpoint::Chat => json!({
             "content": pieces.iter().zip(logprobs).map(|(piece, logprob)| json!({
@@ -1369,7 +1382,13 @@ async fn scripted_response(
                 (want_logprobs, &answer.output_text, &answer.logprobs)
             {
                 if pieces.len() == logprobs.len() {
-                    choice["logprobs"] = scripted_logprobs(endpoint, answer, pieces, logprobs, top);
+                    choice["logprobs"] = scripted_logprobs(
+                        endpoint,
+                        answer,
+                        pieces,
+                        logprobs,
+                        &mut script::TopTable::new(top),
+                    );
                 }
             }
             choice
@@ -1412,13 +1431,13 @@ fn scripted_frames(
         answer: Answer,
         frames: std::collections::VecDeque<script::Frame>,
         started: bool,
+        top: script::TopTable<String>,
     }
     struct Scripted {
         endpoint: Endpoint,
         model: String,
         choices: std::collections::VecDeque<Choice>,
         want_logprobs: bool,
-        top: usize,
         usage: Option<Value>,
         ended: bool,
     }
@@ -1430,6 +1449,7 @@ fn scripted_frames(
             frames: answer.text_frames().into(),
             answer,
             started: false,
+            top: script::TopTable::new(top),
         })
         .collect();
     let init = Scripted {
@@ -1437,7 +1457,6 @@ fn scripted_frames(
         model,
         choices,
         want_logprobs,
-        top,
         usage,
         ended: false,
     };
@@ -1508,7 +1527,7 @@ fn scripted_frames(
                 &choice.answer,
                 &frame.pieces,
                 &frame.logprobs,
-                st.top,
+                &mut choice.top,
             );
         }
         choice.started = true;
@@ -1776,16 +1795,80 @@ fn extract_prompt_text(v: &Value) -> String {
 /// The texts of a content value: the string itself, or the `text` fields of
 /// an array's parts (`{"type": "text", "text": ...}`) and its plain strings.
 fn texts_of(value: &Value) -> Vec<&str> {
+    parts_of(value).iter().filter_map(text_of_part).collect()
+}
+
+/// The parts of a content value: the parts of an array, or a string as its
+/// one part.
+fn parts_of(content: &Value) -> &[Value] {
+    match content {
+        Value::Array(parts) => parts,
+        Value::String(_) => std::slice::from_ref(content),
+        _ => &[],
+    }
+}
+
+/// The text of a part: a plain string, or the `text` of a
+/// `{"type": "text", "text": ...}` part.
+fn text_of_part(part: &Value) -> Option<&str> {
+    part.as_str()
+        .or_else(|| part.get("text").and_then(Value::as_str))
+}
+
+/// The synthetic ids of a prompt whose text is `text`: one per whitespace
+/// word ([`synth_token_ids`]) and, with `per_item` above zero, `per_item` for
+/// each image, audio or video part of a message where the part stands among
+/// the words, as an engine lays out the tokens of an item: each a stable
+/// hash of the strings the part holds (its URL or its inline data) and of
+/// its place in the item, so the same item yields the same ids whatever the
+/// order of its members. The words
+/// are the ones [`extract_prompt_text`] reads, in its order.
+fn prompt_token_ids(v: &Value, text: &str, per_item: u32) -> Vec<u32> {
+    let messages = match v.get("messages").and_then(Value::as_array) {
+        Some(messages) if per_item > 0 => messages,
+        _ => return synth_token_ids(text),
+    };
+    let system = v.get("system").map(parts_of).unwrap_or_default();
+    let contents = messages
+        .iter()
+        .filter_map(|m| m.get("content"))
+        .flat_map(parts_of);
+    let mut ids = Vec::new();
+    for part in system.iter().chain(contents) {
+        if let Some(words) = text_of_part(part) {
+            ids.extend(words.split_whitespace().map(hash_word));
+        }
+        if is_media_part(part) {
+            let seed = hash_strings(part, FNV_OFFSET);
+            ids.extend((0..per_item).map(|i| fnv1a(seed, &i.to_le_bytes()) % 30_000));
+        }
+    }
+    ids
+}
+
+/// Whether a content part carries media: the media part types of the chat
+/// wire, and the image block of the Messages wire.
+fn is_media_part(part: &Value) -> bool {
+    matches!(
+        part.get("type").and_then(Value::as_str),
+        Some("image_url" | "audio_url" | "input_audio" | "video_url" | "image")
+    )
+}
+
+/// `h` with every string `value` holds folded in, the members of an object
+/// in the order of their keys: a client may write them in any order.
+fn hash_strings(value: &Value, h: u32) -> u32 {
     match value {
-        Value::String(s) => vec![s.as_str()],
-        Value::Array(parts) => parts
-            .iter()
-            .filter_map(|part| {
-                part.as_str()
-                    .or_else(|| part.get("text").and_then(Value::as_str))
-            })
-            .collect(),
-        _ => Vec::new(),
+        Value::String(s) => fnv1a(h, s.as_bytes()),
+        Value::Array(items) => items.iter().fold(h, |h, item| hash_strings(item, h)),
+        Value::Object(map) => {
+            let mut members: Vec<_> = map.iter().collect();
+            members.sort_unstable_by_key(|&(key, _)| key);
+            members
+                .into_iter()
+                .fold(h, |h, (_, item)| hash_strings(item, h))
+        }
+        _ => h,
     }
 }
 
@@ -1799,12 +1882,17 @@ pub fn synth_token_ids(text: &str) -> Vec<u32> {
 }
 
 fn hash_word(w: &str) -> u32 {
-    let mut h: u32 = 2_166_136_261;
-    for b in w.bytes() {
-        h ^= u32::from(b);
-        h = h.wrapping_mul(16_777_619);
-    }
-    h % 30_000
+    fnv1a(FNV_OFFSET, w.as_bytes()) % 30_000
+}
+
+/// The offset basis of 32-bit FNV-1a.
+const FNV_OFFSET: u32 = 2_166_136_261;
+
+/// `h` with `bytes` folded in by 32-bit FNV-1a.
+fn fnv1a(h: u32, bytes: &[u8]) -> u32 {
+    bytes
+        .iter()
+        .fold(h, |h, b| (h ^ u32::from(*b)).wrapping_mul(16_777_619))
 }
 
 /// The choices a request samples: its `n`, one when absent or zero.
@@ -1834,6 +1922,7 @@ fn next_request_id() -> String {
 #[cfg(test)]
 mod tests {
     use futures::StreamExt;
+    use tokio::sync::oneshot;
 
     use super::*;
 
@@ -2179,6 +2268,143 @@ mod tests {
 
     async fn json_of(response: Response) -> Value {
         serde_json::from_str(&text_of(response).await).expect("json")
+    }
+
+    /// A chat body of 3 MiB, an inline image past axum's 2 MiB default,
+    /// reaches the chat route and is answered where media parts count
+    /// (`media_tokens_per_item` set); at the default 0 the route keeps that
+    /// bound and reads 413.
+    #[tokio::test]
+    async fn a_generate_route_takes_a_body_past_two_mebibytes_where_media_count() {
+        crate::tls::install_crypto_provider();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a test's client; the process TLS crypto provider is installed first"
+        )]
+        let http = reqwest::Client::new();
+        let image = format!("data:image/png;base64,{}", "A".repeat(3 << 20));
+        let body = json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "describe it"},
+            {"type": "image_url", "image_url": {"url": image}},
+        ]}]});
+        for (media_tokens_per_item, want) in
+            [(1, StatusCode::OK), (0, StatusCode::PAYLOAD_TOO_LARGE)]
+        {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind the worker listener");
+            let port = listener.local_addr().expect("address").port();
+            let (stop, stopped) = oneshot::channel::<()>();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the server task is joined at the end of the round"
+            )]
+            let server = tokio::spawn(serve_with_listener_until(
+                Arc::new(Config {
+                    media_tokens_per_item,
+                    ..Config::default()
+                }),
+                listener,
+                async {
+                    let _ = stopped.await;
+                },
+            ));
+            let status = http
+                .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+                .json(&body)
+                .send()
+                .await
+                .expect("the worker answers")
+                .status();
+            assert_eq!(
+                status, want,
+                "media_tokens_per_item {media_tokens_per_item}"
+            );
+            stop.send(()).expect("the server waits on its shutdown");
+            tokio::time::timeout(Duration::from_secs(10), server)
+                .await
+                .expect("the server stops at its shutdown")
+                .expect("the server task");
+        }
+    }
+
+    /// Each media part of a chat adds `media_tokens_per_item` prompt tokens
+    /// where the part stands among the words; none by default.
+    #[tokio::test]
+    async fn media_parts_add_their_tokens_to_the_prompt() {
+        let body = json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "compare them"},
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+            {"type": "image_url", "image_url": {"url": "https://example.com/b.png"}},
+        ]}]});
+        for (per_item, name, prompt_tokens) in [
+            (0, "http:media-none-test", 2),
+            (5, "http:media-five-test", 12),
+        ] {
+            script::register(name);
+            let state = Arc::new(AppState {
+                cfg: Arc::new(Config {
+                    media_tokens_per_item: per_item,
+                    ..Config::default()
+                }),
+                name: name.to_string(),
+                engine: None,
+                in_flight: WorkerInFlight::default(),
+                ops: AdminOps::register(name),
+                bootstrap_port: None,
+            });
+            let scripted = Answer::parse(&json!({"output_text": "same"})).expect("an answer");
+            script::enqueue(name, vec![scripted]).expect("a known worker");
+            let answer =
+                json_of(handle(Route::Chat, state, Bytes::from(body.to_string())).await).await;
+            assert_eq!(
+                answer["usage"]["prompt_tokens"].as_u64(),
+                Some(prompt_tokens),
+                "two words and two images at {per_item} tokens each: {answer}"
+            );
+        }
+    }
+
+    /// With a charge per item, the ids of a media part stand where the part
+    /// stands among the words, as an engine lays out the tokens of an item:
+    /// two chats that differ only in their leading image share no leading
+    /// id, and the same words follow.
+    #[test]
+    fn media_ids_stand_where_their_part_stands() {
+        let chat = |url: &str| {
+            json!({"messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": url}},
+                {"type": "text", "text": "what is in the picture"},
+            ]}]})
+        };
+        let ids = |body: &Value| prompt_token_ids(body, &extract_prompt_text(body), 2);
+        let a = ids(&chat("https://example.com/a.png"));
+        let b = ids(&chat("https://example.com/b.png"));
+        let words = synth_token_ids("what is in the picture");
+        assert_eq!(a.len(), 7, "five words and an image of two ids: {a:?}");
+        assert_ne!(a[..2], b[..2], "the image leads: {a:?} against {b:?}");
+        assert_eq!(a[2..], words[..], "the words follow the image: {a:?}");
+        assert_eq!(b[2..], words[..], "the words follow the image: {b:?}");
+    }
+
+    /// The ids of a media part follow what it holds, not the order of its
+    /// members: a client may write the members of a part, or of the object
+    /// inside it, in any order, and the same image keeps its ids, so its
+    /// prefix cache hits and its scripted answer.
+    #[test]
+    fn media_ids_do_not_follow_the_order_of_the_members_of_a_part() {
+        let ids = |part: Value| {
+            let body = json!({"messages": [{"role": "user", "content": [
+                part,
+                {"type": "text", "text": "what is in the picture"},
+            ]}]});
+            prompt_token_ids(&body, &extract_prompt_text(&body), 2)
+        };
+        let url = "https://example.com/a.png";
+        let written = ids(json!({"type": "image_url", "image_url": {"url": url, "detail": "low"}}));
+        let reordered =
+            ids(json!({"image_url": {"detail": "low", "url": url}, "type": "image_url"}));
+        assert_eq!(written, reordered);
     }
 
     /// The Messages stop reason follows the finish reason: a realistic answer

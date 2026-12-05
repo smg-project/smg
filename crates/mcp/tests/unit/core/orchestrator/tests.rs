@@ -2292,3 +2292,261 @@ async fn a_call_ending_behind_its_servers_eviction_keeps_no_latency_stats() {
         assert_eq!(stats.is_some(), kept, "{category:?}");
     }
 }
+
+/// A server that answers one tool a page, its description `description_len`
+/// bytes long, and names a next page until page `last`, or always.
+struct Paging {
+    pages: Arc<AtomicUsize>,
+    last: Option<usize>,
+    description_len: usize,
+}
+
+impl rmcp::ServerHandler for Paging {
+    fn get_info(&self) -> rmcp::model::ServerConfig {
+        rmcp::model::ServerConfig::new(
+            rmcp::model::ServerCapabilities::builder()
+                .enable_tools()
+                .build(),
+        )
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
+        let page = self.pages.fetch_add(1, Ordering::SeqCst);
+        let mut tool = create_test_tool(&format!("tool_{page}"));
+        tool.description = Some("x".repeat(self.description_len).into());
+        let mut result = rmcp::model::ListToolsResult::with_all_items(vec![tool]);
+        if self.last != Some(page + 1) {
+            result.next_cursor = Some(format!("after_{page}"));
+        }
+        Ok(result)
+    }
+}
+
+/// The tool listing of a [`Paging`] server through an in-process client,
+/// with the count of the pages it was asked.
+async fn list_paging(
+    last: Option<usize>,
+    description_len: usize,
+) -> (Result<usize, String>, usize) {
+    use rmcp::ServiceExt;
+
+    let pages = Arc::new(AtomicUsize::new(0));
+    let server = Paging {
+        pages: Arc::clone(&pages),
+        last,
+        description_len,
+    };
+    let (server_io, client_io) = tokio::io::duplex(4096);
+    let (server, client) = tokio::join!(server.serve(server_io), ().serve(client_io));
+    let (_server, client) = (server.unwrap(), client.unwrap());
+    let listing = tools_of(&client, "paging", ToolCategory::Dynamic);
+    let listed = timeout(Duration::from_secs(20), listing)
+        .await
+        .expect("the listing ends");
+    (
+        listed.map(|tools| tools.len()),
+        pages.load(Ordering::SeqCst),
+    )
+}
+
+#[tokio::test]
+async fn a_tool_listing_walks_every_page_a_server_names() {
+    let (listed, pages) = list_paging(Some(3), 1).await;
+
+    assert_eq!(listed, Ok(3));
+    assert_eq!(pages, 3);
+}
+
+#[tokio::test]
+async fn a_tool_listing_that_names_a_next_page_forever_fails_at_the_page_bound() {
+    let (listed, pages) = list_paging(None, 1).await;
+
+    assert!(listed.is_err());
+    assert_eq!(pages, MAX_LISTING_PAGES);
+}
+
+#[tokio::test]
+async fn a_tool_listing_past_the_bytes_of_one_message_fails() {
+    let (listed, pages) = list_paging(None, MAX_LISTING_BYTES / 4).await;
+
+    let error = listed.expect_err("past the byte bound");
+    assert!(error.contains("bytes"), "{error}");
+    assert_eq!(pages, 4);
+}
+
+/// A listing of one page is taken as the server sent it, whatever its bytes;
+/// once a listing names a second page its bytes count from its first page.
+#[tokio::test]
+async fn a_listing_counts_its_bytes_once_it_names_a_second_page() {
+    let item = "x".repeat(MAX_LISTING_BYTES);
+    let one_page = walk_pages(|_| {
+        let item = item.clone();
+        async move { Ok::<_, ServiceError>((vec![item], None)) }
+    })
+    .await;
+    assert_eq!(one_page.map(|items| items.len()), Ok(1));
+
+    let two_pages = walk_pages(|cursor| {
+        let item = item.clone();
+        async move {
+            let next = cursor.is_none().then(|| "page-2".to_string());
+            Ok::<_, ServiceError>((vec![item], next))
+        }
+    })
+    .await;
+    let error = two_pages.expect_err("a first page past the byte bound with a page behind it");
+    assert!(error.contains("bytes"), "{error}");
+}
+
+/// The refresh of a configured server whose tool listing never ends gives
+/// way, at the attempt bound, to the refresh asked behind it.
+#[tokio::test]
+async fn a_refresh_whose_tool_listing_never_ends_gives_way_to_the_next() {
+    use rmcp::{
+        model::{ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig},
+        service::RequestContext,
+        RoleServer, ServerHandler, ServiceExt,
+    };
+
+    /// A server whose tool listing never answers.
+    struct Silent;
+    impl ServerHandler for Silent {
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        }
+
+        async fn list_tools(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, rmcp::ErrorData> {
+            std::future::pending().await
+        }
+    }
+
+    let mut orchestrator = McpOrchestrator::new(McpConfig::default()).await.unwrap();
+    orchestrator.reconnect_attempt_bound = Duration::from_millis(100);
+    let (refresh, requests) = mpsc::channel(4);
+    orchestrator.spawn_refresh_handler(requests);
+    let connect = |name: &str| {
+        let handler = Arc::new(SmgClientHandler::new(
+            name,
+            Arc::clone(&orchestrator.approval_manager),
+        ));
+        let (server_io, client_io) = tokio::io::duplex(4096);
+        (handler, server_io, client_io)
+    };
+    let (silent_handler, server_io, client_io) = connect("silent");
+    let (silent_server, silent_client) = tokio::join!(
+        Silent.serve(server_io),
+        (*silent_handler).clone().serve(client_io)
+    );
+    let (fresh_handler, server_io, client_io) = connect("fresh");
+    let fresh = Paging {
+        pages: Arc::new(AtomicUsize::new(0)),
+        last: Some(1),
+        description_len: 1,
+    };
+    let (fresh_server, fresh_client) = tokio::join!(
+        fresh.serve(server_io),
+        (*fresh_handler).clone().serve(client_io)
+    );
+    let _servers = (silent_server.unwrap(), fresh_server.unwrap());
+    for (name, handler, client) in [
+        ("silent", silent_handler, silent_client.unwrap()),
+        ("fresh", fresh_handler, fresh_client.unwrap()),
+    ] {
+        orchestrator.static_servers.insert(
+            name.to_string(),
+            ServerEntry {
+                client: Arc::new(client),
+                handler,
+                config: sse_server(name, "http://configured.example/mcp"),
+                list_error: None,
+            },
+        );
+    }
+
+    for name in ["silent", "fresh"] {
+        let request = RefreshRequest {
+            server_key: name.to_string(),
+        };
+        refresh.send(request).await.unwrap();
+    }
+    let refreshed = timeout(Duration::from_secs(10), async {
+        while orchestrator
+            .tool_inventory
+            .get_entry("fresh", "tool_0")
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    assert!(refreshed.is_ok(), "the refresh behind never ran");
+}
+
+/// The messages of the warnings written on the thread it is the default of.
+#[derive(Clone, Default)]
+struct Warnings(Arc<parking_lot::Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Message<'a>(&'a mut String);
+
+        impl tracing::field::Visit for Message<'_> {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    *self.0 = format!("{value:?}");
+                }
+            }
+        }
+
+        if *event.metadata().level() == tracing::Level::WARN {
+            let mut message = String::new();
+            event.record(&mut Message(&mut message));
+            self.0.lock().push(message);
+        }
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn a_listing_that_does_not_end_in_time_gives_way_with_a_warning() {
+    let warnings = Warnings::default();
+    let _default = tracing::subscriber::set_default(warnings.clone());
+
+    let listed = listed_within(
+        Duration::from_millis(1),
+        std::future::pending::<Option<Vec<(String, Prompt)>>>(),
+        "slow",
+        "prompts",
+    )
+    .await;
+
+    assert!(listed.is_none());
+    assert_eq!(
+        *warnings.0.lock(),
+        ["Listing prompts from 'slow' did not end in time"]
+    );
+}

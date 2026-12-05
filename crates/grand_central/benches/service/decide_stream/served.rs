@@ -250,7 +250,7 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, shape: Shape) {
     let mut document = if shape.road.pair() {
         serde_json::from_str::<PolicySpec>(PAIR_PLAN).expect("a well-formed document")
     } else {
-        let hashed = shape.road == Road::Hashed;
+        let hashed = shape.road.hashed();
         let preset = if hashed { HASHED_PRESET } else { PRESET };
         PolicySpec::preset(preset).expect("a preset of this build")
     };

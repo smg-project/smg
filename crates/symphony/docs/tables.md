@@ -912,6 +912,19 @@ structural tag of a forced call writes a string between double quotes as it is, 
 `False` and `None` as Python does, and a list as JSON (`["a", "b"]`, `[true, null]`) where the
 template writes Python's repr (`['a', 'b']`, `[True, None]`); the reader takes both.
 
+## LFM2.5, the single-quoted values (`lfm2.5_single_quoted`)
+
+The `lfm2.5_quoted` table with the quotes the other way round, for a template that writes a
+string argument between single quotes as it is, with no escape
+(`[open(path='C:\tmp\', title='the 'draft' copy')]`), and every other value as Python writes it.
+Its calls read in `Dialect::LFM2_5_SINGLE_QUOTED` (`Values::QuotedStrings` with the single
+quote): the text between the single quotes reads as written and is always a string, whatever the
+tool declares, a value that ends in a backslash closes at its quote, a single quote right after
+a backslash is the model's own escaped quote unless the value's end follows it, and a value
+written bare, a double-quoted string included, reads as Python's. The structural tag of a forced
+call writes a string between single quotes as it is, an option that holds a single quote as a
+Python string between double quotes, and every other value as the `lfm2.5_quoted` table's does.
+
 ## Sarashina (`sarashina`)
 
 - **One state, no markers, a list of Python dicts.** As `xlam`, `json` and `llama4`, the output
@@ -1444,3 +1457,20 @@ own. Where Qwen writes `<tool_call>` and `</tool_call>` around a call, the famil
 The table is `qwen3`'s under the tagged syntax with those two markers in place of Qwen's, built
 by the same function, so everything else reads and writes as under `qwen3`. The checkpoints'
 template ends the generation prompt inside an open thought, as Qwen 3.5's does.
+
+## Beam (`beam`)
+
+The turn is the message frame of gpt-oss: a thought on the `analysis` channel, the answer on
+`final`, each message closed by `<|end|>`, the turn ended by `<|return|>` or, after a call,
+`<|call|>`. A call is a message of its own addressed to the tool by its bare name, ` to=NAME`
+before the channel where gpt-oss writes `to=functions.NAME`, on the `analysis` channel under
+`<|constrain|>xml`; its arguments are one `<rfl:parameter name="KEY">` element a key, the value
+on a line of its own. Parallel calls are consecutive messages, `<|end|><|start|>assistant`
+between two of them.
+
+The tag takes the newline the template writes after it and the end the one before
+`</rfl:parameter>`, so neither is the value's. The table names no reader, so a value reads as the
+tagged tables read theirs, not by the parser the template declares: a value read as text keeps
+the rest of its whitespace. The layout writes a forced call as the template renders one. The template closes every message with
+`<|end|>`, the system's and the developer's too, so every generation prompt ends with it and the
+turn's opener.

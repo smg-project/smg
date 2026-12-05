@@ -464,15 +464,15 @@ pub struct StageRegistry {
     /// a lent ring (`Self::stating_canary_places`, in a build with the
     /// `in-process` feature).
     states_canary_places: bool,
-    /// Whether the host counts an admission's limits. The standalone
-    /// controller does not yet: its count is one counter for every
-    /// gateway, charged at the ask it decides, and it stands with the
-    /// change that builds it. So a limit of an admission that is on is in
-    /// no build of that host.
-    counts_limits: bool,
+    /// Whether the host's requests are made of frames, which state one
+    /// list of ring places (`Self::stating_places_by_frames`, in a build
+    /// with the `controller` feature).
+    states_places_by_frames: bool,
     /// Whether the host reads an admission's `share`. The standalone
     /// controller reads none: it keeps one room for every gateway, so
-    /// each hold of its engine is built at the whole share.
+    /// each hold of its engine is built at the whole share. Its count of
+    /// a limit is one counter for every gateway, charged at the ask it
+    /// decides, so each budget there is the limit's whole amount.
     reads_share: bool,
     /// The host's own judge of a document, where it handed one
     /// ([`Self::judged_by`]).
@@ -574,7 +574,7 @@ impl StageRegistry {
             follows_first_decisions: false,
             reads_holders_by_profile: false,
             states_canary_places: false,
-            counts_limits: true,
+            states_places_by_frames: false,
             reads_share: true,
             judge: None,
             callers: None,
@@ -682,6 +682,14 @@ impl StageRegistry {
     #[must_use]
     pub fn lending_rings(mut self) -> Self {
         self.lends_rings = true;
+        self
+    }
+
+    /// The catalog less that word, whatever it was handed: the standalone
+    /// controller's ([`Self::lending_rings`]).
+    #[cfg(feature = "controller")]
+    pub(crate) fn lending_no_rings(mut self) -> Self {
+        self.lends_rings = false;
         self
     }
 
@@ -833,9 +841,10 @@ impl StageRegistry {
     /// Over this catalog the bindings one request can be taken by may name
     /// different keys, in a document that matches by a fact of the
     /// request: each request's key is read off its own binding. Over any
-    /// other the validator holds such bindings to one key. It refuses a
-    /// sessions rule whose key another of them does not name as not in
-    /// this build, by the rule's path. A host that reads the sources by
+    /// other the validator holds such bindings to one key. It refuses two
+    /// of them that name two keys as not in this build, by the path of
+    /// the later binding's rule and with the place of the earlier
+    /// binding. A host that reads the sources by
     /// the model is then answered the key those bindings name alike
     /// ([`AppliedSpec::key_sources_for`]).
     ///
@@ -903,18 +912,15 @@ impl StageRegistry {
     /// this build, so no host takes a word it does not keep. A build
     /// without the `in-process` feature has no `IssuedSession`, and no
     /// catalog that says so.
+    ///
+    /// The standalone controller says the word of itself, over every
+    /// catalog it is bound over. It issues no id: its clients owe both
+    /// things where they ask it, and a frame states the issued id as its
+    /// request's key.
     #[cfg(feature = "in-process")]
     #[must_use]
     pub fn issuing_session_ids(mut self) -> Self {
         self.issues_session_ids = true;
-        self
-    }
-
-    /// The catalog less that word, whatever it was handed: the standalone
-    /// controller's ([`Self::issuing_session_ids`]).
-    #[cfg(feature = "controller")]
-    pub(crate) fn issuing_no_session_id(mut self) -> Self {
-        self.issues_session_ids = false;
         self
     }
 
@@ -1067,7 +1073,10 @@ impl StageRegistry {
     /// takes it too over a catalog that lends no ring
     /// ([`Self::lending_rings`]), where each ring stage places by its own
     /// ring. Over a lender that does not say this word it refuses the
-    /// canary as not in this build, by its path.
+    /// canary as not in this build, by its path. So it does over the
+    /// standalone controller's catalog, which lends its ring to some
+    /// requests alone (`Self::stating_places_by_frames`, in a build with
+    /// the `controller` feature).
     #[cfg(feature = "in-process")]
     pub(crate) fn stating_canary_places(mut self) -> Self {
         self.states_canary_places = true;
@@ -1078,6 +1087,33 @@ impl StageRegistry {
     /// a lent ring.
     pub(crate) fn states_canary_places(&self) -> bool {
         self.states_canary_places
+    }
+
+    /// The catalog of a host whose requests are made of frames: the
+    /// standalone controller's, whatever catalog it was handed. A frame
+    /// states one list of ring places, by the word of its binding's own
+    /// profile, and the controller lends its ring to a request whose frame
+    /// states one. A request that the binding's canary takes is decided
+    /// over that list, and by the stage's own ring where the frame states
+    /// none. The placing calls state such a request the canary profile's
+    /// own places ([`Self::stating_canary_places`]), so a host's own
+    /// process may pick another worker for it.
+    ///
+    /// So the validator refuses over this catalog a canary whose profile
+    /// reads a hash ring by a place of its own, on a binding of one
+    /// profile, as not in this build and by its path. The call takes the
+    /// word of a canary's own places off with it: no frame states them.
+    #[cfg(feature = "controller")]
+    pub(crate) fn stating_places_by_frames(mut self) -> Self {
+        self.states_places_by_frames = true;
+        self.states_canary_places = false;
+        self
+    }
+
+    /// Whether the host's requests are made of frames, which state one
+    /// list of ring places.
+    pub(crate) fn states_places_by_frames(&self) -> bool {
+        self.states_places_by_frames
     }
 
     /// The catalog of a host that hands a pair's decode decided again the
@@ -1122,25 +1158,13 @@ impl StageRegistry {
         self.follows_first_decisions
     }
 
-    /// The catalog of a host that counts no admission's limits, as the
-    /// standalone controller does not yet: the validator refuses through
-    /// it a limit of an admission that is on, by the limits' path.
-    #[cfg(any(test, feature = "controller"))]
-    pub(crate) fn without_counted_limits(mut self) -> Self {
-        self.counts_limits = false;
-        self
-    }
-
-    /// Whether the host counts an admission's limits.
-    pub(crate) fn counts_limits(&self) -> bool {
-        self.counts_limits
-    }
-
     /// The catalog of a host that reads no admission's `share`, as the
     /// standalone controller reads none: it keeps one room for every
-    /// gateway. The validator builds each hold through it at the whole
-    /// share, whatever the document states.
-    #[cfg(any(feature = "controller", all(test, feature = "in-process")))]
+    /// gateway, and counts a limit for every gateway at once. The
+    /// validator builds each hold through it at the whole share, and each
+    /// limit's budget with the limit's whole amount, whatever the document
+    /// states.
+    #[cfg(any(test, feature = "controller"))]
     pub(crate) fn reading_no_share(mut self) -> Self {
         self.reads_share = false;
         self
@@ -1465,7 +1489,7 @@ impl fmt::Debug for StageRegistry {
             .field("follows_first_decisions", &self.follows_first_decisions)
             .field("reads_holders_by_profile", &self.reads_holders_by_profile)
             .field("states_canary_places", &self.states_canary_places)
-            .field("counts_limits", &self.counts_limits)
+            .field("states_places_by_frames", &self.states_places_by_frames)
             .field("reads_share", &self.reads_share)
             .field("judged", &self.judge.is_some())
             .field("resolves_callers", &self.callers.is_some())

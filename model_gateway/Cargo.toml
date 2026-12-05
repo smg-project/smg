@@ -195,8 +195,6 @@ wasm-encoder = "0.263"
 opentelemetry-proto = { version = "0.33", features = ["gen-tonic"] }
 serial_test = "3.5"
 rsa = "0.10"
-# The mTLS integration test reads its PEM certificates and keys with it.
-rustls-pemfile = "2.2"
 jsonwebtoken = { version = "12.0", features = ["rust_crypto"] }
 validator = "0.20.0"
 tracing-test = "0.2"

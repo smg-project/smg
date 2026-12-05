@@ -45,6 +45,9 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
   The outcome a stage hears carries the sums.
   A zero says that none was stated.
 
+- Where its answer states the part of the request's tokens that came from a cache, the host states that part too: `RequestEnd::add_cached_tokens`, or `SharedEnd::add_cached_tokens`.
+  It is a part of the request's tokens, and a zero says that the whole counts as uncached.
+
 - Of a pick with no lease the host owes the engine no word.
   It reads the target from the decision (`DecisionGuard::decision`), since `DecisionGuard::take` answers `None` for such a pick.
 
@@ -538,6 +541,16 @@ Under a controller the same word promises the same four steps.
 The controller tells the turn, and the longest wait runs on the host's clock.
 A host that does not say the word is issued no ticket: its controller sheds the request where it would hold it, under `admission`, with a retry hint.
 
+A wait can end at `Turn::Now` with no turn told: the host then asks again all the same.
+It ends so where a session stands on the link, since a controller that took the lead knows no ticket until it is asked with one.
+An ask that states a ticket and gets no answer keeps the ticket: `Asked::place` answers `Unplaced::Held` again.
+That wait ends behind a `Busy` answer's retry time, or one second on where no time was named.
+The wait a host gives an ask sets no pace.
+
+An answer that comes behind its ask's wait is not taken: a pick's lease is given back, and its request would ask again as a new arrival.
+So for a request that states its ticket the asked call waits as long as the ticket has left, where the host's wait is shorter and not zero.
+A pick that comes more than a lease's dispatch deadline behind its ask is not placed all the same.
+
 A request that passes books its part on the admission's lines until its send is counted.
 The words of its lease end the booking: `Placement::sent`, a release and the placement's drop.
 A retry books no part, and neither does a decision that a placing call makes again behind a pick it gave up.
@@ -805,10 +818,12 @@ The lists below take the rows in that order.
 
 - Under the kind `tree` this record names none for a single request, unless its profile is handed a whole column or reads an accounting time.
 
-- Under the kind `tree` the stock controller's engine can decide a single request of token blocks in the controller's own token tree, while the model's KV tables hold no block.
+- Under the kind `tree` the stock controller's engine can decide a single request in the controller's own token tree, while the model's KV tables hold no block.
 
 - A frame names its entry in that tree by its block hashes, behind one page of its cache partition.
-  One hashed by its text names none, and neither does one that holds no whole block.
+  One hashed by its text names its windows the same way, and its match is stated in bytes.
+
+- A frame that holds no whole block names none, and neither does a text frame whose window is no whole number of four bytes.
 
 - The controller holds the tree to the index's `max_size` every `sweep_s` seconds, and takes a worker that left out of it.
   [The cache records](design.md#45-the-cache-records) has the rules and what the tree does not do.
@@ -1026,6 +1041,9 @@ These calls belong to a host's own code, not to a spec.
 
 - One own id is one session id.
   A host may lend a request a new value at each call: each answers the same id.
+
+- A host that asks a controller lends the request a value the same way where it asks.
+  Its frame then states the issued id as the request's key.
 
 - A request that was not placed may hold an id with no pin under it.
   [The policy spec](policy-spec.md#a-session-id-the-engine-issues) has the rules.

@@ -1313,17 +1313,21 @@ fn serialize_model_specific_for_item<'k>(
 ) -> Result<HashMap<String, TensorBytes>> {
     let mut serialized = HashMap::with_capacity(model_specific.len());
     for (key, value) in model_specific {
+        // A value with no layout is shared by every item: it is encoded in place.
         let item_value = match field_layouts.get(key) {
-            Some(FieldLayout::Batched) => value
-                .slice_first_dim(item_index, 1)
-                .with_context(|| format!("failed to slice model_specific tensor {key}"))?,
+            Some(FieldLayout::Batched) => Cow::Owned(
+                value
+                    .slice_first_dim(item_index, 1)
+                    .with_context(|| format!("failed to slice model_specific tensor {key}"))?,
+            ),
             Some(FieldLayout::Flat { sizes_key }) => {
                 let (start, len) = flat_spans.span(model_specific, sizes_key, item_index)?;
-                value
+                let sliced = value
                     .slice_first_dim(start, len)
-                    .with_context(|| format!("failed to slice flat model_specific tensor {key}"))?
+                    .with_context(|| format!("failed to slice flat model_specific tensor {key}"))?;
+                Cow::Owned(sliced)
             }
-            None => value.clone(),
+            None => Cow::Borrowed(value),
         };
         if let Some(tensor) = model_specific_to_tensor_bytes(&item_value) {
             serialized.insert(key.clone(), tensor);

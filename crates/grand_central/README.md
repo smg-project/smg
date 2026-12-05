@@ -69,10 +69,13 @@ profiles:
 The combined score is the weighted average of the scorers.
 A bare name has weight 1, so `least-load` counts for three quarters here.
 
+[How a decision works](docs/how-a-decision-works.md) follows one request through each step, with a gateway's answers and a list of terms.
+
 ## Built-in stages
 
 A *stage* is one filter, scorer or picker.
 The [stages page](docs/stages.md) has each stage's rules, defaults and limits.
+[Route by load](docs/route-by-load.md) shows the stages that follow a worker's load, with a worked example.
 
 ### Filters
 
@@ -124,6 +127,8 @@ The [stages page](docs/stages.md) has each stage's rules, defaults and limits.
 
 Start the SMG gateway with `--grand-central on` to route by Grand Central, in the gateway's own process.
 Add `--policy-spec FILE` to run a policy spec of your own.
+[Try it in five minutes](docs/try-it.md) starts such a gateway over two mock workers and reads a decision back.
+[Run Grand Central inside the gateway](docs/run-in-the-gateway.md) has the three flags, what the start refuses and what changes for your metrics.
 A gateway whose every router is a third-party provider's starts no engine: see [the options](docs/design.md#93-the-options).
 
 A request can name the profile that decides it in the header `x-smg-policy-profile`, where its binding says `override: allowed`.
@@ -238,17 +243,18 @@ It still calls the policy spec "the policy document".
 
 - An SMG gateway that presents a certificate of its own to a standalone service.
 
-- A match on a prompt size, a header, a tenant or a priority beside a target source in a routing key or a second `consistent-hash` profile.
+- A match on a prompt size, a header, a tenant or a priority beside a target source in a routing key.
+
+- Such a match beside a second `consistent-hash` profile of another rule for one model's requests.
+
+- Such a match beside a second `consistent-hash` profile that no binding names, in a spec where no binding says `override: allowed`.
 
 - Such a match beside a shadow profile with `prefix-affinity` or `warmup-slice`.
 
-- `override: allowed` on a `pd-pair` binding beside such a match, where a `pd-pair` binding of the spec names a canary.
+- A `pd-pair` binding beside such a match on the HTTP pair router of an SMG gateway under a standalone service: no case checks that road yet.
 
-- A pair plan beside such a match on the road of an SMG gateway under a standalone service: no case checks that road yet.
-
-- An `overload` block chosen by the request, and a decode profile chosen by it beside a canary.
-
-- Labels chosen by the request under `epd`.
+- An `overload` block chosen by the request: not planned.
+  A host builds its workers with one default set of thresholds, and an SMG gateway's routes read one shed word for the process.
 
 - In the standalone service, two profiles with `prefix-affinity` or `warmup-slice` for one model beside such a match, where both read rows of their own.
 
@@ -256,15 +262,15 @@ It still calls the policy spec "the policy document".
 
 - A `pd-pair` or an `epd` side's shadow with `consistent-hash` beside such a match.
 
-- The `consistent-hash` profile on a side of a `pd-pair` binding that names a canary, beside such a match.
+- A `consistent-hash` profile on a side of a `pd-pair` binding that names a canary, beside such a match.
 
-- An admission's `mode: enforce` and a limit that is on in the standalone service, which runs an admission's lines under `log-only`: [the admission step](docs/admission.md) is the design.
+- An admission's `mode: enforce` in the standalone service, which runs an admission's lines under `log-only`: [the admission step](docs/admission.md) is the design.
 
 - An admission's hold in an SMG gateway under a controller.
 
-- Under the `epd` plan, an admission that holds requests and a line that reads the encoders' pool.
+- Under the `epd` plan, an admission that holds requests, and a `sent.` term on a line of the encoders' pool.
 
-- An admission's rate limit in the standalone service, and a limit that counts a response's tokens: [the rate limit](docs/rate-limit.md) is the design.
+- A limit that counts a response's tokens: [the rate limit](docs/rate-limit.md) is the design.
 
 - A `canary` under `epd` in a spec that matches on a prompt size, a header, a tenant or a priority.
 

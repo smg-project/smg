@@ -1338,7 +1338,9 @@ impl<'a> DecisionCall<'a, Checked> {
     /// What the admission step reads of the request's asker: its gateway,
     /// the ticket its frame states and the word of its term. It says too
     /// whether the gateway takes a ticket: its frame says that its host
-    /// holds requests, over a session that takes tickets.
+    /// holds requests, over a session that takes tickets. And it states
+    /// the size its frame states of the request's body, which a limit of
+    /// tokens charges the request (`DecideRequest.body_tokens`).
     ///
     /// The term is the one the request was judged under, and stands where
     /// a lease's id bears it ([`LeaseId::MINTED_UNDER`]). It is under the
@@ -1352,6 +1354,7 @@ impl<'a> DecisionCall<'a, Checked> {
             minted_under: self.term << LeaseId::MINTED_UNDER,
             holds: self.request.takes_tickets(),
             gateway: self.gateway,
+            body_tokens: self.request.body_tokens(),
         }
     }
 

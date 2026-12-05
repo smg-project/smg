@@ -41,10 +41,11 @@
 //! A pair's canary decides for its own binding alone too, at the pair's
 //! first decision. A decode decided again follows its pair for the
 //! canary's word, and reads the canary of the binding its own request
-//! finds. The document's check holds a model's pair bindings to one
-//! decode profile for such a pair, and a binding that names no canary to
-//! its own. The engine's two entries that hold no pair ask the canary of
-//! the binding their call's request finds.
+//! finds. A model's pair bindings may name a decode profile each, their
+//! canaries' and their own: such a pair runs the canary's of the binding
+//! it finds, and that binding's own where it names none. The engine's two
+//! entries that hold no pair ask the canary of the binding their call's
+//! request finds.
 //!
 //! **What this build decides.** A canary of a binding of one profile whose
 //! canary profile decides over what a decision of the binding's own
@@ -64,8 +65,10 @@
 //! takes states the canary profile's places in the place of the binding's
 //! own ([`Canary::ring_of_its_own`]): one list a request, the deciding
 //! profile's. A lender with a maker of its own states one list for both
-//! profiles, and the validator refuses the canary through it. It refuses
-//! it beside a request match and on a pair's side too.
+//! profiles, and the validator refuses the canary through it. So does a
+//! controller: its frames state one list, and it lends its ring to the
+//! requests whose frames state a place. The validator refuses the canary
+//! beside a request match and on a pair's side too.
 
 use super::{
     live_sides, placed_by, side_reads_another_column, slot, Engine, HeadPlaces, HeaderAsked, Marks,
@@ -285,12 +288,13 @@ impl Engine {
     /// A canary profile may read a hash ring by a place of its own
     /// ([`Self::rings_apart`]). `places_apart` says whether a request the
     /// canary takes is placed by that profile's own word. It is the host's
-    /// word, which the validator reads off the catalog. Either no ring is
-    /// lent, and each ring stage places by its own ring. Or what makes the
-    /// host's requests states the canary profile's places for a request
-    /// the canary takes ([`Canary::ring_of_its_own`]). Under any other host
-    /// a request states one list of places, the binding's own profile's,
-    /// and such a canary is refused. It is refused under a document that
+    /// word, which the validator reads off the catalog. Either no request
+    /// is lent a ring, and each ring stage places by its own ring. Or what
+    /// makes the host's requests states the canary profile's places for a
+    /// request the canary takes ([`Canary::ring_of_its_own`]). Under any
+    /// other host a request states one list of places, the binding's own
+    /// profile's, and such a canary is refused: a lender with a maker of
+    /// its own, and a controller. It is refused under a document that
     /// matches by a fact of the request too, whatever the host: what
     /// answers there for a model's place on a lent ring answers for a
     /// binding's own profile ([`Self::ring_profiles`]).

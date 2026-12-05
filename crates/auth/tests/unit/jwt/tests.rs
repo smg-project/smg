@@ -206,3 +206,68 @@ async fn a_key_set_with_an_unknown_key_type_still_validates_usable_siblings() {
         "expected ValidationFailed naming AKP, got {err:?}"
     );
 }
+
+/// The validator reads `kid` and `alg` of a header alone: a member outside the
+/// registered set is taken whatever its type.
+#[tokio::test]
+async fn a_header_member_that_is_not_a_string_is_taken() {
+    let validator = validator().await;
+    let token = test_support::token_with_header_members(
+        json!({ "x-retries": 3, "x-trace": { "sampled": true } }),
+    );
+
+    let validated = validator.validate(&token).await.unwrap();
+
+    assert_eq!(validated.subject, "alice");
+}
+
+/// The key comes from the configured set by the token's `kid`; a key the
+/// header embeds is parsed with the header but never verifies, so one of a
+/// type the library does not know leaves the token verifying.
+#[tokio::test]
+async fn an_embedded_key_of_an_unknown_type_leaves_the_token_verifying() {
+    let validator = validator().await;
+    let token = test_support::token_with_header_members(
+        json!({ "jwk": { "kty": "AKP", "alg": "ML-DSA-44", "pub": "AAAA" } }),
+    );
+
+    let validated = validator.validate(&token).await.unwrap();
+
+    assert_eq!(validated.subject, "alice");
+}
+
+/// A key the header embeds never verifies, even one the library can use: a
+/// token signed by it, not by the configured key of its `kid`, is refused.
+#[tokio::test]
+async fn a_token_signed_by_the_key_its_header_embeds_is_refused() {
+    let validator = validator().await;
+    let token = test_support::token_signed_by_its_embedded_key();
+
+    let err = validator.validate(&token).await.unwrap_err();
+
+    assert!(
+        matches!(
+            &err,
+            JwtValidatorError::DecodeFailed(e) if matches!(e.kind(), ErrorKind::InvalidSignature)
+        ),
+        "expected InvalidSignature, got {err:?}"
+    );
+}
+
+/// A header naming a critical member the library does not support is refused
+/// as an invalid token.
+#[tokio::test]
+async fn a_header_naming_an_unsupported_critical_member_is_refused() {
+    let validator = validator().await;
+    let token = test_support::token_with_header_members(json!({ "crit": ["exp"] }));
+
+    let err = validator.validate(&token).await.unwrap_err();
+
+    assert!(
+        matches!(
+            &err,
+            JwtValidatorError::DecodeFailed(e) if matches!(e.kind(), ErrorKind::InvalidToken)
+        ),
+        "expected InvalidToken, got {err:?}"
+    );
+}

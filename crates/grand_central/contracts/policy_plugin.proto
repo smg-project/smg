@@ -93,6 +93,7 @@ enum WireMode {
 enum ShedReason {
   SHED_REASON_UNSPECIFIED = 0;
   SHED_REASON_SATURATED = 1;        // 503 worker_overload_protection_shed, Retry-After
+  // A rate limit's budget says its own hint, in place of the 2 below.
   SHED_REASON_FLOW_LIMIT = 2;       // 429, Retry-After: 2
   SHED_REASON_NO_ENDPOINTS = 3;     // 503 no_available_workers, unless wait_allowed
   SHED_REASON_POLICY_DECLINED = 4;  // 503 policy_declined, the stage in the trace
@@ -571,8 +572,9 @@ message Scored {
 }
 
 // The controller will not reach this decide in budget, or has no decision
-// for it: the gateway decides locally at once. Never a decision: no lease,
-// no trace; never seen in the embedded mode.
+// for it: the gateway decides locally at once, or asks again for a request
+// it holds on a ticket (the flow note of grand_central.proto says which).
+// Never a decision: no lease, no trace; never seen in the embedded mode.
 message Busy {
   enum Reason {
     REASON_UNSPECIFIED = 0;
@@ -648,6 +650,11 @@ message Completed {
   uint32 tokens_in = 7;
   uint32 tokens_out = 8;
   uint32 duration_micros = 9;  // saturating
+  // The part of `tokens_in` that the worker took from a cache. Zero where
+  // nobody stated one: the input then counts as uncached, whole. A
+  // gateway's report to a controller carries it. A plugin's event leaves it
+  // unset: a plugin's record of a completed lease does not carry it yet.
+  uint32 tokens_cached = 10;
 }
 
 message Released {

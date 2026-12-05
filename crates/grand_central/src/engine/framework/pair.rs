@@ -293,7 +293,14 @@ impl Engine {
         // request's own facts where a binding asks one, whose decode
         // profile is the pair's decode side. A binding of the single plan
         // declines a pair decision: the host and the spec disagree.
-        let Some(entry) = self.pair_entry_of(facts) else {
+        let entry = self.pair_entry_of(facts);
+        // The binding's place is kept for the pair's side shadows, where
+        // the binding names one: they read their binding there and find
+        // none again ([`Self::shadow_found`]). A binding that names none
+        // keeps none, and neither does a request that no binding takes:
+        // the place an earlier decision left is forgotten here.
+        scratch.found = entry.and_then(|entry| entry.sides);
+        let Some(entry) = entry else {
             return shed(ShedReason::PolicyDeclined, BINDING, bare);
         };
         debug_assert_sides_held(entry.labels, [(prefills, cx), (decodes, decode_cx)]);
@@ -2003,14 +2010,20 @@ impl Engine {
             return shed(ShedReason::PolicyDeclined, AFFINITY_COLUMN, bare);
         };
         // The binding the call's request takes, as the pair's first
-        // decision found it: the call reads that binding's sessions rule
-        // and its byte of a placed side. The decode profile and the word
-        // for a pool the overload veto empties a model's pair bindings
-        // state alike, and their canaries may name a decode profile each.
-        // A request none of them takes, as a call may state one behind a
+        // decision found it: the call reads that binding's sessions rule,
+        // its decode profile and its byte of a placed side. The word for
+        // a pool the overload veto empties a model's pair bindings state
+        // alike, and their canaries may name a decode profile each. A
+        // request none of them takes, as a call may state one behind a
         // new spec, runs under the first of them: its prefill has run.
         let entry = self.pair_entry_of(facts);
-        let Some(entry) = entry.or_else(|| self.pair_first_taker(facts.model)) else {
+        let entry = entry.or_else(|| self.pair_first_taker(facts.model));
+        // The place of the binding this call runs under is kept for the
+        // decode side's shadow, as a first decision keeps its own, and
+        // forgotten where the binding names no side's shadow and where no
+        // binding stands for the call ([`Self::decide_pair`]).
+        scratch.found = entry.and_then(|entry| entry.sides);
+        let Some(entry) = entry else {
             return shed(ShedReason::PolicyDeclined, BINDING, bare);
         };
         let binding = &entry.binding;

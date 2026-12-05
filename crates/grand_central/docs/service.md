@@ -117,6 +117,7 @@ Choose exactly one of `--spec-file` and `--spec-store`.
 
 - A gateway that followed the run before keeps the worker list it held until the new run's list is proven, 120 seconds at most, and decides its requests itself meanwhile.
   [What each call does](#what-each-call-does) says how, under `WatchWorkers`.
+  A request it holds on a ticket asks again instead.
 
 - The new run restores that gateway's leases and pins on the workers it has registered again by then, by the keys its pages state.
   [When a gateway meets a new leader](guarantees.md#when-a-gateway-meets-a-new-leader) has the rules.
@@ -514,6 +515,8 @@ The `client` feature turns on `follower` and `controller` together.
   Each waits 5 ms for the answer.
   The request's dispatch and its end are reported on the session.
 
+- An ask that states a ticket of the service waits for its answer as long as that ticket has left.
+
 - The ask states the caller's tenant under a spec that matches by a tenant, and the band under one that matches by a band.
   The tenant crosses as the fingerprint of the gateway's key, never as its text ([the tenant and the priority band](policy-spec.md#the-tenant-and-the-priority-band)).
 
@@ -582,6 +585,9 @@ The `client` feature turns on `follower` and `controller` together.
 
 - With no session, no answer in time or no target it can send to, the gateway's own engine decides over the followed list, under the policy spec the service pushes.
   Until the first push it runs the spec its own flags mean.
+
+- A request that holds its controller's ticket is not decided so with no answer: it keeps the ticket and asks again.
+  Nor is a first ask of a band that the gateway's own spec holds: it waits on a ticket of the gateway's own, and asks again too.
 
 - A request the gateway decides so under a session that stands tells the service its end, and no dispatch ([what each call does](#what-each-call-does)).
   With no session it tells nothing.
@@ -700,7 +706,9 @@ The `client` feature turns on `follower` and `controller` together.
 
 - A pushed spec can set `explain.sample`, and clear it.
   The gateway restates a request's id while the spec in force keeps a sample, so a kept decision stands under the id the response shows.
-  While the spec keeps none, a client's own `x-smg-request-id` stays as it came.
+
+- The gateway restates the id while the spec in force issues session ids too.
+  While the spec does neither, a client's own `x-smg-request-id` stays as it came.
 
 - Its dial is plain by default.
   Start the service without `--tls-cert` for it, and name the gateway listener in `--identity-as-told`.
@@ -869,7 +877,7 @@ The call takes no principal.
   While the pair's prefill waits, the controller keeps the lease past its dispatch deadline.
   The hold ends at the prefill's `Dispatched`, at a `Released`, or with the gateway.
 
-- A request can be answered `Busy` with an unspecified reason, and its gateway then decides it.
+- A request can be answered `Busy` with an unspecified reason, and its gateway then decides it, or holds it and asks again.
   Among the cases: a frame of the encode phase that does not state `DecideRequest.encode`, and a decode request that names no lease under a pair plan.
 
 - A controller that holds no spec answers every request so.
@@ -901,7 +909,7 @@ The call takes no principal.
 
 - The controller pushes such a spec too.
   A host whose catalog does not say `keying_by_binding` takes a push of one key named by `sessions` rules alone.
-  It refuses a push of two keys by the rule's path, with a warning, and its own engine keeps the spec it ran before.
+  It refuses a push of two keys by the later binding's `sessions`, with a warning, and its engine keeps the spec it ran before.
 
 - That host refuses a push with a `routing_key` beside a match on such a fact too, by the key's path, with one key or two.
 
@@ -923,6 +931,21 @@ The call takes no principal.
 
 - The controller pushes such a spec too.
   A host whose catalog does not say `naming_profiles` refuses the push by `bindings[N].override`, and its own engine keeps the spec it ran before.
+
+- A session id is the client's to issue, under a rule that says [`issue_session_id`](policy-spec.md#a-session-id-the-engine-issues).
+  The controller issues none: a frame states the issued id as its request's key, and the controller pins it as any key.
+
+- So a client owes two things.
+  It lends a request an `engine::IssuedSession` where it asks, and `InProcess::place_asked` then states the id.
+  And it hands the id to its own client: its owned answer takes it from that value (`Placed::issuing`).
+
+- A client that states no id has its keyless requests placed by the profile, and no response of its bears the header.
+
+- The controller pushes such a spec too.
+  A host whose catalog does not say `issuing_session_ids` refuses the push by `bindings[N].sessions.issue_session_id`, and its own engine keeps the spec it ran before.
+
+- The controller's one session table takes the ids of all its clients.
+  A client that never sends its id back leaves one pin a request, and a full table records no new key.
 
 **A request's end.**
 A `Completed` frame on `Session` ends the side of the lease it names.
@@ -1391,6 +1414,13 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 
 - A controller built before the demand reads none of it, so a host that asks one checks the worker it is answered.
 
+**The body's size.**
+
+- A handle's own ask states no size of its request's body (`DecideRequest.body_tokens`).
+  A limit of tokens then charges that request one request and no token.
+
+- The placing call states it: [Placing a request under a controller](#placing-a-request-under-a-controller).
+
 **A pair's later decode.**
 
 - A request that states a later decode (`Constraints::decode_later`) states it on its frame, over a session of protocol 2 or 3: the two this build's hello offers.
@@ -1439,16 +1469,23 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 - Candidate positions stay with the controller.
 
 - A shed keeps its stage where that is one a demand sheds under: `wires`, `vision`, `references`, `pipeline`, `context-window`, `decoding` or `realtime`.
-  Any other stage reads `controller`, but for five names of the engine's own.
+  Any other stage reads `controller`, but for six names of the engine's own.
 
-- A shed keeps those five names too.
+- A shed keeps those six names too.
   `binding` is for a request that no binding takes, and `target-worker` for a request whose named worker cannot take it.
 
 - `decode-later` is for an encode request whose later decode is declined.
   `profile-override` is for a request that names a profile its binding cannot take.
   `admission` is for a request shed at an admission's cap.
 
+- `admission-limit` is for a request that a limit of its admission refuses, and the shed keeps its retry hint.
+
 - An answer the handle cannot read returns `DecisionUnavailable::Unsent` and the link releases its leases as late.
+
+- A queue that no asker reads is given up by its ticket, as a pick is given back by its lease.
+  So is the queue of an `Asked` that is dropped unplaced.
+
+- A ticket that a request of the host still holds is not given up: that request asks again with it.
 
 - The caller handles an unanswered request.
 
@@ -1475,6 +1512,9 @@ let placement = asked.place(&request)?;
 
 - The ask goes under the request's own id.
   A request with none goes under the id its host states for it, or else under a number of the call's own.
+
+- The frame states the size of the request's body in tokens (`PlaceRequest::body_tokens`), over a session of any protocol, and none where the request states none.
+  A limit of tokens charges that size where the controller counts the request.
 
 **The second half.**
 
@@ -1539,6 +1579,26 @@ let placement = asked.place(&request)?;
 **What the host decides itself.**
 
 - The host's engine decides the request, as `InProcess::place` does, where the controller gives no answer in time.
+
+- A request that states its controller's ticket keeps the ticket there.
+  `Asked::place` answers `Unplaced::Held` again, with the wait the ticket has left.
+
+- The wait on a kept ticket ends as a turn does where a session stands on the link, or behind a `Busy` answer's retry time.
+
+- It ends one second behind a refusal that names no time, and behind an ask that was not sent.
+  The wait its host gave the ask sets no pace.
+
+- The host's engine decides such a request where a later ask would not leave either, and behind the host's close.
+  The ticket is then given up by name.
+
+- The ask of such a request waits for its answer as long as the ticket has left, where the host's wait is shorter and not zero.
+  A late answer then means that the ticket's wait is over, and the request is refused with its retry hint.
+
+- One more request waits: a first ask with no answer, of a band the host's own spec holds under `enforce`.
+  `Asked::place` answers it a ticket of the host's own (`Unplaced::Held`), which waits the admission's longest wait at most.
+
+- Such a request asks again as one that kept its ticket, and its frame states no ticket.
+  No admission series counts it.
 
 - `Asked::unavailable` says why no answer came, and is read ahead of `place`.
   It answers the link's own `DecisionUnavailable`, a record that may grow.

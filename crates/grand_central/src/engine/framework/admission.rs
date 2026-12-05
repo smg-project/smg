@@ -162,7 +162,7 @@ use crate::{
 pub(crate) mod booked;
 pub(crate) mod edges;
 
-pub(crate) use booked::{Hold, DECODES, FIRST};
+pub(crate) use booked::{Hold, DECODES, ENCODERS, FIRST};
 
 /// The bit of a model's latch that says a line is crossed
 /// ([`Lines::book`]).
@@ -184,6 +184,11 @@ static MADE: AtomicU64 = AtomicU64::new(0);
 /// The bands a count is kept by, in the contract's order. A request of any
 /// other band is counted with the others of its kind.
 const BANDS: [i32; 4] = [200, 100, 0, -100];
+
+/// How many pools a model's lines may read: a plan's one pool or a pair's
+/// prefills, a pair's decodes, and the encoders of the plan `epd`
+/// ([`LineRule::pool`]).
+pub(crate) const POOLS: usize = 3;
 
 /// What a request adds to a line's `sent.` terms: one request and its
 /// prompt's tokens, stated or estimated, as a count of sends takes them.
@@ -247,7 +252,10 @@ impl Sums {
 #[derive(Debug)]
 pub(crate) struct LineRule {
     /// The pool the line reads: `0` the plan's one pool or a pair's
-    /// prefills, `1` a pair's decodes.
+    /// prefills, `1` a pair's decodes, `2` the encoders of the plan `epd`
+    /// ([`Lines::ENCODERS`]). A line of the encoders only gates: no count takes
+    /// an encoder's send, so its sum names no `sent.` term, no request
+    /// books on it, and it reads what its workers report.
     pub(crate) pool: usize,
     /// The coefficients of `used`, as `has-room` holds them.
     pub(crate) terms: Coefficients,
@@ -276,6 +284,17 @@ pub(crate) struct LineRule {
 }
 
 impl LineRule {
+    /// The pool a line of the side `side` reads ([`Self::pool`]): a pair's
+    /// decodes, the encoders of the plan `epd`, and for every other side
+    /// the plan's one pool or a pair's prefills.
+    pub(crate) fn pool_of(side: &str) -> usize {
+        match side {
+            "decode" => 1,
+            "encode" => Lines::ENCODERS,
+            _ => 0,
+        }
+    }
+
     /// What the line holds of one worker and what that worker can hold,
     /// or `None` where the line does not count it: its report is missing,
     /// lacks a named value or is older than `max_age_micros` at
@@ -598,24 +617,24 @@ pub(crate) struct Lines {
     rules: Arc<[LineRule]>,
     sums: Box<[LineSums]>,
     /// The sends counted to each pool's workers since each one's last
-    /// restate.
-    since: [Sums; 2],
+    /// restate. The encoders' stay zero: no send is counted to one.
+    since: [Sums; POOLS],
     /// The parts booked on each pool's lines and not yet ended: a request
     /// its admission passed, from its judgment until its send is counted
     /// or it is given up ([`Lines::book`]). An admission that keeps no
     /// booking books none ([`Hold::keeps`]).
-    booked: [Sums; 2],
+    booked: [Sums; POOLS],
     /// The parts that requests are trying to book on each pool's lines:
     /// each from its try until it stands booked or is taken back
     /// ([`Lines::book`]). No line's use counts one.
-    tried: [Sums; 2],
+    tried: [Sums; POOLS],
     /// For each pool, one more than the workers of its lists that stand,
     /// counted or not: 0 until a list of the pool is asked
     /// ([`Lines::unstaffed`]). Where no list of the pool stands, the count
     /// is as the last list left it, under the bit [`UNLISTED`]
     /// ([`Lines::unlisted`]). Lines none of whose pools was asked bear
     /// the bit over their zero.
-    members: [AtomicU32; 2],
+    members: [AtomicU32; POOLS],
     /// What the admission's document says of the requests it holds.
     hold: Hold,
     /// The admission's name in its document: a ticket stays with it.
@@ -628,6 +647,9 @@ pub(crate) struct Lines {
 }
 
 impl Lines {
+    /// The pool of the encoders of the plan `epd` ([`LineRule::pool`]).
+    pub(crate) const ENCODERS: usize = 2;
+
     /// The lines of `rules` over pools that hold nobody yet: every line
     /// is crossed until a worker is counted.
     fn new(
@@ -691,6 +713,11 @@ impl Lines {
     /// Whether the admission holds the band `priority`.
     pub(crate) const fn holds(&self, priority: i32) -> bool {
         self.bands.0 <= priority && priority <= self.bands.1
+    }
+
+    /// Whether a line reads the encoders' pool ([`Self::ENCODERS`]).
+    pub(crate) fn reads_encoders(&self) -> bool {
+        self.rules.iter().any(|rule| rule.pool == Self::ENCODERS)
     }
 
     /// Counts `judged` for a request of the band `priority`: the answer
@@ -910,7 +937,7 @@ struct Known {
     admission: usize,
     model: Box<str>,
     lines: Arc<Lines>,
-    lists: [Vec<Listed>; 2],
+    lists: [Vec<Listed>; POOLS],
     /// What the log last said of each line ([`Lines::say`]).
     said: Box<[edges::Said]>,
 }
@@ -1021,29 +1048,22 @@ impl Admitted {
     }
 
     /// The limits of the admission the binding at `at` names, where that
-    /// one is on and states a limit, and whether one of them enforces
-    /// ([`Limit::enforces`]). The judge is handed that word
-    /// ([`limits::judge`]): under a list where no limit enforces it
-    /// skips the walk of the limits that enforce.
-    pub(crate) fn limited_of(&self, at: u32) -> Option<(&[Limit], bool)> {
+    /// one is on and states a limit, whether one of them enforces
+    /// ([`Limit::enforces`]), and the admission's name. The judge is
+    /// handed that word ([`limits::judge`]): under a list where no limit
+    /// enforces it skips the walk of the limits that enforce. The limits'
+    /// step asks the file of tickets by the name, of a ticket that still
+    /// waits (`Tickets::own_for`).
+    pub(crate) fn limited_of(&self, at: u32) -> Option<(&[Limit], bool, &str)> {
         let limited = self.limited_of_binding.get(at as usize).copied();
         let limited = limited.flatten().and_then(|at| self.limited.get(at))?;
-        Some((&limited.limits, limited.enforces))
+        Some((&limited.limits, limited.enforces, &limited.name))
     }
 
     /// The limits of the admission the binding at `at` names, where that
     /// one is on: none where it states none.
     pub(crate) fn limits_of(&self, at: u32) -> &[Limit] {
-        self.limited_of(at).map_or(&[], |(limits, _)| limits)
-    }
-
-    /// The name of the admission the binding at `at` names, where that one
-    /// is on and states a limit. The limits' step asks the file of tickets
-    /// by it, of a ticket that still waits (`Tickets::own_for`).
-    pub(crate) fn limited_name_of(&self, at: u32) -> Option<&str> {
-        let limited = self.limited_of_binding.get(at as usize).copied();
-        let limited = limited.flatten().and_then(|at| self.limited.get(at))?;
-        Some(&limited.name)
+        self.limited_of(at).map_or(&[], |(limits, ..)| limits)
     }
 
     /// Whether the binding at `at` names an admission that is on: one that
@@ -1061,6 +1081,15 @@ impl Admitted {
     /// ahead of its judge and of its hold.
     pub(crate) fn has_limits(&self) -> bool {
         !self.limited.is_empty()
+    }
+
+    /// Whether a line of an admission reads the encoders' pool
+    /// ([`Lines::ENCODERS`]): a request that lends three lists then has
+    /// its encoders' list asked its word, where the lines of its own
+    /// model read that pool ([`Lines::reads_encoders`]).
+    pub(crate) fn reads_encoders(&self) -> bool {
+        let mut rules = self.admissions.iter().flat_map(|of| &*of.rules);
+        rules.any(|rule| rule.pool == Lines::ENCODERS)
     }
 
     /// Whether a limit counts by tenant: the document then reads each

@@ -41,7 +41,6 @@
 use std::{cmp::Ordering, collections::VecDeque};
 
 use futures::StreamExt;
-use rmpv::Value;
 use smg_grpc_client::common_proto as common;
 use zeromq::{
     prelude::{Socket, SocketRecv, SocketSend},
@@ -306,8 +305,9 @@ impl Publisher {
         let start = u64::from_be_bytes([
             start[0], start[1], start[2], start[3], start[4], start[5], start[6], start[7],
         ]);
+        let first = self.buffer.partition_point(|(seq, _)| *seq < start);
         let mut replies = Vec::new();
-        for (seq, payload) in self.buffer.iter().filter(|(seq, _)| *seq >= start) {
+        for (seq, payload) in self.buffer.range(first..) {
             let mut message = routed(routing);
             if self.wire == Wire::Vllm {
                 message.push_back(self.topic.clone().into());
@@ -364,14 +364,37 @@ fn startup_cleared() -> common::KvEventBatch {
 
 /// The engine's `EventBatch` for a proto batch: `[ts, events, rank]`, the
 /// rank being `data_parallel_rank` on the vLLM wire and a nil `attn_dp_rank`
-/// on SGLang's.
+/// on SGLang's, written straight into the payload as MessagePack.
 pub fn encode_batch(
     batch: &common::KvEventBatch,
     dp_rank: i32,
     wire: Wire,
     spans: &[(usize, Vec<u32>)],
 ) -> Vec<u8> {
-    let mut events: Vec<Value> = Vec::new();
+    // The array head carries the count of the events ahead of them: SGLang's
+    // wire has one remove per block.
+    let events = batch
+        .events
+        .iter()
+        .map(|event| match (&event.data, wire) {
+            (Some(common::kv_cache_event::Data::Removed(removed)), Wire::Sglang) => {
+                removed.block_hashes.len()
+            }
+            (Some(_), _) => 1,
+            (None, _) => 0,
+        })
+        .sum();
+    // The batch's own creation time, as the engines' `ts`; a batch without one
+    // (the startup clear) is stamped now.
+    let ts = if batch.timestamp > 0.0 {
+        batch.timestamp
+    } else {
+        unix_seconds()
+    };
+    let mut buf = Vec::new();
+    msgpack::array_head(&mut buf, 3);
+    msgpack::float(&mut buf, ts);
+    msgpack::array_head(&mut buf, events);
     // The engine hands the spans over in the order of their stores: a cursor
     // then passes each span once; any other order keeps the search.
     let ordered = spans.is_sorted_by_key(|(at, _)| *at);
@@ -392,189 +415,253 @@ pub fn encode_batch(
                 } else {
                     spans.iter().find(|(at, _)| *at == index)
                 };
-                events.push(stored_map(stored, span.map(|(_, span)| span.as_slice())));
+                write_stored(&mut buf, stored, span.map(|(_, span)| span.as_slice()));
             }
             (Some(common::kv_cache_event::Data::Stored(stored)), Wire::Sglang) => {
-                events.push(sglang_stored_map(stored));
+                write_sglang_stored(&mut buf, stored);
             }
             (Some(common::kv_cache_event::Data::Removed(removed)), Wire::Vllm) => {
-                events.push(removed_map(removed));
+                write_removed(&mut buf, removed);
             }
             (Some(common::kv_cache_event::Data::Removed(removed)), Wire::Sglang) => {
                 // One remove per node; a node here is one evicted block.
-                events.extend(removed.block_hashes.iter().map(|h| sglang_removed_map(*h)));
+                for hash in &removed.block_hashes {
+                    write_sglang_removed(&mut buf, *hash);
+                }
             }
-            (Some(common::kv_cache_event::Data::Cleared(_)), _) => events.push(cleared_map()),
+            (Some(common::kv_cache_event::Data::Cleared(_)), _) => write_cleared(&mut buf),
             (None, _) => {}
         }
     }
-    let rank = match wire {
-        Wire::Vllm => Value::from(dp_rank),
-        Wire::Sglang => Value::Nil,
-    };
-    // The batch's own creation time, as the engines' `ts`; a batch without one
-    // (the startup clear) is stamped now.
-    let ts = if batch.timestamp > 0.0 {
-        batch.timestamp
-    } else {
-        unix_seconds()
-    };
-    let value = Value::Array(vec![Value::F64(ts), Value::Array(events), rank]);
-    let mut buf = Vec::new();
-    // Writing into a Vec cannot fail.
-    let _ = rmpv::encode::write_value(&mut buf, &value);
+    match wire {
+        Wire::Vllm => msgpack::int(&mut buf, i64::from(dp_rank)),
+        Wire::Sglang => msgpack::nil(&mut buf),
+    }
     buf
 }
 
-fn key(name: &str) -> Value {
-    Value::String(name.into())
+/// MessagePack in the forms rmpv's `write_value` takes: the shortest head
+/// for a length and the shortest form for an integer.
+mod msgpack {
+    pub(super) fn array_head(buf: &mut Vec<u8>, len: usize) {
+        head(buf, len, [0x90, 0xdc, 0xdd]);
+    }
+
+    pub(super) fn map_head(buf: &mut Vec<u8>, len: usize) {
+        head(buf, len, [0x80, 0xde, 0xdf]);
+    }
+
+    /// The fixed marker holds a length below 16; then 16 and 32 bits follow
+    /// their own markers. Like rmpv, it takes the length as a u32 first.
+    fn head(buf: &mut Vec<u8>, len: usize, [fixed, wide16, wide32]: [u8; 3]) {
+        let len = len as u32;
+        if len < 16 {
+            buf.push(fixed | len as u8);
+        } else if let Ok(len) = u16::try_from(len) {
+            buf.push(wide16);
+            buf.extend_from_slice(&len.to_be_bytes());
+        } else {
+            buf.push(wide32);
+            buf.extend_from_slice(&len.to_be_bytes());
+        }
+    }
+
+    pub(super) fn string(buf: &mut Vec<u8>, text: &str) {
+        let len = text.len() as u32;
+        if len < 32 {
+            buf.push(0xa0 | len as u8);
+        } else if let Ok(len) = u8::try_from(len) {
+            buf.extend_from_slice(&[0xd9, len]);
+        } else if let Ok(len) = u16::try_from(len) {
+            buf.push(0xda);
+            buf.extend_from_slice(&len.to_be_bytes());
+        } else {
+            buf.push(0xdb);
+            buf.extend_from_slice(&len.to_be_bytes());
+        }
+        buf.extend_from_slice(text.as_bytes());
+    }
+
+    pub(super) fn uint(buf: &mut Vec<u8>, n: u64) {
+        if n < 128 {
+            buf.push(n as u8);
+        } else if let Ok(n) = u8::try_from(n) {
+            buf.extend_from_slice(&[0xcc, n]);
+        } else if let Ok(n) = u16::try_from(n) {
+            buf.push(0xcd);
+            buf.extend_from_slice(&n.to_be_bytes());
+        } else if let Ok(n) = u32::try_from(n) {
+            buf.push(0xce);
+            buf.extend_from_slice(&n.to_be_bytes());
+        } else {
+            buf.push(0xcf);
+            buf.extend_from_slice(&n.to_be_bytes());
+        }
+    }
+
+    pub(super) fn int(buf: &mut Vec<u8>, n: i64) {
+        if let Ok(n) = u64::try_from(n) {
+            uint(buf, n);
+        } else if n >= -32 {
+            // A negative fixint is its own byte, 0xe0 to 0xff.
+            buf.push(n as u8);
+        } else if let Ok(n) = i8::try_from(n) {
+            buf.extend_from_slice(&[0xd0, n as u8]);
+        } else if let Ok(n) = i16::try_from(n) {
+            buf.push(0xd1);
+            buf.extend_from_slice(&n.to_be_bytes());
+        } else if let Ok(n) = i32::try_from(n) {
+            buf.push(0xd2);
+            buf.extend_from_slice(&n.to_be_bytes());
+        } else {
+            buf.push(0xd3);
+            buf.extend_from_slice(&n.to_be_bytes());
+        }
+    }
+
+    pub(super) fn nil(buf: &mut Vec<u8>) {
+        buf.push(0xc0);
+    }
+
+    pub(super) fn float(buf: &mut Vec<u8>, x: f64) {
+        buf.push(0xcb);
+        buf.extend_from_slice(&x.to_be_bytes());
+    }
 }
 
-fn hash_value(hash: i64) -> Value {
+fn write_hash(buf: &mut Vec<u8>, hash: i64) {
     // vLLM's int form is the unsigned low 64 bits; the proto carries the same
     // bits as a signed value.
-    Value::from(hash as u64)
+    msgpack::uint(buf, hash as u64);
+}
+
+/// The blocks' own tokens in order.
+fn write_tokens(buf: &mut Vec<u8>, blocks: &[common::KvBlock]) {
+    msgpack::array_head(buf, blocks.iter().map(|b| b.token_ids.len()).sum());
+    for token in blocks.iter().flat_map(|b| &b.token_ids) {
+        msgpack::uint(buf, u64::from(*token));
+    }
+}
+
+fn block_size(stored: &common::KvBlocksStored) -> i64 {
+    stored.blocks.first().map_or(0, |b| i64::from(b.block_size))
 }
 
 /// A store as vLLM's `BlockStored`: the block_size of the first block and,
 /// for a sparse cache-group store, `span`, the step's whole token range, as
 /// the engine writes it under a block mask; otherwise `token_ids` is the
 /// blocks' own tokens in order.
-fn stored_map(stored: &common::KvBlocksStored, span: Option<&[u32]>) -> Value {
-    let block_size = stored
-        .blocks
-        .first()
-        .map(|b| i64::from(b.block_size))
-        .unwrap_or(0);
-    let token_ids: Vec<Value> = match span {
-        Some(span) => span.iter().map(|t| Value::from(*t)).collect(),
-        None => stored
-            .blocks
-            .iter()
-            .flat_map(|b| b.token_ids.iter().map(|t| Value::from(*t)))
-            .collect(),
-    };
-    let mut entries = vec![
-        (key("type"), Value::String("BlockStored".into())),
-        (
-            key("block_hashes"),
-            Value::Array(
-                stored
-                    .blocks
-                    .iter()
-                    .map(|b| hash_value(b.block_hash))
-                    .collect(),
-            ),
-        ),
-        (
-            key("parent_block_hash"),
-            stored
-                .parent_block_hash
-                .map(hash_value)
-                .unwrap_or(Value::Nil),
-        ),
-        (key("token_ids"), Value::Array(token_ids)),
-        (key("block_size"), Value::from(block_size)),
-        (key("lora_id"), Value::Nil),
-        (key("medium"), Value::String("GPU".into())),
-        (key("lora_name"), Value::Nil),
-        (key("group_idx"), Value::from(stored.group_idx.unwrap_or(0))),
-        (
-            key("kv_cache_spec_kind"),
-            Value::String(
-                stored
-                    .kv_cache_spec_kind
-                    .clone()
-                    .unwrap_or_else(|| "full_attention".to_string())
-                    .into(),
-            ),
-        ),
-    ];
+fn write_stored(buf: &mut Vec<u8>, stored: &common::KvBlocksStored, span: Option<&[u32]>) {
     // vLLM omits the window field unless the group has one.
-    if let Some(window) = stored.kv_cache_spec_sliding_window {
-        entries.push((key("kv_cache_spec_sliding_window"), Value::from(window)));
+    let window = stored.kv_cache_spec_sliding_window;
+    msgpack::map_head(buf, if window.is_some() { 11 } else { 10 });
+    msgpack::string(buf, "type");
+    msgpack::string(buf, "BlockStored");
+    msgpack::string(buf, "block_hashes");
+    msgpack::array_head(buf, stored.blocks.len());
+    for block in &stored.blocks {
+        write_hash(buf, block.block_hash);
     }
-    Value::Map(entries)
+    msgpack::string(buf, "parent_block_hash");
+    match stored.parent_block_hash {
+        Some(hash) => write_hash(buf, hash),
+        None => msgpack::nil(buf),
+    }
+    msgpack::string(buf, "token_ids");
+    match span {
+        Some(span) => {
+            msgpack::array_head(buf, span.len());
+            for token in span {
+                msgpack::uint(buf, u64::from(*token));
+            }
+        }
+        None => write_tokens(buf, &stored.blocks),
+    }
+    msgpack::string(buf, "block_size");
+    msgpack::int(buf, block_size(stored));
+    msgpack::string(buf, "lora_id");
+    msgpack::nil(buf);
+    msgpack::string(buf, "medium");
+    msgpack::string(buf, "GPU");
+    msgpack::string(buf, "lora_name");
+    msgpack::nil(buf);
+    msgpack::string(buf, "group_idx");
+    msgpack::uint(buf, u64::from(stored.group_idx.unwrap_or(0)));
+    msgpack::string(buf, "kv_cache_spec_kind");
+    msgpack::string(
+        buf,
+        stored
+            .kv_cache_spec_kind
+            .as_deref()
+            .unwrap_or("full_attention"),
+    );
+    if let Some(window) = window {
+        msgpack::string(buf, "kv_cache_spec_sliding_window");
+        msgpack::uint(buf, u64::from(window));
+    }
 }
 
-fn removed_map(removed: &common::KvBlocksRemoved) -> Value {
-    Value::Map(vec![
-        (key("type"), Value::String("BlockRemoved".into())),
-        (
-            key("block_hashes"),
-            Value::Array(
-                removed
-                    .block_hashes
-                    .iter()
-                    .map(|h| hash_value(*h))
-                    .collect(),
-            ),
-        ),
-        (key("medium"), Value::String("GPU".into())),
-        (
-            key("group_idx"),
-            Value::from(removed.group_idx.unwrap_or(0)),
-        ),
-    ])
+fn write_removed(buf: &mut Vec<u8>, removed: &common::KvBlocksRemoved) {
+    msgpack::map_head(buf, 4);
+    msgpack::string(buf, "type");
+    msgpack::string(buf, "BlockRemoved");
+    msgpack::string(buf, "block_hashes");
+    msgpack::array_head(buf, removed.block_hashes.len());
+    for hash in &removed.block_hashes {
+        write_hash(buf, *hash);
+    }
+    msgpack::string(buf, "medium");
+    msgpack::string(buf, "GPU");
+    msgpack::string(buf, "group_idx");
+    msgpack::uint(buf, u64::from(removed.group_idx.unwrap_or(0)));
 }
 
 /// `BlockStored` as SGLang encodes it: signed hashes, no medium, group or
 /// spec fields (SGLang omits its optional fields when unset).
-fn sglang_stored_map(stored: &common::KvBlocksStored) -> Value {
-    let block_size = stored
-        .blocks
-        .first()
-        .map(|b| i64::from(b.block_size))
-        .unwrap_or(0);
-    let token_ids: Vec<Value> = stored
-        .blocks
-        .iter()
-        .flat_map(|b| b.token_ids.iter().map(|t| Value::from(*t)))
-        .collect();
-    Value::Map(vec![
-        (key("type"), Value::String("BlockStored".into())),
-        (
-            key("block_hashes"),
-            Value::Array(
-                stored
-                    .blocks
-                    .iter()
-                    .map(|b| Value::from(b.block_hash))
-                    .collect(),
-            ),
-        ),
-        (
-            key("parent_block_hash"),
-            stored
-                .parent_block_hash
-                .map(Value::from)
-                .unwrap_or(Value::Nil),
-        ),
-        (key("token_ids"), Value::Array(token_ids)),
-        (key("block_size"), Value::from(block_size)),
-        (key("lora_id"), Value::Nil),
-    ])
+fn write_sglang_stored(buf: &mut Vec<u8>, stored: &common::KvBlocksStored) {
+    msgpack::map_head(buf, 6);
+    msgpack::string(buf, "type");
+    msgpack::string(buf, "BlockStored");
+    msgpack::string(buf, "block_hashes");
+    msgpack::array_head(buf, stored.blocks.len());
+    for block in &stored.blocks {
+        msgpack::int(buf, block.block_hash);
+    }
+    msgpack::string(buf, "parent_block_hash");
+    match stored.parent_block_hash {
+        Some(hash) => msgpack::int(buf, hash),
+        None => msgpack::nil(buf),
+    }
+    msgpack::string(buf, "token_ids");
+    write_tokens(buf, &stored.blocks);
+    msgpack::string(buf, "block_size");
+    msgpack::int(buf, block_size(stored));
+    msgpack::string(buf, "lora_id");
+    msgpack::nil(buf);
 }
 
-fn sglang_removed_map(hash: i64) -> Value {
-    Value::Map(vec![
-        (key("type"), Value::String("BlockRemoved".into())),
-        (key("block_hashes"), Value::Array(vec![Value::from(hash)])),
-    ])
+fn write_sglang_removed(buf: &mut Vec<u8>, hash: i64) {
+    msgpack::map_head(buf, 2);
+    msgpack::string(buf, "type");
+    msgpack::string(buf, "BlockRemoved");
+    msgpack::string(buf, "block_hashes");
+    msgpack::array_head(buf, 1);
+    msgpack::int(buf, hash);
 }
 
-fn cleared_map() -> Value {
-    Value::Map(vec![(
-        key("type"),
-        Value::String("AllBlocksCleared".into()),
-    )])
+fn write_cleared(buf: &mut Vec<u8>) {
+    msgpack::map_head(buf, 1);
+    msgpack::string(buf, "type");
+    msgpack::string(buf, "AllBlocksCleared");
 }
 
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
+    use bytes::Bytes;
     use engine_servicer::kv_wire::{Normalizer, WireBatch};
+    use rmpv::Value;
 
     /// A relayed store as the hybrid-batch test reads it: the group and the (hash, token count) of every block.
     type RelayedStore = (Option<u32>, Vec<(i64, usize)>);
@@ -1050,6 +1137,44 @@ mod tests {
         );
     }
 
+    /// A replay answers the kept batches from the asked sequence in the order
+    /// they were kept, each with the payload its PUB message carried: from a
+    /// sequence the buffer no longer holds, from one inside it, and from the
+    /// next one (a caught-up peer reads the end marker alone).
+    #[test]
+    fn replay_answers_the_kept_batches_in_order_from_any_start() {
+        let mut publisher = Publisher::new(b"kv".to_vec(), 4, 0, Wire::Vllm);
+        let seq_of =
+            |frame: &Bytes| u64::from_be_bytes(frame.as_ref().try_into().expect("8 bytes"));
+        let sent: Vec<(u64, Vec<u8>)> = (0..7u8)
+            .map(|i| {
+                let message = publisher.keep(vec![i; 3]);
+                let seq = seq_of(message.get(1).expect("seq"));
+                (seq, message.get(2).expect("payload").to_vec())
+            })
+            .collect();
+        let replayed = |start: u64| -> Vec<(u64, Vec<u8>)> {
+            let mut request = ZmqMessage::from(b"peer".to_vec());
+            request.push_back(Vec::new().into());
+            request.push_back(start.to_be_bytes().to_vec().into());
+            let replies = publisher.replay(&request);
+            replies[..replies.len() - 1]
+                .iter()
+                .map(|m| {
+                    let seq = seq_of(m.get(3).expect("seq"));
+                    (seq, m.get(4).expect("payload").to_vec())
+                })
+                .collect()
+        };
+        // The buffer keeps the last four batches, 3 to 6.
+        assert_eq!(replayed(0), sent[3..]);
+        assert_eq!(replayed(5), sent[5..]);
+        assert!(
+            replayed(7).is_empty(),
+            "a caught-up peer reads the end marker alone"
+        );
+    }
+
     /// A sequence hook's batches keep the sequence of their turn in the
     /// engine's order. A copy repeats its sequence and replays once. The
     /// second of a swapped pair waits for the first, so no replay between
@@ -1086,7 +1211,7 @@ mod tests {
         }
         fn item(at: f64, place: Place, dropped: bool) -> Published {
             Published {
-                batch: batch(at),
+                batch: std::sync::Arc::new(batch(at)),
                 spans: Vec::new(),
                 dropped,
                 generation: 0,
@@ -1426,6 +1551,317 @@ mod tests {
         }
         assert_eq!(restarted, Some(0), "the sequence restarted from 0");
         drop(receivers);
+    }
+
+    /// Every shape the cases above encode, and one store wide enough for
+    /// each longer head and every integer width, reads on both wires byte
+    /// for byte as its `Value` tree written by rmpv.
+    #[test]
+    fn the_payload_is_the_bytes_rmpv_writes_for_its_value_tree() {
+        let sample = sample_batch();
+        let store = sample.events[0].clone();
+        let mut repeated = sample_batch();
+        repeated.events = vec![
+            store.clone(),
+            sample.events[1].clone(),
+            store.clone(),
+            store.clone(),
+            store,
+        ];
+        let widths = [
+            0,
+            127,
+            128,
+            255,
+            256,
+            65_535,
+            65_536,
+            4_294_967_295,
+            4_294_967_296,
+            i64::MAX,
+            -1,
+            -32,
+            -33,
+            -128,
+            -129,
+            -32_768,
+            -32_769,
+            -2_147_483_648,
+            -2_147_483_649,
+            i64::MIN,
+        ];
+        let tokens: Vec<u32> = [0, 127, 128, 255, 256, 65_535, 65_536, u32::MAX]
+            .into_iter()
+            .cycle()
+            .take(16)
+            .collect();
+        let mut groups = sample_batch();
+        groups.events.clear();
+        for (group, kind, window) in [
+            (0, "full_attention".to_string(), None),
+            (1, "sliding_window".to_string(), Some(8)),
+            (2, "w".repeat(40), Some(1_024)),
+            (3, "w".repeat(300), Some(70_000)),
+            (65_536, "w".repeat(70_000), None),
+        ] {
+            let blocks = vec![tokens.as_slice(); widths.len()];
+            // The first store of a cold request has no parent.
+            let parent = (group > 0).then_some(i64::MIN);
+            let mut event = stored(&widths, parent, &blocks);
+            if let Some(common::kv_cache_event::Data::Stored(stored)) = &mut event.data {
+                stored.group_idx = Some(group);
+                stored.kv_cache_spec_kind = Some(kind);
+                stored.kv_cache_spec_sliding_window = window;
+            }
+            groups.events.push(event);
+            let mut gone = removed(&widths);
+            if let Some(common::kv_cache_event::Data::Removed(removed)) = &mut gone.data {
+                removed.group_idx = Some(group);
+            }
+            groups.events.push(gone);
+        }
+        groups.events.push(removed(&vec![-2; 70_000]));
+        let long_span: Vec<u32> = (0..70_000).collect();
+        let shapes = [
+            (sample, vec![]),
+            (startup_cleared(), vec![]),
+            (repeated.clone(), vec![(2, vec![200, 201]), (4, vec![400])]),
+            (repeated, vec![(4, vec![400]), (2, vec![200, 201])]),
+            (groups.clone(), vec![]),
+            (groups, vec![(0, (100..124).collect()), (2, long_span)]),
+        ];
+        for (mut batch, spans) in shapes {
+            // A batch without a time is stamped now, which two calls cannot share.
+            if batch.timestamp <= 0.0 {
+                batch.timestamp = 1_764_806_400.25;
+            }
+            for wire in [Wire::Vllm, Wire::Sglang] {
+                for rank in [0, 3, 300, -1] {
+                    assert_eq!(
+                        encode_batch(&batch, rank, wire, &spans),
+                        value_form::encode(&batch, rank, wire, &spans),
+                        "{wire:?} rank {rank} spans {}",
+                        spans.len()
+                    );
+                }
+            }
+        }
+    }
+
+    /// The batch as a `Value` tree written by rmpv: the reference the payload
+    /// is held to.
+    mod value_form {
+        use super::*;
+
+        /// The engine's `EventBatch` for a proto batch: `[ts, events, rank]`, the
+        /// rank being `data_parallel_rank` on the vLLM wire and a nil `attn_dp_rank`
+        /// on SGLang's.
+        pub(super) fn encode(
+            batch: &common::KvEventBatch,
+            dp_rank: i32,
+            wire: Wire,
+            spans: &[(usize, Vec<u32>)],
+        ) -> Vec<u8> {
+            let mut events: Vec<Value> = Vec::new();
+            // The engine hands the spans over in the order of their stores: a cursor
+            // then passes each span once; any other order keeps the search.
+            let ordered = spans.is_sorted_by_key(|(at, _)| *at);
+            let mut cursor = spans.iter().peekable();
+            for (index, event) in batch.events.iter().enumerate() {
+                match (&event.data, wire) {
+                    (Some(common::kv_cache_event::Data::Stored(stored)), Wire::Vllm) => {
+                        let span = if ordered {
+                            loop {
+                                match cursor.peek().map(|(at, _)| at.cmp(&index)) {
+                                    Some(Ordering::Less) => {
+                                        cursor.next();
+                                    }
+                                    Some(Ordering::Equal) => break cursor.next(),
+                                    _ => break None,
+                                }
+                            }
+                        } else {
+                            spans.iter().find(|(at, _)| *at == index)
+                        };
+                        events.push(stored_map(stored, span.map(|(_, span)| span.as_slice())));
+                    }
+                    (Some(common::kv_cache_event::Data::Stored(stored)), Wire::Sglang) => {
+                        events.push(sglang_stored_map(stored));
+                    }
+                    (Some(common::kv_cache_event::Data::Removed(removed)), Wire::Vllm) => {
+                        events.push(removed_map(removed));
+                    }
+                    (Some(common::kv_cache_event::Data::Removed(removed)), Wire::Sglang) => {
+                        // One remove per node; a node here is one evicted block.
+                        events.extend(removed.block_hashes.iter().map(|h| sglang_removed_map(*h)));
+                    }
+                    (Some(common::kv_cache_event::Data::Cleared(_)), _) => {
+                        events.push(cleared_map());
+                    }
+                    (None, _) => {}
+                }
+            }
+            let rank = match wire {
+                Wire::Vllm => Value::from(dp_rank),
+                Wire::Sglang => Value::Nil,
+            };
+            // The batch's own creation time, as the engines' `ts`; a batch without one
+            // (the startup clear) is stamped now.
+            let ts = if batch.timestamp > 0.0 {
+                batch.timestamp
+            } else {
+                unix_seconds()
+            };
+            let value = Value::Array(vec![Value::F64(ts), Value::Array(events), rank]);
+            let mut buf = Vec::new();
+            // Writing into a Vec cannot fail.
+            let _ = rmpv::encode::write_value(&mut buf, &value);
+            buf
+        }
+
+        fn key(name: &str) -> Value {
+            Value::String(name.into())
+        }
+
+        fn hash_value(hash: i64) -> Value {
+            // vLLM's int form is the unsigned low 64 bits; the proto carries the same
+            // bits as a signed value.
+            Value::from(hash as u64)
+        }
+
+        /// A store as vLLM's `BlockStored`: the block_size of the first block and,
+        /// for a sparse cache-group store, `span`, the step's whole token range, as
+        /// the engine writes it under a block mask; otherwise `token_ids` is the
+        /// blocks' own tokens in order.
+        fn stored_map(stored: &common::KvBlocksStored, span: Option<&[u32]>) -> Value {
+            let block_size = stored
+                .blocks
+                .first()
+                .map(|b| i64::from(b.block_size))
+                .unwrap_or(0);
+            let token_ids: Vec<Value> = match span {
+                Some(span) => span.iter().map(|t| Value::from(*t)).collect(),
+                None => stored
+                    .blocks
+                    .iter()
+                    .flat_map(|b| b.token_ids.iter().map(|t| Value::from(*t)))
+                    .collect(),
+            };
+            let mut entries = vec![
+                (key("type"), Value::String("BlockStored".into())),
+                (
+                    key("block_hashes"),
+                    Value::Array(
+                        stored
+                            .blocks
+                            .iter()
+                            .map(|b| hash_value(b.block_hash))
+                            .collect(),
+                    ),
+                ),
+                (
+                    key("parent_block_hash"),
+                    stored
+                        .parent_block_hash
+                        .map(hash_value)
+                        .unwrap_or(Value::Nil),
+                ),
+                (key("token_ids"), Value::Array(token_ids)),
+                (key("block_size"), Value::from(block_size)),
+                (key("lora_id"), Value::Nil),
+                (key("medium"), Value::String("GPU".into())),
+                (key("lora_name"), Value::Nil),
+                (key("group_idx"), Value::from(stored.group_idx.unwrap_or(0))),
+                (
+                    key("kv_cache_spec_kind"),
+                    Value::String(
+                        stored
+                            .kv_cache_spec_kind
+                            .clone()
+                            .unwrap_or_else(|| "full_attention".to_string())
+                            .into(),
+                    ),
+                ),
+            ];
+            // vLLM omits the window field unless the group has one.
+            if let Some(window) = stored.kv_cache_spec_sliding_window {
+                entries.push((key("kv_cache_spec_sliding_window"), Value::from(window)));
+            }
+            Value::Map(entries)
+        }
+
+        fn removed_map(removed: &common::KvBlocksRemoved) -> Value {
+            Value::Map(vec![
+                (key("type"), Value::String("BlockRemoved".into())),
+                (
+                    key("block_hashes"),
+                    Value::Array(
+                        removed
+                            .block_hashes
+                            .iter()
+                            .map(|h| hash_value(*h))
+                            .collect(),
+                    ),
+                ),
+                (key("medium"), Value::String("GPU".into())),
+                (
+                    key("group_idx"),
+                    Value::from(removed.group_idx.unwrap_or(0)),
+                ),
+            ])
+        }
+
+        /// `BlockStored` as SGLang encodes it: signed hashes, no medium, group or
+        /// spec fields (SGLang omits its optional fields when unset).
+        fn sglang_stored_map(stored: &common::KvBlocksStored) -> Value {
+            let block_size = stored
+                .blocks
+                .first()
+                .map(|b| i64::from(b.block_size))
+                .unwrap_or(0);
+            let token_ids: Vec<Value> = stored
+                .blocks
+                .iter()
+                .flat_map(|b| b.token_ids.iter().map(|t| Value::from(*t)))
+                .collect();
+            Value::Map(vec![
+                (key("type"), Value::String("BlockStored".into())),
+                (
+                    key("block_hashes"),
+                    Value::Array(
+                        stored
+                            .blocks
+                            .iter()
+                            .map(|b| Value::from(b.block_hash))
+                            .collect(),
+                    ),
+                ),
+                (
+                    key("parent_block_hash"),
+                    stored
+                        .parent_block_hash
+                        .map(Value::from)
+                        .unwrap_or(Value::Nil),
+                ),
+                (key("token_ids"), Value::Array(token_ids)),
+                (key("block_size"), Value::from(block_size)),
+                (key("lora_id"), Value::Nil),
+            ])
+        }
+
+        fn sglang_removed_map(hash: i64) -> Value {
+            Value::Map(vec![
+                (key("type"), Value::String("BlockRemoved".into())),
+                (key("block_hashes"), Value::Array(vec![Value::from(hash)])),
+            ])
+        }
+
+        fn cleared_map() -> Value {
+            Value::Map(vec![(
+                key("type"),
+                Value::String("AllBlocksCleared".into()),
+            )])
+        }
     }
 }
 

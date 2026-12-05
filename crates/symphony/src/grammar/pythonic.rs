@@ -290,17 +290,20 @@ fn pinned(schema: &Value, definitions: Definitions<'_>, values: Values) -> Optio
     }
     let string = move || match values {
         Values::Python => python_string(),
-        Values::Quoted | Values::QuotedStrings => quoted_string(),
+        Values::Quoted => quoted_string('"'),
+        Values::QuotedStrings { quote } => quoted_string(quote),
         Values::Json => json_string(),
     };
     Some(match shape(schema, definitions, string)? {
         ("boolean", _) => match values {
-            Values::Python | Values::Quoted | Values::QuotedStrings => words(&["True", "False"]),
+            Values::Python | Values::Quoted | Values::QuotedStrings { .. } => {
+                words(&["True", "False"])
+            }
             Values::Json => words(&["true", "false"]),
         },
         ("null", _) => Grammar::ConstString(
             match values {
-                Values::Python | Values::Quoted | Values::QuotedStrings => "None",
+                Values::Python | Values::Quoted | Values::QuotedStrings { .. } => "None",
                 Values::Json => "null",
             }
             .to_string(),
@@ -310,28 +313,46 @@ fn pinned(schema: &Value, definitions: Definitions<'_>, values: Values) -> Optio
 }
 
 /// An `enum` value as the dialect quotes it: in either quote under Python, each with its own
-/// escaping; under the quoted dialects the double-quoted form is the option as written, since
-/// the reader keeps the text between double quotes as it stands and decodes no escape there
-/// (a backslash is a character of the option, wherever it stands), and it is offered only when
-/// the option holds no double quote, the single-quoted form (a Python literal, escapes decoded)
-/// standing for every option; as the one JSON string under JSON.
+/// escaping; under the quoted dialects the form in the template's quote is the option as
+/// written ([`as_written_or_python`]); as the one JSON string under JSON.
 fn quoted(option: &str, values: Values) -> Vec<Grammar> {
     match values {
         Values::Python => vec![
             Grammar::ConstString(format!("\"{}\"", escape(option, '"'))),
             Grammar::ConstString(format!("'{}'", escape(option, '\''))),
         ],
-        Values::Quoted | Values::QuotedStrings => {
-            let mut forms = Vec::with_capacity(2);
-            if !option.contains('"') {
-                forms.push(Grammar::ConstString(format!("\"{option}\"")));
-            }
-            forms.push(Grammar::ConstString(format!("'{}'", escape(option, '\''))));
-            forms
-        }
+        Values::Quoted => as_written_or_python(option, '"'),
+        Values::QuotedStrings { quote } => as_written_or_python(option, quote),
         Values::Json => vec![Grammar::ConstString(
             Value::String(option.to_string()).to_string(),
         )],
+    }
+}
+
+/// An `enum` value under a quoted dialect whose template writes a string between `quote`: the
+/// option as written between that quote, since the reader keeps the text there as it stands and
+/// decodes no escape (a backslash is a character of the option, wherever it stands), offered
+/// only when the option holds no such quote; and the option as a Python literal in the other
+/// quote, escapes decoded, standing for every option.
+fn as_written_or_python(option: &str, quote: char) -> Vec<Grammar> {
+    let other = other_quote(quote);
+    let mut forms = Vec::with_capacity(2);
+    if !option.contains(quote) {
+        forms.push(Grammar::ConstString(format!("{quote}{option}{quote}")));
+    }
+    forms.push(Grammar::ConstString(format!(
+        "{other}{}{other}",
+        escape(option, other)
+    )));
+    forms
+}
+
+/// The quote of Python's two that is not `quote`.
+fn other_quote(quote: char) -> char {
+    if quote == '"' {
+        '\''
+    } else {
+        '"'
     }
 }
 
@@ -341,12 +362,15 @@ fn python_string() -> Grammar {
     Grammar::Regex(r#""([^"\\]|\\.)*"|'([^'\\]|\\.)*'"#.to_string())
 }
 
-/// A string under the quoted dialects: between double quotes any text but a double quote, as the
-/// reader takes it (no escape is decoded there, so none is written, and a backslash stands
-/// anywhere, right before the closing quote included); or a single-quoted Python string, which
-/// the reader decodes.
-fn quoted_string() -> Grammar {
-    Grammar::Regex(r#""[^"]*"|'([^'\\]|\\.)*'"#.to_string())
+/// A string under the quoted dialects: between the template's `quote` any text but that quote,
+/// as the reader takes it (no escape is decoded there, so none is written, and a backslash
+/// stands anywhere, right before the closing quote included); or a Python string in the other
+/// quote, which the reader decodes.
+fn quoted_string(quote: char) -> Grammar {
+    let other = other_quote(quote);
+    Grammar::Regex(format!(
+        r"{quote}[^{quote}]*{quote}|{other}([^{other}\\]|\\.)*{other}"
+    ))
 }
 
 /// A JSON string, as `tojson` writes one.
@@ -902,7 +926,7 @@ mod tests {
             value!({"type": "null"}),
         ] {
             assert_eq!(
-                value(&schema, definitions, Values::QuotedStrings).to_json(),
+                value(&schema, definitions, Values::QuotedStrings { quote: '"' }).to_json(),
                 value(&schema, definitions, Values::Quoted).to_json(),
                 "{schema}"
             );
@@ -911,10 +935,37 @@ mod tests {
             value(
                 &value!({"type": "null"}),
                 definitions,
-                Values::QuotedStrings
+                Values::QuotedStrings { quote: '"' }
             )
             .to_json(),
             value!({"type": "const_string", "value": "None"})
+        );
+    }
+
+    /// The single-quoted spelling writes what its reader reads, the quoted dialect's rule with the
+    /// quotes the other way round: between single quotes the text as it stands, and an option
+    /// that holds a single quote only as a Python string between double quotes.
+    #[test]
+    fn the_single_quoted_spelling_writes_strings_as_its_reader_reads_them() {
+        let root = value!({});
+        let definitions = Definitions::of(&root);
+        let single = Values::QuotedStrings { quote: '\'' };
+        assert_eq!(
+            value(&value!({"enum": ["C:\\tmp"]}), definitions, single).to_json(),
+            value!({"type": "or", "elements": [
+                {"type": "const_string", "value": "'C:\\tmp'"},
+                {"type": "const_string", "value": "\"C:\\\\tmp\""},
+            ]})
+        );
+        assert_eq!(
+            value(&value!({"enum": ["it's"]}), definitions, single).to_json(),
+            value!({"type": "or", "elements": [
+                {"type": "const_string", "value": "\"it's\""},
+            ]})
+        );
+        assert_eq!(
+            value(&value!({"type": "string"}), definitions, single).to_json(),
+            value!({"type": "regex", "pattern": r#"'[^']*'|"([^"\\]|\\.)*""#})
         );
     }
 

@@ -150,6 +150,7 @@ pub(crate) fn a_completed(lease: u64, served: WorkerId) -> proto::Completed {
         tokens_in: 12,
         tokens_out: 34,
         duration_micros: 5_000,
+        tokens_cached: 0,
     }
 }
 
@@ -884,6 +885,8 @@ fn a_frame_reads_whole_into_what_the_store_is_handed() {
         tokens_in: 2,
         tokens_out: 3,
         duration_micros: 4,
+        // A cached count over the frame's input: it is read as stated.
+        tokens_cached: 5,
     })
     .expect("the frame reads");
     assert_eq!(
@@ -899,9 +902,14 @@ fn a_frame_reads_whole_into_what_the_store_is_handed() {
                 tokens_in: 2,
                 tokens_out: 3,
                 duration_micros: 4,
+                tokens_cached: 5,
             }
         )
     );
+    // A frame that states no cached count, as a gateway built before the
+    // field sends every one: its input reads as uncached, whole.
+    let (_, older) = outcome(&a_completed(6, WorkerId(7))).expect("the frame reads");
+    assert_eq!((older.tokens_in, older.tokens_cached), (12, 0));
     // A release of no side names every side; a named side, its own.
     assert_eq!(
         release(&a_released(8)).expect("the frame reads"),

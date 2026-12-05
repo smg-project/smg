@@ -235,7 +235,10 @@ The engine's record keeps its bound at any cadence.
 The stock controller reads them the same way for the token tree it keeps of each model.
 There a block is one page of the tree, and each sweep holds the tree to `max_size` divided by the spec's `block_size`, in pages, and to one page at least.
 A request whose gateway states another block size is counted at the spec's there.
-That tree takes no request that holds no whole block, and none hashed by its text.
+
+The controller's tree takes no request that holds no whole block.
+A request hashed by its text stands there a page a window, and a window counts as a block does.
+A text request whose window is no whole number of four bytes is not taken.
 
 The gateway's flags write an index they never sweep with that cadence.
 A `tree` then states the largest size, 18446744073709551615, and a `hash` keeps the size the flags name.
@@ -399,11 +402,14 @@ One that is on under `log-only` runs in an SMG gateway, in the standalone servic
 The engine judges each request of a held band against the lines and counts it as `passed` or `would-hold`.
 It places the request at once.
 
-A limit of one that is on runs in an SMG gateway and in a host that links the library.
+A limit of one that is on runs in the same three hosts.
 The engine charges each request once, at its first decision: one request, and the size its host states of its body.
 A limit in `enforce` refuses a request it has no room for: the engine sheds it under the name `admission-limit`, with a retry hint, and charges it nowhere.
 The engine counts each request by each limit's answer: `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`.
-The standalone service refuses a limit that is on.
+
+The standalone service charges a request at the ask it decides, by the size the ask states.
+It counts each limit's whole amount, once for every gateway, and reads no `share`.
+A gateway under it still counts what it decides alone, by its `share`.
 
 Under `log-only` at a `share` of 1 a judged request keeps no part of a line booked: its part reaches the line at its send.
 So requests that arrive together are judged against the same room, and `would-hold` reads low under a burst.
@@ -484,6 +490,22 @@ A limit is a budget for a minute:
 
 - Each line reads a side of that binding's plan, and a pair's line names its side.
 
+- A line of the `encode` side reads what the encoders of an `epd` binding report, and names no `sent.` term.
+
+- Such a line only gates: no request adds a part to it.
+
+- Every request of the bands the admission holds reads it, with an item or with none.
+
+- It counts the encoders that a request's host lends with its pair's lists.
+  Until a request lends them it counts no worker, and stands crossed.
+
+- An SMG gateway and the standalone service lend the encoders only with a request that states an item.
+  Behind each new list of the encoders the line stands crossed again, until the next such request.
+
+- A model with no encoder keeps such a line crossed.
+  Its requests with no item then count `would-hold`.
+  One with an item passes, and its decision finds it no encoder.
+
 - Where the bindings that name it list `match.labels`, a line counts the workers of its side that carry the labels.
   No report or send of another worker moves it.
 
@@ -507,9 +529,6 @@ An admission that is on is refused as not in this build in these cases:
 - Under a host that states no priority band, where the admission has a line.
   The example below shows that refusal.
 
-- A limit, under the standalone service.
-  It counts no limit yet.
-
 - In a build without the `in-process` feature, which holds no engine over worker lists.
 
 - `mode: enforce`, under a host that does not hold requests.
@@ -519,8 +538,8 @@ An admission that is on is refused as not in this build in these cases:
 - A binding of the `epd` plan that names it, where it has a line under `mode: enforce`.
   No admission holds an encode request yet.
 
-- A line that reads the `encode` pool.
-  Under `epd` a line reads the `prefill` pool or the `decode` pool.
+- A line of the `encode` pool whose `used` names a `sent.` term.
+  No count takes an encoder's send.
 
 - Two bindings that name it whose profiles of one side state another `sent_ttl_ms` or `sent_report_delay_ms`, where it has a line.
 
@@ -859,21 +878,26 @@ In this build a spec that states one of the four is refused where it also holds 
 |---|---|
 | A binding with a `routing_key`, in a host whose catalog does not say `keying_by_binding`. | `bindings[N].routing_key` |
 | A `routing_key` with a target source, in any host. | `bindings[N].routing_key.sources[M].target` |
-| A binding with `sessions` whose key another binding of the same requests does not name, in a host whose catalog does not say `keying_by_binding`. | `bindings[N].sessions` |
+| Two bindings of the same requests that do not name one key by `sessions`, in a host whose catalog does not say `keying_by_binding`. | `bindings[N].sessions`, the later binding's |
 | A binding whose `shadow` profile has `prefix-affinity` or `warmup-slice`. | `bindings[N].shadow` |
-| A second profile with `consistent-hash`. | `profiles.NAME`, the later name |
+| A second profile with `consistent-hash` that reads the ring by another rule for one model's requests: another `prefix_tokens`, or the routing key beside a prefix. | `profiles.NAME`, the later name |
+| A second profile with `consistent-hash` that no binding names, in a spec where no binding says `override: allowed`. | `profiles.NAME`, the later name |
 | A second profile with `prefix-affinity` or `warmup-slice` for one model's requests, which reads rows of its own, in a host whose catalog does not say `asking_by_placing_calls`. | `bindings[N].profile` or `bindings[N].profiles.single`, the later binding |
 
-Such a spec holds one profile that reads a hash ring: `consistent-hash`, by a prompt's heads (`prefix_tokens`) or by the routing key.
-It is counted over the whole spec, named by a binding or not, where the profiles that read who holds a prompt are counted over one model's requests.
-Every request of a model that can take the ring's profile is stated its places on the ring: its heads', or its routing key's.
-A request that another profile decides reads none of them.
+Such a spec's profiles with `consistent-hash` read the ring by one rule for one model's requests: a prompt's heads at one `prefix_tokens`, or the routing key.
+The rule is held over the profiles a model's requests can be decided or asked by: a binding's own, its shadow's and its canary's.
+Where a binding says `override: allowed`, every profile of the spec counts for its models.
+Bindings of models that share no id can each name a profile of another rule.
+A second profile that no binding names and no request can name is refused, whatever its rule.
+
+Every request of a model that can take a ring profile is stated its places on the ring: its heads', or its routing key's.
+A request that a profile with no ring decides reads none of them.
 A ring by the routing key places the key of the binding that takes the request.
 
-A `pd-pair` or an `epd` binding that names no canary may name the ring's profile on a side.
+A `pd-pair` or an `epd` binding that names no canary may name a ring profile on a side.
 A pair's side walks the ring from the place its request states, and an encode side places each item from where the item's text stands.
 On a pair's side the key of a ring by the routing key is a sessions rule's: such a binding states no routing key beside such a field.
-A request may name the ring's profile under such a binding that says `override: allowed`: the ring then places both sides of its pair.
+A request may name a ring profile under such a binding that says `override: allowed`: the ring then places both sides of its pair.
 
 Such a spec holds its profiles that read who holds a prompt by model.
 Bindings of models that share no id can each name one.
@@ -980,21 +1004,23 @@ Both pick their decode by `decode`.
 
 - The bindings that can take one model's requests state the same plan.
   Under `pd-pair` and `epd` they also state the same `overload` block.
-  Under `epd` they list the same `match.labels` too.
 
-- So such bindings differ in what `match` asks of a request, in their profiles and in `sessions`, and `pd-pair` bindings in their labels and their canaries.
-  No fact of a request chooses an `overload` block or an `epd` binding's labels yet.
+- So such bindings differ in what `match` asks of a request, in their labels, in their profiles and in `sessions`, and `pd-pair` bindings in their canaries.
+  No fact of a request chooses an `overload` block yet.
 
-- A fact of a request can choose a pair's decode profile under either plan, between two bindings that name no canary.
-  Two `pd-pair` bindings name the same `profiles.decode` where one of them names a `canary`.
+- A fact of a request can choose a pair's decode profile under either plan, beside a `canary` too.
+  The canaries of two such `pd-pair` bindings may name a decode profile each too: [a canary profile](#a-canary-profile) has the rule.
 
 - A decode picked after its prefill runs the decode profile of the binding its call's request takes, under the spec then in force.
   Where no binding takes that request, the first binding that names the model decides it.
   Its decode profile may then differ from the first decision's.
 
-- Under `pd-pair` a fact of a request can choose the labels a pair is held to.
+- Under either plan a fact of a request can choose the labels a pair is held to.
   Each of a pair's decisions holds its sides to the labels of the binding its request takes.
-  The bindings of one admission that take one model's requests still list the same `match.labels`.
+
+- A request with encode items holds its three lists to the labels of the binding it takes: the prefills, the decodes and the encoders.
+
+- The bindings of one admission that take one model's requests still list the same `match.labels`.
 
 - A decode picked after its prefill is held to the labels of the binding its call's request takes.
   Where no binding takes that request, it is held to the labels of the first binding that names the model.
@@ -1018,14 +1044,11 @@ In this build such a spec is refused where it holds one of these:
 |---|---|
 | A side of either plan whose profile holds `prefix-affinity` or `warmup-slice`. | `bindings[N].profiles.prefill`, `bindings[N].profiles.decode` or `bindings[N].profiles.encode` |
 | A side of either plan whose profile holds `consistent-hash`, where its binding names a `canary`, or such a side of that `canary`. | `bindings[N].profiles.prefill`, `bindings[N].profiles.decode` or `bindings[N].profiles.encode`, or the same side under `bindings[N].canary` |
-| A `pd-pair` binding that says `override: allowed`, in a spec whose `pd-pair` bindings name a `canary`. | `bindings[N].override` |
 | A `pd-pair` or `epd` binding with a `routing_key`, in any host. | `bindings[N].routing_key` |
 | An `epd` binding with a `canary`, in any host. | `bindings[N].canary` |
 | A `pd-pair` or an `epd` side's `shadow` whose profile holds `prefix-affinity`, `warmup-slice` or `consistent-hash`, in any host. | `bindings[N].shadow.prefill` or `bindings[N].shadow.decode` |
 | Two bindings that can take one model's requests, under two plans. | `bindings[N].plan`, the later binding's |
-| Two such `pd-pair` bindings with two decode profiles, one of which names a `canary`. | `bindings[N].profiles.decode`, the later binding's |
 | Two such bindings with two `overload` blocks. | `bindings[N].overload`, the later binding's |
-| Two such `epd` bindings with two sets of `match.labels`. | `bindings[N].match.labels`, the later binding's |
 
 Each refusal of two bindings also names the earlier binding, the one the field differs from.
 A `pd-pair` binding names a `canary` there under a host that takes a pair's canary: [a canary profile](#a-canary-profile) has the rule of its decode profile.
@@ -1375,7 +1398,7 @@ In a host whose catalog says `StageRegistry::keying_by_binding` the bindings one
   For a model whose first binding matches on such a fact, `AppliedSpec::key_sources_for` answers the sources that model's bindings name alike, and none where they differ.
 
 - Over any other catalog such bindings name one key: the same headers in the same order, issuing an id alike, or none.
-  The validator refuses a rule whose key another of them does not name, by its path, `bindings[N].sessions`.
+  The validator refuses two that name two keys by the later one's path, `bindings[N].sessions`, naming the earlier.
   A host that keys by the model then reads that key.
 
 - A binding under `pd-pair` or `epd` states the rule there too, under such a host.
@@ -1420,6 +1443,10 @@ A rule's `issue_session_id` says whether a request that brings no key is issued 
 - A request that brings a client's value alone is issued an id.
   The binding's `client` entries are not read for it: the id is its key.
 
+- In an SMG gateway each request whose route hands its headers on bears an own id.
+  So under the word a binding's `client` entries key a realtime session's set-up alone, which is issued none.
+  A spec that wants a client's value to key its requests leaves the word out.
+
 - The id is a routing key and no credential.
   A client that sends another session's id is placed with that session, as with any key.
 
@@ -1431,8 +1458,24 @@ A rule's `issue_session_id` says whether a request that brings no key is issued 
   The validator refuses the word there, at `bindings[N].sessions.issue_session_id`.
 
 The word runs in a host that issues ids.
-No shipped host does yet.
-An SMG gateway and the standalone controller refuse a spec that writes it, in these words:
+An SMG gateway does, in its own process and where it asks its controller: it writes the id on its response, under the header named above.
+A gateway with no controller issues ids under the spec it starts with.
+No path of the gateway puts a later spec in force there today.
+
+A realtime session's set-up is issued none: no response of the gateway bears its answer.
+A background Responses request that does not stream, on the gRPC route, is issued an id its client never sees.
+Its queued answer goes back before the request is placed, and its pin leaves at the rule's `ttl_s`.
+
+A gateway refuses the word as not in this build where the id would come back under `x-request-id`, at `bindings[N].sessions.issue_session_id`.
+It states its own id of the request under that header on every response, so the issued id would not reach the client.
+It refuses the spec at its start and where its controller pushes it.
+A spec that holds another fault too is refused for this rule first, behind an `enforce` admission that the gateway cannot hold.
+A rule that names another header ahead of that one is taken.
+
+The standalone controller takes the word by its clients' word: a frame states the issued id as its request's key, and the controller pins it.
+[The service page](service.md) says what a client owes for it.
+
+A host that issues none refuses a spec that writes the word, in these words:
 
 <!-- refused -->
 ```yaml
@@ -2032,8 +2075,9 @@ A canary can stand in a spec that [matches on a fact of the request](#what-a-mat
 
 - Such a pair's decode side is labelled by the decode profile of the canary of the binding its request takes.
 
-- Beside a canary two such bindings still name one `profiles.decode` of their own.
-  One that differs is refused at `profiles.decode`, with the binding it differs from.
+- Beside a canary two such bindings may name a `profiles.decode` each of their own too.
+  A canary's pair whose later decode finds a binding with no canary runs that binding's own decode profile.
+  The placement still names the decode profile of its first call.
 
 - The canaries differ freely in their profiles and in what they take.
 
@@ -2069,7 +2113,8 @@ It decides over what the binding's own profile is handed:
   That is another ring form than the binding's profile, another `prefix_tokens`, or a ring behind a profile that reads none.
 
 - A request such a canary takes is placed by the canary profile's place, and every other request by the binding's profile.
-  An SMG gateway and the standalone service take such a canary.
+  An SMG gateway that decides alone takes such a canary.
+  The standalone service refuses it: a frame states one list of ring places, by the binding's profile.
 
 - A spec that names such a canary pays one cost: each request's prompt blocks are hashed when the request is made, also where the gateway's ring places it.
 
@@ -2222,6 +2267,7 @@ The validator refuses each of these by its own path:
 | `canary.profiles.<side>` | A profile with a hash ring place of its own, on a side of `pd-pair` or `epd`. |
 | `canary.profile` | A profile with a hash ring place of its own, in a spec that matches on a fact of the request. |
 | `canary.profile` | A profile with a hash ring place of its own, under a host that lends its ring and makes its own requests. An SMG gateway is no such host. |
+| `canary.profile` | A profile with a hash ring place of its own, under the standalone service: a frame states one list of ring places. A second list would lift this. |
 
 **Limits.**
 
@@ -2338,8 +2384,7 @@ The binding that takes the request says whether its name counts.
   Where one of them says the word, the engine tells its host every profile's needs for that model.
 
 - A `pd-pair` or an `epd` binding of such a spec can say the word: the named profile decides both sides of its pair.
-  A `pd-pair` binding cannot in a spec whose `pd-pair` bindings name a `canary`.
-  Such a spec is refused by `bindings[N].override`.
+  A `pd-pair` binding says it beside a pair's `canary` too: no canary draws a request that names another profile.
 
 **Limits.**
 
@@ -2405,7 +2450,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | A binding's `admission.enabled` | `true`. Name an admission of `admissions` instead. | The block v1 reserved: `{ enabled: false }` names no admission. |
 | `admissions.NAME.enabled` | `true`, with a line under a host that states no band. | See [Admissions](#admissions). |
 | `admissions.NAME.mode` | `enforce`, under a host that does not hold requests. | `log-only`. |
-| `admissions.NAME.limits` | A limit of an admission that is on, under the standalone service or in a build without the `in-process` feature. | See [Admissions](#admissions). |
+| `admissions.NAME.limits` | A limit of an admission that is on, in a build without the `in-process` feature. | See [Admissions](#admissions). |
 | `admissions.NAME.limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant. | `tenant` or `admission`. |
 | `admissions.NAME.limits[N].mode` | `enforce`, in an admission that is on, where an amount times `share` is under 1. The limit would refuse every request. | A larger amount, or `log-only`. |
 | `sessions.issue_session_id` | `true` in a host that issues no id. | See [A session id the engine issues](#a-session-id-the-engine-issues). |

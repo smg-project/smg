@@ -24,16 +24,27 @@
 //! admission costs the requests of its binding. A cell whose host adds no
 //! stage takes the switch. An encode request's cell takes `held`,
 //! `unheld` and the two words of `shared`, with a line for its prefills
-//! and one for its decodes. Under `shared` its request's booking ends at
-//! its step. It takes no word of `enforced`: no admission holds a request
-//! under the plan `epd`.
+//! and one for its decodes. Its admission keeps a third line, for its
+//! encoders: that line reads the requests that wait at each encoder, as
+//! the reports state them, against a capacity no run reaches. Under
+//! `shared` its request's booking ends at its step. It takes no word of
+//! `enforced`: no admission holds a request under the plan `epd`.
 //!
 //! `--admission elsewhere`: the admission is `unheld`'s, and a copy of the
 //! cell's binding under another model's name states it, ahead of the
 //! cell's own binding, which names none. No request of the run is that
 //! model's. The count beside the same run without the switch is what a
 //! document that turns an admission on costs a request whose binding names
-//! none. An encode request's cell alone takes the word.
+//! none. A single request's cell takes the word, and an encode request's.
+//! An encode request's admission writes no third line: the document then
+//! writes no line of the encoders, and the cell counts what such a
+//! document pays.
+//!
+//! `--admission elsewhere-encoders`: `elsewhere`'s run, and the other
+//! model's admission keeps the third line too. The cell counts a request
+//! that reads no line of the encoders under a document that writes one.
+//! A single request's cell has no encoders: under this word its run is
+//! `elsewhere`'s own.
 //!
 //! `--admission enforced-issue` and `enforced-turn` time a ticket. The
 //! admission holds band 0 under `enforce` by one line that a single
@@ -85,7 +96,7 @@ use smg_grand_central::{
     tracking::{Placement, ReleaseReason},
 };
 
-use super::{place, Host, Run, MODEL};
+use super::{place, Host, Run, Shadowed, MODEL};
 
 /// What a run under `--admission` times of a ticket: nothing, its issue
 /// (`enforced-issue`) or its turn (`enforced-turn`).
@@ -120,8 +131,8 @@ pub(super) fn fits(run: &Run) {
         "--admission enforced-issue and enforced-turn: a single request's cell, one caller, --entry place"
     );
     assert!(
-        !run.elsewhere || run.cell.name.starts_with("encode_"),
-        "--admission elsewhere: an encode request's cell"
+        !run.elsewhere || !run.cell.name.starts_with("pair_"),
+        "--admission elsewhere: a single request's cell or an encode request's"
     );
 }
 
@@ -215,11 +226,18 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
     if run.admission.is_none() && run.limit.is_none() {
         return;
     }
-    let binding = &document.bindings[run.other_models];
+    // The cell's own binding stands behind the other models' and the one a
+    // shadow of another model put ahead of it.
+    let own = run.other_models + usize::from(run.shadow == Shadowed::Other);
+    let binding = &document.bindings[own];
     let mut written = vec![r#""enabled":true"#.to_owned()];
+    // Whether a line reads the encoders' reports: under the plan `epd`.
+    let mut gated = false;
     if let Some(held) = run.admission {
         // One line a side of the plan: a single request's one pool, or a
-        // pair's two.
+        // pair's two. A binding of the plan `epd` adds one for its
+        // encoders, which reads what they report: no count takes an
+        // encoder's send.
         let pools: &[&str] = if binding.profiles.is_empty() {
             &[""]
         } else {
@@ -235,7 +253,15 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         let line = |pool: &&str| {
             format!(r#"{{{pool}"used":{{"sent.requests":1}},"capacity":{capacity}}}"#)
         };
-        let lines: Vec<_> = pools.iter().map(line).collect();
+        let mut lines: Vec<_> = pools.iter().map(line).collect();
+        // Under `elsewhere` no request of the run is the admission's: its
+        // document writes no line of the encoders, but for the word that
+        // asks for one.
+        let lined = !run.elsewhere || run.elsewhere_encoders;
+        gated = binding.profiles.contains_key("encode") && lined;
+        if gated {
+            lines.push(r#"{"pool":"encode","used":{"load.queued":1},"capacity":1e9}"#.to_owned());
+        }
         if run.enforced {
             written.push(r#""mode":"enforce""#.to_owned());
         }
@@ -269,7 +295,7 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
     if run.elsewhere {
         // A copy of the cell's binding and of each profile it names, under
         // another model's name and ahead of the cell's own.
-        let mut other = document.bindings[run.other_models].clone();
+        let mut other = document.bindings[own].clone();
         "another-model".clone_into(&mut other.matcher.model);
         for (side, live) in &mut other.profiles {
             let copy = format!("{side}-elsewhere");
@@ -280,9 +306,15 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         other.admission = named;
         document.bindings.insert(0, other);
     } else {
-        document.bindings[run.other_models].admission = named;
+        document.bindings[own].admission = named;
     }
     document.admissions.insert("batch".to_owned(), admission);
+    if gated {
+        // A line that reads a report needs the view's age limit: the
+        // longest the view takes where the cell states none, a millisecond
+        // under an hour, which no run reaches.
+        document.view.max_report_age_ms.get_or_insert(3_599_999);
+    }
 }
 
 /// `document` as the run's host applies it: by the cell's own validator,
@@ -376,6 +408,7 @@ pub(super) fn word(run: &Run) -> String {
         Some(true) if run.enforced => " admission=enforced",
         Some(true) if run.shared => " admission=shared",
         Some(true) => " admission=held",
+        Some(false) if run.elsewhere_encoders => " admission=elsewhere-encoders",
         Some(false) if run.elsewhere => " admission=elsewhere",
         Some(false) if run.enforced => " admission=enforced-unheld",
         Some(false) if run.shared => " admission=shared-unheld",

@@ -85,8 +85,9 @@ fn a_bindings_limits_are_those_of_the_admission_it_names() {
 /// A list says in one word whether a limit of it enforces, and a binding
 /// reads the word of the admission it names: a request under a list where
 /// none does is charged limit by limit. One limit that enforces turns the
-/// word for its whole list, wherever it stands there. A binding that names
-/// no admission of limits reads no list.
+/// word for its whole list, wherever it stands there. The list comes with
+/// its admission's name, in the one read. A binding that names no
+/// admission of limits reads no list.
 #[test]
 fn a_lists_word_says_whether_a_limit_of_it_enforces() {
     let mut admitted = Admitted::new(4, u64::MAX);
@@ -97,11 +98,16 @@ fn a_lists_word_says_whether_a_limit_of_it_enforces() {
     admitted.limit("first", vec![refuses(LimitBy::Tenant), counts()], [2]);
     let word = |at: u32| {
         let limited = admitted.limited_of(at);
-        limited.map(|(limits, enforces)| (limits.len(), enforces))
+        limited.map(|(limits, enforces, name)| (limits.len(), enforces, name))
     };
-    assert_eq!(word(0), Some((2, false)), "no limit of the list enforces");
-    assert_eq!(word(1), Some((2, true)), "its last limit enforces");
-    assert_eq!(word(2), Some((2, true)), "its first limit enforces");
+    let counting = Some((2, false, "counting"));
+    assert_eq!(word(0), counting, "no limit of the list enforces");
+    assert_eq!(word(1), Some((2, true, "last")), "its last limit enforces");
+    assert_eq!(
+        word(2),
+        Some((2, true, "first")),
+        "its first limit enforces"
+    );
     assert_eq!(word(3), None, "it names no admission of limits");
     assert_eq!(word(4), None, "past the bindings");
 }

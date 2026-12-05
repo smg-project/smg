@@ -27,9 +27,9 @@
 //! that one find: the shadow profile runs at the place the live decision
 //! kept ([`Engine::shadow_kept`]). A document's check refuses a shadow
 //! profile that reads who holds a prompt there, so such a shadow is named
-//! no rows. The document's one profile that reads a ring may be a
-//! binding's shadow: it is lent the ring and stated its own place inside
-//! its run, as under one binding ([`RequestMaker::shadow_ring`]).
+//! no rows. A profile that reads a ring may be a binding's shadow there:
+//! it is lent the ring and stated its own place inside its run, as under
+//! one binding ([`RequestMaker::shadow_ring`]).
 //!
 //! **Inside a lent placement map.** A head of the map stands by the live
 //! profile's test of the rows named for it, whatever the profile's sample

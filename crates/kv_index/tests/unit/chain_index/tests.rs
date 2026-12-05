@@ -366,6 +366,63 @@ fn the_arena_caps_a_table_and_an_array_at_one_chunk() {
     assert!(!arena.array_fits(capacity_for(815_560)));
 }
 
+/// A child table of 8 slots or more takes live children only up to the three-quarters load it
+/// is built at: a run whose children reach a power of two from 8 up has grown its table first,
+/// so a lookup of a child it does not hold ends at an empty slot.
+#[test]
+fn a_child_table_holds_its_children_at_three_quarters_load_from_eight_slots() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("id");
+    let mut mw = ChainBlockMap::default();
+    let mut stored = 0;
+    for children in [8, 64, 1024] {
+        while stored < children {
+            index
+                .apply_stored(w, &blocks_of(&[content(8, stored)]), None, &mut mw)
+                .expect("a first block");
+            stored += 1;
+        }
+        let table = index.slab.run(ROOT).children.load(Ordering::Acquire);
+        let slots = index.arena.table_slots(table);
+        assert_eq!(index.arena.table_live(table), children);
+        assert!(
+            children * 4 <= slots * 3,
+            "{children} children in {slots} slots"
+        );
+    }
+}
+
+/// Removals and stores at a steady child count leave tombstones that a claim never takes
+/// back: the table is rebuilt from its live entries before its claimed slots pass seven
+/// eighths of it, so a lookup of a child it does not hold still ends at an empty slot.
+#[test]
+fn a_child_table_is_rebuilt_before_its_tombstones_fill_it() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("id");
+    let mut mw = ChainBlockMap::default();
+    let first = |i: usize| blocks_of(&[content(9, i)]);
+    for i in 0..40 {
+        index
+            .apply_stored(w, &first(i), None, &mut mw)
+            .expect("a first block");
+    }
+    for i in 40..200 {
+        index.apply_removed(w, &[first(i - 40)[0].seq_hash], &mut mw);
+        index
+            .apply_stored(w, &first(i), None, &mut mw)
+            .expect("a first block");
+        let table = index.slab.run(ROOT).children.load(Ordering::Acquire);
+        let slots = index.arena.table_slots(table);
+        let live = index.arena.table_live(table);
+        let claimed = live + index.arena.table_dead(table);
+        assert_eq!(live, 40);
+        assert!(
+            claimed * 8 <= slots * 7,
+            "{claimed} of {slots} slots claimed after store {i}"
+        );
+    }
+}
+
 /// With the arena's cap lowered to 64 words a run's child table stops at 16 slots and takes
 /// twelve live children, three-quarters of it: a chain of two blocks and twelve more sharing
 /// its first block fit under it (the first chain's second block is the run's own, the others
@@ -622,6 +679,63 @@ fn many_children_grow_the_table_and_stay_findable() {
             .expect("ref branch");
     }
     assert_eq!(index.debug_blocks(), reference.blocks());
+}
+
+/// First hashes that differ only above their low 32 bits share every low bit of the unkeyed
+/// mix, so they would share one home slot of the root table and lie in one probe run. Under
+/// each of a fixed set of index key words, the keyed mix spreads them over the table, and
+/// every one stays findable.
+#[test]
+fn a_child_home_slot_does_not_follow_from_its_hash_alone() {
+    let firsts: Vec<ContentHash> = (1..=512u64)
+        .map(|i| ContentHash(0x5EED_0000_1234_5678 ^ (i << 32)))
+        .collect();
+    // The key words are drawn by splitmix64 from a fixed seed, so every run reads the same.
+    let mut state = 0x5EED_u64;
+    for _ in 0..16 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut word = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        word = (word ^ (word >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let mut index = ChainIndex::with_max_workers(8);
+        index.child_key_xor = word ^ (word >> 31);
+        a_keyed_index_spreads_its_children(&index, &firsts);
+    }
+}
+
+fn a_keyed_index_spreads_its_children(index: &ChainIndex, firsts: &[ContentHash]) {
+    let w = index.intern_worker("w").expect("id");
+    let mut map = ChainBlockMap::default();
+    for &first in firsts {
+        index
+            .apply_stored(w, &blocks_of(&[first]), None, &mut map)
+            .expect("a first block");
+    }
+    let table = index.slab.run(ROOT).children.load(Ordering::Acquire);
+    let mask = index.arena.table_slots(table) as u64 - 1;
+    let homes: FxHashSet<u64> = index
+        .arena
+        .table_entries(table)
+        .into_iter()
+        .map(|(key, _, _)| key & mask)
+        .collect();
+    assert!(
+        homes.len() * 2 > firsts.len(),
+        "{} homes for {} children",
+        homes.len(),
+        firsts.len()
+    );
+    for &first in firsts {
+        assert_eq!(scores(index, &[first]), vec![(w, 1)]);
+    }
+}
+
+/// Each index draws its own key word when it is made, so two indexes made one after the
+/// other hold different words.
+#[test]
+fn two_new_indexes_hold_different_key_words() {
+    let first = ChainIndex::with_max_workers(8);
+    let second = ChainIndex::with_max_workers(8);
+    assert_ne!(first.child_key_xor, second.child_key_xor);
 }
 
 /// A run with thousands of children, every one of them unlinked in turn: each unlink lands on

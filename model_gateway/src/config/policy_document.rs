@@ -63,6 +63,9 @@ const UNDER_CONTROL: &str = "a mode this gateway takes while grand_central_addre
 /// Why an admission's cap is refused where the caps of the admissions under
 /// `enforce` reach the bound on requests in flight.
 const HOLDS_REACH_IN_FLIGHT: &str = "a cap that max_concurrent_requests leaves room for: a held request keeps its place in flight, and with this one the caps of the admissions under `enforce` reach that bound; lower a cap, or raise the bound";
+/// What this gateway does not do under a sessions rule's
+/// `issue_session_id`: hand an id out under `x-request-id`.
+const ISSUED_UNDER_REQUEST_ID: &str = "issuing a session id under `x-request-id` (this gateway states its own id of each request there, over the issued one: name another header ahead of it)";
 
 /// What this gateway says of its requests' callers, under its one
 /// setting ([`RouterConfig::stage_table`]). The crate's validator asks it
@@ -329,11 +332,12 @@ impl RouterConfig {
     }
 
     /// `own`, the table a build of the host's own handed in, or the stock
-    /// one, with the gateway's three words: that it lends its ring
+    /// one, with the gateway's four words: that it lends its ring
     /// ([`StageRegistry::lending_rings`]), that it asks the engine by its
     /// placing calls alone ([`StageRegistry::asking_by_placing_calls`]),
-    /// and that it holds a binding's requests to its labels
-    /// ([`StageRegistry::holding_labels`]).
+    /// that it holds a binding's requests to its labels
+    /// ([`StageRegistry::holding_labels`]), and that it issues session ids
+    /// ([`StageRegistry::issuing_session_ids`]).
     ///
     /// The first word is the gateway's to say. It hands the engine the model's
     /// hash ring with every request whose decision places by a ring (the
@@ -362,25 +366,33 @@ impl RouterConfig {
     /// typed request, a retry, a streamed body under its fleet's one
     /// model, a request under a controller, a realtime session's set-up.
     ///
+    /// The fourth word is a host's own to say too. Under a spec whose
+    /// sessions rule says `issue_session_id` the gateway lends each
+    /// request the crate's value for an issued id, over its own id of the
+    /// request, and writes the issued id on its response under the header
+    /// the binding reads it from (the placement's `with_single_request`,
+    /// `with_pair_request` and `insert_issued_session`).
+    ///
     /// The table this gateway checks a document over is
-    /// [`Self::stage_table`]'s, which says these three words first. This
+    /// [`Self::stage_table`]'s, which says these four words first. This
     /// form is kept, with its answer, for a caller outside this package.
     pub fn hosted_stages(own: Option<StageRegistry>) -> StageRegistry {
         own.unwrap_or_else(StageRegistry::builtin)
             .lending_rings()
             .asking_by_placing_calls()
             .holding_labels()
+            .issuing_session_ids()
     }
 
     /// The table of stages this gateway checks a policy document over:
     /// `own`, the table a build of the host's own handed in, or the stock
     /// one, with the gateway's words. It lends its ring, asks the engine by
-    /// its placing calls alone and holds a binding's requests to its labels
-    /// ([`Self::hosted_stages`]). It states a request's caller and says
-    /// what a caller can be, it hands the engine the profile a request
-    /// names, and it asks a single request at the `single` phase alone. It
-    /// holds a request on an admission's ticket where it follows no
-    /// controller, and it judges a hold's fit.
+    /// its placing calls alone, holds a binding's requests to its labels and
+    /// issues session ids ([`Self::hosted_stages`]). It states a request's
+    /// caller and says what a caller can be, it hands the engine the profile
+    /// a request names, and it asks a single request at the `single` phase
+    /// alone. It holds a request on an admission's ticket where it follows
+    /// no controller, and it judges a hold's fit.
     ///
     /// The gateway hands the engine the profile a request names
     /// ([`StageRegistry::naming_profiles`]): the value of the request
@@ -421,9 +433,11 @@ impl RouterConfig {
     /// asked at every check over it: a spec a controller pushes is refused
     /// as a start's is.
     ///
-    /// The table's judge refuses one thing more, and the validator asks it
+    /// The table's judge refuses two things more, and the validator asks it
     /// ahead of both words: an admission under `enforce` that this gateway
-    /// cannot keep the hold of (`holds_fit`). A judge that `own` brought
+    /// cannot keep the hold of (`holds_fit`), and a sessions rule whose
+    /// issued id would come back under `x-request-id`
+    /// (`issued_ids_return`). A judge that `own` brought
     /// stays and is asked first, and the gateway's behind it
     /// ([`StageRegistry::judged_also_by`]). Answers of a caller that `own`
     /// brought do not stay: the gateway's replace them, and a host that
@@ -454,7 +468,8 @@ impl RouterConfig {
             // The controller's reason stands ahead of the scheduler's: a
             // gateway under a controller keeps no hold, whatever its
             // scheduler's setting and whatever word a host's table says.
-            Self::holds_fit(document, led.or(scheduler), in_flight)
+            Self::holds_fit(document, led.or(scheduler), in_flight)?;
+            Self::issued_ids_return(document)
         })
     }
 
@@ -488,6 +503,32 @@ impl RouterConfig {
         let applied = AppliedSpec::validate_in(document, stages, &self.denied_view_headers())?;
         document.shadows_run()?;
         Ok(applied)
+    }
+
+    /// Refuses a sessions rule whose issued id would come back under
+    /// `x-request-id`, by the word's path: the table's judge
+    /// ([`Self::stage_table`]), so a spec a controller pushes is refused as
+    /// a start's is. It is refused as not in this build, the kind a host
+    /// that issues no id refuses the word by. The request-id layer states
+    /// this gateway's own id of a request under that header on every
+    /// response (`middleware::request_id`), over the issued one. The client
+    /// would be shown the request's id, and no request would follow the pin
+    /// under the issued one. A rule that reads that header behind the one
+    /// its id comes back under is taken. The validator asks the judge ahead
+    /// of the table's words and of the document's own check, so a document
+    /// that holds a fault of those too is refused for this rule first. Two
+    /// refusals stand ahead of it: one by a judge that the host's own
+    /// table brought, and an admission whose hold this gateway cannot keep
+    /// (`holds_fit`).
+    fn issued_ids_return(document: &PolicySpec) -> Result<(), SpecError> {
+        let mut issued = document.issued_session_headers();
+        match issued.find(|(_, header)| header == "x-request-id") {
+            Some((index, _)) => Err(SpecError::NotInBuild {
+                path: format!("bindings[{index}].sessions.issue_session_id"),
+                what: ISSUED_UNDER_REQUEST_ID,
+            }),
+            None => Ok(()),
+        }
     }
 
     /// Refuses an admission under `enforce` whose hold this gateway cannot
@@ -2207,6 +2248,60 @@ mod tests {
         let beside: PolicySpec = serde_json::from_str(beside).expect("a policy document");
         let taken = config.hosted_policy(&beside, stock);
         assert!(taken.is_ok(), "{:?}", taken.err());
+    }
+
+    /// A sessions rule that issues ids hands each out under the first of
+    /// its headers. Under `x-request-id` the gateway refuses the word by
+    /// its path: the request-id layer states the gateway's own id of the
+    /// request under that header on every response, over the issued one.
+    /// The start's check says so, and so does the table alone, which a
+    /// controller's push is checked over: the table's judge refuses it. The
+    /// refusal is of the kind a host that issues no id refuses the word by.
+    /// The rule without the word is taken, and so is the word where that
+    /// header stands behind the one the id comes back under. A document
+    /// that holds a fault of the validator's own check too, a wrong
+    /// `apiVersion` here, is refused for the rule first.
+    #[test]
+    fn a_rule_whose_issued_id_comes_back_under_x_request_id_is_refused_by_the_words_path() {
+        let spec = |rule: &str| {
+            let text = format!(
+                r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "view":{{"headers":["x-request-id","x-talk"]}},
+                "profiles":{{"turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
+                "bindings":[{{"match":{{"model":"llama"}},"profile":"turns"}},
+                            {{"match":{{"model":"*"}},"profile":"turns","sessions":{{{rule}}}}}]}}"#
+            );
+            serde_json::from_str::<PolicySpec>(&text).expect("a policy document")
+        };
+        let config = RouterConfig::default();
+        let table = &config.stage_table(None);
+        let hosted = |rule: &str| config.hosted_policy(&spec(rule), table).err();
+
+        let under = r#""sticky_header":"x-request-id""#;
+        assert_eq!(hosted(under), None, "the rule without the word");
+        let word = format!(r#"{under},"issue_session_id":true"#);
+        let at = || "bindings[1].sessions.issue_session_id".to_owned();
+        let what = ISSUED_UNDER_REQUEST_ID;
+        let refused = Some(SpecError::NotInBuild { path: at(), what });
+        assert_eq!(hosted(&word), refused, "the start's check");
+        assert_eq!(spec(&word).validate_in(table, &[]).err(), refused);
+        let stock = spec(&word).validate_in(&StageRegistry::builtin(), &[]);
+        let what = "issuing a session id";
+        let unbuilt = Some(SpecError::NotInBuild { path: at(), what });
+        assert_eq!(stock.err(), unbuilt, "a host that issues no id");
+        let behind = r#""sticky_header":"x-talk","headers":["x-talk","x-request-id"],
+            "issue_session_id":true"#;
+        assert_eq!(hosted(behind), None, "that header behind the id's own");
+
+        // A document that holds a fault of the crate's own check too reads
+        // this refusal first: the validator asks the judge ahead of every
+        // check. A host that issues no id reads the document's fault.
+        let mut both = spec(&word);
+        both.api_version = "smg.policy/v0".to_owned();
+        assert_eq!(config.hosted_policy(&both, table).err(), refused);
+        assert_eq!(both.validate_in(table, &[]).err(), refused);
+        let stock = both.validate_in(&StageRegistry::builtin(), &[]).err();
+        assert!(matches!(stock, Some(SpecError::ApiVersion(_))), "{stock:?}");
     }
 
     /// One model's single binding with a shadow stands ahead of a pair's

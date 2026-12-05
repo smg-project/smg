@@ -6877,15 +6877,16 @@ fn read_image_header(
     // so it is handed the part before the first scan, which holds the size
     // and the orientation tag. Where that part does not read, the whole file
     // is read and its answer stands, a refusal too.
-    let header = match header_part(bytes).and_then(|part| read_header_parts(part).ok()) {
+    let header = match header_part(bytes).and_then(|part| header_of(part).ok()) {
         Some(header) => header,
-        None => read_header_parts(bytes)?,
+        None => header_of(bytes)?,
     };
     let ImageHeader {
         size: (stored_width, stored_height),
         orientation,
         color,
         coefficient_bytes,
+        decode_frame,
         heif_peak_decode_bytes,
     } = header;
     let (width, height) = if orientation_swaps_axes(orientation) {
@@ -6900,20 +6901,38 @@ fn read_image_header(
                 .saturating_mul(h as usize)
                 .saturating_mul(bytes_per_pixel)
         };
+        // A term on the stored sides of the frame the decoder reports, or the
+        // larger where the JPEG decode reads another frame ([`ImageHeader`]).
+        let larger = |term: &dyn Fn((u32, u32)) -> usize| {
+            decode_frame
+                .map_or(0, term)
+                .max(term((stored_width, stored_height)))
+        };
         // Native JPEG can emit RGB from a grayscale header.
         let bytes_per_pixel = usize::from(color.bytes_per_pixel()).max(3);
-        let source_bytes = pixel_bytes(width, height, bytes_per_pixel);
+        let source_bytes = larger(&|(w, h)| pixel_bytes(w, h, bytes_per_pixel));
         let flatten = color.has_alpha() && transparency != TransparencyPolicy::KeepAlpha;
-        let resize_bytes = resized.map_or(0, |(w, h)| {
-            let rgb = flatten || matches!(color, image::ColorType::Rgb8 | image::ColorType::Rgb16);
-            // The RGB fast path filters one f32 RGB row at a time. The
-            // generic resize holds a vertically filtered RGBA32F image.
-            let scratch = if rgb {
-                pixel_bytes(width, 1, 12)
+        let resize_bytes = larger(&|(frame_width, frame_height)| {
+            let (width, height) = if orientation_swaps_axes(orientation) {
+                (frame_height, frame_width)
             } else {
-                pixel_bytes(width, h, 16)
+                (frame_width, frame_height)
             };
-            pixel_bytes(w, h, if flatten { 3 } else { bytes_per_pixel }).saturating_add(scratch)
+            max_long_side_pixel
+                .and_then(|cap| capped_dimensions(width, height, cap))
+                .map_or(0, |(w, h)| {
+                    let rgb = flatten
+                        || matches!(color, image::ColorType::Rgb8 | image::ColorType::Rgb16);
+                    // The RGB fast path filters one f32 RGB row at a time. The
+                    // generic resize holds a vertically filtered RGBA32F image.
+                    let scratch = if rgb {
+                        pixel_bytes(width, 1, 12)
+                    } else {
+                        pixel_bytes(width, h, 16)
+                    };
+                    pixel_bytes(w, h, if flatten { 3 } else { bytes_per_pixel })
+                        .saturating_add(scratch)
+                })
         });
         let orientation_bytes = if orientation == image::metadata::Orientation::NoTransforms {
             0
@@ -6939,9 +6958,13 @@ fn read_image_header(
         // The coefficients a JPEG decode holds for its whole frame stand
         // beside the pixels until it ends. Where the walk read no frame of a
         // JPEG, the most that any frame of its stored size holds stands for
-        // them: the frame is decoded before it is turned.
+        // them: the frame is decoded before it is turned. The walk does not
+        // count a frame the JPEG decode reads in its place: the most that
+        // frame holds stands where it is larger.
+        let most = |(width, height): (u32, u32)| JpegFrame::most_coefficient_bytes(width, height);
         let coefficient_bytes = coefficient_bytes
-            .unwrap_or_else(|| JpegFrame::most_coefficient_bytes(stored_width, stored_height));
+            .unwrap_or_else(|| most((stored_width, stored_height)))
+            .max(decode_frame.map_or(0, most));
         let post_decode_bytes =
             source_bytes.saturating_add(resize_bytes.max(transform_bytes).max(coefficient_bytes));
         let peak_bytes = heif_peak_decode_bytes.map_or(post_decode_bytes, |decode_peak| {
@@ -6966,43 +6989,29 @@ pub(crate) fn encoded_image_size(
     )
 }
 
-/// Dimensions, orientation, pixel layout, what a decode holds beside the
-/// pixels, and the optional HEIF decode-peak estimate returned by
-/// [`read_header_parts`]. `coefficient_bytes` is a JPEG's coefficients, `None`
-/// for a JPEG whose frame the walk did not read.
+/// What the image decoder reads of an encoded image's header, what its
+/// decode holds beside the pixels, and the optional HEIF decode-peak estimate
+/// returned by [`header_of`].
 struct ImageHeader {
+    /// The stored width and height.
     size: (u32, u32),
     orientation: image::metadata::Orientation,
+    /// The pixel color type.
     color: image::ColorType,
+    /// A JPEG's coefficients; `None` for a JPEG whose frame the walk did not
+    /// read.
     coefficient_bytes: Option<usize>,
+    /// The stored sides of the frame the JPEG decode reads, which libjpeg-turbo
+    /// finds by the segment lengths, where they differ from `size`. Either
+    /// decoder may run, and what each holds follows the shape of its frame,
+    /// not the pixel count: the input charge takes each term at the larger of
+    /// the two frames.
+    decode_frame: Option<(u32, u32)>,
     heif_peak_decode_bytes: Option<usize>,
 }
 
-/// The dimensions, orientation tag, pixel color type and coefficient bytes read by the image decoder.
-#[cfg(test)]
-fn header_of(
-    bytes: &[u8],
-) -> Result<
-    (
-        (u32, u32),
-        image::metadata::Orientation,
-        image::ColorType,
-        Option<usize>,
-    ),
-    MediaConnectorError,
-> {
-    let ImageHeader {
-        size,
-        orientation,
-        color,
-        coefficient_bytes,
-        ..
-    } = read_header_parts(bytes)?;
-    Ok((size, orientation, color, coefficient_bytes))
-}
-
-/// Reads the header fields needed by [`read_image_header`] and [`header_of`].
-fn read_header_parts(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
+/// Reads the header fields needed by [`read_image_header`] and tests.
+fn header_of(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
     #[cfg(feature = "heif")]
     if heif::is_heif_container(bytes) {
         let info = heif::read_header_info(bytes)?;
@@ -7012,6 +7021,7 @@ fn read_header_parts(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
             orientation: image::metadata::Orientation::NoTransforms,
             color: info.color_type,
             coefficient_bytes: Some(0),
+            decode_frame: None,
             heif_peak_decode_bytes: Some(info.peak_decode_bytes),
         });
     }
@@ -7029,10 +7039,29 @@ fn read_header_parts(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
     } else {
         None
     };
+    // The JPEG decode reads the frame that libjpeg-turbo finds by the
+    // segment lengths, which need not be the frame the walk or this decoder
+    // reads: libjpeg-turbo takes a restart marker for one with no length.
+    let read = jpeg
+        .then(|| crate::jpeg_turbo::frame_header_end(bytes))
+        .flatten();
+    // The walk's count stands for that frame alone: where its header ends
+    // elsewhere, the count is of another frame, of the same sides or not.
     let coefficient_bytes = if jpeg {
-        walked.and_then(|header| header.coefficient_bytes)
+        walked
+            .filter(|header| read.is_none_or(|(_, end)| header.frame_end == Some(end)))
+            .and_then(|header| header.coefficient_bytes)
     } else {
         Some(0)
+    };
+    let decode_frame = |size: (u32, u32)| {
+        read.and_then(|(frame, _)| {
+            Some((
+                u32::try_from(frame.width).ok()?,
+                u32::try_from(frame.height).ok()?,
+            ))
+        })
+        .filter(|&frame| frame != size)
     };
     if let Some(WalkedJpegHeader {
         size: Some(size),
@@ -7046,6 +7075,7 @@ fn read_header_parts(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
             orientation,
             color,
             coefficient_bytes,
+            decode_frame: decode_frame(size),
             heif_peak_decode_bytes: None,
         });
     }
@@ -7063,6 +7093,7 @@ fn read_header_parts(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
         orientation,
         color: decoder.color_type(),
         coefficient_bytes,
+        decode_frame: decode_frame((width, height)),
         heif_peak_decode_bytes: None,
     })
 }
@@ -7108,6 +7139,9 @@ struct WalkedJpegHeader {
     /// ([`JpegFrame::coefficient_bytes`]); `None` where the walk read no
     /// frame.
     coefficient_bytes: Option<usize>,
+    /// The offset in the bytes behind the frame header the walk read; `None`
+    /// where it read none.
+    frame_end: Option<usize>,
 }
 
 /// The orientation tag and the frame size of a JPEG, read by a walk of its
@@ -7135,6 +7169,7 @@ fn walked_jpeg_header(bytes: &[u8]) -> Option<WalkedJpegHeader> {
     // Whether the parse would take the header so far, and the frame it read.
     let mut parses = bytes.starts_with(&[0xFF, 0xD8]);
     let mut frame: Option<JpegFrame> = None;
+    let mut frame_end = None;
     let mut color = image::ColorType::Rgb8;
     let mut last = 0;
     // The two bytes of the SOI are behind.
@@ -7163,6 +7198,7 @@ fn walked_jpeg_header(bytes: &[u8]) -> Option<WalkedJpegHeader> {
                         .map(|frame| frame.size),
                     color,
                     coefficient_bytes: frame.map(|frame| frame.coefficient_bytes(scan)),
+                    frame_end,
                 });
             }
             // The length counts its own two bytes.
@@ -7184,7 +7220,11 @@ fn walked_jpeg_header(bytes: &[u8]) -> Option<WalkedJpegHeader> {
             // The frame is read behind a segment the parse refuses or leaves
             // to the decoder too: where the decoder takes the header, its
             // coefficients are those of that frame.
+            let had_frame = frame.is_some();
             let segment_parses = jpeg_segment_parses(byte, body, &mut frame);
+            if !had_frame && frame.is_some() {
+                frame_end = Some(at + length);
+            }
             parses = parses && segment_parses;
             // The frame header sets grayscale for one component. A later Adobe
             // transform changes the layout that image exposes to RGB.
