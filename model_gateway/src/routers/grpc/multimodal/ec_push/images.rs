@@ -7,6 +7,13 @@ use smg_worker::identity::basic::Worker;
 
 use crate::routers::grpc::{context::EncodeWorkerAssignment, proto_wrapper::ProtoGenerateRequest};
 
+#[cfg(test)]
+thread_local! {
+    /// The batched keys a merge read on this thread, one step a key of the
+    /// list: the count a merge case reads.
+    static KEY_TEST_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) struct ImageGroup {
     pub worker: Arc<dyn Worker>,
     indices: Vec<usize>,
@@ -187,11 +194,25 @@ pub(super) fn merge(
     let mut mm = first.clone();
     mm.mm_hashes.clear();
     mm.mm_placeholders.clear();
-    mm.model_specific_tensors.clear();
-    for (key, template) in &first.model_specific_tensors {
-        if !first.batched_keys.contains(key) {
-            return None;
+    // The clone holds the tensors of the first answer. A key of the list
+    // takes the payload of its tensor there, once: a key the list repeats
+    // and a key that holds no tensor take nothing.
+    let mut listed = 0;
+    for key in &first.batched_keys {
+        #[cfg(test)]
+        KEY_TEST_STEPS.set(KEY_TEST_STEPS.get() + 1);
+        if let Some(tensor) = mm.model_specific_tensors.get_mut(key) {
+            if tensor.payload.take().is_some() {
+                listed += 1;
+            }
         }
+    }
+    // A tensor the list does not name, or a listed one that holds no payload,
+    // declines the merge ahead of every copy.
+    if listed != mm.model_specific_tensors.len() {
+        return None;
+    }
+    for (key, merged) in &mut mm.model_specific_tensors {
         let mut data = Vec::new();
         for &(batch, local, _) in &images {
             let tensor = batch.model_specific_tensors.get(key)?;
@@ -199,9 +220,9 @@ pub(super) fn merge(
                 return None;
             };
             let rows = batch.mm_hashes.len();
-            if tensor.dtype != template.dtype
+            if tensor.dtype != merged.dtype
                 || tensor.shape.first().copied()? as usize != rows
-                || tensor.shape.get(1..)? != template.shape.get(1..)?
+                || tensor.shape.get(1..)? != merged.shape.get(1..)?
                 || bytes.len() % rows != 0
             {
                 return None;
@@ -209,10 +230,8 @@ pub(super) fn merge(
             let stride = bytes.len() / rows;
             data.extend_from_slice(bytes.get(local * stride..(local + 1) * stride)?);
         }
-        let mut tensor = template.clone();
-        tensor.shape[0] = count.try_into().ok()?;
-        tensor.payload = Some(vllm::tensor_data::Payload::Inline(data.into()));
-        mm.model_specific_tensors.insert(key.clone(), tensor);
+        merged.shape[0] = count.try_into().ok()?;
+        merged.payload = Some(vllm::tensor_data::Payload::Inline(data.into()));
     }
     let mut expanded = Vec::new();
     let mut index = 0;
