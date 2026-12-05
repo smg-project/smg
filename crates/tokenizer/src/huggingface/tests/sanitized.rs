@@ -970,3 +970,19 @@ fn a_mark_inside_a_token_or_any_open_mark_closed_at_its_end_reads_it_as_text() {
     ];
     assert!(walks(&found, &[4, 3], 0..3, 3));
 }
+
+/// A template that writes a token of its own where a message spells a token
+/// of another kind, and prints no message: the prompt holds no spelling, so
+/// the template's token keeps its control id.
+#[test]
+fn a_token_the_template_writes_for_a_spelling_it_does_not_print_keeps_its_id() {
+    let on = checkpoint_of(
+        "{% if '<t>' in messages[0]['content'] %}<e>{% endif %}",
+        Some(true),
+        false,
+        true,
+    );
+    let (text, ids, _) = render(&on, "<t>");
+    assert_eq!(text, "<e>");
+    assert_eq!(ids, [2]);
+}

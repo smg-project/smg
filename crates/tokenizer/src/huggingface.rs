@@ -2587,8 +2587,8 @@ impl HuggingFaceTokenizer {
                 // Asked where the marked render keeps no mark (see
                 // `Sanitized::controls`): the request rendered once more with
                 // every spelling taken out, by the same seed and instant, and
-                // whether the prompt holds a special token that render lacks.
-                let reached = move |prompt: &str| {
+                // whether the prompt holds more tokens of a kind a spelling names.
+                let reached = move |prompt: &str, spelled: &[u32]| {
                     #[cfg(test)]
                     sanitized::count_unspelled_render();
                     let unspell = |values: &[serde_json::Value]| -> Vec<serde_json::Value> {
@@ -2612,7 +2612,7 @@ impl HuggingFaceTokenizer {
                     };
                     draws_from(seed, || self.apply_jinja(messages, params))
                         .map_or(true, |(other, _)| {
-                            !sanitized.specials_within(prompt, &other)
+                            !sanitized.specials_within(prompt, &other, spelled)
                         })
                 };
                 (Some(marked.ok()), Some(reached), plain)
@@ -2628,7 +2628,7 @@ impl HuggingFaceTokenizer {
             Some(Some((_, continued))) if *continued != continued_final_message => Err(Parted),
             Some(Some((marked, _))) => {
                 sanitized.controls(&text, Some(marked), &spelled, prefill_at, || {
-                    reached.is_some_and(|reached| reached(&text[..prefill_at]))
+                    reached.is_some_and(|reached| reached(&text[..prefill_at], &spelled))
                 })
             }
             None if prefill_spells => {

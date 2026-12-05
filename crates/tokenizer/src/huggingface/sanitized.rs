@@ -370,11 +370,19 @@ impl Sanitized {
         out
     }
 
-    /// Whether `prompt` holds no special token beyond the ones `other` holds,
-    /// each counted as often as it stands.
-    pub(super) fn specials_within(&self, prompt: &str, other: &str) -> bool {
+    /// Whether `prompt` holds no special token of `spelled` beyond the ones
+    /// `other` holds, each counted as often as it stands.
+    pub(super) fn specials_within(&self, prompt: &str, other: &str, spelled: &[u32]) -> bool {
+        let mut kinds = spelled.to_vec();
+        kinds.sort_unstable();
+        kinds.dedup();
         let ids = |text: &str| {
-            let mut ids: Vec<u32> = self.specials.tokens(text).map(|(_, id)| id).collect();
+            let mut ids: Vec<u32> = self
+                .specials
+                .tokens(text)
+                .map(|(_, id)| id)
+                .filter(|id| kinds.binary_search(id).is_ok())
+                .collect();
             ids.sort_unstable();
             ids
         };
