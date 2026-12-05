@@ -214,6 +214,7 @@ The id is a key, not a credential: a client that sends another session's id join
 | `--routing-key-override`, with any other policy | Sticky sessions: the key is the header or the request's own id, pinned by a sessions rule with `rule_placed: untold`. |
 | `--routing-key-headers` | The headers the key is read from, in order: `x-smg-routing-key` alone by default. |
 | `--routing-key-headers`, with `manual` or `consistent_hashing` | A list that leaves `x-smg-routing-key` out gets it added at the end. With `--routing-key-override` as well, the gateway refuses such a list when it starts. |
+| `--routing-key-headers`, with `prefix_hash` | The key is read from the list as written. With `--routing-key-override`, the request's own id follows the list. |
 | `--routing-key-headers`, with any other policy | Nothing without `--routing-key-override`. With it, the key is read from the list as written, then from the request's own id. |
 
 To see what your own flags write, run the gateway with `--print-policy-spec`.
