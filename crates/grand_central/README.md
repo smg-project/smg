@@ -61,6 +61,7 @@ If that still leaves no worker, the filters run once more and let in workers tha
 | Run it inside one gateway | [Run Grand Central inside the gateway](docs/run-in-the-gateway.md) |
 | Run one controller for several gateways | [Run Grand Central as a service](docs/run-as-a-service.md) |
 | Write or check a spec by hand | [Write a policy spec](docs/write-a-spec.md) |
+| Try a change to a spec before it decides every request | [Try a change safely](docs/try-a-change-safely.md) |
 | Send requests to the least busy worker | [Route by load](docs/route-by-load.md) |
 | Send requests to where their prompt is cached | [Route by cache](docs/route-by-cache.md) |
 | Keep a user's requests on one worker | [Keep a user on one worker](docs/keep-a-user-on-one-worker.md) |

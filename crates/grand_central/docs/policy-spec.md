@@ -2630,7 +2630,8 @@ The sides are `prefill` and `decode`, with `encode` too under `epd`.
 - A shadow names a profile no live decision uses, and a canary's profile decides live.
   To compare the canary's stages on the requests it does not serve, name a copy of its profile as the shadow.
 
-- So the shadow's counts add up to the requests the canary did not decide: under a canary of 5 in a hundred the shadow sees the other 95.
+- So the shadow's counts add up to the requests the canary did not decide.
+  Under `percent: 5` those are the requests of about 95 in a hundred routing keys, and about 95 in a hundred of the requests with no key.
 
 - Beside a shadow a canary's `percent` stays under 100.
   A canary of every request would leave the shadow none, so the validator refuses it at `canary.percent`.
