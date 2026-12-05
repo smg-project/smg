@@ -1558,7 +1558,9 @@ Log lines come at an edge, and none at a request:
   No cell counts a send or an end that is handed on to a copy.
 
 - **While a push takes such a copy**, a send or an end on a worker's row that the copy has read waits until the copy is whole.
-  The wait grows with the workers and the sends that the tally holds, and no cell counts it.
+  So does a send whose worker has no row in the tally yet, from the copy's start.
+
+- **That wait grows** with the workers and the sends that the tally holds, and no cell counts it.
 
 - **The scheduler's words, as proposed.**
   A held band's request reads its entry's limit where it read the line's.
