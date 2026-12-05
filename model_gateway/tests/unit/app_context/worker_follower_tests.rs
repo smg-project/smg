@@ -37,6 +37,7 @@ use axum::{
         header::{CONTENT_LENGTH, CONTENT_TYPE},
         HeaderMap, HeaderValue, Method, Request, StatusCode, Version,
     },
+    response::Response,
 };
 use bytes::Bytes;
 use futures::future::{select, Either};
@@ -76,7 +77,7 @@ use tokio::sync::{oneshot, watch, Notify};
 use super::*;
 use crate::{
     config::PdPairingMode,
-    middleware::{scheduler::PRIORITY_HEADER, TenantRequestMeta},
+    middleware::{scheduler::PRIORITY_HEADER, test_support::json_of, TenantRequestMeta},
     routers::{
         common::{
             pair_index::PdWire,
@@ -2938,13 +2939,13 @@ async fn a_held_request_leaves_the_front_door_a_place_for_a_higher_band() {
 /// A controller served on a thread of its own, leading: what a case holds
 /// of it. The case can hold that thread still, so that the controller's
 /// session stands and no ask is answered.
-struct Apart {
+pub(crate) struct Apart {
     /// The address of the controller's gateway listener.
-    address: SocketAddr,
+    pub(crate) address: SocketAddr,
     /// The controller's store.
-    store: Arc<MemoryStore>,
+    pub(crate) store: Arc<MemoryStore>,
     /// The holder of the controller's worker objects.
-    holder: Arc<Objects<worker_host::Members>>,
+    pub(crate) holder: Arc<Objects<worker_host::Members>>,
     /// The runtime of the controller's one thread.
     its_thread: tokio::runtime::Handle,
     /// The word that stops the controller.
@@ -2958,7 +2959,7 @@ struct Apart {
 impl Apart {
     /// Serves a controller on a thread of its own over the spec `written`,
     /// and waits until it leads.
-    async fn serving(written: Vec<u8>) -> Self {
+    pub(crate) async fn serving(written: Vec<u8>) -> Self {
         let spec = tempfile::NamedTempFile::new().expect("a spec file");
         std::fs::write(spec.path(), written).expect("the spec is written");
         let path = spec.path().to_owned();
@@ -3016,7 +3017,7 @@ impl Apart {
 
     /// Holds the controller's one thread still: its session stands, and it
     /// answers nothing until the case uses the sender this answers.
-    async fn held(&self) -> mpsc::Sender<()> {
+    pub(crate) async fn held(&self) -> mpsc::Sender<()> {
         let (held, holding) = oneshot::channel::<()>();
         let (let_go, gone) = mpsc::channel::<()>();
         drop(self.its_thread.spawn(async move {
@@ -3029,7 +3030,7 @@ impl Apart {
 
     /// Stops the controller and waits for its thread's end. Joined off this
     /// thread: the gateway's side of the session's end runs here.
-    async fn stopped(self) {
+    pub(crate) async fn stopped(self) {
         let Self { stop, serving, .. } = self;
         stop.send(()).expect("the controller still serves");
         let joined = tokio::task::spawn_blocking(move || serving.join());
@@ -3088,6 +3089,64 @@ async fn a_controller_that_answers_nothing_holds_no_request_past_the_gateways_ro
     assert_eq!(sent.load(Ordering::SeqCst), 1);
     drop(first);
     let_go.send(()).expect("the controller's thread waits");
+    apart.stopped().await;
+}
+
+/// A streamed request that waited is answered where it misses. The
+/// controller's spec holds a request behind one send on a worker
+/// ([`holding_spec`]), and a placement ahead keeps that send: the streamed
+/// request is answered the controller's ticket and waits on it. While it
+/// waits the worker leaves: the controller removes its row, and the
+/// gateway's registry lets it go. A pool left with no worker gives every
+/// ticket its turn at once, so the request asks again, over a registry that
+/// holds no worker. The route answers that miss itself, by the typed
+/// route's judge: the 404 of a model nobody serves. Its words name the
+/// model the request was placed under, the one this fleet served: the
+/// body is not read. A request handed back there would be asked again on
+/// the buffered route, under a new hold where one can be had.
+///
+/// The request is not polled while the worker leaves, so it meets its turn
+/// behind the gateway's own removal.
+#[tokio::test]
+async fn a_streamed_request_that_waited_is_answered_where_it_misses() {
+    let spec = holding_spec(60_000, false);
+    let pushed = spec.digest().expect("the spec's digest");
+    // The file's reader takes JSON as it takes YAML.
+    let written = serde_json::to_vec(&spec).expect("the spec's text");
+    let apart = Apart::serving(written).await;
+    let (store, holder) = (&apart.store, &apart.holder);
+    let (url, sent) = counting_worker().await;
+    tell(store, holder, &url, Role::Single, MODEL);
+    // No body is kept for a retry, so a request with a length streams.
+    let settings = RouterConfig {
+        max_buffered_request_bytes: 0,
+        ..RouterConfig::default()
+    };
+    let app = gateway_of(settings, apart.address, &url).await;
+    let engine = app.policy_registry.engine().expect("the engine runs");
+    let taken = || engine.spec().digest() == Some(pushed);
+    until("the controller's spec in force", taken).await;
+    let router = Router::new(&app).await.expect("the HTTP router");
+    let ahead = kept_by_the_controller(&app).await;
+    let through = || Box::pin(streamed_answer_as(&router, "test-tenant"));
+    let (_, held) = until_one_waits(through).await;
+
+    let row = holder.read_row_under(&url).expect("the worker's row");
+    let removed = holder.remove(store, row.id, row.revision);
+    removed.expect("the controller's store takes the removal");
+    let gone = || app.worker_registry.get_all().is_empty();
+    until("the removal the controller told", gone).await;
+    let at_its_turn = tokio::time::timeout(WITHIN, held).await;
+    let answered = at_its_turn.expect("the turn of a pool left with no worker");
+    let refusal = answered.map_err(|_| "handed back for the buffered route");
+    let refusal = refusal.expect("the route answers the miss itself");
+    assert_eq!(refusal.status(), StatusCode::NOT_FOUND);
+    let words = json_of(refusal).await;
+    let named = format!("No worker available for model '{MODEL}'");
+    assert_eq!(words["error"]["message"], named);
+    let reached = sent.load(Ordering::SeqCst);
+    assert_eq!(reached, 0, "a request that waited is sent nowhere");
+    drop(ahead);
     apart.stopped().await;
 }
 
@@ -4165,9 +4224,9 @@ pub(crate) fn binding_the_tenant_alone(tenant: &str) -> String {
 }
 
 /// A request the router streams through for the caller `tenant`, with the
-/// meta its tenant resolution leaves on a request: its status, or the
-/// request handed back for the buffered route.
-async fn streamed_as(router: &Router, tenant: &str) -> Result<StatusCode, Request<Body>> {
+/// meta its tenant resolution leaves on a request: its answer whole, or
+/// the request handed back for the buffered route.
+async fn streamed_answer_as(router: &Router, tenant: &str) -> Result<Response, Request<Body>> {
     let body = r#"{"text":"hello"}"#;
     let mut request = Request::builder()
         .method(Method::POST)
@@ -4179,6 +4238,12 @@ async fn streamed_as(router: &Router, tenant: &str) -> Result<StatusCode, Reques
     let meta = RouteRequestMeta::new(TenantKey::new(tenant));
     request.extensions_mut().insert(meta);
     let streamed = router.route_streaming_request(request, "/generate", false);
+    streamed.await
+}
+
+/// The status of [`streamed_answer_as`]'s answer.
+async fn streamed_as(router: &Router, tenant: &str) -> Result<StatusCode, Request<Body>> {
+    let streamed = streamed_answer_as(router, tenant);
     streamed.await.map(|response| response.status())
 }
 

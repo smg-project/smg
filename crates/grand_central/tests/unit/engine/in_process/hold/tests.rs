@@ -720,6 +720,61 @@ fn a_controllers_ask_states_its_ticket_its_term_and_whether_its_gateway_holds() 
     );
 }
 
+/// A new leader counts the hold of a request that states an older leader's
+/// ticket. Its file holds no ticket of that number, so the request is a
+/// new arrival there: with no room it is filed under the number it states,
+/// and the hold is counted once, as for a ticket this leader mints. Asked
+/// again with the ticket while it waits, it is answered the same ticket
+/// and counted no more.
+#[test]
+fn a_new_leader_counts_the_hold_of_an_older_leaders_ticket() {
+    // Two workers of one send each: the line's limit is two.
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let engine = hosted(&holding(stock("round_robin"), 1, lines, 8));
+    let members = PublishedList::new(pool(2));
+    let term = 3 << LeaseId::MINTED_UNDER;
+    let older = (2 << LeaseId::MINTED_UNDER) | 5;
+    let ask = || {
+        let asker = Asker {
+            ticket: Some(older),
+            wait_left: None,
+            minted_under: term,
+            holds: true,
+            gateway: GatewayId(7),
+            body_tokens: 0,
+        };
+        let mut asks = Asks::of(stated(), Some(&members));
+        asks.request.facts.priority = -100;
+        asks.request.facts.seed = 1;
+        let document = engine.in_force();
+        let front = engine.under(&document);
+        let decided = front.decide_without_lease_beside(&asks, Some(&asker), Instant::now(), None);
+        decided.expect("a decision").0
+    };
+    let fitted: Vec<_> = (0..2)
+        .map(|_| {
+            let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
+            engine.place(&request).expect("room")
+        })
+        .collect();
+
+    let waits = ask();
+    let Decision::Queue(queue) = &waits else {
+        panic!("the line is full: {waits:?}");
+    };
+    assert_eq!(queue.ticket, older, "the number an older leader minted");
+    let filed = counted(engine, AdmissionResult::Held);
+    assert_eq!(filed, 1, "filed here, so counted here");
+    let again = ask();
+    let Decision::Queue(queue) = &again else {
+        panic!("the ticket still waits: {again:?}");
+    };
+    assert_eq!(queue.ticket, older, "the same ticket");
+    let once = counted(engine, AdmissionResult::Held);
+    assert_eq!(once, 1, "a ticket that waits on is counted once");
+    drop(fitted);
+}
+
 /// The admission of a pair's caller in these cases: every worker is
 /// admitted.
 #[derive(Debug)]

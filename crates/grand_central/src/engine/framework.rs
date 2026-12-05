@@ -4022,16 +4022,19 @@ thread_local! {
 /// [`single_emptied`] for a side of a pair's own decision
 /// ([`run_pair_side`]): the home of a name its stages answered. Where the
 /// pick of a side under the front's word waits in the thread's cell
-/// ([`stages_turnless`]), the decision is that pick's, with the end of
-/// [`score_survivors`] written again as [`turn_whole`] writes it:
-/// `emptied_by` is then the picker's name. Any other name is the emptied
-/// side's. Cold and out of line, its arguments those of
-/// [`single_emptied`].
+/// ([`stages_turnless`]), the decision is that pick's, written here by
+/// value as [`turn_whole`] writes a single request's: `emptied_by` is
+/// then the picker's name. Any other name is the emptied side's. Cold
+/// and out of line, its arguments those of [`single_emptied`].
 ///
-/// `TOP` is the scoring half's word, and this end follows it: the pick of
-/// a decode side joined under the prefill side's trace names no best row
-/// ([`run_profile_joined`]), and a shed names them whatever the word.
-/// The decision is written into the run's room ([`run_side`]).
+/// `TOP` is the word of the side's scoring half ([`score_side`]). With
+/// it this end names the pick's best rows, as that half does. Without
+/// it that half writes no trace for its pick, and this end still writes
+/// one, which counts the side's rows and names no best row. Nobody reads
+/// the difference: the pair writes the prefill side's trace over a
+/// joined pick's ([`run_profile_joined`]). A shed names its best rows
+/// whatever the word. The decision is written into the run's room
+/// ([`run_side`]).
 #[cold]
 #[inline(never)]
 fn side_emptied<const TOP: bool>(

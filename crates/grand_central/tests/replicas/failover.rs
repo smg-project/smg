@@ -400,9 +400,11 @@ fn first_of_the_pair(lease: &Path, flags: &[&OsStr; 6]) -> (Replica, u16) {
 /// The slower timing the controller's own help names for a lease file on
 /// a busy volume. It is a lease of 15 s, a renew deadline of 10 s and a
 /// renewal every 2 s. A pair runs it where its case asks the first
-/// replica a call that a leader alone answers. Under the default
-/// deadline, one renewal whose durable write a busy host holds for two
-/// seconds closes that replica's fence, and the call finds no leader.
+/// replica a call that a leader alone answers, or follows that replica
+/// through a change of its file. Under the default deadline, one renewal
+/// whose durable write a busy host holds for two seconds closes that
+/// replica's fence: the call finds no leader, and nobody replicates the
+/// change.
 ///
 /// The pair's first lead opens one renew deadline after its take. A
 /// planned hand-over waits on none of the three numbers: a standby takes
@@ -908,6 +910,10 @@ async fn a_replica_that_starts_over_another_document_follows_its_leader() {
 /// it followed: its file's document stood on it since the file took it,
 /// and its leader replaced it, so the take brings nothing older back. The
 /// file is left for its next move.
+///
+/// The pair runs under the slower timing ([`slower`]): the standby follows
+/// two changes of its leader's file, and a leader whose fence closed
+/// replicates no change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_promoted_standby_whose_file_lags_keeps_the_document_it_followed() {
     let case = async {
@@ -917,13 +923,13 @@ async fn a_promoted_standby_whose_file_lags_keeps_the_document_it_followed() {
         std::fs::write(&spec, DOCUMENT).expect("the leader's file");
         let own = dir.path().join("standby.yaml");
         std::fs::write(&own, DOCUMENT).expect("the standby's file");
-        let (mut leader, port) = first_of_the_pair(&lease, &flags(&spec));
+        let (mut leader, port) = first_under(slower(), &lease, &flags(&spec));
         let gateway = session_at(&leader).await.expect("the first replica leads");
         let mut standby = Replica::start_on(
             "fleet-standby",
             (STANDBY, port),
             Lease::File(&lease),
-            ElectionSettings::default(),
+            slower(),
             &flags(&own),
         )
         .expect("the standby starts");

@@ -1295,6 +1295,11 @@ async fn a_served_dispatch_feeds_a_registered_scorer_without_lifecycle_hooks() {
     const MODEL: &str = "work";
     const TOKENS: u32 = 367;
     const PATIENCE: Duration = Duration::from_secs(12);
+    /// The budget each request states, in microseconds: time on the
+    /// controller's clock from the frame's receipt.
+    const BUDGET_MICROS: u32 = 1_470_000;
+    /// How often one request is asked at most.
+    const ASKS: u8 = 3;
 
     let seen = Arc::new(Mutex::new(Vec::new()));
     let mut catalog = StageRegistry::builtin();
@@ -1390,28 +1395,58 @@ async fn a_served_dispatch_feeds_a_registered_scorer_without_lifecycle_hooks() {
                     .into_inner();
                 let mut first = None;
                 for id in [b"a", b"b"] {
-                    requests
-                        .send(DecideRequest {
-                            request_id: id.to_vec(),
-                            facts: Some(RequestFacts {
-                                model: MODEL.to_owned(),
-                                prompt_tokens: TOKENS,
-                                budget_micros: 1_470_000,
-                                ..RequestFacts::default()
-                            }),
-                            constraints: None,
-                            again: false,
-                            ..Default::default()
-                        })
-                        .await
-                        .expect("a request");
-                    let answer = answers
-                        .message()
-                        .await
-                        .expect("an answer")
-                        .expect("a decision");
+                    // A request's budget counts on the controller's clock
+                    // from the frame's receipt. A runner that holds the
+                    // request past it has it answered `Busy`, the budget gone
+                    // on arrival: the controller's rule, and no word on a
+                    // dispatch's credit. The case's own clock is the witness
+                    // of such a runner. An answer of that reason behind the
+                    // whole budget is asked again, under an id of its own;
+                    // one that comes back sooner fails the case, and so does
+                    // the last ask.
+                    let (mut asks, mut request_id) = (0, id.to_vec());
+                    let (answer, took) = loop {
+                        asks += 1;
+                        let asked = Instant::now();
+                        requests
+                            .send(DecideRequest {
+                                request_id: request_id.clone(),
+                                facts: Some(RequestFacts {
+                                    model: MODEL.to_owned(),
+                                    prompt_tokens: TOKENS,
+                                    budget_micros: BUDGET_MICROS,
+                                    ..RequestFacts::default()
+                                }),
+                                constraints: None,
+                                again: false,
+                                ..Default::default()
+                            })
+                            .await
+                            .expect("a request");
+                        let answer = answers
+                            .message()
+                            .await
+                            .expect("an answer")
+                            .expect("a decision");
+                        let took = asked.elapsed();
+                        let gone = matches!(
+                            &answer.answer,
+                            Some(decide_answer::Answer::Busy(told))
+                                if told.reason() == busy::Reason::BudgetGoneOnArrival
+                        );
+                        if gone
+                            && took >= Duration::from_micros(u64::from(BUDGET_MICROS))
+                            && asks < ASKS
+                        {
+                            request_id.push(asks);
+                            continue;
+                        }
+                        break (answer, took);
+                    };
                     let Some(decide_answer::Answer::Decision(answer)) = answer.answer else {
-                        panic!("a decision answers the request: {answer:?}");
+                        panic!(
+                            "a decision answers the request (ask {asks}, {took:?} behind its send): {answer:?}"
+                        );
                     };
                     let Some(decision::Outcome::Pick(pick)) = answer.outcome else {
                         panic!("the decision picks a worker: {answer:?}");

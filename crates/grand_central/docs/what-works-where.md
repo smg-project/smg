@@ -86,7 +86,6 @@ A gateway's start refuses some more specs for what its own settings are: [What t
 
 ## Not built under a controller
 
-- A new leader that keeps the order of the requests an older leader held: it judges each as a new arrival.
 - A gateway that presents a certificate of its own to the controller, or a client certificate to a worker.
 - HTTP/2 over clear text to a worker the controller told the gateway about, even under `--upstream-http2`.
   The exception is a worker that the controller's [discovery](service.md#worker-discovery) found at an `http://` address.

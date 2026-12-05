@@ -3770,7 +3770,7 @@ request ──> route (HTTP or gRPC, any family)
   An ask that cannot leave, now or later, ends its ticket: the gateway gives it up, and its own engine decides.
   A gateway beside its priority scheduler holds no request: its table does not say that it holds requests, and every check of a spec there refuses `enforce` at its `mode`.
   When a session stands, the gateway asks once for each ticket it holds.
-  A new leader that keeps an older leader's order is **[planned]**: it judges a request that asks with a ticket as a new arrival.
+  A new leader keeps an older leader's order **[built]**: it files such a ticket by band, then by number, ahead of its own.
 
   The hold's refusals carry `Retry-After`, the hint the engine drew for the request.
   A hold at its cap answers 429 under the code `policy_hold_full`.

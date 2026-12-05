@@ -24,7 +24,6 @@
 pub(crate) mod applied;
 #[cfg(feature = "operator")]
 pub mod operator;
-pub(crate) mod routing_key;
 pub(crate) mod routing_settings;
 pub(crate) mod spec;
 
@@ -36,6 +35,8 @@ pub use routing_settings::{
     ConnectionModeSetting, LeftOut, LoadMetricSetting, ModeSettings, PolicySettings,
     RoutingKeyOverrideSettings, RoutingSettings, RoutingSettingsError,
 };
+// The crate's own paths through this module still name the module here.
+pub(crate) use spec::routing_key;
 pub use spec::{
     AcrossRanks, Admission, AdmissionLimit, AdmissionLine, AdmissionMode, AdmissionSpec,
     AffinitySource, Assignment, BestParams, BestWithTemperatureParams, BindingAdmission,
