@@ -27,7 +27,7 @@ Decision 6 of that design lets a gateway decide by itself when its controller is
 [A request's size](#a-requests-size) proposes a term by which a line sizes a request at the tokens its worker must compute.
 [One fact, three readers](#one-fact-three-readers) makes that estimate a fact of the request, which a match can read.
 [Two labelled pools](#two-labelled-pools) notes what a spec states of two pools today, and [A word for lines](#a-word-for-lines) proposes a word in the place of `lines`.
-A build has the fact and its match, as far as [Build order](#build-order) says.
+A build has the fact, its match and a `single` line's term, as far as [Build order](#build-order) says.
 No build has the rest, and this page removes, renames and changes no flag.
 
 ## What the step does
@@ -76,7 +76,8 @@ flowchart TD
 | The spec's block | The `admissions` section lists each admission with its pressure lines, and a binding names one. `log-only` runs in every kind of host. `enforce` runs in a host that holds requests. | Nothing more. |
 | The class | A request states a priority band, and `match.priority` reads it. The standalone service states bands. The SMG gateway states one, with its priority scheduler on or off. | Nothing more. |
 | Pressure | A worker's load report, named signals, a report's longest age and a latched overload verdict. `has-room` judges one worker. A controller's regime frame sums a model's workers. | The reports' feed in a host that does not spawn the engine's task. |
-| The count of sends | A profile's tally of sends: what the host sent a worker since that worker's last report. A line's `sent.` term reads it, each send at its whole prompt. | A line's count of a send at the prompt left to prefill: [A request's size](#a-requests-size). |
+| The count of sends | A profile's tally of sends: what the host sent a worker since that worker's last report. A line's `sent.requests` and `sent.tokens` read it, each send at its whole prompt. | Nothing more. |
+| A send at the prompt left to prefill | A line of the `single` side reads `sent.uncached_tokens` in a host's own process: [A request's size](#a-requests-size). | That term on a pair's sides, and under a controller. |
 | Log-only | A `shadow` profile decides beside the live one and is only counted. `log-only` judges and counts a request and holds none. A gateway and the standalone service show the counts. | Nothing more. |
 | The gateway's own holds | The priority scheduler, the prefill admission and the request queue. Each gateway runs its own. [The SMG gateway](#the-smg-gateway) keeps the rule for which one holds under the engine. | Nothing more. |
 
@@ -113,7 +114,9 @@ A binding that takes one class by a header can name an admission that its neighb
 
 ## A request's size
 
-**Proposed: one new term, by which a line sizes a request at the tokens that its worker must compute.**
+**One new term, by which a line sizes a request at the tokens that its worker must compute.**
+Built: the term on a line of the `single` side in a host's own process, as far as [Build order](#build-order) says.
+Proposed and not built: a pair's sides, an encode request's part and a controller.
 A prompt has two parts, and an answer is a third number.
 
 | Kind | What it is | Ahead of the answer, an estimate | At the request's end, a count |
@@ -130,15 +133,17 @@ A prompt has two parts, and an answer is a third number.
 - Where nobody states a cached number, the whole input is uncached.
   So a size reads high there, and never low.
 
-**A line on main is whole at both ends.**
+**A line of `sent.requests` or `sent.tokens` is whole at both ends.**
 The step sizes a request's part at one request and its whole prompt.
-A line's `sent.` terms count each send at its whole prompt too, under any profile.
-So a turn of 95,000 cached tokens and 5,000 new ones weighs 100,000 on a line, held or sent.
+Those two terms count each send at its whole prompt too, under any profile.
+So a turn of 95,000 cached tokens and 5,000 new ones weighs 100,000 on such a line, held or sent.
 
 A profile whose `prefix-affinity` says `spill.uncached_credit: true` keeps a second count of the same sends.
 There a send to a holder counts the prompt left to prefill, and that profile's stages alone read it.
 
-**The proposal: a term of a line, `sent.uncached_tokens`.**
+**A term of a line, `sent.uncached_tokens`.**
+A line of the `single` side reads it in a host's own process: [Build order](#build-order), piece 12.
+A pair's sides and a controller are still to come: every other line refuses the name.
 
 - A line that reads it counts a send at its tokens less what the picked worker holds.
   That is the credit's own rule, with its two bounds: never under the floor, never over the whole prompt.
@@ -174,7 +179,8 @@ The request's end is counted by its worker's own numbers, which [a limit](rate-l
 
 **Where the estimate is taken, and how deep it reads.**
 Built, for a match in a host's own process: the model's index of cache events alone.
-No build takes an estimate from a tree, from the record of sent prefixes or under a controller.
+Built, for a line of the `single` side there: each road of a host's own process, below.
+No match takes an estimate from a tree or from the record of sent prefixes, and no build takes one under a controller.
 
 | Road | Who takes it, and from what | Its unit, turned into tokens | How deep it reads |
 |---|---|---|---|
@@ -202,6 +208,21 @@ No build takes an estimate from a tree, from the record of sent prefixes or unde
 
 - The WARN says the depth in blocks: a block's size in tokens may be learned only at run time.
 
+**The roads of a host's own process.**
+A held request is sized by the rows that its decision is named, on whichever road names them.
+
+| Road | What the estimate reads |
+|---|---|
+| An index of cache events | The index's rows: the whole blocks that the deepest holder holds. |
+| A tree that the host lends | The tree's match, where it names a worker the request can go to. |
+| A placement map that the host lends, under a hash index | The deepest head that names such a worker. |
+| The engine's record of sent prefixes | The record's rows: the deepest prefix that such a worker was sent. |
+| A profile that is handed its column whole | The column's deepest entry. |
+| A pinned key | Its road's rows, as above: the step stands ahead of the read that follows a pin. |
+
+- A send that a sessions rule keeps from the profile counts whole.
+  Such a request may book less than its send counts.
+
 **Where no estimate is to be had, the size is the whole prompt.**
 
 - A request that the record names no worker for, among those its binding can send it to.
@@ -210,20 +231,36 @@ No build takes an estimate from a tree, from the record of sent prefixes or unde
 
 - A profile that reads no holders: nothing is named for its requests.
 
+- A request that its decision declines ahead of its rows: a wire it does not state, or a demand that no worker meets.
+
+- A ticket that a line of another term issued, where a later spec's line reads this term at its turn.
+
 **When it is taken.**
-On main a decision charges its limits and judges its lines first.
-It names the request's holders behind them, and the profile's stages take the named rows.
+A decision charges its limits first.
+On a line of `sent.requests` or `sent.tokens` it judges its lines next, and names the request's holders behind them.
 
-- The binding is known at the step, so the naming is its profile's own: by that profile's words, among the workers of the binding.
+- On a line that reads the new term, a held band's request takes its step inside that naming.
+  The step stands where the decision is handed its named rows, ahead of every stage.
 
-- It moves ahead of the lines for a request of a held band, on a line that reads the new term.
-  Its rows are lent to the stages as they are: the index's road and the record's take no second walk.
+- The binding is known there, so the naming is its profile's own: by that profile's words, among the workers of the binding.
+
+- A request that passes is decided over the same rows: no road takes a second walk.
+
+- A request that takes a ticket there has no stage asked, and nothing is kept of where its prompt would go.
+  It leaves its ticket and its count.
+  Inside a tree its match still marks the path it walked as used, as every match does.
+
+- No key's rows answer ahead of the step.
+  A pinned key's request follows its pin behind the step, so a ticketed request renews no pin.
+
+- A ticketed request is named again at its turn.
+  Its ticket keeps the part it was issued for, whoever holds its prompt by then.
+
+- A request that its decision declines ahead of its rows takes the step behind that decision.
+
+- A retry and a decision that a placing call makes again take no step, as on any line.
 
 - A request that is not held takes no estimate and pays nothing new.
-
-- Under a tree that a host lends, the match and the write are one descent around the decision.
-  An estimate ahead of it is one read-only descent more.
-  Nobody has counted that walk: the parts of one run put it between 4,000 and 10,000 instructions at 8 workers.
 
 **The output's side.**
 
@@ -365,7 +402,7 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
   The booking ends when its send enters the tally, or when the request is given up.
   On a pair's decode line it ends at the decode's send.
 
-- **A send against its booking**, as proposed.
+- **A send against its booking**, as built on a `single` line.
   On a line that reads the new term a send enters the tally at its tokens less what the picked worker holds.
   So it can count more than the part that was booked, and never more than the whole prompt.
 
@@ -444,7 +481,7 @@ An admission's fields:
 | `priority` | The bands the admission may hold: `min` and `max`, both inclusive. | `min` at or under `max`. | `{ max: -1 }` |
 | `lines` | The pressure lines. With none, the admission holds no request. | At most 4. | None |
 | `lines[].pool` | The side whose pool the line reads. | A side of the plan of each binding that names the admission. | The one side of `single` |
-| `lines[].used` | Named values and their coefficients, as in `has-room`. | No `request.` or `candidate.` name. No zero coefficient, and none under zero on a `sent.` term. | Required |
+| `lines[].used` | Named values and their coefficients, as in `has-room`, and one name of a line's own: `sent.uncached_tokens`. | No `request.` or `candidate.` name. No zero coefficient, and none under zero on a `sent.` term. | Required |
 | `lines[].capacity` | One worker's capacity: a number, or `signal.<name>`. | Above zero. | Required |
 | `lines[].headroom` | The share of the capacity kept free. | 0 to under 1. | 0 |
 | `lines[].reopen` | The share of the limit at which a crossed line clears. | Above 0, at most 1. | 0.9 |
@@ -847,8 +884,8 @@ The reach is the band's first 32 tickets, and no ticket passes a starved one.
 ## One fact, three readers
 
 **The estimate is one fact of the request, and a line, a match and a limit read it by one rule.**
-Built: the fact, and the match that reads it, as far as [Build order](#build-order) says.
-Proposed and not built: the line's reading and the limit's.
+Built: the fact, the match that reads it and a `single` line's reading, as far as [Build order](#build-order) says.
+Proposed and not built: every other line's reading and the limit's.
 
 The fact is the request's estimated uncached tokens: its prompt's tokens, less the deepest prefix that the host's record says a worker holds.
 Each reader takes it over the workers that it can send to.
@@ -881,10 +918,12 @@ No rule of a profile reads it, so the fact takes no name of its own in a spec.
 | The match, on the index's road, under a profile that reads holders | One lookup more: about 3,180 instructions at 8 workers and about 5,420 at 64, for prompts of 1,024 to 2,048 tokens. |
 | The match, under a profile that reads no holders | The hashes too: about 12,430 instructions at 8 workers and about 14,680 at 64. |
 | The match, under the record of sent prefixes or a tree that the host lends | Proposed. One probe or one read-only descent more. A tree's walk is not counted yet: between 4,000 and 10,000. |
-| The line's new term alone | Proposed. A held band's request: its binding's naming, earlier. Any other request: nothing. |
+| The line's new term alone | A held band's request: its binding's naming, earlier, and 379 to 946 instructions more than on a line of `sent.tokens`. A request that is not held takes no estimate. |
+| The line's new term, for a pinned key's request of a held band | The whole pass behind its step: 1,708 instructions more at 8 workers and 5,969 at 64. |
 
 The two rows of a match on the index's road are counted: cells of the crate's bench, by the placing call with one caller.
 By function, the lookup reads 2,757 instructions at 8 workers and 5,026 at 64, and the prompt's hashes 7,349.
+The line's two rows are counted too, on that bench: a held request at 8 and at 64 workers.
 The other numbers are the parts of one run on main.
 A prompt's block hashes cost about five instructions a token, so a naming grows with the read depth.
 
@@ -1420,9 +1459,10 @@ Log lines come at an edge, and none at a request:
   A spec with `tenants` pays one lookup a request.
   Each word lands with its bench cells.
 
-- **A request's size, as proposed.**
+- **A request's size, as built on a `single` line.**
   A request of a held band takes its binding's naming of holders ahead of the lines, on a line that reads the new term.
-  Any other request pays nothing new.
+  [One fact, three readers](#one-fact-three-readers) counts what that costs.
+  A request whose spec writes no such line pays nothing for it, by count.
 
 - **A match by the estimate, as built.**
   A spec that states the field builds every request whole, hashes its prompt and looks its deepest holder up, once a call.
@@ -1715,7 +1755,7 @@ Decisions 46 to 56 are the size's, the fit's and the word's.
 
 Each piece lands alone.
 The crate comes first, log-only before enforce, and the wire late.
-Pieces 8 to 14 are proposed with their sections, and piece 11 is built in part.
+Pieces 8 to 14 are proposed with their sections, and pieces 11 and 12 are built in part.
 
 1. **The section's shape.**
    On main: pull request #9834.
@@ -1773,8 +1813,11 @@ Pieces 8 to 14 are proposed with their sections, and piece 11 is built in part.
     A controller refuses a spec that states it, until piece 13.
 
 12. **A line's new term**, with a request's part by the estimate and its bench cells.
-    A binding's naming moves ahead of the lines for a held band's request.
+    A held band's request takes its step inside its binding's naming.
     `first-fit` then reads that size, where piece 9 has it.
+
+    Built so far: the term on a line of the `single` side, in a host's own process.
+    The WARN of a read depth of 256 hashes or fewer is said for such a line too.
 
 13. **Both under a controller**, whose frame already carries the prompt's tokens and its block hashes.
 

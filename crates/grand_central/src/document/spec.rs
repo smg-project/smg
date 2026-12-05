@@ -1524,7 +1524,9 @@ pub struct AdmissionLine {
     /// What the pool holds: named values and their coefficients, summed
     /// as `has-room` sums them. No value of a request or of a candidate
     /// is read, no coefficient is zero, and none is under zero on a
-    /// `sent.` term.
+    /// `sent.` term. A line of the `single` side takes one name more,
+    /// `sent.uncached_tokens`: a send counts there at the prompt left to
+    /// prefill, and a request at its estimate of that.
     #[serde(deserialize_with = "keyed_once")]
     #[schemars(extend(
         "minProperties" = 1,
@@ -1556,6 +1558,15 @@ impl AdmissionLine {
     /// The share of its limit at which a line clears where the document
     /// writes none.
     const REOPEN: f64 = 0.9;
+
+    /// The one name of a line's sum that no stage's rule takes: the
+    /// prompt tokens of the side's sends that their workers still have to
+    /// prefill. A send counts at its tokens less what its decision says
+    /// its worker holds, never under the mean prefill of the profile that
+    /// the side's first binding names and never over the whole prompt. A
+    /// request of a held band is sized by the same rule, against the
+    /// deepest holding its decision is named.
+    pub(crate) const UNCACHED_TOKENS: &'static str = "sent.uncached_tokens";
 
     const fn default_reopen() -> f64 {
         Self::REOPEN

@@ -1270,6 +1270,14 @@ impl RankSend {
     pub(crate) const fn counted(&self) -> ((WorkerId, u16), u32) {
         (self.rank, self.size.0 & SendSize::MOST)
     }
+
+    /// The tokens of its prompt that the send's decision said its worker
+    /// holds, by the share it states: what a count that credits a send's
+    /// remainder reads of it, and an admission's line that reads the
+    /// tokens left to prefill.
+    pub(crate) fn held(&self) -> u32 {
+        self.share.held_of(self.size.tokens())
+    }
 }
 
 /// A slot of a [`RankTable`]: a rank beside its entry, or free.

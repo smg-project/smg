@@ -757,6 +757,18 @@ impl Overlap {
         margin_held: false,
     };
 
+    /// The share of the prompt this states ([`Share`]): what a pick
+    /// states of its first target ([`Pick::share_at`]), and what a
+    /// request's deepest holder states ahead of its pick.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub(crate) const fn share(self) -> Share {
+        Share {
+            blocks: self.blocks,
+            of: self.of,
+        }
+    }
+
     /// `blocks` held of a request of `request_blocks` blocks, read from the
     /// index where `indexed` and else from the predictor, with a margin's
     /// word. Whoever states blocks ends here: a prefix stage's own word
@@ -1029,10 +1041,7 @@ impl Pick {
         if index != 0 {
             return Share { blocks: 0, of: 0 };
         }
-        Share {
-            blocks: self.targets.overlap.blocks,
-            of: self.targets.overlap.of,
-        }
+        self.targets.overlap.share()
     }
 
     /// Who placed the pick ([`PlacedBy`]): the profile's stages, unless the

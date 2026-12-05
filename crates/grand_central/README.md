@@ -286,6 +286,8 @@ It still calls the policy spec "the policy document".
 
 - Under the `epd` plan, an admission that holds requests, and a `sent.` term on a line of the encoders' pool.
 
+- An admission's line that reads `sent.uncached_tokens` under a standalone service, or on a side of a pair.
+
 - A limit that counts a response's tokens: [the rate limit](docs/rate-limit.md) is the design.
 
 - A `canary` under `epd` in a spec that matches on a prompt size, estimated uncached tokens, a header, a tenant or a priority.

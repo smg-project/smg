@@ -58,7 +58,9 @@ pub(crate) struct SentSettings {
     /// `prefix-affinity` writes `spill.uncached_credit: true`: the mean
     /// prefill of the profile's `least-load`, or that parameter's default
     /// where the profile holds no `least-load`. `None` where the profile
-    /// does not write the word: every send then counts whole.
+    /// does not write the word: every send then counts whole. An
+    /// admission's line that reads `sent.uncached_tokens` asks a count
+    /// under that floor too, whatever the profile writes.
     pub(crate) uncached_floor: Option<u32>,
 }
 
@@ -172,6 +174,15 @@ impl DispatchCredit {
     #[inline]
     pub(crate) fn credits_remainder(&self) -> bool {
         self.floor != 0
+    }
+
+    /// The least a send to a holder counts, and zero for a count that
+    /// counts every send whole: what an admission's line sizes a request
+    /// by, where it reads this count
+    /// ([`left`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn floor(&self) -> u32 {
+        self.floor
     }
 
     /// The rows' entries every word of this count reads and writes: its
@@ -288,7 +299,7 @@ impl DispatchCredit {
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn sent_holding(&self, sent: RankSend, present: impl FnOnce() -> bool) {
-        let held = sent.share.held_of(sent.size.tokens());
+        let held = sent.held();
         self.credits()
             .sent(sent, present, |since, at_micros, size| {
                 since.record(at_micros, self.remainder(Side::Single, size, held));
@@ -338,8 +349,7 @@ impl DispatchCredit {
         if self.floor == 0 || held == 0 || tokens == 0 || side == Side::Decode {
             return size;
         }
-        let left = tokens.saturating_sub(held);
-        SendSize::stated(left.max(self.floor).min(tokens))
+        SendSize::stated(left(tokens, held, self.floor))
     }
 
     pub(crate) fn membership(&self, change: &Membership<'_>) {
@@ -383,6 +393,16 @@ impl DispatchCredit {
             credit: PhantomData,
         }
     }
+}
+
+/// The tokens left to prefill of a prompt of `tokens` whose worker holds
+/// `held` of them: the tokens less those, never under `floor` and never
+/// over the prompt. The one statement of the credit's rule: a count takes
+/// a send by it ([`DispatchCredit::remainder`]), and an admission's line
+/// that reads `sent.uncached_tokens` sizes a request and a send by it.
+#[inline(always)]
+pub(crate) fn left(tokens: u32, held: u32, floor: u32) -> u32 {
+    tokens.saturating_sub(held).max(floor).min(tokens)
 }
 
 type Tally = RankTable;
