@@ -4011,6 +4011,17 @@ impl OwnedMessage {
         }
     }
 
+    /// The value of an entry at its first read, the value
+    /// `Value::from_serialize` makes: a string is built by the call the
+    /// serializer's string step makes, without the thread-local guard and
+    /// the dispatch of the serializer around it.
+    fn convert(json: &JsonValue) -> Value {
+        match json {
+            JsonValue::String(text) => Value::from(text.as_str()),
+            other => Value::from_serialize(other),
+        }
+    }
+
     fn field(&self, key: &str) -> Option<Value> {
         let (index, (_, json)) = self
             .fields
@@ -4019,7 +4030,7 @@ impl OwnedMessage {
             .find(|(_, (name, _))| name.as_str() == key)?;
         Some(
             self.values[index]
-                .get_or_init(|| Value::from_serialize(json))
+                .get_or_init(|| Self::convert(json))
                 .clone(),
         )
     }
@@ -4057,7 +4068,7 @@ impl Object for OwnedMessage {
                     .map(|((name, json), cell)| {
                         (
                             Value::from(name.as_str()),
-                            cell.get_or_init(|| Value::from_serialize(json)).clone(),
+                            cell.get_or_init(|| Self::convert(json)).clone(),
                         )
                     }),
             )
