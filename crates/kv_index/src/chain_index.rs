@@ -315,7 +315,8 @@ enum Walk {
     NoParent,
     /// A run's child table or hash array would outgrow an arena chunk: the store is declined
     /// from that block on. The count is the leading blocks placed before it, filled in by
-    /// `store_walk` from the placements it writes (the locked walk returns it as 0).
+    /// `store_walk` from the placements it writes (the locked walk returns it as 0), and 0 where
+    /// writing them made the index forget the worker.
     AtCap(usize),
 }
 
@@ -1384,7 +1385,11 @@ impl ChainIndex {
             .map(|placed| placed.start + placed.count)
             .max()
             .unwrap_or(0);
-        self.write_placements(worker, blocks, pending, map);
+        // Moves that made the index forget the worker took this store's placements too: the
+        // store is declined as at a cap, with nothing placed.
+        if self.write_placements(worker, blocks, pending, map) {
+            return Walk::AtCap(0);
+        }
         match outcome {
             Walk::AtCap(_) => Walk::AtCap(placed),
             other => other,
@@ -1403,14 +1408,15 @@ impl ChainIndex {
     /// (`forwards_to`); comparing the two places resolved to their ends instead raced with a
     /// split between the two reads, took the block for a moved hash, and released the worker's
     /// holding at its real place while the map kept the entry (lookups then scored the worker
-    /// short, and a store under the block as parent found no parent).
+    /// short, and a store under the block as parent found no parent). `true` where releasing
+    /// the old memberships made the index forget every block of the worker.
     fn write_placements(
         &self,
         worker: u32,
         blocks: &[StoredBlock],
         pending: Vec<Placed>,
         map: &mut ChainBlockMap,
-    ) {
+    ) -> bool {
         let mut moved: Vec<BlockRef> = Vec::new();
         for placed in pending {
             let first = BlockRef {
@@ -1437,8 +1443,10 @@ impl ChainIndex {
             let work = group_by_run(moved);
             if self.apply_removals(worker, work) {
                 self.apply_cleared(worker, map);
+                return true;
             }
         }
+        false
     }
 
     fn store_walk_locked(

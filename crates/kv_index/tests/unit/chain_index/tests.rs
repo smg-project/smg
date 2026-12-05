@@ -2218,6 +2218,38 @@ fn a_tail_eviction_with_no_room_for_its_entry_forgets_the_worker() {
     assert!(map.is_empty());
 }
 
+/// A store that moves hashes the worker holds mid-run needs a hole split to release the old
+/// places: with every run id taken the index forgets the worker, this store's blocks too, so the
+/// store is declined as at a cap with nothing placed, and counted.
+#[test]
+fn a_store_whose_moves_forget_the_worker_is_declined_with_nothing_placed() {
+    let index = ChainIndex::with_max_workers(8);
+    let a = index.intern_worker("a").expect("id");
+    let b = index.intern_worker("b").expect("id");
+    let mut map_a = ChainBlockMap::default();
+    let mut map_b = ChainBlockMap::default();
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(1, p)).collect();
+    let blocks = blocks_of(&chain);
+    index
+        .apply_stored(a, &blocks, None, &mut map_a)
+        .expect("store");
+    index
+        .apply_stored(b, &blocks[3..5], None, &mut map_b)
+        .expect("store");
+    index
+        .slab
+        .next
+        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    assert!(matches!(
+        index.apply_stored(a, &blocks[3..5], None, &mut map_a),
+        Err(ApplyError::ArenaCapReached { placed: 0 })
+    ));
+    assert_eq!(index.cap_refusals.load(Ordering::Relaxed), 1);
+    assert_eq!(index.worker_block_count(a), 0);
+    assert!(map_a.is_empty());
+    assert_eq!(index.worker_block_count(b), 2);
+}
+
 /// Stores and removals of three workers drawn from a fixed stream, with a few thousand words of
 /// the arena and a few dozen run ids left: once they run out stores are declined and a removal
 /// the index cannot follow forgets the worker, and after every step the index holds no block
