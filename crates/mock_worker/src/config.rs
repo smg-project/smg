@@ -176,7 +176,11 @@ pub struct Config {
     /// in milliseconds (`--encode-ms-per-item`): an admitted request's answer
     /// waits that long for each reference it takes, on every wire of the
     /// encode role, so a bench of media processing holds a known engine-side
-    /// cost per item. Zero, the default, answers once the request is admitted.
+    /// cost per item. A prefill served by gRPC workers of the TokenSpeed or
+    /// SGLang wire with no ZMQ rank, whose engine waits on the embeddings an
+    /// encode worker sends it, holds its answer that long for each media item
+    /// an encode worker encodes for the request. Zero, the default, answers
+    /// once the request is admitted.
     pub encode_ms_per_item: u64,
     /// First bootstrap port of the prefill or encode workers
     /// (`--bootstrap-base-port`): worker `i` binds `base + i` (a ZMQ rank `I`
@@ -785,10 +789,25 @@ impl Config {
                     .to_string(),
             );
         }
-        if cfg.encode_ms_per_item > 0 && cfg.role != Some(Role::Encode) {
+        let encode_waits = match cfg.role {
+            Some(Role::Encode) => true,
+            // Only a gRPC prefill answer waits: an HTTP worker or a ZMQ rank
+            // answers at once and would drop the cost.
+            Some(Role::Prefill) => {
+                cfg.grpc_count > 0
+                    && cfg.zmq_count == 0
+                    && matches!(
+                        cfg.grpc_wire,
+                        SchedulerWire::TokenSpeed | SchedulerWire::Sglang
+                    )
+            }
+            _ => false,
+        };
+        if cfg.encode_ms_per_item > 0 && !encode_waits {
             return Err(
-                "--encode-ms-per-item prices the media an encode worker takes: it needs \
-                 --worker-type encode"
+                "--encode-ms-per-item prices the media an encode worker takes and the wait of a \
+                 prefill worker for it: it needs --worker-type encode, or --worker-type prefill \
+                 on gRPC workers of the tokenspeed or sglang wire and no ZMQ rank"
                     .to_string(),
             );
         }
@@ -1396,8 +1415,11 @@ pub fn usage() -> String {
                                 ec_role behind their connectors on the vllm wire)\n\
        --encode-ms-per-item <ms>  how long an encode worker takes for each media reference it\n\
                                 encodes (default 0): an admitted request's answer waits that\n\
-                                long for each reference it takes; a nonzero value needs\n\
-                                --worker-type encode\n\
+                                long for each reference it takes, and a prefill worker on the\n\
+                                tokenspeed or sglang wire holds its answer that long for each\n\
+                                media item an encode worker encodes for it; a nonzero value\n\
+                                needs --worker-type encode, or prefill on gRPC workers of\n\
+                                those wires with no ZMQ rank\n\
        --bootstrap-base-port <port>  first bootstrap port of the prefill or encode workers: worker\n\
                                 i binds base+i (a ZMQ rank I binds base+grpc_count+I, after the\n\
                                 gRPC workers), accepts and closes each connection (the gateway's\n\
@@ -2284,22 +2306,50 @@ mod tests {
         assert_eq!(default_wire.grpc_wire, SchedulerWire::TokenSpeed);
     }
 
-    /// `--encode-ms-per-item` prices the media of the encode role alone: it
-    /// is taken beside `--worker-type encode`, 0 by default, and a nonzero
-    /// value is refused for any other role and for a regular worker.
+    /// `--encode-ms-per-item` prices the media of the encode role and the
+    /// wait of a prefill worker on a wire whose engine waits for them: it is
+    /// taken beside `--worker-type encode` and beside `--worker-type prefill`
+    /// on the tokenspeed and sglang wires, 0 by default, and a nonzero value
+    /// is refused for a prefill worker on the vllm wire and for a regular
+    /// worker.
     #[test]
-    fn encode_ms_per_item_needs_the_encode_role() {
+    fn encode_ms_per_item_needs_the_encode_role_or_a_waiting_prefill() {
         let grpc = ["--grpc-base-port", "19000", "--grpc-count", "1"];
         let encode = ["--worker-type", "encode"];
+        let prefill = ["--worker-type", "prefill"];
         let priced = ["--encode-ms-per-item", "25"];
         let cfg = parse(&[&grpc[..], &encode, &priced].concat()).expect("an encode worker");
         assert_eq!(cfg.encode_ms_per_item, 25);
         let cfg = parse(&[&grpc[..], &encode].concat()).expect("an encode worker");
         assert_eq!(cfg.encode_ms_per_item, 0, "no cost by default");
+        for wire in ["tokenspeed", "sglang"] {
+            let cfg = parse(&[&grpc[..], &prefill, &["--grpc-wire", wire], &priced].concat())
+                .expect("a prefill worker that waits for its encode");
+            assert_eq!(cfg.encode_ms_per_item, 25, "{wire}");
+        }
         let regular: &[&str] = &[];
-        for role in [&["--worker-type", "prefill"][..], regular] {
+        for role in [
+            &[&prefill[..], &["--grpc-wire", "vllm"]].concat()[..],
+            regular,
+        ] {
             let err = parse(&[&grpc[..], role, &priced].concat())
-                .expect_err("no encode role, no media to price");
+                .expect_err("no encode role and no wait, no media to price");
+            assert!(err.contains("needs --worker-type encode"), "{err}");
+        }
+        // An HTTP prefill worker and a ZMQ rank answer at once: the cost
+        // would be dropped, so it is refused there, beside gRPC workers too.
+        let http = ["--http-base-port", "18000", "--http-count", "1"];
+        let zmq = [
+            "--zmq-count",
+            "1",
+            "--zmq-handshake",
+            "ipc://unused",
+            "--bootstrap-base-port",
+            "8998",
+        ];
+        for workers in [&http[..], &zmq[..], &[&grpc[..], &zmq].concat()[..]] {
+            let err = parse(&[workers, &prefill, &["--grpc-wire", "tokenspeed"], &priced].concat())
+                .expect_err("a prefill answer that does not wait");
             assert!(err.contains("needs --worker-type encode"), "{err}");
         }
     }

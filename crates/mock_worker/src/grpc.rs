@@ -559,6 +559,11 @@ pub(crate) struct GenerateInput {
     pub(crate) named_score_ids: Vec<u32>,
     pub(crate) pin: Option<i32>,
     pub(crate) rendezvous: Rendezvous,
+    /// How many of the request's media items an encode worker encodes for
+    /// this prefill side, whose engine waits on their embeddings before it
+    /// prefills: the rooms of a TokenSpeed request's encode bootstrap info,
+    /// the media an SGLang prepared control counts; 0 on any other request.
+    pub(crate) encode_items: usize,
     pub(crate) media: Box<dyn FnOnce() -> Vec<MediaSpan> + Send>,
     /// What the request asks beyond its prompt, as a recorder writes it under
     /// `recorded.asked`: its fold keys the recorded lines of a script
@@ -994,6 +999,15 @@ impl MockScheduler {
             self.ops.record_encoded(media, references);
         }
         let references = taken.iter().map(|&(_, references)| references).sum();
+        self.hold_encode(rank, references).await;
+    }
+
+    /// Wait `encode_ms_per_item` for each of `references` media references
+    /// ([`encode_wait`]; none at the default), the request in flight and
+    /// counted on `rank` where one is given (`None` where the caller's own
+    /// guard counts it): the encode worker's work on its media, and the wait
+    /// of a prefill worker for the embeddings an encode worker sends it.
+    async fn hold_encode(&self, rank: Option<usize>, references: usize) {
         let wait = encode_wait(self.cfg.encode_ms_per_item, references);
         if !wait.is_zero() {
             let _placed = rank.map(|rank| self.hold(rank));
@@ -1038,6 +1052,9 @@ impl MockScheduler {
             .admit_without_tokens()
             .await
             .map_err(injected_status)?;
+        // The embeddings of the media an encode worker encodes come first;
+        // `placed` counts the request on its rank meanwhile.
+        self.hold_encode(None, input.encode_items).await;
         let key_ids = key_by_media(
             self.cfg.grpc_wire == SchedulerWire::Vllm,
             (input.media)(),
@@ -1148,15 +1165,20 @@ impl MockScheduler {
         // admission hooks apply as to any request (`admit_without_tokens`):
         // `finish=error` ends the prompt side with `error` whatever the
         // status; with no output to cut after, a status cut fires at once.
-        // Under `--prefill-engine` the realistic engine prefills the prompt
-        // before that answer ([`Self::prefill_on_engine`]).
+        // Where an encode worker encodes the request's media
+        // (`encode_items`), the answer first waits for them on its rank, as
+        // the engine's prefill waits on their embeddings
+        // ([`Self::hold_encode`]). Under `--prefill-engine` the realistic
+        // engine prefills the prompt before that answer
+        // ([`Self::prefill_on_engine`]).
         if self.cfg.role == Some(Role::Prefill) {
             if self.cfg.prefill_engine && !self.ranks.is_empty() {
                 return self.prefill_on_engine(input, in_flight).await;
             }
-            let (finish_error, _) = self
+            let (finish_error, rank) = self
                 .admit_without_tokens(&input.request_id, input.pin)
                 .await?;
+            self.hold_encode(rank, input.encode_items).await;
             let finish_reason = if finish_error { "error" } else { "stop" };
             let complete = Frame::Complete(Complete {
                 output_ids: Vec::new(),
@@ -5114,6 +5136,7 @@ mod tests {
                         named_score_ids: Vec::new(),
                         pin: None,
                         rendezvous: Rendezvous::None,
+                        encode_items: 0,
                         media: Box::new(Vec::new),
                         asked: None,
                     })
@@ -5169,6 +5192,7 @@ mod tests {
                     named_score_ids: Vec::new(),
                     pin: None,
                     rendezvous: Rendezvous::None,
+                    encode_items: 0,
                     media: Box::new(Vec::new),
                     asked: None,
                 })
@@ -5211,6 +5235,7 @@ mod tests {
                     named_score_ids: Vec::new(),
                     pin: None,
                     rendezvous: Rendezvous::None,
+                    encode_items: 0,
                     media: Box::new(Vec::new),
                     asked: None,
                 })

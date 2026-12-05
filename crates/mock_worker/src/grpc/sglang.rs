@@ -407,10 +407,10 @@ impl SglangScheduler for MockScheduler {
                 .collect()
         };
         let tokenized = req.tokenized.unwrap_or_default();
-        let (prompt_ids, layout) = match prepared {
-            Prepared::None => (tokenized.input_ids, None),
-            Prepared::Export(layout) => (tokenized.input_ids, Some(layout)),
-            Prepared::Import(prompt_ids) => (prompt_ids, None),
+        let (prompt_ids, layout, encode_items) = match prepared {
+            Prepared::None => (tokenized.input_ids, None, 0),
+            Prepared::Export(layout, items) => (tokenized.input_ids, Some(layout), items),
+            Prepared::Import(prompt_ids) => (prompt_ids, None, 0),
         };
         let params = req.sampling_params.unwrap_or_default();
         let rendezvous = req
@@ -437,6 +437,7 @@ impl SglangScheduler for MockScheduler {
                 named_score_ids: req.token_ids_logprob.clone(),
                 pin: req.data_parallel_rank,
                 rendezvous,
+                encode_items,
                 media: Box::new(media),
                 asked,
             })
@@ -730,8 +731,9 @@ fn adapter(args: Option<&prost_types::Struct>, selector: &str) -> Result<(), Sta
 enum Prepared {
     /// No prepared control: an ordinary request.
     None,
-    /// A prefill worker's: the layout it answers before any frame.
-    Export(Vec<u8>),
+    /// A prefill worker's: the layout it answers before any frame, and the
+    /// media items its control counts, whose embeddings its encoder sends.
+    Export(Vec<u8>, usize),
     /// A decode worker's: the prompt ids its layout carries.
     Import(Vec<u32>),
 }
@@ -863,13 +865,15 @@ fn prepared(role: Option<Role>, req: &sg::GenerateRequest) -> Result<Prepared, S
                 .as_ref()
                 .map(|tokenized| tokenized.input_ids.clone())
                 .unwrap_or_default();
+            let media = usize::try_from(control.image_count.saturating_add(control.video_count))
+                .unwrap_or(usize::MAX);
             let layout = epd::PreparedDecodeInput {
                 version: control.version,
                 binding: control.binding,
                 unpadded_ids,
                 ..Default::default()
             };
-            Ok(Prepared::Export(layout.encode_to_vec()))
+            Ok(Prepared::Export(layout.encode_to_vec(), media))
         }
         Role::Decode => {
             if req.prepared_input.is_empty() {
@@ -919,7 +923,7 @@ fn prepared(role: Option<Role>, req: &sg::GenerateRequest) -> Result<Prepared, S
 pub(super) fn recorded_prompt(request: sg::GenerateRequest) -> Vec<u32> {
     match prepared(Some(Role::Decode), &request) {
         Ok(Prepared::Import(prompt_ids)) => prompt_ids,
-        Ok(Prepared::None | Prepared::Export(_)) | Err(_) => request
+        Ok(Prepared::None | Prepared::Export(..)) | Err(_) => request
             .tokenized
             .map(|tokenized| tokenized.input_ids)
             .unwrap_or_default(),
@@ -2300,6 +2304,38 @@ mod tests {
         prepared_start(id, "127.0.0.1:9000").encode_to_vec()
     }
 
+    /// A prefill worker given `--encode-ms-per-item` holds a prepared request
+    /// whose control counts an image that long before its layout, as the
+    /// engine's prefill waits on the embedding its encoder sends; a request
+    /// with no control answers at once.
+    #[tokio::test]
+    async fn a_prepared_prefill_answers_behind_the_encode_of_its_media() {
+        use std::time::Duration;
+
+        let (prefill, _stop) = MockScheduler::for_tests(
+            Config {
+                role: Some(Role::Prefill),
+                grpc_wire: SchedulerWire::Sglang,
+                bootstrap_base_port: Some(8998),
+                encode_ms_per_item: 60_000,
+                ..Config::default()
+            },
+            65_478,
+        );
+        let mut start = disaggregated(request("sw-ew1-p", &[1, 2, 3], false), 8998);
+        start.prepared_control = prepared_control("sw-ew1");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), read_frames(&prefill, start))
+                .await
+                .is_err(),
+            "the image of the control holds the layout one encode long"
+        );
+        let plain = disaggregated(request("sw-ew2-p", &[1, 2, 3], false), 8998);
+        tokio::time::timeout(Duration::from_secs(10), read_frames(&prefill, plain))
+            .await
+            .expect("a request with no control is not held");
+    }
+
     /// On the prepared-input road a prefill worker answers its layout before
     /// any frame and a decode worker takes its prompt from that layout (a
     /// gateway clears the decode request's input ids); a decode request with
@@ -2374,7 +2410,7 @@ mod tests {
             .ok()
             .and_then(|taken| match taken {
                 Prepared::Import(prompt_ids) => Some(prompt_ids),
-                Prepared::None | Prepared::Export(_) => None,
+                Prepared::None | Prepared::Export(..) => None,
             });
         assert_eq!(
             taken.as_deref(),
@@ -2779,7 +2815,7 @@ mod tests {
         assert!(
             matches!(
                 prepared(Some(Role::Prefill), &whole),
-                Ok(Prepared::Export(_))
+                Ok(Prepared::Export(..))
             ),
             "the request with none of them is taken"
         );
