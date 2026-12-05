@@ -239,6 +239,28 @@ async fn a_slow_but_moving_body_is_served() {
     assert_eq!(&body[..], b"xxxx");
 }
 
+/// The stall clock alone (the upload route's form): a body whose waits
+/// each stay under the stall timeout is served past the request timeout,
+/// and a body that stops is still ended at the stall timeout.
+#[tokio::test(start_paused = true)]
+async fn the_stall_clock_alone_serves_a_moving_body_past_the_request_timeout() {
+    let response = app(timeouts(5, 20).stall_only())
+        .oneshot(echo_request(trickle(30, Duration::from_secs(1))))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(body.len(), 30);
+
+    let stopped = Body::from_stream(stream::pending::<Result<Bytes, Infallible>>());
+    let response = app(timeouts(5, 20).stall_only())
+        .oneshot(echo_request(stopped))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(error_code(response).await, REQUEST_BODY_STALLED);
+}
+
 /// With the stall watchdog off (0), only the request timeout bounds the
 /// read.
 #[tokio::test(start_paused = true)]
