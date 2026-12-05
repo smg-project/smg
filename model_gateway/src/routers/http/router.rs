@@ -116,7 +116,8 @@ use crate::{
         },
         http::{
             request_body::{
-                serialize_request_body, serialize_request_body_preserving_fields, RequestBodyError,
+                ask_usage_frame, serialize_request_body, serialize_request_body_preserving_fields,
+                RequestBodyError,
             },
             request_stream::{CappedBodyStream, StreamProgress},
             stream_failure::{cause, head_success_recorded, RelaySource},
@@ -152,6 +153,10 @@ struct StreamRelayMode {
     /// read its request: a whole `/generate` answer is counted by it for
     /// its request's end ([`usage::read_whole`]).
     samples: Option<u32>,
+    /// Whether the route asked the stream's worker for its usage frame
+    /// ([`ask_usage_frame`]): the relay then keeps that frame from the
+    /// client, which did not ask for it.
+    keeps_frame: bool,
 }
 
 /// One dispatch attempt of a typed request: the inputs every stage of
@@ -1349,12 +1354,14 @@ impl Router {
         let headers_with_trace = with_trace_context_http(headers);
         let headers = Some(&*headers_with_trace);
 
-        let mode = Self::relay_mode_for_attempt(attempt);
+        let mut mode = Self::relay_mode_for_attempt(attempt);
         match Self::serialize_attempt_body(
             attempt,
             decision_adapter.as_ref(),
             worker.as_ref(),
             raw_body_len,
+            self.policy_registry.callers(),
+            &mut mode.keeps_frame,
         ) {
             Ok(body) => {
                 // Past this point dispatch needs only the serialized bytes;
@@ -1400,6 +1407,7 @@ impl Router {
             rechunk,
             usage: attempt.usage_target.cloned(),
             samples: Some(attempt.samples),
+            keeps_frame: false,
         }
     }
 
@@ -1407,18 +1415,25 @@ impl Router {
     /// worker takes one, the typed request with its backend fields kept on the
     /// routes whose extensions have no shared defaults, the typed request
     /// otherwise; a serialization or preparation failure is the 400 it was.
+    ///
+    /// Under a spec that limits tokens, a chat or completions stream's body
+    /// asks its worker for the usage frame ([`usage::asks_frame`]): its end
+    /// states the stream's tokens by it. `keeps_frame` is set where the
+    /// route wrote the ask, for a request that did not ask itself.
     fn serialize_attempt_body<T: serde::Serialize>(
         attempt: &TypedAttempt<'_, T>,
         decision_adapter: Option<&SglangDecisionAdapter>,
         worker: &dyn Worker,
         raw_body_len: Option<usize>,
+        callers: &Callers,
+        keeps_frame: &mut bool,
     ) -> Result<Bytes, Response> {
         let route = attempt.route;
         let canonical_model = attempt.canonical_model;
         attempt
             .lease
             .serialize_with(|view| {
-                if let Some(adapter) = decision_adapter {
+                let mut body = if let Some(adapter) = decision_adapter {
                     serialize_request_body(adapter.request(), canonical_model, worker, raw_body_len)
                 } else if matches!(route, "/v1/decisions" | "/v1/systemone") {
                     serialize_request_body_preserving_fields(
@@ -1429,7 +1444,12 @@ impl Router {
                     )
                 } else {
                     serialize_request_body(view.request, canonical_model, worker, raw_body_len)
+                }?;
+                if attempt.is_stream && usage::asks_frame(route, callers) {
+                    *keeps_frame =
+                        ask_usage_frame(&mut body).map_err(RequestBodyError::Serialize)?;
                 }
+                Ok(body)
             })
             .map_err(|failure| match failure {
                 RequestBodyError::Serialize(e) => error::bad_request(
@@ -2297,6 +2317,7 @@ impl Router {
             rechunk,
             usage,
             samples,
+            keeps_frame,
         } = mode;
         let status = res.status();
 
@@ -2332,11 +2353,15 @@ impl Router {
             // tenant's metrics, and the request's end under a spec that
             // limits tokens. The route makes the two readers' tests first,
             // on the handle it just made: a stream nobody reads builds no
-            // observer.
+            // observer. A stream whose usage frame the route asked for is
+            // scanned whoever reads: its observer keeps that frame from the
+            // client.
             let callers = self.policy_registry.callers();
-            let read = status.is_success() && (usage.is_some() || usage::end_takes(&end, callers));
+            let read = status.is_success()
+                && (keeps_frame || usage.is_some() || usage::end_takes(&end, callers));
+            let route = source.route();
             let usage = read
-                .then(|| StreamUsageObserver::for_readers(usage, source.route(), &end, callers))
+                .then(|| StreamUsageObserver::for_stream(usage, route, &end, callers, keeps_frame))
                 .flatten();
             let mut response = relay_streaming_body(
                 res.bytes_stream(),
@@ -2508,8 +2533,10 @@ impl Router {
                 is_stream,
                 rechunk: None,
                 usage,
-                // The request went unread: nobody knows its samples.
+                // The request went unread: nobody knows its samples, and
+                // nobody asked its worker for a usage frame.
                 samples: None,
+                keeps_frame: false,
             },
             source,
             load_guard,
@@ -4238,6 +4265,10 @@ mod realtime_sessions;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/router/realtime_under_controller.rs"]
 mod realtime_under_controller;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/router/usage_frame.rs"]
+pub(super) mod usage_frame;
 
 #[cfg(test)]
 mod tests {
@@ -8397,6 +8428,7 @@ mod tests {
                     rechunk: None,
                     usage: None,
                     samples: None,
+                    keeps_frame: false,
                 },
                 RelaySource::new("m", "/v1/chat/completions", Arc::clone(&worker)),
                 WorkerLoadGuard::with_key(Arc::clone(&worker), None),

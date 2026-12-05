@@ -13279,8 +13279,8 @@ mod tests {
     /// reserve's own number. A request whose route handed the limiter no
     /// cell states none, and under a spec with no such limit none does. A
     /// pair's decode answer keeps what its request stated, so the case
-    /// reads the size there. No spec that validates states such a limit in
-    /// an admission that is on yet, so the word is set by hand.
+    /// reads the size there. A spec sets the callers' word by an admission
+    /// that is on and states such a limit; the case sets it by hand.
     #[tokio::test]
     async fn a_grpc_request_states_its_bodys_size_under_a_limit_of_tokens_alone() {
         use crate::routers::common::{

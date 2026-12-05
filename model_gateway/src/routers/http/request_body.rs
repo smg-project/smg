@@ -162,6 +162,36 @@ fn append_last_field(
     Ok(true)
 }
 
+/// The member a stream's worker is asked for its usage frame by.
+const STREAM_OPTIONS: &str = "stream_options";
+
+/// Asks the worker of `body`, a streamed chat or completions request as
+/// its serialized object, for the stream's usage frame: the member
+/// `stream_options.include_usage` set to `true`. Answers whether the
+/// gateway wrote it: a request that asks for the frame itself is left.
+///
+/// A body that names no `stream_options` takes the member as its last
+/// field, in the buffer's own slack. Any other body is read by the raw
+/// editor, which rewrites that one member ([`RawBody::ask_usage_frame`]).
+pub(crate) fn ask_usage_frame(body: &mut Vec<u8>) -> serde_json::Result<bool> {
+    const LAST: &[u8] = br#","stream_options":{"include_usage":true}}"#;
+    let named = memchr::memmem::find(body, STREAM_OPTIONS.as_bytes()).is_some();
+    if !named && body.len() >= 3 && body.last() == Some(&b'}') {
+        body.pop();
+        body.extend_from_slice(LAST);
+        return Ok(true);
+    }
+    let asked = {
+        let mut raw = RawBody::parse(body)?;
+        if !raw.ask_usage_frame()? {
+            return Ok(false);
+        }
+        raw.to_bytes(Some(body.len() + LAST.len()))?
+    };
+    *body = asked;
+    Ok(true)
+}
+
 /// The `Value` pipeline, kept for bodies [`RawBody`] cannot parse and for a
 /// worker whose `prepare_request` is not the built-in DP-rank edit.
 fn value_request_body<T: Serialize>(
@@ -280,6 +310,25 @@ impl<'a> RawBody<'a> {
                 self.mutated = true;
             }
         }
+    }
+
+    /// Sets `stream_options.include_usage` to `true` where the request does
+    /// not ask for its stream's usage frame itself, and answers whether it
+    /// did so. The client's other stream options stay, but for
+    /// `continuous_usage_stats`: beside the frame the gateway asked for it
+    /// would put usage on every chunk, which that client did not read.
+    pub(crate) fn ask_usage_frame(&mut self) -> serde_json::Result<bool> {
+        let stated = self.get(STREAM_OPTIONS).map(RawValue::get);
+        let stated = stated.map(serde_json::from_str::<Option<serde_json::Map<String, _>>>);
+        let mut options = stated.transpose()?.flatten().unwrap_or_default();
+        let asks = |asked: &serde_json::Value| asked.as_bool() == Some(true);
+        if options.get("include_usage").is_some_and(asks) {
+            return Ok(false);
+        }
+        options.insert("include_usage".to_owned(), true.into());
+        options.remove("continuous_usage_stats");
+        self.insert(STREAM_OPTIONS, to_raw_value(&options)?);
+        Ok(true)
     }
 
     /// The wire bytes, into a buffer pre-sized from the incoming request

@@ -341,7 +341,9 @@ pub mod bench_support {
         /// ahead of the handle's move to the reader. The reader states what
         /// the scan reported. An empty handle asks for no scan, and so does
         /// a spec that limits no tokens. On a pair route that reader is the
-        /// decode's, and the prefill is told through its guard.
+        /// decode's, and the prefill is told through its guard. Where it
+        /// wrote the stream's body the route asked whether the worker is
+        /// asked for its usage frame: a stream so asked is scanned too.
         Streamed,
         /// The route keeps its answer past the guard and nobody reports:
         /// what [`Self::Answer`] is counted against.
@@ -441,14 +443,32 @@ pub mod bench_support {
     /// reported, so a request that owes no report of use runs no row of a
     /// scan, not the room for one. The bench passes no frame, so a scan
     /// states nothing here: the form counts the asking. The form's report
-    /// follows where it stood before a stream was scanned.
+    /// follows where it stood before a stream was scanned. `asked` is the
+    /// route's word that it asked the stream's worker for its usage frame
+    /// ([`asks_frame`]): such a stream is scanned whoever reads.
     #[inline(never)]
-    fn scanned(end: &RequestEnd, policies: &PolicyRegistry) {
+    fn scanned(end: &RequestEnd, policies: &PolicyRegistry, asked: bool) {
         let callers = policies.callers();
-        let scan = StreamUsageObserver::for_readers(None, black_box(USAGE_ROUTE), end, callers);
+        let route = black_box(USAGE_ROUTE);
+        let scan = StreamUsageObserver::for_stream(None, route, end, callers, asked);
         if let Some(scan) = &scan {
             scan.state(end);
         }
+    }
+
+    /// The test a route makes where it writes a request's body for its
+    /// worker. A request that streams asks the callers' word whether its
+    /// worker is asked for the usage frame ([`usage::asks_frame`]), and any
+    /// other pays the test of its stream word. The stream word and the
+    /// answer are each shown to an opaque reader: a route reads the first
+    /// of its request and keeps the second for the stream's relay. The
+    /// route is the bench's own, so its compare is settled at the build: a
+    /// route makes it under a spec that limits tokens alone. The bench
+    /// writes no body, so no worker is asked here: the form counts the
+    /// asking.
+    #[inline(always)]
+    fn asks_frame(streams: bool, policies: &PolicyRegistry) -> bool {
+        black_box(black_box(streams) && usage::asks_frame(USAGE_ROUTE, policies.callers()))
     }
 
     /// A whole answer read for its request's end, behind the route's tests
@@ -789,13 +809,17 @@ pub mod bench_support {
             }
             Ended::Streamed => {
                 let guard = worker.into_guard(key);
+                // The route's test where it wrote the stream's body: a
+                // stream whose worker it asked for the usage frame is
+                // scanned whoever reads.
+                let keeps = asks_frame(true, policies);
                 // The route makes the reader's test on the handle as it
                 // made it. The handle then moves to the relay, shown to an
                 // opaque reader as a route hands it to another task, and
                 // the relay reports.
                 let asked = RequestEnd::of(black_box(&guard));
-                if usage::end_takes(&asked, policies.callers()) {
-                    scanned(&asked, policies);
+                if keeps || usage::end_takes(&asked, policies.callers()) {
+                    scanned(&asked, policies, keeps);
                 }
                 let reader = black_box(asked);
                 reader.report(200, || true);
@@ -805,6 +829,9 @@ pub mod bench_support {
             Ended::Kept | Ended::Answer => {
                 let guard = worker.guard_keeping_end(key);
                 black_box(&guard);
+                // The route's test where it wrote the body: a request that
+                // does not stream pays the test of its stream word.
+                asks_frame(false, policies);
                 // One test tells the form from its control, as before: the
                 // form reads its whole answer behind the guard, then
                 // reports through the answer it keeps.
@@ -919,6 +946,9 @@ pub mod bench_support {
         black_box((&prefill, &decode_guard));
         match end {
             Ended::Answer => {
+                // The route's test where it built the sides: a pair that
+                // does not stream pays the test of its stream word.
+                asks_frame(false, policies);
                 prefill.end().report(200, || true);
                 // The decode's whole answer is read for its usage through
                 // the handle its report goes through. The route makes the
@@ -931,13 +961,16 @@ pub mod bench_support {
                 reader.report(200, || false);
             }
             Ended::Streamed => {
+                // The route's test where it built the sides: a decode it
+                // asked for the usage frame is scanned whoever reads.
+                let keeps = asks_frame(true, policies);
                 prefill.end().report(200, || true);
                 // The decode's reader: the route's test on the handle as it
                 // made it, then the handle's move to the relay, which
                 // reports.
                 let asked = RequestEnd::of(&decode_guard);
-                if usage::end_takes(&asked, policies.callers()) {
-                    scanned(&asked, policies);
+                if keeps || usage::end_takes(&asked, policies.callers()) {
+                    scanned(&asked, policies, keeps);
                 }
                 let reader = black_box(asked);
                 reader.report(200, || true);
