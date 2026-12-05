@@ -1437,10 +1437,13 @@ fn held_from_a_later_decode(request: &Request<'_>, items: &EncodeItems<'_>) -> b
 ///
 /// The encoders' list is asked under a document a line of which reads
 /// their pool
-/// ([`InForce::lines_encoders`](super::document::InForce::lines_encoders)).
-/// Under any other every request is asked over its pair's two lists, and
-/// no list of the encoders is asked: such a document pays one test of
-/// that word here.
+/// ([`InForce::lines_encoders`](super::document::InForce::lines_encoders)),
+/// for a request whose own model's lines may read it: its prefills' list
+/// says so in one byte ([`PoolMembers::may_gate_encoders`]). That road
+/// stands out of line ([`asked_with_encoders`]). Every other request is
+/// asked here over its pair's two lists, and no list of the encoders is
+/// asked for it: it pays the document's test, and under such a document
+/// that byte.
 ///
 /// The limits come first
 /// ([`admitted::charge`](super::admitted::charge)). The answer is the shed
@@ -1508,15 +1511,16 @@ fn asked_of_its_admission(
         return None;
     }
     let facts = &request.facts;
-    // The encoders' list, under a document a line of which reads their
-    // pool. Under any other no list of theirs is asked.
+    // Whether a line of the document reads the encoders' pool. Under a
+    // document with none no list of theirs is asked.
     let lined = own.document.lines_encoders;
-    let encoders = lined.then(|| own.members_of(lists.encoders));
-    let place = (facts.model, facts.phase);
     if left_to_its_pair(cx) {
         // The pair's own decision asks its two lists alone: the encoders'
-        // list is asked its word here, by the snapshot this request reads.
-        if let Some(encoders) = encoders {
+        // list is asked its word here, by the snapshot this request reads,
+        // where the lines of the request's own model may read their pool.
+        if lined && own.members_of(lists.pair.prefill).may_gate_encoders() {
+            let encoders = own.members_of(lists.encoders);
+            let place = (facts.model, facts.phase);
             super::admitted::encoders_asked_over(own, encoders, place, loads, now);
         }
         return None;
@@ -1529,28 +1533,60 @@ fn asked_of_its_admission(
             return None;
         }
     }
+    let pair = [prefill, decode];
+    // The encoders' road, where the lines of the request's own model may
+    // read their pool: its prefills' list says so, in one byte. A request
+    // whose lines read no such pool has no list of theirs asked, whatever
+    // another admission of the document writes.
+    if lined && prefill.may_gate_encoders() {
+        let item = !items.keys.is_empty();
+        let words = (late, asker);
+        return asked_with_encoders(own, lists, facts, (&pair, item), loads, words, now);
+    }
     // Each ask hands its asker's word, which bears no ticket: this road
     // issues none.
-    match encoders {
-        // The third list is the encoders': a line reads their pool, and
-        // the list is asked its word here as the pair's two are.
-        Some(encoders) if !items.keys.is_empty() => {
-            let three = [prefill, decode, encoders];
-            super::admitted::unleased(own, facts, &three, late, asker, loads, now)
-        }
-        // No item, so no encoder: their pool is off this request's road.
-        // Their list is asked its word, and the request is judged over its
-        // pair's two, as the placing call has three lists with no item. A
-        // document no line of which reads their pool has every request
-        // judged so, with no list of theirs asked.
-        asked => {
-            if let Some(encoders) = asked {
-                super::admitted::encoders_asked_over(own, encoders, place, loads, now);
-            }
-            let pair = [prefill, decode];
-            super::admitted::unleased(own, facts, &pair, late, asker, loads, now)
-        }
+    super::admitted::unleased(own, facts, &pair, late, asker, loads, now)
+}
+
+/// The encoders' road of an encode request's ask
+/// ([`asked_of_its_admission`]): the request's own model's lines may read
+/// the encoders' pool, so the encoders' list is asked its word. `pair` are
+/// the request's prefills and decodes, and `item` says that it states an
+/// item. `late` and `asker` are the ask's own two words of the request,
+/// handed on as they stand.
+///
+/// A request with an item is asked over its three lists: the third is the
+/// encoders', and it is asked its word as the pair's two are. One with no
+/// item needs no encoder, so their pool is off its road. Their list is
+/// asked its word, and the request is asked over its pair's two lists, as
+/// the placing call has three lists with no item.
+///
+/// Out of line, so that a request that reads no line of the encoders pays
+/// the document's test, and under a document that writes such a line the
+/// list's byte, and no more. In the ask's own body behind those two tests,
+/// this road cost such a request 8 instructions, counted with Callgrind.
+/// A request whose lines read the encoders' pool pays for the call.
+#[inline(never)]
+fn asked_with_encoders(
+    own: Loaded<'_, '_>,
+    lists: &EncodeLists<'_>,
+    facts: &RequestFacts<'_>,
+    (pair, item): (&[&PoolMembers; 2], bool),
+    loads: Option<&Arc<LoadSnapshot>>,
+    (late, asker): (
+        Option<&super::place::Made<'_, '_>>,
+        Option<&super::hold::Asker>,
+    ),
+    now: Instant,
+) -> Option<Decision> {
+    let encoders = own.members_of(lists.encoders);
+    if item {
+        let three = [pair[0], pair[1], encoders];
+        return super::admitted::unleased(own, facts, &three, late, asker, loads, now);
     }
+    let place = (facts.model, facts.phase);
+    super::admitted::encoders_asked_over(own, encoders, place, loads, now);
+    super::admitted::unleased(own, facts, pair, late, asker, loads, now)
 }
 
 /// One decision of an encode request by `own`, the engine of a gateway's

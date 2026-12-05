@@ -55,15 +55,18 @@
 //! **The encoders' list.** A line of the plan `epd` may read the encoders'
 //! pool. Under a document that writes such a line, a request that lends
 //! three lists has the third asked its word too, once a list, with an
-//! item or with none: an encode request's ask hands the judge its three
-//! lists, and the placing call asks the third ahead of the pair's road
-//! for three lists with no item ([`encoders_asked`]). A request with an
-//! item that its encode lists leave to its pair has the third asked at
-//! that entry ([`encoders_asked_over`]). So has an encode request with no
-//! item at an entry of its own: it is judged over its pair's two lists,
-//! as by the placing call. A host's own maker that lends a pair's two
-//! lists asks no encoders' list. Under a document that writes no such
-//! line no list of the encoders is asked
+//! item or with none, where the lines of its own model may read that
+//! pool. Its prefills' list says so in one byte
+//! ([`PoolMembers::may_gate_encoders`]), which is of the list's first
+//! model, as the list's lines are. An encode request's ask hands the
+//! judge its three lists, and the placing call asks the third ahead of
+//! the pair's road for three lists with no item ([`encoders_asked`]). A
+//! request with an item that its encode lists leave to its pair has the
+//! third asked at that entry ([`encoders_asked_over`]). So has an encode
+//! request with no item at an entry of its own: it is judged over its
+//! pair's two lists, as by the placing call. A host's own maker that
+//! lends a pair's two lists asks no encoders' list. Under a document that
+//! writes no such line no list of the encoders is asked
 //! ([`InForce::lines_encoders`](super::document::InForce::lines_encoders)).
 //!
 //! **What restates the lines.** Each load snapshot the engine's task takes
@@ -79,7 +82,10 @@
 //! [`Admitted::staffed`]: crate::engine::framework::admission::Admitted::staffed
 //! [`Engine::admit`]: crate::engine::Engine::admit
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{atomic::Ordering::Relaxed, Arc},
+    time::Instant,
+};
 
 use smg_worker::load::state::LoadSnapshot;
 
@@ -167,24 +173,91 @@ impl PoolMembers {
         now: Instant,
     ) -> Option<(&Arc<Lines>, bool)> {
         let find = || {
-            let spec = &own.document.spec;
-            let engine = spec.engine();
-            let admitted = engine.admitted()?;
-            let (admission, every, labels) = engine.admission_for(model, phase)?;
-            let lines = admitted.lines(admission, model)?;
-            let records = self.records(spec, &own.clock);
-            // Under bindings that hold their workers to labels the pool is
-            // the list's own cut for their mask.
-            let cut = records.carrying(labels);
-            let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
-            admitted.staffed(&lines, pool, list, loads, &own.clock, now);
-            Some((lines, every))
+            let found = self.lines_found(own, (model, phase), pool, loads, now);
+            // What an encode request reads off its prefills' list.
+            self.keep_encoders_line(&found);
+            found
         };
         let (named, word) = self.lines.get(pool)?.get_or_init(|| (model.into(), find()));
         let (lines, every) = word.as_ref().filter(|_| **named == *model)?;
         Some((lines, *every))
     }
+
+    /// A list's first ask of its lines in the pool `pool` ([`Self::lines`]):
+    /// the lines of the admission that the bindings of `model` at `phase`
+    /// name, with the list's workers entered in that pool. A function of
+    /// its own, so that the ask's own road builds nothing more for the
+    /// byte the first ask keeps ([`Self::keep_encoders_line`]): with that
+    /// call in the first ask's closure, a judge paid 2 or 3 instructions
+    /// more, counted with Callgrind.
+    fn lines_found(
+        &self,
+        own: Loaded<'_, '_>,
+        (model, phase): (&str, Phase),
+        pool: usize,
+        loads: Option<&LoadSnapshot>,
+        now: Instant,
+    ) -> LinesWord {
+        let spec = &own.document.spec;
+        let engine = spec.engine();
+        let admitted = engine.admitted()?;
+        let (admission, every, labels) = engine.admission_for(model, phase)?;
+        let lines = admitted.lines(admission, model)?;
+        let records = self.records(spec, &own.clock);
+        // Under bindings that hold their workers to labels the pool is
+        // the list's own cut for their mask.
+        let cut = records.carrying(labels);
+        let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
+        admitted.staffed(&lines, pool, list, loads, &own.clock, now);
+        Some((lines, every))
+    }
+
+    /// Whether an encode request over this list, its prefills', may read
+    /// a line of the encoders: the list was not asked yet, or its model's
+    /// lines read the encoders' pool. Such a request has its encoders'
+    /// list asked its word. Where the answer is no, no line the request
+    /// reads counts an encoder, and that list is not asked: the request
+    /// pays this one byte.
+    ///
+    /// The byte is of the list's first model, as the list's lines are
+    /// ([`Self::lines`]): a gateway's list is one model's. A request of
+    /// another model over the list reads no lines off it, and reads the
+    /// first model's byte.
+    pub(super) fn may_gate_encoders(&self) -> bool {
+        self.encoders_line.load(Relaxed) != UNLINED
+    }
+
+    /// Keeps, for [`Self::may_gate_encoders`], whether the lines `found`
+    /// at a first ask of the list read the encoders' pool. A yes stands
+    /// for good, since one list may stand in two pools and be asked first
+    /// in each. A no is kept where no ask kept anything yet. Out of line
+    /// and cold: a list's first ask in a pool alone runs it.
+    #[cold]
+    #[inline(never)]
+    fn keep_encoders_line(&self, found: &LinesWord) {
+        let lined = found
+            .as_ref()
+            .is_some_and(|(lines, _)| lines.reads_encoders());
+        if lined {
+            self.encoders_line.store(LINED, Relaxed);
+        } else {
+            let _first = self
+                .encoders_line
+                .compare_exchange(UNASKED, UNLINED, Relaxed, Relaxed);
+        }
+    }
 }
+
+/// A list's word of the encoders' line ahead of its first ask
+/// ([`PoolMembers::may_gate_encoders`]): nothing was found yet, and a
+/// request over the list has its encoders' list asked.
+pub(super) const UNASKED: u8 = 0;
+/// The word a first ask keeps: the lines of the list's first model read
+/// the encoders' pool.
+const LINED: u8 = 1;
+/// The other word: the list's first model has no lines, or none of them
+/// reads the encoders' pool.
+const UNLINED: u8 = 2;
 
 /// Judges the request `facts` state against its admission's lines, ahead
 /// of its decision: `pools` are the lists of its plan's pools, a single

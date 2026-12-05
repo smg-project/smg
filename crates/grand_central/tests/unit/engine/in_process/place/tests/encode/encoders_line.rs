@@ -3,7 +3,7 @@
 //! report, and every request of the bands its admission holds reads it,
 //! with an item or with none. No request books on it, and an item adds no
 //! part. A request that lends three lists has the encoders' list asked,
-//! once a list.
+//! once a list, where its own lines may read their pool.
 
 use std::collections::HashMap;
 
@@ -15,7 +15,10 @@ use super::{
     *,
 };
 use crate::{
-    engine::in_process::task::tests::{monitor, settle},
+    engine::{
+        framework::admission::Lines,
+        in_process::task::tests::{monitor, settle},
+    },
     tracking::lease::Side,
 };
 
@@ -50,6 +53,26 @@ fn gated() -> Value {
 fn gating() -> &'static InProcess {
     let mut document = by_turns();
     document.view.max_report_age_ms = Some(15_000);
+    admitting(document, gated())
+}
+
+/// [`gating`]'s admission under another model's name. A copy of the stock
+/// binding, and of each profile it names, stands ahead of the stock one
+/// under the model `model-b` and names the admission. The stock binding
+/// names none: no line that a request of the rig's model reads counts an
+/// encoder.
+fn gating_another_model() -> &'static InProcess {
+    let mut document = by_turns();
+    document.view.max_report_age_ms = Some(15_000);
+    let mut other = document.bindings[0].clone();
+    "model-b".clone_into(&mut other.matcher.model);
+    for (side, live) in &mut other.profiles {
+        let copy = format!("{side}-of-model-b");
+        let profile = document.profiles[&*live].clone();
+        document.profiles.insert(copy.clone(), profile);
+        *live = copy;
+    }
+    document.bindings.insert(0, other);
     admitting(document, gated())
 }
 
@@ -200,4 +223,29 @@ fn a_model_with_no_encoder_keeps_its_encoders_line_crossed() {
         "the empty pool is of its road: it passes to the decision that sheds it"
     );
     drop((bare, listed));
+}
+
+/// Three lists with no item ask no encoders' list where the request's own
+/// lines read no pool of theirs, whatever another admission of the
+/// document writes. The prefills' list says so from its first request on,
+/// which asks the encoders' list still. Behind it a new list of the
+/// encoders is asked nothing.
+#[test]
+fn a_request_that_reads_no_line_of_the_encoders_asks_no_list_of_theirs() {
+    let engine = gating_another_model();
+    let mut three = Three::of([2, 2, 2], |_, _| false);
+    let said: Said<'_> = (&[PLAIN; 2], &[1; 2]);
+    let asked = |three: &Three| {
+        let own = engine.loaded();
+        let encoders = own.members_of(three.published[2].lent());
+        encoders.lines[Lines::ENCODERS].get().is_some()
+    };
+    drop(sent(engine, &three, said, None).expect("a placement"));
+    assert!(asked(&three), "a list's first request asks");
+
+    let encoders = Arc::clone(&three.workers[2]);
+    three.published[2] = PublishedList::with_facts(encoders, |_| FixedFacts::default());
+    assert!(!asked(&three), "a new list of the encoders");
+    drop(sent(engine, &three, said, None).expect("a placement"));
+    assert!(!asked(&three), "no line of the request reads their pool");
 }

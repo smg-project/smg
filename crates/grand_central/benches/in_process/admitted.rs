@@ -40,6 +40,12 @@
 //! writes no line of the encoders, and the cell counts what such a
 //! document pays.
 //!
+//! `--admission elsewhere-encoders`: `elsewhere`'s run, and the other
+//! model's admission keeps the third line too. The cell counts a request
+//! that reads no line of the encoders under a document that writes one.
+//! A single request's cell has no encoders: under this word its run is
+//! `elsewhere`'s own.
+//!
 //! `--admission enforced-issue` and `enforced-turn` time a ticket. The
 //! admission holds band 0 under `enforce` by one line that a single
 //! request fills: its limit is a request and a half, so the line is never
@@ -249,8 +255,10 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         };
         let mut lines: Vec<_> = pools.iter().map(line).collect();
         // Under `elsewhere` no request of the run is the admission's: its
-        // document writes no line of the encoders, as before one was taken.
-        gated = binding.profiles.contains_key("encode") && !run.elsewhere;
+        // document writes no line of the encoders, but for the word that
+        // asks for one.
+        let lined = !run.elsewhere || run.elsewhere_encoders;
+        gated = binding.profiles.contains_key("encode") && lined;
         if gated {
             lines.push(r#"{"pool":"encode","used":{"load.queued":1},"capacity":1e9}"#.to_owned());
         }
@@ -400,6 +408,7 @@ pub(super) fn word(run: &Run) -> String {
         Some(true) if run.enforced => " admission=enforced",
         Some(true) if run.shared => " admission=shared",
         Some(true) => " admission=held",
+        Some(false) if run.elsewhere_encoders => " admission=elsewhere-encoders",
         Some(false) if run.elsewhere => " admission=elsewhere",
         Some(false) if run.enforced => " admission=enforced-unheld",
         Some(false) if run.shared => " admission=shared-unheld",

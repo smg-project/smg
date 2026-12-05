@@ -846,6 +846,11 @@ impl Lines {
         self.bands.0 <= priority && priority <= self.bands.1
     }
 
+    /// Whether a line reads the encoders' pool ([`Self::ENCODERS`]).
+    pub(crate) fn reads_encoders(&self) -> bool {
+        self.rules.iter().any(|rule| rule.pool == Self::ENCODERS)
+    }
+
     /// Counts `judged` for a request of the band `priority`: the answer
     /// its admission's step gave it.
     pub(crate) fn count(&self, priority: i32, judged: Judged) {
@@ -1219,7 +1224,8 @@ impl Admitted {
 
     /// Whether a line of an admission reads the encoders' pool
     /// ([`Lines::ENCODERS`]): a request that lends three lists then has
-    /// its encoders' list asked its word.
+    /// its encoders' list asked its word, where the lines of its own
+    /// model read that pool ([`Lines::reads_encoders`]).
     pub(crate) fn reads_encoders(&self) -> bool {
         let mut rules = self.admissions.iter().flat_map(|of| &*of.rules);
         rules.any(|rule| rule.pool == Lines::ENCODERS)

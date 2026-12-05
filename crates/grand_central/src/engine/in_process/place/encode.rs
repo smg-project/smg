@@ -553,18 +553,22 @@ pub(super) fn three<'a>(
 /// Three lists with no item under a document a line of which reads the
 /// encoders' pool: the encoders' list is asked its word
 /// ([`admitted::encoders_asked`](super::super::admitted::encoders_asked)),
-/// and the lists are then placed as their pair. Out of line: with the ask
-/// in its own body, [`three`] paid 8 instructions more a request with an
-/// item under a document that turns no admission on, counted with
-/// Callgrind. A document with no such line now pays one test of its own
-/// word on the road of three lists with no item, and nothing on the other.
+/// and the lists are then placed as their pair. The list is asked where
+/// the lines of the request's own model may read that pool, as its
+/// prefills' list says. Out of line: with the ask in its own body,
+/// [`three`] paid 8 instructions more a request with an item under a
+/// document that turns no admission on, counted with Callgrind. A
+/// document with no such line now pays one test of its own word on the
+/// road of three lists with no item, and nothing on the other.
 #[inline(never)]
 fn asked_then_paired<'a>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
     lists: &EncodeLists<'_>,
 ) -> Result<Placement<'a>, Unplaced> {
-    let encoders = engine.members_of(lists.encoders);
-    super::super::admitted::encoders_asked(engine, encoders, request.model);
+    if engine.members_of(lists.pair.prefill).may_gate_encoders() {
+        let encoders = engine.members_of(lists.encoders);
+        super::super::admitted::encoders_asked(engine, encoders, request.model);
+    }
     pair::place(engine, request, &lists.pair, &mut Call::default())
 }

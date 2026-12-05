@@ -9535,14 +9535,15 @@ impl Engine {
     /// document, which keeps no sample. The lines take two things of a
     /// lease: its dispatch, by its worker and its size, and the end of what
     /// a request they judged booked ([`Self::credit_admitted`]). A single
-    /// request whose binding names no admission books nothing. So the
-    /// place one pick decides for it holds no lease where the engine's own
-    /// call asked: its placement owes its send, and that send is counted
-    /// to each tally and then to the lines by its worker, as a dispatch is
+    /// request whose binding names no admission books nothing, and neither
+    /// does one whose admission states limits alone. So the place one pick
+    /// decides for it holds no lease where the engine's own call asked:
+    /// its placement owes its send, and that send is counted to each tally
+    /// and then to the lines by its worker, as a dispatch is
     /// ([`Self::sent`]). A request that call decides with none made holds
     /// no lease either, by the same send: the binding of such a place
     /// names no admission. A request that call made keeps its lease beside
-    /// an admission, as a request whose binding names one does.
+    /// an admission, as a request whose admission states a line does.
     #[cfg(feature = "in-process")]
     pub(crate) fn owes_sends_unadmitted(&self) -> bool {
         !self.sent_credits.is_empty()

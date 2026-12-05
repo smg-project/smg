@@ -148,14 +148,15 @@ pub(in crate::engine) struct InForce {
     /// ([`Engine::owes_sends_unadmitted`](crate::engine::Engine::owes_sends_unadmitted)),
     /// read once, here: a count of sends, with those lines where a binding
     /// turns an admission on, is all that takes a word of a lease, and the
-    /// document keeps no sample. The place one pick decides, which is no
-    /// place of a binding that names an admission, then holds no lease
-    /// where the engine's own call asked, and its placement owes its send
-    /// ([`Loaded::placed_or`]). Neither does a request that call decides
+    /// document keeps no sample. The place one pick decides then holds no
+    /// lease where the engine's own call asked, and its placement owes its
+    /// send ([`Loaded::placed_or`]). Its binding names no admission, or one
+    /// of limits alone, whose charge the pick is made behind
+    /// ([`Self::notes_charged`]). Neither does a request that call decides
     /// with none made ([`super::single::issued_bare`]): no binding that
-    /// names an admission has such a place either. The send is counted to
-    /// the lines by its worker, as a lease's dispatch is. A request that
-    /// call made keeps its lease beside an admission.
+    /// names an admission has such a place. The send is counted to the
+    /// lines by its worker, as a lease's dispatch is. A request that call
+    /// made keeps its lease beside an admission.
     pub(super) owes_sends_unadmitted: bool,
     /// What the one call for a request asks first for a single request over
     /// a list ([`SingleFirst`]), read once, here: that call tests this word
@@ -227,9 +228,11 @@ pub(in crate::engine) struct InForce {
     /// of the crate's own pickers that pick among a part of a list
     /// ([`Engine::picks_labelled`](crate::engine::Engine::picks_labelled)),
     /// and a document that takes no word on a lease and keeps no sample
-    /// ([`Self::leases_or_samples`]), as a pick leaves no record. Read
-    /// once, here: under any other document a request made pays one test
-    /// of this word.
+    /// ([`Self::leases_or_samples`]), as a pick leaves no record. A
+    /// labelled place whose request is charged ahead of its pick sets the
+    /// word too ([`Self::charges_labelled`]): its pick is asked behind
+    /// this one's `None`. Read once, here: under any other document a
+    /// request made pays one test of this word.
     pub(super) picks_labelled: bool,
     /// Whether one pick decides a charged place of the document for a
     /// request the engine's own call states
@@ -244,6 +247,20 @@ pub(in crate::engine) struct InForce {
     /// request whose list's word names such a place, and no other request
     /// pays for it.
     pub(super) picks_charged: bool,
+    /// [`Self::picks_charged`] under a document that takes a word on a
+    /// lease and keeps no sample: whether one pick decides a charged place
+    /// of it all the same. The pass then answers the pick as it answers a
+    /// pick of no limit there: the place where the session table or a
+    /// count of sends alone takes the word, and else the pick noted with
+    /// its lease ([`single::noted`](super::single::noted)). Under a
+    /// document that keeps a sample the charged request is made, as
+    /// before. So it is where the call asks first for a place that owes
+    /// its send ([`SingleFirst::Owing`]): the decision behind a list's
+    /// word that names no pick asks its pass none. Read once, here: the
+    /// decision's pass reads it behind [`Self::picks_charged`], for a
+    /// request whose list's word names such a place, and no other request
+    /// pays for it.
+    pub(super) notes_charged: bool,
     /// Whether a labelled place of the document is charged ahead of its
     /// pick ([`Engine::charges_labelled`](crate::engine::Engine::charges_labelled)),
     /// under a document that takes no word on a lease and keeps no sample.
@@ -345,12 +362,15 @@ pub(in crate::engine) struct InForce {
     /// admissions state none runs this test alone.
     pub(super) charges: bool,
     /// Whether a line of an admission of the document that is on reads
-    /// the encoders' pool, read once, here: a request that lends three
+    /// the encoders' pool, read once, here. A request that lends three
     /// lists then has the third asked its word
-    /// ([`super::admitted::encoders_asked`]). A decision reads it behind
-    /// its test of [`Self::admits`]. A document whose admissions write no
-    /// such line asks no encoders' list: its encode requests are judged
-    /// over their pair's two lists, and pay this test alone.
+    /// ([`super::admitted::encoders_asked`]) where the lines of its own
+    /// model may read that pool, as its prefills' list says
+    /// ([`PoolMembers::may_gate_encoders`](super::PoolMembers::may_gate_encoders)).
+    /// A decision reads it behind its test of [`Self::admits`]. A
+    /// document whose admissions write no such line asks no encoders'
+    /// list: its encode requests are judged over their pair's two lists,
+    /// and pay this test alone.
     pub(super) lines_encoders: bool,
     /// Whether the first ask of the engine's own call may be answered the
     /// rows a rank left in front, however few ([`super::single::decide`]):
@@ -672,6 +692,7 @@ impl InForce {
             holds_labels,
             picks_labelled: !leases_or_samples && engine.picks_labelled(),
             picks_charged: !leases_or_samples && engine.picks_charged(),
+            notes_charged: leases_or_samples && !samples && engine.picks_charged(),
             charges_labelled: !leases_or_samples && engine.charges_labelled(),
             draws_charged: single_first == SingleFirst::Drawn && engine.draws_charged(),
             asks_ahead: needs.signal_cells || holds_labels || admits,

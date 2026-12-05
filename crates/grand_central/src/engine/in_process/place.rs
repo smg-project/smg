@@ -3314,7 +3314,8 @@ const ASKS: usize = 3;
 /// the word is clear there.
 ///
 /// A charged pick that kept nobody sets it too ([`behind_pick`],
-/// [`charged_then`]): the decision behind that pick charges nothing more
+/// [`charged_then`]), and so does one that the pass could not note
+/// ([`unnoted`]): the decision behind that pick charges nothing more
 /// ([`first_ask`]). So that decision is not read as its call's first, and
 /// it names four targets where a first ask may be named fewer
 /// ([`Made::reads_first_target_alone`]).
@@ -3502,10 +3503,11 @@ pub(super) struct Call {
 /// states no ticket. A ticket handed back is the hold's to take at its
 /// turn, so its request is asked as every ticket's is.
 ///
-/// Nor is the decision behind a charged pick that kept nobody, whose road
-/// set the call's word ([`behind_pick`], [`charged_then`]): its request
-/// was charged ahead of that pick, at a place whose admission states no
-/// line to judge it against.
+/// Nor is the decision behind a charged pick that kept nobody, or that
+/// the pass could not note, whose road set the call's word
+/// ([`behind_pick`], [`charged_then`], [`unnoted`]): its request was
+/// charged ahead of that pick, at a place whose admission states no line
+/// to judge it against.
 pub(super) fn first_ask(late: Option<&Made<'_, '_>>) -> bool {
     let again = |call: &Call| call.spent.get() & ASKED_AGAIN != 0;
     let stated = |request: &PlaceRequest<'_>| request.asked_again && request.ticket.is_none();
@@ -3791,9 +3793,11 @@ fn owing_ahead<'a>(
 /// No charge stands ahead of this decision, as one stands behind a pick
 /// ([`charged_ahead`]). The document's counts of sends take a lease's
 /// dispatch, and under a lease's event no place is charged ahead of its
-/// pick
-/// ([`InForce::picks_charged`](super::document::InForce::picks_charged)):
-/// the decision charges its own request.
+/// pick here
+/// ([`InForce::picks_charged`](super::document::InForce::picks_charged)).
+/// A charged place's pick stands inside a decision's pass there
+/// ([`InForce::notes_charged`](super::document::InForce::notes_charged)),
+/// and this decision asks its pass no pick: it charges its own request.
 ///
 /// Out of line, behind [`owing_ahead`].
 #[inline(never)]
@@ -4034,6 +4038,11 @@ fn behind_pick<'a>(
 /// whole decision charges nothing more. Or it carries a ticket, or no
 /// call made it: nothing was charged.
 ///
+/// Under a document that takes a word on a lease and keeps no sample
+/// ([`InForce::notes_charged`](super::document::InForce::notes_charged))
+/// the pass asks it too, and answers the pick as it answers a pick of no
+/// limit there: its place, or the pick noted with its lease.
+///
 /// Out of line and cold: a request of any other place runs none of it.
 #[cold]
 #[inline(never)]
@@ -4054,10 +4063,12 @@ pub(super) fn charged_made(
 
 /// [`charged_made`] at a labelled place under a limit: the charge, and
 /// then the pick among the workers that carry the binding's labels, by
-/// the labelled pick's own body ([`single::labelled`](super::single::labelled)).
+/// the labelled pick's own body
+/// ([`single::labelled_charged`](super::single::labelled_charged)).
 /// The decision's pass asks it behind a labelled pick that named nobody,
 /// under a document that names such a place, and the list's word of such
-/// a place says whether this is one.
+/// a place says whether this is one. The word is read once: the pick
+/// takes it from here.
 ///
 /// `None` charges nothing where the word names no such place, and for a
 /// request that states a wire a worker of the list is not dialed on: the
@@ -4076,10 +4087,9 @@ pub(super) fn labelled_made(
     if !plain.wires.is_empty() && !plain.wires.contains(members.wires()) {
         return None;
     }
-    let model = made.request.model;
-    members.labelled_charged(&engine.document.spec, model)?;
+    let word = members.labelled_charged(&engine.document.spec, made.request.model)?;
     charged_then(engine, made, whole, || {
-        super::single::labelled::<true>(engine, model, plain, members)
+        super::single::labelled_charged(engine, word, members)
     })
 }
 
@@ -4110,6 +4120,24 @@ fn charged_then(
         call.spent.set(call.spent.get() | ASKED_AGAIN);
     }
     pick.map(Some)
+}
+
+/// A charged pick that the pass could not note ([`Loaded::placed_or`]):
+/// the list holds no worker at the place picked, and the request is made.
+/// It was charged ahead of the pick ([`charged_made`]), so its call is
+/// marked as one that asked again ([`ASKED_AGAIN`]), as behind a charged
+/// pick that kept nobody: the whole decision charges nothing more. The
+/// list's word says whether the place is a charged one, and a pick of any
+/// other place marks nothing.
+///
+/// Out of line and cold: a pick that is noted runs none of it.
+#[cold]
+#[inline(never)]
+pub(super) fn unnoted(engine: Loaded<'_, '_>, made: &Made<'_, '_>, members: &super::PoolMembers) {
+    let word = members.alone(&engine.document.spec, made.request.model);
+    if let (Some((_, AloneAsks::Charged)), Some(call)) = (word, made.of_call) {
+        call.spent.set(call.spent.get() | ASKED_AGAIN);
+    }
 }
 
 /// What [`charged_ahead`] answers of a call's plain request.
