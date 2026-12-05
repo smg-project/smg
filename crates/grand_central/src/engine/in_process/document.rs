@@ -1706,18 +1706,33 @@ impl InProcess {
     /// build such a stage. A stage built again under another name is no
     /// such stage: the validation refuses its document.
     ///
-    /// A count of sends stands where a profile that reads it is kept,
-    /// whichever of its other readers changed, left or came. A profile
-    /// built new beside it reads the same count. A count none of whose
-    /// readers is kept is built new and takes over what the standing
-    /// counts hold: how is the count's own rule
-    /// ([`Engine::succeed`](crate::engine::Engine::succeed)). Every other
-    /// stage starts empty, a registered one too.
+    /// A count of sends stands where the standing document holds one
+    /// under its settings: whichever of its readers changed, left or
+    /// came, and where every profile is built anew. A profile built new
+    /// reads that count. A count under settings that no standing count
+    /// has is built new and takes a copy of what the standing counts
+    /// hold: how is the count's own rule
+    /// ([`Engine::succeed`](crate::engine::Engine::succeed)). One such
+    /// count takes no copy, where both documents state an admission's
+    /// line: a line's count under another report delay and no time
+    /// limit. It goes on with a standing count under no time limit that
+    /// counts each send whole: the one its line read, where the push
+    /// leaves that one behind or a count that no line reads keeps its
+    /// settings, else one that the push leaves behind. In the second
+    /// place the count that keeps those settings does not stand: it is
+    /// built new and takes a copy, and each profile that reads it is
+    /// built anew, though its name and text did not change. Where a
+    /// second line's count holds the count its line read, the line's
+    /// count takes a copy of that one, and is told each word that the
+    /// standing engine is told from the copy's read on. Every other
+    /// stage starts empty, a
+    /// registered one too.
     ///
     /// The keep stands between two documents validated over the stock
     /// table, or over one table of the host's own as it stood at both
     /// validations ([`StageRegistry`](crate::stages::StageRegistry)). A
-    /// host that builds its table anew for each document keeps nothing.
+    /// host that builds its table anew for each document keeps no stage:
+    /// its counts of sends go on.
     ///
     /// What a caller may rely on when the call returns: the stages built
     /// new have heard every worker that stands in the registry the
@@ -1809,7 +1824,14 @@ impl InProcess {
         // under an id that is gone.
         let new = next.spec.engine().hearing(|made| made == offered);
         for id in ids.as_deref().unwrap_or_default() {
-            self.told(&new, &Membership::Added(*id));
+            // A worker that stands is no change of membership: its join
+            // states no instant, so a count built new notes none of it. A
+            // row that count lays for the worker later stands behind the
+            // worker's true last change, which the take-over brings.
+            let joined = Membership::Added(*id);
+            self.hears(&new, &joined, |new, _| {
+                self.word_caught(|| new.membership_stages_at(&joined, &|| 0));
+            });
         }
         next.spec.engine().succeed(standing.spec.engine());
         if let Some(ids) = &ids {
@@ -1837,6 +1859,15 @@ impl InProcess {
         if number_first {
             self.applied.store(number, Ordering::Release);
         }
+        // The engine that stood took words while this call did its own
+        // work behind the take-over. Under a document that states a line
+        // the counts take over once more, the last step ahead of the
+        // store, and those built new hear the list again behind it
+        // ([`Engine::succeed_again`]). A count kept is the standing one
+        // itself: it heard each of those words.
+        let list = ids.as_deref().map(Membership::Snapshot);
+        let engine = next.spec.engine();
+        engine.succeed_again(standing.spec.engine(), list.as_ref());
         self.document.store(next);
         // The document first, its number second: an entry that reads the
         // new number finds the new document in the cell. Until the number

@@ -161,6 +161,18 @@ This holds there in this build:
   Where a host does not spawn it, a line that reads a `load.` name takes no report behind its list's first ask.
   A request of a held band soon counts as `would-hold` there, or waits out its ticket under `enforce`.
 
+- A line lets a send go where its request ends, and the request's placement tells that end.
+  A placement tells it by the outcome its host reports, and by its drop where its host reported none.
+
+- A host keeps a request's placement, or the load guard that holds it, until the request has ended.
+  A placement dropped at its send ends the send there, and the line then reads less than its workers hold.
+
+- A host that says no word of its request tells no end: its lines count each send until a report states it.
+  So does a line whose side's profile sets `sent_ttl_ms`: it counts each send to that limit, whatever its host tells.
+
+- A sessions rule can keep a pick from its profile (`rule_placed: untold`).
+  No end is told of such a pick: its line counts it until a report states it.
+
 - A worker list's lines are those of the model the list was first asked for.
   A request of another model over the same list is not judged.
 

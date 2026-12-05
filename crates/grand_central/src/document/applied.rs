@@ -516,8 +516,9 @@ impl AppliedSpec {
     /// decision runs under. So a kept stage reads what one built anew
     /// would.
     ///
-    /// The engine keeps nothing across two stage tables that may build
-    /// another stage under one name.
+    /// The engine keeps no stage across two stage tables that may build
+    /// another stage under one name. A count of sends goes on wherever
+    /// the standing engine holds one under its settings.
     ///
     /// The engine is asked whatever the two blocks say. A spec that keeps
     /// no profile still hands on a hearing: what a standing stage heard

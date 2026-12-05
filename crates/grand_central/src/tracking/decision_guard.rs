@@ -231,9 +231,9 @@ pub struct DecisionGuard<D: Deref<Target: DecisionEngine>> {
     /// a decode call, and was issued with its prefill otherwise.
     later: bool,
     /// Whether the document the decision was made under takes an end, for
-    /// a stage or for a limit of tokens, as the call that placed the
-    /// request stated it ([`Self::set_takes_end`]). `false` where no call
-    /// stated it.
+    /// a stage, a limit of tokens or a line's count of sends, as the call
+    /// that placed the request stated it ([`Self::set_takes_end`]).
+    /// `false` where no call stated it.
     #[cfg(feature = "in-process")]
     takes_end: bool,
     /// The three sizes the decode side's words state: the lease's own, and
@@ -680,9 +680,10 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     }
 
     /// States whether the document the decision was made under takes an
-    /// end: a stage of it does, or a limit of tokens. The call that places
-    /// a request states it of the document it decided under, and the split
-    /// of the placement reads it ([`Self::takes_end`]).
+    /// end: a stage of it does, a limit of tokens, or a count of sends
+    /// under a line. The call that places a request states it of the
+    /// document it decided under, and the split of the placement reads it
+    /// ([`Self::takes_end`]).
     #[cfg(feature = "in-process")]
     pub(crate) fn set_takes_end(&mut self, takes: bool) {
         self.takes_end = takes;

@@ -979,6 +979,20 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 
 - So a changed `sent_ttl_ms` applies from the next read.
 
+- One tally is the exception, where both specs state an admission's line: a line's tally under another `sent_report_delay_ms`.
+  Under no `sent_ttl_ms` it goes on with a standing tally: the one its line read, or one that the push leaves behind.
+
+- That standing tally has no time limit and no `spill.uncached_credit`.
+  The line's tally shares its entries and reads them by its own delay ([the admission step](admission.md)).
+
+- It takes the one its line read where the push leaves that tally behind.
+
+- It takes it too where another tally keeps the old settings and no line reads that tally.
+  That tally then takes a copy, and each profile that reads it is built anew though nothing of its own changed.
+
+- Where a second line's tally holds the one its line read, the line's tally takes a copy of it.
+  The standing tally hands that copy each later send and end that a request decided under the spec before tells it, so the line reads on.
+
 - A send that every standing tally has released is in no copy.
   A tally starts empty where no tally stands.
 
@@ -1073,6 +1087,9 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 
 - A stage built again under another name is refused: validation holds every build to the name the stage is registered under.
 
+- A profile is built anew too where a line's tally goes on with the tally that the profile read ([Sends across specs](#sends-across-specs)).
+  Such a push changes the `sent_report_delay_ms` of a profile under a line, and this profile shared that profile's tally.
+
 **A plugin's stage built anew.**
 
 - A plugin outlives the stage that forwards a lease's words to it.
@@ -1096,10 +1113,13 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 
 **The tally of sends.**
 
-- A tally of sends stands where a profile that reads it is kept.
-  A profile built new beside it reads the same tally, and a send is counted once.
+- A tally of sends stands where the standing spec holds one under the same settings, whether a profile that reads it is kept or not.
+  A profile built new reads that tally, and a send is counted once, whichever of the two specs it is told under.
 
-- A tally none of whose readers is kept is built new, and carries over as [Sends across specs](#sends-across-specs) says.
+- A tally under settings that no standing tally has is built new, and takes a copy as [Sends across specs](#sends-across-specs) says.
+  That section names one exception: a line's tally under another `sent_report_delay_ms` can go on with a standing tally.
+
+- Where a line's tally goes on so with the tally that another profile read, that profile's tally is built new too and takes a copy.
 
 - Profiles under the same `sent_ttl_ms` and `sent_report_delay_ms` read one tally.
   A spec that states neither puts them all under one.
@@ -1109,7 +1129,7 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 - The keep stands between two specs validated over the stock stage table.
   It also stands over one `StageRegistry` of the host's own as it stood at both validations.
 
-- A host that builds its table anew for each spec keeps nothing.
+- A host that builds its table anew for each spec keeps no stage: its tallies of sends go on.
 
 - A host's judge on a table (`StageRegistry::judged_by`) builds no stage.
   The keep stands over a judged table as over the same table with no judge.

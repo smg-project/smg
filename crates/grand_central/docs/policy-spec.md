@@ -457,6 +457,7 @@ It keeps fewer held requests than that bound instead: the next one that would wa
 | `share` | The part of a line's room and of a limit's budget one host may use: above 0, at most 1. Under 1, a `log-only` pass stays booked until its send. | `1` |
 | `limits` | The rate limits, at most 4. An empty list reads as left out. | None |
 
+A line's `sent.` terms leave out each send whose request ended, where its host tells that end and its profile sets no `sent_ttl_ms` ([The pressure lines](admission.md#the-pressure-lines)).
 A line reads one pool as the filter `has-room` reads one worker:
 
 | Field | What it holds | Default |

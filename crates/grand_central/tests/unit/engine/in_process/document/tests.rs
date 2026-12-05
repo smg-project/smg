@@ -287,10 +287,23 @@ fn stock_anew(name: &str, number: u64) -> AppliedSpec {
     AppliedSpec::validate(&document).expect("the document validates")
 }
 
+/// The stock document `name` under the generation `number`, whose profile
+/// writes a report delay on its count of sends: no count of a stock
+/// document stands under those settings, so a running engine builds the
+/// count new, and it takes a copy.
+fn stock_delayed(name: &str, number: u64) -> AppliedSpec {
+    let mut document = PolicySpec::preset(name).expect("a built-in preset");
+    document.generation = number;
+    let profile = document.profiles.get_mut(name);
+    profile.expect("the preset's profile").sent_report_delay_ms = Some(60_000);
+    AppliedSpec::validate(&document).expect("the document validates")
+}
+
 /// A profile's count of sends taken over at the call stands behind the
 /// joins the call tells: a join told of a worker that stands drops nothing
-/// the standing document counted for it. The later document's profile has
-/// another text, so its count is built new and takes the standing one over.
+/// the standing document counted for it. The later document's profile
+/// writes a report delay, so its count is built new and takes a copy of
+/// the standing one's sends.
 /// It stands behind the whole read of the registry the call owes the
 /// engine's task too: that read tells no worker the task holds as joined
 /// again. The case makes the task's two steps itself, the first ahead of
@@ -311,7 +324,7 @@ fn a_count_of_sends_taken_over_stands_behind_the_joins_told_at_an_apply() {
     assert!([id(0), id(1)].contains(&sent_to.id), "a worker that stands");
     assert_eq!(sends_to(&engine, &sent_to), 1, "the send is counted");
 
-    let applied = engine.apply(stock_anew("least_load", 2));
+    let applied = engine.apply(stock_delayed("least_load", 2));
     applied.expect("a number above the standing one");
     assert_eq!(engine.spec().generation(), 2);
     assert_eq!(sends_to(&engine, &sent_to), 1, "behind the told joins");
@@ -326,11 +339,14 @@ fn a_count_of_sends_taken_over_stands_behind_the_joins_told_at_an_apply() {
 /// count, as a dispatch told behind a leave does. A count built new does
 /// not hold that rank once the call returns. A count kept hears no list at
 /// the call: it lets the rank go at the task's next upkeep, where the whole
-/// read the call owes tells every stage the ids that stand.
+/// read the call owes tells every stage the ids that stand. A count under
+/// the standing count's settings is kept, under a profile kept and under
+/// one built anew.
 #[test]
 fn a_send_to_a_worker_that_stands_no_more_is_not_taken_over_at_an_apply() {
     for (later, at_the_call) in [
-        (stock_anew("least_load", 2), 0),
+        (stock_delayed("least_load", 2), 0),
+        (stock_anew("least_load", 2), 1),
         (stock("least_load", 2), 1),
     ] {
         let engine = InProcess::new(stock("least_load", 1));
@@ -1507,7 +1523,11 @@ fn a_later_document_keeps_a_profile_its_build_listed_as_the_standing_one() {
 /// it: the count takes the send once.
 #[test]
 fn an_older_requests_send_is_counted_once_by_the_count_in_force() {
-    for later in [stock_anew("least_load", 2), stock("least_load", 2)] {
+    for later in [
+        stock_delayed("least_load", 2),
+        stock_anew("least_load", 2),
+        stock("least_load", 2),
+    ] {
         let engine = InProcess::new(stock("least_load", 1));
         let members = PublishedList::new(pool(2));
         let asks = Asks::of(request(), Some(&members));

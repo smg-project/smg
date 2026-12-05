@@ -1017,18 +1017,34 @@ impl MemoryStore {
     /// ([`Membership::Snapshot`]), under the workers lock and with the load
     /// lock let go: they start empty, and a stage kept heard each member as
     /// it came. Each membership write after it is told behind the same
-    /// lock, in its order. A count of sends stands where a profile that
-    /// reads it is kept. One thing built new does not start empty: a count
-    /// of sends none of whose readers is kept. It takes over the standing
-    /// generation's count under the same two settings, or else a copy of
-    /// the sends that generation's counts hold, before the publication
-    /// ([`Engine::succeed`](crate::engine::Engine::succeed)). The
-    /// take-over is a step of the call that puts the generation in place
-    /// of the standing one, under the workers lock and the load lock. A
-    /// copy takes as long as the sends it copies, and a taker of the load
-    /// lock alone waits for it too. A send told behind a copy and ahead of
-    /// the publication enters the standing generation's counts: it is in
-    /// no copy.
+    /// lock, in its order. A count of sends stands where the standing
+    /// generation holds one under the same settings, whether a profile
+    /// that reads it is kept or not: a profile built new reads that
+    /// count. One thing built new does not start empty: a count of sends
+    /// under settings that no standing count has. It takes a copy of the
+    /// sends that generation's counts hold, before the publication
+    /// ([`Engine::succeed`](crate::engine::Engine::succeed)). One such
+    /// count takes no copy, where both generations state an admission's
+    /// line: a line's count under another report delay and no time
+    /// limit. It goes on with a standing count under no time limit that
+    /// counts each send whole, and reads that count's entries by its
+    /// own delay: the one its line read, where the generation leaves
+    /// that one behind or a count that no line reads keeps its
+    /// settings, else one that the generation leaves behind. In the
+    /// second place the count that keeps those settings does not
+    /// stand: it is built new and takes such a copy, and each profile
+    /// that reads it is built new. Where a second line's count holds
+    /// the count its line read, the line's count takes a copy of that
+    /// one, and is told each word that the standing generation's
+    /// engine is told from the copy's read on. A build without the
+    /// `in-process` feature keeps no count: one built new takes over
+    /// the standing generation's count under the same settings, or
+    /// else such a copy. The take-over is a step of the
+    /// call that puts the generation in place of the standing one, under
+    /// the workers lock and the load lock. A copy takes as long as the
+    /// sends it copies, and a taker of the load lock alone waits for it
+    /// too. A send told behind a copy and ahead of the publication enters
+    /// the standing generation's counts: it is in no copy.
     ///
     /// A decision that read its world ahead of the apply ends under that
     /// world's generation: its list's value, its lease and the stages told
@@ -1132,10 +1148,11 @@ impl MemoryStore {
                     offered: generation,
                 });
             }
-            // The generation is put in place inside this call, and there a
-            // count of sends built new takes over what the standing counts
-            // hold. A copy of them is so made under both locks: a taker of
-            // the load lock alone waits for it.
+            // The generation is put in place inside this call. There a
+            // count of sends goes on where its settings stand, and one
+            // built new takes over what the standing counts hold. A copy
+            // of them is so made under both locks: a taker of the load
+            // lock alone waits for it.
             let writer = &mut loads.writer;
             let (world, before) = writer.apply(spec)?;
             // A case's hook runs here, under both locks, between the engine's
