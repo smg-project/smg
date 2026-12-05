@@ -145,6 +145,60 @@ fn a_pairs_decode_decided_again_states_the_estimate_its_first_call_took() {
     }
 }
 
+/// The label a pair's placement names for its decode side is that of the
+/// binding the call's one estimate chose. Here each of the model's two
+/// bindings names a decode profile of its own, so the label is looked up
+/// by the facts a match reads, behind the decision. No picker of the spec
+/// takes turns, so the route's rule is first asked by the walk behind the
+/// decision, and there it stores the prompt for the prefill, as a cache
+/// event that arrives inside the call does. The decision stood under the
+/// first binding, and the label names that binding's decode profile: a
+/// lookup that took an estimate of its own would read the prompt as held
+/// and name the stock binding's. The next call of the same prompt is the
+/// stock binding's, by both.
+#[test]
+fn a_pairs_decode_label_is_that_of_the_binding_its_one_estimate_chose() {
+    let mut document = PolicySpec::pair_presets("least_load", "least_load").expect("presets");
+    document.generation = 1;
+    document.explain.sample = 1;
+    let decode = document.profiles.get("decode").cloned();
+    let decode = decode.expect("the decode profile");
+    document.profiles.insert("decode-cold".into(), decode);
+    let mut cold = document.bindings[0].clone();
+    cold.matcher.uncached_tokens = Some(Bounds {
+        min: Some(512),
+        max: None,
+    });
+    cold.profiles
+        .insert("decode".to_owned(), "decode-cold".to_owned());
+    document.bindings.insert(0, cold);
+    let catalog = StageRegistry::builtin().asking_by_placing_calls();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let (engine, index) = over_an_index(spec.expect("the document validates"));
+    let lists = Lists::of(1, 1);
+    let classes = lists.every();
+    let tokens: Vec<u32> = (0..1_600).collect();
+    let prefill = lists.prefills[0].as_ref();
+    let learns = |_: &dyn Worker| {
+        prompt_entry::stores(engine, &index, prefill, &tokens);
+        true
+    };
+    let placed_by = |id: &'static str, learning: bool| {
+        let mut request = asked(&lists, &classes, &tokens, false);
+        request.request_id = Some(id);
+        if learning {
+            request.admits = Some(&learns);
+        }
+        let placement = engine.place(&request).expect("a placement");
+        let record = engine.explained(id.as_bytes());
+        let binding = record.expect("the decision is kept").binding;
+        (binding, placement.decode_profile)
+    };
+    let unheld = placed_by("unheld", true);
+    assert_eq!(unheld, (Some(0), Some("decode-cold")));
+    assert_eq!(placed_by("held", false), (Some(1), Some("decode")));
+}
+
 /// A pair placed under a spec that states no estimate keeps a count of
 /// zero. Its decode call under a spec put in force since, one that matches
 /// by the estimate, reads the prompt as uncached whole, whatever the index

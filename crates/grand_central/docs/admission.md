@@ -1600,6 +1600,7 @@ Log lines come at an edge, and none at a request:
   Each request's maker also sets a field for the count that a pair's decode decided again states, and a pair's ask tests the spec's byte.
 
 - **In the crate's bench at 8 workers** a single request pays 4 instructions at the most, a pair 9, an encode request 12, or 20 under a lent ring.
+  A pair beside a decode ring pays 10: the lookup of its binding costs it 1 more.
 
 - **Under a lent ring an encode request copies its facts once for each item** whose key it places there.
   The bench's request holds four items, and one that holds more pays more.

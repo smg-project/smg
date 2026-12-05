@@ -93,10 +93,14 @@ use crate::{
 /// request stands out of line, so a pair's call holds the one lookup of
 /// its model and nothing else of the label.
 #[inline(always)]
-fn decode_label(engine: Loaded<'_, '_>, request: &PlaceRequest<'_>) -> &'static str {
+fn decode_label<'r, 'a>(
+    engine: Loaded<'a, '_>,
+    request: &'r PlaceRequest<'a>,
+    call: &'r Call,
+) -> &'static str {
     let own = engine.document.spec.engine();
     let position = own.decode_profile_of(request.model);
-    let position = position.or_else(|| decode_asked(engine, request));
+    let position = position.or_else(|| decode_asked(engine, request, call));
     position.map_or("", |position| engine.label_at(position))
 }
 
@@ -107,13 +111,24 @@ fn decode_label(engine: Loaded<'_, '_>, request: &PlaceRequest<'_>) -> &'static 
 /// a binding's match reads ([`Made::matched`]). No request is made for
 /// it.
 ///
+/// The facts are stated as `call`'s own ([`Made::asked`]): under a
+/// document a binding of which matches by a request's estimated uncached
+/// tokens they state the call's one count, the one its decision was made
+/// by, and take no estimate of their own. So the label names the binding
+/// that decided the pair, whatever the index learned since that decision
+/// and whether or not the count was a ticket's, which the decision took.
+///
 /// Cold and out of line: a pair whose model's first binding answers
 /// never comes here, and its label stays one lookup of its model.
 #[cold]
 #[inline(never)]
-fn decode_asked(engine: Loaded<'_, '_>, request: &PlaceRequest<'_>) -> Option<u16> {
+fn decode_asked<'r, 'a>(
+    engine: Loaded<'a, '_>,
+    request: &'r PlaceRequest<'a>,
+    call: &'r Call,
+) -> Option<u16> {
     let spec = &engine.document.spec;
-    let asked = Made::new(engine.object, request, &[]);
+    let asked = Made::asked(engine, request, call);
     spec.engine().decode_profile_by(&asked.matched(spec))
 }
 
@@ -132,17 +147,18 @@ fn decode_asked(engine: Loaded<'_, '_>, request: &PlaceRequest<'_>) -> Option<u1
 /// stands out of line: a canary's pair whose model's first binding answers
 /// holds that one lookup and nothing else of the label.
 #[inline(always)]
-pub(super) fn decode_label_under(
-    engine: Loaded<'_, '_>,
-    request: &PlaceRequest<'_>,
+pub(super) fn decode_label_under<'r, 'a>(
+    engine: Loaded<'a, '_>,
+    request: &'r PlaceRequest<'a>,
+    call: &'r Call,
     canary: bool,
 ) -> &'static str {
     let spec = engine.document.spec.engine();
     let named = canary.then(|| spec.canary_decode(request.model)).flatten();
     match named {
         Some(at) => engine.label_at(at),
-        None if canary => canary_label(engine, request),
-        None => decode_label(engine, request),
+        None if canary => canary_label(engine, request, call),
+        None => decode_label(engine, request, call),
     }
 }
 
@@ -151,18 +167,26 @@ pub(super) fn decode_label_under(
 /// binding answers none
 /// ([`Engine::canary_decode`](crate::engine::framework::Engine::canary_decode)):
 /// the canary's decode profile of the binding `request` takes, found as
-/// [`decode_asked`] finds that binding. No request is made for it. Where
-/// no pair binding takes the request, the label is [`decode_label`]'s.
+/// [`decode_asked`] finds that binding, by the facts of `call`'s own. No
+/// request is made for it. Where no pair binding takes the request, the
+/// label is [`decode_label`]'s.
 ///
 /// Cold and out of line, as [`decode_asked`] is: a pair whose model's
 /// first binding answers never comes here.
 #[cold]
 #[inline(never)]
-fn canary_label(engine: Loaded<'_, '_>, request: &PlaceRequest<'_>) -> &'static str {
+fn canary_label<'r, 'a>(
+    engine: Loaded<'a, '_>,
+    request: &'r PlaceRequest<'a>,
+    call: &'r Call,
+) -> &'static str {
     let spec = &engine.document.spec;
-    let asked = Made::new(engine.object, request, &[]);
+    let asked = Made::asked(engine, request, call);
     let at = spec.engine().canary_decode_by(&asked.matched(spec));
-    at.map_or_else(|| decode_label(engine, request), |at| engine.label_at(at))
+    at.map_or_else(
+        || decode_label(engine, request, call),
+        |at| engine.label_at(at),
+    )
 }
 
 /// Whether the binding's canary decided the pairs of the decision `first`:
@@ -329,7 +353,7 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
     let placement = walk_naming_side(engine, decided, *later, now, missed, unsent, no_send, held)?;
     Ok(placement.map(|mut placement| {
         placement.routing_key = key;
-        placement.decode_profile = Some(decode_label_under(engine, request, canary));
+        placement.decode_profile = Some(decode_label_under(engine, request, call, canary));
         // Under a spec a binding of which matches by a request's estimated
         // uncached tokens, the call's one count goes with the pair's lease:
         // its decode decided again states that count and takes none. A
