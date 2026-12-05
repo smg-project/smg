@@ -1158,6 +1158,104 @@ fn a_copy_that_is_told_on_takes_each_word_told_behind_a_pushs_last_step() {
     assert_eq!(flying(), [0, 0]);
 }
 
+/// A pair's document under the generation `number` whose two bindings
+/// each name an admission of two lines. The stock binding names
+/// `batch`. A copy of it for the model `model-b`, over a copy of each
+/// profile, names `other`. `delays` states the report delays of the
+/// two prefills' profiles, the stock binding's first. Under no delay
+/// the four lines read one count.
+fn two_models(number: u64, delays: [Option<u32>; 2]) -> PolicySpec {
+    let lines = json!([
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 100 },
+    ]);
+    let presets = PolicySpec::pair_presets("least_load", "least_load").expect("presets");
+    let mut document = admitting(presets, number, lines);
+    let mut other = document.bindings[0].clone();
+    "model-b".clone_into(&mut other.matcher.model);
+    for (side, live) in &mut other.profiles {
+        let copy = format!("{side}-of-model-b");
+        let profile = document.profiles[&*live].clone();
+        document.profiles.insert(copy.clone(), profile);
+        *live = copy;
+    }
+    let batch = document.admissions["batch"].clone();
+    document.admissions.insert("other".to_owned(), batch);
+    other.admission = Some(BindingAdmission::Named("other".to_owned()));
+    document.bindings.insert(0, other);
+    for (name, delay_ms) in ["prefill", "prefill-of-model-b"].into_iter().zip(delays) {
+        let profile = document.profiles.get_mut(name);
+        profile.expect("a prefills' profile").sent_report_delay_ms = delay_ms;
+    }
+    document
+}
+
+/// A copy of a copy reads on where a later push drops the copy between
+/// them. Four lines read one count. A push states the two prefills'
+/// lines under two report delays: the first line's count takes a copy
+/// of the standing count, and the second line's a copy of that copy. A
+/// second push states both under the second delay, and the first copy
+/// falls with the engine that held it. A thread that still speaks to
+/// the first engine then tells a pair's two sends, to workers that no
+/// count had heard of, and the end of the earlier pair. The standing
+/// count hands each word to the last copy itself.
+#[test]
+fn a_copy_of_a_copy_reads_on_where_a_later_push_drops_the_copy_between() {
+    let engine = hosted(&two_models(1, [None, None]));
+    let prefills = ["prefill", "late-prefill"].map(|name| side(name, WorkerType::Prefill, 1));
+    let decodes = ["decode", "late-decode"].map(|name| side(name, WorkerType::Decode, 1));
+    let lists =
+        |at: usize| [&prefills[at], &decodes[at]].map(|list| PublishedList::new(Arc::clone(list)));
+    let published = [lists(0), lists(1)];
+    let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+    let both = |at: usize| {
+        let lists = WorkerLists::Pair(paired(&published[at], &classes));
+        let mut pair = engine.place(&request(0, 0, lists)).expect("a placement");
+        pair.sent(Side::Prefill);
+        pair.sent(Side::Decode);
+        pair
+    };
+    let ended = both(0);
+    // Each push as an apply runs it, with the first engine left in force.
+    let over = |document: &PolicySpec, stood: &AppliedSpec| {
+        let mut next = applied(document);
+        next.keep_from(stood);
+        next.engine().succeed(stood.engine());
+        next.engine().succeed_again(stood.engine(), None);
+        next
+    };
+    let under = |spec: &AppliedSpec, delay_ms: u32| {
+        let mut counts = spec.engine().sent_credits.iter();
+        let count = counts.find(|count| count.settings.report_delay_ms == Some(delay_ms));
+        Arc::clone(count.expect("a prefills' count"))
+    };
+    let standing = engine.document.load_full();
+    let second = over(&two_models(2, [Some(60_000), Some(30_000)]), &standing.spec);
+    let third = over(&two_models(3, [Some(30_000); 2]), &second);
+    let between = Arc::downgrade(&under(&second, 60_000));
+    let last = under(&third, 30_000);
+    let stands = Arc::ptr_eq(&last, &under(&second, 30_000));
+    assert!(stands, "the last copy goes on under the third engine");
+    drop(second);
+    assert_eq!(between.strong_count(), 0, "the copy between fell");
+    let flying = || {
+        prefills.each_ref().map(|list| {
+            let row = Candidate {
+                id: WorkerId::from_address(list[0].url()),
+                ..Candidate::default()
+            };
+            last.pass(&RequestFacts::default()).flying(&row).requests
+        })
+    };
+    assert_eq!(flying(), [1, 0], "the send in flight at the pushes");
+    let late = both(1);
+    assert_eq!(flying(), [1, 1], "a send told to the first engine since");
+    drop(ended);
+    assert_eq!(flying(), [0, 1], "and the end of the earlier send");
+    drop(late);
+    assert_eq!(flying(), [0, 0]);
+}
+
 /// A line's count goes on with the count its line read where a push
 /// leaves that one behind beside another. A second profile, which no
 /// binding names, stands under a shorter delay, and its count stands

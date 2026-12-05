@@ -1938,7 +1938,8 @@ fn a_send_of_an_earlier_generation_reads_as_nothing_from_its_dispatch_on() {
     };
     for generation in [1, 2] {
         let (lease, target) = (lease(generation), target(&row));
-        credit.dispatched_from((0, 0), &lease, &target, Side::Single, DELAY, &|| true);
+        let told = (0, 0, credit.ahead(&lease));
+        credit.dispatched_from(told, &lease, &target, Side::Single, DELAY, &|| true);
     }
     assert_eq!(read(), (1, 100), "the send of the count's own generation");
     credit.send_ended(0, rank, &lease(1), Side::Single, 0);
@@ -1966,7 +1967,8 @@ fn a_send_born_ended_marks_the_row_that_holds_it_and_no_later_one() {
     credit.ends_from(2);
     let (early, later) = (lease(1, START), lease(2, START + 500));
     assert!(credit.ahead(&early), "issued ahead of the count's ends");
-    credit.dispatched_from((0, 0), &early, &target(&row), Side::Single, DELAY, &|| true);
+    let told = (0, 0, true);
+    credit.dispatched_from(told, &early, &target(&row), Side::Single, DELAY, &|| true);
     // The worker leaves and stands again, and a later send lays its row
     // anew.
     credit.membership_at(&Membership::Removed(row.id), &|| START + 400);
@@ -2040,7 +2042,8 @@ fn a_copy_that_is_told_on_takes_the_words_an_older_engine_tells_its_count() {
     };
     let sent = |by: u64, count: &DispatchCredit, at: usize, issued: u64| {
         let (lease, target) = (lease(issued), target(&rows[at]));
-        count.dispatched_from((by, 0), &lease, &target, Side::Single, DELAY, &|| true);
+        let told = (by, 0, false);
+        count.dispatched_from(told, &lease, &target, Side::Single, DELAY, &|| true);
     };
     sent(1, &standing, 0, START);
     // The engine of the generation 2 takes two copies, the second of
@@ -2074,6 +2077,200 @@ fn a_copy_that_is_told_on_takes_the_words_an_older_engine_tells_its_count() {
         count.send_ended(2, rank, &lease(START + 1), Side::Single, 0);
     }
     assert_eq!(flying(0), [1, 1, 1], "and none of its ends");
+}
+
+/// A count of sends under no time limit, and one under a report delay
+/// of `delay_ms` beside it: a line's count that takes a copy of the
+/// first.
+#[cfg(feature = "in-process")]
+fn lined(delay_ms: u32) -> Arc<DispatchCredit> {
+    use crate::tracking::dispatch_credit::SentSettings;
+    Arc::new(DispatchCredit::new(SentSettings {
+        report_delay_ms: Some(delay_ms),
+        ..SentSettings::default()
+    }))
+}
+
+/// The engine of the generation `by` tells `count` a send to the rank
+/// `(7, 0)`, under a lease that the generation `of` issued at `issued`:
+/// born ended where the count's cutoff says so, as an engine asks it.
+#[cfg(feature = "in-process")]
+fn told(by: u64, count: &DispatchCredit, of: u64, issued: u64) {
+    let lease = leased(of, issued);
+    let target = target(&row(7, 0));
+    let told = (by, 0, count.ahead(&lease));
+    count.dispatched_from(told, &lease, &target, Side::Single, DELAY, &|| true);
+}
+
+#[cfg(feature = "in-process")]
+fn leased(generation: u64, issued_micros: u64) -> Lease {
+    Lease {
+        generation,
+        issued_micros,
+        tokens: 100,
+        ..Lease::default()
+    }
+}
+
+/// The sends in flight that a line reads of `count` on the rank
+/// `(7, 0)`.
+#[cfg(feature = "in-process")]
+fn in_flight(count: &DispatchCredit) -> u32 {
+    count.pass(&clock(START + 500)).flying(&row(7, 0)).requests
+}
+
+/// A copy of a copy takes each word that an older engine tells the
+/// first count where the copy between them fell. Three lines read one
+/// count, a push leaves them under three delays, and a later push
+/// drops the second line. A count hands a word to every count that
+/// descends from it itself, and none passes through a count between.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_copy_of_a_copy_takes_an_older_engines_words_where_the_copy_between_fell() {
+    use crate::tracking::dispatch_credit::SentSettings;
+    let standing = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let (between, last) = (lined(60_000), lined(30_000));
+    told(1, &standing, 1, START);
+    standing.copy_told(&between, 2);
+    between.copy_told(&last, 2);
+    drop(between);
+    assert_eq!(in_flight(&last), 1, "the last copy holds the send it read");
+    told(1, &standing, 1, START + 1);
+    assert_eq!(in_flight(&last), 2, "a send told behind the fall");
+    let rank = (row(7, 0).id, 0);
+    standing.send_ended(1, rank, &leased(1, START), Side::Single, 0);
+    assert_eq!(in_flight(&last), 1, "and the end of a send it read");
+}
+
+/// A word handed on is reckoned by the cutoff of the count that takes
+/// it. A copy's line is stated again: the copy reads its earlier sends
+/// as ended and takes ends from that generation on. The end of an
+/// earlier send, told to the standing count by an older engine, takes
+/// nothing of the copy, and a late send under an earlier lease is born
+/// ended there.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_word_handed_on_is_reckoned_by_the_cutoff_of_the_copy_that_takes_it() {
+    use crate::tracking::dispatch_credit::SentSettings;
+    let standing = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let copy = lined(60_000);
+    told(1, &standing, 1, START);
+    standing.copy_told(&copy, 2);
+    copy.ends_from(3);
+    assert_eq!(in_flight(&copy), 0, "the earlier send reads as ended");
+    told(3, &copy, 3, START + 1);
+    assert_eq!(in_flight(&copy), 1, "a send of its own generation");
+    let rank = (row(7, 0).id, 0);
+    standing.send_ended(1, rank, &leased(1, START), Side::Single, 0);
+    assert_eq!(in_flight(&copy), 1, "an earlier send's end takes nothing");
+    told(1, &standing, 1, START + 2);
+    assert_eq!(in_flight(&copy), 1, "and a late send under its lease");
+}
+
+/// The count told first reckons a word by its own cutoff for its own
+/// row alone. A standing count's line is stated again: it reads its
+/// earlier sends as ended, and the end of one takes nothing of it. A
+/// copy made ahead of that still counts the send, and is handed its
+/// end.
+#[cfg(feature = "in-process")]
+#[test]
+fn an_end_that_the_standing_count_takes_nothing_of_is_handed_on_to_its_copy() {
+    use crate::tracking::dispatch_credit::SentSettings;
+    let standing = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let copy = lined(60_000);
+    told(1, &standing, 1, START);
+    standing.copy_told(&copy, 2);
+    standing.ends_from(3);
+    assert_eq!(in_flight(&standing), 0, "it reads the send as ended");
+    assert_eq!(in_flight(&copy), 1, "and the copy counts it still");
+    let rank = (row(7, 0).id, 0);
+    standing.send_ended(1, rank, &leased(1, START), Side::Single, 0);
+    assert_eq!(in_flight(&copy), 0, "its end is handed on to the copy");
+}
+
+/// A send that no lease states is handed on as a lease's dispatch is:
+/// a place beside an admission holds no lease, and its placement tells
+/// each count its send.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_send_that_no_lease_states_is_handed_on_to_a_copy() {
+    use crate::tracking::{
+        dispatch_credit::SentSettings,
+        rank_credit::{RankSend, SendSize},
+    };
+    let standing = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let copy = lined(60_000);
+    standing.copy_told(&copy, 2);
+    let sent = |by: u64, count: &DispatchCredit, at_micros: u64| {
+        let send = RankSend {
+            rank: (row(7, 0).id, 0),
+            at_micros,
+            size: SendSize::stated(100),
+            share: Default::default(),
+        };
+        count.sent_from(by, send, &|| true, false);
+    };
+    sent(1, &standing, START);
+    assert_eq!(in_flight(&copy), 1, "an older engine's send is handed on");
+    for count in [&standing, &copy] {
+        sent(2, count, START + 1);
+    }
+    assert_eq!(in_flight(&copy), 2, "and the copy's own engine's is not");
+}
+
+/// A count that two pushes copy hands each word to the copies that
+/// miss it, and to no other. The engine that made a copy tells it
+/// itself, and so does each later one.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_count_that_two_pushes_copy_hands_each_word_to_the_copies_that_miss_it() {
+    use crate::tracking::dispatch_credit::SentSettings;
+    let standing = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let (first, second) = (lined(60_000), lined(30_000));
+    let read = || [&standing, &first, &second].map(|count| in_flight(count));
+    told(1, &standing, 1, START);
+    standing.copy_told(&first, 2);
+    // The engine of the generation 2 holds the standing count and the
+    // first copy, and that of the generation 4 holds all three.
+    for count in [&standing, &first] {
+        told(2, count, 2, START + 1);
+    }
+    standing.copy_told(&second, 4);
+    assert_eq!(read(), [2, 2, 2], "each copy holds what it read");
+    told(1, &standing, 1, START + 2);
+    assert_eq!(read(), [3, 3, 3], "the oldest engine's send goes to both");
+    for count in [&standing, &first] {
+        told(2, count, 2, START + 3);
+    }
+    assert_eq!(read(), [4, 4, 4], "the first copy's engine's to the second");
+    for count in [&standing, &first, &second] {
+        told(4, count, 4, START + 4);
+    }
+    assert_eq!(read(), [5, 5, 5], "and the second copy's engine's to none");
+}
+
+/// A send that a document with no line tells reads the same in a copy
+/// that takes it and in one that misses it. The first line is stated
+/// over a count that the document before kept: the count takes ends
+/// from that generation on, and a copy carries that with it. A call
+/// that began under the document before tells its send by a road that
+/// names no teller. The kept count counts it on, and its end takes
+/// nothing: the bound of a word that races a push. The copy is handed
+/// nothing, and a copy that is told the send reads it as born ended.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_send_that_a_document_with_no_line_tells_reads_as_ended_in_a_copy() {
+    use crate::tracking::dispatch_credit::SentSettings;
+    let standing = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let copy = lined(60_000);
+    standing.ends_from(1);
+    standing.copy_told(&copy, 2);
+    let (lease, target) = (leased(0, START), target(&row(7, 0)));
+    standing.dispatched(&lease, &target, Side::Single, DELAY, &|| true);
+    assert_eq!(in_flight(&standing), 1, "the kept count counts it on");
+    assert_eq!(in_flight(&copy), 0, "and the copy reads nothing of it");
+    told(0, &copy, 0, START);
+    assert_eq!(in_flight(&copy), 0, "as it does where it is told the send");
 }
 
 #[cfg(feature = "in-process")]

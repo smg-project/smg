@@ -53,8 +53,10 @@ use crate::{
 /// takes the lock always, and finds none whatever the word counts. A
 /// copy lays what it read on a row no thread shares yet: a lane's
 /// dispatches under that lane's lock, the folds under the eight and the
-/// folds' own. A record holds one lane alone. None is taken behind the
-/// folds' lock.
+/// folds' own. A copy that is told on lays it while it holds the row it
+/// read ([`RankCredit::copy_marked`]): that order runs from the row read
+/// to the copy's row, and never back. A record holds one lane alone.
+/// None is taken behind the folds' lock.
 #[derive(Debug)]
 pub(crate) struct RankCredit {
     /// The held token-work in the high bits and the held requests in the low
@@ -251,7 +253,11 @@ impl Dispatches {
 /// A lane's lock and its dispatches leave 24 bytes of the line, and the
 /// row's head has no word to spare on its two lines: the first lane's
 /// hold the row's ended sends ([`Ended`]), the second lane's what its far
-/// bound let go ([`RankCredit::gone`]), and no other lane's are read.
+/// bound let go ([`RankCredit::gone`]), and the third lane's the row's
+/// mark ([`RankCredit::copied`]). A send and an end read that mark only
+/// where a copy took the row's tally ([`Credits::copy_told`]): under any
+/// other tally they read no word of the third lane's line. No other
+/// lane's are read.
 #[derive(Debug, Default)]
 #[repr(align(64))]
 struct DispatchLane {
@@ -618,15 +624,25 @@ impl RankCredit {
     /// [`Self::record`] by the roads that a document with a line alone
     /// takes: the row's mark comes back ([`Self::copied`]), read under
     /// the lane's lock still. A copy's read holds every lane's lock, so
-    /// the send is in that copy or finds its mark.
+    /// the send is in that copy or finds its mark. `marked` is the mark
+    /// of the row's tally, read first: a copy's walk stores it ahead of
+    /// the first row it reads ([`Credits::copy_told`]). A send that
+    /// reads zero there is in each copy's read, and reads no word of
+    /// another lane's line.
     ///
-    /// `ended` says the send is born ended: one whose end the
+    /// `ended` says whether the send is born ended: one whose end the
     /// count takes nothing of
     /// ([`DispatchCredit::ahead`](super::dispatch_credit::DispatchCredit::ahead)).
-    /// Its part joins the row's ended sends in the step that holds the
-    /// send, on the row that holds it and under its lane's lock. A
-    /// release holds every lane's lock: it finds the send and its part,
-    /// or neither. A line reads nothing of the send.
+    /// It is asked under the lane's lock, where a count that is handed
+    /// the send reads its own cutoff. A count that moves its cutoff
+    /// reads each row's sends as ended under every lane's lock, behind
+    /// the cutoff's store ([`Self::end_held`]): the send finds the
+    /// cutoff that stands for the row, or that read counts it among
+    /// the others. The part of a send born ended joins the row's ended
+    /// sends in the step that holds the send, on the row that holds it
+    /// and under its lane's lock. A release holds every lane's lock:
+    /// it finds the send and its part, or neither. A line reads nothing
+    /// of the send.
     ///
     /// A send dated at or before the instant the ended sends count
     /// behind adds no part ([`Ended`]). Where a release stored the
@@ -637,23 +653,40 @@ impl RankCredit {
     /// report or its next membership change, as any send decided ahead
     /// of the change and sent behind it does ([`Credits::forget`]).
     /// The instant is read under the lane's lock, which a start holds
-    /// with every other.
+    /// with every other. Built into each caller, as the record's body
+    /// is ([`Self::record_with`]).
     #[cfg(feature = "in-process")]
-    #[inline]
-    pub(crate) fn record_told(&self, at_micros: u64, size: SendSize, ended: bool) -> u64 {
+    #[inline(always)]
+    pub(crate) fn record_told(
+        &self,
+        at_micros: u64,
+        size: SendSize,
+        ended: impl FnOnce() -> bool,
+        marked: &AtomicU64,
+    ) -> u64 {
         let mut copied = 0;
         self.record_with(at_micros, size, |row| {
-            if ended && at_micros > row.ended().since.load(Ordering::SeqCst) {
+            if ended() && at_micros > row.ended().since.load(Ordering::SeqCst) {
                 row.end(1, i64::from(size.read()));
             }
-            copied = row.copied().load(Ordering::Relaxed);
+            if marked.load(Ordering::Relaxed) != 0 {
+                copied = row.copied().load(Ordering::Relaxed);
+            }
         });
         copied
     }
 
+    /// [`Self::record_told`] of a send that is not born ended, out of
+    /// line as [`Self::record`] is: the record of every send but one
+    /// that a push's own moment brings.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn record_marked(&self, at_micros: u64, size: SendSize, marked: &AtomicU64) -> u64 {
+        self.record_told(at_micros, size, || false, marked)
+    }
+
     /// [`Self::record`], with `held_too` run behind the row's words and
-    /// under the lane's lock still: what a send that is born ended adds
-    /// there ([`Self::record_told`]). Built into its two callers: a
+    /// under the lane's lock still: what a send under a line adds
+    /// there ([`Self::record_told`]). Built into its callers: a
     /// record that adds nothing is the body it was.
     #[inline(always)]
     fn record_with(&self, at_micros: u64, size: SendSize, held_too: impl FnOnce(&Self)) {
@@ -1141,7 +1174,8 @@ impl RankCredit {
     /// ([`Self::copy_marked`]), in the third lane's spare room. Zero
     /// for a row no such copy read. Stored under every lane's lock, in
     /// the step that reads the row for the copy. A send reads it under
-    /// its lane's lock and an end under the first lane's
+    /// its lane's lock and an end under the first lane's, each where
+    /// its tally's own mark is set
     /// ([`Self::record_told`], [`Self::send_ended`]): each is in the
     /// copy or finds the mark, and never both.
     #[cfg(feature = "in-process")]
@@ -1313,12 +1347,30 @@ impl RankCredit {
     /// stored, or the release clears the end's part with the others.
     /// No part is taken twice, and none is left under. A line's read
     /// holds the same lock ([`Self::flying_through`]). The row's mark
-    /// comes back, read under that lock ([`Self::copied`]).
+    /// comes back, read under that lock ([`Self::copied`]) where
+    /// `marked`, the mark of the row's tally, is set
+    /// ([`Self::record_told`]).
+    ///
+    /// `takes` says whether the row's count takes the end, by its
+    /// cutoff, and is asked under the lock too. A count that moves its
+    /// cutoff reads each row's sends as ended under that row's locks,
+    /// behind the cutoff's store ([`Self::end_held`]): the end finds
+    /// the cutoff that stands for the row, or that read counts its
+    /// part among the others.
     #[cfg(feature = "in-process")]
-    pub(crate) fn send_ended(&self, tokens: u32, sent_micros: u64) -> u64 {
+    pub(crate) fn send_ended(
+        &self,
+        tokens: u32,
+        sent_micros: u64,
+        takes: impl FnOnce() -> bool,
+        marked: &AtomicU64,
+    ) -> u64 {
         let _first = self.lanes[0].dispatches.lock();
-        if sent_micros > self.ended().since.load(Ordering::SeqCst) {
+        if takes() && sent_micros > self.ended().since.load(Ordering::SeqCst) {
             self.end(1, i64::from(tokens));
+        }
+        if marked.load(Ordering::Relaxed) == 0 {
+            return 0;
         }
         self.copied().load(Ordering::Relaxed)
     }
@@ -1831,10 +1883,13 @@ pub(crate) struct Credits {
     /// The mark of each row the tally enters from here on
     /// ([`RankCredit::copied`]): the generation of the newest engine
     /// whose count took a copy that is told this tally's later words
-    /// ([`Self::copy_told`]), and zero where none did. Written and read
-    /// under the notes' lock.
+    /// ([`Self::copy_told`]), and zero where none did. Written under
+    /// the notes' lock, ahead of the first row a copy's walk reads. A
+    /// row's entry reads it under that lock, and a send and an end
+    /// under a line read it under their lane's
+    /// ([`RankCredit::record_told`]).
     #[cfg(feature = "in-process")]
-    copied: AtomicU64,
+    pub(super) copied: AtomicU64,
 }
 
 impl Default for Credits {
@@ -2091,17 +2146,12 @@ impl Credits {
 
     /// The row a word handed on lands on ([`Self::copy_told`]): the
     /// row of `rank`, entered where the tally does not know the rank
-    /// and `present` says its row still stands, as the send's own
-    /// dispatch asks it. An end hands no `present` and enters nothing.
+    /// and its row is `listed`, by the test the send's own dispatch
+    /// asks. An end says no and enters nothing.
     #[cfg(feature = "in-process")]
-    pub(crate) fn row_told(
-        &self,
-        rank: RankKey,
-        present: Option<&dyn Fn() -> bool>,
-    ) -> Option<Arc<RankCredit>> {
-        let asked = || present.is_some_and(|present| present());
+    pub(crate) fn row_told(&self, rank: RankKey, listed: bool) -> Option<Arc<RankCredit>> {
         let known = self.tally.load().get(&rank).cloned();
-        known.or_else(|| asked().then(|| self.entry(rank)).flatten())
+        known.or_else(|| listed.then(|| self.entry(rank)).flatten())
     }
 
     /// The longest of `reads`, as it was read: of two as long, the

@@ -30,6 +30,10 @@ fn flying(row: &RankCredit, through: u64) -> (i64, i64) {
     (i64::from(counts.requests) - ended.0, tokens - ended.1)
 }
 
+/// The mark of a tally that no copy took: a row of these cases is told
+/// under it, and answers no mark of its own.
+static UNMARKED: AtomicU64 = AtomicU64::new(0);
+
 /// An end joins the row's ended sends and leaves its sends whole: every
 /// other reader of the row reads each send until a report states it.
 #[test]
@@ -38,8 +42,8 @@ fn an_end_joins_the_rows_ended_sends_and_leaves_its_sends_whole() {
     for at in [100, 200, 300] {
         row.record(at, SendSize::stated(10));
     }
-    row.send_ended(10, 100);
-    row.send_ended(10, 200);
+    row.send_ended(10, 100, || true, &UNMARKED);
+    row.send_ended(10, 200, || true, &UNMARKED);
     let counts = row.counts_through(0);
     assert_eq!((counts.requests, counts.tokens), (3, 30), "the sends");
     assert_eq!(row.ended_so_far(), (2, 20), "the ended ones");
@@ -56,11 +60,11 @@ fn a_release_through_a_later_instant_starts_the_ended_sends_anew_and_once() {
     for at in [100, 200, 600] {
         row.record(at, SendSize::stated(10));
     }
-    row.send_ended(10, 100);
-    row.send_ended(10, 200);
+    row.send_ended(10, 100, || true, &UNMARKED);
+    row.send_ended(10, 200, || true, &UNMARKED);
     assert_eq!(flying(&row, 300), (1, 10), "the send behind the report");
     assert_eq!(row.ended_so_far(), (0, 0), "the ends went with their sends");
-    row.send_ended(10, 600);
+    row.send_ended(10, 600, || true, &UNMARKED);
     assert_eq!(flying(&row, 300), (0, 0), "the same report starts once");
     assert_eq!(flying(&row, 250), (0, 0), "an earlier one starts nothing");
     assert_eq!(row.ended_so_far(), (1, 10));
@@ -76,10 +80,10 @@ fn a_read_through_an_instant_ahead_of_the_rows_sends_keeps_their_ends() {
     for at in [600, 700] {
         row.record(at, SendSize::stated(10));
     }
-    row.send_ended(10, 600);
+    row.send_ended(10, 600, || true, &UNMARKED);
     assert_eq!(flying(&row, 500), (1, 10), "the send in flight");
     assert_eq!(row.ended_so_far(), (1, 10), "the end stays");
-    row.send_ended(10, 450);
+    row.send_ended(10, 450, || true, &UNMARKED);
     assert_eq!(flying(&row, 500), (0, 0), "a send issued ahead of it");
 }
 
@@ -91,10 +95,10 @@ fn an_end_of_a_send_at_or_ahead_of_the_rows_instant_takes_nothing() {
     row.record(450, SendSize::stated(10));
     row.record(501, SendSize::stated(10));
     assert_eq!(flying(&row, 500), (1, 10), "the release let one send go");
-    row.send_ended(10, 400);
-    row.send_ended(10, 500);
+    row.send_ended(10, 400, || true, &UNMARKED);
+    row.send_ended(10, 500, || true, &UNMARKED);
     assert_eq!(row.ended_so_far(), (0, 0), "sends the report states");
-    row.send_ended(10, 501);
+    row.send_ended(10, 501, || true, &UNMARKED);
     assert_eq!(row.ended_so_far(), (1, 10), "a send behind it");
 }
 
@@ -107,14 +111,14 @@ fn an_end_of_a_send_at_or_ahead_of_the_rows_instant_takes_nothing() {
 fn an_end_told_around_a_release_leaves_no_part_under() {
     let row = RankCredit::default();
     row.record(420, SendSize::stated(10));
-    row.send_ended(10, 400);
+    row.send_ended(10, 400, || true, &UNMARKED);
     assert_eq!(flying(&row, 450), (0, 0), "the release let the send go");
     assert_eq!(row.ended_so_far(), (0, 0), "and its end with it");
 
     let row = RankCredit::default();
     row.record(420, SendSize::stated(10));
     assert_eq!(flying(&row, 450), (0, 0), "the release let the send go");
-    row.send_ended(10, 400);
+    row.send_ended(10, 400, || true, &UNMARKED);
     assert_eq!(row.ended_so_far(), (0, 0), "a send the report states");
     assert_eq!(flying(&row, 9_000), (0, 0), "nor at a later report");
 }
@@ -133,7 +137,7 @@ fn an_end_and_a_lines_read_wait_for_the_first_lane() {
         let first = row.lanes[0].dispatches.lock();
         scope.spawn(|| {
             started.fetch_add(1, Ordering::SeqCst);
-            row.send_ended(10, 420);
+            row.send_ended(10, 420, || true, &UNMARKED);
             done.fetch_add(1, Ordering::SeqCst);
         });
         scope.spawn(|| {
@@ -163,11 +167,11 @@ fn a_lines_read_releases_first_and_takes_out_the_ends_of_sends_it_counts() {
     let row = RankCredit::default();
     row.record(100, SendSize::stated(10));
     row.record(600, SendSize::stated(10));
-    row.send_ended(10, 100);
+    row.send_ended(10, 100, || true, &UNMARKED);
     let (counts, ended) = row.flying_through(300);
     assert_eq!((counts.requests, ended), (1, (0, 0)), "the send it left");
     row.record(700, SendSize::stated(10));
-    row.send_ended(10, 650);
+    row.send_ended(10, 650, || true, &UNMARKED);
     let (counts, ended) = row.flying_through(300);
     assert_eq!((counts.requests, ended), (2, (1, 10)), "one told and ended");
 }
@@ -202,7 +206,7 @@ fn a_send_recorded_behind_its_rows_removal_takes_no_part_of_the_next_row() {
     assert_eq!(behind(&tally, WORKER), 460, "at or behind the send's issue");
     let again = row_of(&tally);
     again.record(500, SendSize::stated(10));
-    again.send_ended(10, 450);
+    again.send_ended(10, 450, || true, &UNMARKED);
     assert_eq!(flying(&again, 0), (1, 10), "the send in flight");
 }
 
@@ -218,7 +222,7 @@ fn what_the_far_bound_lets_go_leaves_the_ended_sends_too() {
         row.record(at, SendSize::stated(1));
     }
     for at in 1..=59_000 {
-        row.send_ended(1, at);
+        row.send_ended(1, at, || true, &UNMARKED);
     }
     row.settle_for_test();
     let held = i64::try_from(row.sends()).expect("a count of sends");
@@ -254,7 +258,7 @@ fn a_release_short_of_what_the_far_bound_let_go_leaves_it_counted() {
     );
     let newest = FOLDED_MOST + u64::try_from(gone).expect("a count of sends");
     for at in FOLDED_MOST + 1..=newest {
-        row.send_ended(1, at);
+        row.send_ended(1, at, || true, &UNMARKED);
     }
     let kept = behind - gone;
     assert_eq!(
@@ -320,7 +324,7 @@ fn a_report_leaves_nothing_of_what_its_own_settle_lets_go() {
     );
     row.record(60_000, SendSize::stated(1));
     assert_eq!(flying(&row, 57_345), (1, 1), "a later send, and no other");
-    row.send_ended(1, 60_000);
+    row.send_ended(1, 60_000, || true, &UNMARKED);
     assert_eq!(flying(&row, 57_345), (0, 0));
 }
 
@@ -364,7 +368,7 @@ fn a_report_states_the_sends_it_covers_among_what_its_settle_lets_go() {
     }
     assert_eq!(flying(&row, 49_153), (8_193, 8_193), "each send behind it");
     assert_eq!(row.ended_so_far(), (-1, -1), "the one the bound let go");
-    row.send_ended(1, 49_154);
+    row.send_ended(1, 49_154, || true, &UNMARKED);
     assert_eq!(flying(&row, 49_153), (8_192, 8_192), "it left at its end");
 }
 
@@ -378,12 +382,12 @@ fn a_copy_takes_the_ended_sends_of_the_row_it_reads() {
         row.record(at, SendSize::stated(10));
     }
     assert_eq!(flying(&row, 150), (2, 20), "a report states the first");
-    row.send_ended(10, 200);
+    row.send_ended(10, 200, || true, &UNMARKED);
     let copy = Credits::default();
     copy.copy_fullest(std::iter::once(&standing));
     let copied = row_of(&copy);
     assert_eq!(copied.ended_so_far(), (1, 10), "the ended send");
-    copied.send_ended(10, 150);
+    copied.send_ended(10, 150, || true, &UNMARKED);
     assert_eq!(copied.ended_so_far(), (1, 10), "behind the row's instant");
     assert_eq!(flying(&copied, 150), (1, 10));
 }
@@ -413,17 +417,24 @@ fn a_copy_that_is_told_on_marks_the_rows_it_reads_and_those_laid_behind_it() {
     let standing = Credits::default();
     let row = row_of(&standing);
     let size = SendSize::stated(10);
-    assert_eq!(row.record_told(100, size, false), 0, "no copy yet");
+    let marked = &standing.copied;
+    let sent = |row: &RankCredit, at| row.record_told(at, size, || false, marked);
+    assert_eq!(sent(&row, 100), 0, "no copy yet");
     let copy = Credits::default();
     standing.copy_told(&copy, 2);
     assert_eq!(row_of(&copy).sends(), 1, "the send the copy read");
-    assert_eq!(row.record_told(200, size, false), 2, "a send behind it");
-    assert_eq!(row.send_ended(10, 100), 2, "and an end");
+    assert_eq!(sent(&row, 200), 2, "a send behind it");
+    let ended = row.send_ended(10, 100, || true, marked);
+    assert_eq!(ended, 2, "and an end");
     assert_eq!(row_of(&copy).sends(), 1, "the row hands nothing on");
     let later = standing.entry((WorkerId(8), 0));
     let later = later.expect("the rank's entry");
-    let born = later.record_told(300, size, false);
-    assert_eq!(born, 2, "a row laid behind it");
+    assert_eq!(sent(&later, 300), 2, "a row laid behind it");
+    // An end that its count takes nothing of adds no part, and the
+    // row's mark is read only where its tally's own is set.
+    let unread = row.send_ended(10, 200, || false, &UNMARKED);
+    assert_eq!(unread, 0, "no mark under a tally's zero");
+    assert_eq!(row.ended_so_far(), (1, 10), "and no part of that end");
 }
 
 /// A worker that a membership change names is noted beside an instant,
@@ -437,7 +448,7 @@ fn a_rank_that_a_membership_change_drops_stands_again_behind_its_note() {
     let row = row_of(&tally);
     row.record(100, SendSize::stated(10));
     row.record(200, SendSize::stated(10));
-    row.send_ended(10, 5);
+    row.send_ended(10, 5, || true, &UNMARKED);
     assert_eq!(row.ended_so_far(), (1, 10), "a worker no change named");
     tally.membership(&Membership::Removed(WORKER));
     assert_eq!(behind(&tally, WORKER), 200, "its newest send");
@@ -445,9 +456,9 @@ fn a_rank_that_a_membership_change_drops_stands_again_behind_its_note() {
     let again = row_of(&tally);
     assert!(!Arc::ptr_eq(&row, &again), "a row of its own");
     again.record(300, SendSize::stated(10));
-    again.send_ended(10, 200);
+    again.send_ended(10, 200, || true, &UNMARKED);
     assert_eq!(again.ended_so_far(), (0, 0), "a send the dropped row took");
-    again.send_ended(10, 300);
+    again.send_ended(10, 300, || true, &UNMARKED);
     assert_eq!(flying(&again, 0), (0, 0), "its own send ended");
 }
 
@@ -468,9 +479,9 @@ fn a_change_that_states_its_instant_notes_its_worker_beside_it() {
     again.record(500, SendSize::stated(10));
     // A send decided ahead of the leave and made while the worker was
     // away: no row took it.
-    again.send_ended(10, 350);
+    again.send_ended(10, 350, || true, &UNMARKED);
     assert_eq!(again.ended_so_far(), (0, 0), "a send no row took");
-    again.send_ended(10, 480);
+    again.send_ended(10, 480, || true, &UNMARKED);
     assert_eq!(flying(&again, 0), (0, 0), "the row's own send ended");
     tally.membership_at(&Membership::Removed(WORKER), &|| 420);
     assert_eq!(behind(&tally, WORKER), 500, "the row's newest send");
@@ -503,7 +514,7 @@ fn a_tally_keeps_the_notes_of_its_newest_workers() {
     assert_eq!(behind(&tally, WorkerId(workers + 7)), 1_001);
     let row = tally.entry((WorkerId(1), 0)).expect("the rank's entry");
     row.record(6_000, SendSize::stated(10));
-    row.send_ended(10, 1_001);
+    row.send_ended(10, 1_001, || true, &UNMARKED);
     assert_eq!(
         row.ended_so_far(),
         (0, 0),
@@ -525,7 +536,7 @@ fn a_row_of_sends_that_took_no_end_reads_each_as_ended() {
     assert_eq!(flying(&row, 0), (0, 0), "none of the sends it held");
     row.record(400, SendSize::stated(10));
     assert_eq!(flying(&row, 0), (1, 10), "a send since");
-    row.send_ended(10, 400);
+    row.send_ended(10, 400, || true, &UNMARKED);
     assert_eq!(flying(&row, 0), (0, 0));
 }
 
@@ -556,7 +567,7 @@ fn a_send_ended_at_its_dispatch_reads_as_nothing() {
     let row = RankCredit::default();
     row.record(100, SendSize::stated(10));
     assert_eq!(flying(&row, 150), (0, 0), "a report states the first");
-    row.record_told(300, SendSize::stated(10), true);
+    row.record_told(300, SendSize::stated(10), || true, &UNMARKED);
     assert_eq!(flying(&row, 150), (0, 0), "nothing of the send");
     row.record(400, SendSize::stated(10));
     assert_eq!(flying(&row, 150), (1, 10), "a send since");
@@ -568,7 +579,7 @@ fn a_send_ended_at_its_dispatch_reads_as_nothing() {
 #[test]
 fn a_send_born_ended_leaves_with_its_part_at_a_release() {
     let row = RankCredit::default();
-    row.record_told(100, SendSize::stated(10), true);
+    row.record_told(100, SendSize::stated(10), || true, &UNMARKED);
     assert_eq!(row.ended_so_far(), (1, 10), "marked where it is held");
     assert_eq!(flying(&row, 150), (0, 0), "a report states it");
     assert_eq!(row.ended_so_far(), (0, 0), "its part went with it");
@@ -585,7 +596,7 @@ fn a_send_born_ended_that_a_report_states_adds_no_part() {
     let row = RankCredit::default();
     row.record(100, SendSize::stated(10));
     assert_eq!(flying(&row, 500), (0, 0), "a report states the first");
-    row.record_told(450, SendSize::stated(10), true);
+    row.record_told(450, SendSize::stated(10), || true, &UNMARKED);
     assert_eq!(row.ended_so_far(), (0, 0), "a send the report states");
     assert_eq!(flying(&row, 500), (0, 0), "the same report lets it go");
     row.record(600, SendSize::stated(10));
@@ -609,7 +620,7 @@ fn a_copy_of_a_rank_that_holds_no_send_stands_behind_its_rows_instant() {
     copy.copy_fullest([&early, &standing].into_iter());
     let copied = row_of(&copy);
     copied.record(300, SendSize::stated(10));
-    copied.send_ended(10, 100);
+    copied.send_ended(10, 100, || true, &UNMARKED);
     assert_eq!(copied.ended_so_far(), (0, 0), "a send a report let go");
     assert_eq!(flying(&copied, 200), (1, 10), "the copy's own send");
 }
@@ -632,7 +643,7 @@ fn a_tally_that_takes_rows_over_takes_the_standing_notes() {
     assert_eq!(behind(&copy, WorkerId(8)), 30, "the standing floor");
     let again = row_of(&copy);
     again.record(500, SendSize::stated(10));
-    again.send_ended(10, 100);
+    again.send_ended(10, 100, || true, &UNMARKED);
     assert_eq!(again.ended_so_far(), (0, 0), "decided ahead of the leave");
     // A note the taker holds never goes back, and a tally takes none
     // from itself.
@@ -664,7 +675,7 @@ fn a_membership_change_holds_the_notes_from_its_removal_to_its_note() {
     assert_eq!(behind(&tally, WORKER), 400, "noted under the same hold");
     let again = row_of(&tally);
     again.record(500, SendSize::stated(10));
-    again.send_ended(10, 400);
+    again.send_ended(10, 400, || true, &UNMARKED);
     assert_eq!(again.ended_so_far(), (0, 0), "a send the dropped row took");
 }
 
@@ -690,7 +701,7 @@ fn a_row_laid_while_its_worker_leaves_stands_behind_that_leave() {
             row_of(&tally).record(sent, SendSize::stated(10));
             tally.membership(&Membership::Removed(WORKER));
             let again = row_of(&tally);
-            again.send_ended(10, sent);
+            again.send_ended(10, sent, || true, &UNMARKED);
             again.ended_so_far() != (0, 0)
         });
         done.store(true, Ordering::Relaxed);

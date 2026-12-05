@@ -325,11 +325,16 @@ impl Engine {
         // the same step. Each count is told this engine's generation
         // with the send: one that a later engine's count took a copy
         // of hands the send on ([`DispatchCredit::dispatched_from`]).
-        // Two compares a count.
+        // One compare a count ahead of the record, and one behind it.
+        let since = since_decision_micros;
         let holds = self.tells == Tells::LinesHolding;
-        let told = (self.generation, if holds { stated.holding() } else { 0 });
+        let (by, held) = (self.generation, if holds { stated.holding() } else { 0 });
         for credit in &self.sent_credits {
-            credit.dispatched_from(told, lease, target, side, since_decision_micros, present);
+            if credit.ahead(lease) {
+                credit.dispatched_from((by, held, true), lease, target, side, since, present);
+            } else {
+                credit.dispatched_from((by, held, false), lease, target, side, since, present);
+            }
         }
         if let Some(admitted) = &self.admitted {
             Self::lines_take(admitted, lease, target, side, stated);

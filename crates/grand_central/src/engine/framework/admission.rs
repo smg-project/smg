@@ -230,10 +230,12 @@
 //!   the next delay, and a raised delay reads low as above. A pick
 //!   that a sessions rule keeps from its profile stands outside: the
 //!   admissions' own count takes a copy under a changed delay, and no
-//!   word is handed on to it. One entry that spans two pushes can miss
-//!   the copy with a word: an entry of a document with no line, whose
-//!   roads name no teller, and, of three lines on one count, an entry
-//!   whose word would pass by a copy that the later push dropped.
+//!   word is handed on to it. A count hands a word to each count that
+//!   descends from it itself: a copy that fell between takes nothing
+//!   with it. Each count reckons a word by its own cutoff. An entry of
+//!   a document with no line names no teller and hands nothing on: its
+//!   send would be born ended in the copy, which reads the same
+//!   without it.
 //! - *A word that races the store of a push.* A thread may enter under
 //!   the document that stood until the push's document and its number
 //!   both stand, and an entry that read that document speaks to its

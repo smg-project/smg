@@ -8931,7 +8931,8 @@ impl Engine {
     /// word of a thread that still speaks to the standing engine.
     /// `told` names beside each standing count the count that took
     /// such a copy last at this run: the next takes its copy of that
-    /// one, which holds the same and hands each word on in its turn.
+    /// one, which holds the same, and the standing count hands each
+    /// word on to both.
     ///
     /// Any other count takes a copy of what the standing counts hold
     /// ([`DispatchCredit::copy_fullest`]), and carries no end.
