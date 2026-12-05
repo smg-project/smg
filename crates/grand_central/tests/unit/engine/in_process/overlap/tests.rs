@@ -33,14 +33,18 @@ mod index;
 mod kept_writes;
 mod keying;
 mod leaves;
+#[path = "lent/placement_map.rs"]
 mod placement_map;
+#[path = "lent/places.rs"]
 mod places;
 mod record;
 mod request_match;
 mod standing;
 mod stated;
+#[path = "lent/string_tree.rs"]
 mod string_tree;
 mod table;
+#[path = "lent/token_tree.rs"]
 mod token_tree;
 
 impl Affinity {
