@@ -43,6 +43,47 @@ async fn the_template_compiles_into_a_table_with_the_layout_its_chat_template_gi
 }
 
 #[tokio::test]
+async fn a_table_a_passing_render_failure_decided_is_not_kept() {
+    let tokenizer = MockTokenizer::new()
+        .with_eos_token("<|im_end|>")
+        .with_response_template(qwen3_5_response_template())
+        .with_chat_template(&qwen3_5_chat_template())
+        .expect("a chat template")
+        .with_transient_template_failures(1);
+    let templates = templates_with("m", Arc::new(tokenizer)).await;
+    let first = templates.format("m").expect("a table");
+    assert!(first.layout().is_none(), "the renderer had no free process");
+    let next = templates.format("m").expect("a table");
+    assert!(next.layout().is_some(), "the next request compiles again");
+}
+
+#[tokio::test]
+async fn requests_behind_a_passing_failure_make_the_texts_of_a_tokenizer_once() {
+    let tokenizer = MockTokenizer::new()
+        .with_eos_token("<|im_end|>")
+        .with_response_template(qwen3_5_response_template())
+        .with_chat_template(&qwen3_5_chat_template())
+        .expect("a chat template")
+        .with_transient_template_failures(1000);
+    let templates = templates_with("m", Arc::new(tokenizer)).await;
+    let first = templates.format("m").expect("a table");
+    assert!(first.layout().is_none(), "the renderer had no free process");
+    let texts = Arc::clone(templates.texts.read().get("m").expect("the texts are made"));
+    for _ in 0..3 {
+        let next = templates.format("m").expect("a table");
+        assert!(next.layout().is_none(), "the failure passes on");
+    }
+    assert!(
+        Arc::ptr_eq(&texts, &templates.texts.read()["m"]),
+        "made once for the tokenizer"
+    );
+    assert!(
+        templates.compiled.read().get("m").is_none(),
+        "no table kept"
+    );
+}
+
+#[tokio::test]
 async fn a_table_is_compiled_once_per_tokenizer() {
     let registry = Arc::new(TokenizerRegistry::new());
     register(&registry, "m", qwen3_5_tokenizer()).await;

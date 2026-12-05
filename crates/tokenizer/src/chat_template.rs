@@ -1727,23 +1727,53 @@ impl std::error::Error for TemplateRefusal {}
 /// value that broke a sound template from a template that breaks on some
 /// values, and it does not put a caller's mistake on the deployment. The
 /// text is the render failure's, as every render failure reads.
+///
+/// A renderer that runs the checkpoint's own Python method fails the same way
+/// where it cannot render at all; some of those failures pass
+/// ([`Self::is_transient`]).
 #[derive(Debug)]
-pub struct TemplateFailure(String);
+pub struct TemplateFailure {
+    message: String,
+    transient: bool,
+}
 
 impl TemplateFailure {
     pub(crate) fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
+        Self {
+            message: message.into(),
+            transient: false,
+        }
+    }
+
+    /// A failure a later render may not meet ([`Self::is_transient`]).
+    pub(crate) fn transient(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            transient: true,
+        }
     }
 
     /// Whether `error` is this failure, at any depth of its chain.
     pub fn is(error: &anyhow::Error) -> bool {
         error.chain().any(|cause| cause.is::<Self>())
     }
+
+    /// Whether `error` is this failure for a reason a later render of the same
+    /// conversation may not meet: the renderer had no free process, its
+    /// process failed to start, broke or did not answer. What such a render
+    /// would have decided is not to be kept.
+    pub fn is_transient(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| {
+            cause
+                .downcast_ref::<Self>()
+                .is_some_and(|failure| failure.transient)
+        })
+    }
 }
 
 impl std::fmt::Display for TemplateFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -4078,7 +4108,7 @@ fn render_values(
 ) -> Result<(String, bool)> {
     let tmpl = env
         .get_template("chat")
-        .map_err(|e| TemplateFailure(format!("Failed to get template: {e}")))?;
+        .map_err(|e| TemplateFailure::new(format!("Failed to get template: {e}")))?;
 
     // transformers adds `strftime_now` to the template environment; here it is
     // a callable of the render context, bound to the render's instant. The
@@ -4149,7 +4179,7 @@ fn render_values(
         if raised {
             anyhow::Error::new(TemplateRefusal(message))
         } else if is_the_templates_own(&e, &tmpl) {
-            anyhow::Error::new(TemplateFailure(message))
+            anyhow::Error::new(TemplateFailure::new(message))
         } else {
             anyhow!(message)
         }
@@ -4158,7 +4188,7 @@ fn render_values(
     // and each value formatted to text), so no caller's value makes the
     // whole anything but UTF-8: a failure here is the render's own.
     let mut rendered = String::from_utf8(rendered).map_err(|e| {
-        TemplateFailure(format!(
+        TemplateFailure::new(format!(
             "Failed to render template: the output is not UTF-8: {e}"
         ))
     })?;
@@ -4521,8 +4551,6 @@ impl ConfigChatTemplates {
 pub(crate) enum PythonChatFailure {
     #[error("{0}")]
     Unavailable(String),
-    #[error("{0}")]
-    Startup(String),
 }
 
 /// Chat template state that can be embedded in any tokenizer struct.
@@ -4798,13 +4826,6 @@ impl ChatTemplateState {
         self.python_fallback.get()?.as_ref().ok()
     }
 
-    pub(crate) fn python_chat_startup_failed(&self) -> bool {
-        matches!(
-            self.python_fallback.get(),
-            Some(Err(PythonChatFailure::Startup(_)))
-        )
-    }
-
     pub fn apply(
         &self,
         messages: &[serde_json::Value],
@@ -4899,7 +4920,7 @@ impl ChatTemplateState {
             if let Some(fallback) = self.python_fallback.get() {
                 return match fallback {
                     Ok(_) => {
-                        anyhow!("Python chat rendering is available through /v1/chat/completions")
+                        anyhow!("The model's Python chat renderer renders through the tokenizer's template call")
                     }
                     Err(error) => anyhow!(
                         "The model has no chat template or usable Python chat renderer: {error}"

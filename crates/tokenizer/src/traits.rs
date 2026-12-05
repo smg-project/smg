@@ -10,7 +10,6 @@ use crate::{
         ChatTemplateContentFormat, ChatTemplateParams, ThinkingKeyName, ThinkingToggle,
     },
     decode_activity::note_prefix_mismatch,
-    python_chat::PythonChatRenderer,
 };
 
 /// Type alias for token IDs
@@ -445,16 +444,6 @@ pub trait Tokenizer: Encoder + Decoder {
     /// describes a supported output format.
     fn response_template(&self) -> Option<&serde_json::Value> {
         None
-    }
-
-    /// The async renderer loaded from a registered checkpoint without a native or Jinja renderer.
-    fn python_chat_renderer(&self) -> Option<&PythonChatRenderer> {
-        None
-    }
-
-    /// Whether a registration could retry a failed attempt to start Python.
-    fn python_chat_startup_failed(&self) -> bool {
-        false
     }
 
     /// Apply chat template to messages. Default returns an error for tokenizers without template support.

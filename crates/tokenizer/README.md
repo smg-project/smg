@@ -200,8 +200,8 @@ gateway's request schema.
 
 ### Python chat renderer fallback
 
-For text requests to `/v1/chat/completions`, SMG selects the renderer when
-it registers the tokenizer. Existing native selection rules take precedence,
+For every text request that renders the chat template, SMG selects the
+renderer when it registers the tokenizer. Existing native selection rules take precedence,
 including the Rust renderer for DeepSeek V4.1. Otherwise SMG uses the explicit
 chat template or discovers Jinja in the checkpoint. Jinja load and render
 errors are reported through the existing error paths.
@@ -217,10 +217,17 @@ tokenizer files and Python modules. SMG stages symlinked Python modules with
 their relative paths intact before loading them. A local registration uses
 the supplied directory or the directory beside the tokenizer file. An
 existing snapshot directory can pin a specific revision. Clients send
-messages and template kwargs through the existing API.
+messages and template kwargs through the existing API. A client kwarg reaches
+the method where the method declares it, or takes `**kwargs`. The names SMG
+sets itself never come from a client: `conversation`, `messages`,
+`chat_template`, `tokenize`, `add_generation_prompt`, `tools`, `documents` and
+`continue_final_message`. The controls SMG adds (`tool_choice`,
+`response_format`, the thinking switch, the request-level `reasoning_effort`)
+reach it only where it declares them.
 
 The gateway reuses one Python process per loaded tokenizer and renders one
-conversation at a time with `tokenize=False`. It passes text strings, parsed
+conversation at a time with `tokenize=False`. At most 256 renders wait for a
+process at once, across every such tokenizer; the next one fails at once. It passes text strings, parsed
 history tool arguments, and tool definitions. SMG encodes the returned prompt
 with its tokenizer and `add_special_tokens=false`. If there is no custom
 override, chat reports the missing renderer while the tokenizer remains
@@ -235,12 +242,18 @@ response, including when Symphony falls back because no table matches,
 reasoning opened by the Python prompt can appear in `content` with its closing
 marker.
 
-A request has 30 seconds to queue and receive its render reply. Once the
-request reaches the subprocess, the exchange has its own 30-second budget.
-SMG drains the reply even after the caller times out. An exchange timeout
-or pipe failure stops the child. The next render starts a replacement from
-the same checkpoint after a one-second backoff. A later tokenizer
-registration retries a failed Python startup.
+A render waits up to 30 seconds for the process, in arrival order, and up to
+30 seconds more for its reply. A render that starts the process, the first
+one or a replacement, also waits up to 60 seconds for it to start. A reply
+past that bound or a pipe failure
+stops the child, and the first render after a one-second wait starts a
+replacement from the same checkpoint. A failed start is kept the same way:
+a render inside the wait fails with the reason of the failed start, and each
+further failed start doubles the wait, up to a minute. Past the wait, the
+first request starts the process before SMG prepares its conversation, so it
+is prepared by the parameters the method declares. A render holds its thread
+for as long as it waits: a client that leaves does not end it, and it keeps
+its place until its bounds pass.
 
 This release covers text tokenizers that return one prompt string and have a
 vocabulary SMG can load. Worker-only bundles lack the Python modules. Support
@@ -248,7 +261,8 @@ for `AutoProcessor`, multimodal inputs and outputs, standalone encoder scripts
 such as `encoding/encoding.py::encode_messages()`, and Python token IDs or
 segment boundaries is deferred.
 
-Run the process and template argument tests with standard `python3`.
+Run the renderer tests; one of them runs the worker script with `python3`
+where it is installed.
 
 ```sh
 cargo test -p llm-tokenizer --lib python_chat

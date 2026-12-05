@@ -14,16 +14,20 @@
 //!
 //! A table is compiled once per model and tokenizer: a tokenizer registered anew under the model
 //! compiles again. What stops a compile is kept with the model and logged once, and is the reason
-//! a request naming `hf` for the model is refused.
+//! a request naming `hf` for the model is refused. A table whose probe a renderer could not render
+//! for a reason that passes ([`TemplateFailure::is_transient`]) serves its request and is not
+//! kept: the next request compiles again, with the stop texts and the added tokens' texts made
+//! once for the tokenizer, and logs nothing.
 
 use std::{
+    cell::Cell,
     collections::HashMap,
     sync::{Arc, Weak},
 };
 
 use chrono::{DateTime, Utc};
 use llm_tokenizer::{
-    chat_template::{ChatTemplateContentFormat, ChatTemplateParams},
+    chat_template::{ChatTemplateContentFormat, ChatTemplateParams, TemplateFailure},
     registry::TokenizerRegistry,
     traits::Tokenizer,
 };
@@ -45,6 +49,15 @@ pub(crate) struct Templates {
     tokenizers: Arc<TokenizerRegistry>,
     compiled: RwLock<HashMap<String, Entry>>,
     hidden: RwLock<HashMap<String, Hidden>>,
+    texts: RwLock<HashMap<String, Arc<Texts>>>,
+}
+
+/// A tokenizer's stop texts and its added tokens' texts, the compile's inputs that do not hang on
+/// the renderer, bound to that tokenizer.
+struct Texts {
+    tokenizer: Weak<dyn Tokenizer>,
+    stops: Vec<String>,
+    tokens: Vec<String>,
 }
 
 /// What a model's tokenizer compiled into, bound to that tokenizer: the table, shared with every
@@ -68,6 +81,7 @@ impl Templates {
             tokenizers,
             compiled: RwLock::default(),
             hidden: RwLock::default(),
+            texts: RwLock::default(),
         }
     }
 
@@ -119,7 +133,27 @@ impl Templates {
                 return entry.table.clone();
             }
         }
-        let table = compile(model, tokenizer.as_ref()).map(Arc::new);
+        let compiled = compile(tokenizer.as_ref(), || self.texts(model, &tokenizer));
+        if matches!(
+            compiled,
+            Ok(Compiled {
+                transient: true,
+                ..
+            })
+        ) {
+            return compiled.map(|compiled| Arc::new(compiled.format));
+        }
+        let table = compiled.map(|compiled| {
+            if let Some(why) = compiled.no_layout {
+                info!(
+                    model,
+                    %why,
+                    "the chat template gives the table no layout: a forced call and a JSON answer \
+                     have no structural tag"
+                );
+            }
+            Arc::new(compiled.format)
+        });
         match &table {
             Ok(format) => info!(
                 model,
@@ -138,11 +172,41 @@ impl Templates {
         );
         table
     }
+
+    /// `model`'s tokenizer's texts, made once for that tokenizer.
+    fn texts(&self, model: &str, tokenizer: &Arc<dyn Tokenizer>) -> Arc<Texts> {
+        let current = Arc::downgrade(tokenizer);
+        if let Some(texts) = self.texts.read().get(model) {
+            if texts.tokenizer.ptr_eq(&current) {
+                return Arc::clone(texts);
+            }
+        }
+        let texts = Arc::new(Texts {
+            tokenizer: current,
+            stops: stop_texts(tokenizer.as_ref()),
+            tokens: token_texts(tokenizer.as_ref()),
+        });
+        self.texts
+            .write()
+            .insert(model.to_string(), Arc::clone(&texts));
+        texts
+    }
+}
+
+/// What a compile made: the table, why it has no layout, and whether a rendering of the probe
+/// failed for a reason that passes, so that the table is not to be kept.
+struct Compiled {
+    format: Format,
+    no_layout: Option<String>,
+    transient: bool,
 }
 
 /// The table `tokenizer`'s response template compiles into, with the layout its chat template
-/// gives and the vocabulary's marker tokens.
-fn compile(model: &str, tokenizer: &dyn Tokenizer) -> Result<Format, String> {
+/// gives and the vocabulary's marker tokens (`texts`, asked once the template loads).
+fn compile(
+    tokenizer: &dyn Tokenizer,
+    texts: impl FnOnce() -> Arc<Texts>,
+) -> Result<Compiled, String> {
     let raw = tokenizer
         .response_template()
         .ok_or_else(|| "the tokenizer config has no response_template".to_string())?;
@@ -154,29 +218,30 @@ fn compile(model: &str, tokenizer: &dyn Tokenizer) -> Result<Format, String> {
         );
     }
     let template = load_response_template(raw).map_err(|e| e.to_string())?;
-    let stops = stop_texts(tokenizer);
-    let stops: Vec<&str> = stops.iter().map(String::as_str).collect();
+    let texts = texts();
+    let stops: Vec<&str> = texts.stops.iter().map(String::as_str).collect();
     let compiled = to_symphony::compile(&template, &stops).map_err(|e| e.to_string())?;
-    let format = match layout::learn(&compiled.format, &stops, |case| render(tokenizer, case)) {
-        Ok(learned) => learned.apply(compiled.format),
-        Err(why) => {
-            info!(
-                model,
-                %why,
-                "the chat template gives the table no layout: a forced call and a JSON answer \
-                 have no structural tag"
-            );
-            compiled.format
-        }
+    let transient = Cell::new(false);
+    let learned = layout::learn(&compiled.format, &stops, |case| {
+        render(tokenizer, case, &transient)
+    });
+    let (format, no_layout) = match learned {
+        Ok(learned) => (learned.apply(compiled.format), None),
+        Err(why) => (compiled.format, Some(why.to_string())),
     };
-    Ok(format.marker_tokens(token_texts(tokenizer)))
+    Ok(Compiled {
+        format: format.marker_tokens(&texts.tokens),
+        no_layout,
+        transient: transient.get(),
+    })
 }
 
 /// The probe's conversation `case` as the tokenizer's chat template renders it, with the probe's
-/// tools; `None` where the template raises. The messages' text takes the content format the
-/// template reads, as a request's does; the clock is pinned, so a template that writes the date
-/// writes the same one in every rendering.
-fn render(tokenizer: &dyn Tokenizer, case: Case) -> Option<String> {
+/// tools; `None` where the template raises, or where the renderer fails for a reason that passes,
+/// which `transient` notes. The messages' text takes the content format the template reads, as a
+/// request's does; the clock is pinned, so a template that writes the date writes the same one in
+/// every rendering.
+fn render(tokenizer: &dyn Tokenizer, case: Case, transient: &Cell<bool>) -> Option<String> {
     let mut messages = case.messages();
     if tokenizer.chat_template_content_format_for_request(true) == ChatTemplateContentFormat::OpenAI
     {
@@ -195,9 +260,15 @@ fn render(tokenizer: &dyn Tokenizer, case: Case) -> Option<String> {
         now: Some(DateTime::<Utc>::UNIX_EPOCH.fixed_offset()),
         ..ChatTemplateParams::default()
     };
-    tokenizer
-        .apply_chat_template(messages.as_array()?, params)
-        .ok()
+    match tokenizer.apply_chat_template(messages.as_array()?, params) {
+        Ok(text) => Some(text),
+        Err(error) => {
+            if TemplateFailure::is_transient(&error) {
+                transient.set(true);
+            }
+            None
+        }
+    }
 }
 
 /// Whether a JSON value holds a float anywhere: serde_json and Python can read one differently,
