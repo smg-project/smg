@@ -86,8 +86,8 @@ The leader holds the election's *lease* and renews it.
 | `--tls-cert`, `--tls-key` | None | The server certificate chain and its key, for the gRPC listeners. |
 | `--gateway-client-ca`, `--control-client-ca`, `--replication-client-ca` | None | A client CA for one listener, which then requires a client certificate. |
 | `--lease-file` | None | Elects the leader through a lease file, for replicas on one host. |
-| `--lease-name` | None | Elects the leader through a Kubernetes `Lease` of this name. |
-| `--lease-namespace` | The Kubernetes client's namespace | The namespace of that `Lease`. |
+| `--lease-name` | None | Elects the leader through a Kubernetes `Lease` of this name, in a build with the `kubernetes` feature. |
+| `--lease-namespace` | The Kubernetes client's namespace | The namespace of that `Lease`, in a build with the same feature. |
 | `--advertise-address` | The gateway listener's address, unless that is a wildcard | The address at which gateways and standbys reach this replica. |
 | `--lease-duration-ms` | 3000 | The milliseconds a lease may stay unrenewed before a standby takes it. |
 | `--lease-renew-deadline-ms` | 2000 | The milliseconds a leader keeps leading after the start of its last renewal. |
@@ -177,7 +177,7 @@ More messages can follow it, which list the gateway's requests in flight and its
 | The wait for a gateway's `Hello` | 5 seconds |
 | The wait for all the messages that follow a `Hello` | 30 seconds |
 | The requests in flight that those messages list, and the pins | 65,536 each |
-| How long a gateway counts as present after its session ends | 10 seconds |
+| How long a gateway counts as present after its session ends | 10 seconds, and up to 20 while a session it replaced still runs |
 | The gateways present at once | 4,096 |
 | The vetoes of one gateway | 4,096 |
 | The `WatchWorkers` streams that one caller keeps open at one replica | 4 |
