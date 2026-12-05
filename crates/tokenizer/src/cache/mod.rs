@@ -1660,8 +1660,8 @@ mod tests {
 
     const POOL_TURN: &str = "<|im_start|>a turn of the conversation<|im_end|>";
 
-    /// The fewest turns whose text the plain encoder takes the pool for, on
-    /// the pool this is called on.
+    /// The fewest turns whose text is long enough for the pool
+    /// (`worth_the_pool`), on the pool this is called on.
     fn fewest_turns_worth_the_pool() -> usize {
         (1..)
             .find(|&turns| native::NativeEncoder::worth_the_pool(&POOL_TURN.repeat(turns)))

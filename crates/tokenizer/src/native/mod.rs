@@ -338,9 +338,13 @@ const GROWN_SHARE_PART: usize = 4;
 /// pool behind few callers is no reason to share (measured where the
 /// pool's threads counted: four callers whose long texts a pool encoded, a
 /// fifth of the text new, 3.8 % fewer tokens a second). So two kinds of
-/// thread encode and are not counted. A caller whose every text is long
-/// enough to be cut for the pool (`PARALLEL_MIN_BYTES`) takes no piece
-/// cache of its own: the pool's threads take theirs. And a thread of any
+/// thread encode and are not counted. A caller whose every text the pool
+/// takes takes no piece cache of its own: the pool's threads take theirs
+/// (`NativeEncoder::takers`: the pool takes a text of `PARALLEL_MIN_BYTES`
+/// and more whose call is alone in the encoder, and one of two takers'
+/// bytes and more whose call finds another inside; a shorter one that
+/// finds another inside is encoded by its caller, who takes a piece cache
+/// then and is counted from then on). And a thread of any
 /// pool is left out, so the workers of a batch encode, each of which
 /// encodes whole inputs, are not counted. An encoder that only such
 /// callers and threads use shares nothing and is as it was, every thread
@@ -424,10 +428,12 @@ const LONG_PIECE_BYTES_TOTAL: usize = 128 << 20;
 /// What an entry of the long tier takes beyond its piece and ids.
 const LONG_PIECE_ENTRY_BYTES: usize = size_of::<(Box<[u8]>, Box<[u32]>)>();
 
-/// Inputs at least this long are encoded unit by unit on the thread pool (a
-/// text between added tokens, or a chunk of one cut at a stable boundary)
-/// when the pool has more than one thread (see `worth_the_pool`); shorter
-/// inputs would spend more on the hand-offs than they save.
+/// Inputs shorter than this never go to the thread pool: they would spend
+/// more on the hand-offs than they save (see `worth_the_pool`). From here on
+/// the plain encoder hands the pool the units of a text whose call is alone
+/// in the encoder, and from two takers' bytes on those of one whose call
+/// finds another inside (`NativeEncoder::takers`); a prefix cache miss, its
+/// segments from here on.
 const PARALLEL_MIN_BYTES: usize = 64 << 10;
 /// A thread's first text at least this long has the merge table read before
 /// it (`NativeEncoder::piece_cache_for_text`): the read is half the time of
@@ -462,8 +468,9 @@ fn processors() -> usize {
     std::thread::available_parallelism().map_or(usize::MAX, usize::from)
 }
 
-/// A thread inside a long text (`NativeEncoder::inside`). The count gives
-/// it up on drop, so an encode that unwinds leaves the count right.
+/// A thread inside a long text (`NativeEncoder::inside`), or a call of one
+/// inside the encoder (`NativeEncoder::standing`). The count gives it up on
+/// drop, so an encode that unwinds leaves the count right.
 struct Inside<'a>(&'a AtomicUsize);
 
 impl Drop for Inside<'_> {
@@ -471,15 +478,67 @@ impl Drop for Inside<'_> {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
+thread_local! {
+    /// Whether this thread is encoding one of the texts that one call hands
+    /// to the pool at once (`NativeEncoder::as_one_call`).
+    static ONE_OF_A_CALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Who takes the units of one text (`NativeEncoder::takers`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Takers {
+    /// The calling thread alone, with no pool.
+    Caller,
+    /// The whole pool, one callback a unit: the text of a call that found no
+    /// other call of a long text inside the encoder. A text of many small
+    /// units of two takers' bytes and more is read in runs by the jobs of
+    /// its size all the same (`NativeEncoder::encode_units`).
+    Pool,
+    /// So many threads of the pool, one job each: the text of a call that
+    /// found another inside, so that texts at once queue behind fewer
+    /// threads each.
+    Jobs(usize),
+}
 /// The size a long text unit is cut into for the pool, at the first stable
 /// boundary past each multiple of it.
 const PARALLEL_CHUNK_BYTES: usize = 32 << 10;
 /// The fewest bytes the units of a text may average for the pool's threads to
 /// take their own units of it. A text cut finer, as a chat transcript is by
-/// its added tokens, is read as the iterator splits it, a run of neighbours
-/// a thread: threads that each take every n-th of many small units write the
-/// same cache lines.
+/// its added tokens, is read in runs of neighbours by the jobs of its size
+/// (`NativeEncoder::takers_at_once`) or, under two takers' bytes and alone
+/// in the encoder, by the pool's iterator over its units: threads that each
+/// take every n-th of many small units write the same cache lines.
 const OWN_UNIT_MIN_BYTES: usize = 1 << 10;
+/// The runs of neighbours a text of many small units is cut into for each of
+/// its takers. A taker that ends a run takes the next one, so the takers end
+/// together where the units of one run cost more than their bytes tell: a
+/// short turn costs more than as many bytes of a long message.
+const RUNS_A_TAKER: usize = 4;
+/// The fewest bytes of a text a thread of the pool takes where the text
+/// shares the pool with other callers' texts: its takers are its bytes over
+/// this, at least `POOL_MIN_TAKERS` and at most `MAX_TAKERS` (see
+/// `NativeEncoder::takers_at_once`). A thread woken for a text costs
+/// processor time whatever the text's length, so such a text shorter than
+/// two takers' bytes is encoded by the calling thread alone.
+const TAKER_MIN_BYTES: usize = 96 << 10;
+/// The fewest jobs (`Takers::Jobs`) of a text, on a pool of as many threads:
+/// at the length where the pool starts to pay, a second thread ends the text
+/// hardly sooner than the calling thread alone, and a third does.
+const POOL_MIN_TAKERS: usize = 3;
+/// The most jobs (`Takers::Jobs`) that take the units of one text: past it
+/// the wall time of a long text that shares the pool no longer falls and
+/// its processor time goes on growing with the threads woken.
+const MAX_TAKERS: usize = 4;
+#[cfg(test)]
+thread_local! {
+    /// The takers of the last text this thread encoded: one where the
+    /// thread encoded it alone, the pool's threads (at most the text's
+    /// units) where it had the pool to itself, else the jobs it handed to
+    /// the pool.
+    static TAKERS_OF_LAST_TEXT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The bytes of text in each run of neighbours the last text this thread
+    /// handed to the pool was cut into.
+    static RUN_BYTES_OF_LAST_TEXT: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
 /// Threads of the pool the vocabulary seed is read on at load. The pool is
 /// built for that read and joined before the load returns: on rayon's
 /// global pool the first load would build that pool at the machine's
@@ -1704,6 +1763,10 @@ enum Segment<'t> {
     Added(u32),
 }
 
+/// One run of neighbouring units for one thread of the pool: the index of
+/// its first unit, its units and the Vecs their ids go to.
+type Run<'u, 't, 'p> = (usize, &'u [Segment<'t>], &'p mut [Vec<u32>]);
+
 /// Units an encode call keeps inline: a prompt without added tokens is one
 /// unit, a chat turn a handful; a long text cut for the thread pool, or a
 /// render with many added tokens, spills to the heap.
@@ -1896,6 +1959,13 @@ pub(crate) struct NativeEncoder {
     /// (`READ_BACK_MIN_BYTES` or more): no unit on the pool, and no thread
     /// that still normalizes or cuts its text or waits for the pool.
     inside: AtomicUsize,
+    /// The calls of a text the pool may take ([`Self::worth_the_pool`]) that
+    /// are inside this encoder now, whoever encodes their units: a call that
+    /// finds none has the pool to itself ([`Self::takers`]). The count is
+    /// this encoder's, as `inside` is: a call inside another encoder of the
+    /// process (another tokenizer on the same pool) is not seen, so two such
+    /// calls at once each take the pool, as every long text did.
+    standing: AtomicUsize,
 }
 
 impl std::fmt::Debug for NativeEncoder {
@@ -2020,6 +2090,7 @@ impl NativeEncoder {
             load_read: OnceLock::new(),
             processors: processors(),
             inside: AtomicUsize::new(0),
+            standing: AtomicUsize::new(0),
         })
     }
 
@@ -2105,6 +2176,7 @@ impl NativeEncoder {
             load_read: OnceLock::new(),
             processors: processors(),
             inside: AtomicUsize::new(0),
+            standing: AtomicUsize::new(0),
         })
     }
 
@@ -2844,6 +2916,7 @@ impl NativeEncoder {
             load_read: OnceLock::new(),
             processors: processors(),
             inside: AtomicUsize::new(0),
+            standing: AtomicUsize::new(0),
         })
     }
 
@@ -3123,8 +3196,8 @@ impl NativeEncoder {
     /// declines, found after the pieces before it were tokenized, so that
     /// the error surfaces from the `tokenizers` encode. A long input is
     /// encoded on the thread pool, unit by unit (see [`Self::units`]), with
-    /// the same code per unit, when the pool has more than one thread (see
-    /// [`Self::worth_the_pool`]). `model` is the model behind the vocabulary,
+    /// the same code per unit, by the whole pool or by the jobs of its size
+    /// (see `Self::takers`). `model` is the model behind the vocabulary,
     /// read for the whole-piece lookup of `ignore_merges` and for the
     /// pieces of a model whose merge table declined; `None` for a
     /// vocabulary read from ranks ([`Self::from_ranks`]), whose table is
@@ -3135,10 +3208,88 @@ impl NativeEncoder {
         text: &str,
         add_special_tokens: bool,
     ) -> Result<Vec<u32>, Fallback> {
-        self.encode_with(model, text, Self::worth_the_pool(text), add_special_tokens)
+        let (takers, _standing) = self.takers(text);
+        self.encode_units(model, text, takers, true, add_special_tokens, true)
     }
 
-    /// Whether `text` is encoded through the thread pool: long enough
+    /// Who takes the units of `text`, and the caller's place among the calls
+    /// inside the encoder, held until its ids are back. A text that is not
+    /// [`Self::worth_the_pool`] is the calling thread's and takes no place.
+    /// A call that finds no other inside has the pool to itself, as every
+    /// long text had; one that finds another takes the takers of its size
+    /// ([`Self::takers_at_once`]), so that texts at once do not each wake
+    /// the whole pool and queue behind each other. One of the texts of one
+    /// call ([`Self::as_one_call`]) takes no place either: it counts the
+    /// calls of other callers alone, never the other texts of its own call.
+    fn takers(&self, text: &str) -> (Takers, Option<Inside<'_>>) {
+        if !Self::worth_the_pool(text) {
+            return (Takers::Caller, None);
+        }
+        if ONE_OF_A_CALL.with(std::cell::Cell::get) {
+            let takers = if self.standing.load(Ordering::Relaxed) == 0 {
+                Takers::Pool
+            } else {
+                Self::takers_at_once(text)
+            };
+            return (takers, None);
+        }
+        let others = self.standing.fetch_add(1, Ordering::Relaxed);
+        let standing = Inside(&self.standing);
+        let takers = if others == 0 {
+            Takers::Pool
+        } else {
+            Self::takers_at_once(text)
+        };
+        (takers, Some(standing))
+    }
+
+    /// Runs `encode`, which encodes one of the texts that one call hands to
+    /// the pool at once (the segments of a prefix cache miss). They are one
+    /// caller's texts: none of them takes a place among the calls inside
+    /// (`Self::takers`), so they do not find each other there, and each has
+    /// the pool while no other caller's long text is inside, as a text
+    /// alone has it. A call of another caller that comes in meanwhile does
+    /// not find them either and has the pool to itself. Nor do the texts of
+    /// two such calls find each other (two requests that miss a prefix cache
+    /// at once): while no other caller's long text is inside, every long
+    /// text of both has the pool, as every long text had. The mark is the
+    /// thread's: a text this thread takes up while it waits inside `encode`
+    /// is read the same.
+    pub(crate) fn as_one_call<R>(encode: impl FnOnce() -> R) -> R {
+        struct Back(bool);
+        impl Drop for Back {
+            fn drop(&mut self) {
+                ONE_OF_A_CALL.with(|one| one.set(self.0));
+            }
+        }
+        let _back = Back(ONE_OF_A_CALL.with(|one| one.replace(true)));
+        encode()
+    }
+
+    /// Whether this thread is inside [`Self::as_one_call`] now. The tests'
+    /// reader of the mark.
+    #[cfg(test)]
+    pub(crate) fn one_of_a_call() -> bool {
+        ONE_OF_A_CALL.with(std::cell::Cell::get)
+    }
+
+    /// The takers of a long `text` that shares the pool with other callers'
+    /// texts: one job for each `TAKER_MIN_BYTES` of it, at least
+    /// `POOL_MIN_TAKERS`, at most `MAX_TAKERS` and at most the pool's
+    /// threads; the calling thread alone for one shorter than two takers'
+    /// bytes.
+    fn takers_at_once(text: &str) -> Takers {
+        if text.len() < 2 * TAKER_MIN_BYTES {
+            return Takers::Caller;
+        }
+        Takers::Jobs(
+            (text.len() / TAKER_MIN_BYTES)
+                .clamp(POOL_MIN_TAKERS, MAX_TAKERS)
+                .min(rayon::current_num_threads()),
+        )
+    }
+
+    /// Whether `text` may be encoded through the thread pool: long enough
     /// (`PARALLEL_MIN_BYTES`) and a pool with more than one thread to cut
     /// it for. A pool of one thread (a process pinned to one core, a
     /// container with one CPU) encodes the units one after the other and
@@ -3161,19 +3312,16 @@ impl NativeEncoder {
         text: &str,
         at_start: bool,
     ) -> Result<Vec<u32>, Fallback> {
-        self.encode_units(
-            model,
-            text,
-            Self::worth_the_pool(text),
-            false,
-            false,
-            at_start,
-        )
+        let (takers, _standing) = self.takers(text);
+        self.encode_units(model, text, takers, false, false, at_start)
     }
 
     /// [`Self::encode`] with the thread pool used or not; the ids are the
     /// same either way (the units are encoded by the same code, and the
-    /// pool joins their ids in input order).
+    /// pool joins their ids in input order). With the pool the text has it
+    /// to itself, as a call that stands alone (`Takers::Pool`). The tests'
+    /// door to either road for a text of any size.
+    #[cfg(test)]
     pub(crate) fn encode_with(
         &self,
         model: Option<&ModelWrapper>,
@@ -3181,23 +3329,33 @@ impl NativeEncoder {
         parallel: bool,
         add_special_tokens: bool,
     ) -> Result<Vec<u32>, Fallback> {
-        self.encode_units(model, text, parallel, true, add_special_tokens, true)
+        let takers = if parallel {
+            Takers::Pool
+        } else {
+            Takers::Caller
+        };
+        self.encode_units(model, text, takers, true, add_special_tokens, true)
     }
 
-    /// The encode behind [`Self::encode_with`] and [`Self::encode_plain`]:
+    /// The encode behind [`Self::encode`] and [`Self::encode_plain`]:
     /// `added` says whether the added tokens are cut out of the text first,
     /// `framed` whether the post-processor's frame goes around the ids,
     /// `at_start` whether the text starts the input (see
-    /// [`Self::marker_before`]).
+    /// [`Self::marker_before`]), `takers` who takes its units: the calling
+    /// thread alone, the whole pool, or so many jobs of the pool, so that a
+    /// text among others wakes no more threads than its jobs.
     fn encode_units(
         &self,
         model: Option<&ModelWrapper>,
         text: &str,
-        parallel: bool,
+        takers: Takers,
         added: bool,
         framed: bool,
         at_start: bool,
     ) -> Result<Vec<u32>, Fallback> {
+        let parallel = takers != Takers::Caller;
+        #[cfg(test)]
+        TAKERS_OF_LAST_TEXT.with(|last| last.set(1));
         // The scanners' word scans, chosen once per call on the input's
         // length (`WORD_SCAN_MIN_BYTES`): every unit of a long input takes
         // them; a short input walks its runs byte by byte, the chain
@@ -3232,64 +3390,110 @@ impl NativeEncoder {
                 .iter()
                 .map(|unit| Vec::with_capacity(Self::ids_capacity(unit)))
                 .collect();
+            // The takers: every thread of the pool for a text that has it to
+            // itself, else its jobs, no more of them than units (a job with
+            // no unit would be woken for nothing).
+            let pool = rayon::current_num_threads();
+            let jobs = match takers {
+                Takers::Jobs(jobs) => Some(jobs.min(units.len())),
+                Takers::Pool | Takers::Caller => None,
+            };
+            #[cfg(test)]
+            TAKERS_OF_LAST_TEXT
+                .with(|last| last.set(jobs.unwrap_or_else(|| pool.min(units.len()))));
             if units.len() * OWN_UNIT_MIN_BYTES > text.len() {
-                units
-                    .par_iter()
-                    .zip(parts.par_iter_mut())
-                    .enumerate()
-                    .try_for_each(|(index, (unit, ids))| {
-                        let marker = self.marker_before(units, index, at_start);
-                        let mut mapped = String::new();
-                        let mut cache = self.piece_cache_for_text(text.len());
-                        // Filled through a Vec in this thread's frame: the
-                        // slots of `parts` share a cache line or two, and
-                        // every piece appended writes its Vec's length.
-                        let mut filled = std::mem::take(ids);
-                        self.encode_unit(
-                            model,
-                            unit,
-                            marker,
-                            words,
-                            &mut mapped,
-                            &mut filled,
-                            &mut cache,
-                        )?;
-                        self.answer_rest(&mut filled, &mut cache);
-                        *ids = filled;
-                        Ok(())
-                    })?;
+                // A text of many small units is read in runs by the jobs of
+                // its size also where it has the pool to itself: the pool's
+                // iterator over so many units ends it later than three or
+                // four jobs do (measured on pools of 3, 8 and 16).
+                let jobs = jobs.or_else(|| match Self::takers_at_once(text) {
+                    Takers::Jobs(jobs) => Some(jobs.min(units.len())),
+                    Takers::Pool | Takers::Caller => None,
+                });
+                if let Some(jobs) = jobs {
+                    // Runs of neighbours, about as many bytes in each
+                    // (`Self::runs_by_bytes`) and `RUNS_A_TAKER` for each
+                    // job, each job taking the next run until none is left:
+                    // a job whose runs were light goes on with the next one,
+                    // so the jobs end together whatever a unit costs. A job
+                    // hands its units over one by one, so a decline stops
+                    // every job at its next unit, as the iterator over the
+                    // units does.
+                    let runs = Self::runs_by_bytes(units, &mut parts, jobs * RUNS_A_TAKER);
+                    let jobs = jobs.min(runs.len());
+                    #[cfg(test)]
+                    {
+                        TAKERS_OF_LAST_TEXT.with(|last| last.set(jobs));
+                        RUN_BYTES_OF_LAST_TEXT.with(|last| {
+                            *last.borrow_mut() = runs
+                                .iter()
+                                .map(|run| run.1.iter().map(Self::unit_bytes).sum())
+                                .collect();
+                        });
+                    }
+                    // A run is taken once, by the job that drew its number:
+                    // no other thread asks for its lock.
+                    let runs: Vec<Mutex<Option<Run<'_, '_, '_>>>> =
+                        runs.into_iter().map(|run| Mutex::new(Some(run))).collect();
+                    let next = AtomicUsize::new(0);
+                    let take = || {
+                        let run = runs.get(next.fetch_add(1, Ordering::Relaxed))?;
+                        run.lock().unwrap_or_else(PoisonError::into_inner).take()
+                    };
+                    (0..jobs)
+                        .into_par_iter()
+                        .flat_map_iter(|_| {
+                            std::iter::from_fn(take).flat_map(
+                                |(first, units_of_run, ids_of_run)| {
+                                    (first..).zip(units_of_run.iter().zip(ids_of_run))
+                                },
+                            )
+                        })
+                        .try_for_each(|(index, (_, ids))| {
+                            self.pooled_unit(model, units, index, text.len(), words, at_start, ids)
+                        })?;
+                } else {
+                    // The pool to itself: its iterator hands out the units.
+                    parts
+                        .par_iter_mut()
+                        .enumerate()
+                        .try_for_each(|(index, ids)| {
+                            self.pooled_unit(model, units, index, text.len(), words, at_start, ids)
+                        })?;
+                }
             } else {
-                // One callback a unit, as the iterator has, but the thread
-                // that runs a callback chooses its unit: unit k is the own
-                // unit of pool thread k (modulo the pool's size), and a
+                // The thread that runs a callback chooses its unit: unit k
+                // is the own unit of owner k modulo the owners, and a
                 // thread takes its own units first, then any still free. A
                 // text read again so finds a unit's pieces in the cache of
                 // the thread that learned them, when that thread comes for
-                // it (none is sent for; a thread beyond the unit count owns
-                // none). The choice costs two allocations a call more than
-                // counted above (the units' claims and locks, the threads'
-                // counts). A unit costs one winning swap and one lock that
-                // no other thread asks for; every probe on the way to it
-                // costs a count, and a load where it names a unit already
-                // taken.
+                // it (none is sent for). The owners are the pool's threads
+                // for a text that has the pool to itself (a thread beyond
+                // the unit count owns none), else the jobs. The choice
+                // costs two allocations a call more than counted above (the
+                // units' claims and locks, the owners' counts). A unit
+                // costs one winning swap and one lock that no other thread
+                // asks for; every probe on the way to it costs a count, and
+                // a load where it names a unit already taken.
                 let slots: Vec<(AtomicBool, Mutex<&mut Vec<u32>>)> = parts
                     .iter_mut()
                     .map(|ids| (AtomicBool::new(false), Mutex::new(ids)))
                     .collect();
-                let threads = rayon::current_num_threads();
-                // How many of its own units each thread has come for (a
-                // scan for the next one grows with the square of a thread's
+                let owners = jobs.unwrap_or(pool).max(1);
+                // How many of its own units each owner has come for (a
+                // scan for the next one grows with the square of an owner's
                 // units).
-                let came: Vec<AtomicUsize> = (0..threads.min(units.len()))
+                let came: Vec<AtomicUsize> = (0..owners.min(units.len()))
                     .map(|_| AtomicUsize::new(0))
                     .collect();
                 // The units any thread may take are offered once each, in
                 // order.
                 let offered = AtomicUsize::new(0);
-                let take = || {
-                    let me = rayon::current_thread_index().unwrap_or(0);
+                // One unit taken and encoded, or none where none is left.
+                let take = || -> Result<Option<()>, Fallback> {
+                    let me = rayon::current_thread_index().unwrap_or(0) % owners;
                     let own = std::iter::from_fn(|| {
-                        let index = me + came.get(me)?.fetch_add(1, Ordering::Relaxed) * threads;
+                        let index = me + came.get(me)?.fetch_add(1, Ordering::Relaxed) * owners;
                         (index < units.len()).then_some(index)
                     });
                     let rest = std::iter::from_fn(|| {
@@ -3304,31 +3508,29 @@ impl NativeEncoder {
                         // Every offer is out: a unit still free is held by
                         // the callback that fetched its offer, and that one
                         // takes it. No unit is left unread.
-                        return Ok(());
+                        return Ok(None);
                     };
                     // Only the thread that took the unit asks for its lock.
                     let (_, ids) = &slots[index];
                     let mut ids = ids.lock().unwrap_or_else(PoisonError::into_inner);
-                    let marker = self.marker_before(units, index, at_start);
-                    let mut mapped = String::new();
-                    let mut cache = self.piece_cache_for_text(text.len());
-                    let mut filled = std::mem::take(&mut **ids);
-                    self.encode_unit(
-                        model,
-                        &units[index],
-                        marker,
-                        words,
-                        &mut mapped,
-                        &mut filled,
-                        &mut cache,
-                    )?;
-                    self.answer_rest(&mut filled, &mut cache);
-                    **ids = filled;
-                    Ok(())
+                    self.pooled_unit(model, units, index, text.len(), words, at_start, &mut ids)?;
+                    Ok(Some(()))
                 };
-                // The range splits, and a decline stops it, as the iterator
-                // over the units did.
-                (0..units.len()).into_par_iter().try_for_each(|_| take())?;
+                match jobs {
+                    // One job a taker, each taking units until none is
+                    // left. A job hands its units over one by one, so a
+                    // decline stops every job at its next unit.
+                    Some(jobs) => (0..jobs)
+                        .into_par_iter()
+                        .flat_map_iter(|_| std::iter::from_fn(|| take().transpose()))
+                        .try_for_each(|taken| taken)?,
+                    // The pool to itself: one callback a unit; the range
+                    // splits, and a decline stops it, as the iterator over
+                    // the units does.
+                    None => (0..units.len())
+                        .into_par_iter()
+                        .try_for_each(|_| take().map(drop))?,
+                }
                 debug_assert!(
                     slots.iter().all(|(taken, _)| taken.load(Ordering::Relaxed)),
                     "a unit of the text was left unread"
@@ -3423,6 +3625,93 @@ impl NativeEncoder {
         let _ = self
             .load_read
             .set((std::thread::current().id(), Instant::now()));
+    }
+
+    /// The ids of unit `index` of a text of `bytes` bytes on the pool, into
+    /// `ids`, on the piece cache of the thread that took the unit. Filled
+    /// through a Vec in this thread's frame: the slots of the units' ids
+    /// share a cache line or two, and every piece appended writes its
+    /// Vec's length.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "what one unit needs of its call, handed down once"
+    )]
+    fn pooled_unit(
+        &self,
+        model: Option<&ModelWrapper>,
+        units: &[Segment<'_>],
+        index: usize,
+        bytes: usize,
+        words: bool,
+        at_start: bool,
+        ids: &mut Vec<u32>,
+    ) -> Result<(), Fallback> {
+        let marker = self.marker_before(units, index, at_start);
+        let mut mapped = String::new();
+        let mut cache = self.piece_cache_for_text(bytes);
+        let mut filled = std::mem::take(ids);
+        self.encode_unit(
+            model,
+            &units[index],
+            marker,
+            words,
+            &mut mapped,
+            &mut filled,
+            &mut cache,
+        )?;
+        self.answer_rest(&mut filled, &mut cache);
+        *ids = filled;
+        Ok(())
+    }
+
+    /// The bytes of text in a unit: an added token has none, its id is
+    /// known.
+    fn unit_bytes(unit: &Segment<'_>) -> usize {
+        match unit {
+            Segment::Text(text) => text.len(),
+            Segment::Added(_) => 0,
+        }
+    }
+
+    /// `units` and the ids' Vecs beside them cut into runs of neighbours, at
+    /// most `most` of them (two or more), each about as many bytes of text
+    /// and not as many units: a unit goes to the run its middle byte falls
+    /// in when the bytes are dealt out evenly, so no run holds more than an
+    /// even share and one unit. A long message among short turns, a few
+    /// long units side by side, is spread over the runs this way; cut by
+    /// the count of units it stands whole in one run with its share of the
+    /// short turns, and the text takes as long as that run. A share no
+    /// unit's middle falls in makes no run.
+    fn runs_by_bytes<'u, 't, 'p>(
+        units: &'u [Segment<'t>],
+        parts: &'p mut [Vec<u32>],
+        most: usize,
+    ) -> Vec<Run<'u, 't, 'p>> {
+        // At least one byte a share, for a text of added tokens alone.
+        let share = units
+            .iter()
+            .map(Self::unit_bytes)
+            .sum::<usize>()
+            .div_ceil(most)
+            .max(1);
+        let mut runs = Vec::with_capacity(most);
+        let (mut first, mut run, mut seen) = (0, 0, 0);
+        let (mut units_left, mut parts_left) = (units, parts);
+        for (index, unit) in units.iter().enumerate() {
+            let bytes = Self::unit_bytes(unit);
+            let of = ((seen + bytes / 2) / share).min(most - 1);
+            seen += bytes;
+            if of != run && index > first {
+                let (units_of_run, later) = units_left.split_at(index - first);
+                let (ids_of_run, later_ids) =
+                    std::mem::take(&mut parts_left).split_at_mut(index - first);
+                runs.push((first, units_of_run, ids_of_run));
+                (first, units_left, parts_left) = (index, later, later_ids);
+            }
+            run = of;
+        }
+        runs.push((first, units_left, parts_left));
+        runs
     }
 
     /// Room for the ids of one unit, from its bytes: about a token per three
