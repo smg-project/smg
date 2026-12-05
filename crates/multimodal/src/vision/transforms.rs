@@ -969,19 +969,28 @@ fn pil_bilinear(x: f64) -> f64 {
 }
 
 /// Pillow `precompute_coeffs` for one axis: the normalized floating-point
-/// kernel per output index with its source bounds `(start, count)`.
+/// kernel per output index with its source bounds `(start, count)`. The
+/// weights of every output lie back to back in one buffer, beside where each
+/// output's weights start in it and one past the last.
 fn pil_normalized_weights(
     in_size: usize,
     out_size: usize,
     filter: PilResizeFilter,
-) -> (Vec<(usize, usize)>, Vec<Vec<f64>>) {
+) -> (Vec<(usize, usize)>, Vec<f64>, Vec<usize>) {
     let scale = in_size as f64 / out_size as f64;
     let filterscale = if scale >= 1.0 { scale } else { 1.0 };
     let support = filter.support() * filterscale;
     let inv = 1.0 / filterscale;
 
+    // An output reads at most `ceil(2 * support)` sources, and no more than
+    // the axis holds.
+    let reach = ((2.0 * support).ceil() as usize)
+        .saturating_add(1)
+        .min(in_size);
     let mut bounds = Vec::with_capacity(out_size);
-    let mut weights = Vec::with_capacity(out_size);
+    let mut weights = Vec::with_capacity(out_size.saturating_mul(reach));
+    let mut starts = Vec::with_capacity(out_size + 1);
+    starts.push(0);
     for xx in 0..out_size {
         let center = (xx as f64 + 0.5) * scale;
         let mut xmin = (center - support + 0.5) as i64;
@@ -995,22 +1004,22 @@ fn pil_normalized_weights(
         let xmin = xmin as usize;
         let xmax = (xmax as usize).saturating_sub(xmin);
 
-        let mut w = vec![0.0_f64; xmax];
+        let start = weights.len();
         let mut tot = 0.0;
-        for (x, wx) in w.iter_mut().enumerate() {
+        for x in 0..xmax {
             let v = filter.weight(((x + xmin) as f64 - center + 0.5) * inv);
-            *wx = v;
+            weights.push(v);
             tot += v;
         }
         if tot != 0.0 {
-            for wx in &mut w {
+            for wx in &mut weights[start..] {
                 *wx /= tot;
             }
         }
         bounds.push((xmin, xmax));
-        weights.push(w);
+        starts.push(weights.len());
     }
-    (bounds, weights)
+    (bounds, weights, starts)
 }
 
 /// How a normalized kernel is turned into integer taps.
@@ -1038,9 +1047,110 @@ pub(super) enum KernelQuantization {
 /// below 2^31.
 pub(super) struct FixedKernel {
     pub(super) bounds: Vec<(usize, usize)>,
-    pub(super) taps: Vec<Vec<i32>>,
+    pub(super) taps: KernelTaps,
     pub(super) precision: u32,
 }
+
+/// The integer taps of one axis: every output's taps back to back in one
+/// buffer, beside where each output's taps start in it and one past the
+/// last, so building an axis allocates twice and not once an output.
+pub(super) struct KernelTaps {
+    values: Vec<i32>,
+    starts: Vec<usize>,
+}
+
+impl KernelTaps {
+    /// The number of outputs.
+    pub(super) fn len(&self) -> usize {
+        self.starts.len() - 1
+    }
+
+    /// The taps of every output, in output order.
+    pub(super) fn iter(&self) -> TapRows<'_> {
+        self.rows(0..self.len())
+    }
+
+    /// The taps of the outputs `outputs`, in output order.
+    pub(super) fn rows(&self, outputs: Range<usize>) -> TapRows<'_> {
+        let starts = &self.starts[outputs.start..=outputs.end];
+        TapRows {
+            values: &self.values[starts[0]..starts[starts.len() - 1]],
+            starts,
+        }
+    }
+
+    /// Keeps the outputs `outputs` alone, in place.
+    fn keep(&mut self, outputs: Range<usize>) {
+        let (first, end) = (self.starts[outputs.start], self.starts[outputs.end]);
+        self.values.truncate(end);
+        self.values.drain(..first);
+        self.starts.truncate(outputs.end + 1);
+        self.starts.drain(..outputs.start);
+        for start in &mut self.starts {
+            *start -= first;
+        }
+    }
+}
+
+impl std::ops::Index<usize> for KernelTaps {
+    type Output = [i32];
+
+    fn index(&self, output: usize) -> &[i32] {
+        &self.values[self.starts[output]..self.starts[output + 1]]
+    }
+}
+
+impl<'a> IntoIterator for &'a KernelTaps {
+    type Item = &'a [i32];
+    type IntoIter = TapRows<'a>;
+
+    fn into_iter(self) -> TapRows<'a> {
+        self.iter()
+    }
+}
+
+#[cfg(test)]
+impl From<Vec<Vec<i32>>> for KernelTaps {
+    fn from(rows: Vec<Vec<i32>>) -> Self {
+        let mut starts = vec![0];
+        starts.extend(rows.iter().scan(0, |end, taps| {
+            *end += taps.len();
+            Some(*end)
+        }));
+        Self {
+            values: rows.concat(),
+            starts,
+        }
+    }
+}
+
+/// The taps of a run of outputs of a [`KernelTaps`], one slice an output.
+#[derive(Clone)]
+pub(super) struct TapRows<'a> {
+    values: &'a [i32],
+    starts: &'a [usize],
+}
+
+impl<'a> Iterator for TapRows<'a> {
+    type Item = &'a [i32];
+
+    fn next(&mut self) -> Option<&'a [i32]> {
+        let &[start, end, ..] = self.starts else {
+            return None;
+        };
+        let (taps, rest) = self.values.split_at(end - start);
+        self.values = rest;
+        self.starts = &self.starts[1..];
+        Some(taps)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.starts.len().saturating_sub(1);
+        (len, Some(len))
+    }
+}
+
+impl ExactSizeIterator for TapRows<'_> {}
 
 impl FixedKernel {
     pub(super) fn new(
@@ -1049,16 +1159,13 @@ impl FixedKernel {
         filter: PilResizeFilter,
         quantization: KernelQuantization,
     ) -> Self {
-        let (bounds, weights) = pil_normalized_weights(in_size, out_size, filter);
+        let (bounds, weights, starts) = pil_normalized_weights(in_size, out_size, filter);
         let precision = match quantization {
             KernelQuantization::Pillow => PIL_PRECISION_BITS,
             KernelQuantization::TorchUint8 => {
                 // PyTorch's `_compute_index_ranges_int16_weights`: the largest
                 // weight is the (positive) centre tap of some output index.
-                let max_weight = weights
-                    .iter()
-                    .flatten()
-                    .fold(0.0_f64, |max, &weight| max.max(weight));
+                let max_weight = weights.iter().fold(0.0_f64, |max, &weight| max.max(weight));
                 let mut precision = 0;
                 while precision < PIL_PRECISION_BITS {
                     let next = (0.5 + max_weight * f64::from(1_u32 << (precision + 1))) as i64;
@@ -1072,23 +1179,19 @@ impl FixedKernel {
         };
         let coeff_scale = f64::from(1_u32 << precision);
         // Round half away from zero into fixed point (Pillow and PyTorch alike).
-        let taps = weights
+        let values = weights
             .iter()
-            .map(|w| {
-                w.iter()
-                    .map(|&c| {
-                        if c < 0.0 {
-                            (-0.5 + c * coeff_scale) as i32
-                        } else {
-                            (0.5 + c * coeff_scale) as i32
-                        }
-                    })
-                    .collect()
+            .map(|&c| {
+                if c < 0.0 {
+                    (-0.5 + c * coeff_scale) as i32
+                } else {
+                    (0.5 + c * coeff_scale) as i32
+                }
             })
             .collect();
         Self {
             bounds,
-            taps,
+            taps: KernelTaps { values, starts },
             precision,
         }
     }
@@ -1099,8 +1202,7 @@ impl FixedKernel {
     fn window(mut self, window: Range<usize>) -> Self {
         self.bounds.truncate(window.end);
         self.bounds.drain(..window.start);
-        self.taps.truncate(window.end);
-        self.taps.drain(..window.start);
+        self.taps.keep(window);
         self
     }
 
@@ -1208,7 +1310,7 @@ fn pil_h_outputs<const C: usize>(row: &[u8], kernel: &FixedKernel, first: usize,
         .0
         .iter_mut()
         .zip(&kernel.bounds[first..])
-        .zip(&kernel.taps[first..])
+        .zip(kernel.taps.rows(first..kernel.taps.len()))
     {
         let mut sums = [half; C];
         for (pixel, &tap) in row[x0 * C..(x0 + n) * C]
@@ -1518,10 +1620,10 @@ impl SplitTaps {
         step: usize,
         whole_step: usize,
     ) -> Self {
-        let outputs = &kernel.taps[first..first + count];
-        let longest = outputs.iter().map(Vec::len).max().unwrap_or(0);
+        let outputs = kernel.taps.rows(first..first + count);
+        let longest = outputs.clone().map(<[i32]>::len).max().unwrap_or(0);
         let whole = outputs
-            .iter()
+            .clone()
             .flatten()
             .all(|&tap| i16::try_from(tap).is_ok());
         if whole {
@@ -1646,7 +1748,13 @@ impl GroupTaps {
     /// the arm's limit; the axis then takes the split-tap arm.
     fn new<const C: usize>(kernel: &FixedKernel) -> Option<Self> {
         let count = kernel.bounds.len();
-        let longest = kernel.taps.iter().map(Vec::len).max().unwrap_or(0).max(1);
+        let longest = kernel
+            .taps
+            .iter()
+            .map(<[i32]>::len)
+            .max()
+            .unwrap_or(0)
+            .max(1);
         let most_steps = longest.div_ceil(4);
         let outputs = (2..=16 / C).rev().find(|&outputs| {
             kernel.bounds.chunks(outputs).all(|group| {
@@ -1752,7 +1860,13 @@ impl LongTaps {
     const GROUP_FLOOR: usize = 2;
 
     fn new<const C: usize>(kernel: &FixedKernel) -> Self {
-        let longest = kernel.taps.iter().map(Vec::len).max().unwrap_or(0).max(1);
+        let longest = kernel
+            .taps
+            .iter()
+            .map(<[i32]>::len)
+            .max()
+            .unwrap_or(0)
+            .max(1);
         let most_steps = longest.div_ceil(Self::TAPS);
         let levels = chunk_levels(kernel);
         let stride = 64 * levels * most_steps;
@@ -1791,10 +1905,10 @@ struct ChunkTaps {
 #[cfg(target_arch = "x86_64")]
 impl ChunkTaps {
     fn new(kernel: &FixedKernel, first: usize, count: usize) -> Self {
-        let outputs = &kernel.taps[first..first + count];
+        let outputs = kernel.taps.rows(first..first + count);
         let steps = outputs
-            .iter()
-            .map(Vec::len)
+            .clone()
+            .map(<[i32]>::len)
             .max()
             .unwrap_or(0)
             .max(1)
@@ -6786,7 +6900,7 @@ mod tests {
         let levels = |tap: i32| {
             chunk_levels(&FixedKernel {
                 bounds: vec![(0, 2)],
-                taps: vec![vec![1, tap]],
+                taps: vec![vec![1, tap]].into(),
                 precision: 15,
             })
         };
