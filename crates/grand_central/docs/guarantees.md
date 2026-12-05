@@ -520,8 +520,9 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - An id listed as a single's lease and as a pair's side ends the stream with `INVALID_ARGUMENT` at the last page.
   So does a pair whose two sides state two kinds.
 
-- A page states no canary.
-  A decode decided again on a restored pair runs under its binding's own profiles.
+- A page states no canary, and no revision of a prefill worker's row.
+  So a pair that the controller neither holds nor remembers takes no second decode.
+  Its decode call is shed `NoEndpoints` under `prefill-gone`, and the gateway sends the decode from the first answer.
 
 **What a restored lease carries.**
 

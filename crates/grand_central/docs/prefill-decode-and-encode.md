@@ -103,7 +103,7 @@ Under a controller, the gateway uses the `pairing` value of each spec the contro
 
 ### Workers under the controller
 
-The controller pairs workers by what their labels report, and reads the labels as a gateway does, but compares no prepared-input contract.
+The controller pairs workers by what their labels report, and reads the labels as a gateway does, the prepared-input contract among them.
 Its discovery writes the pairing protocol and the KV connector among a found worker's labels.
 A worker registered over the registration RPC takes its runtime from that call's `spec.runtime` field, not from the policy spec.
 For workers whose labels report no transport, use `lenient` or `off`.
@@ -122,6 +122,11 @@ Each route asks for that second pick when the prefill has answered.
 Under a controller it asks the controller, and waits 5 ms for the answer.
 With no controller, or where the gateway's own engine made the first decision, the gateway makes the second pick itself.
 If the second answer picks no decode, or no answer comes within the wait, the route uses the decode from the first answer.
+
+A controller picks no second decode if the prefill worker's registration changed after the first pick.
+Nor does a controller that became leader after the first pick: it does not know the registration that pick read.
+The route then uses the decode from the first answer, which matched the prefill worker as it was.
+The gateway's own second pick has no such check.
 
 The decode is picked a second time only when the route sends the prefill first and waits for its answer.
 A pair whose two sides are sent together stays with its one decision.

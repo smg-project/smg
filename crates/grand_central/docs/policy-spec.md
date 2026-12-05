@@ -2593,11 +2593,18 @@ A gateway under a controller pairs by the word of each spec its controller pushe
 
 | `pairing` | What it rejects |
 |---|---|
-| `off` | Nothing: it skips the descriptor checks. |
+| `off` | Nothing of the KV handoff: it skips those descriptor checks. |
 | `lenient` (default) | Known differences. |
 | `strict` | Also a missing runtime or transport, a hard fact missing on one side, and different versions when both are provided. |
 
 These rules stand beside the modes:
+
+- In every mode, a worker that states a prepared-input contract pairs only with a worker that states the same contract.
+  A worker that states none pairs only with a worker that states none.
+  `off` does not switch this rule off.
+
+- The rule names that refusal `prepared_input`.
+  On a wire other than HTTP, two known runtimes that differ are named first, as `runtime`.
 
 - Under `lenient` and `strict`, both sides may omit a KV layout fact, and a shared explicit protocol settles the handoff after the runtime check.
 
@@ -2608,6 +2615,8 @@ These rules stand beside the modes:
   Whoever holds the worker objects derives it from them (`PairClasses::derive`), under the pairing mode of the spec in force.
 
 - An embedded host that uses the store can supply the runtime and a KV handoff descriptor.
+  The descriptor holds the worker's prepared-input contract too.
+  A host that keeps worker objects reads the contract of the worker object alone, whatever a row's descriptor states.
 
 `plans.pd-pair.decode` says when the decode side is picked: `with-prefill` (the default) or `after-prefill`.
 See [A decode chosen after its prefill](embedding.md#a-decode-chosen-after-its-prefill).
@@ -2627,7 +2636,7 @@ Workers of the standalone service pair by their labels:
 
 - A worker registered this way, or found by the controller's own discovery, pairs by what its labels report, as a gateway reads them.
 
-- The labels report its transfer backend or `kv_connector`, its version, its KV layout facts and its operator's `pairing_protocol`.
+- The labels report its transfer backend or `kv_connector`, its version, its KV layout facts, its operator's `pairing_protocol` and its prepared-input contract.
 
 - The controller's discovery writes a found worker's pairing protocol and KV connector among that worker's labels.
 

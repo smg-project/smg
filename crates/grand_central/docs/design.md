@@ -1781,6 +1781,7 @@ A pair's refusal names the side it is for (`Shed::side`): the role the gateway's
 It is the prefill side where the prefill's picker declined, and where the prefills stand at their admission limit.
 It is the decode side where the prefill was picked and the decode's own run refused.
 A decode decided again names the decode side where its own run refused, and the prefill side where the held prefill left its list.
+At a controller it names the prefill side too where the held prefill's row was written again since the pair's first decision, or the lease keeps no revision of it.
 
 Where the prefill side places nobody else, the side is the first of these that holds, in that selection's order (`pair_pass` in `model_gateway/src/routers/common/placement.rs`):
 
@@ -4367,7 +4368,7 @@ The membership log tells the data once more:
 |---|---|---|
 | the worker record | the store's table of records (`store/memory.rs`) | the code that keeps the objects, among its reads: a record's status where a leader's log tells it, and a first copy, for the status the log told of each record; and the store itself, for its published copy and the membership log's event |
 | the worker object | the worker-crate registry | the health checker, the follower of cache events, a decision, and a watcher's, a standby's and an operator's first copy |
-| the remainder: 20 of the 26 facts and one bit of a twenty-first, with the record's id and revision | beside each worker object (`worker_host/remainder.rs`) | a decision, for the record's id, whether the worker takes images, its wire modes and from where it is reached. A pair's classes read the worker's engine kind, as the worker crate reads a name it knows, and its pairing descriptor too, and for a record that states no descriptor the pairing facts its worker object derives of its labels. What the worker states for a request's hard demands is lent with the list, and a frame that states a demand is held to it. The follower of cache events asks here whether a worker's events are indexed: its signals stand here and its models on the object (`worker_host/kv_feed.rs:182`, through `Objects::row_of`) |
+| the remainder: 20 of the 26 facts and one bit of a twenty-first, with the record's id and revision | beside each worker object (`worker_host/remainder.rs`) | a decision, for the record's id, whether the worker takes images, its wire modes and from where it is reached. A pair's classes read the worker's engine kind, as the worker crate reads a name it knows, and its pairing descriptor too, and for a record that states no descriptor the pairing facts its worker object derives of its labels. They read the prepared-input contract of the worker object alone. What the worker states for a request's hard demands is lent with the list, and a frame that states a demand is held to it. The follower of cache events asks here whether a worker's events are indexed: its signals stand here and its models on the object (`worker_host/kv_feed.rs:182`, through `Objects::row_of`) |
 | the published copy: of a record its id alone, in a controller's list of the members and in a gateway's vetoes; with them the generation and the clock | the store | a decision, for its gateway's vetoes and to test its pick against the list of members; every other loader reads the generation; no row of a record stands in it and no request is decided over it. A pick's booking reads no copy: the lease's file asks the code that keeps the objects for the worker's count, and keeps the handle it is answered |
 | the membership log's event | `service/replication/log.rs` | a watcher behind its first copy; a standby |
 
@@ -4393,6 +4394,15 @@ The code that keeps the objects writes one with every object it builds.
 A decision reads the remainder's facts, among them the record's id, whether the worker takes images, its wire modes and from where it is reached.
 A pair's classes read the worker's engine kind, as the worker crate reads a name it knows, and its pairing descriptor too.
 A record that states no descriptor is read by what its worker object offers a partner: the pairing facts the object derives of the record's labels and engine kind, as a gateway reads them of its own worker.
+A host that keeps worker objects reads the prepared-input contract of the worker object alone.
+Where the object states none the worker has none, whatever its row's descriptor states.
+So a descriptor can neither hide, replace nor outlive the contract its worker states.
+A decode decided behind its prefill pairs by the class its prefill's worker has at that call.
+So a pairing fact patched between the two can pair the held prefill with a decode that it could not pair with when it was sent.
+A controller's lease keeps the revision of its prefill's row, as the pair's first decision read it, and a decode call that finds another takes no worker.
+A gateway's page states no revision, so a lease that a new leader restores from one keeps none, and its decode call takes no worker either.
+Either call is shed under `prefill-gone` with no stage asked, and the pair keeps its first decode.
+A defect still, its cure owed, on one road: a host's own second pick keeps no such word.
 The controller's door lays no descriptor, since its log holds none, so a controller's workers pair by their labels; its reading of a worker's spec lays the pairing protocol and the KV connector the spec holds among those labels.
 The controller's registration calls decide a write over a whole record read back (step 1 below).
 Of the 26 facts a worker's record holds:
@@ -5061,11 +5071,11 @@ A *recorder* is an ignored test beside classic's own code that runs it and write
 The sheets are in `crates/grand_central/tests/classic/sheets/`.
 A crate test replays each line through the crate and compares.
 
-On main: 24 sheets, 634 lines.
+On main: 24 sheets, 642 lines.
 
 | | Sheets | Lines |
 |---|---|---|
-| replayed and passing | 23 | 629 |
+| replayed and passing | 23 | 637 |
 | recorded, replayed by nothing (`constraint_decider`) | 1 | 5 |
 | replayed through the engine (`InProcess`) | **10**, and 31 lines of `prefix_hash` | **227** |
 | replayed lines held to an answer of the crate's own, not classic's | | 6 |
@@ -5087,12 +5097,12 @@ Five things follow, and they are the first work of section 16.
    The other replays of a decision sheet call the decision function over hand-built candidates.
 
    Twenty sheets (560 lines) record a decision, and each has to replay through `InProcess` over worker objects.
-   The other four (74 lines: `overload` 25, `pair_index` 23, `minimum_tokens` 18, `sticky_rank` 8) record an answer of the host.
+   The other four (82 lines: `overload` 25, `pair_index` 31, `minimum_tokens` 18, `sticky_rank` 8) record an answer of the host.
 
    The engine reads the overload verdict that the host's load monitor wrote on the worker object.
    It is handed each prefill's partners with a pair's two lists.
    It names the rank a worker registered, never one of the ranks behind a worker that stands for all of them.
-   In a host's own process those answers are classic's own code, which stays, so the 74 lines hold there with no replay.
+   In a host's own process those answers are classic's own code, which stays, so the 82 lines hold there with no replay.
    For the two rank sheets that rests on a rule of the gateway's change (section 9.2).
 
    On main `pair_index` replays through the pairing rule a controller derives its pair classes by (`PairClasses::derive`), `sticky_rank` replays over rank objects through `InProcess`, and `overload` (25 lines) replays as recorded through the worker crate's load monitor, built as a host builds it, where the worker is one object for all its ranks.
@@ -6045,14 +6055,14 @@ Each stage ends with a test, and the next does not start before it.
 | 5 | **A gateway under a controller** (section 11). | A cluster run: gateways under a controller beside classic, with the controller stopped and started under load. |
 
 **Stage 1's end.**
-Every line of the 20 sheets that record a decision (560 of section 13.1's 634) replays through the kept engine over worker objects.
+Every line of the 20 sheets that record a decision (560 of section 13.1's 642) replays through the kept engine over worker objects.
 Each difference from classic is fixed or accepted as a named difference.
 Under decision 3 (a) the 16 `prefix_hash` lines that measure a key's tokens or a spread of prompts replay there with no ring lent.
 Their proof for a gateway is stage 3's.
 
 **Stage 4's end.**
 The controller's own tests pass on `InProcess`, and the store-backed engine is gone.
-Each of the 74 lines of the four host sheets (section 13.1) is answered by the host's code that the controller takes from the worker crate, or by a rule of the crate's with its differences named.
+Each of the 82 lines of the four host sheets (section 13.1) is answered by the host's code that the controller takes from the worker crate, or by a rule of the crate's with its differences named.
 
 Differences are named so far on two of the sheets.
 The `sticky_rank` lines that the crate decides apart answer by the ring and the picker, where the gateway sets no rank (section 13.1).

@@ -37,7 +37,7 @@
 //! | `zone`, `encode`, `max_running`, `priority` | not carried: a decision's facts, read of the store's rows and never of an object |
 //! | `vision` | not carried to the object: a decision's fact, which the holder keeps beside the object and lends with each list (`Objects::lent`). [`facts()`] takes it of the worker's `supports_vision` label, as a gateway's own selection reads that label: no images where the label says `false`, images for any other value and for no label. The standing row has no word in it |
 //! | `demand_facts` | not carried to the object: a decision's facts, which the holder keeps beside the object and lends with each list (`Objects::lent`). [`facts()`] keeps the standing row's number of the worker's runtime and its way to decide a constraint. It takes whether the worker processes media by reference, and whether by its registering host's own pipeline, of the worker crate's rule over the worker's runtime, its wire and its `mm_processor` label, as a gateway's own selection reads them: the standing row has no word in either. The block's context window goes a third way. A worker on the gRPC wire whose cards each state a window above zero states the widest over the standing row's, and a replacement by id states the worker's alone ([`Over::Replaced`]). The cards of the object a holder builds of a row state the window its labels name, where they name one: that window is not the row's, which the row keeps |
-//! | `pairing` | not carried to the object: a decision's fact, read of the store's rows. The object derives its own at its build ([`pairing_descriptor`] reads it). [`facts()`] keeps the standing row's, and so does the controller's door, whose log carries none. A row that states none pairs by its object's own, so [`facts()`] lays the pairing facts a worker's spec holds among the row's labels |
+//! | `pairing` | not carried to the object: a decision's fact, read of the store's rows. The object derives its own at its build ([`pairing_descriptor`] reads it). [`facts()`] keeps the standing row's, and so does the controller's door, whose log carries none. A row that states none pairs by its object's own, so [`facts()`] lays the pairing facts a worker's spec holds among the row's labels. Every row pairs by the prepared-input contract its object states, whatever its descriptor states |
 //! | `overload` | not carried to the object by a holder built with no thresholds: nothing judges its workers. Under a host whose own load monitor judges it ([`Objects::with_overload_thresholds`]), the object's thresholds: the row's own, each over the host's default for its signal, the usage as a ratio. A row of the external runtime takes no default, and no row takes one while the host's document switches it off ([`Objects::state_overload_switch`]). [`facts()`] states the thresholds of the object's own registration over the standing row's. A replacement by id states them whole: one it leaves out is cleared ([`Over::Replaced`]) |
 //!
 //! No fact of a row lands in the other fields of a worker's spec, and a
@@ -185,6 +185,8 @@ pub(crate) use object::{dial_address, runtime, wire_number};
 #[cfg(feature = "follower")]
 pub(crate) use objects::HeldRows;
 pub use objects::Objects;
+#[cfg(feature = "controller")]
+pub(crate) use objects::RowLent;
 #[cfg(feature = "controller")]
 pub(crate) use sent_trees::SentTrees;
 pub use steps::{

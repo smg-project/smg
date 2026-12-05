@@ -82,7 +82,7 @@ What a new leader does not keep:
 | Kept decision records | They can no longer be read. |
 | The place of a [held request](#a-held-request) whose gateway has not asked yet | Until its gateway asks, another request can go ahead of it when the workers are no longer too busy: a new arrival, or a held request that asked first. |
 | A held request's ticket at a full hold | New arrivals can fill the hold before its gateway asks: the request, if it would still wait, then gets 429 with the code `policy_hold_full`. |
-| [A canary's](policy-spec.md#a-canary-profile) choice for a prefill-decode pair in flight | Not restored: a later decode of that pair runs under the binding's own profiles, not the canary's. |
+| A pair's [second pick](prefill-decode-and-encode.md#pick-the-decode-after-the-prefill), for a pair in flight | Not made: the new leader does not know the prefill worker's registration as the first pick read it, so the route uses the decode from the first answer. |
 
 A pin that a gateway no longer keeps is not restored: that session is placed anew at its next request.
 
