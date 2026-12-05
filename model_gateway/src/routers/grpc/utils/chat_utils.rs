@@ -1868,45 +1868,9 @@ fn call_text_bytes(call: &FunctionCallResponse) -> usize {
 
 type ChatRenderResult = (ProcessedMessages, PromptEncoding, Option<Arc<ForcedCalls>>);
 
-enum ChatRender {
-    Ready(ChatRenderResult),
-    Python(PreparedChat),
-}
-
-impl ChatRender {
-    async fn finish(
-        self,
-        tokenizer: &dyn Tokenizer,
-        placeholder_tokens: Option<&PlaceholderTokens>,
-    ) -> Result<ChatRenderResult, PromptError> {
-        match self {
-            Self::Ready(result) => Ok(result),
-            Self::Python(prepared) => {
-                let renderer = tokenizer.python_chat_renderer().ok_or_else(|| {
-                    PromptError::TemplateFailed("Python chat renderer is unavailable".into())
-                })?;
-                let rendered = renderer
-                    .render(
-                        &prepared.messages,
-                        prepared.params(),
-                        prepared.assistant_prefix.as_deref(),
-                    )
-                    .await
-                    .map_err(|error| PromptError::of_render(&error))?;
-                Ok(finish_chat_render(
-                    placeholder_tokens,
-                    rendered,
-                    prepared.forced_calls,
-                ))
-            }
-        }
-    }
-}
-
 /// Render in place under [`RENDER_OFFLOAD_MIN_BYTES`] of message text. From
 /// there on, run the Rust preparation and rendering on the blocking pool
-/// behind the [`encode_permits`]. A Python render is awaited on the request
-/// task after preparation. `rendered` is [`request_as_rendered`] of
+/// behind the [`encode_permits`]. `rendered` is [`request_as_rendered`] of
 /// `request`: the request itself is shared with the job, a narrowed copy is
 /// lent to it and handed back with the render, and neither is copied. The
 /// job runs inside the span the request's task is in, so a line the render
@@ -1951,9 +1915,7 @@ where
             provider,
             call_turns,
             needs_tool_descriptions,
-        )?
-        .finish(tokenizer.as_ref(), placeholder_tokens)
-        .await;
+        );
     }
     let narrowed = match std::mem::replace(rendered, std::borrow::Cow::Borrowed(&**request)) {
         std::borrow::Cow::Owned(narrowed) => Some(narrowed),
@@ -1984,7 +1946,7 @@ where
         );
         (render, narrowed)
     }));
-    let render = match job.await {
+    match job.await {
         Ok((render, narrowed)) => {
             if let Some(narrowed) = narrowed {
                 *rendered = std::borrow::Cow::Owned(narrowed);
@@ -2011,8 +1973,7 @@ where
                 )
             }
         },
-    }?;
-    render.finish(tokenizer.as_ref(), placeholder_tokens).await
+    }
 }
 
 fn render_or_prepare_chat(
@@ -2023,7 +1984,7 @@ fn render_or_prepare_chat(
     provider: ProviderProfile,
     call_turns: &dyn Fn() -> CallTurns,
     needs_tool_descriptions: &dyn Fn() -> bool,
-) -> Result<ChatRender, PromptError> {
+) -> Result<ChatRenderResult, PromptError> {
     let prepared = prepare_chat_template(
         request,
         tokenizer,
@@ -2033,12 +1994,7 @@ fn render_or_prepare_chat(
         call_turns,
         needs_tool_descriptions,
     )?;
-    if tokenizer.python_chat_renderer().is_some() {
-        return Ok(ChatRender::Python(prepared));
-    }
-    prepared
-        .render_sync(tokenizer, placeholder_tokens)
-        .map(ChatRender::Ready)
+    prepared.render_sync(tokenizer, placeholder_tokens)
 }
 
 /// [`process_chat_messages_with_placeholders`] with what the prepared set of
@@ -2168,21 +2124,8 @@ fn prepare_chat_template(
         build_chat_template_kwargs(request, provider, tokenizer.thinking_key_name(), |name| {
             tokenizer.template_reads(name)
         });
-    if tokenizer
-        .python_chat_renderer()
-        .is_some_and(|renderer| !renderer.declares(REASONING_EFFORT_KEY))
-    {
-        // Forward explicit template kwargs. The request's API-level effort
-        // becomes a Python kwarg only when the method declares it.
-        if let Some(effort) = request
-            .chat_template_kwargs
-            .as_ref()
-            .and_then(|args| args.get(REASONING_EFFORT_KEY))
-        {
-            kwargs.insert(REASONING_EFFORT_KEY.to_string(), effort.clone());
-        } else {
-            kwargs.remove(REASONING_EFFORT_KEY);
-        }
+    if !tokenizer.template_reads(REASONING_EFFORT_KEY) {
+        hand_explicit_effort(&mut kwargs, request);
     }
 
     if matches!(
@@ -2230,6 +2173,23 @@ fn prepare_chat_template(
         continue_final_message: native_continuation,
         assistant_prefix,
     })
+}
+
+/// The effort a renderer that does not read `reasoning_effort` is handed: the
+/// request's explicit template kwarg as written, and never the request-level
+/// effort, which reaches a renderer only where it reads the key. The two are
+/// held apart here because a Python method that takes `**kwargs` gets every
+/// client kwarg but the controls the gateway adds.
+fn hand_explicit_effort(kwargs: &mut HashMap<String, Value>, request: &ChatCompletionRequest) {
+    if let Some(effort) = request
+        .chat_template_kwargs
+        .as_ref()
+        .and_then(|args| args.get(REASONING_EFFORT_KEY))
+    {
+        kwargs.insert(REASONING_EFFORT_KEY.to_string(), effort.clone());
+    } else {
+        kwargs.remove(REASONING_EFFORT_KEY);
+    }
 }
 
 fn finish_chat_render(

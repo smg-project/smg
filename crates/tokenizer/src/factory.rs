@@ -684,7 +684,14 @@ async fn load_python_fallback(
     }
     .await;
     match &result {
-        Ok(_) => tracing::info!(source = %dir.display(), "loaded Python chat renderer"),
+        Ok(renderer) if renderer.started() => {
+            tracing::info!(source = %dir.display(), "loaded Python chat renderer");
+        }
+        // The start's own warning holds the reason.
+        Ok(_) => tracing::info!(
+            source = %dir.display(),
+            "loaded Python chat renderer with no process yet: a render past the restart wait starts one"
+        ),
         Err(error) if error.is::<NoCustomRenderer>() => {
             tracing::debug!(source = %dir.display(), %error, "no custom Python chat renderer");
         }
@@ -692,15 +699,11 @@ async fn load_python_fallback(
             tracing::warn!(source = %dir.display(), error = %format!("{error:#}"), "could not load Python chat renderer");
         }
     }
-    // The tokenizer remains available for plain encoding.
-    state.set_python_fallback(result.map_err(|error| {
-        let message = format!("{error:#}");
-        if error.is::<NoCustomRenderer>() || error.is::<ChatTemplateLoadError>() {
-            PythonChatFailure::Unavailable(message)
-        } else {
-            PythonChatFailure::Startup(message)
-        }
-    }));
+    // The tokenizer remains available for plain encoding; a renderer whose process failed to
+    // start tries again itself.
+    state.set_python_fallback(
+        result.map_err(|error| PythonChatFailure::Unavailable(format!("{error:#}"))),
+    );
 }
 
 /// Only a checkpoint with no Jinja can attempt Python. A configured value
