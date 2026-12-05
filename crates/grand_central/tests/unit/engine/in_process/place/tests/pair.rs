@@ -6,17 +6,24 @@ pub(super) mod canary;
 mod decode_again;
 mod issued;
 mod named;
+#[path = "pair/lent/no_block.rs"]
 mod no_block;
 mod overriding;
 mod owed_nothing;
 pub(super) mod ring_by_request;
+#[path = "pair/lent/ring_words.rs"]
 mod ring_words;
 pub(super) mod rows;
+#[path = "pair/rule/rule_cell.rs"]
 mod rule_cell;
+#[path = "pair/rule/ruled.rs"]
 mod ruled;
 pub(super) mod trace_rows;
+#[path = "pair/lent/trees.rs"]
 mod trees;
+#[path = "pair/rule/turns.rs"]
 pub(super) mod turns;
+#[path = "pair/rule/waits.rs"]
 mod waits;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
