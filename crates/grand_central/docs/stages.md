@@ -163,7 +163,7 @@ A fraction's range includes its ends unless its line says otherwise.
 
 - A predicted hit must exceed `threshold`.
 
-- For a request decided inside a tree the host lends, the stage reads the match's own share: the match's tokens or characters over the request's.
+- For a request decided inside a tree the host lends, the stage reads the match's own share: the match's tokens or UTF-8 bytes over the request's.
 
 - Where that share is over `threshold`, every worker the match names is a holder, though the match is under one block.
 

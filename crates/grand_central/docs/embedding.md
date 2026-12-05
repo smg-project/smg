@@ -135,7 +135,7 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 
 - A request decided inside a tree its host lends is given the rows the tree's match names, and the match's own two numbers.
 
-- The two are the match's size and the request's, in the tree's unit: tokens or characters.
+- The two are the match's size and the request's, in the tree's unit: tokens or UTF-8 bytes.
 
 - A pick of a worker named among the match's holders states those two numbers, and names the tree as their source (`OverlapSource::Tree`).
 

@@ -1163,7 +1163,7 @@ The engine decides inside the lent tree's one walk, as classic does, and the wal
   The tree is asked for whatever the model's index holds: an index speaks of token blocks.
   The gateway lends its string trees, and names a request's entry there by classic's own key.
 
-- **[built]** A decision inside a lent tree reads the match by its own two numbers: its size and the request's, in the tree's unit, tokens or characters, a partition's marker in neither.
+- **[built]** A decision inside a lent tree reads the match by its own two numbers: its size and the request's, in the tree's unit, tokens or UTF-8 bytes, a partition's marker in neither.
   A host whose ids are no token ids states how many tokens one page of its tree stands for (`TokenKey::page_tokens`), and the engine counts both numbers by it.
   The built-in prefix stage divides them as classic does, with nothing rounded to a block.
   Where the share is over the stage's threshold every worker of the match is a holder, though the match is under one block.
@@ -2963,7 +2963,7 @@ pub struct Placement<'a> {               // built, see part 3
     pub routing_key: Option<&'a str>,    // the key the document derived, for the in-flight counters
     pub profile: &'static str,           // the label of the profile that picked, for the host's own counts
     pub decode_profile: Option<&'static str>, // a pair's decode side's profile, by its label
-    pub overlap: Overlap,                // how much of the request the worker it goes to holds, of how much: leading blocks, or a lent tree's tokens or characters
+    pub overlap: Overlap,                // how much of the request the worker it goes to holds, of how much: leading blocks, or a lent tree's tokens or UTF-8 bytes
     // private: the lease, where the pick has one (section 6): an encode request's always
 }
 
@@ -3701,7 +3701,7 @@ request ──> route (HTTP or gRPC, any family)
   They fill `PlaceRequest` from the inputs they already take.
   A route names the answer's type and makes its load guard from the answer, in the places it made one before.
 
-  The gateway observes classic's match ratio series from a placement that states what share of the request its worker holds (`Placement::overlap`), in blocks, or inside a lent tree in the tree's tokens or characters, as classic divides a tree's match.
+  The gateway observes classic's match ratio series from a placement that states what share of the request its worker holds (`Placement::overlap`), in blocks, or inside a lent tree in the tree's tokens or UTF-8 bytes, as classic divides a tree's match.
   It observes once for a single request, and once for a pair, of its prefill.
   A pick states that share only where its own profile reads who holds the prompt, whatever the profile's name.
   Classic observes a `cache_aware` selection that it decides by events or in a tree, so both sides of a pair where both make such a selection.
@@ -3712,7 +3712,7 @@ request ──> route (HTTP or gRPC, any family)
   Where its pick states a share, it states it by what its prefill's column holds: the engine's record of sent prefixes or the model's index of cache events.
   Classic's hash sides observe none.
 
-  For a request of more than 65,535 tokens or characters a pick states both numbers halved together, until the request's fits sixteen bits.
+  For a request of more than 65,535 tokens or bytes a pick states both numbers halved together, until the request's fits sixteen bits.
   The share they state is then within one part in 32,768 of the match's.
   The stage's own test divides the match's numbers, which are not halved.
   So the series can count such a request in a neighbouring bucket, above or below, where the match's share lies that close to a bucket's edge.
