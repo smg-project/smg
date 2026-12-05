@@ -326,14 +326,28 @@ impl Engine {
         // with the send: one that a later engine's count took a copy
         // of hands the send on ([`DispatchCredit::dispatched_from`]).
         // One compare a count ahead of the record, and one behind it.
+        //
+        // The holding is read ahead of the loop. A document whose
+        // tallies take a send whole hands each count a constant zero
+        // there, so its road holds no instruction of a remainder.
         let since = since_decision_micros;
-        let holds = self.tells == Tells::LinesHolding;
-        let told = (self.generation, if holds { stated.holding() } else { 0 });
-        for credit in &self.sent_credits {
-            if credit.ahead(lease) {
-                credit.dispatched_from::<true>(told, lease, target, side, since, present);
-            } else {
-                credit.dispatched_from::<false>(told, lease, target, side, since, present);
+        if self.tells == Tells::LinesHolding {
+            let told = (self.generation, stated.holding());
+            for credit in &self.sent_credits {
+                if credit.ahead(lease) {
+                    credit.dispatched_from::<true>(told, lease, target, side, since, present);
+                } else {
+                    credit.dispatched_from::<false>(told, lease, target, side, since, present);
+                }
+            }
+        } else {
+            let told = (self.generation, 0);
+            for credit in &self.sent_credits {
+                if credit.ahead(lease) {
+                    credit.dispatched_from::<true>(told, lease, target, side, since, present);
+                } else {
+                    credit.dispatched_from::<false>(told, lease, target, side, since, present);
+                }
             }
         }
         if let Some(admitted) = &self.admitted {
