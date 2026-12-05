@@ -149,8 +149,10 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   That holds under a host whose requests state the places of the profile that decides them: one that lends no ring, and one that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), as an SMG gateway does.
   Each request is then stated the places of its own binding's profile, and a profile a request names is stated its own.
   A shadow of another rule than its binding's own profile is lent no ring: its stage places by a ring of its own.
-  The standalone service takes two such bindings too: a frame's one list of places is its own binding's profile's, at the gateway that makes the frame and at the service.
-  It reads the places a frame states by the word of the frame's own binding: the routing key's own place, or the places of the prompt's heads.
+  The standalone service takes two such bindings too: a frame's one list of places is the deciding profile's, at the gateway that makes the frame and at the service.
+  The deciding profile is the request's own binding's, or the one the request names.
+  The service reads the places a frame states by that profile's word: the routing key's own place, or the places of the prompt's heads.
+  One binding differs: where its own profile places a routing key by its own text, a named request's frame states that key's place alone.
   Under a host that lends its ring and makes its own requests, a second one of another rule for one model's requests is refused at its own path, the later name.
   A host whose own maker states a request's places by the model's answer (`Engine::states_key_place`, `Engine::states_head_places`) says that it lends its ring (`StageRegistry::lending_rings`).
   One that does not say the word has its requests of a second rule decided by the first rule's places.

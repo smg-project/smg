@@ -588,7 +588,8 @@ struct BindingContext<'a> {
     /// the profile that decides them ([`states_deciding_places`]). One that
     /// does not states a request the places of its model's first profile
     /// that reads a ring. A host whose requests are made of frames does,
-    /// among bindings: a frame's one list is its own binding's profile's.
+    /// among bindings: a frame's one list is the deciding profile's, its
+    /// own binding's or the one its request names.
     states_deciding_places: bool,
     /// Whether the host hands a pair's decode decided again the pair's
     /// first decision ([`StageRegistry::following_first_decisions`]).
@@ -1260,8 +1261,9 @@ fn canary_names(binding: &BindingSpec) -> Vec<&str> {
 ///
 /// A host whose requests are made of frames answers here as one that
 /// lends no ring, which its catalog says. A frame states one list, by the
-/// word of its own binding's profile, and that binding is found by the
-/// frame's own facts: so two bindings may read by two rules through it.
+/// word of the profile that decides its request: its own binding's, or
+/// the one the request names. That binding is found by the frame's own
+/// facts: so two bindings may read by two rules through it.
 /// No frame states a canary profile's places, and the canary's check
 /// holds such a host apart (`StageRegistry::states_places_by_frames`).
 fn states_deciding_places(catalog: &StageRegistry) -> bool {
@@ -2726,9 +2728,10 @@ impl PolicySpec {
         if matches_requests {
             let beside = BesideAPair::of(&bindings, &asked);
             // A catalog of frames passes here, where a canary's own ring
-            // place does not pass it: a frame's one list is its request's
-            // own binding's profile's, where the frame is made and where
-            // it is decided, and no canary profile's.
+            // place does not pass it: a frame's one list is the deciding
+            // profile's, its request's own binding's or a named one's,
+            // where the frame is made and where it is decided, and no
+            // canary profile's.
             let by_request = states_deciding_places(catalog);
             // Read ahead of the checks: the words refuse nothing.
             #[cfg(feature = "in-process")]
@@ -2864,7 +2867,8 @@ impl PolicySpec {
         // of its own states one list of places for both profiles. So does
         // a host whose requests are made of frames, which lends its ring
         // to the requests whose frames state a place: its one list is the
-        // binding's own profile's, and no canary profile's.
+        // deciding profile's, the binding's own or a named one's, and no
+        // canary profile's.
         let places_apart = !catalog.states_places_by_frames() && states_deciding_places(catalog);
         for (at, binding) in self.bindings.iter().enumerate() {
             let Some(canary) = &binding.canary else {

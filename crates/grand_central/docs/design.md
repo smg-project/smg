@@ -2793,8 +2793,9 @@ So a prompt under `prefix_hash` keeps one worker in a gateway's own process and 
 A pair's frame states the one list for its two sides, and a decode asked again states it again.
 A pair whose two sides read the ring by two words is stated two lists, and those cross in no frame.
 A gateway and a controller that read two generations of a spec may hold two words for one request: the controller then reads the first place by its own.
-A request that names its profile is decided under that profile's document, so its frame states its routing value's own place alone.
-The controller's own ring places such a prompt under `prefix_hash`.
+A request that names its profile is decided under that profile's document, and its frame states the list of that document's word.
+A request whose own binding places a routing value by its own text is the one exception: its frame then states that place alone, as a gateway of an older build does.
+The controller's own ring places a prompt that is named to `prefix_hash` there.
 The items of an encode request follow the same ring.
 A key that carries its text is placed by that text on the controller's lay of the ring, where the encode profile is the plain ring.
 A key stated as a hash states no place, and the encode stage's own ring places it.
@@ -5338,9 +5339,10 @@ The CPU and the bytes are a request's, with the controller's idle use taken off;
 ### What is missing, part by part
 
 - Bindings by a fact of the request: its prompt size, its estimated uncached tokens, tenant, priority or a header (`match.prompt_tokens`, `match.uncached_tokens`, `match.tenant`, `match.priority`, `match.header`): built where no second profile that reads a ring stands unnamed by every binding and by every request, no shadow names a profile that reads who holds a prompt, no routing key names a target source, and the profiles that read who holds a prompt for one model's requests are named the same rows, or read rows of their own in a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), which keeps a table of holders for each;
-  two bindings one model's requests can take may read a hash ring by two rules, a prompt's heads at two depths or its heads beside the routing key, and so may a binding's shadow and a profile a request names, under a host whose requests are stated the places of their own binding's profile: one that lends no ring, one that asks by the placing calls, as an SMG gateway does, and a controller, whose frame states one list by its own binding's profile;
-  what makes such a request asks its places on a lent ring of the request's own binding, a gateway keeps a frame's places and a controller reads them by that binding too, and a shadow of another rule than its live profile is lent no ring;
-  a frame states the one list its own binding's word reads, the routing key's own place or the places of the prompt's heads;
+  two bindings one model's requests can take may read a hash ring by two rules, a prompt's heads at two depths or its heads beside the routing key, and so may a binding's shadow and a profile a request names, under a host whose requests are stated the places of their own binding's profile: one that lends no ring, one that asks by the placing calls, as an SMG gateway does, and a controller, whose frame states one list by the profile that decides its request;
+  what makes such a request asks its places on a lent ring of the request's own binding, a gateway keeps a frame's places by the profile that decides its request, a controller reads them by that profile too, and a shadow of another rule than its live profile is lent no ring;
+  a frame states the one list that the deciding profile's word reads, the routing key's own place or the places of the prompt's heads: that profile is the request's own binding's, or the one the request names;
+  under a binding whose own profile places a routing key by its own text a named request's frame states that key's place alone, and the controller's own ring places a prompt named to `prefix_hash` there;
   under a host that lends its ring and makes its own requests the profiles one model's requests can be decided or asked by read a hash ring by one rule, and in every host so do the two sides of one `pd-pair` or `epd` binding and a canary beside its binding's own profile;
   a match by the estimate (`match.uncached_tokens`) is built on a `single` binding, in a host that asks by the placing calls, off the model's index of cache events alone, beside an admission that holds requests too, whose ticket keeps the depth a request's estimate read to its turn, and is refused under `pd-pair` and `epd`, beside `override: allowed` and through a served controller, whose frames carry no estimate;
   built under the `pd-pair` plan and the `epd` plan too, by any other of those fields in a host's own process and through a served controller, where the bindings one model's requests can take state one plan and one overload block, no side of the plan reads who holds a prompt, and a side reads a hash ring only where its binding names no canary;
@@ -5572,7 +5574,8 @@ Option (a) in full:
   For a routing key it lays that ring itself, by the recipe the wire contract spells, and walks it from the place a gateway's frame states (section 8.1, "One ring under a controller").
   So a routing key keeps its worker under a controller, and no code of classic's ring moved for it.
   Under `prefix_hash` the frame states where the prompt's heads stand, and a prompt keeps its worker under a controller too.
-  A frame that states no place is still placed by the controller's own ring, and so is a prompt whose request names its profile.
+  A frame that states no place is still placed by the controller's own ring.
+  So is a prompt named to `prefix_hash` under a binding whose own profile places a routing key by its text.
 
 - **The word.**
   A host that lends its ring to every request a ring places says so in its stage catalog (`StageRegistry::lending_rings`).
