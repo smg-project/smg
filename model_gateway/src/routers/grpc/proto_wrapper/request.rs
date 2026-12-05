@@ -253,6 +253,33 @@ impl ProtoGenerateRequest {
         clone
     }
 
+    /// [`Self::clone_without_mm_pixels`] that also leaves out the prompt of
+    /// a prepared SGLang request: its decode side never sends the ids or the
+    /// text ([`Self::split_prepared`] clears both), so they are detached for
+    /// the clone and reattached to `self`, not copied. Any other request's
+    /// clone is [`Self::clone_without_mm_pixels`].
+    pub fn clone_without_mm_pixels_or_prepared_prompt(&mut self) -> Self {
+        let prompt = match self {
+            Self::Sglang(req) if !req.prepared_control.is_empty() => {
+                req.tokenized.as_mut().map(|tokens| {
+                    (
+                        std::mem::take(&mut tokens.input_ids),
+                        std::mem::take(&mut tokens.original_text),
+                    )
+                })
+            }
+            _ => None,
+        };
+        let clone = self.clone_without_mm_pixels();
+        if let (Self::Sglang(req), Some((input_ids, original_text))) = (self, prompt) {
+            if let Some(tokens) = req.tokenized.as_mut() {
+                tokens.input_ids = input_ids;
+                tokens.original_text = original_text;
+            }
+        }
+        clone
+    }
+
     /// Clone for a PD side that carries no multimodal pixels (see
     /// `clear_mm_pixel_values`), without ever duplicating them: detach,
     /// clone, reattach to `self`. vLLM keeps `mm_hashes`/placeholders and the
