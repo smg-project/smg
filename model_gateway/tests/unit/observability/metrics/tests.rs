@@ -41,6 +41,30 @@ use crate::{
 };
 
 #[test]
+fn request_lifetime_renders_as_a_histogram_with_duration_buckets() {
+    for (custom, le) in [(None, "2.5"), (Some(vec![1.0, 10.0]), "10")] {
+        let mut builder = PrometheusBuilder::new();
+        for (matcher, buckets) in histogram_bucket_overrides(custom) {
+            builder = builder.set_buckets_for_metric(matcher, &buckets).unwrap();
+        }
+        let recorder = builder.build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            init_metrics();
+            Metrics::record_request_lifetime("GET", "/test", Duration::from_secs(2));
+        });
+        let rendered = recorder.handle().render();
+        assert!(rendered.contains("# TYPE smg_request_lifetime_seconds histogram"));
+        assert!(rendered.contains("# HELP smg_request_lifetime_seconds "));
+        assert!(
+            rendered.contains(&format!(
+            "smg_request_lifetime_seconds_bucket{{method=\"GET\",path=\"/test\",le=\"{le}\"}} 1"
+        )),
+            "{rendered}"
+        );
+    }
+}
+
+#[test]
 fn tokenizer_activity_registers_both_layers_on_scrape() {
     let rendered = render_with_recorder(|| {
         init_metrics();
@@ -1589,6 +1613,11 @@ fn kept_handles_update_the_recorders_series() {
         handles::force_on_this_thread(Some(true));
         for _ in 0..3 {
             Metrics::record_http_request("POST", "/v1/chat/completions");
+            Metrics::record_request_lifetime(
+                "POST",
+                "/v1/chat/completions",
+                Duration::from_secs(1),
+            );
         }
         Metrics::record_http_request("GET", "/v1/models");
         for _ in 0..2 {
@@ -1605,6 +1634,8 @@ fn kept_handles_update_the_recorders_series() {
     for expected in [
         "smg_http_requests_total{method=\"POST\",path=\"/v1/chat/completions\"} 3",
         "smg_http_requests_total{method=\"GET\",path=\"/v1/models\"} 1",
+        "smg_request_lifetime_seconds_count{method=\"POST\",path=\"/v1/chat/completions\"} 3",
+        "smg_request_lifetime_seconds_sum{method=\"POST\",path=\"/v1/chat/completions\"} 3",
         "smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\",error_code=\"\"} 2",
         "smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"429\",error_code=\"rate_limited\"} 1",
         "smg_http_rate_limit_total{result=\"allowed\"} 2",

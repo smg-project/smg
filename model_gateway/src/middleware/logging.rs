@@ -3,14 +3,21 @@
 //! [`RequestTraceLayer`] opens one `http_request` span per request with the
 //! `tower_http::trace` handlers below (W3C trace context in, the request ID
 //! and trace ID on the span, HTTP-level metrics), runs the handler under it
-//! and logs the response. The span is entered for the request, the handler
-//! and the response log, and once more if the response stream fails; it is
+//! and logs the response. The span is entered for the request, the handler,
+//! the response log and the terminal record, and when the stream fails; it is
 //! not entered per body frame, so a long SSE stream costs no span bookkeeping
 //! per chunk. The span stays open until the body ends, so an exported trace
 //! still covers the whole stream: it rides on the edge's one body wrapper
 //! (the metrics layer's `EdgeBody`), handed
 //! over through the response's extensions with the client-close line the
 //! access log owes if the body is dropped first.
+//!
+//! `smg::request_finished` emits one `request_finished` event at the body's
+//! last frame, declared length, error or drop, including cancellation before
+//! the handler answers. `duration_ms` uses the edge's entry clock; the old
+//! `latency` remains time to response readiness. `response_status` is the
+//! response object's status, not proof the peer received its headers or that
+//! the application-level response succeeded.
 
 use std::{
     borrow::Cow,
@@ -613,7 +620,7 @@ where
             });
             request_bytes = Some(count);
         }
-        let close_log = ClientCloseLog::new(span.clone(), start, request_bytes.clone());
+        let close_log = ClientCloseLog::new(span.clone(), start, request_bytes.clone(), &request);
         // The handler's future is created here and polled under the span, as
         // the trace layer did, so everything it logs carries the span. The
         // layer keeps no clone of the stack inside it per request (a clone of
@@ -668,7 +675,7 @@ impl Duty for RecordDuty {
         let mut response = match answer {
             Ok(response) => response,
             Err(error) => {
-                close_log.done();
+                close_log.finish();
                 return Err(error);
             }
         };
@@ -682,7 +689,7 @@ impl Duty for RecordDuty {
         );
         let head_at = clock_now();
         ResponseLogger.on_response(&response, head_at.saturating_duration_since(start), &span);
-        close_log.head_sent();
+        close_log.head_sent(&response);
         let count_bytes = fields.contains(AccessLogField::ResponseBytes);
         // A body without a declared length is a stream: its bytes are
         // known at its end, which then gets a line of its own.
@@ -704,7 +711,7 @@ impl Duty for RecordDuty {
     }
 }
 
-/// The one line a request whose client closed the connection first gets, at
+/// The terminal record and the existing line for a client close, at
 /// INFO: a client that gives up (an SDK's timeout, a user who navigated away,
 /// a proxy cutting an idle stream) is a normal outcome, which the metrics
 /// layer counts as status 499; nothing on the gateway's side failed. Logged
@@ -719,6 +726,8 @@ struct ClientCloseLog {
     stage: Stage,
     /// The request body's bytes read so far, when the record carries them.
     request_bytes: Option<Arc<AtomicU64>>,
+    response_status: Option<u16>,
+    quiet: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -733,21 +742,59 @@ enum Stage {
 }
 
 impl ClientCloseLog {
-    fn new(span: Span, start: Instant, request_bytes: Option<Arc<AtomicU64>>) -> Self {
+    fn new(
+        span: Span,
+        start: Instant,
+        request_bytes: Option<Arc<AtomicU64>>,
+        request: &Request,
+    ) -> Self {
         Self {
             span,
             start,
             stage: Stage::BeforeResponse,
             request_bytes,
+            response_status: None,
+            quiet: is_probe_path(request.uri().path()),
         }
     }
 
-    fn head_sent(&mut self) {
+    fn head_sent(&mut self, response: &Response) {
         self.stage = Stage::Streaming;
+        self.response_status = Some(response.status().as_u16());
+        self.quiet |= response.extensions().get::<ProbeResponse>().is_some()
+            || response.extensions().get::<ReportedRefusal>().is_some();
     }
 
     fn done(&mut self) {
         self.stage = Stage::Done;
+    }
+
+    /// Once, at body completion or drop, not at response-head readiness.
+    /// This measures delivery to the HTTP server, not receipt by the client.
+    fn finish(&mut self) {
+        if std::mem::replace(&mut self.stage, Stage::Done) == Stage::Done {
+            return;
+        }
+        let duration_ms = clock_now()
+            .saturating_duration_since(self.start)
+            .as_secs_f64()
+            * 1000.0;
+        let _enter = self.span.enter();
+        macro_rules! finished {
+            ($level:expr) => {
+                tracing::event!(
+                    target: "smg::request_finished", $level,
+                    event = "request_finished", duration_ms,
+                    response_status = self.response_status,
+                    "request_finished"
+                );
+            };
+        }
+        if self.quiet {
+            finished!(tracing::Level::DEBUG);
+        } else {
+            finished!(tracing::Level::INFO);
+        }
     }
 
     /// The client closed the connection: one line for the stage the request
@@ -757,7 +804,7 @@ impl ClientCloseLog {
     /// line and the text format appends a second value rather than replacing
     /// the first.
     fn client_closed(&mut self, bytes_sent: Option<u64>) {
-        match std::mem::replace(&mut self.stage, Stage::Done) {
+        match self.stage {
             Stage::BeforeResponse => {
                 // The access-log fields the response line would have carried.
                 self.span
@@ -786,6 +833,7 @@ impl ClientCloseLog {
             }
             Stage::Done => {}
         }
+        self.finish();
     }
 }
 
@@ -819,7 +867,7 @@ impl SpanDuty {
     /// when the output ended) is read here, where the finish line went out
     /// before it existed.
     pub(crate) fn ended(&mut self, bytes_sent: u64) {
-        self.close_log.done();
+        self.close_log.finish();
         if std::mem::replace(&mut self.end_line, false) {
             self.span.record("response_bytes", bytes_sent);
             let _enter = self.span.enter();
@@ -830,11 +878,14 @@ impl SpanDuty {
         }
     }
 
-    /// The response head went out but its body was never polled (the answer
-    /// to a HEAD request, a body complete before anyone read it): the span
-    /// closes with it, without an end line or a client-close line.
+    /// No edge took this duty (a standalone layer or a replaced response).
+    /// Do not claim completion at a boundary this layer did not observe.
     pub(crate) fn unpolled(&mut self) {
         self.close_log.done();
+    }
+
+    pub(crate) fn dropped_unpolled(&mut self) {
+        self.close_log.finish();
     }
 
     /// The body failed after its head: logged under the span, once, with the
@@ -849,7 +900,7 @@ impl SpanDuty {
             Duration::ZERO,
             &self.span,
         );
-        self.close_log.done();
+        self.close_log.finish();
     }
 
     /// The body was dropped before its end: the client closed the connection,
