@@ -1,0 +1,514 @@
+//! A standby's restore: when it begins, the parts it is sent in, its cut, its room and its hold.
+
+use super::*;
+
+#[test]
+fn a_store_above_one_message_is_sent_in_parts_of_a_page_each() {
+    let leader = Leader::leading();
+    // 400 workers whose rows hold three labels at a value's bound: more
+    // rows than one message holds.
+    for n in 0..400 {
+        let key = format!("http://w{n:03}:8000");
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            incarnation: 1,
+            models: vec!["m".to_owned()],
+            dp_size: 1,
+            labels: ["a", "b", "c"]
+                .map(|key| (key.to_owned(), "v".repeat(4_096)))
+                .into(),
+            ..WorkerFacts::default()
+        };
+        let _id = leader.registers(facts);
+    }
+    let cut = leader.replication().cut(leader.term).expect("a cut");
+    let sent = parts(Arc::clone(&cut), leader.at);
+    let sizes: Vec<usize> = sent.iter().map(|part| part.encoded_len()).collect();
+    let whole_bytes: usize = sizes.iter().sum();
+    assert!(whole_bytes > MESSAGE_BYTES, "{whole_bytes}");
+    // Each part is a page of rows at most, under the batch's own fields:
+    // half of what the transport reads.
+    let page = watch_workers::PAGE_BYTES + 64;
+    assert!(sizes.iter().all(|size| *size <= page), "{sizes:?}");
+    // Every part says the cut's place and its epoch, in order, and the
+    // one that ends the rows is the last.
+    let at = (cut.at.seq + 1, cut.at.term);
+    for (number, batch) in sent.iter().enumerate() {
+        let part = batch.snapshot.as_ref().expect("a part");
+        assert_eq!((batch.first_seq, batch.term), at, "part {number}");
+        assert_eq!(
+            (part.part as usize, part.membership_epoch),
+            (number, cut.epoch)
+        );
+        assert_eq!(part.last, number + 1 == sent.len(), "part {number}");
+    }
+    // The parts are the cut whole, in its order: the rows, and no load
+    // row.
+    let (rows, loads) = whole(&sent);
+    let told: Vec<u64> = rows.iter().map(|row| row.id).collect();
+    let held: Vec<u64> = cut.rows.iter().map(|row| row.id.0).collect();
+    assert_eq!(told, held);
+    assert_eq!((rows.len(), loads.len()), (400, 0));
+}
+
+#[test]
+fn a_store_that_holds_nothing_is_one_empty_part() {
+    let leader = Leader::leading();
+    let cut = leader.replication().cut(leader.term).expect("a cut");
+    let sent = parts(cut, leader.at);
+    assert_eq!(sent.len(), 1);
+    let part = sent[0].snapshot.as_ref().expect("a part");
+    assert!(part.last && part.workers.is_empty() && part.loads.is_empty());
+    let head = leader.log.head();
+    assert_eq!((sent[0].first_seq, sent[0].term), (head.seq + 1, head.term));
+}
+
+#[test]
+fn a_cut_is_shared_by_the_streams_restored_at_its_place_and_kept_by_none() {
+    let leader = Leader::leading();
+    leader.writes(1);
+    let replication = leader.replication();
+    let first = replication.cut(leader.term).expect("a cut");
+    let second = replication.cut(leader.term).expect("a cut");
+    assert!(Arc::ptr_eq(&first, &second), "one copy at one place");
+    // A stream holds a clone of the call: the same kept cut.
+    let third = replication.clone().cut(leader.term).expect("a cut");
+    assert!(Arc::ptr_eq(&first, &third));
+    // A write moves the head: the next stream takes its own cut there.
+    leader.writes(1);
+    let later = replication.cut(leader.term).expect("a cut");
+    assert!(!Arc::ptr_eq(&first, &later));
+    assert_eq!(later.at, leader.log.head());
+    // Nothing is kept past the last stream that holds a cut: the next
+    // at the same place copies the rows again.
+    let held = Arc::downgrade(&later);
+    drop(later);
+    assert!(held.upgrade().is_none(), "the rows are let go");
+    let again = replication.cut(leader.term).expect("a cut");
+    assert_eq!(again.at, leader.log.head());
+}
+
+#[test]
+fn a_standby_the_log_does_not_continue_is_restored_by_the_looks_after_the_word() {
+    let leader = Leader::leading();
+    leader.writes(3);
+    let head = leader.log.head();
+    let lost = past_the_head(&leader);
+    let mut feed = leader.feed(lost, RING);
+    assert_eq!(resync(&mut feed, leader.at), Why::Place(lost));
+    // The snapshot is one part, the row's, and the last.
+    let rows = batch(feed.look(leader.at));
+    let part = rows.snapshot.as_ref().expect("the rows' part");
+    assert_eq!((rows.first_seq, rows.term), (head.seq + 1, head.term));
+    assert_eq!((part.part, part.last, part.workers.len()), (0, true, 1));
+    assert!(part.loads.is_empty(), "a leader sends no load row");
+    // The standby stands at the snapshot's place and owes nothing: the
+    // log follows from there.
+    assert_eq!((feed.place, feed.acked), (head, head.seq));
+    assert!(matches!(feed.look(leader.at), Step::Idle));
+    Journal::generation(&*leader.log, None, 9);
+    let next = batch(feed.look(leader.at));
+    assert_eq!((next.first_seq, next.events.len()), (head.seq + 1, 1));
+    assert!(next.snapshot.is_none());
+}
+
+#[test]
+fn a_repeat_restore_on_a_stream_waits_a_beat_from_the_end_of_the_last() {
+    let leader = Leader::leading();
+    leader.writes(3);
+    let lost = past_the_head(&leader);
+    let at = leader.at;
+    let mut feed = leader.feed(lost, RING);
+    // The stream's first restore: the word, and its cut at the next look.
+    assert_eq!(resync(&mut feed, at), Why::Place(lost));
+    while !matches!(feed.restore, Restore::No) {
+        assert!(batch(feed.look(at)).snapshot.is_some());
+    }
+    // Writes outran the snapshot's send, and the log no longer holds
+    // the place it left the standby at: the word again,
+    feed.place = lost;
+    assert_eq!(resync(&mut feed, at), Why::Place(lost));
+    // and the cut a beat from the first restore's last part, no sooner.
+    assert!(matches!(feed.look(at), Step::Idle));
+    let short = at + BEAT - Duration::from_millis(1);
+    assert!(matches!(feed.look(short), Step::Idle));
+    assert!(batch(feed.look(at + BEAT)).snapshot.is_some());
+}
+
+#[test]
+fn a_leader_holds_four_restores_and_the_next_waits_for_one_to_end() {
+    let leader = Leader::leading();
+    let source = leader.replication();
+    let (term, at) = (leader.term, leader.at);
+    let restore = |now| {
+        let admitted = source.restore(term, now).expect("the term is served");
+        admitted.map(|(parts, _)| parts)
+    };
+    // A cut that is refused gives its room back: five refusals leave
+    // the leader's four rooms free.
+    for _ in 0..5 {
+        assert!(source.restore(term + 1, at).is_err());
+    }
+    // Four restores under way, each at a head of its own: four by the
+    // case's own count, the number the contract tells a standby.
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        leader.writes(1);
+        held.push(restore(at).expect("room for a restore"));
+    }
+    // One more waits, and the leader cuts nothing for it. A term that
+    // is not served is refused there as its cut would be.
+    assert!(restore(at).is_none());
+    assert!(source.restore(term + 1, at).is_err());
+    // A stream that ends inside its restore gives its room up,
+    drop(held.pop());
+    let mut fifth = restore(at).expect("room once a restore ended");
+    assert!(restore(at).is_none());
+    // and so does one that took its last part.
+    while let Some((_, ends)) = fifth.next(at) {
+        if ends.is_some() {
+            break;
+        }
+    }
+    assert!(fifth.next(at).is_none(), "nothing follows the last part");
+    assert!(
+        restore(at).is_some(),
+        "room once a restore's last part left"
+    );
+}
+
+/// A restore past the four waits on its stream, and the word is said
+/// again a beat after the stream's last frame: the standby's quiet
+/// bound, three beats, does not lapse while the cut waits.
+#[test]
+fn a_restore_that_waits_for_room_is_told_the_word_again_each_beat() {
+    let leader = Leader::leading();
+    leader.writes(3);
+    let (term, at) = (leader.term, leader.at);
+    let lost = past_the_head(&leader);
+    let mut feed = leader.feed(lost, RING);
+    let source = feed.source.clone();
+    // Four restores under way: the leader holds as many as it may.
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(source.restore(term, at).expect("the term is served"));
+    }
+    assert!(held.iter().all(Option::is_some));
+    // The fifth standby is told the word half a beat after its
+    // stream's last frame, and its cut waits in silence short of a
+    // beat from the word: the word is the frame the beat counts from.
+    let said = at + BEAT / 2;
+    assert_eq!(resync(&mut feed, said), Why::Place(lost));
+    assert!(matches!(feed.look(said), Step::Idle));
+    let short = said + BEAT - Duration::from_millis(1);
+    assert!(matches!(feed.look(short), Step::Idle));
+    // A beat from the word it is said again, and the cut waits on. The
+    // looks stay inside the lead's window, which ends two beats after
+    // the take.
+    assert_eq!(resync(&mut feed, said + BEAT), Why::Place(lost));
+    assert!(matches!(feed.look(said + BEAT), Step::Idle));
+    // Room: the next look makes the cut and sends its first part.
+    held.pop();
+    assert!(batch(feed.look(said + BEAT)).snapshot.is_some());
+}
+
+/// A room taken with no cut made yet is a hold all the same: a sweep
+/// leaves it, and a restore beside four rooms waits.
+#[test]
+fn a_room_with_no_cut_yet_is_held_through_a_sweep() {
+    let leader = Leader::leading();
+    leader.writes(3);
+    let source = leader.replication();
+    source
+        .cuts
+        .holds
+        .lock()
+        .extend((0..RESTORES).map(|_| Arc::new(Hold::default())));
+    // A room dates no part: no instant lets it go.
+    source.cuts.sweep(leader.at + STALLED + STALLED);
+    assert_eq!(source.cuts.holds.lock().len(), RESTORES);
+    let fifth = source
+        .restore(leader.term, leader.at)
+        .expect("the term is served");
+    assert!(fifth.is_none(), "a restore beside four rooms waits");
+}
+
+#[test]
+fn a_restore_whose_stream_took_no_part_for_the_bound_lets_its_cut_go() {
+    let leader = Leader::leading();
+    leader.writes_a_page_and_one();
+    let at = leader.at;
+    let lost = past_the_head(&leader);
+    // A stream inside its restore: the word, the cut and its first part.
+    let mut feed = leader.feed(lost, RING);
+    let source = feed.source.clone();
+    assert_eq!(resync(&mut feed, at), Why::Place(lost));
+    assert!(batch(feed.look(at)).snapshot.is_some());
+    assert!(matches!(feed.restore, Restore::Parts(_)));
+    let held = || source.cuts.holds.lock().len();
+    // Short of the bound the leader's clock leaves the hold: 60 s by
+    // the case's own number, the one the contract tells a standby,
+    let bound = Duration::from_secs(60);
+    source.cuts.sweep(at + bound - Duration::from_millis(1));
+    assert_eq!(held(), 1);
+    // and at the bound it lets the cut go, though no look came.
+    source.cuts.sweep(at + bound);
+    assert_eq!(held(), 0);
+    // The stream ends at its next look, where the transport asks one.
+    match feed.look(at) {
+        Step::Close(status) => assert_eq!(status.code(), Code::DeadlineExceeded),
+        other => panic!("the stream's end, not {other:?}"),
+    }
+}
+
+/// A part taken dates its hold anew: a stream that takes its parts a
+/// beat short of the bound apart is never let go for its age.
+#[test]
+fn a_part_taken_renews_its_hold() {
+    let leader = Leader::leading();
+    leader.writes(3);
+    let at = leader.at;
+    let cut = leader.replication().cut(leader.term).expect("a cut");
+    let hold = Hold::of(cut, at);
+    let taken = at + STALLED - BEAT;
+    assert!(hold.take(taken).is_some());
+    // The bound counts from the part, not from the hold's start.
+    assert!(hold.keeps(at + STALLED));
+    assert!(hold.keeps(taken + STALLED - Duration::from_millis(1)));
+    assert!(!hold.keeps(taken + STALLED));
+    assert!(hold.take(taken + STALLED).is_none(), "the cut was let go");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_restores_clock_lets_a_stalled_cut_go_with_no_look() {
+    let leader = Leader::leading();
+    leader.writes(3);
+    let source = leader.replication();
+    let now = tokio::time::Instant::now().into_std();
+    let (mut parts, _) = source
+        .restore(leader.term, now)
+        .expect("the term is served")
+        .expect("room");
+    let (stop, stopped) = watch::channel(false);
+    let mut task = JoinSet::new();
+    let clock = source.clone();
+    task.spawn(async move { clock.run(stopped).await });
+    // A beat short of the bound the hold stands: its stream took a part.
+    tokio::time::sleep(STALLED - BEAT).await;
+    let taken = tokio::time::Instant::now().into_std();
+    assert!(parts.next(taken).is_some());
+    // The bound from that part on, and a beat for the clock's pass.
+    tokio::time::sleep(STALLED + BEAT).await;
+    let late = tokio::time::Instant::now().into_std();
+    assert!(parts.next(late).is_none(), "the cut was let go");
+    stop.send_replace(true);
+    task.join_next()
+        .await
+        .expect("one task")
+        .expect("the clock ends at the stop");
+}
+
+#[test]
+fn a_replica_deposed_inside_a_restore_cuts_and_sends_no_further() {
+    let leader = Leader::leading();
+    leader.writes_a_page_and_one();
+    let lost = past_the_head(&leader);
+    let past = leader.at + ElectionSettings::default().renew_deadline + Duration::from_millis(1);
+    let closed = |step: Step| match step {
+        Step::Close(status) => assert_eq!(status.code(), Code::Aborted),
+        other => panic!("the stream's end, not {other:?}"),
+    };
+    // Deposed between the word and the cut.
+    let mut feed = leader.feed(lost, RING);
+    assert_eq!(resync(&mut feed, leader.at), Why::Place(lost));
+    closed(feed.look(past));
+    // Deposed between two parts.
+    let mut feed = leader.feed(lost, RING);
+    assert_eq!(resync(&mut feed, leader.at), Why::Place(lost));
+    assert!(batch(feed.look(leader.at)).snapshot.is_some());
+    closed(feed.look(past));
+    assert_eq!(feed.place, lost, "no standby is told it stands there");
+}
+
+#[test]
+fn a_standby_cut_at_its_backlog_owes_nothing_after_its_restore() {
+    let leader = Leader::leading();
+    leader.writes(8);
+    let mut feed = leader.feed(START, 4);
+    // Four events sent and none acknowledged: the word a beat later.
+    assert_eq!(batch(feed.look(leader.at)).events.len(), 4);
+    assert!(matches!(feed.look(leader.at), Step::Idle));
+    let later = leader.at + BEAT;
+    assert_eq!(resync(&mut feed, later), Why::Backlog(4));
+    // The snapshot, then the head: the backlog is empty again.
+    let mut parts = 0;
+    while batch(feed.look(later))
+        .snapshot
+        .is_some_and(|part| !part.last)
+    {
+        parts += 1;
+    }
+    assert_eq!(parts, 0, "one part, the rows', and it is the last");
+    let head = leader.log.head();
+    assert_eq!((feed.place, feed.acked), (head, head.seq));
+    assert!(matches!(feed.look(later), Step::Idle));
+}
+
+#[test]
+fn a_restore_this_replica_cuts_nothing_for_ends_the_stream() {
+    // The store took a later term after the word: a cut would stand
+    // under that term, not the feed's.
+    let leader = Leader::leading();
+    leader.writes(1);
+    let lost = past_the_head(&leader);
+    let mut feed = leader.feed(lost, RING);
+    assert_eq!(resync(&mut feed, leader.at), Why::Place(lost));
+    leader.store.set_term(leader.term + 1);
+    match feed.look(leader.at) {
+        Step::Close(status) => assert_eq!(status.code(), Code::Unavailable),
+        other => panic!("the stream's end, not {other:?}"),
+    }
+}
+
+#[test]
+fn a_snapshots_parts_are_the_stores_cut_at_its_place() {
+    let leader = Leader::leading();
+    let id = leader.writes(3);
+    let head = leader.log.head();
+    let cut = leader.replication().cut(leader.term).expect("a cut");
+    assert_eq!((cut.at, cut.epoch), (head, leader.store.epoch()));
+    // One part, the row's, and the last. It says the place as a
+    // heartbeat says the head, and the epoch.
+    let sent = parts(Arc::clone(&cut), leader.at);
+    assert_eq!(sent.len(), 1);
+    for (number, batch) in sent.iter().enumerate() {
+        assert_eq!((batch.first_seq, batch.term), (head.seq + 1, head.term));
+        assert!(batch.events.is_empty() && !batch.resync_required);
+        let part = batch.snapshot.as_ref().expect("a part");
+        assert_eq!((part.part as usize, part.last), (number, number == 0));
+        assert_eq!(part.membership_epoch, leader.store.epoch());
+    }
+    let (rows, loads) = whole(&sent);
+    assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), [id.0]);
+    assert!(loads.is_empty(), "a leader cuts no load row into a part");
+
+    // A row's admission crosses as its age at the part's send.
+    let later = parts(cut, Instant::now() + Duration::from_secs(5));
+    let age = whole(&later).0[0].admitted_age_ms;
+    assert!((5_000..65_000).contains(&age), "{age} ms");
+}
+
+/// The leader's log as its store's journal, and one write that lands
+/// as a cut reads its place: where a write of another thread can.
+struct AtTheCut {
+    log: Arc<Log>,
+    lands: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Journal for AtTheCut {
+    fn member(
+        &self,
+        at: Option<Position>,
+        term: Option<u64>,
+        epoch: u64,
+        change: MembershipChange,
+        row: Option<&WorkerRow>,
+        left: Option<&WorkerRow>,
+    ) -> bool {
+        self.log.member(at, term, epoch, change, row, left)
+    }
+
+    fn status(
+        &self,
+        at: Option<Position>,
+        term: Option<u64>,
+        epoch: u64,
+        id: WorkerId,
+        from: WorkerStatus,
+        to: WorkerStatus,
+        models: Arc<[String]>,
+    ) -> bool {
+        self.log.status(at, term, epoch, id, from, to, models)
+    }
+
+    fn term_rose(&self, term: u64) {
+        self.log.term_rose(term);
+    }
+
+    fn generation(&self, at: Option<Position>, generation: u64) {
+        self.log.generation(at, generation);
+    }
+
+    fn term_followed(&self, at: Position) {
+        self.log.term_followed(at);
+    }
+
+    fn head(&self) -> Position {
+        // Taken out before it runs: the write reads no head itself.
+        let lands = self.lands.lock().take();
+        if let Some(lands) = lands {
+            lands();
+        }
+        self.log.head()
+    }
+
+    fn followed(&self) -> Option<u64> {
+        self.log.followed()
+    }
+
+    fn released(&self) {
+        self.log.released();
+    }
+
+    fn restart(&self, at: Position) -> bool {
+        self.log.restart(at).is_ok()
+    }
+}
+
+#[test]
+fn a_snapshot_a_take_landed_inside_is_refused() {
+    let leader = Leader::elected();
+    let told = Arc::new(AtomicUsize::new(0));
+    let log = {
+        let told = Arc::clone(&told);
+        Arc::new(Log::new(WATCHED_EVENTS).on_watched(move || {
+            told.fetch_add(1, Ordering::Relaxed);
+        }))
+    };
+    let journal = Arc::new(AtTheCut {
+        log: Arc::clone(&log),
+        lands: Mutex::default(),
+    });
+    let store = Arc::new(MemoryStore::journaled(Arc::clone(&journal) as _));
+    store.set_term(leader.term);
+    // The journal hands the store's release on to its log, or the
+    // log's listener hears of no write: the term's start is told.
+    assert_eq!(
+        told.load(Ordering::Relaxed),
+        1,
+        "the release was not handed on"
+    );
+    let cut_from = holder(&store);
+    let replication = Replication::new(Arc::clone(&store), log, leader.elector.fence(), cut_from);
+    // No stream holds the cut past this line: the next call takes its
+    // own.
+    let served = replication.cut(leader.term).expect("a cut").at;
+    assert_eq!(served.term, leader.term);
+
+    // The store takes the next term after the call's admission, as the
+    // cut reads its place: the place is that take's.
+    let later = leader.term + 1;
+    *journal.lands.lock() = Some(Box::new({
+        let store = Arc::clone(&store);
+        move || store.set_term(later)
+    }));
+    let refused = replication
+        .cut(leader.term)
+        .expect_err("a term beside a later term's place");
+    assert_eq!(refused.code(), Code::Unavailable);
+    assert_eq!(store.term(), later, "the take landed inside the call");
+    // The later term's call is served at that place.
+    let served = replication.cut(later).expect("the later term's snapshot");
+    assert_eq!(served.at.term, later);
+}
