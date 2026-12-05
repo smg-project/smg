@@ -55,6 +55,11 @@ const UNSET: &str = "unset";
 /// What the retry range is held to: both of its ends are written.
 const BOTH_ENDS: &str = "a range with both min and max";
 
+/// What a line that is refused its own term is told
+/// ([`AdmissionLine::UNCACHED_TOKENS`]): which line takes the name.
+const UNCACHED_ELSEWHERE: &str =
+    "a name this line takes: a line of the `single` side reads it, in a host's own process";
+
 /// What a build lacks under an admission that is on and states a limit:
 /// without the engine over worker lists no engine counts a limit.
 const LIMIT_ON: &str = "a limit of an admission that is on";
@@ -102,6 +107,11 @@ pub(super) struct Host {
     pub(super) holds_requests: bool,
     /// Whether the host states each request's tenant.
     pub(super) states_tenants: bool,
+    /// Whether the host's engine sizes a held request by its estimate of
+    /// the prompt left to prefill: the engine over worker lists, in a
+    /// host's own process. A line of such a host takes the name of the
+    /// line's own term ([`AdmissionLine::UNCACHED_TOKENS`]).
+    pub(super) sizes_by_estimate: bool,
 }
 
 /// Checks the admissions `spec` lists: their count, each name, which is
@@ -132,7 +142,7 @@ pub(super) fn check_admissions(
             });
         }
         let at = At::new(format!("admissions.{name}"));
-        check_admission(admission, spec, signals, &at)?;
+        check_admission(admission, spec, signals, &at, host.sizes_by_estimate)?;
         if !admission.enabled {
             continue;
         }
@@ -181,6 +191,7 @@ fn check_admission(
     spec: &PolicySpec,
     signals: &[SignalColumn],
     at: &At,
+    estimates: bool,
 ) -> Result<(), SpecError> {
     check_bounds(&admission.priority, &at.sub("priority"))?;
     let lines = admission.lines.len();
@@ -191,7 +202,7 @@ fn check_admission(
     if lines == 0 {
         check_no_hold(admission, at)?;
     } else {
-        check_hold(admission, spec, signals, at)?;
+        check_hold(admission, spec, signals, at, estimates)?;
     }
     if !(admission.share > 0.0 && admission.share <= 1.0) {
         return Err(at.bad("share", admission.share, "a number above 0, at most 1"));
@@ -277,11 +288,12 @@ fn check_hold(
     spec: &PolicySpec,
     signals: &[SignalColumn],
     at: &At,
+    estimates: bool,
 ) -> Result<(), SpecError> {
     let mut counts_sends = false;
     for (index, line) in admission.lines.iter().enumerate() {
         let at = At::new(format!("{}.lines[{index}]", at.0));
-        counts_sends |= check_line(line, spec, signals, &at)?;
+        counts_sends |= check_line(line, spec, signals, &at, estimates)?;
     }
     // A report states a send late. A line that counts the engine's own
     // sends holds the room a send takes until a report states it.
@@ -352,6 +364,7 @@ fn check_line(
     spec: &PolicySpec,
     signals: &[SignalColumn],
     at: &At,
+    estimates: bool,
 ) -> Result<bool, SpecError> {
     if let Some(side) = &line.pool {
         if !SIDES.contains(&side.as_str()) {
@@ -362,6 +375,7 @@ fn check_line(
     if line.used.is_empty() {
         return Err(at.bad("used", "{}", "at least one field with its coefficient"));
     }
+    let own = estimates && line.pool.as_deref().is_none_or(|side| side == SIDES[0]);
     let mut counts_sends = false;
     for (name, &coefficient) in &line.used {
         if name.starts_with("request.") || name.starts_with("candidate.") {
@@ -369,8 +383,24 @@ fn check_line(
                 "a value of the pool's workers: a line reads none of a request or of a candidate";
             return Err(at.bad("used", name, reason));
         }
-        let term = named_term(signals, at, "used", name)?;
-        let sends = matches!(&term, Named::Field(field) if field.reads_sent());
+        // The line's own term is a `sent.` term that no stage's rule
+        // takes, so the names' one resolver does not know it. A line of
+        // the `single` side takes it where the host's engine sizes a
+        // request by its estimate. Any other line is refused the name at
+        // the path and by the fault of a name the resolver does not know,
+        // with a reason that says which line takes it.
+        let term = if name != AdmissionLine::UNCACHED_TOKENS {
+            Some(named_term(signals, at, "used", name)?)
+        } else if own {
+            None
+        } else {
+            return Err(at.bad("used", name, UNCACHED_ELSEWHERE));
+        };
+        let sends = match &term {
+            None => true,
+            Some(Named::Field(field)) => field.reads_sent(),
+            Some(Named::Signal(_)) => false,
+        };
         let limit = COST_PARAMETER_LIMIT;
         if coefficient == 0.0 || !(-limit..=limit).contains(&coefficient) {
             let reason = "a finite number other than zero, of magnitude at most 1e15";
@@ -381,9 +411,9 @@ fn check_line(
             return Err(at.sub("used").bad(name, coefficient, reason));
         }
         match term {
-            Named::Field(field) if field.reads_load() => needs_view_age(spec)?,
-            Named::Field(_) => {}
-            Named::Signal(_) => needs_signal_age(spec, name)?,
+            Some(Named::Field(field)) if field.reads_load() => needs_view_age(spec)?,
+            Some(Named::Field(_)) | None => {}
+            Some(Named::Signal(_)) => needs_signal_age(spec, name)?,
         }
         counts_sends |= sends;
     }

@@ -38,7 +38,10 @@
 use std::{
     collections::hash_map::Entry,
     sync::{
-        atomic::Ordering::{Acquire, Relaxed, Release},
+        atomic::{
+            AtomicI64,
+            Ordering::{Acquire, Relaxed, Release},
+        },
         Arc,
     },
 };
@@ -179,11 +182,12 @@ impl Lines {
     }
 
     /// Whether a booking weighs on a line: a line's sum names a `sent.`
-    /// term. Where none does, a part adds nothing to any line, and no
-    /// count of sends ends it: the admission books none.
+    /// term, the line's own among them ([`Self::sized`]). Where none
+    /// does, a part adds nothing to any line, and no count of sends ends
+    /// it: the admission books none.
     pub(crate) fn prices_sends(&self) -> bool {
         let priced = |terms: &Coefficients| terms.sent_requests != 0.0 || terms.sent_tokens != 0.0;
-        self.rules.iter().any(|rule| priced(&rule.terms))
+        self.rules.iter().any(|rule| priced(&rule.terms)) || self.sized()
     }
 
     /// Books `part` on the lines of `pools` where no line is crossed and
@@ -206,13 +210,22 @@ impl Lines {
     /// restate left with nobody has no room either, and no request marks
     /// it: that crossing is its pass's word, and its first counted worker
     /// ends it.
-    pub(crate) fn book(&self, part: Part, pools: u8) -> bool {
-        of_pools(&self.tried, pools).for_each(|sums| sums.add(part));
+    ///
+    /// The caller says by the part's type whether these lines read the
+    /// tokens left to prefill ([`Booked`]). A part of such lines moves
+    /// them through the same stations, each behind its whole tokens
+    /// ([`move_left`]). A part of any other lines runs what it ran.
+    pub(crate) fn book(&self, part: impl Booked, pools: u8) -> bool {
+        let whole = part.whole();
+        of_pools(&self.tried, pools).for_each(|sums| sums.add(whole));
+        move_left(part, &self.left.tried, 1);
         let holds = self.latch.load(Relaxed) & CROSSED == 0 && self.holds_booked(part, pools, true);
         if holds {
-            of_pools(&self.booked, pools).for_each(|sums| sums.add(part));
+            of_pools(&self.booked, pools).for_each(|sums| sums.add(whole));
+            move_left(part, &self.left.booked, 1);
         }
-        of_pools(&self.tried, pools).for_each(|sums| sums.end(part));
+        of_pools(&self.tried, pools).for_each(|sums| sums.end(whole));
+        move_left(part, &self.left.tried, -1);
         holds
     }
 
@@ -228,7 +241,7 @@ impl Lines {
     /// settles which admission it serves: a road that keeps a booking
     /// holds none of it.
     #[inline(always)]
-    pub(crate) fn fits(&self, part: Part, pools: u8) -> bool {
+    pub(crate) fn fits(&self, part: impl Booked, pools: u8) -> bool {
         self.latch.load(Relaxed) & CROSSED == 0 && self.holds_booked(part, pools, false)
     }
 
@@ -237,11 +250,27 @@ impl Lines {
     /// lines and its pair's state puts back ([`Admitted::books_again`]).
     pub(crate) fn book_again(&self, part: Part, pools: u8) {
         of_pools(&self.booked, pools).for_each(|sums| sums.add(part));
+        self.end_left(part, pools, -1);
     }
 
     /// Ends a booking of `part` on the lines of `pools`.
     pub(crate) fn unbook(&self, part: Part, pools: u8) {
         of_pools(&self.booked, pools).for_each(|sums| sums.end(part));
+        self.end_left(part, pools, 1);
+    }
+
+    /// Takes the tokens left to prefill of `part` out of the booked ones,
+    /// `sign` times, where the lines read them and the part stood booked
+    /// on the first pool: a booking's end, and with a sign under zero its
+    /// second start. They are the tokens its booking put there, by the
+    /// one rule of such a part ([`Left`]): what a booking moves in, its
+    /// end moves out. Lines that read none move nothing, whatever the
+    /// part states.
+    fn end_left(&self, part: Part, pools: u8, sign: i64) {
+        if self.sized() && pools & FIRST != 0 {
+            let left = sign * i64::from(Left(part).whole().uncached);
+            self.left.booked.fetch_sub(left, Release);
+        }
     }
 
     /// What the requests that try to book add to a line, the one that
@@ -256,10 +285,36 @@ impl Lines {
     /// The sends counted to a line's pool since its workers' restates:
     /// all that this host added to a line no part is booked on
     /// ([`Self::added`], less the booked parts).
+    // In line at its callers: as a call it costs the judge of a `log-only`
+    // request 8 instructions, counted with Callgrind.
+    #[inline(always)]
     fn sent(&self, rule: &LineRule) -> f64 {
         let since = &self.since[rule.pool];
         let (requests, tokens) = (since.requests.load(Acquire), since.tokens.load(Acquire));
         requests as f64 * rule.terms.sent_requests + tokens as f64 * rule.terms.sent_tokens
+    }
+
+    /// What the line's own term adds to a judgment's three numbers on
+    /// `rule` ([`Self::holds_booked`]): to what the part asks, to what
+    /// the requests that try to book add, and to what this host added.
+    /// Each is the tokens left to prefill at the station of its whole
+    /// tokens, by the term's coefficient: the booked ones are read ahead
+    /// of the sent, as [`Self::added`] reads its own.
+    fn left_of(&self, rule: &LineRule, part: Part, pools: u8, own: bool) -> [f64; 3] {
+        let by = |left: i64| left as f64 * rule.uncached;
+        let asked = if pools & (1 << rule.pool) == 0 {
+            0
+        } else {
+            i64::from(part.uncached)
+        };
+        let (tried, booked) = if own {
+            let (tried, booked) = (&self.left.tried, &self.left.booked);
+            (tried.load(Acquire), booked.load(Acquire))
+        } else {
+            (0, 0)
+        };
+        let sent = self.left.since.load(Acquire);
+        [by(asked), by(tried), by(booked + sent)]
     }
 
     /// Whether every line holds with `part` booked on the lines of
@@ -270,14 +325,14 @@ impl Lines {
     /// at its two callers, each with its own word settled: one rule in
     /// the source, and the booking's road reads no word of the other.
     #[inline(always)]
-    fn holds_booked(&self, part: Part, pools: u8, own: bool) -> bool {
+    fn holds_booked(&self, part: impl Booked, pools: u8, own: bool) -> bool {
         let mut holds = true;
         for (rule, sums) in self.rules.iter().zip(&self.sums) {
             // A line of a pool the request books nothing on reads no part.
             let asked = if pools & (1 << rule.pool) == 0 {
                 0.0
             } else {
-                rule.asked(part)
+                rule.asked(part.whole())
             };
             // The stations in the order a part passes them: tried, then
             // booked and sent ([`Self::added`]), then what the workers
@@ -288,6 +343,14 @@ impl Lines {
                 (self.tried(rule), self.added(rule))
             } else {
                 (0.0, self.sent(rule))
+            };
+            // The line's own term beside the three, where the part's
+            // lines read the tokens left to prefill.
+            let (asked, tried, added) = if part.sized() {
+                let left = self.left_of(rule, part.whole(), pools, own);
+                (asked + left[0], tried + left[1], added + left[2])
+            } else {
+                (asked, tried, added)
             };
             let (held, limit) = sums.whole();
             // The line's use, as the judge reads it: no tried part.
@@ -343,6 +406,70 @@ impl Lines {
             self.latch.fetch_or(CROSSED, Release);
         }
         true
+    }
+}
+
+/// A part as the lines book and judge it ([`Lines::book`],
+/// [`Lines::fits`]): its numbers, and the word of its lines that says
+/// whether they read the tokens left to prefill ([`Lines::sized`]). The
+/// word is the part's type, which its caller states in its source: a part
+/// as it stands is of lines that read none, and [`Left`] is of lines that
+/// read them. So the booking of a part of the first kind holds no
+/// instruction of the second.
+pub(crate) trait Booked: Copy {
+    /// The part's numbers.
+    fn whole(self) -> Part;
+
+    /// Whether the part's lines read the tokens left to prefill.
+    fn sized(self) -> bool;
+}
+
+impl Booked for Part {
+    #[inline(always)]
+    fn whole(self) -> Part {
+        self
+    }
+
+    #[inline(always)]
+    fn sized(self) -> bool {
+        false
+    }
+}
+
+/// A part of lines that read the tokens left to prefill
+/// ([`Lines::sized`]): the third sum moves with it, and each line is
+/// judged with that sum, whatever the part states of it.
+///
+/// A part that states none of those tokens beside its prompt's was sized
+/// by lines of another term: a ticket's, kept across a pushed document.
+/// It counts at its whole prompt here, as a request with no estimate
+/// does. No part that such lines sized states so, since the floor of
+/// their count is above zero ([`Lines::left`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Left(pub(crate) Part);
+
+impl Booked for Left {
+    #[inline(always)]
+    fn whole(self) -> Part {
+        let Part { tokens, uncached } = self.0;
+        let uncached = if uncached == 0 { tokens } else { uncached };
+        Part { tokens, uncached }
+    }
+
+    #[inline(always)]
+    fn sized(self) -> bool {
+        true
+    }
+}
+
+/// Moves the tokens left to prefill of `part` into the station `at`, or
+/// out of it under a sign below zero, where the part's lines read them
+/// ([`Booked::sized`]): one word of the part's type, so the booking of a
+/// part of any other lines holds no instruction of it.
+#[inline(always)]
+fn move_left(part: impl Booked, at: &AtomicI64, sign: i64) {
+    if part.sized() {
+        at.fetch_add(sign * i64::from(part.whole().uncached), Release);
     }
 }
 

@@ -434,6 +434,55 @@ fn an_encode_request_of_a_pairs_binding_is_asked_ahead_of_its_decline() {
     assert_eq!(used, [0.0], "no part stays booked");
 }
 
+/// An encode request with an item whose binding is a single's is asked of
+/// that binding's admission too. Under a line that reads the tokens left
+/// to prefill it has no estimate, and counts at its whole prompt. The
+/// step that judges it under `log-only` at the whole `share` writes no
+/// sum, and the one that books it at a `share` under 1 ends its booking
+/// at once, with what it moved in. So the line reads nothing behind it at
+/// either share, at the lists' own decision and at the entry that issues a
+/// lease: six requests in a row pass a line of three whole prompts.
+#[test]
+fn an_encode_request_of_a_singles_binding_counts_at_its_whole_prompt() {
+    let said = (&[of(1), of(1)][..], &[1, 1][..]);
+    let keys = [Identity::plain("item")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let lines = json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity": 6144 }]);
+    for share in [1.0, 0.5] {
+        let single = PolicySpec::preset("round_robin").expect("a built-in preset");
+        let host = admitting_over(single, lines.clone(), (100, share), 2);
+        let mut placed = EncodePlaced::new();
+        let (entry, now) = (&host.engine, Instant::now());
+        for _ in 0..3 {
+            let mut request = Request {
+                id: b"",
+                facts: RequestFacts {
+                    model: "model-a",
+                    phase: Phase::Prefill,
+                    priority: -100,
+                    prompt_tokens: 4_096,
+                    ..RequestFacts::default()
+                },
+                constraints: Constraints::default(),
+            };
+            let lists = host.lists(said);
+            let decided = lists.decide(entry, None, now, &mut request, items, &mut placed);
+            assert_eq!(declined_under(&decided), Some(BINDING), "{decided:?}");
+            let asks = Banded(host.asks(said));
+            let leased = entry.decide_encode_at(&asks, items, &mut placed, || now);
+            let (leased, _) = leased.expect("a decision");
+            assert_eq!(declined_under(&leased.decision), Some(BINDING));
+        }
+        assert_eq!(judged(entry), (6, 0), "share {share}: each one passes");
+        let mut used = Vec::new();
+        entry.admission_lines(|line| used.push(line.used));
+        assert_eq!(used, [0.0], "share {share}: nothing stays on the line");
+    }
+}
+
 /// A request with an item that states a mask of its own is left to its
 /// pair by the encode lists, and its pair's own decision asks its
 /// admission: once, and not once more at the encode lists' entry. The

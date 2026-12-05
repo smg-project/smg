@@ -1076,3 +1076,52 @@ fn the_bindings_of_one_admission_state_the_same_labels() {
         }
     );
 }
+
+/// A line of the `single` side takes one name more than a stage's rule
+/// does, `sent.uncached_tokens`: the tokens of the side's sends that their
+/// workers still have to prefill. It is a `sent.` term: a line that names
+/// it alone counts the engine's own sends, and its coefficient is held as
+/// theirs. The name is taken where the host's engine sizes a held request
+/// by its estimate: the engine over worker lists, in a host's own
+/// process. Everywhere else it is refused as any name that a line does not
+/// know, at the same path and in the same kind: on a line of a pair's
+/// side or of the encoders, under a host that reads no `share`, as the
+/// standalone service is, and in a build without that engine. The reason
+/// says which line takes the name.
+#[test]
+fn a_line_of_the_single_side_names_the_tokens_left_to_prefill() {
+    let named = |pool: Option<&str>, coefficient: f64| {
+        let mut changed = json!({ "used": { "sent.uncached_tokens": coefficient } });
+        if let Some(pool) = pool {
+            changed["pool"] = json!(pool);
+        }
+        holding(line(changed))
+    };
+    let unknown = bad("admissions.held.lines[0].used", "sent.uncached_tokens");
+    for side in ["prefill", "decode", "encode"] {
+        assert_eq!(refused_field(&named(Some(side), 1.0)), unknown, "{side}");
+    }
+    let said = named(Some("prefill"), 1.0).validate().expect_err("refused");
+    let said = said.to_string();
+    assert!(said.contains("a line of the `single` side"), "{said}");
+    #[cfg(not(feature = "in-process"))]
+    assert_eq!(refused_field(&named(None, 1.0)), unknown);
+    #[cfg(feature = "in-process")]
+    {
+        for side in [None, Some("single")] {
+            assert!(named(side, 1.0).validate().is_ok(), "{side:?}");
+        }
+        let path = "admissions.held.lines[0].used.sent.uncached_tokens";
+        for (coefficient, written) in [(0.0, "0"), (-1.0, "-1")] {
+            let document = named(None, coefficient);
+            assert_eq!(refused_field(&document), bad(path, written));
+        }
+        let serves = StageRegistry::builtin().reading_no_share();
+        let refused = named(None, 1.0).validate_in(&serves, &[]);
+        let refused = match refused.expect_err("a refused document") {
+            SpecError::BadField { path, value, .. } => (path, value),
+            other => (other.field_path(), other.to_string()),
+        };
+        assert_eq!(refused, unknown, "a host that reads no share");
+    }
+}

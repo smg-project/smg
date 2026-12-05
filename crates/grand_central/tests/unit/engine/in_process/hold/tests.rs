@@ -44,6 +44,7 @@ use crate::{
 mod decode_call;
 mod limits;
 mod signals;
+mod sized;
 
 /// `document` under the generation `number`, whose first binding names
 /// the admission `batch`: on, under `enforce`, holding every band under

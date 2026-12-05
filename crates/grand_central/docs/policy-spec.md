@@ -480,6 +480,12 @@ A limit is a budget for a minute:
 - `used` names no value of a request or of a candidate.
   No coefficient is zero, and none is under zero on a `sent.` term.
 
+- A line of the `single` side takes one name more, `sent.uncached_tokens`, in a host's own process.
+  A send counts there at the tokens its worker still has to compute, and a held request at its estimate of that.
+  Any other line refuses the name: [A request's size](admission.md#a-requests-size) has the rule.
+
+- A spec whose line reads that name at a depth of 256 blocks or fewer gets one warning at its start, as a match by the estimate does.
+
 - Where an admission has lines, one at least names a `sent.` term.
 
 - A line that reads a `load.` name needs `view.max_report_age_ms`.
@@ -757,7 +763,7 @@ Every other `chat-` request uses `warm`: a short prompt, and a long one that a w
   So it is for a prompt of text, and for a model whose host hands no such index.
   A request with no prompt has the estimate 0.
 
-- The engine takes one estimate for a request, at the call that places it.
+- The engine takes one estimate for a request's match, at the call that places it.
   Every decision of that call reads the same number.
   A retry is a new call and takes a new estimate.
 
@@ -790,7 +796,7 @@ The validator refuses it by its own path, `bindings[N].match.uncached_tokens`, b
 | The `pd-pair` or the `epd` plan, on its own binding. | A pair's later decode is decided in a second call, which holds no number of the first. |
 | `override: allowed`, on its binding or on one the same request can take. | The name's lookup finds the request's binding a second time. |
 
-The estimate reads the index of cache events alone in this build.
+The match's estimate reads the index of cache events alone in this build.
 It reads no record of sent prefixes and no tree that a host lends.
 Under a hash index whose host lends a placement map, it reads the whole prompt.
 

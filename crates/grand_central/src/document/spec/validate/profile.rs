@@ -339,18 +339,27 @@ fn gates_of(p: &ProfileSpec, view: &ViewSpec) -> Gates {
 /// The least a send to a holder counts in the profile's count of sends
 /// ([`SentSettings::uncached_floor`]): `Some` where a `prefix-affinity`
 /// entry of the profile writes `spill.uncached_credit: true`. It is the
-/// mean prefill the profile's `least-load` entry writes, the last such
-/// entry's where several write one, and the parameter's default where
-/// none does: the classic policy floors the credit at its load scorer's
-/// mean prefill. A profile that writes the word and holds no reader of the
-/// count builds no count, and the word does nothing there.
+/// profile's mean prefill ([`mean_prefill`]): the classic policy floors
+/// the credit at its load scorer's mean prefill. A profile that writes the
+/// word and holds no reader of the count builds no count, and the word
+/// does nothing there.
 fn uncached_floor(p: &ProfileSpec) -> Option<u32> {
     credited_at(p)?;
+    Some(mean_prefill(p))
+}
+
+/// The mean prefill the profile's `least-load` entry writes, the last such
+/// entry's where several write one, and the parameter's default where
+/// none does: the floor of a count that credits a send's remainder. It is
+/// the floor of the profile's own count ([`uncached_floor`]), and of the
+/// count an admission's line reads `sent.uncached_tokens` from, where the
+/// side's first binding names the profile.
+pub(super) fn mean_prefill(p: &ProfileSpec) -> u32 {
     let mean = p.score.iter().rev().find_map(|entry| match entry {
         ScoreSpec::Params(ScoreStage::LeastLoad(params)) => params.mean_prefill_tokens,
         _ => None,
     });
-    Some(mean.unwrap_or(DEFAULT_MEAN_PREFILL_TOKENS))
+    mean.unwrap_or(DEFAULT_MEAN_PREFILL_TOKENS)
 }
 
 /// The place among the profile's scorers of the `prefix-affinity` entry

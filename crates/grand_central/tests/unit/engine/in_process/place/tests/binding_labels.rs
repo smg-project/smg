@@ -18,7 +18,7 @@ use super::{
 };
 use crate::engine::{
     framework::{DecisionScope, Engine, Scratch},
-    in_process::binding_labels as labels_road,
+    in_process::{binding_labels as labels_road, single::Unstepped},
     view::{Constraints, PoolFacts},
 };
 
@@ -542,6 +542,7 @@ fn a_labelled_bindings_request_is_given_back_as_it_was_made() {
             None,
             now,
             &mut said,
+            Unstepped,
         );
         let at = first(decision);
         assert!(matches!(at, Some(0 | 1 | 4)), "{at:?}");
@@ -557,6 +558,7 @@ fn a_labelled_bindings_request_is_given_back_as_it_was_made() {
             None,
             now,
             &mut said,
+            Unstepped,
         );
         assert_eq!(first(decision), Some(1));
         assert_eq!(request.constraints.places, Some(&stated[..]));

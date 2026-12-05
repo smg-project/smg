@@ -36,8 +36,8 @@ const TERMS: Terms = Terms {
 
 /// The part the cases' requests state.
 const PART: Part = Part {
-    requests: 1,
     tokens: 8,
+    uncached: 0,
 };
 
 /// Room may have opened in `admission`'s lines for `model`: a case wakes
@@ -981,8 +981,8 @@ fn a_request_at_its_turn_passes_on_the_turns_booking() {
     assert_eq!(spec.pool().booked.get(), 1);
     let larger = Asked {
         part: Part {
-            requests: 1,
             tokens: 800,
+            uncached: 0,
         },
         ..early
     };

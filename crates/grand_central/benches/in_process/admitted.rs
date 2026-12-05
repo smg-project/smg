@@ -59,6 +59,17 @@
 //! ([`turn`]). Such a turn is a pass, two issues, a give-up and a turn
 //! taken up.
 //!
+//! `--line tokens|uncached`: each line of the run's admission reads another
+//! term of its side's sends than their number. Under `tokens` it reads the
+//! sends' prompt tokens, each send whole. Under `uncached` it reads the
+//! tokens left to prefill (`sent.uncached_tokens`): a send counts at its
+//! prompt less what its worker holds, and a held request is sized by its
+//! estimate of that, where its decision is handed its named rows. The
+//! count beside the same run under `tokens` is what that term costs a
+//! request of its lines. A single request's cell takes `uncached`: no
+//! other side has the term. A run that times a ticket keeps its line of
+//! requests.
+//!
 //! `--limit admission|tenant|no-tenant`: the cell's admission states one
 //! limit, of requests and of tokens. Each request takes its whole
 //! decision and is charged at it: in the admission's one counter, in its
@@ -158,6 +169,46 @@ pub(super) fn fits(run: &Run) {
         !run.elsewhere || !run.cell.name.starts_with("pair_"),
         "--admission elsewhere: a single request's cell or an encode request's"
     );
+    assert!(
+        run.line == Term::Requests || run.ticketed == Ticketed::No,
+        "--line: a run that times a ticket keeps its line of requests"
+    );
+    assert!(
+        run.line != Term::Uncached || !by_its_file,
+        "--line uncached: a single request's cell"
+    );
+}
+
+/// The term that each line of a run's admission reads of its side's sends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Term {
+    /// `sent.requests`: one a send.
+    Requests,
+    /// `sent.tokens`: a send's whole prompt.
+    Tokens,
+    /// `sent.uncached_tokens`: a send's prompt left to prefill.
+    Uncached,
+}
+
+impl Term {
+    /// The term `value` names.
+    pub(super) fn named(value: &str) -> Self {
+        match value {
+            "requests" => Self::Requests,
+            "tokens" => Self::Tokens,
+            "uncached" => Self::Uncached,
+            other => panic!("no line term {other}"),
+        }
+    }
+
+    /// The term, as a line's `used` writes it.
+    const fn word(self) -> &'static str {
+        match self {
+            Self::Requests => "sent.requests",
+            Self::Tokens => "sent.tokens",
+            Self::Uncached => "sent.uncached_tokens",
+        }
+    }
 }
 
 /// The limit a run's admission states: whose budget it is, and whether
@@ -271,14 +322,15 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         };
         // A run that times a ticket keeps a line that one request fills:
         // its limit, over the list's workers, is a request and a half.
-        // Any other run's line no run reaches.
+        // Any other run's line no run reaches, in requests or in tokens.
         let capacity = match run.ticketed {
+            Ticketed::No if run.line != Term::Requests => "1e12".to_owned(),
             Ticketed::No => "1e9".to_owned(),
             Ticketed::Issue | Ticketed::Turn => (1.5 / run.workers as f64).to_string(),
         };
-        let line = |pool: &&str| {
-            format!(r#"{{{pool}"used":{{"sent.requests":1}},"capacity":{capacity}}}"#)
-        };
+        let term = run.line.word();
+        let line =
+            |pool: &&str| format!(r#"{{{pool}"used":{{"{term}":1}},"capacity":{capacity}}}"#);
         let mut lines: Vec<_> = pools.iter().map(line).collect();
         // Under `elsewhere` no request of the run is the admission's: its
         // document writes no line of the encoders, but for the word that
@@ -470,6 +522,11 @@ pub(super) fn word(run: &Run) -> String {
         Some(false) => " admission=unheld",
         None => "",
     };
+    let line = match (run.admission, run.line) {
+        (Some(_), Term::Tokens) => " line=tokens",
+        (Some(_), Term::Uncached) => " line=uncached",
+        (Some(_), Term::Requests) | (None, _) => "",
+    };
     let limit = match run.limit {
         Some(Limit::Admission) => " limit=admission",
         Some(Limit::Tenant) => " limit=tenant",
@@ -490,5 +547,5 @@ pub(super) fn word(run: &Run) -> String {
         Some(_) if run.limit_elsewhere => " limit_elsewhere=1",
         _ => "",
     };
-    format!("{admission}{limit}{mode}{tokens}{at}")
+    format!("{admission}{line}{limit}{mode}{tokens}{at}")
 }

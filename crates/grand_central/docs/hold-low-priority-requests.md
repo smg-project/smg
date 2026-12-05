@@ -152,9 +152,12 @@ While a line is crossed, a new request of a band that may wait is held, and no h
   A controller counts the sends that it decided, for all its gateways.
 - A `signal.<name>` is a value that the spec declares under `signals`.
 
+One `sent.` name is a line's own: [`sent.uncached_tokens`](admission.md#a-requests-size) counts the sent tokens less what the worker holds of them, never under a floor and never over the whole prompt.
+Only a line of the `single` pool takes it, in a gateway's own process.
+
 Some rules of a line:
 
-- Where an admission has lines, at least one reads `sent.requests` or `sent.tokens`.
+- Where an admission has lines, at least one reads `sent.requests`, `sent.tokens` or `sent.uncached_tokens`.
   Such a line counts a request from the moment it is sent, ahead of the next report.
 - A line that reads a `load.` name needs `view.max_report_age_ms`, the longest age of a report that still counts.
   A report no older than that is *fresh*.

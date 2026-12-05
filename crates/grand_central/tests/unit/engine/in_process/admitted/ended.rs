@@ -233,6 +233,53 @@ fn a_send_in_flight_counts_until_its_end_is_told() {
     drop(held);
 }
 
+/// One line over the plan's one pool that reads the tokens of this host's
+/// sends that are left to prefill, 4,096 a worker.
+fn tokens_left() -> Value {
+    json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity": 4096 }])
+}
+
+/// One request of the prompt `ids` over `members`, of a band that no
+/// admission here holds, placed and sent. Its placement says the request's
+/// end where it is dropped.
+fn sent_of<'a>(
+    engine: &'static InProcess,
+    members: &'a PublishedList,
+    ids: &'a [u32],
+) -> Placement<'a> {
+    use crate::engine::Prompt;
+    let prompt = Prompt {
+        tokens: Some(ids),
+        ..Prompt::NONE
+    };
+    let request = PlaceRequest {
+        prompt,
+        ..request(0, 0, WorkerLists::Single(members.lent()))
+    };
+    let mut placement = engine.place(&request).expect("a placement");
+    placement.sent(Side::Single);
+    placement
+}
+
+/// A line's own term leaves out an ended send as each `sent.` term does:
+/// it reads the sends in flight of its side's count under the floor. No
+/// worker holds a block of these prompts, so a send counts its whole
+/// prompt there, and its end gives back as much.
+#[test]
+fn a_line_of_the_tokens_left_to_prefill_reads_its_sends_in_flight() {
+    let engine = hosted(&admitting(stock("round_robin"), 1, tokens_left()));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    asked(engine, &members);
+    let ids = [7_u32; 300];
+    let flying: Vec<_> = (0..3).map(|_| sent_of(engine, &members, &ids)).collect();
+    swept(engine);
+    assert_eq!(lines_of(engine), [(900.0, 8192.0, 2)], "no end was told");
+    drop(flying);
+    swept(engine);
+    assert_eq!(lines_of(engine), [(0.0, 8192.0, 2)], "no send that ended");
+}
+
 /// Nothing is taken twice. A send that a report states leaves the count
 /// with that report, and its end takes nothing more: the line reads the
 /// report and the sends behind it. And the ends ahead of a report are
@@ -721,6 +768,42 @@ fn a_second_push_under_another_report_delay_reads_each_earlier_documents_sends()
     drop(second);
     swept(engine);
     assert_eq!(lines_of(engine), [(0.0, 200.0, 2)], "the second one's end");
+}
+
+/// The count that a line's own term reads goes on across a push that keeps
+/// its three settings: the term reads a send in flight at the push until
+/// that send ends. It credits a remainder, so no count that a push leaves
+/// behind takes it on under another report delay: under no time limit, as
+/// here, the term starts with no send there, and the end of a send in
+/// flight at the push takes nothing.
+#[test]
+fn the_count_of_the_tokens_left_goes_on_under_its_own_settings_alone() {
+    let left = |number, delay_ms| admitting(under(None, delay_ms), number, tokens_left());
+    let engine = hosted(&left(1, None));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let ids = [7_u32; 300];
+    let early = sent_of(engine, &members, &ids);
+    let next = applied(&left(2, None));
+    engine.apply(next).expect("a number above the standing one");
+    asked(engine, &members);
+    assert_eq!(lines_of(engine), [(300.0, 8192.0, 2)], "the send in flight");
+    let next = applied(&left(3, Some(60_000)));
+    engine.apply(next).expect("a number above the standing one");
+    asked(engine, &members);
+    assert_eq!(lines_of(engine), [(0.0, 8192.0, 2)], "no count takes it on");
+    thread::sleep(Duration::from_millis(2));
+    let late = sent_of(engine, &members, &ids);
+    drop(early);
+    swept(engine);
+    assert_eq!(
+        lines_of(engine),
+        [(300.0, 8192.0, 2)],
+        "the earlier send's end takes nothing"
+    );
+    drop(late);
+    swept(engine);
+    assert_eq!(lines_of(engine), [(0.0, 8192.0, 2)]);
 }
 
 /// A send decided two such pushes back and sent behind the second: the

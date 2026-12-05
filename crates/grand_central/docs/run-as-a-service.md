@@ -257,3 +257,4 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 | Use a spec store with more than one controller | A standby gets its specs from a spec file only. |
 | Copy a leader's worker list under TLS | A standby copies it only where the controllers start without `--tls-cert`. |
 | Name the amount in a rate limit's refusal | A 429 that the controller decides names none. A gateway names `requests` or `tokens` in the message for a request that it decides by itself. |
+| Size a held request by the tokens its worker still has to compute | A controller refuses a spec whose pressure line reads `sent.uncached_tokens`. |
