@@ -6229,7 +6229,9 @@ pub(crate) fn decode_frame_bytes(
     // An icon file whose chosen entry is a PNG is that PNG from here on
     // (`ico_png_entry`): the entry's own colour type and chunks then drive
     // the rules below, as they do for a PNG on its own.
-    let bytes = ico_png_entry(bytes).unwrap_or(bytes);
+    let icon_entry = ico_png_entry(bytes);
+    let is_icon_entry = icon_entry.is_some();
+    let bytes = icon_entry.unwrap_or(bytes);
     // The orientation tag is applied the way the engine's own loader applies
     // it, so a photo stored sideways reaches the model upright on both paths.
     let mut image = match decode_jpeg_rgb(bytes) {
@@ -6316,6 +6318,9 @@ pub(crate) fn decode_frame_bytes(
     };
     image = clip_sixteen_bit_grey(image, bytes);
     image = narrow_sixteen_bit_colour(image);
+    if is_icon_entry {
+        image = drop_icon_entry_colour_key(image, bytes);
+    }
     // The transparency policy applies before the cap: the compositing loader
     // flattens to RGB first and resizes after, and a resample of straight
     // alpha would mix the stored colour of transparent pixels into their
@@ -6519,6 +6524,29 @@ fn ico_png_entry(bytes: &[u8]) -> Option<&[u8]> {
     image.starts_with(&PNG_SIGNATURE).then_some(image)
 }
 
+/// An icon entry's PNG without its `tRNS` colour key: the serving engine's
+/// loader opens the entry with its PNG reader but keeps only the pixels and
+/// the mode, not the key, so a greyscale, truecolour or palette entry reaches
+/// it opaque in its stored colours, while the decoder here expands the key
+/// into an alpha channel. An entry that stores an alpha channel (colour type
+/// 4 or 6) keeps it.
+fn drop_icon_entry_colour_key(image: image::DynamicImage, bytes: &[u8]) -> image::DynamicImage {
+    let keyed = matches!(
+        png_colour_type(bytes),
+        Some(PNG_COLOUR_TYPE_GREYSCALE | PNG_COLOUR_TYPE_TRUECOLOUR | PNG_COLOUR_TYPE_PALETTE)
+    );
+    if !keyed || !image.color().has_alpha() {
+        return image;
+    }
+    let opaque = if image.color().has_color() {
+        image::DynamicImage::ImageRgb8(image.to_rgb8())
+    } else {
+        image::DynamicImage::ImageLuma8(image.to_luma8())
+    };
+    buffer_pool::recycle_image(image);
+    opaque
+}
+
 /// Bring 16-bit truecolour samples down to 8 bits by their high byte, as the
 /// serving engine's own loader unpacks them (its 16-bit RGB, RGBA and LA
 /// readers keep the most significant byte of each sample). Rounding the
@@ -6623,10 +6651,12 @@ fn clip_sixteen_bit_grey(image: image::DynamicImage, bytes: &[u8]) -> image::Dyn
 /// to its stored colour, or kept. The composite is the compositing loader's:
 /// per channel `out = (src * a + 255 * (255 - a) + 127) / 255`, the integer
 /// paste-through-mask blend (exact rounding of the real blend, checked
-/// against the reference for every value and alpha), and a truecolour PNG
-/// whose `tRNS` chunk names a colour key keeps its stored RGB, as that loader
-/// returns such an image (its mode is already RGB, the key never becomes
-/// alpha) while the decoder here expands the key into an alpha channel.
+/// against the reference for every value and alpha). A truecolour PNG whose
+/// `tRNS` chunk names a colour key composites like any other transparency
+/// when it is 8-bit: that loader converts it to RGBA with the key as alpha 0,
+/// exactly the alpha the decoder here expands. A 16-bit one keeps its stored
+/// RGB, an approximation: that loader keys the pixels whose 8-bit samples
+/// (the high bytes) equal the key's low bytes, not the stored key's pixels.
 /// `bytes` is the encoded image the pixels came from.
 pub(crate) fn apply_transparency(
     image: image::DynamicImage,
@@ -6640,7 +6670,9 @@ pub(crate) fn apply_transparency(
         TransparencyPolicy::KeepAlpha => return image,
         TransparencyPolicy::DropAlpha => image.to_rgb8(),
         TransparencyPolicy::CompositeOverWhite => {
-            if png_colour_type(bytes) == Some(PNG_COLOUR_TYPE_TRUECOLOUR) {
+            if png_colour_type(bytes) == Some(PNG_COLOUR_TYPE_TRUECOLOUR)
+                && png_bit_depth(bytes) == Some(16)
+            {
                 image.to_rgb8()
             } else {
                 match &image {
@@ -6662,12 +6694,25 @@ const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 const PNG_COLOUR_TYPE_GREYSCALE: u8 = 0;
 /// PNG colour type 2: truecolour without an alpha channel.
 const PNG_COLOUR_TYPE_TRUECOLOUR: u8 = 2;
+/// PNG colour type 3: palette indices, with any alpha in `tRNS`.
+const PNG_COLOUR_TYPE_PALETTE: u8 = 3;
 
 /// The colour type from a PNG's IHDR chunk; `None` for any other container.
 fn png_colour_type(bytes: &[u8]) -> Option<u8> {
+    png_ihdr_byte(bytes, 25)
+}
+
+/// The bit depth from a PNG's IHDR chunk; `None` for any other container.
+fn png_bit_depth(bytes: &[u8]) -> Option<u8> {
+    png_ihdr_byte(bytes, 24)
+}
+
+/// The byte at `offset` of a PNG whose first chunk is IHDR; `None` for any
+/// other container.
+fn png_ihdr_byte(bytes: &[u8], offset: usize) -> Option<u8> {
     let is_png = bytes.starts_with(&PNG_SIGNATURE) && bytes.get(12..16) == Some(&b"IHDR"[..]);
     if is_png {
-        bytes.get(25).copied()
+        bytes.get(offset).copied()
     } else {
         None
     }

@@ -202,8 +202,9 @@ pub enum TransparencyPolicy {
     #[default]
     KeepAlpha,
     /// Composite over opaque white with the integer paste-through-mask blend
-    /// `(src * a + 255 * (255 - a) + 127) / 255`; a truecolour PNG with a
-    /// `tRNS` colour key keeps its stored colour, as that loader keeps it.
+    /// `(src * a + 255 * (255 - a) + 127) / 255`; an 8-bit truecolour PNG's
+    /// `tRNS` colour key composites too, while a 16-bit one keeps its stored
+    /// colour (an approximation of that loader).
     CompositeOverWhite,
     /// Drop the alpha channel and keep every pixel's stored colour (Pillow's
     /// `convert("RGB")`): a fully transparent pixel reads as its stored

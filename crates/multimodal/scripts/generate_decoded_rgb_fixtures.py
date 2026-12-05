@@ -7,11 +7,11 @@ Two loader rules are recorded per case, both with Pillow. The compositing
 loader (reproduced below) opens the file, applies the EXIF orientation and
 converts to RGB: an image with an alpha channel, an ``LA`` or ``PA`` mode or
 a ``transparency`` key is converted to RGBA and composited over opaque white
-with a paste through the alpha mask; anything else goes through
-``convert("RGB")``; a truecolour image is returned as stored even when it
-names a transparency colour key, because its mode is already RGB. The
-dropping loader opens the file and calls ``convert("RGB")``, which keeps
-every pixel's stored colour and ignores the alpha channel (the orientation
+with a paste through the alpha mask, a truecolour image with a colour key
+included (the key becomes alpha 0); anything else goes through
+``convert("RGB")``, which returns an RGB image as stored. The dropping
+loader opens the file and calls ``convert("RGB")``, which keeps every
+pixel's stored colour and ignores the alpha channel (the orientation
 step is applied first here too: it is the gateway's own, before any policy).
 
 The images land under ``tests/fixtures/images/decoded_rgb/``; the expected
@@ -55,13 +55,11 @@ def reference_load(data: bytes) -> Image.Image:
     with contextlib.suppress(Exception):
         image = ImageOps.exif_transpose(image)
     image.load()
-    if image.mode == "RGB":
-        return image
-    if image.mode != "RGBA" and not has_transparency(image):
-        return image.convert("RGB")
-    if image.mode != "RGBA":
-        image = image.convert("RGBA")
-    return rgba_to_rgb(image)
+    if has_transparency(image):
+        if image.mode != "RGBA":
+            image = image.convert("RGBA")
+        return rgba_to_rgb(image)
+    return image if image.mode == "RGB" else image.convert("RGB")
 
 
 def dropped_load(data: bytes) -> Image.Image:
@@ -123,7 +121,7 @@ def gray_trns() -> tuple[Image.Image, dict]:
 
 
 def rgb_trns() -> tuple[Image.Image, dict]:
-    """Truecolour with a colour key: the loader keeps the stored RGB."""
+    """Truecolour with a colour key: the keyed pixels composite to white."""
     y, x = np.indices((16, 16))
     rgb = np.stack([x * 17, 255 - x * 17, (y // 8) * 255], axis=-1).astype(np.uint8)
     return Image.fromarray(rgb, "RGB"), {"transparency": (85, 170, 0)}
@@ -182,13 +180,42 @@ def rgb16() -> bytes:
 
 
 def rgb16_trns() -> bytes:
-    """16-bit truecolour with a colour key: the loader keeps the stored RGB."""
+    """16-bit truecolour with a colour key, composited as the loader reads it."""
     v = sixteen_bit_samples()
     rgb = np.stack([v, 65535 - v, (v.astype(np.uint32) * 7 + 128) % 65536], axis=-1).astype(
         np.uint16
     )
     key = rgb[1, 5]
     return png_16bit(rgb, 2, struct.pack(">HHH", *(int(c) for c in key)))
+
+
+def icon_of_png(png: bytes, width: int, height: int) -> bytes:
+    """An icon file with one PNG entry, declared at 32 bits per pixel."""
+    header = struct.pack("<HHH", 0, 1, 1)
+    entry = struct.pack("<BBBBHHII", width % 256, height % 256, 0, 0, 1, 32, len(png), 22)
+    return header + entry + png
+
+
+def png_bytes(built: tuple[Image.Image, dict]) -> bytes:
+    image, save_kwargs = built
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG", **save_kwargs)
+    return buffer.getvalue()
+
+
+def ico_rgb_trns() -> bytes:
+    """An icon whose PNG entry is ``rgb_trns``: the loader drops the key."""
+    return icon_of_png(png_bytes(rgb_trns()), 16, 16)
+
+
+def ico_gray_trns() -> bytes:
+    """An icon whose PNG entry is ``gray_trns``: the loader drops the key."""
+    return icon_of_png(png_bytes(gray_trns()), 16, 16)
+
+
+def ico_palette_trns() -> bytes:
+    """An icon whose PNG entry is ``palette_trns``: the loader drops its alpha."""
+    return icon_of_png(png_bytes(palette_trns()), 16, 16)
 
 
 def gray16() -> bytes:
@@ -201,7 +228,12 @@ CASES = (
     ("la_blend", "png", la_blend, "LA PNG: grey replicated, then composited"),
     ("palette_trns", "png", palette_trns, "palette PNG with per-index alpha in tRNS"),
     ("gray_trns", "png", gray_trns, "greyscale PNG with a tRNS colour key"),
-    ("rgb_trns", "png", rgb_trns, "truecolour PNG with a tRNS colour key: kept as stored"),
+    (
+        "rgb_trns",
+        "png",
+        rgb_trns,
+        "truecolour PNG with a tRNS colour key: keyed pixels composited to white",
+    ),
     ("rgba_exif6", "png", rgba_exif6, "RGBA PNG with EXIF orientation 6"),
     ("webp_rgba", "webp", webp_rgba, "lossless WebP with alpha"),
     ("gif_trns", "gif", gif_trns, "GIF with a transparent index"),
@@ -210,9 +242,27 @@ CASES = (
         "rgb16_trns",
         "png",
         rgb16_trns,
-        "16-bit truecolour PNG with a tRNS colour key: kept as stored",
+        "16-bit truecolour PNG with a tRNS colour key, composited as the loader reads it",
     ),
     ("gray16", "png", gray16, "16-bit greyscale PNG: each sample clipped to 255"),
+    (
+        "ico_rgb_trns",
+        "ico",
+        ico_rgb_trns,
+        "icon of a truecolour PNG with a tRNS colour key: key dropped",
+    ),
+    (
+        "ico_gray_trns",
+        "ico",
+        ico_gray_trns,
+        "icon of a greyscale PNG with a tRNS colour key: key dropped",
+    ),
+    (
+        "ico_palette_trns",
+        "ico",
+        ico_palette_trns,
+        "icon of a palette PNG with alpha in tRNS: alpha dropped",
+    ),
 )
 
 
