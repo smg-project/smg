@@ -303,12 +303,11 @@ impl PromptHashes {
     /// ([`Self::write_to`]): what a decision reads of a request whose
     /// making left its list out ([`Self::unhashed`]), where it reads the
     /// list.
-    ///
-    /// It is `#[inline]`: the decision holds the one copy in its own code.
     #[cfg(feature = "in-process")]
-    #[inline]
     pub(crate) fn over<'a>(&'a self, facts: &RequestFacts<'a>) -> RequestFacts<'a> {
-        let mut whole = RequestFacts { ..*facts };
+        // The record is copied as one block. Copied field by field, this
+        // copy cost a decision more with each field the record gained.
+        let mut whole = *facts;
         self.write_to(&mut whole);
         whole
     }
