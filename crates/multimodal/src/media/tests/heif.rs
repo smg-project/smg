@@ -579,19 +579,20 @@ fn heif_feature_enforces_dimension_and_memory_limits() {
             .expect("padded AVIF must decode under its exact header peak budget");
         assert_eq!((padded_limited.width(), padded_limited.height()), (8, 8));
 
-        // Capping `max_alloc` at the small-item (pixel-only) estimate must refuse the 64 KiB
-        // coded extent via libheif's tracked `DataExtent` allocation.
-        let mut pixel_only_limits = image::Limits::default();
-        pixel_only_limits.max_alloc = Some(small_info.peak_decode_bytes as u64);
-        let err = heif::decode_into_pool_with_limits(&padded_avif, pixel_only_limits)
-            .expect_err("pixel-only budget must reject 64 KiB coded item");
+        // A budget above the padded copy phase (12_495 B + 65_857 B container = 78_352 B) passes
+        // the Rust-side pre-check, but the 65_568 B `iloc` extent plus the decoded planes and RGB
+        // output (~90_204 B) exceed libheif's `max_total_memory`, exercising `DataExtent` tracking.
+        let mut extent_cap_limits = image::Limits::default();
+        extent_cap_limits.max_alloc = Some(80_000);
+        let err = heif::decode_into_pool_with_limits(&padded_avif, extent_cap_limits)
+            .expect_err("budget below extent + decoded planes must fail native max_total_memory");
         assert!(
             matches!(
                 err,
                 image::ImageError::Limits(ref limit)
                     if limit.kind() == LimitErrorKind::InsufficientMemory
             ),
-            "padded AVIF pixel-only cap: expected InsufficientMemory, got {err:?}"
+            "padded AVIF extent cap: expected InsufficientMemory, got {err:?}"
         );
     }
 

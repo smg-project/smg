@@ -446,8 +446,7 @@ fn find_alpha_handle(image_handle: &ImageHandle) -> Option<ImageHandle> {
     image_handle
         .auxiliary_images(None)
         .into_iter()
-        .filter(|h| !non_alpha_ids.contains(&h.item_id()))
-        .next_back()
+        .rfind(|h| !non_alpha_ids.contains(&h.item_id()))
 }
 
 /// Estimates peak live memory during [`decode_into_pool`] from an [`ImageHandle`] and container
