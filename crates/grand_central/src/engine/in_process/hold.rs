@@ -301,7 +301,8 @@ impl Booking<'_> {
 /// counted again. Such a pass books on by the part the turn booked: what
 /// ends is what was booked, whatever size the request states at its
 /// turn. A ticket that still waits and is answered again is not counted
-/// again either.
+/// again either. Neither is any answer under `enforce` to a request that
+/// states a ticket its host minted itself ([`first_answer`]).
 ///
 /// A request that had its turn is not held again: a decision with an
 /// attempt above zero passes the step. So does a decision that a placing
@@ -418,6 +419,44 @@ fn passed<'m>(
     Step::Go
 }
 
+/// Whether the word the file was handed of a request is its host's own
+/// process's: such a host mints under the bit of its own ids, and a
+/// controller under its term. Out of line and cold, and read off what
+/// the file was handed: only a request that states a number of the
+/// unanswered kind calls it. Every request of the file's road pays one
+/// instruction for the word's place in the frame, counted with
+/// Callgrind: in line the test cost three.
+#[cold]
+#[inline(never)]
+fn hosts_word(asked: &Asked<'_>) -> bool {
+    asked.minted_under == LeaseId::OWN
+}
+
+/// Whether `stated`, the ticket the request of `asked` states, is one its
+/// host minted itself, for a first ask its controller gave no answer
+/// ([`tickets::unanswered`]). That mint counted the request `held`. The
+/// word is a host's own: a controller's ask states no such number
+/// ([`hosts_word`]).
+#[inline(always)]
+fn hosts_own(asked: &Asked<'_>, stated: u64) -> bool {
+    tickets::unanswered(stated) && hosts_word(asked)
+}
+
+/// Whether an answer to the request of `asked`, which states the ticket
+/// `stated`, is its first, which the hold counts. It is not where its
+/// host minted that ticket itself ([`hosts_own`]). The file judges and
+/// books such a request as a new arrival, and the hold counts no pass,
+/// ticket or refusal of it.
+///
+/// The step reads a ticket under `enforce` alone. Where a later document
+/// turns the admission to `log-only` while such a ticket waits, the step
+/// counts the request by that mode, as it counts one on a ticket of the
+/// engine's own file: the requests' rows are the later mode's.
+#[inline(always)]
+fn first_answer(asked: &Asked<'_>, stated: Option<u64>) -> bool {
+    !stated.is_some_and(|stated| hosts_own(asked, stated))
+}
+
 /// The step's road through the engine's file of tickets, under `enforce`:
 /// a line is crossed, a ticket waits, the part did not fit, or the
 /// request comes back with a ticket. `part` is the request's, with the
@@ -458,7 +497,9 @@ fn filed<'m>(
         ..Trace::default()
     };
     let refused = |judged, reason, emptied_by, retry_after_secs| {
-        lines.count(facts.priority, judged);
+        if first_answer(&asked, asker.ticket) {
+            lines.count(facts.priority, judged);
+        }
         Step::Answer(Decision::Shed(Shed {
             reason,
             emptied_by,
@@ -469,8 +510,11 @@ fn filed<'m>(
         }))
     };
     match own.tickets.admit(&asked, &**lines, own.document, now) {
-        // A new arrival's pass is counted, whatever ticket it stated.
-        tickets::Admitted::Arrived { booked } => passed(lines, facts, true, booked),
+        // A new arrival's pass is counted, whatever ticket it stated but
+        // one its host minted itself.
+        tickets::Admitted::Arrived { booked } => {
+            passed(lines, facts, first_answer(&asked, asker.ticket), booked)
+        }
         // A turn's pass is its ticket's, and so is the pass of an earlier
         // document's request that states one.
         tickets::Admitted::Passed { booked } => {
@@ -481,8 +525,12 @@ fn filed<'m>(
             max_wait_micros,
         } => {
             // The ticket the request states was counted where it was
-            // issued.
-            if asker.ticket != Some(id) {
+            // issued: this one, or one its host minted itself.
+            let counted = match asker.ticket {
+                None => true,
+                Some(stated) => stated != id && !hosts_own(&asked, stated),
+            };
+            if counted {
                 lines.count(facts.priority, Judged::Held);
             }
             Step::Answer(Decision::Queue(Queue {

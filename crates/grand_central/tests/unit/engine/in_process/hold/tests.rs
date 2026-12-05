@@ -27,6 +27,7 @@ use crate::{
             lists::PublishedList,
             single::tests::{decided, request as stated, Asks},
             task::tests::{url, MODEL},
+            tickets::UNANSWERED,
             Asker, InProcess, WorkerLists,
         },
         view::{Candidate, Phase, RequestFacts},
@@ -479,6 +480,67 @@ async fn a_pass_under_a_ticket_not_on_file_is_counted_as_a_new_arrivals() {
     let again = place(Some(ticket)).expect("room, and a new arrival");
     assert_eq!(counted(engine, AdmissionResult::Passed), 3);
     drop((turned, again));
+}
+
+/// A request of a host's own process that states a ticket its host minted
+/// itself, for a first ask its controller gave no answer, was counted
+/// `held` at that mint. The file judges and books it as a new arrival,
+/// and the hold counts no answer to it: a pass, a ticket, a refusal at
+/// the cap or one behind the close. A controller's ask that states the
+/// same number counts as any new arrival's: the word is a host's own.
+#[test]
+fn no_answer_is_counted_to_a_request_on_a_ticket_its_host_minted_itself() {
+    // Two workers of one send each: the line's limit is two.
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let document = holding(stock("round_robin"), 1, lines, 1);
+    let engine = hosted(&document);
+    let members = PublishedList::new(pool(2));
+    let minted = LeaseId::OWN | UNANSWERED | 1;
+    let ticket = Ticket {
+        id: minted,
+        max_wait_micros: 1_000_000,
+    };
+    let place = |ticket: Option<Ticket>| {
+        let request = request(-100, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    let counts = |engine: &InProcess| {
+        use AdmissionResult::{Closed, Full, Held, Passed};
+        [Passed, Held, Full, Closed].map(|result| counted(engine, result))
+    };
+    let first = place(Some(ticket)).expect("room");
+    assert_eq!(held(engine), (vec![1.0], 1), "judged, and booked");
+    let second = place(None).expect("room");
+    assert_eq!(counts(engine), [1, 0, 0, 0], "the one with no ticket");
+    let waits = place(Some(ticket)).map(|_| ());
+    assert!(matches!(waits, Err(Unplaced::Held(_))), "{waits:?}");
+    let full = place(Some(ticket)).map(|_| ());
+    assert!(matches!(full, Err(Unplaced::Shed { .. })), "{full:?}");
+    engine.close_admission();
+    let closed = place(Some(ticket)).map(|_| ());
+    assert!(matches!(closed, Err(Unplaced::Shed { .. })), "{closed:?}");
+    assert_eq!(counts(engine), [1, 0, 0, 0], "no answer to it is counted");
+    drop((first, second));
+
+    // A controller states its term's word beside the ask: the number is
+    // no word of the kind there.
+    let served = hosted(&document);
+    let asker = Asker {
+        ticket: Some(minted),
+        wait_left: None,
+        minted_under: 3 << LeaseId::MINTED_UNDER,
+        holds: true,
+        gateway: GatewayId(7),
+        body_tokens: 0,
+    };
+    let mut asks = Asks::of(stated(), Some(&members));
+    asks.request.facts.priority = -100;
+    let in_force = served.in_force();
+    let front = served.under(&in_force);
+    let decided = front.decide_without_lease_beside(&asks, Some(&asker), Instant::now(), None);
+    let decision = decided.expect("a decision").0;
+    assert!(decision.pick().is_some(), "room: {decision:?}");
+    assert_eq!(counts(served), [1, 0, 0, 0], "a new arrival's pass");
 }
 
 /// A turn books the part its ticket was issued for, and that part is what

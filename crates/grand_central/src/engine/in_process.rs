@@ -226,9 +226,11 @@ pub struct InProcess {
     /// keeps a sample ([`Self::keeps_sample`]), whether a binding of it
     /// issues a session id ([`Self::issues_session_ids`]) and whether one
     /// lets a request name its profile ([`Self::takes_profile_names`]).
-    /// Written behind the number where a document is put in force
-    /// ([`Self::apply`]), and nowhere else: a host reads each word by one
-    /// load.
+    /// Under the feature `follower` it holds a fifth, which the engine
+    /// reads itself: whether the document may keep a request on a ticket
+    /// of the host's own. Written behind the number where a document is
+    /// put in force ([`Self::apply`]), and nowhere else: a host reads each
+    /// word by one load.
     words: AtomicU8,
     /// Held while a change of membership is told and while a new document
     /// is put in force ([`Self::apply`]), so no word is told to a document
@@ -1182,6 +1184,17 @@ impl InProcess {
     #[must_use]
     pub fn takes_profile_names(&self) -> bool {
         document::names_of(self.words.load(Ordering::Acquire))
+    }
+
+    /// Whether the document in force may keep a request on a ticket of
+    /// the host's own, where its first ask got no answer
+    /// ([`Self::asked_own`]): its host holds requests, and an admission
+    /// of it holds requests under `enforce`. One load, and the word turns
+    /// where [`Self::pairing`] turns. Under any other document a request
+    /// with no answer pays this one test for that ticket.
+    #[cfg(feature = "follower")]
+    fn holds_own(&self) -> bool {
+        document::holds_of(self.words.load(Ordering::Acquire))
     }
 
     /// The profile a request names in the header its host names: the bytes

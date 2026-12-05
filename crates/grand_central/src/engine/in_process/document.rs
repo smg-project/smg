@@ -564,6 +564,19 @@ pub(super) const fn names_of(words: u8) -> bool {
     words & NAMES != 0
 }
 
+/// The bit of [`InForce::words`] that is set where the document may keep a
+/// request on a ticket of its host's own: its host holds requests, and an
+/// admission of it holds requests under `enforce`.
+#[cfg(feature = "follower")]
+const HOLDS: u8 = 0b10_0000;
+
+/// Whether the byte `words` says that its document may keep a request on
+/// a ticket of its host's own ([`InForce::words`]).
+#[cfg(feature = "follower")]
+pub(super) const fn holds_of(words: u8) -> bool {
+    words & HOLDS != 0
+}
+
 impl InForce {
     /// What the engine holds of `spec`, under the next number of the
     /// process.
@@ -758,7 +771,9 @@ impl InForce {
     /// [`PAIRING`], [`SAMPLES`] where the document keeps a sample
     /// ([`Self::samples`]), [`ISSUES`] where a binding of it issues a
     /// session id, and [`NAMES`] where a binding of it says
-    /// `override: allowed`.
+    /// `override: allowed`. Under the feature `follower` the byte holds a
+    /// fifth word, which the engine reads itself: the bit `HOLDS`, where
+    /// the document may keep a request on a ticket of its host's own.
     pub(super) fn words(&self) -> u8 {
         let pairing = match self.spec.pairing() {
             Pairing::Off => OFF,
@@ -776,7 +791,16 @@ impl InForce {
         } else {
             0
         };
-        pairing | samples | issues | names
+        let words = pairing | samples | issues | names;
+        #[cfg(feature = "follower")]
+        {
+            let engine = self.spec.engine();
+            let admitted = engine.admitted();
+            if engine.host_holds() && admitted.is_some_and(|held| held.enforces()) {
+                return words | HOLDS;
+            }
+        }
+        words
     }
 
     /// What decides a request of the binding at `binding` that names the
